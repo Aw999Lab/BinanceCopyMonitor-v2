@@ -1,1120 +1,1299 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>币安合约与跟单桌面端 (1:1 币安原版 UI 原型)</title>
+<title>魔改币安客户端 1:1 实测扒取 UI 示例 (PC + 手机双端)</title>
 <style>
-  /* 100% Official Binance Web/Desktop Design Tokens */
-  :root[data-theme="dark"] {
-    --bg-canvas: #0B0E11;
-    --bg-primary: #181A20;
-    --bg-elevated: #1E2329;
-    --bg-input: #2B3139;
-    --bg-hover: #2B3139;
-    --line: #2B3139;
-    --text-primary: #EAECEF;
-    --text-secondary: #848E9C;
-    --text-third: #5E6673;
-    --brand: #F0B90B;
-    --brand-hover: #FCD535;
-    --brand-bg: rgba(240, 185, 11, 0.12);
-    --buy: #0ECB81;
-    --buy-bg: rgba(14, 203, 129, 0.12);
-    --sell: #F6465D;
-    --sell-bg: rgba(246, 70, 93, 0.12);
+  @font-face {
+    font-family: 'BinanceNova';
+    src: url('https://bin.bnbstatic.com/static/fonts/bn/v2/BinanceNova-Regular.woff2') format('woff2');
+    font-weight: 400; font-display: swap;
   }
-  :root[data-theme="light"] {
-    --bg-canvas: #F5F5F5;
-    --bg-primary: #FFFFFF;
-    --bg-elevated: #FAFAFA;
-    --bg-input: #EAECEF;
-    --bg-hover: #F5F5F5;
-    --line: #EAECEF;
-    --text-primary: #1E2329;
-    --text-secondary: #707A8A;
-    --text-third: #B7BDC6;
-    --brand: #F0B90B;
-    --brand-hover: #FCD535;
-    --brand-bg: rgba(240, 185, 11, 0.15);
-    --buy: #0ECB81;
-    --buy-bg: rgba(14, 203, 129, 0.12);
-    --sell: #F6465D;
-    --sell-bg: rgba(246, 70, 93, 0.12);
+  @font-face {
+    font-family: 'BinanceNova';
+    src: url('https://bin.bnbstatic.com/static/fonts/bn/v2/BinanceNova-Medium.woff2') format('woff2');
+    font-weight: 500; font-display: swap;
+  }
+  @font-face {
+    font-family: 'BinanceNova';
+    src: url('https://bin.bnbstatic.com/static/fonts/bn/v2/BinanceNova-SemiBold.woff2') format('woff2');
+    font-weight: 600; font-display: swap;
+  }
+  @font-face {
+    font-family: 'BinanceNova';
+    src: url('https://bin.bnbstatic.com/static/fonts/bn/v2/BinanceNova-Bold.woff2') format('woff2');
+    font-weight: 700; font-display: swap;
+  }
+
+  /* Verbatim CSS Variables Extracted from Live binance.com body.theme-root.dark */
+  :root {
+    --color-BasicBg: #181A20;
+    --color-SecondaryBg: #0B0E11;
+    --color-TradeBg: #0B0E11;
+    --color-CardBg: #202630;
+    --color-Input: #29313D;
+    --color-Line: #333B47;
+    --color-LineSubtle: rgba(193, 204, 219, 0.08);
+    --color-InputLine: #434C5A;
+    --color-PrimaryText: #EAECEF;
+    --color-SecondaryText: #929AA5;
+    --color-TertiaryText: #707A8A;
+    --color-IconNormal: #707A8A;
+    --color-BtnBg: #FCD535;
+    --color-TextOnYellow: #202630;
+    --color-PrimaryYellow: #F0B90B;
+    --color-Buy: #2EBD85;
+    --color-DepthBuyBg: #102821;
+    --color-Sell: #F6465D;
+    --color-DepthSellBg: #35141D;
+    --color-EmphasizeText: #FF693D;
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    background: var(--bg-canvas);
-    color: var(--text-primary);
-    font-family: "BinancePlex", -apple-system, BlinkMacSystemFont, "Microsoft YaHei UI", "Segoe UI", Roboto, sans-serif;
-    font-size: 14px;
-    line-height: 20px;
+    background: var(--color-SecondaryBg);
+    color: var(--color-PrimaryText);
+    font-family: BinanceNova, -apple-system, BlinkMacSystemFont, "Microsoft YaHei UI", Arial, sans-serif;
+    font-size: 12px;
+    line-height: 18px;
     -webkit-font-smoothing: antialiased;
+    padding-bottom: 26px;
   }
-  .num { font-variant-numeric: tabular-nums; font-family: "BinancePlex", "DINPro", "JetBrains Mono", Consolas, sans-serif; }
+  .num { font-variant-numeric: tabular-nums; }
   svg { display: block; flex-shrink: 0; }
+  button, input, select { font-family: inherit; }
 
-  /* ==================== Official Binance 64px Global Header ==================== */
+  /* ==================== 64px Official Binance Global Header ==================== */
   .bn-header {
-    height: 56px;
-    background: var(--bg-primary);
-    border-bottom: 1px solid var(--line);
+    height: 64px;
+    background: var(--color-BasicBg);
+    border-bottom: 1px solid var(--color-LineSubtle);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 20px;
+    padding: 0 16px;
     position: sticky;
     top: 0;
-    z-index: 50;
+    z-index: 60;
   }
-  .bn-header-left { display: flex; align-items: center; gap: 28px; height: 100%; }
-  .bn-logo {
-    display: flex; align-items: center; gap: 8px; cursor: pointer;
-    color: var(--brand); font-weight: 700; font-size: 18px; letter-spacing: 0.5px;
-  }
-  .bn-nav { display: flex; align-items: center; gap: 24px; height: 100%; }
-  .bn-nav-link {
-    background: none; border: none; color: var(--text-primary); font-size: 14px; font-weight: 500;
-    cursor: pointer; height: 100%; display: flex; align-items: center; gap: 5px;
-    border-bottom: 2px solid transparent; transition: color 0.15s; font-family: inherit;
-  }
-  .bn-nav-link:hover { color: var(--brand); }
-  .bn-nav-link.active { color: var(--brand); border-bottom-color: var(--brand); font-weight: 600; }
+  .bn-h-left { display: flex; align-items: center; gap: 22px; height: 100%; }
+  .bn-futures-logo { display: flex; align-items: center; gap: 8px; cursor: pointer; text-decoration: none; }
+  .bn-logo-stack { display: flex; flex-direction: column; line-height: 1; }
+  .bn-logo-top { color: var(--color-PrimaryYellow); font-size: 11px; font-weight: 700; letter-spacing: 0.6px; }
+  .bn-logo-bot { color: #FFFFFF; font-size: 15px; font-weight: 700; letter-spacing: 0.8px; margin-top: 2px; }
 
-  .bn-header-right { display: flex; align-items: center; gap: 16px; }
-  .net-status {
-    display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--buy);
-    padding: 3px 8px; border-radius: 4px; background: var(--buy-bg);
+  .bn-nav { display: flex; align-items: center; gap: 20px; height: 100%; }
+  .bn-nav-item {
+    background: none; border: none; color: var(--color-PrimaryText); font-size: 14px; font-weight: 500;
+    cursor: pointer; height: 100%; display: inline-flex; align-items: center; gap: 4px; position: relative;
   }
-  .net-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--buy); }
-  .icon-btn {
-    background: none; border: none; color: var(--text-primary); cursor: pointer;
-    padding: 6px; border-radius: 4px; display: flex; align-items: center; justify-content: center;
-  }
-  .icon-btn:hover { color: var(--brand); background: var(--bg-hover); }
+  .bn-nav-item:hover, .bn-nav-item.active { color: var(--color-PrimaryYellow); }
 
-  /* Binance Standard Buttons & Inputs */
-  .bn-btn-primary {
-    background: var(--brand); color: #181A20; border: none; border-radius: 4px;
-    padding: 6px 14px; font-size: 13px; font-weight: 600; cursor: pointer; font-family: inherit;
-    line-height: 18px; transition: background 0.15s;
+  .bn-h-right { display: flex; align-items: center; gap: 10px; }
+  .device-switch {
+    display: inline-flex; background: var(--color-SecondaryBg); border: 1px solid var(--color-Line);
+    border-radius: 6px; padding: 2px; margin-right: 6px;
   }
-  .bn-btn-primary:hover { background: var(--brand-hover); }
-  .bn-btn-sub {
-    background: var(--bg-input); color: var(--text-primary); border: none; border-radius: 4px;
-    padding: 6px 12px; font-size: 13px; font-weight: 500; cursor: pointer; font-family: inherit;
-    line-height: 18px;
+  .dev-btn {
+    background: transparent; border: none; color: var(--color-SecondaryText); font-size: 12px; font-weight: 600;
+    padding: 5px 11px; border-radius: 4px; cursor: pointer;
   }
-  .bn-btn-sub:hover { opacity: 0.88; }
-  .bn-btn-outline {
-    background: transparent; color: var(--text-primary); border: 1px solid var(--line); border-radius: 4px;
-    padding: 5px 12px; font-size: 12px; font-weight: 500; cursor: pointer; font-family: inherit;
+  .dev-btn.active { background: var(--color-BtnBg); color: var(--color-TextOnYellow); }
+  .util-icon {
+    width: 36px; height: 36px; display: inline-flex; align-items: center; justify-content: center;
+    background: none; border: none; color: var(--color-PrimaryText); cursor: pointer; border-radius: 4px;
   }
-  .bn-btn-outline:hover { border-color: var(--brand); color: var(--brand); }
+  .util-icon:hover { color: var(--color-PrimaryYellow); background: var(--color-Input); }
 
-  .bn-select, .bn-input {
-    background: var(--bg-primary); color: var(--text-primary); border: 1px solid var(--line);
-    border-radius: 4px; padding: 6px 12px; font-size: 13px; outline: none; font-family: inherit;
+  /* Common Binance Controls */
+  .bn-pill-tab {
+    background: transparent; border: none; color: var(--color-TertiaryText); font-size: 12px; font-weight: 500;
+    padding: 4px 10px; border-radius: 4px; cursor: pointer; height: 24px; display: inline-flex; align-items: center;
   }
-  .bn-input:focus, .bn-select:focus { border-color: var(--brand); }
+  .bn-pill-tab.active { background: var(--color-Input); color: var(--color-PrimaryText); font-weight: 600; }
+  .bn-pill-tab:hover:not(.active) { color: var(--color-PrimaryText); }
 
-  .bn-tag {
-    display: inline-flex; align-items: center; font-size: 11px; line-height: 16px;
-    padding: 1px 6px; border-radius: 2px; background: var(--bg-input); color: var(--text-secondary); font-weight: 500;
+  .bn-line-tabs {
+    display: flex; align-items: center; gap: 24px; height: 40px; padding: 0 16px;
+    border-bottom: 1px solid var(--color-LineSubtle);
   }
-  .bn-tag-brand { background: var(--brand-bg); color: var(--brand); }
-  .bn-tag-buy { background: var(--buy-bg); color: var(--buy); }
-  .bn-tag-sell { background: var(--sell-bg); color: var(--sell); }
+  .bn-line-tab {
+    background: none; border: none; color: var(--color-TertiaryText); font-size: 14px; font-weight: 500;
+    height: 100%; position: relative; cursor: pointer; display: inline-flex; align-items: center;
+  }
+  .bn-line-tab.active { color: var(--color-PrimaryText); font-weight: 600; }
+  .bn-line-tab.active::after {
+    content: ''; position: absolute; bottom: 0; left: 50%; transform: translateX(-50%);
+    width: 16px; height: 3px; background: var(--color-BtnBg); border-radius: 2px;
+  }
 
-  /* Tabs inside sections */
-  .bn-tabs {
-    display: flex; align-items: center; gap: 24px; border-bottom: 1px solid var(--line);
-    padding: 0 16px; background: var(--bg-primary);
+  .bn-btn-yellow {
+    background: var(--color-BtnBg); color: var(--color-TextOnYellow); border: none;
+    border-radius: 8px; height: 32px; padding: 0 14px; font-size: 13px; font-weight: 600; cursor: pointer;
   }
-  .bn-tab {
-    background: none; border: none; border-bottom: 2px solid transparent;
-    color: var(--text-secondary); font-size: 14px; font-weight: 500; padding: 12px 0;
-    cursor: pointer; font-family: inherit;
+  .bn-btn-yellow:hover { opacity: 0.9; }
+  .bn-btn-gray {
+    background: var(--color-Input); color: var(--color-PrimaryText); border: none;
+    border-radius: 8px; height: 32px; padding: 0 12px; font-size: 13px; font-weight: 500; cursor: pointer;
   }
-  .bn-tab:hover { color: var(--text-primary); }
-  .bn-tab.active { color: var(--text-primary); border-bottom-color: var(--brand); font-weight: 600; }
+  .bn-tiny-btn {
+    background: var(--color-Input); color: var(--color-PrimaryText); border: none;
+    border-radius: 4px; height: 24px; padding: 0 10px; font-size: 12px; font-weight: 500; cursor: pointer;
+  }
+  .dashed-lbl {
+    color: var(--color-TertiaryText);
+    border-bottom: 1px dashed var(--color-InputLine);
+    cursor: help; width: fit-content;
+  }
 
-  /* Standard Binance Table */
-  table.bn-table { width: 100%; border-collapse: collapse; font-size: 12px; background: var(--bg-primary); }
-  table.bn-table th {
-    color: var(--text-secondary); font-weight: 400; text-align: left;
-    padding: 10px 16px; border-bottom: 1px solid var(--line); white-space: nowrap;
-  }
-  table.bn-table td {
-    padding: 12px 16px; border-bottom: 1px solid var(--line); white-space: nowrap;
-  }
-  table.bn-table tr:hover td { background: var(--bg-elevated); }
+  /* ==================== PC MODE SHELL ==================== */
+  #pc-shell { display: block; }
+  #mobile-shell { display: none; padding: 20px 0 40px; }
+  .pc-page { display: none; }
+  .pc-page.active { display: block; }
 
-  .page { display: none; }
-  .page.active { display: block; }
-
-  /* ==================== PAGE 1: 1:1 BINANCE FUTURES (合约) ==================== */
-  .futures-grid {
+  /* --- PC Page 1: 1:1 Binance Futures --- */
+  .ticker-tape {
+    height: 28px; background: var(--color-BasicBg); border-bottom: 1px solid var(--color-LineSubtle);
+    display: flex; align-items: center; gap: 20px; padding: 0 16px; font-size: 11px; overflow: hidden;
+  }
+  .futures-workspace {
     display: grid;
-    grid-template-columns: 1fr 268px 296px;
+    grid-template-columns: 1fr 260px 284px;
     gap: 4px;
     padding: 4px;
-    background: var(--bg-canvas);
+    background: var(--color-TradeBg);
   }
   @media (max-width: 1180px) {
-    .futures-grid { grid-template-columns: 1fr 296px; }
-    .fut-ob { display: none; }
+    .futures-workspace { grid-template-columns: 1fr 280px; }
+    .mid-ob-col { display: none; }
   }
-  .fut-box { background: var(--bg-primary); }
-  .fut-ticker-bar {
-    display: flex; align-items: center; gap: 22px; padding: 8px 16px;
-    border-bottom: 1px solid var(--line); flex-wrap: wrap; min-height: 54px;
+  .f-panel { background: var(--color-BasicBg); border-radius: 2px; }
+  .sym-header {
+    height: 58px; padding: 0 16px; display: flex; align-items: center; gap: 20px;
+    border-bottom: 1px solid var(--color-LineSubtle); overflow-x: auto;
   }
-  .fut-sym { display: flex; align-items: center; gap: 8px; }
-  .fut-sym-title { font-size: 18px; font-weight: 700; }
-  .fut-metric { display: flex; flex-direction: column; gap: 1px; font-size: 12px; line-height: 16px; }
-  .fut-metric-lbl { color: var(--text-secondary); font-size: 11px; }
+  .btc-coin-icon {
+    width: 24px; height: 24px; border-radius: 50%; background: #F7931A; color: #fff;
+    font-weight: 700; font-size: 14px; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .sym-stat { display: flex; flex-direction: column; gap: 1px; white-space: nowrap; }
+  .sym-stat-k { font-size: 11px; color: var(--color-TertiaryText); }
+  .sym-stat-v { font-size: 12px; color: var(--color-PrimaryText); font-weight: 500; }
 
-  .fut-chart-bar {
-    height: 38px; padding: 0 12px; border-bottom: 1px solid var(--line);
-    display: flex; align-items: center; justify-content: space-between; font-size: 12px;
-  }
-  .tf-item {
-    background: none; border: none; color: var(--text-secondary); padding: 4px 7px;
-    cursor: pointer; font-size: 12px; border-radius: 2px; font-family: inherit;
-  }
-  .tf-item:hover { color: var(--text-primary); }
-  .tf-item.active { color: var(--brand); font-weight: 600; }
-  .layer-chk {
-    display: inline-flex; align-items: center; gap: 5px; color: var(--text-secondary);
-    cursor: pointer; user-select: none; padding: 2px 8px; border-radius: 3px;
-  }
-  .layer-chk:hover { background: var(--bg-hover); color: var(--text-primary); }
-  .layer-chk input { accent-color: var(--brand); }
-
-  .kline-box { position: relative; height: 400px; width: 100%; background: var(--bg-primary); }
-  canvas#fut-canvas { width: 100%; height: 100%; display: block; }
-  .ma-line-info {
-    position: absolute; top: 8px; left: 12px; font-size: 11px; display: flex; gap: 12px;
-    pointer-events: none; flex-wrap: wrap;
-  }
-
-  .ob-head { padding: 10px 12px; border-bottom: 1px solid var(--line); font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; }
-  .ob-cols { display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 6px 12px; font-size: 11px; color: var(--text-secondary); }
-  .ob-line { display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 2px 12px; font-size: 12px; line-height: 19px; position: relative; }
-  .ob-depth { position: absolute; right: 0; top: 0; bottom: 0; pointer-events: none; }
-
-  /* ==================== PAGE 2: 1:1 BINANCE COPY TRADING (跟单交易) ==================== */
-  .bn-container { max-width: 1280px; margin: 0 auto; padding: 24px 20px; }
-  .lobby-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 16px; }
-  @media (max-width: 1080px) { .lobby-grid { grid-template-columns: repeat(2, 1fr); } }
-  .trader-card {
-    background: var(--bg-primary); border: 1px solid var(--line); border-radius: 8px;
-    padding: 20px; cursor: pointer; transition: border-color 0.15s, transform 0.15s;
-    display: flex; flex-direction: column; gap: 14px;
-  }
-  .trader-card:hover { border-color: var(--brand); }
-  .tc-avatar {
-    width: 44px; height: 44px; border-radius: 50%; background: var(--bg-input);
-    display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 16px; color: var(--brand);
-  }
-  .tc-roi-row { display: flex; justify-content: space-between; align-items: flex-end; }
-  .tc-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 12px; }
-
-  /* Lead Details 1:1 Layout */
-  .detail-top { display: grid; grid-template-columns: 360px 1fr; gap: 16px; margin-top: 16px; }
-  @media (max-width: 1024px) { .detail-top { grid-template-columns: 1fr; } }
-  .bn-card { background: var(--bg-primary); border: 1px solid var(--line); border-radius: 8px; padding: 20px; }
-  .kv-list { display: flex; flex-direction: column; gap: 11px; font-size: 13px; }
-  .kv-row { display: flex; justify-content: space-between; align-items: center; }
-  .kv-row span:first-child { color: var(--text-secondary); }
-
-  /* Binance-styled Timeline inside Lead Details */
-  .bn-timeline { padding: 20px 24px; background: var(--bg-primary); }
-  .tl-row { display: grid; grid-template-columns: 148px 24px 1fr; gap: 12px; }
-  .tl-time { text-align: right; font-size: 12px; color: var(--text-secondary); padding-top: 2px; }
-  .tl-rail { display: flex; flex-direction: column; align-items: center; }
-  .tl-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--brand); margin-top: 5px; }
-  .tl-bar { width: 1px; flex: 1; background: var(--line); margin: 4px 0; }
-  .tl-body {
-    border: 1px solid var(--line); border-radius: 6px; padding: 12px 16px; margin-bottom: 14px;
-    background: var(--bg-elevated); display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
-  }
-
-  /* ==================== PAGE 5: 1:1 BINANCE SQUARE (广场) ==================== */
-  .sq-shell {
-    max-width: 1200px; margin: 0 auto; background: var(--bg-primary);
-    display: grid; grid-template-columns: 210px 620px 340px; justify-content: center;
-    min-height: calc(100vh - 57px);
-  }
-  @media (max-width: 1180px) { .sq-shell { grid-template-columns: 620px; } .sq-nav-col, .sq-side-col { display: none; } }
-  .sq-nav-col { padding: 20px 12px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px; }
-  .sq-menu-btn {
-    display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-radius: 8px;
-    background: none; border: none; color: var(--text-primary); font-size: 15px; font-weight: 500;
-    cursor: pointer; text-align: left; font-family: inherit;
-  }
-  .sq-menu-btn:hover { background: var(--bg-elevated); }
-  .sq-menu-btn.active { font-weight: 700; color: var(--brand); background: var(--bg-elevated); }
-
-  .sq-feed-col { border-right: 1px solid var(--line); }
-  .sq-topbar {
-    height: 52px; padding: 0 16px; border-bottom: 1px solid var(--line);
+  .chart-top-tabs {
+    height: 34px; padding: 0 12px; border-bottom: 1px solid var(--color-LineSubtle);
     display: flex; align-items: center; justify-content: space-between;
   }
-  .sq-cover { height: 120px; background: #D9A514; }
-  .sq-profile-box { padding: 0 20px 16px; border-bottom: 1px solid var(--line); }
-  .sq-avatar-lg {
-    width: 84px; height: 84px; border-radius: 50%; border: 4px solid var(--bg-primary);
-    background: #2B3139; margin-top: -42px; display: flex; align-items: center; justify-content: center;
-    font-size: 28px; font-weight: 700; color: var(--brand);
+  .chart-tf-bar {
+    height: 32px; padding: 0 12px; border-bottom: 1px solid var(--color-LineSubtle);
+    display: flex; align-items: center; justify-content: space-between; color: var(--color-TertiaryText);
   }
-  .sq-badge-pill {
-    display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 3px 8px;
-    border-radius: 4px; background: var(--bg-elevated); border: 1px solid var(--line); color: var(--brand);
+  .tf-btn { background: none; border: none; color: var(--color-TertiaryText); font-size: 12px; padding: 2px 6px; cursor: pointer; }
+  .tf-btn.active, .tf-btn:hover { color: var(--color-PrimaryText); font-weight: 600; }
+  .chart-body { display: grid; grid-template-columns: 38px 1fr; height: 470px; }
+  .draw-bar {
+    border-right: 1px solid var(--color-LineSubtle); display: flex; flex-direction: column;
+    align-items: center; padding: 8px 0; gap: 12px; color: var(--color-IconNormal);
   }
-  .sq-post-item { padding: 16px 20px; border-bottom: 1px solid var(--line); cursor: pointer; }
-  .sq-post-item:hover { background: rgba(255,255,255,0.015); }
-  .sq-img-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 10px; border-radius: 8px; overflow: hidden; }
-  .sq-img-mock {
-    height: 150px; background: #12161C; border: 1px solid var(--line);
-    display: flex; align-items: center; justify-content: center; color: var(--text-secondary); font-size: 12px;
+  .draw-icon { width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; cursor: pointer; border-radius: 4px; }
+  .draw-icon:hover { color: var(--color-PrimaryText); background: var(--color-Input); }
+  .canvas-holder { position: relative; width: 100%; height: 100%; overflow: hidden; }
+  canvas#fut-kline { width: 100%; height: 100%; display: block; }
+  .ohlc-overlay {
+    position: absolute; top: 6px; left: 10px; pointer-events: none; font-size: 11px;
+    display: flex; flex-direction: column; gap: 2px;
   }
-  .sq-coin-pills { display: flex; gap: 8px; margin-top: 10px; }
-  .sq-coin-pill {
-    font-size: 12px; padding: 2px 8px; border-radius: 4px; background: var(--bg-elevated);
-    font-weight: 600; cursor: pointer;
-  }
-  .sq-action-bar {
-    display: flex; align-items: center; justify-content: space-between;
-    margin-top: 12px; color: var(--text-secondary); font-size: 12px;
-  }
-  .sq-act { display: inline-flex; align-items: center; gap: 5px; }
-  .sq-side-col { padding: 16px 20px; display: flex; flex-direction: column; gap: 16px; }
 
-  /* Binance Native Toast Notification */
-  .bn-toast {
-    position: fixed; right: 20px; bottom: 20px; width: 356px;
-    background: var(--bg-elevated); border: 1px solid var(--line); border-left: 3px solid var(--brand);
-    border-radius: 6px; box-shadow: 0 8px 24px rgba(0,0,0,0.45); padding: 14px 16px; z-index: 99;
+  /* OrderBook & Recent/Anomaly Split */
+  .mid-ob-col { display: flex; flex-direction: column; gap: 4px; }
+  .ob-row {
+    display: grid; grid-template-columns: 1fr 0.9fr 1fr; padding: 0 12px;
+    height: 20px; align-items: center; font-size: 12px; position: relative;
   }
-  .bn-toast.hidden { display: none; }
+  .ob-bar { position: absolute; right: 0; top: 1px; bottom: 1px; pointer-events: none; }
+
+  /* Right Sizer Panel (Exact Binance 40px #29313D Inputs & Diamond Slider) */
+  .bn-field {
+    height: 40px; background: var(--color-Input); border: 1px solid transparent; border-radius: 6px;
+    display: flex; align-items: center; padding: 0 12px; justify-content: space-between;
+  }
+  .bn-field:focus-within { border-color: var(--color-PrimaryYellow); }
+  .bn-field input {
+    background: transparent; border: none; outline: none; color: var(--color-PrimaryText);
+    font-size: 14px; font-weight: 500; width: 100%; text-align: right; padding-right: 8px;
+  }
+  .diamond-slider {
+    display: flex; align-items: center; justify-content: space-between; position: relative; height: 18px; margin: 4px 2px;
+  }
+  .diamond-slider::before {
+    content: ''; position: absolute; left: 4px; right: 4px; height: 2px; background: var(--color-Input); z-index: 0;
+  }
+  .d-stop {
+    width: 8px; height: 8px; transform: rotate(45deg); background: var(--color-BasicBg);
+    border: 2px solid var(--color-InputLine); z-index: 1; cursor: pointer;
+  }
+  .d-stop.active { background: var(--color-PrimaryText); border-color: var(--color-PrimaryText); width: 10px; height: 10px; }
+
+  /* Sticky 24px Binance Footer */
+  .bn-footer {
+    position: fixed; bottom: 0; left: 0; right: 0; height: 24px; background: var(--color-BasicBg);
+    border-top: 1px solid var(--color-LineSubtle); display: flex; align-items: center;
+    justify-content: space-between; padding: 0 12px; font-size: 11px; color: var(--color-TertiaryText); z-index: 55;
+  }
+
+  /* --- PC Page 2: 1:1 Copy Trading (4-Col 288x298 Cards + 384/792 Lead Detail) --- */
+  .ct-container { max-width: 1200px; margin: 0 auto; padding: 24px 0 40px; }
+  .ct-filter-row { display: flex; align-items: center; justify-content: space-between; margin: 16px 0; flex-wrap: wrap; gap: 12px; }
+  .ct-select {
+    height: 40px; background: var(--color-BasicBg); border: 1px solid var(--color-Line);
+    border-radius: 8px; color: var(--color-PrimaryText); padding: 0 12px; font-size: 13px; font-weight: 500;
+  }
+  .ct-cards-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  @media (max-width: 1220px) { .ct-cards-grid { grid-template-columns: repeat(3, 1fr); } }
+  .ct-card {
+    background: var(--color-BasicBg); border: 1px solid var(--color-Line); border-radius: 16px;
+    padding: 16px 14px; display: flex; flex-direction: column; gap: 16px; cursor: pointer; transition: border-color 0.15s;
+  }
+  .ct-card:hover { border-color: var(--color-PrimaryYellow); }
+  .micro-badge {
+    display: inline-flex; align-items: center; gap: 3px; height: 16px; padding: 0 5px;
+    border-radius: 2px; background: var(--color-Input); color: var(--color-PrimaryText); font-size: 11px;
+  }
+
+  /* Lead Detail 384px + 792px Grid */
+  .ld-grid { display: grid; grid-template-columns: 384px 1fr; gap: 24px; margin-top: 20px; }
+  .ld-card { border: 1px solid var(--color-Line); border-radius: 16px; padding: 24px; background: var(--color-BasicBg); }
+
+  /* --- PC Page 3: CoinGlass + Bicoin in Pure Binance Skin --- */
+  .cg-top4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 12px; }
+  .cg-card { background: var(--color-BasicBg); border: 1px solid var(--color-Line); border-radius: 12px; padding: 16px; }
+  table.bn-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.bn-tbl th { color: var(--color-TertiaryText); font-weight: 400; text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--color-LineSubtle); }
+  table.bn-tbl td { padding: 12px 14px; border-bottom: 1px solid var(--color-LineSubtle); }
+  table.bn-tbl tr:hover td { background: var(--color-CardBg); }
+
+  /* --- PC Page 4: 1:1 Binance Square --- */
+  .sq-grid {
+    max-width: 1180px; margin: 0 auto; display: grid; grid-template-columns: 200px 620px 330px;
+    background: var(--color-BasicBg); min-height: calc(100vh - 88px); justify-content: center;
+  }
+  .sq-left { border-right: 1px solid var(--color-LineSubtle); padding: 16px 10px; display: flex; flex-direction: column; gap: 4px; }
+  .sq-nav-btn {
+    display: flex; align-items: center; gap: 12px; padding: 11px 14px; border-radius: 8px;
+    background: none; border: none; color: var(--color-PrimaryText); font-size: 15px; font-weight: 500; cursor: pointer;
+  }
+  .sq-nav-btn.active, .sq-nav-btn:hover { background: var(--color-CardBg); color: var(--color-PrimaryYellow); }
+  .sq-mid { border-right: 1px solid var(--color-LineSubtle); }
+
+  /* ==================== MOBILE APP SHELL (390x844 Authentic APK Frame) ==================== */
+  .phone-frame {
+    width: 390px; height: 820px; margin: 0 auto; background: var(--color-BasicBg);
+    border: 8px solid #29313D; border-radius: 36px; overflow: hidden;
+    display: flex; flex-direction: column; box-shadow: 0 24px 60px rgba(0,0,0,0.75); position: relative;
+  }
+  .m-status-bar {
+    height: 28px; padding: 0 18px; display: flex; justify-content: space-between; align-items: center;
+    font-size: 11px; font-weight: 600; background: var(--color-BasicBg);
+  }
+  .m-body { flex: 1; overflow-y: auto; }
+  .m-page { display: none; }
+  .m-page.active { display: block; }
+  .m-tabbar {
+    height: 56px; background: var(--color-BasicBg); border-top: 1px solid var(--color-Line);
+    display: grid; grid-template-columns: repeat(5, 1fr); align-items: center;
+  }
+  .m-tab {
+    background: none; border: none; color: var(--color-TertiaryText); font-size: 10px;
+    display: flex; flex-direction: column; align-items: center; gap: 3px; cursor: pointer;
+  }
+  .m-tab.active { color: var(--color-PrimaryYellow); font-weight: 600; }
 </style>
 </head>
 <body>
 
-<!-- ==================== 1:1 BINANCE OFFICIAL HEADER (已剔除买币/理财/登录注册等无用项) ==================== -->
+<!-- ==================== 64px OFFICIAL BINANCE HEADER ==================== -->
 <header class="bn-header">
-  <div class="bn-header-left">
-    <div class="bn-logo" onclick="switchPage('p-futures', document.querySelector('.bn-nav-link'))">
-      <!-- Official Binance Diamond SVG -->
+  <div class="bn-h-left">
+    <!-- Home Icon + Authentic BINANCE FUTURES Stacked Brand -->
+    <div class="bn-futures-logo" onclick="pcNav('pc-futures', document.querySelector('.bn-nav-item'))">
       <svg width="24" height="24" viewBox="0 0 24 24" fill="#F0B90B">
         <path d="M12 3L7.8 7.2l1.6 1.6L12 6.2l2.6 2.6 1.6-1.6L12 3zm-6.4 6.4L3 12l2.6 2.6 1.6-1.6L6.2 12l1-1-1.6-1.6zm6.4 2.2L9.6 12 12 14.4 14.4 12 12 9.6zm6.4-0.2l-1.6 1.6 1 1-1 1 1.6 1.6L21 12l-2.6-2.6zM12 17.8l-2.6-2.6-1.6 1.6L12 21l4.2-4.2-1.6-1.6L12 17.8z"/>
       </svg>
-      <span>BINANCE</span>
+      <div class="bn-logo-stack">
+        <span class="bn-logo-top">BINANCE</span>
+        <span class="bn-logo-bot">FUTURES</span>
+      </div>
     </div>
 
-    <nav class="bn-nav">
-      <button class="bn-nav-link active" onclick="switchPage('p-futures', this)">合约</button>
-      <button class="bn-nav-link" onclick="switchPage('p-copy', this)">跟单交易</button>
-      <button class="bn-nav-link" onclick="switchPage('p-watch', this)">我的监控 <span class="bn-tag bn-tag-brand">4</span></button>
-      <button class="bn-nav-link" onclick="switchPage('p-data', this)">合约数据与异动</button>
-      <button class="bn-nav-link" onclick="switchPage('p-square', this)">广场</button>
-      <button class="bn-nav-link" onclick="switchPage('p-academy', this)">学院</button>
+    <nav class="bn-nav" id="pc-top-nav">
+      <button class="bn-nav-item active" onclick="pcNav('pc-futures', this)">合约</button>
+      <button class="bn-nav-item" onclick="pcNav('pc-copy', this)">跟单交易</button>
+      <button class="bn-nav-item" onclick="pcNav('pc-data', this)">数据与异动</button>
+      <button class="bn-nav-item" onclick="pcNav('pc-square', this)">广场</button>
+      <button class="bn-nav-item" onclick="pcNav('pc-academy', this)">学院</button>
     </nav>
   </div>
 
-  <div class="bn-header-right">
-    <div class="net-status num"><span class="net-dot"></span>免梯子直连 · 11ms</div>
-    <button class="bn-btn-sub" onclick="document.getElementById('bn-toast').classList.remove('hidden')">预览开单弹窗</button>
-    <!-- Notification Settings Icon -->
-    <button class="icon-btn" title="通知与语音电话设置" onclick="switchPage('p-settings', null)">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+  <div class="bn-h-right">
+    <!-- Live Switcher Between PC (.exe) and Mobile (.apk) -->
+    <div class="device-switch">
+      <button class="dev-btn active" id="btn-pc" onclick="setDevice('pc')">💻 PC客户端 (.exe)</button>
+      <button class="dev-btn" id="btn-mob" onclick="setDevice('mobile')">📱 手机客户端 (.apk 390×844)</button>
+    </div>
+
+    <!-- Verbatim Extracted 24x24 Binance Utility SVGs -->
+    <button class="util-icon" title="通知与语音电话配置" onclick="alert('此处打开币安原版侧边抽屉：配置飞书 / 微信 / PushPlus国内直呼语音电话')">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M11.646 8.854a.5.5 0 01.707 0l2.793 2.793a.5.5 0 010 .707l-2.793 2.793a.5.5 0 01-.707 0l-2.792-2.793a.5.5 0 010-.707l2.793-2.793z"/><path d="M19.327 8.404a1.1 1.1 0 00-.55-.952L12.55 3.857a1.1 1.1 0 00-1.1 0L5.223 7.452a1.1 1.1 0 00-.55.952v7.192c0 .393.21.756.55.952l6.227 3.596a1.1 1.1 0 001.1 0l6.227-3.596a1.1 1.1 0 00.55-.952V8.404zm1.8 7.192a2.9 2.9 0 01-1.45 2.51l-6.227 3.596a2.9 2.9 0 01-2.9 0l-6.227-3.596a2.9 2.9 0 01-1.45-2.51V8.404a2.9 2.9 0 011.45-2.51l6.227-3.596a2.9 2.9 0 012.9 0l6.227 3.596a2.9 2.9 0 011.45 2.51v7.192z"/></svg>
     </button>
-    <!-- Official Dark/Light Theme Toggle -->
-    <button class="icon-btn" title="切换币安暗色 / 浅色主题" onclick="toggleTheme()">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+    <button class="util-icon" title="币安深色主题">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M2 12c0-3.781 2.1-7.07 5.195-8.77.711-.39 1.461.32 1.37 1.126l-.028.282A10.11 10.11 0 008.5 5.5l.013.514a10 10 0 009.472 9.472l.515.013c.388 0 .77-.022 1.146-.065.805-.092 1.516.658 1.126 1.37l-.164.286A9.993 9.993 0 0112 22v-1.8a8.178 8.178 0 006.258-2.905C11.933 17.168 6.83 12.066 6.703 5.742a8.176 8.176 0 00-2.898 5.968L3.8 12a8.2 8.2 0 008.2 8.2V22l-.515-.014a10 10 0 01-9.472-9.472L2 12z"/></svg>
     </button>
   </div>
 </header>
 
-<!-- ==================== 1. 合约 (1:1 币安 U本位合约看盘页，已后置下单表单) ==================== -->
-<main id="p-futures" class="page active">
-  <div class="futures-grid">
-    <!-- Left: Ticker + K-Line + Bottom Positions -->
-    <div style="display:flex;flex-direction:column;gap:4px;min-width:0;">
-      <div class="fut-box">
-        <div class="fut-ticker-bar num">
-          <div class="fut-sym">
-            <span class="fut-sym-title">BTCUSDT</span>
-            <span class="bn-tag">永续</span>
+<!-- ========================================================================= -->
+<!--                       DESKTOP (.EXE) 1:1 SHELL                            -->
+<!-- ========================================================================= -->
+<div id="pc-shell">
+
+  <!-- 1. PC 合约页 (严格对照实测截图 step_12_shot_1_binance_futures_desktop_drawbar.png) -->
+  <section id="pc-futures" class="pc-page active">
+    <div class="ticker-tape num">
+      <span>BTCUSDT <span style="color:var(--color-Buy)">+3.42%</span></span>
+      <span>ETHUSDT <span style="color:var(--color-Sell)">-1.24%</span></span>
+      <span>SOLUSDT <span style="color:var(--color-Buy)">+5.18%</span></span>
+      <span>BNBUSDT <span style="color:var(--color-Buy)">+1.09%</span></span>
+      <span>DOGEUSDT <span style="color:var(--color-Sell)">-0.88%</span></span>
+    </div>
+
+    <div class="futures-workspace">
+      <!-- Left Main Column -->
+      <div style="display:flex;flex-direction:column;gap:4px;min-width:0;">
+        <div class="f-panel">
+          <!-- 60px Symbol Header -->
+          <div class="sym-header num">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span style="color:var(--color-BtnBg);font-size:16px;">★</span>
+              <span class="btc-coin-icon">₿</span>
+              <span style="font-size:18px;font-weight:700;">BTCUSDT</span>
+              <span style="background:var(--color-Input);padding:1px 5px;border-radius:3px;font-size:11px;">永续</span>
+            </div>
+            <div>
+              <div style="font-size:20px;font-weight:700;color:var(--color-Buy);line-height:22px;">96,420.5</div>
+              <div style="font-size:11px;color:var(--color-Buy)">+3,180.5 +3.41%</div>
+            </div>
+            <div class="sym-stat"><span class="sym-stat-k">标记价格</span><span class="sym-stat-v">96,418.2</span></div>
+            <div class="sym-stat"><span class="sym-stat-k dashed-lbl">指数价格</span><span class="sym-stat-v">96,412.0</span></div>
+            <div class="sym-stat"><span class="sym-stat-k dashed-lbl">资金费率 (8时)/倒计时</span><span class="sym-stat-v"><span style="color:var(--color-EmphasizeText)">0.0100%</span> / 05:31:33</span></div>
+            <div class="sym-stat"><span class="sym-stat-k">24h最高价</span><span class="sym-stat-v">96,880.0</span></div>
+            <div class="sym-stat"><span class="sym-stat-k">24h最低价</span><span class="sym-stat-v">93,150.0</span></div>
+            <div class="sym-stat"><span class="sym-stat-k">24h 成交量(BTC)</span><span class="sym-stat-v">191,420.58</span></div>
+            <div class="sym-stat"><span class="sym-stat-k">持仓量(USDT)</span><span class="sym-stat-v">89.42B</span></div>
           </div>
-          <div style="font-size:20px;font-weight:700;color:var(--buy)">96,420.5</div>
-          <div class="fut-metric"><span class="fut-metric-lbl">标记价格</span><span>96,418.2</span></div>
-          <div class="fut-metric"><span class="fut-metric-lbl">指数价格</span><span>96,412.0</span></div>
-          <div class="fut-metric"><span class="fut-metric-lbl">资金费率 / 倒计时</span><span style="color:var(--brand)">0.0100% / 02:14:09</span></div>
-          <div class="fut-metric"><span class="fut-metric-lbl">24h涨跌</span><span style="color:var(--buy)">+3,180.5 +3.41%</span></div>
-          <div class="fut-metric"><span class="fut-metric-lbl">24h最高</span><span>96,880.0</span></div>
-          <div class="fut-metric"><span class="fut-metric-lbl">24h最低</span><span>93,150.0</span></div>
-          <div class="fut-metric"><span class="fut-metric-lbl">持仓量(USDT)</span><span>89.42亿 (+6.8%)</span></div>
-        </div>
 
-        <div class="fut-chart-bar">
-          <div style="display:flex;align-items:center;gap:4px;">
-            <span style="color:var(--text-secondary);margin-right:4px;">时间</span>
-            <button class="tf-item">分时</button>
-            <button class="tf-item">1m</button>
-            <button class="tf-item">5m</button>
-            <button class="tf-item active">15m</button>
-            <button class="tf-item">1H</button>
-            <button class="tf-item">4H</button>
-            <button class="tf-item">1D</button>
-          </div>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <label class="layer-chk">
-              <input type="checkbox" id="chk-lead" checked onchange="renderFuturesChart()" />
-              <span>监控带单员买卖打点 & 均价线</span>
-            </label>
-            <label class="layer-chk">
-              <input type="checkbox" id="chk-liq" checked onchange="renderFuturesChart()" />
-              <span>清算密集带</span>
-            </label>
-          </div>
-        </div>
-
-        <div class="kline-box">
-          <canvas id="fut-canvas"></canvas>
-          <div class="ma-line-info num">
-            <span style="color:#F0B90B">MA(7): 95,842.1</span>
-            <span style="color:#EB40B5">MA(25): 94,910.4</span>
-            <span style="color:#7358FF">MA(99): 93,620.8</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Bottom Tabs: Identical to Binance Futures Bottom Table -->
-      <div class="fut-box">
-        <div class="bn-tabs">
-          <button class="bn-tab active">监控带单员当前持仓 (3)</button>
-          <button class="bn-tab">带单员最新成交动态</button>
-        </div>
-        <table class="bn-table num">
-          <thead>
-            <tr><th>带单员</th><th>合约</th><th>方向 / 杠杆</th><th>持仓数量</th><th>开仓均价</th><th>标记价格</th><th>账户名义/实际杠杆</th><th>未实现盈亏 (回报率)</th><th>来源</th></tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><b style="cursor:pointer;text-decoration:underline;" onclick="openTraderDetail()">鎏渊</b></td>
-              <td><b>BTCUSDT</b> <span class="bn-tag">永续</span></td>
-              <td style="color:var(--buy)">做多 · ~50x</td>
-              <td style="color:var(--buy)">14.000 BTC</td>
-              <td>93,800.0</td>
-              <td>96,418.2</td>
-              <td>7.06x / <b style="color:var(--buy)">4.74x</b></td>
-              <td style="color:var(--buy);font-weight:600;">+36,654.80 USDT (+139.5%)</td>
-              <td><span class="bn-tag bn-tag-brand">隐藏穿透</span></td>
-            </tr>
-            <tr>
-              <td><b style="cursor:pointer;text-decoration:underline;" onclick="openTraderDetail()">天天上涨</b></td>
-              <td><b>ETHUSDT</b> <span class="bn-tag">永续</span></td>
-              <td style="color:var(--sell)">做空 · 20x</td>
-              <td style="color:var(--sell)">-120.00 ETH</td>
-              <td>2,530.0</td>
-              <td>2,482.1</td>
-              <td>3.12x / <b style="color:var(--buy)">2.98x</b></td>
-              <td style="color:var(--buy);font-weight:600;">+5,748.00 USDT (+37.8%)</td>
-              <td><span class="bn-tag">公开持仓</span></td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-
-    <!-- Middle: 1:1 Binance Order Book -->
-    <div class="fut-box fut-ob">
-      <div class="ob-head"><span>订单簿</span><span class="bn-tag num">0.1</span></div>
-      <div class="ob-cols"><span>价格(USDT)</span><span style="text-align:right">数量(BTC)</span><span style="text-align:right">合计(BTC)</span></div>
-      <div id="fut-asks" class="num"></div>
-      <div style="padding:8px 12px;border-top:1px solid var(--line);border-bottom:1px solid var(--line);display:flex;align-items:baseline;gap:10px;" class="num">
-        <span style="font-size:18px;font-weight:700;color:var(--buy)">96,420.5</span>
-        <span style="font-size:12px;color:var(--text-secondary)">96,418.2</span>
-      </div>
-      <div id="fut-bids" class="num"></div>
-    </div>
-
-    <!-- Right: Binance-Styled Proportional Sizer & Derivatives Summary (无私钥纯算仓) -->
-    <div class="fut-box" style="padding:14px;display:flex;flex-direction:column;gap:14px;">
-      <div style="font-weight:600;font-size:14px;border-bottom:1px solid var(--line);padding-bottom:10px;">跟单比例换算器</div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-        <button class="bn-btn-sub">对标: 鎏渊</button>
-        <button class="bn-btn-sub num">10x 参考杠杆</button>
-      </div>
-      <div style="display:flex;flex-direction:column;gap:6px;">
-        <span style="font-size:12px;color:var(--text-secondary)">我的计划跟单本金 (USDT)</span>
-        <input class="bn-input num" id="my-cap" value="10000" oninput="recalcSize()" />
-      </div>
-      <div style="display:flex;flex-direction:column;gap:6px;">
-        <span style="font-size:12px;color:var(--text-secondary)">跟单仓位倍率 (按对方实际杠杆折算)</span>
-        <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;">
-          <button class="bn-btn-sub" onclick="setMult(0.25)">0.25x</button>
-          <button class="bn-btn-primary" id="m-btn" onclick="setMult(0.5)">0.5x</button>
-          <button class="bn-btn-sub" onclick="setMult(1.0)">1.0x</button>
-          <button class="bn-btn-sub" onclick="setMult(1.5)">1.5x</button>
-        </div>
-      </div>
-      <div style="background:var(--bg-elevated);border:1px solid var(--line);border-radius:4px;padding:12px;" class="kv-list num">
-        <div class="kv-row"><span>对方实际动态杠杆</span><b style="color:var(--buy)">4.74x</b></div>
-        <div class="kv-row"><span>折算我的目标杠杆</span><b id="out-lev">2.37x</b></div>
-        <div class="kv-row"><span>对应开仓名义价值</span><b id="out-notional">23,700.00 USDT</b></div>
-        <div class="kv-row"><span>对应 BTC 下单数量</span><b style="color:var(--brand);font-size:15px;" id="out-btc">0.245 BTC</b></div>
-        <div class="kv-row"><span>距对方成本均价偏离</span><span style="color:var(--sell)">+2.79% (高于均价)</span></div>
-      </div>
-
-      <div style="font-weight:600;font-size:13px;padding-top:6px;border-top:1px solid var(--line);">BTC 合约多空筹码 (实时)</div>
-      <div class="kv-list num" style="font-size:12px;">
-        <div class="kv-row"><span>大户持仓量多空比</span><span style="color:var(--buy)">1.68 (多占 62.7%)</span></div>
-        <div class="kv-row"><span>大户账户数多空比</span><span>1.42</span></div>
-        <div class="kv-row"><span>主动买卖量比 (5m)</span><span style="color:var(--buy)">1.31 (主动买盘占优)</span></div>
-        <div class="kv-row"><span>1h 全网爆仓 (多/空)</span><span>$124万 / <b style="color:var(--buy)">$892万</b></span></div>
-      </div>
-    </div>
-  </div>
-</main>
-
-<!-- ==================== 2. 跟单交易 (1:1 币安跟单大厅 & 点击进 1:1 带单主页) ==================== -->
-<main id="p-copy" class="page">
-  <!-- 2A: 大厅列表 -->
-  <div id="copy-lobby" class="bn-container">
-    <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:20px;">
-      <div>
-        <h1 style="font-size:24px;font-weight:700;line-height:32px;">合约跟单交易</h1>
-        <p style="color:var(--text-secondary);font-size:13px;margin-top:4px;">选择带单员加入本地极速监控，隐藏持仓自动通过公开成交与历史仓位回放穿透</p>
-      </div>
-      <div style="display:flex;gap:8px;">
-        <input class="bn-input" style="width:260px;" placeholder="搜索昵称或直接粘贴带单主页链接/ID" />
-        <button class="bn-btn-primary" onclick="openTraderDetail()">查看详情示例</button>
-      </div>
-    </div>
-
-    <div class="bn-tabs" style="background:transparent;padding:0;margin-bottom:16px;">
-      <button class="bn-tab active">全部项目</button>
-      <button class="bn-tab">智能筛选</button>
-    </div>
-
-    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
-      <div style="display:flex;gap:8px;align-items:center;">
-        <select class="bn-select"><option>30 天</option><option>7 天</option><option>90 天</option><option>180 天</option></select>
-        <select class="bn-select"><option>盈亏 (PNL)</option><option>收益率 (ROI)</option><option>资产管理规模 (AUM)</option><option>最大回撤 (MDD)</option><option>跟单人数</option><option>夏普比率</option></select>
-        <label class="layer-chk"><input type="checkbox" /> 隐藏满员</label>
-        <label class="layer-chk"><input type="checkbox" /> API</label>
-      </div>
-      <span style="font-size:12px;color:var(--text-secondary)">点击任意卡片进入 1:1 币安带单员详情页（含可视化操作时间线）</span>
-    </div>
-
-    <div class="lobby-grid num" id="lobby-cards"></div>
-  </div>
-
-  <!-- 2B: 1:1 币安带单员详情页 (lead-details) -->
-  <div id="copy-detail" class="bn-container" style="display:none;">
-    <button class="bn-btn-outline" style="margin-bottom:14px;" onclick="closeTraderDetail()">← 返回合约跟单大厅</button>
-
-    <div class="detail-top">
-      <!-- 左栏：资料卡 + 带单员总览卡 -->
-      <div style="display:flex;flex-direction:column;gap:16px;">
-        <div class="bn-card">
-          <div style="display:flex;gap:14px;align-items:center;">
-            <div class="tc-avatar" style="width:56px;height:56px;font-size:20px;">鎏</div>
-            <div style="flex:1;">
-              <div style="display:flex;align-items:center;gap:8px;">
-                <span style="font-size:18px;font-weight:700;">鎏渊</span>
-                <span class="bn-tag bn-tag-brand">已隐藏仓位 · 穿透中</span>
-              </div>
-              <div style="font-size:12px;color:var(--text-secondary);margin-top:4px;" class="num">交易天数 186 ｜ 跟单人数 500/500</div>
+          <!-- 34px Chart Pill Tabs + Optional Overlay Switches -->
+          <div class="chart-top-tabs">
+            <div style="display:flex;gap:6px;">
+              <button class="bn-pill-tab active">图表</button>
+              <button class="bn-pill-tab">信息</button>
+              <button class="bn-pill-tab" onclick="pcNav('pc-data', document.querySelectorAll('.bn-nav-item')[2])">交易数据</button>
+            </div>
+            <div style="display:flex;gap:12px;align-items:center;font-size:12px;">
+              <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--color-SecondaryText);">
+                <input type="checkbox" id="ov-trader" checked onchange="drawDesktopChart()" style="accent-color:#FCD535" />
+                <span>带单员买卖点与均价线</span>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--color-SecondaryText);">
+                <input type="checkbox" id="ov-cg" checked onchange="drawDesktopChart()" style="accent-color:#FCD535" />
+                <span>CoinGlass 清算密集带</span>
+              </label>
             </div>
           </div>
-          <p style="font-size:12px;color:var(--text-secondary);margin:14px 0;">专注主流趋势波段，严格控制实际回撤。</p>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-            <button class="bn-btn-primary">✓ 重点跟单监控中</button>
-            <button class="bn-btn-sub" onclick="switchPage('p-futures', document.querySelector('.bn-nav-link'))">去合约K线看打点</button>
+
+          <!-- 32px Timeframe + Extracted Tool Icons -->
+          <div class="chart-tf-bar">
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button class="tf-btn">分时</button>
+              <button class="tf-btn">1m</button>
+              <button class="tf-btn active">15分钟</button>
+              <button class="tf-btn">1小时</button>
+              <button class="tf-btn">4小时</button>
+              <button class="tf-btn">1天</button>
+              <button class="tf-btn">1周</button>
+              <span style="color:var(--color-Line)">|</span>
+              <!-- Verbatim Extracted Chart Tool SVGs from binance.com -->
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M19.932 8.802a.9.9 0 011.266 1.266l-.061.069-5.647 5.646a1.4 1.4 0 01-1.874.096l-.106-.096-2.51-2.51-5.363 5.364a.9.9 0 01-1.274-1.274l5.647-5.646.106-.096a1.4 1.4 0 011.768 0l.106.096 2.51 2.51 5.363-5.364.069-.061z"/><path d="M1.6 2.5a.9.9 0 011.8 0v18.1h18.1l.092.005a.9.9 0 010 1.79l-.092.005H3A1.4 1.4 0 011.6 21V2.5z"/></svg>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M11.4 12.608v5.282l4.6 2.646 4.6-2.646v-5.282L16 9.963l-4.6 2.645zm11 5.524c0 .497-.267.954-.696 1.2l-5.01 2.883a1.392 1.392 0 01-1.387 0l-5.011-2.882a1.386 1.386 0 01-.696-1.201v-5.764c0-.497.267-.954.696-1.201l5.01-2.882a1.391 1.391 0 011.221-.081l.166.081 5.011 2.882c.43.247.696.704.696 1.201v5.764z"/></svg>
+            </div>
+            <div style="display:flex;gap:12px;">
+              <span style="color:var(--color-PrimaryText);font-weight:600;">基本版</span>
+              <span>Trading View</span>
+              <span>深度图</span>
+            </div>
+          </div>
+
+          <!-- Chart Body with Verbatim Extracted 11-Icon Left Drawing Bar -->
+          <div class="chart-body">
+            <div class="draw-bar">
+              <div class="draw-icon" title="指针"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M6.818 3.46c.088-1.14 1.458-1.696 2.316-.939l.084.08L20.32 14.024c.835.86.271 2.284-.89 2.372l-.114.004h-5.935l-4.158 4.328c-.874.909-2.41.29-2.41-.97V3.576l.004-.116zm1.795 15.306l3.59-3.736.104-.098a1.4 1.4 0 01.764-.325l.142-.007h5.156L8.613 4.56v14.205z"/></svg></div>
+              <div class="draw-icon" title="十字线"><svg width="18" height="18" viewBox="0 0 25 25" fill="currentColor"><path fill-rule="evenodd" d="M10.622 1.561a.533.533 0 00-.534.534v6.932c0 .295.24.534.534.534h3.733a.533.533 0 00.533-.534V2.095a.533.533 0 00-.533-.534h-3.733zm0 13.844a.533.533 0 00-.534.533v6.933c0 .294.24.533.534.533h3.733a.533.533 0 00.533-.533v-6.933a.533.533 0 00-.533-.533h-3.733zm12.265-5.181c.295 0 .533.238.533.533v3.733a.533.533 0 01-.533.533h-6.933a.533.533 0 01-.533-.533v-3.733c0-.295.239-.534.533-.534h6.933zm-13.332.533a.533.533 0 00-.533-.534H2.089a.533.533 0 00-.534.534v3.733c0 .294.24.533.534.533h6.933a.533.533 0 00.533-.533v-3.733z"/></svg></div>
+              <div class="draw-icon" title="趋势线"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M21 6a3 3 0 11-6 0 3 3 0 016 0zM9 18a3 3 0 11-6 0 3 3 0 016 0z"/><path d="M17.363 5.363a.9.9 0 011.274 1.274l-12 12a.9.9 0 01-1.274-1.274l12-12z"/></svg></div>
+              <div class="draw-icon" title="斐波那契"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M22.5 6a3 3 0 11-6 0 3 3 0 016 0zM7.5 18a3 3 0 11-6 0 3 3 0 016 0z"/><path d="M19 5.1h-12a.9.9 0 000 1.8h12a.9.9 0 000-1.8zM17 17.1H5a.9.9 0 000 1.8h12a.9.9 0 000-1.8zM17 11.1H7a.9.9 0 000 1.8h10a.9.9 0 000-1.8z"/></svg></div>
+              <div class="draw-icon" title="平行通道"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M6 10.5a3 3 0 110-6 3 3 0 010 6zM6 19.5a3 3 0 110-6 3 3 0 010 6zM18 10.5a3 3 0 110-6 3 3 0 010 6zM18 19.5a3 3 0 110-6 3 3 0 010 6z"/><path d="M5 15.6h12a.9.9 0 010 1.8H5a.9.9 0 010-1.8zM7 6.6h12a.9.9 0 010 1.8H7a.9.9 0 010-1.8z"/></svg></div>
+              <div class="draw-icon" title="文字标注"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M18.972 4.8a1.2 1.2 0 011.2 1.2v12a1.2 1.2 0 01-2.4 0V6a1.2 1.2 0 011.2-1.2zm-2.861 3.6h-4.2V19H8.03V8.4H3.85V5h12.26v3.4z"/></svg></div>
+              <div class="draw-icon" title="磁铁吸附"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M21.9 21.002c0 .778-.632 1.398-1.4 1.398H15a.9.9 0 010-1.8h5.1V12c0-3.22-1.048-5.335-2.514-6.653C16.102 4.012 14.085 3.4 12 3.4c-2.084 0-4.101.612-5.586 1.947C4.948 6.665 3.9 8.779 3.9 12v8.6H9a.9.9 0 010 1.8H3.5a1.4 1.4 0 01-1.4-1.399V12c0-3.64 1.202-6.276 3.11-7.992C7.102 2.308 9.586 1.6 12 1.6s4.899.708 6.79 2.408C20.697 5.724 21.9 8.36 21.9 12v9.002z"/></svg></div>
+              <div class="draw-icon" title="锁定画线"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M18.34 10.81H5.685v9.4H18.34v-9.4zm-14.454-.8a1 1 0 011-1H19.14a1 1 0 011 1v11a1 1 0 01-1 1H4.886a1 1 0 01-1-1v-11z"/></svg></div>
+            </div>
+
+            <div class="canvas-holder">
+              <canvas id="fut-kline"></canvas>
+              <div class="ohlc-overlay num">
+                <div style="color:var(--color-TertiaryText)">2026/12/03 开 <span style="color:var(--color-Buy)">96,180.0</span> 高 <span style="color:var(--color-Buy)">96,580.0</span> 低 <span style="color:var(--color-Buy)">96,120.0</span> 收 <span style="color:var(--color-Buy)">96,420.5</span> 涨跌幅 <span style="color:var(--color-Buy)">+0.25%</span></div>
+                <div style="display:flex;gap:12px;">
+                  <span style="color:#F0B90B">MA(7) 95,842.1</span>
+                  <span style="color:#EB40B5">MA(25) 94,910.4</span>
+                  <span style="color:#7358FF">MA(99) 93,620.8</span>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
-        <div class="bn-card">
-          <div style="font-weight:600;margin-bottom:14px;">带单员总览</div>
-          <div class="kv-list num">
-            <div class="kv-row"><span>资产管理规模 (AUM)</span><b>4,285,120.00 USDT</b></div>
-            <div class="kv-row"><span>带单保证金余额</span><b>1,114,303.78 USDT</b></div>
-            <div class="kv-row"><span>名义杠杆 (总持仓/本金)</span><b style="color:var(--brand)">~7.06x</b></div>
-            <div class="kv-row"><span>实际杠杆 (总持仓/动态净值)</span><b style="color:var(--buy)">~4.74x</b></div>
-            <div class="kv-row"><span>分润比例</span><span>10.00%</span></div>
-            <div class="kv-row"><span>跟单者累计盈亏</span><b style="color:var(--buy)">+578,895.30 USDT</b></div>
+        <!-- Bottom Positions Panel (Exact 32px Pill Tabs) -->
+        <div class="f-panel" style="min-height:190px;">
+          <div style="height:36px;padding:0 12px;border-bottom:1px solid var(--color-LineSubtle);display:flex;align-items:center;gap:8px;">
+            <button class="bn-pill-tab active">监控带单员持仓 (2)</button>
+            <button class="bn-pill-tab">历史成交</button>
+            <button class="bn-pill-tab">仓位历史</button>
+          </div>
+          <table class="bn-tbl num">
+            <thead><tr><th>带单员</th><th>合约</th><th>数量</th><th>开仓价格</th><th>标记价格</th><th>账户名义/实际杠杆</th><th>未实现盈亏 (回报率)</th><th>状态</th></tr></thead>
+            <tbody>
+              <tr>
+                <td><b style="cursor:pointer;color:var(--color-PrimaryYellow)" onclick="pcNav('pc-copy', document.querySelectorAll('.bn-nav-item')[1]);showLeadDetail()">鎏渊 →</b></td>
+                <td><b>BTCUSDT</b> <span style="background:var(--color-Input);padding:1px 4px;border-radius:2px;font-size:10px;">永续</span></td>
+                <td style="color:var(--color-Buy)">+14.000 BTC</td><td>93,800.0</td><td>96,418.2</td>
+                <td>~7.06x / <b style="color:var(--color-Buy)">~4.74x</b></td>
+                <td style="color:var(--color-Buy);font-weight:600;">+36,654.80 USDT (+139.5%)</td>
+                <td><span class="micro-badge" style="color:var(--color-PrimaryYellow)">隐藏穿透</span></td>
+              </tr>
+              <tr>
+                <td><b>天天上涨</b></td>
+                <td><b>ETHUSDT</b> <span style="background:var(--color-Input);padding:1px 4px;border-radius:2px;font-size:10px;">永续</span></td>
+                <td style="color:var(--color-Sell)">-120.00 ETH</td><td>2,530.0</td><td>2,482.1</td>
+                <td>3.12x / <b style="color:var(--color-Buy)">2.98x</b></td>
+                <td style="color:var(--color-Buy);font-weight:600;">+5,748.00 USDT (+37.8%)</td>
+                <td><span class="micro-badge">公开持仓</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Middle 260px Column: Top OrderBook + Bottom [最新成交 | 市场异动(币coin原生位!)] -->
+      <div class="mid-ob-col">
+        <div class="f-panel" style="padding-bottom:6px;">
+          <div style="height:34px;padding:0 12px;border-bottom:1px solid var(--color-LineSubtle);display:flex;align-items:center;justify-content:space-between;">
+            <span class="bn-pill-tab active">订单簿</span>
+            <span style="color:var(--color-TertiaryText)">···</span>
+          </div>
+          <!-- Verbatim Extracted 16x16 Depth Mode Switcher SVGs -->
+          <div style="height:30px;padding:0 12px;display:flex;align-items:center;justify-content:space-between;">
+            <div style="display:flex;gap:8px;align-items:center;">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2.667 2.667H7.333V7.334H2.667V2.667Z" fill="var(--color-Sell)"/><path d="M2.667 8.667H7.333V13.334H2.667V8.667Z" fill="var(--color-Buy)"/><path fill-rule="evenodd" clip-rule="evenodd" d="M8.667 2.667H13.333V5.334H8.667V2.667ZM8.667 6.667H13.333V9.334H8.667V6.667ZM13.333 10.667H8.667V13.334H13.333V10.667Z" fill="var(--color-IconNormal)"/></svg>
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2.667 2.667H7.333V13.334H2.667V2.667Z" fill="var(--color-Buy)"/><path fill-rule="evenodd" clip-rule="evenodd" d="M8.667 2.667H13.333V5.334H8.667V2.667ZM8.667 6.667H13.333V9.334H8.667V6.667ZM13.333 10.667H8.667V13.334H13.333V10.667Z" fill="var(--color-IconNormal)"/></svg>
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2.667 2.667H7.333V13.334H2.667V2.667Z" fill="var(--color-Sell)"/><path fill-rule="evenodd" clip-rule="evenodd" d="M8.667 2.667H13.333V5.334H8.667V2.667ZM8.667 6.667H13.333V9.334H8.667V6.667ZM13.333 10.667H8.667V13.334H13.333V10.667Z" fill="var(--color-IconNormal)"/></svg>
+            </div>
+            <span class="num" style="color:var(--color-PrimaryText);font-weight:500;">0.1 ▾</span>
+          </div>
+          <div class="ob-row" style="color:var(--color-TertiaryText);font-size:11px;">
+            <span>价格 (USDT)</span><span style="text-align:right">数量 (BTC)</span><span style="text-align:right">合计 (BTC)</span>
+          </div>
+          <div id="pc-asks" class="num"></div>
+          <div style="height:36px;padding:0 12px;display:flex;align-items:center;gap:8px;" class="num">
+            <span style="font-size:18px;font-weight:700;color:var(--color-Buy)">96,420.5 ↑</span>
+            <span style="color:var(--color-TertiaryText)">96,418.2</span>
+          </div>
+          <div id="pc-bids" class="num"></div>
+        </div>
+
+        <!-- Bottom Middle Box: Official Binance literally has [最新成交 | 市场异动] right here! -->
+        <div class="f-panel" style="flex:1;">
+          <div style="height:34px;padding:0 12px;border-bottom:1px solid var(--color-LineSubtle);display:flex;align-items:center;gap:6px;">
+            <button class="bn-pill-tab" onclick="toggleMidTab('trades', this)">最新成交</button>
+            <button class="bn-pill-tab active" onclick="toggleMidTab('anomaly', this)">市场异动</button>
+          </div>
+          <div id="mid-anomaly" class="num" style="padding:6px 12px;display:flex;flex-direction:column;gap:7px;">
+            <div style="display:flex;justify-content:space-between;"><span><b>ETHUSDT</b> <span style="color:var(--color-Sell)">高台跳水</span></span><span style="color:var(--color-Sell)">-2.84% 📞</span></div>
+            <div style="display:flex;justify-content:space-between;"><span><b>BTCUSDT</b> <span style="color:var(--color-Buy)">大笔吃单</span></span><span style="color:var(--color-Buy)">$659万</span></div>
+            <div style="display:flex;justify-content:space-between;"><span><b>BTCUSDT</b> <span style="color:var(--color-Sell)">多单强平</span></span><span style="color:var(--color-Sell)">$248万</span></div>
+            <div style="display:flex;justify-content:space-between;"><span><b>SOLUSDT</b> <span style="color:var(--color-Buy)">5m急涨</span></span><span style="color:var(--color-Buy)">+4.65%</span></div>
+            <div style="display:flex;justify-content:space-between;"><span><b>SUIUSDT</b> <span style="color:var(--color-PrimaryYellow)">OI 突增</span></span><span style="color:var(--color-PrimaryYellow)">+18.6%</span></div>
+          </div>
+          <div id="mid-trades" class="num" style="display:none;padding:6px 12px;flex-direction:column;gap:4px;">
+            <div style="display:flex;justify-content:space-between;"><span style="color:var(--color-Buy)">96,420.5</span><span>0.420</span><span style="color:var(--color-TertiaryText)">10:34:12</span></div>
+            <div style="display:flex;justify-content:space-between;"><span style="color:var(--color-Sell)">96,420.1</span><span>1.105</span><span style="color:var(--color-TertiaryText)">10:34:11</span></div>
+            <div style="display:flex;justify-content:space-between;"><span style="color:var(--color-Buy)">96,420.5</span><span>2.840</span><span style="color:var(--color-TertiaryText)">10:34:09</span></div>
           </div>
         </div>
       </div>
 
-      <!-- 右栏：项目表现 + 收益率曲线 -->
-      <div style="display:flex;flex-direction:column;gap:16px;">
-        <div class="bn-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
-            <span style="font-weight:600;">项目表现</span>
-            <select class="bn-select" style="padding:3px 8px;font-size:12px;"><option>30 天</option><option>7 天</option><option>90 天</option></select>
-          </div>
-          <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:16px;" class="num">
-            <div><div style="font-size:12px;color:var(--text-secondary)">收益率 (ROI)</div><div style="font-size:22px;font-weight:700;color:var(--buy);margin-top:4px;">+148.62%</div></div>
-            <div><div style="font-size:12px;color:var(--text-secondary)">盈亏 (USDT)</div><div style="font-size:22px;font-weight:700;color:var(--buy);margin-top:4px;">+542,890.12</div></div>
-            <div><div style="font-size:12px;color:var(--text-secondary)">最大回撤</div><div style="font-size:18px;font-weight:600;margin-top:6px;">8.45%</div></div>
-            <div><div style="font-size:12px;color:var(--text-secondary)">胜率 / 夏普比率</div><div style="font-size:18px;font-weight:600;margin-top:6px;">76.42% / 3.21</div></div>
+      <!-- Right 284px Column: Exact 24px Pills + 40px #29313D Inputs + 5-Diamond Slider -->
+      <div class="f-panel" style="padding:12px 14px;display:flex;flex-direction:column;gap:12px;">
+        <div style="display:flex;gap:6px;align-items:center;">
+          <button class="bn-tiny-btn" style="width:70px;">全仓</button>
+          <button class="bn-tiny-btn num" style="width:70px;">10x</button>
+          <button class="bn-tiny-btn" style="width:36px;">双</button>
+          <span style="margin-left:auto;color:var(--color-TertiaryText)">···</span>
+        </div>
+
+        <div style="display:flex;gap:16px;border-bottom:1px solid var(--color-LineSubtle);height:34px;align-items:center;font-size:13px;">
+          <span style="color:var(--color-PrimaryText);font-weight:600;border-bottom:2px solid var(--color-BtnBg);height:100%;display:flex;align-items:center;">比例算仓</span>
+          <span style="color:var(--color-TertiaryText);">跟单监控 (4)</span>
+        </div>
+
+        <div>
+          <div style="color:var(--color-TertiaryText);margin-bottom:4px;">对标监控带单员</div>
+          <div class="bn-field">
+            <span style="color:var(--color-PrimaryText);font-weight:600;">鎏渊 (隐藏穿透 · 实际 4.74x)</span>
+            <span style="color:var(--color-PrimaryYellow)">切换</span>
           </div>
         </div>
 
-        <div class="bn-card" style="flex:1;display:flex;flex-direction:column;justify-content:space-between;">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span style="font-weight:600;">收益率曲线</span>
-            <span class="bn-tag">ROI</span>
+        <div>
+          <div style="color:var(--color-TertiaryText);margin-bottom:4px;">我的参考本金</div>
+          <div class="bn-field num">
+            <input id="pc-cap" value="10,000" oninput="calcSizer()" />
+            <span style="color:var(--color-PrimaryText);font-weight:500;">USDT</span>
           </div>
-          <svg viewBox="0 0 600 135" style="width:100%;height:135px;margin-top:10px;">
-            <defs>
-              <linearGradient id="roiGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stop-color="#0ECB81" stop-opacity="0.28"/>
-                <stop offset="100%" stop-color="#0ECB81" stop-opacity="0.0"/>
-              </linearGradient>
-            </defs>
-            <path d="M0,120 L60,112 L120,116 L180,90 L240,94 L300,68 L360,72 L420,44 L480,36 L540,22 L600,12 L600,135 L0,135 Z" fill="url(#roiGrad)"/>
-            <path d="M0,120 L60,112 L120,116 L180,90 L240,94 L300,68 L360,72 L420,44 L480,36 L540,22 L600,12" fill="none" stroke="#0ECB81" stroke-width="2.2"/>
+        </div>
+
+        <!-- Authentic 5-Stop Binance Diamond Slider (0/25/50/75/100% Ratio) -->
+        <div>
+          <div style="display:flex;justify-content:space-between;color:var(--color-TertiaryText);margin-bottom:2px;">
+            <span>跟单仓位比例</span><span id="ratio-txt" class="num" style="color:var(--color-PrimaryText)">50% (0.5倍)</span>
+          </div>
+          <div class="diamond-slider">
+            <div class="d-stop active" onclick="setRatio(0.25)"></div>
+            <div class="d-stop active" onclick="setRatio(0.5)"></div>
+            <div class="d-stop" onclick="setRatio(0.75)"></div>
+            <div class="d-stop" onclick="setRatio(1.0)"></div>
+            <div class="d-stop" onclick="setRatio(1.25)"></div>
+          </div>
+        </div>
+
+        <div style="background:var(--color-CardBg);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:8px;" class="num">
+          <div style="display:flex;justify-content:space-between;"><span style="color:var(--color-TertiaryText)">对方名义 / 实际杠杆</span><span>~7.06x / <b style="color:var(--color-Buy)">~4.74x</b></span></div>
+          <div style="display:flex;justify-content:space-between;"><span style="color:var(--color-TertiaryText)">建议我的开仓数量</span><b style="color:var(--color-BtnBg);font-size:14px;" id="res-btc">0.245 BTC</b></div>
+          <div style="display:flex;justify-content:space-between;"><span style="color:var(--color-TertiaryText)">折合名义价值</span><span id="res-notional">23,700.00 USDT</span></div>
+          <div style="display:flex;justify-content:space-between;"><span style="color:var(--color-TertiaryText)">距他均价 (93,800)</span><span style="color:var(--color-Sell)">+2.79%</span></div>
+        </div>
+
+        <button class="bn-btn-yellow" style="width:100%;height:36px;" onclick="pcNav('pc-copy', document.querySelectorAll('.bn-nav-item')[1]);showLeadDetail()">查看鎏渊完整主页与时间线</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. PC 跟单交易页 (严格对照实测 4列 288x298 rounded-16px 卡片 + 384/792 详情页) -->
+  <section id="pc-copy" class="pc-page">
+    <!-- 2A: 4-Column Lobby -->
+    <div id="ct-lobby-view" class="ct-container">
+      <div style="font-size:28px;font-weight:700;line-height:36px;">合约跟单交易</div>
+      <div style="color:var(--color-SecondaryText);font-size:14px;margin-top:6px;">关注顶级交易员 · 隐藏持仓自动通过公开成交与历史仓位回放穿透</div>
+
+      <div class="bn-line-tabs" style="padding:0;margin-top:20px;">
+        <button class="bn-line-tab active">推荐</button>
+        <button class="bn-line-tab">全部项目</button>
+        <button class="bn-line-tab">我的监控 (4)</button>
+      </div>
+
+      <div class="ct-filter-row">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <select class="ct-select"><option>30天</option><option>7天</option><option>90天</option></select>
+          <select class="ct-select"><option>盈亏</option><option>收益率</option><option>最大回撤</option><option>AUM</option></select>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" checked style="accent-color:#FCD535"/> 智能筛选</label>
+          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" style="accent-color:#FCD535"/> 仅看隐藏可穿透</label>
+        </div>
+        <div class="bn-field" style="width:240px;background:var(--color-BasicBg);border-color:var(--color-Line);">
+          <input style="text-align:left;font-size:13px;" placeholder="搜索交易者姓名或粘贴 Portfolio ID" />
+        </div>
+      </div>
+
+      <div class="ct-cards-grid num" id="ct-cards"></div>
+    </div>
+
+    <!-- 2B: 1:1 鎏渊详情页 (严格对照实测截图 step_32_shot_1 & shot_2) -->
+    <div id="ct-detail-view" class="ct-container" style="display:none;">
+      <div style="color:var(--color-SecondaryText);cursor:pointer;font-size:14px;margin-bottom:16px;" onclick="hideLeadDetail()">← 项目的列表</div>
+
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:18px;">
+        <span style="font-size:16px;font-weight:700;">合约跟单</span>
+        <span style="color:var(--color-Line)">|</span>
+        <span class="bn-pill-tab active">公域</span>
+        <span class="bn-pill-tab">私域</span>
+      </div>
+
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;">
+        <div style="display:flex;gap:16px;align-items:center;">
+          <div style="width:64px;height:64px;border-radius:50%;background:#29313D;display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:700;color:var(--color-BtnBg);border:2px solid #D89F00;">鎏</div>
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span style="font-size:22px;font-weight:700;">鎏渊</span>
+              <span class="micro-badge" style="color:var(--color-BtnBg)">🏆 全场最佳</span>
+              <span class="micro-badge">TradFi</span>
+            </div>
+            <div style="display:flex;gap:18px;margin-top:10px;color:var(--color-TertiaryText);" class="num">
+              <span>交易天数 <b style="color:var(--color-PrimaryText)">161</b></span>
+              <span>跟单人数 <b style="color:var(--color-Sell)">600/600</b></span>
+              <span>总跟单人数 <b style="color:var(--color-PrimaryText)">2,713</b></span>
+              <span>历史关闭项目 <b style="color:var(--color-PrimaryText)">6</b></span>
+            </div>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;width:160px;">
+          <button class="bn-btn-yellow" style="width:100%">重点监控中 (0.5s)</button>
+          <button class="bn-btn-gray" style="width:100%" onclick="pcNav('pc-futures', document.querySelector('.bn-nav-item'))">在合约K线叠图查看</button>
+        </div>
+      </div>
+
+      <!-- Exact 384px + 792px Two-Row Grid -->
+      <div class="ld-grid num">
+        <!-- Top-Left: 项目表现 -->
+        <div class="ld-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;">
+            <span style="font-size:18px;font-weight:700;">项目表现</span>
+            <span style="font-size:13px;font-weight:600;">30 天 ▾</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;margin-bottom:20px;">
+            <div><div class="dashed-lbl">收益率</div><div style="font-size:20px;font-weight:700;color:var(--color-Buy);margin-top:4px;">+105.44%</div></div>
+            <div style="text-align:right;"><div class="dashed-lbl" style="margin-left:auto;">盈亏</div><div style="font-size:20px;font-weight:700;color:var(--color-Buy);margin-top:4px;">+1,083,097.48</div></div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:14px;font-size:13px;">
+            <div style="display:flex;justify-content:space-between;"><span class="dashed-lbl">跟单者盈亏</span><b style="color:var(--color-Buy)">+770,094.94 USDT</b></div>
+            <div style="display:flex;justify-content:space-between;"><span class="dashed-lbl">夏普比率</span><b>2.43</b></div>
+            <div style="display:flex;justify-content:space-between;"><span class="dashed-lbl">最大回撤</span><b>47.52%</b></div>
+            <div style="display:flex;justify-content:space-between;"><span class="dashed-lbl">胜率</span><b>78.18%</b></div>
+            <div style="display:flex;justify-content:space-between;"><span class="dashed-lbl">获胜仓位</span><b>9</b></div>
+            <div style="display:flex;justify-content:space-between;"><span class="dashed-lbl">总仓位数量</span><b>11</b></div>
+          </div>
+        </div>
+
+        <!-- Top-Right: Dual-Zone Red/Green ROI Chart -->
+        <div class="ld-card" style="display:flex;flex-direction:column;justify-content:space-between;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <div style="display:flex;gap:8px;">
+              <button class="bn-pill-tab active" style="height:32px;padding:0 14px;font-size:13px;">收益率</button>
+              <button class="bn-pill-tab" style="height:32px;padding:0 14px;font-size:13px;">盈亏</button>
+            </div>
+            <span style="font-size:13px;font-weight:600;">30 天 ▾</span>
+          </div>
+          <svg viewBox="0 0 720 220" style="width:100%;height:220px;margin-top:12px;">
+            <line x1="45" y1="30" x2="700" y2="30" stroke="#29313D" stroke-width="1"/>
+            <line x1="45" y1="80" x2="700" y2="80" stroke="#29313D" stroke-width="1"/>
+            <line x1="45" y1="130" x2="700" y2="130" stroke="#434C5A" stroke-dasharray="3,3" stroke-width="1"/>
+            <line x1="45" y1="180" x2="700" y2="180" stroke="#29313D" stroke-width="1"/>
+            <text x="5" y="34" fill="#707A8A" font-size="11">100%</text>
+            <text x="10" y="84" fill="#707A8A" font-size="11">50%</text>
+            <text x="16" y="134" fill="#707A8A" font-size="11">0%</text>
+            <text x="6" y="184" fill="#707A8A" font-size="11">-50%</text>
+            <path d="M45,175 Q110,190 175,155 L230,130" fill="none" stroke="#F6465D" stroke-width="2.2"/>
+            <path d="M230,130 Q280,105 330,122 T450,95 T580,68 L695,22" fill="none" stroke="#2EBD85" stroke-width="2.2"/>
           </svg>
         </div>
-      </div>
-    </div>
 
-    <!-- 底部：币安原版标签栏 + 新增「操作时间线」Tab -->
-    <div class="bn-card" style="padding:0;margin-top:16px;overflow:hidden;">
-      <div class="bn-tabs">
-        <button class="bn-tab active" onclick="detailSub('dt-pos', this)">仓位 (2)</button>
-        <button class="bn-tab" onclick="detailSub('dt-tl', this)">操作时间线</button>
-        <button class="bn-tab" onclick="detailSub('dt-pos', this)">仓位历史记录</button>
-        <button class="bn-tab" onclick="detailSub('dt-pos', this)">最新操作记录</button>
-        <button class="bn-tab" onclick="detailSub('dt-pos', this)">转账记录</button>
-        <button class="bn-tab" onclick="detailSub('dt-pos', this)">跟单者</button>
-      </div>
-
-      <div id="dt-pos">
-        <div style="padding:10px 16px;background:var(--brand-bg);color:var(--brand);font-size:12px;border-bottom:1px solid var(--line);">
-          带单员已隐藏仓位 · 下表由公开成交记录与已平仓历史自动回放校准生成（更新于 0.4 秒前）
+        <!-- Bottom-Left: 带单员总览 (原位无缝加上名义杠杆 & 实际杠杆!) -->
+        <div class="ld-card">
+          <div style="font-size:18px;font-weight:700;margin-bottom:20px;">带单员总览</div>
+          <div style="display:flex;flex-direction:column;gap:14px;font-size:13px;">
+            <div style="display:flex;justify-content:space-between;"><span class="dashed-lbl">资产管理规模</span><b>2,460,203.42 USDT</b></div>
+            <div style="display:flex;justify-content:space-between;"><span class="dashed-lbl">跟单者总资产</span><b>1,248,823.15 USDT</b></div>
+            <div style="display:flex;justify-content:space-between;"><span class="dashed-lbl">带单保证金余额</span><b>1,211,380.27 USDT</b></div>
+            <div style="display:flex;justify-content:space-between;"><span class="dashed-lbl">名义杠杆 (穿透推算)</span><b style="color:var(--color-PrimaryYellow)">~7.06x</b></div>
+            <div style="display:flex;justify-content:space-between;"><span class="dashed-lbl">实际杠杆 (穿透推算)</span><b style="color:var(--color-Buy)">~4.74x</b></div>
+            <div style="display:flex;justify-content:space-between;"><span class="dashed-lbl">分润比例</span><b>15.00%</b></div>
+            <div style="display:flex;justify-content:space-between;"><span class="dashed-lbl">最小跟单金额</span><b>200/200 USDT</b></div>
+          </div>
         </div>
-        <table class="bn-table num">
-          <thead>
-            <tr><th>合约</th><th>方向</th><th>杠杆</th><th>数量</th><th>开仓价格</th><th>标记价格</th><th>保证金</th><th>未实现盈亏 (回报率)</th></tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><b>BTCUSDT</b> 永续</td><td><span class="bn-tag bn-tag-buy">做多</span></td><td>~50x</td>
-              <td style="color:var(--buy)">14.000 BTC</td><td>93,800.0</td><td>96,420.5</td><td>26,264.00 USDT</td>
-              <td style="color:var(--buy);font-weight:600;">+36,687.00 USDT (+139.68%)</td>
-            </tr>
-            <tr>
-              <td><b>ETHUSDT</b> 永续</td><td><span class="bn-tag bn-tag-sell">做空</span></td><td>~25x</td>
-              <td style="color:var(--sell)">-180.00 ETH</td><td>2,542.1</td><td>2,482.0</td><td>18,303.12 USDT</td>
-              <td style="color:var(--buy);font-weight:600;">+10,818.00 USDT (+59.10%)</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
 
-      <!-- 币安原生风格的纵向操作时间线 -->
-      <div id="dt-tl" class="bn-timeline" style="display:none;">
-        <div class="tl-row">
-          <div class="tl-time num">2026-12-03 14:30:12</div>
-          <div class="tl-rail"><div class="tl-dot" style="background:var(--buy)"></div><div class="tl-bar"></div></div>
-          <div class="tl-body num">
-            <div>
-              <span class="bn-tag bn-tag-buy">减多止盈 (合并4笔成交)</span> <b style="margin-left:6px;">BTCUSDT 永续</b>
-              <div style="color:var(--text-secondary);font-size:12px;margin-top:4px;">卖出 6.000 BTC · 成交均价 96,350.0 · 剩余持仓 14.000 BTC</div>
-            </div>
-            <div style="text-align:right;">
-              <div style="color:var(--buy);font-weight:600;">已实现盈亏 +15,300.00 USDT</div>
-              <div style="font-size:12px;color:var(--text-secondary)">实际杠杆 5.82x → 4.74x</div>
+        <!-- Bottom-Right: 资产偏好 Donut (1:1 对照 step_32_shot_2) -->
+        <div class="ld-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;">
+            <span style="font-size:18px;font-weight:700;">资产偏好</span>
+            <span style="font-size:13px;font-weight:600;">30 天 ▾</span>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-around;">
+            <svg width="160" height="160" viewBox="0 0 42 42">
+              <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="#1E80FF" stroke-width="6" stroke-dasharray="38 62" stroke-dashoffset="25"/>
+              <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="#FCD535" stroke-width="6" stroke-dasharray="26 74" stroke-dashoffset="-13"/>
+              <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="#2EBD85" stroke-width="6" stroke-dasharray="20 80" stroke-dashoffset="-39"/>
+              <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="#F6465D" stroke-width="6" stroke-dasharray="16 84" stroke-dashoffset="-59"/>
+            </svg>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px 28px;font-size:12px;">
+              <div><div style="width:12px;height:3px;background:#1E80FF;margin-bottom:4px;"></div><b>BTC 38.00%</b></div>
+              <div><div style="width:12px;height:3px;background:#FCD535;margin-bottom:4px;"></div><b>ETH 26.00%</b></div>
+              <div><div style="width:12px;height:3px;background:#2EBD85;margin-bottom:4px;"></div><b>SOL 20.00%</b></div>
+              <div><div style="width:12px;height:3px;background:#F6465D;margin-bottom:4px;"></div><b>其他 16.00%</b></div>
             </div>
           </div>
         </div>
-        <div class="tl-row">
-          <div class="tl-time num">2026-12-03 11:05:19</div>
-          <div class="tl-rail"><div class="tl-dot"></div><div class="tl-bar"></div></div>
-          <div class="tl-body num">
-            <div>
-              <span class="bn-tag bn-tag-brand">回调加多 (合并9笔成交)</span> <b style="margin-left:6px;">BTCUSDT 永续</b>
-              <div style="color:var(--text-secondary);font-size:12px;margin-top:4px;">买入 12.000 BTC · 成交均价 93,586.6 · 持仓均价 94,120.0 → 93,800.0</div>
-            </div>
-            <div style="text-align:right;">
-              <div>持仓 8.000 → 20.000 BTC</div>
-              <div style="font-size:12px;color:var(--text-secondary)">实际杠杆 2.30x → 5.82x</div>
-            </div>
-          </div>
+      </div>
+
+      <!-- Bottom 40px Tabs: Replaces Official Blind "带单员已隐藏仓位" with Penetrated Table + 操作时间线 -->
+      <div style="margin-top:24px;background:var(--color-BasicBg);border:1px solid var(--color-Line);border-radius:16px;overflow:hidden;">
+        <div class="bn-line-tabs">
+          <button class="bn-line-tab active" onclick="ldSub('ld-pos', this)">仓位 (2 · 隐藏已穿透)</button>
+          <button class="bn-line-tab" onclick="ldSub('ld-tl', this)">操作时间线</button>
+          <button class="bn-line-tab" onclick="ldSub('ld-pos', this)">仓位历史记录</button>
+          <button class="bn-line-tab" onclick="ldSub('ld-pos', this)">最新操作记录</button>
+          <button class="bn-line-tab" onclick="ldSub('ld-pos', this)">转账记录</button>
+          <button class="bn-line-tab" onclick="ldSub('ld-pos', this)">跟单者</button>
         </div>
-        <div class="tl-row">
-          <div class="tl-time num">2026-12-03 10:12:04</div>
-          <div class="tl-rail"><div class="tl-dot"></div><div class="tl-bar" style="background:transparent"></div></div>
-          <div class="tl-body num" style="margin-bottom:0;">
-            <div>
-              <span class="bn-tag bn-tag-buy">首次开多 (合并5笔成交)</span> <b style="margin-left:6px;">BTCUSDT 永续</b>
-              <div style="color:var(--text-secondary);font-size:12px;margin-top:4px;">买入 8.000 BTC · 开仓均价 94,120.0 · 推算面板 ~50x</div>
+
+        <div id="ld-pos">
+          <table class="bn-tbl num">
+            <thead><tr><th>合约</th><th>方向</th><th>推算面板杠杆</th><th>数量</th><th>开仓均价</th><th>标记价格</th><th>未实现盈亏 (ROE)</th></tr></thead>
+            <tbody>
+              <tr><td><b>BTCUSDT</b> 永续</td><td style="color:var(--color-Buy)">做多</td><td>~50x</td><td style="color:var(--color-Buy)">+14.000 BTC</td><td>93,800.0</td><td>96,420.5</td><td style="color:var(--color-Buy);font-weight:600;">+36,687.00 USDT (+139.6%)</td></tr>
+              <tr><td><b>ETHUSDT</b> 永续</td><td style="color:var(--color-Sell)">做空</td><td>~25x</td><td style="color:var(--color-Sell)">-180.00 ETH</td><td>2,542.1</td><td>2,482.0</td><td style="color:var(--color-Buy);font-weight:600;">+10,818.00 USDT (+59.1%)</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div id="ld-tl" style="display:none;padding:20px 24px;" class="num">
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <div style="background:var(--color-CardBg);border:1px solid var(--color-Line);border-radius:10px;padding:14px 18px;display:flex;justify-content:space-between;align-items:center;">
+              <div><span class="micro-badge" style="color:var(--color-Buy)">减多止盈 (合并4笔成交)</span> <b style="margin-left:8px;font-size:14px;">BTCUSDT 永续</b><div style="color:var(--color-SecondaryText);margin-top:4px;">今天 14:30:12 · 卖出 6.000 BTC @ 96,350.0 · 剩余 14.000 BTC</div></div>
+              <div style="text-align:right;"><b style="color:var(--color-Buy);font-size:14px;">已锁盈亏 +15,300.00 USDT</b><div style="color:var(--color-TertiaryText)">实际杠杆 5.82x → 4.74x</div></div>
             </div>
-            <div style="text-align:right;">
-              <div>名义价值 752,960.00 USDT</div>
-              <div style="font-size:12px;color:var(--text-secondary)">实际杠杆 0.00x → 2.30x</div>
+            <div style="background:var(--color-CardBg);border:1px solid var(--color-Line);border-radius:10px;padding:14px 18px;display:flex;justify-content:space-between;align-items:center;">
+              <div><span class="micro-badge" style="color:var(--color-PrimaryYellow)">回调加多 (合并9笔拆单)</span> <b style="margin-left:8px;font-size:14px;">BTCUSDT 永续</b><div style="color:var(--color-SecondaryText);margin-top:4px;">今天 11:05:19 · 买入 12.000 BTC @ 93,586.6 · 均价拉低至 93,800.0</div></div>
+              <div style="text-align:right;"><b>仓位 8.0 → 20.0 BTC</b><div style="color:var(--color-TertiaryText)">实际杠杆 2.30x → 5.82x</div></div>
+            </div>
+            <div style="background:var(--color-CardBg);border:1px solid var(--color-Line);border-radius:10px;padding:14px 18px;display:flex;justify-content:space-between;align-items:center;">
+              <div><span class="micro-badge" style="color:var(--color-Buy)">首次建多 (合并5笔成交)</span> <b style="margin-left:8px;font-size:14px;">BTCUSDT 永续</b><div style="color:var(--color-SecondaryText);margin-top:4px;">今天 10:12:04 · 买入 8.000 BTC @ 94,120.0</div></div>
+              <div style="text-align:right;"><b>底仓 $752,960</b><div style="color:var(--color-TertiaryText)">实际杠杆 0.00x → 2.30x</div></div>
             </div>
           </div>
         </div>
       </div>
     </div>
-  </div>
-</main>
+  </section>
 
-<!-- ==================== 3. 我的监控 ==================== -->
-<main id="p-watch" class="page">
-  <div class="bn-container">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
-      <h2 style="font-size:20px;font-weight:700;">我的监控列表</h2>
-      <button class="bn-btn-primary" onclick="switchPage('p-copy', document.querySelectorAll('.bn-nav-link')[1])">+ 去跟单大厅添加</button>
-    </div>
-    <div class="bn-card" style="padding:0;overflow:hidden;">
-      <table class="bn-table num">
-        <thead>
-          <tr><th>带单员</th><th>持仓状态</th><th>保证金余额</th><th>名义杠杆</th><th>实际动态杠杆</th><th>当前持仓数</th><th>轮询档位 & 通知</th><th>操作</th></tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><b style="cursor:pointer;text-decoration:underline;" onclick="switchPage('p-copy', document.querySelectorAll('.bn-nav-link')[1]);openTraderDetail()">鎏渊</b></td>
-            <td><span class="bn-tag bn-tag-brand">隐藏穿透</span></td>
-            <td>1,114,303.78 U</td><td>~7.06x</td><td style="color:var(--buy);font-weight:600;">~4.74x</td><td>2 个仓位</td>
-            <td><span class="bn-tag bn-tag-buy">重点跟单 (0.5s) · 弹窗+飞书+微信</span></td>
-            <td><button class="bn-btn-outline" onclick="switchPage('p-copy', document.querySelectorAll('.bn-nav-link')[1]);openTraderDetail()">详情 / 时间线</button></td>
-          </tr>
-          <tr>
-            <td><b>风雪哥</b></td>
-            <td><span class="bn-tag">公开持仓</span></td>
-            <td>459,329.00 U</td><td>6.13x</td><td style="color:var(--sell);font-weight:600;">8.88x (浮亏放大)</td><td>3 个仓位</td>
-            <td><span class="bn-tag">仅观察 (60s) · 静默记录</span></td>
-            <td><button class="bn-btn-outline">设为重点跟单</button></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-  </div>
-</main>
-
-<!-- ==================== 4. 合约数据与异动 (币安官方「合约数据」UI 承载币coin短线精灵+电话预警+CoinGlass) ==================== -->
-<main id="p-data" class="page">
-  <div class="bn-container">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
-      <div>
-        <h2 style="font-size:20px;font-weight:700;">合约数据与实时异动</h2>
-        <p style="font-size:12px;color:var(--text-secondary);margin-top:2px;">币安原生合约数据视觉 · 内置短线精灵实时异动、衍生品筹码指标与国内语音电话直呼预警</p>
-      </div>
-      <button class="bn-btn-primary" onclick="switchPage('p-settings', null)">配置飞书 / 微信 / 语音电话规则</button>
-    </div>
-
-    <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px;" class="num">
-      <div class="bn-card" style="padding:16px;"><div style="font-size:12px;color:var(--text-secondary)">24h 爆仓总额 (多单 74%)</div><div style="font-size:20px;font-weight:700;color:var(--sell);margin-top:6px;">$342,180,000</div></div>
-      <div class="bn-card" style="padding:16px;"><div style="font-size:12px;color:var(--text-secondary)">BTC 大户持仓多空比</div><div style="font-size:20px;font-weight:700;color:var(--buy);margin-top:6px;">1.68</div></div>
-      <div class="bn-card" style="padding:16px;"><div style="font-size:12px;color:var(--text-secondary)">15m 持仓量(OI)最大突增</div><div style="font-size:20px;font-weight:700;color:var(--brand);margin-top:6px;">SUIUSDT +18.6%</div></div>
-      <div class="bn-card" style="padding:16px;"><div style="font-size:12px;color:var(--text-secondary)">极端资金费率预警</div><div style="font-size:20px;font-weight:700;color:var(--sell);margin-top:6px;">TRUMP -0.425%</div></div>
-    </div>
-
-    <div style="display:grid;grid-template-columns:1.25fr 1fr;gap:16px;">
-      <div class="bn-card" style="padding:0;overflow:hidden;">
-        <div style="padding:14px 16px;border-bottom:1px solid var(--line);font-weight:600;display:flex;justify-content:space-between;">
-          <span>短线精灵 · 实时盘面异动</span>
-          <span class="bn-tag">WebSocket 实时流</span>
-        </div>
-        <table class="bn-table num">
-          <thead><tr><th>时间</th><th>合约</th><th>异动类型</th><th>详情数值</th><th>触发动作</th></tr></thead>
-          <tbody>
-            <tr><td>09:18:04</td><td><b>ETHUSDT</b></td><td><span class="bn-tag bn-tag-sell">5m 高台跳水</span></td><td style="color:var(--sell)">-2.84% (跌破 2,500)</td><td style="color:var(--brand)">已拨打语音电话</td></tr>
-            <tr><td>09:16:51</td><td><b>BTCUSDT</b></td><td><span class="bn-tag bn-tag-sell">大额连环爆仓</span></td><td>1m 多单强平 $1,420万</td><td>飞书 + 微信推送</td></tr>
-            <tr><td>09:14:22</td><td><b>BTCUSDT</b></td><td><span class="bn-tag bn-tag-buy">大笔主动买入</span></td><td style="color:var(--buy)">68.4 BTC ($659万)</td><td>置顶弹窗播报</td></tr>
-            <tr><td>09:11:09</td><td><b>SOLUSDT</b></td><td><span class="bn-tag bn-tag-buy">急速拉升 + 放量</span></td><td style="color:var(--buy)">+4.65% (量比 5.2x)</td><td>飞书 + 微信推送</td></tr>
-          </tbody>
-        </table>
+  <!-- 3. PC 数据与异动页 (实测 CoinGlass 4+4 指标矩阵 + 全球资产表 + 币coin短线精灵电话预警，统一币安皮肤) -->
+  <section id="pc-data" class="pc-page">
+    <div class="ct-container">
+      <!-- CoinGlass Top 4 Cards in Pure Binance Dark Skin -->
+      <div class="cg-top4 num">
+        <div class="cg-card"><div style="color:var(--color-TertiaryText)">全网合约持仓 (OI)</div><div style="font-size:20px;font-weight:700;margin-top:4px;">$1,039.40亿 <span style="font-size:13px;color:var(--color-Buy)">+4.25%</span></div></div>
+        <div class="cg-card"><div style="color:var(--color-TertiaryText)">24小时爆仓数据</div><div style="font-size:20px;font-weight:700;color:var(--color-Sell);margin-top:4px;">$3.42亿 <span style="font-size:12px;color:var(--color-SecondaryText)">(多单占74%)</span></div></div>
+        <div class="cg-card"><div style="color:var(--color-TertiaryText)">全市场 RSI 平均线</div><div style="font-size:20px;font-weight:700;margin-top:4px;">54.20 <span class="micro-badge">中性偏强</span></div></div>
+        <div class="cg-card"><div style="color:var(--color-TertiaryText)">语音电话直呼状态</div><div style="font-size:16px;font-weight:700;color:var(--color-BtnBg);margin-top:6px;">📞 已就绪 (冷却5m)</div></div>
       </div>
 
-      <div class="bn-card" style="padding:0;overflow:hidden;">
-        <div style="padding:14px 16px;border-bottom:1px solid var(--line);font-weight:600;display:flex;justify-content:space-between;">
-          <span>已启用电话与到价预警</span>
-          <span class="bn-tag bn-tag-brand">冷却锁: 5分钟</span>
+      <!-- CoinGlass Second Row (持仓涨幅榜 5m/30m/4h + 大户多空比 + 币coin短线精灵实时流) -->
+      <div style="display:grid;grid-template-columns:1fr 1fr 1.3fr;gap:12px;margin-bottom:14px;" class="num">
+        <div class="cg-card">
+          <div style="display:flex;justify-content:space-between;margin-bottom:10px;"><b>持仓(OI)异动榜</b><span class="micro-badge">15m</span></div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <div style="display:flex;justify-content:space-between;"><span>1. <b>SUIUSDT</b></span><span>$6.85亿</span><span style="color:var(--color-Buy)">+18.61%</span></div>
+            <div style="display:flex;justify-content:space-between;"><span>2. <b>DOGEUSDT</b></span><span>$14.20亿</span><span style="color:var(--color-Buy)">+12.40%</span></div>
+            <div style="display:flex;justify-content:space-between;"><span>3. <b>SOLUSDT</b></span><span>$32.10亿</span><span style="color:var(--color-Buy)">+8.15%</span></div>
+          </div>
         </div>
-        <table class="bn-table num">
-          <thead><tr><th>监控标的</th><th>触发条件</th><th>通知方式</th><th>频率</th></tr></thead>
+        <div class="cg-card">
+          <div style="display:flex;justify-content:space-between;margin-bottom:10px;"><b>大账户持仓多空比</b><span class="micro-badge">Binance</span></div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <div style="display:flex;justify-content:space-between;"><span><b>BTCUSDT</b> 大户持仓比</span><span style="color:var(--color-Buy)">1.68 (多62.7%)</span></div>
+            <div style="display:flex;justify-content:space-between;"><span><b>ETHUSDT</b> 大户持仓比</span><span style="color:var(--color-Sell)">0.89 (空52.9%)</span></div>
+            <div style="display:flex;justify-content:space-between;"><span><b>SOLUSDT</b> 大户人数比</span><span style="color:var(--color-Buy)">1.94</span></div>
+          </div>
+        </div>
+        <div class="cg-card">
+          <div style="display:flex;justify-content:space-between;margin-bottom:10px;"><b>币coin 短线精灵 · 电话触发记录</b><span style="color:var(--color-PrimaryYellow)">PushPlus直呼</span></div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <div style="display:flex;justify-content:space-between;"><span>10:31 <b>ETHUSDT</b> 5m高台跳水 -2.84%</span><span style="color:var(--color-BtnBg)">📞 已拨号</span></div>
+            <div style="display:flex;justify-content:space-between;"><span>10:28 <b>BTCUSDT</b> 1m多单连环爆仓 $1420万</span><span style="color:var(--color-Buy)">飞书+微信</span></div>
+            <div style="display:flex;justify-content:space-between;"><span>10:22 <b>TRUMPUSDT</b> 费率跌破 -0.42%</span><span style="color:var(--color-Buy)">置顶弹窗</span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- CoinGlass Global Futures Asset Table in Binance Table Style -->
+      <div class="cg-card" style="padding:0;overflow:hidden;">
+        <div class="bn-line-tabs">
+          <button class="bn-line-tab active">合约全球资产数据分析</button>
+          <button class="bn-line-tab">我的电话预警规则 (3)</button>
+        </div>
+        <table class="bn-tbl num">
+          <thead><tr><th>#</th><th>资产</th><th>价格</th><th>24h涨跌</th><th>资金费率</th><th>24h成交额</th><th>合约持仓(OI)</th><th>OI (1h%)</th><th>OI (24h%)</th><th>24h爆仓</th><th>预警</th></tr></thead>
           <tbody>
-            <tr><td><b>BTCUSDT</b></td><td>跌破 93,000.0</td><td style="color:var(--brand)">语音电话 + 微信</td><td>每5分钟重复</td></tr>
-            <tr><td><b>ETHUSDT</b></td><td>5分钟涨跌幅 ≥ 2.5%</td><td style="color:var(--brand)">语音电话 + 飞书</td><td>冷却5分钟</td></tr>
-            <tr><td><b>全网主流币</b></td><td>1分钟爆仓 ≥ $1,000万</td><td>飞书 + 微信 + 弹窗</td><td>冷却5分钟</td></tr>
+            <tr><td>1</td><td><b>BTC</b></td><td>$96,420.5</td><td style="color:var(--color-Buy)">+3.41%</td><td>0.0100%</td><td>$385.1亿</td><td>$412.6亿</td><td style="color:var(--color-Buy)">+1.82%</td><td style="color:var(--color-Buy)">+6.84%</td><td>$1.18亿</td><td><button class="bn-tiny-btn">设电话预警</button></td></tr>
+            <tr><td>2</td><td><b>ETH</b></td><td>$2,482.1</td><td style="color:var(--color-Sell)">-1.24%</td><td>0.0082%</td><td>$192.4亿</td><td>$168.3亿</td><td style="color:var(--color-Sell)">-2.10%</td><td style="color:var(--color-Sell)">-3.45%</td><td>$8,420万</td><td><button class="bn-tiny-btn" style="color:var(--color-BtnBg)">📞 已设预警</button></td></tr>
           </tbody>
         </table>
       </div>
     </div>
-  </div>
-</main>
+  </section>
 
-<!-- ==================== 5. 广场 (100% 对照币安广场真机图，删掉登录/注册/发帖/写评论，支持看详情与评论区) ==================== -->
-<main id="p-square" class="page">
-  <div class="sq-shell">
-    <!-- 左栏：与币安广场原版一致的线性图标菜单（已删掉创作者中心/聊天等无用项） -->
-    <aside class="sq-nav-col">
-      <button class="sq-menu-btn active">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
-        <span>发现</span>
-      </button>
-      <button class="sq-menu-btn">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/></svg>
-        <span>监控博主 (3)</span>
-      </button>
-      <button class="sq-menu-btn">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 22h16a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2H8a2 2 0 0 0-2 2v16a2 2 0 0 1-2 2Zm0 0a2 2 0 0 1-2-2v-9c0-1.1.9-2 2-2h2"/></svg>
-        <span>新闻快讯</span>
-      </button>
-      <button class="sq-menu-btn">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
-        <span>书签收藏</span>
-      </button>
-    </aside>
-
-    <!-- 中栏：严丝合缝无白边，点帖子直接在端内展开详情与评论区 -->
-    <section class="sq-feed-col">
-      <!-- 列表模式 -->
-      <div id="sq-list-view">
-        <div class="sq-topbar">
-          <div style="font-weight:700;font-size:16px;">首席操盘手 <span style="font-size:12px;color:var(--text-secondary);font-weight:400;">5.2K 个内容</span></div>
-          <button class="bn-btn-primary">✓ 已监控新帖弹窗</button>
-        </div>
-        <div class="sq-cover"></div>
-        <div class="sq-profile-box">
-          <div style="display:flex;justify-content:space-between;align-items:flex-end;">
-            <div class="sq-avatar-lg">首</div>
-          </div>
-          <div style="margin-top:12px;display:flex;align-items:center;gap:6px;">
-            <span style="font-size:20px;font-weight:700;">首席操盘手</span>
-            <span style="color:var(--brand);font-size:12px;font-weight:600;">✔ 达人认证+</span>
-          </div>
-          <p style="color:var(--text-secondary);font-size:13px;margin-top:6px;">币安年度优秀交易员，全程公开发文预判高低点，最需技术的裸K实战派交易员。</p>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
-            <span class="sq-badge-pill">🏆 2024年币安广场创作者奖</span>
-            <span class="sq-badge-pill">📺 交易直播达人</span>
-            <span class="sq-badge-pill">🔥 30D成交量榜 TOP</span>
-          </div>
-          <div style="display:flex;gap:18px;margin-top:12px;font-size:13px;" class="num">
-            <span><b>95</b> <span style="color:var(--text-secondary)">关注</span></span>
-            <span><b>132.9K+</b> <span style="color:var(--text-secondary)">粉丝</span></span>
-            <span><b>210.7K+</b> <span style="color:var(--text-secondary)">点赞</span></span>
-          </div>
-        </div>
-
-        <div class="bn-tabs" style="padding:0 20px;">
-          <button class="bn-tab active">帖子</button>
-          <button class="bn-tab">回复</button>
-        </div>
-
-        <!-- Post Item (Click to view full detail & comments inside app!) -->
-        <article class="sq-post-item" onclick="openPostDetail()">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <div style="display:flex;align-items:center;gap:8px;">
-              <div class="tc-avatar" style="width:36px;height:36px;font-size:14px;">首</div>
-              <div>
-                <span style="font-weight:600;">首席操盘手</span>
-                <span style="color:var(--brand)">✔</span>
-                <span style="color:var(--text-secondary);font-size:12px;margin-left:6px;">43分钟前</span>
-              </div>
+  <!-- 4. PC 广场页 (1:1 对照 _ref_square_01 & _ref_scrollbar_right 短帖详情+评论列表，无发帖评论框) -->
+  <section id="pc-square" class="pc-page">
+    <div class="sq-grid">
+      <aside class="sq-left">
+        <button class="sq-nav-btn active">发现</button>
+        <button class="sq-nav-btn">监控博主 (3)</button>
+        <button class="sq-nav-btn">新闻</button>
+        <button class="sq-nav-btn">书签</button>
+      </aside>
+      <main class="sq-mid">
+        <div id="sq-feed-box">
+          <div style="height:110px;background:#D9A514;"></div>
+          <div style="padding:0 20px 16px;border-bottom:1px solid var(--color-LineSubtle);">
+            <div style="display:flex;justify-content:space-between;align-items:flex-end;">
+              <div style="width:76px;height:76px;border-radius:50%;background:#29313D;border:4px solid var(--color-BasicBg);margin-top:-38px;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;color:var(--color-BtnBg);">首</div>
+              <button class="bn-btn-yellow">已监控新帖秒弹</button>
             </div>
-            <span style="font-size:12px;color:var(--brand)">点击查看全文与 27 条评论 →</span>
+            <div style="font-size:18px;font-weight:700;margin-top:10px;">首席操盘手 <span style="color:var(--color-BtnBg);font-size:12px;">✔ 达人认证+</span></div>
+            <div style="color:var(--color-SecondaryText);margin-top:4px;">点击下方任意帖子直接在端内查看完整短帖详情与下方全部评论回复（已移除发帖与写评论入口）</div>
           </div>
-          <p style="margin-top:10px;font-size:14px;line-height:22px;">
-            什么叫封神级别交易预判！公开发文让你 ETH 2520 空单进场，公开给到 2480 止盈，BTC 同步回踩 93800 接多，上方目标直指清算区！
-          </p>
-          <div class="sq-img-grid">
-            <div class="sq-img-mock">[ 实盘 K 线预判配图 1 ]</div>
-            <div class="sq-img-mock">[ 仓位交割截图 2 ]</div>
+          <div style="padding:16px 20px;border-bottom:1px solid var(--color-LineSubtle);cursor:pointer;" onclick="document.getElementById('sq-feed-box').style.display='none';document.getElementById('sq-post-detail').style.display='block';">
+            <div style="display:flex;justify-content:space-between;"><b>首席操盘手 <span style="color:var(--color-BtnBg)">✔</span> · 1小时 · 30D成交量榜 TOP</b><span style="color:var(--color-BtnBg)">查看详情与评论 →</span></div>
+            <p style="font-size:14px;line-height:22px;margin-top:8px;">什么叫封神级别交易预判！公开发文让你 93800 接多，目标直指上方空单强平密集区！</p>
+            <div style="display:flex;gap:8px;margin-top:10px;" class="num">
+              <span class="micro-badge" style="color:var(--color-Buy);height:22px;padding:0 8px;">BTC +3.41%</span>
+              <span class="micro-badge" style="color:var(--color-Sell);height:22px;padding:0 8px;">ETH -1.24%</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;color:var(--color-TertiaryText);margin-top:12px;" class="num">
+              <span>💬 27</span><span>🔁 8</span><span>👍 111</span><span>📊 15.3K</span><span>🔖</span>
+            </div>
           </div>
-          <div class="sq-coin-pills num" onclick="event.stopPropagation();switchPage('p-futures', document.querySelector('.bn-nav-link'))">
-            <span class="sq-coin-pill" style="color:var(--buy)">BTC +3.41%</span>
-            <span class="sq-coin-pill" style="color:var(--sell)">ETH -1.85%</span>
+        </div>
+
+        <!-- 1:1 对照 _ref_scrollbar_right.png 的「← 短帖」详情与公开回复列表 (无发布回复框!) -->
+        <div id="sq-post-detail" style="display:none;">
+          <div style="height:48px;padding:0 16px;border-bottom:1px solid var(--color-LineSubtle);display:flex;align-items:center;gap:12px;">
+            <button class="bn-tiny-btn" onclick="document.getElementById('sq-post-detail').style.display='none';document.getElementById('sq-feed-box').style.display='block';">←</button>
+            <span style="font-size:16px;font-weight:700;">短帖</span>
           </div>
-          <!-- 1:1 Official Equidistant Vector Action Bar (Read-only counts + local bookmark) -->
-          <div class="sq-action-bar num">
-            <span class="sq-act"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg> 27</span>
-            <span class="sq-act"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg> 8</span>
-            <span class="sq-act"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"/></svg> 111</span>
-            <span class="sq-act"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg> 15.3K</span>
-            <span class="sq-act"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg></span>
+          <div style="padding:16px 20px;border-bottom:1px solid var(--color-LineSubtle);">
+            <b>首席操盘手 <span style="color:var(--color-BtnBg)">✔</span></b> <span style="color:var(--color-TertiaryText)">· 1小时</span>
+            <p style="font-size:14px;line-height:22px;margin-top:10px;">什么叫封神级别交易预判！公开发文让你 93800 接多，目标直指上方空单强平密集区！严格带好防守。</p>
           </div>
-        </article>
+          <div style="padding:12px 20px;display:flex;justify-content:space-between;border-bottom:1px solid var(--color-LineSubtle);">
+            <b>回复 27</b><span style="color:var(--color-SecondaryText)">最相关 ▾</span>
+          </div>
+          <div style="padding:14px 20px;border-bottom:1px solid var(--color-LineSubtle);">
+            <b>Rebirth_</b> <span style="color:var(--color-TertiaryText)">· 15分钟</span>
+            <p style="margin-top:4px;">直播计算 93800 接多是真的没话说 👍</p>
+          </div>
+          <div style="padding:14px 20px;border-bottom:1px solid var(--color-LineSubtle);">
+            <b>趋势猎手</b> <span style="color:var(--color-TertiaryText)">· 28分钟</span>
+            <p style="margin-top:4px;">已经设好 97500 分批止盈电话提醒了！</p>
+          </div>
+        </div>
+      </main>
+      <aside style="padding:16px;">
+        <div class="ld-card" style="padding:16px;">
+          <b>相关创作者</b>
+          <div style="color:var(--color-SecondaryText);margin-top:8px;">首席操盘手 · 已加入本地新帖秒弹监控（已移除官网右侧登录注册广告框）</div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- 5. PC 学院页 -->
+  <section id="pc-academy" class="pc-page">
+    <div class="ct-container"><div class="ld-card"><h3>币安学院 · 12 课仓位与风险实战演练</h3><p style="color:var(--color-SecondaryText);margin-top:6px;">独立离线学习与算仓模拟板块。</p></div></div>
+  </section>
+
+  <!-- 24px Sticky Official Binance Footer -->
+  <footer class="bn-footer num">
+    <div style="display:flex;align-items:center;gap:14px;">
+      <span style="color:var(--color-Buy)">● 系统连接稳定 (免梯子直连 11ms)</span>
+      <span>BTCUSDT <span style="color:var(--color-Buy)">96,420.5</span></span>
+      <span>ETHUSDT <span style="color:var(--color-Sell)">2,482.1</span></span>
+    </div>
+    <div style="display:flex;gap:16px;">
+      <span>重点带单轮询: 0.45s</span>
+      <span>语音电话通道: 已就绪</span>
+    </div>
+  </footer>
+</div>
+
+<!-- ========================================================================= -->
+<!--           MOBILE (.APK · 390x844) 1:1 AUTHENTIC BINANCE APP SHELL         -->
+<!--     (严格对照实测截图 step_18_shot_1_binance_futures_mobile.png 双栏结构)   -->
+<!-- ========================================================================= -->
+<div id="mobile-shell">
+  <div class="phone-frame">
+    <div class="m-status-bar num"><span>10:35</span><span>5G · 免梯子极速直连</span></div>
+
+    <div class="m-body">
+      <!-- 手机 Tab 1: 1:1 币安手机合约页 (左操作算仓 202px + 右双列十档盘口 140px!) -->
+      <div id="m-futures" class="m-page active">
+        <div style="padding:8px 14px;background:#202630;font-size:11px;color:var(--color-PrimaryYellow);display:flex;justify-content:space-between;">
+          <span>📢 鎏渊 3分钟前回调加多 BTC +12.0 (实际杠杆4.74x)</span><span>✕</span>
+        </div>
+        <div style="padding:10px 14px;display:flex;justify-content:space-between;align-items:center;">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span style="color:var(--color-BtnBg)">★</span>
+            <span style="font-size:18px;font-weight:700;">BTCUSDT</span>
+            <span class="micro-badge">永续</span><span>▾</span>
+          </div>
+          <button class="bn-tiny-btn" onclick="const el=document.getElementById('m-kbox');el.style.display=el.style.display==='none'?'block':'none';">📈 展开K线叠图</button>
+        </div>
+
+        <div id="m-kbox" style="display:none;height:180px;background:#12161C;border-top:1px solid var(--color-Line);border-bottom:1px solid var(--color-Line);padding:10px;" class="num">
+          <div style="font-size:11px;color:var(--color-PrimaryYellow);">已叠加：[鎏渊] 推算均价线 93,800.0 & 买卖打点</div>
+          <svg viewBox="0 0 340 130" style="width:100%;height:130px;margin-top:4px;">
+            <line x1="0" y1="85" x2="340" y2="85" stroke="#FCD535" stroke-dasharray="4,3"/>
+            <text x="4" y="80" fill="#FCD535" font-size="10">鎏渊均价 93,800</text>
+            <polyline points="10,95 60,105 110,82 170,65 230,48 290,32 330,24" fill="none" stroke="#2EBD85" stroke-width="2"/>
+            <circle cx="60" cy="105" r="4" fill="#2EBD85"/><circle cx="290" cy="32" r="4" fill="#F6465D"/>
+          </svg>
+        </div>
+
+        <!-- Exact 2-Column Mobile Split from step_18_shot_1_binance_futures_mobile.png -->
+        <div style="display:grid;grid-template-columns:202px 1fr;gap:10px;padding:6px 14px;" class="num">
+          <!-- Left 202px -->
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <div style="display:grid;grid-template-columns:1fr 1fr 40px;gap:4px;">
+              <button class="bn-tiny-btn">全仓</button><button class="bn-tiny-btn">10x</button><button class="bn-tiny-btn">双</button>
+            </div>
+            <div class="bn-field" style="height:34px;font-size:12px;"><span>对标: 鎏渊 (4.74x)</span><span>▾</span></div>
+            <div style="color:var(--color-TertiaryText);font-size:11px;">我的参考本金</div>
+            <div class="bn-field" style="height:36px;"><input value="10000" style="font-size:13px;"/><span>USDT</span></div>
+            <div class="diamond-slider">
+              <div class="d-stop active"></div><div class="d-stop active"></div><div class="d-stop"></div><div class="d-stop"></div><div class="d-stop"></div>
+            </div>
+            <div style="background:var(--color-CardBg);border-radius:6px;padding:8px;font-size:11px;display:flex;flex-direction:column;gap:4px;">
+              <div style="display:flex;justify-content:space-between;"><span style="color:var(--color-TertiaryText)">0.5x折算数量</span><b style="color:var(--color-BtnBg)">0.245 BTC</b></div>
+              <div style="display:flex;justify-content:space-between;"><span style="color:var(--color-TertiaryText)">距他均价</span><span style="color:var(--color-Sell)">+2.79%</span></div>
+            </div>
+            <button class="bn-btn-yellow" style="width:100%;height:36px;" onclick="mobNav('m-copy', document.querySelectorAll('.m-tab')[3])">看他操作时间线</button>
+          </div>
+
+          <!-- Right ~140px: 2-Column OrderBook (Price | Qty, 8 asks + Last Price + 8 bids) -->
+          <div>
+            <div style="font-size:10px;color:var(--color-TertiaryText);text-align:right;">资金费率/倒计时<br><span style="color:var(--color-EmphasizeText)">0.0100%</span> / 05:30</div>
+            <div style="display:flex;justify-content:space-between;color:var(--color-TertiaryText);font-size:10px;margin:6px 0 3px;"><span>价格(USDT)</span><span>数量(BTC)</span></div>
+            <div id="mob-ob-asks" style="font-size:11px;line-height:18px;"></div>
+            <div style="font-size:15px;font-weight:700;color:var(--color-Buy);margin:6px 0;">96,420.5 ↑</div>
+            <div id="mob-ob-bids" style="font-size:11px;line-height:18px;"></div>
+          </div>
+        </div>
+
+        <div class="bn-line-tabs" style="height:36px;margin-top:6px;"><button class="bn-line-tab active" style="font-size:13px;">监控持仓(2)</button><button class="bn-line-tab" style="font-size:13px;">预警(3)</button></div>
+        <div style="padding:10px 14px;border-bottom:1px solid var(--color-LineSubtle);" class="num">
+          <div style="display:flex;justify-content:space-between;"><b>鎏渊 · BTCUSDT 永续 <span class="micro-badge" style="color:var(--color-BtnBg)">隐藏穿透</span></b><b style="color:var(--color-Buy)">+$36,687</b></div>
+          <div style="display:flex;justify-content:space-between;color:var(--color-SecondaryText);margin-top:4px;"><span>做多 +14.0 BTC @ 93,800</span><span>名义7.06x / 实际4.74x</span></div>
+        </div>
       </div>
 
-      <!-- 帖子详情 + 端内公开评论区视图（无发帖框、无写评论框） -->
-      <div id="sq-detail-view" style="display:none;">
-        <div class="sq-topbar">
-          <button class="bn-btn-outline" onclick="closePostDetail()">← 返回广场列表</button>
-          <span style="font-weight:600;">帖子详情</span>
-          <span></span>
+      <!-- 手机 Tab 2: 异动与电话 (币coin短线精灵手机版，币安皮肤) -->
+      <div id="m-anomaly" class="m-page">
+        <div style="padding:14px;font-size:17px;font-weight:700;border-bottom:1px solid var(--color-LineSubtle);">短线精灵 & 语音电话预警</div>
+        <div style="padding:12px 14px;border-bottom:1px solid var(--color-LineSubtle);" class="num">
+          <div style="display:flex;justify-content:space-between;"><b style="color:var(--color-Sell)">🌊 ETHUSDT 5m高台跳水 -2.84%</b><span style="color:var(--color-BtnBg)">📞 已呼叫</span></div>
+          <div style="color:var(--color-TertiaryText);margin-top:3px;">10:31:04 · 跌破 2,500 关口 · 冷却锁 5m</div>
         </div>
-        <div style="padding:20px;border-bottom:1px solid var(--line);">
-          <div style="display:flex;align-items:center;gap:10px;">
-            <div class="tc-avatar" style="width:40px;height:40px;">首</div>
-            <div><b>首席操盘手 <span style="color:var(--brand)">✔</span></b><div style="font-size:12px;color:var(--text-secondary)">2026-12-03 08:35 · 浏览 15,342</div></div>
-          </div>
-          <p style="margin-top:14px;font-size:15px;line-height:24px;">
-            什么叫封神级别交易预判！公开发文让你 ETH 2520 空单进场，公开给到 2480 止盈，BTC 同步回踩 93800 接多，上方目标直指 97500 空头清算密集区！严格带好防守，不扛单。
-          </p>
-          <div class="sq-img-grid"><div class="sq-img-mock">[ 高清大图预览 1 ]</div><div class="sq-img-mock">[ 高清大图预览 2 ]</div></div>
-        </div>
-        <div style="padding:14px 20px;font-weight:600;border-bottom:1px solid var(--line);">全部评论 (27)</div>
-        <div style="padding:14px 20px;border-bottom:1px solid var(--line);">
-          <div style="font-weight:600;font-size:13px;">趋势猎手88 <span style="color:var(--text-secondary);font-weight:400;font-size:12px;">· 35分钟前</span></div>
-          <p style="margin-top:4px;font-size:13px;">93850 跟着上车了，这波点位确实准！</p>
-        </div>
-        <div style="padding:14px 20px;border-bottom:1px solid var(--line);">
-          <div style="font-weight:600;font-size:13px;">Crypto_Lin <span style="color:var(--text-secondary);font-weight:400;font-size:12px;">· 21分钟前</span></div>
-          <p style="margin-top:4px;font-size:13px;">请问 ETH 反手接多的防守放 2450 可以吗？</p>
-          <div style="margin-top:8px;padding:8px 12px;background:var(--bg-elevated);border-radius:4px;font-size:12px;">
-            <b style="color:var(--brand)">首席操盘手 作者回复：</b> 可以，有效跌破前低就走，绝不恋战。
-          </div>
+        <div style="padding:12px 14px;border-bottom:1px solid var(--color-LineSubtle);" class="num">
+          <div style="display:flex;justify-content:space-between;"><b style="color:var(--color-Buy)">🐋 BTCUSDT 大笔主动吃单</b><span>$659万</span></div>
+          <div style="color:var(--color-TertiaryText);margin-top:3px;">10:28:19 · 已推飞书与个人微信</div>
         </div>
       </div>
-    </section>
 
-    <!-- 右栏：移除了烦人的“注册赚取奖励”广告框，保留清爽搜索、热门话题与添加监控博主 -->
-    <aside class="sq-side-col">
-      <input class="bn-input" style="width:100%" placeholder="搜索广场话题或输入 @博主用户名 监控" />
-      <div class="bn-card" style="padding:16px;">
-        <div style="font-weight:700;margin-bottom:12px;">热门话题</div>
-        <div style="display:flex;flex-direction:column;gap:12px;font-size:13px;">
-          <div><div><b># BTC冲击98000清算区</b></div><div style="font-size:12px;color:var(--text-secondary)">12.8万 浏览 · 426 讨论</div></div>
-          <div><div><b># 美联储12月议息前瞻</b></div><div style="font-size:12px;color:var(--text-secondary)">8.4万 浏览 · 219 讨论</div></div>
+      <!-- 手机 Tab 3: CoinGlass 数据手机版 -->
+      <div id="m-cg" class="m-page">
+        <div style="padding:14px;font-size:17px;font-weight:700;border-bottom:1px solid var(--color-LineSubtle);">衍生品筹码数据</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px;" class="num">
+          <div class="cg-card" style="padding:12px;"><div style="color:var(--color-TertiaryText)">24h全网爆仓</div><b style="font-size:16px;color:var(--color-Sell)">$3.42亿</b></div>
+          <div class="cg-card" style="padding:12px;"><div style="color:var(--color-TertiaryText)">BTC大户多空比</div><b style="font-size:16px;color:var(--color-Buy)">1.68</b></div>
+          <div class="cg-card" style="padding:12px;"><div style="color:var(--color-TertiaryText)">15m OI突增冠军</div><b style="font-size:15px;color:var(--color-PrimaryYellow)">SUI +18.6%</b></div>
+          <div class="cg-card" style="padding:12px;"><div style="color:var(--color-TertiaryText)">极端负费率</div><b style="font-size:15px;color:var(--color-Sell)">TRUMP -0.42%</b></div>
         </div>
       </div>
-    </aside>
-  </div>
-</main>
 
-<!-- ==================== 6. 学院 & 设置 ==================== -->
-<main id="p-academy" class="page">
-  <div class="bn-container">
-    <h2 style="font-size:20px;font-weight:700;margin-bottom:16px;">币安学院 · 仓位与风险实战课 (12 课)</h2>
-    <div style="display:grid;grid-template-columns:260px 1fr;gap:16px;">
-      <div class="bn-card" style="padding:12px;">
-        <div style="padding:10px;background:var(--brand-bg);color:var(--brand);border-radius:4px;font-weight:600;">01 数量、盈亏与总资金</div>
-        <div style="padding:10px;color:var(--text-secondary);">02 从风险预算推算仓位</div>
-        <div style="padding:10px;color:var(--text-secondary);">03 名义杠杆与实际动态杠杆</div>
-        <div style="padding:10px;color:var(--text-secondary);">04 滑点、双边手续费与盈亏比</div>
+      <!-- 手机 Tab 4: 跟单主页与时间线 -->
+      <div id="m-copy" class="m-page">
+        <div style="padding:14px;font-size:17px;font-weight:700;border-bottom:1px solid var(--color-LineSubtle);">鎏渊 · 隐藏穿透与时间线</div>
+        <div style="padding:12px 14px;display:grid;grid-template-columns:repeat(3,1fr);gap:8px;border-bottom:1px solid var(--color-LineSubtle);" class="num">
+          <div><div style="color:var(--color-TertiaryText);font-size:10px;">保证金余额</div><b>121.1万U</b></div>
+          <div><div style="color:var(--color-TertiaryText);font-size:10px;">名义杠杆</div><b style="color:var(--color-PrimaryYellow)">~7.06x</b></div>
+          <div><div style="color:var(--color-TertiaryText);font-size:10px;">实际动态杠杆</div><b style="color:var(--color-Buy)">~4.74x</b></div>
+        </div>
+        <div style="padding:12px 14px;display:flex;flex-direction:column;gap:10px;" class="num">
+          <div style="background:var(--color-CardBg);padding:10px;border-radius:8px;">
+            <span class="micro-badge" style="color:var(--color-Buy)">14:30 减多止盈 (合并4笔)</span>
+            <div style="margin-top:4px;">卖出 6.0 BTC @ 96,350 · 锁利 <b style="color:var(--color-Buy)">+$15,300</b></div>
+          </div>
+          <div style="background:var(--color-CardBg);padding:10px;border-radius:8px;">
+            <span class="micro-badge" style="color:var(--color-PrimaryYellow)">11:05 回调加多 (合并9笔)</span>
+            <div style="margin-top:4px;">买入 12.0 BTC @ 93,586 · 均价 93,800</div>
+          </div>
+        </div>
       </div>
-      <div class="bn-card">
-        <h3 style="font-size:17px;margin-bottom:10px;">第 1 课：分清持仓涨跌幅与账户真实损失比例</h3>
-        <p style="color:var(--text-secondary);line-height:22px;">包含交互式习题与离线模拟计划演练器，进度保存在本地数据库。</p>
+
+      <!-- 手机 Tab 5: 广场手机版 -->
+      <div id="m-sq" class="m-page">
+        <div style="padding:14px;font-size:17px;font-weight:700;border-bottom:1px solid var(--color-LineSubtle);">币安广场 (纯浏览看详情与评论)</div>
+        <div style="padding:14px;border-bottom:1px solid var(--color-LineSubtle);">
+          <b>首席操盘手 <span style="color:var(--color-BtnBg)">✔</span></b> <span style="color:var(--color-TertiaryText)">· 1小时</span>
+          <p style="margin-top:6px;font-size:13px;">公开让你 93800 接多，目标直指上方空单强平密集区！</p>
+          <div style="margin-top:8px;color:var(--color-TertiaryText);display:flex;justify-content:space-between;" class="num"><span>💬 27条评论</span><span>👍 111</span><span>📊 15.3K</span></div>
+        </div>
       </div>
     </div>
-  </div>
-</main>
 
-<main id="p-settings" class="page">
-  <div class="bn-container" style="max-width:860px;">
-    <h2 style="font-size:20px;font-weight:700;margin-bottom:16px;">通知渠道与国内直呼语音电话配置</h2>
-    <div class="bn-card kv-list">
-      <div class="kv-row"><span><b>国内语音电话直呼 (PushPlus 语音 / 喵提醒)</b><div style="font-size:12px;color:var(--text-secondary)">微信扫码绑定手机号即通，正规运营商报备通道，内置 5 分钟冷却锁</div></span><button class="bn-btn-primary">拨打测试电话</button></div>
-      <div class="kv-row" style="border-top:1px solid var(--line);padding-top:12px;"><span><b>飞书群机器人 Webhook</b></span><button class="bn-btn-sub">发送测试卡片</button></div>
-      <div class="kv-row" style="border-top:1px solid var(--line);padding-top:12px;"><span><b>个人微信服务号推送 (PushPlus / WxPusher)</b></span><button class="bn-btn-sub">发送测试消息</button></div>
-    </div>
-  </div>
-</main>
-
-<!-- 币安原版风格右下角置顶信号提醒 -->
-<div id="bn-toast" class="bn-toast hidden num">
-  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-    <span style="font-weight:700;color:var(--brand)">带单员动态｜鎏渊 (延迟 0.38s)</span>
-    <button class="icon-btn" onclick="document.getElementById('bn-toast').classList.add('hidden')">✕</button>
-  </div>
-  <div style="font-size:12px;display:flex;flex-direction:column;gap:4px;">
-    <div>合约：<b>BTCUSDT 永续</b> · <span style="color:var(--buy)">回调加多 +12.000 BTC</span></div>
-    <div>成交均价：<b>93,586.6</b> ｜ 现价偏离：<span style="color:var(--buy)">+0.05%</span></div>
-    <div>账户杠杆：名义 <b>~7.06x</b> / 实际 <b style="color:var(--buy)">~4.74x</b></div>
-  </div>
-  <div style="display:flex;gap:8px;margin-top:10px;">
-    <button class="bn-btn-primary" onclick="switchPage('p-futures', document.querySelector('.bn-nav-link'));document.getElementById('bn-toast').classList.add('hidden')">查看 K 线位置</button>
-    <button class="bn-btn-sub" onclick="document.getElementById('bn-toast').classList.add('hidden')">知道了</button>
+    <!-- 5-Tab Authentic Binance Mobile Bottom Bar -->
+    <nav class="m-tabbar">
+      <button class="m-tab" onclick="mobNav('m-anomaly', this)"><span>⚡</span><span>异动电话</span></button>
+      <button class="m-tab" onclick="mobNav('m-cg', this)"><span>📊</span><span>数据筹码</span></button>
+      <button class="m-tab active" onclick="mobNav('m-futures', this)"><span>📈</span><span>合约</span></button>
+      <button class="m-tab" onclick="mobNav('m-copy', this)"><span>👥</span><span>跟单穿透</span></button>
+      <button class="m-tab" onclick="mobNav('m-sq', this)"><span>🧭</span><span>广场</span></button>
+    </nav>
   </div>
 </div>
 
 <script>
-function switchPage(id, navEl) {
-  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+function setDevice(mode) {
+  document.getElementById('pc-shell').style.display = mode === 'pc' ? 'block' : 'none';
+  document.getElementById('mobile-shell').style.display = mode === 'mobile' ? 'block' : 'none';
+  document.getElementById('pc-top-nav').style.visibility = mode === 'pc' ? 'visible' : 'hidden';
+  document.getElementById('btn-pc').classList.toggle('active', mode === 'pc');
+  document.getElementById('btn-mob').classList.toggle('active', mode === 'mobile');
+  if (mode === 'pc') setTimeout(drawDesktopChart, 20);
+}
+
+function pcNav(id, btn) {
+  setDevice('pc');
+  document.querySelectorAll('.pc-page').forEach(p => p.classList.remove('active'));
   document.getElementById(id).classList.add('active');
-  if (navEl) {
-    document.querySelectorAll('.bn-nav-link').forEach(b => b.classList.remove('active'));
-    navEl.classList.add('active');
+  if (btn) {
+    document.querySelectorAll('.bn-nav-item').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
   }
-  if (id === 'p-futures') setTimeout(renderFuturesChart, 20);
+  if (id === 'pc-futures') setTimeout(drawDesktopChart, 20);
 }
 
-function toggleTheme() {
-  const root = document.documentElement;
-  root.setAttribute('data-theme', root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
-  renderFuturesChart();
-}
-
-function openTraderDetail() {
-  document.getElementById('copy-lobby').style.display = 'none';
-  document.getElementById('copy-detail').style.display = 'block';
-}
-function closeTraderDetail() {
-  document.getElementById('copy-detail').style.display = 'none';
-  document.getElementById('copy-lobby').style.display = 'block';
-}
-function detailSub(id, btn) {
-  document.getElementById('dt-pos').style.display = id === 'dt-pos' ? 'block' : 'none';
-  document.getElementById('dt-tl').style.display = id === 'dt-tl' ? 'block' : 'none';
-  btn.parentElement.querySelectorAll('.bn-tab').forEach(t => t.classList.remove('active'));
+function mobNav(id, btn) {
+  document.querySelectorAll('.m-page').forEach(p => p.classList.remove('active'));
+  document.getElementById(id).classList.add('active');
+  document.querySelectorAll('.m-tab').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
 }
-function openPostDetail() {
-  document.getElementById('sq-list-view').style.display = 'none';
-  document.getElementById('sq-detail-view').style.display = 'block';
-}
-function closePostDetail() {
-  document.getElementById('sq-detail-view').style.display = 'none';
-  document.getElementById('sq-list-view').style.display = 'block';
+
+function toggleMidTab(which, btn) {
+  document.getElementById('mid-anomaly').style.display = which === 'anomaly' ? 'flex' : 'none';
+  document.getElementById('mid-trades').style.display = which === 'trades' ? 'flex' : 'none';
+  btn.parentElement.querySelectorAll('.bn-pill-tab').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
 }
 
-let mult = 0.5;
-function setMult(m) { mult = m; recalcSize(); }
-function recalcSize() {
-  const cap = parseFloat(document.getElementById('my-cap').value || '0');
-  const myLev = 4.74 * mult;
-  const notional = cap * myLev;
-  document.getElementById('out-lev').textContent = myLev.toFixed(2) + 'x';
-  document.getElementById('out-notional').textContent = notional.toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2}) + ' USDT';
-  document.getElementById('out-btc').textContent = (notional / 96420.5).toFixed(3) + ' BTC';
+function showLeadDetail() {
+  document.getElementById('ct-lobby-view').style.display = 'none';
+  document.getElementById('ct-detail-view').style.display = 'block';
+}
+function hideLeadDetail() {
+  document.getElementById('ct-detail-view').style.display = 'none';
+  document.getElementById('ct-lobby-view').style.display = 'block';
+}
+function ldSub(id, btn) {
+  document.getElementById('ld-pos').style.display = id === 'ld-pos' ? 'block' : 'none';
+  document.getElementById('ld-tl').style.display = id === 'ld-tl' ? 'block' : 'none';
+  btn.parentElement.querySelectorAll('.bn-line-tab').forEach(t => t.classList.remove('active'));
+  btn.classList.add('active');
 }
 
-// Populate Copy Trading Lobby Cards (1:1 Binance Style)
-(function initLobby() {
-  const traders = [
-    { name: '鎏渊', sub: '500/500', hidden: true, roi: '+148.62%', pnl: '+$542,890.12', aum: '$4,285,120', mdd: '8.45%', sharpe: '3.21', watched: true },
-    { name: '天天上涨', sub: '412/500', hidden: false, roi: '+92.18%', pnl: '+$218,430.00', aum: '$1,890,400', mdd: '11.20%', sharpe: '2.64', watched: true },
-    { name: 'Semisemi', sub: '300/300', hidden: true, roi: '+215.40%', pnl: '+$812,050.55', aum: '$3,120,000', mdd: '14.80%', sharpe: '2.95', watched: false }
+let curRatio = 0.5;
+function setRatio(r) { curRatio = r; document.getElementById('ratio-txt').textContent = Math.round(r*100) + '% (' + r + '倍)'; calcSizer(); }
+function calcSizer() {
+  const cap = parseFloat((document.getElementById('pc-cap').value || '0').replace(/,/g, ''));
+  const n = cap * 4.74 * curRatio;
+  document.getElementById('res-notional').textContent = n.toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2}) + ' USDT';
+  document.getElementById('res-btc').textContent = (n / 96420.5).toFixed(3) + ' BTC';
+}
+
+// Populate OrderBook (Desktop 6+6 with exact #35141D / #102821 depth bars, Mobile 8+8)
+(function initOB() {
+  const asks = [[96422.5,0.412,5.82],[96422.1,1.205,5.41],[96421.8,0.880,4.20],[96421.4,1.620,3.32],[96421.0,0.520,1.70],[96420.8,1.180,1.18]];
+  const bids = [[96420.4,1.940,1.94],[96420.0,0.750,2.69],[96419.5,2.310,5.00],[96419.1,1.120,6.12],[96418.6,0.640,6.76],[96418.2,1.890,8.65]];
+  document.getElementById('pc-asks').innerHTML = asks.map(([p,q,s]) => `
+    <div class="ob-row"><div class="ob-bar" style="width:${s*14}%;background:var(--color-DepthSellBg)"></div>
+    <span style="color:var(--color-Sell)">${p.toFixed(1)}</span><span style="text-align:right">${q.toFixed(3)}</span><span style="text-align:right">${s.toFixed(3)}</span></div>`).join('');
+  document.getElementById('pc-bids').innerHTML = bids.map(([p,q,s]) => `
+    <div class="ob-row"><div class="ob-bar" style="width:${s*11}%;background:var(--color-DepthBuyBg)"></div>
+    <span style="color:var(--color-Buy)">${p.toFixed(1)}</span><span style="text-align:right">${q.toFixed(3)}</span><span style="text-align:right">${s.toFixed(3)}</span></div>`).join('');
+
+  document.getElementById('mob-ob-asks').innerHTML = asks.map(([p,q]) => `<div style="display:flex;justify-content:space-between;"><span style="color:var(--color-Sell)">${p.toFixed(1)}</span><span>${q.toFixed(3)}</span></div>`).join('');
+  document.getElementById('mob-ob-bids').innerHTML = bids.map(([p,q]) => `<div style="display:flex;justify-content:space-between;"><span style="color:var(--color-Buy)">${p.toFixed(1)}</span><span>${q.toFixed(3)}</span></div>`).join('');
+})();
+
+// Populate 4-Column Authentic Copy Trading Cards (Verbatim SVG Sparkline & Crown Ring from step_26 & step_28)
+(function initCopyCards() {
+  const list = [
+    { name: '鎏渊', copy: '600/600', days: '161天', hidden: true, pnl: '+1,083,097.48', roi: '105.44%', aum: '1,257,037.15', mdd: '47.51%', cpnl: '770,094.94', watched: true },
+    { name: 'Btc星辰', copy: '500/500', days: '407天', hidden: true, pnl: '+786,379.57', roi: '65.03%', aum: '2,537,918.44', mdd: '31.79%', cpnl: '610,943.73', watched: false },
+    { name: '云沚', copy: '199/200', days: '13天', hidden: false, pnl: '+759,986.76', roi: '152.51%', aum: '92,570.06', mdd: '18.55%', cpnl: '+84,365.56', watched: true },
+    { name: '天天上涨', copy: '412/500', days: '184天', hidden: false, pnl: '+602,021.04', roi: '53.26%', aum: '5,805,047.82', mdd: '10.95%', cpnl: '6,534,101.81', watched: false }
   ];
-  document.getElementById('lobby-cards').innerHTML = traders.map(t => `
-    <div class="trader-card" onclick="openTraderDetail()">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <div style="display:flex;gap:12px;align-items:center;">
-          <div class="tc-avatar">${t.name[0]}</div>
+  document.getElementById('ct-cards').innerHTML = list.map(t => `
+    <div class="ct-card" onclick="showLeadDetail()">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;">
+        <div style="display:flex;gap:10px;align-items:center;">
+          <div style="width:44px;height:44px;border-radius:50%;background:#29313D;border:2px solid #D89F00;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:16px;color:#FCD535;">${t.name[0]}</div>
           <div>
-            <div style="font-weight:700;font-size:16px;">${t.name}</div>
-            <div style="font-size:12px;color:var(--text-secondary)">👥 ${t.sub} ${t.hidden ? '· <span style="color:var(--brand)">已隐藏仓位(可穿透)</span>' : '· 公开持仓'}</div>
+            <div style="font-size:16px;font-weight:600;margin-bottom:4px;">${t.name}</div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
+              <span class="micro-badge">👥 ${t.copy}</span>
+              <span class="micro-badge">🕒 ${t.days}</span>
+              ${t.hidden ? '<span class="micro-badge" style="color:var(--color-BtnBg)">隐藏可穿透</span>' : '<span class="micro-badge">公开</span>'}
+            </div>
           </div>
         </div>
-        <button class="${t.watched ? 'bn-btn-sub' : 'bn-btn-primary'}" onclick="event.stopPropagation()">${t.watched ? '已监控' : '监控'}</button>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="#434C5A"><path d="M11.254 3.001a.911.911 0 011.492 0l2.644 5.333 5.755.837a.91.91 0 01.503 1.552l-4.165 4.058.985 5.733a.91.91 0 01-1.32.959L12 18.766l-5.147 2.707a.91.91 0 01-1.32-.96l.983-5.732-4.164-4.058a.91.91 0 01.503-1.552l5.754-.837 2.645-5.333z"/></svg>
       </div>
-      <div class="tc-roi-row">
+
+      <!-- Exact PnL + 92x48 Dual-Zone Highcharts SVG Sparkline -->
+      <div style="display:flex;justify-content:space-between;align-items:center;">
         <div>
-          <div style="font-size:12px;color:var(--text-secondary)">30日收益率</div>
-          <div style="font-size:24px;font-weight:700;color:var(--buy);margin-top:2px;">${t.roi}</div>
-          <div style="font-size:12px;color:var(--buy)">30日盈亏 ${t.pnl}</div>
+          <div style="color:var(--color-TertiaryText);font-size:11px;">30天 盈亏 (USDT)</div>
+          <div style="font-size:20px;font-weight:700;color:var(--color-Buy);margin:2px 0;">${t.pnl}</div>
+          <div style="font-size:12px;"><span style="color:var(--color-TertiaryText)">收益率</span> <span style="color:var(--color-Buy);font-weight:600;">${t.roi}</span></div>
         </div>
-        <svg width="110" height="46" viewBox="0 0 110 46"><path d="M2,40 L22,34 L42,36 L64,20 L86,16 L108,6" fill="none" stroke="#0ECB81" stroke-width="2"/></svg>
+        <svg width="92" height="48" viewBox="0 0 92 48">
+          <line x1="0" y1="24.5" x2="92" y2="24.5" stroke="#333B47" stroke-dasharray="1,1"/>
+          <path d="M1,39 L10,40 L19,34 L28,26 L36,24.5" fill="none" stroke="#F6465D" stroke-width="2"/>
+          <path d="M36,24.5 L48,23 L60,18 L72,17 L84,13 L91,3" fill="none" stroke="#2EBD85" stroke-width="2"/>
+        </svg>
       </div>
-      <div class="tc-metrics">
-        <div><div style="color:var(--text-secondary)">AUM</div><b>${t.aum}</b></div>
-        <div><div style="color:var(--text-secondary)">最大回撤</div><b>${t.mdd}</b></div>
-        <div><div style="color:var(--text-secondary)">夏普比率</div><b>${t.sharpe}</b></div>
+
+      <div style="display:flex;flex-direction:column;gap:5px;">
+        <div style="display:flex;justify-content:space-between;"><span style="color:var(--color-TertiaryText)">跟单者总资产 (USDT)</span><b>${t.aum}</b></div>
+        <div style="display:flex;justify-content:space-between;"><span style="color:var(--color-TertiaryText)">30天 最大回撤</span><b>${t.mdd}</b></div>
+        <div style="display:flex;justify-content:space-between;"><span style="color:var(--color-TertiaryText)">30天 跟单者盈亏</span><b>${t.cpnl}</b></div>
+      </div>
+
+      <div style="display:flex;gap:8px;margin-top:auto;">
+        <button class="bn-btn-gray" style="width:85px;" onclick="event.stopPropagation();showLeadDetail()">穿透详情</button>
+        <button class="${t.watched ? 'bn-btn-gray' : 'bn-btn-yellow'}" style="flex:1;" onclick="event.stopPropagation()">${t.watched ? '重点监控中' : '加入监控'}</button>
       </div>
     </div>
   `).join('');
 })();
 
-// Populate Orderbook
-(function initOB() {
-  const asks = [[96424.5,1.84,9.12],[96423.8,0.92,7.28],[96423.1,2.41,6.36],[96422.4,0.65,3.95],[96421.6,1.92,3.30],[96421.0,1.38,1.38]];
-  const bids = [[96420.4,1.54,1.54],[96419.8,2.18,3.72],[96419.0,0.88,4.60],[96418.2,3.12,7.72],[96417.5,1.25,8.97],[96416.8,2.49,11.46]];
-  document.getElementById('fut-asks').innerHTML = asks.map(([p,q,s]) => `
-    <div class="ob-line"><div class="ob-depth" style="width:${s*8}%;background:var(--sell-bg)"></div>
-    <span style="color:var(--sell)">${p.toFixed(1)}</span><span style="text-align:right">${q.toFixed(3)}</span><span style="text-align:right;color:var(--text-secondary)">${s.toFixed(2)}</span></div>`).join('');
-  document.getElementById('fut-bids').innerHTML = bids.map(([p,q,s]) => `
-    <div class="ob-line"><div class="ob-depth" style="width:${s*8}%;background:var(--buy-bg)"></div>
-    <span style="color:var(--buy)">${p.toFixed(1)}</span><span style="text-align:right">${q.toFixed(3)}</span><span style="text-align:right;color:var(--text-secondary)">${s.toFixed(2)}</span></div>`).join('');
-})();
-
-// Render 1:1 Binance Candlestick Chart
-const kBars = [
-  [94300,94520,94010,94120],[94120,94400,93950,94280],[94280,94350,93700,93820],
-  [93820,93980,93420,93586],[93586,94150,93510,94050],[94050,94600,93990,94510],
-  [94510,94920,94380,94820],[94820,95200,94650,95090],[95090,95180,94720,94880],
-  [94880,95540,94850,95460],[95460,96100,95390,95980],[95980,96520,95880,96350],
-  [96350,96480,96010,96180],[96180,96580,96120,96420]
+// Render Realistic Binance Futures Chart (Candles + Smooth MA7/25/99 + Volume Sub-pane + Watermark)
+const bars = [
+  [94100,94420,93880,94020,42],[94020,94250,93650,93780,58],[93780,93960,93380,93520,76],
+  [93520,94080,93420,93990,64],[93990,94320,93820,94210,51],[94210,94760,94150,94680,69],
+  [94680,94890,94410,94520,38],[94520,95120,94480,95040,72],[95040,95460,94920,95380,66],
+  [95380,95390,94860,94980,45],[94980,95680,94950,95590,63],[95590,96120,95510,96020,84],
+  [96020,96480,95920,96360,79],[96360,96420,95980,96110,49],[96110,96590,96080,96490,71],
+  [96490,96720,96240,96350,55],[96350,96540,96090,96220,44],[96220,96610,96150,96420.5,68]
 ];
 
-function renderFuturesChart() {
-  const cv = document.getElementById('fut-canvas');
+function drawDesktopChart() {
+  const cv = document.getElementById('fut-kline');
   if (!cv) return;
   const dpr = window.devicePixelRatio || 1;
   const r = cv.parentElement.getBoundingClientRect();
+  if (!r.width) return;
   cv.width = r.width * dpr; cv.height = r.height * dpr;
   const ctx = cv.getContext('2d'); ctx.scale(dpr, dpr);
   const W = r.width, H = r.height;
-  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
   ctx.clearRect(0, 0, W, H);
 
-  const minP = 92800, maxP = 98100, padL = 12, padR = 72, padT = 28, padB = 22;
-  const pw = W - padL - padR, ph = H - padT - padB;
-  const yOf = p => padT + (1 - (p - minP) / (maxP - minP)) * ph;
+  const padL = 8, padR = 68, topH = H * 0.74, volTop = H * 0.78, volH = H * 0.17;
+  const pw = W - padL - padR;
+  const minP = 93000, maxP = 97900;
+  const yOf = p => 24 + (1 - (p - minP) / (maxP - minP)) * (topH - 28);
 
-  // Grid
-  ctx.strokeStyle = isLight ? '#EAECEF' : '#1E2329';
-  ctx.fillStyle = '#848E9C'; ctx.font = '11px Consolas, monospace';
-  for (let p = 93000; p <= 98000; p += 1000) {
+  // Subtle Binance Watermark
+  ctx.save();
+  ctx.fillStyle = 'rgba(255,255,255,0.025)';
+  ctx.font = 'bold 44px BinanceNova, Arial';
+  ctx.fillText('BINANCE BTCUSDT', pw * 0.24, topH * 0.56);
+  ctx.restore();
+
+  // Gridlines (#202630)
+  ctx.strokeStyle = '#202630'; ctx.lineWidth = 1;
+  ctx.fillStyle = '#707A8A'; ctx.font = '11px BinanceNova, Consolas';
+  for (let p = 93500; p <= 97500; p += 1000) {
     const y = yOf(p);
     ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
-    ctx.fillText(p.toFixed(1), W - padR + 6, y + 4);
+    ctx.fillText(p.toLocaleString('en-US', {minimumFractionDigits:1}), W - padR + 6, y + 4);
   }
+  ctx.beginPath(); ctx.moveTo(0, volTop - 6); ctx.lineTo(W, volTop - 6); ctx.stroke();
 
-  // Optional Liquidation Zone (Subtle Binance Gold/Amber tint)
-  if (document.getElementById('chk-liq').checked) {
-    const yt = yOf(97850), yb = yOf(97400);
-    ctx.fillStyle = 'rgba(240, 185, 11, 0.11)';
+  // Optional Layer: CoinGlass Liquidation Band
+  if (document.getElementById('ov-cg').checked) {
+    const yt = yOf(97650), yb = yOf(97250);
+    ctx.fillStyle = 'rgba(252, 213, 53, 0.10)';
     ctx.fillRect(padL, yt, pw, yb - yt);
-    ctx.fillStyle = '#F0B90B'; ctx.font = '11px "Microsoft YaHei UI", sans-serif';
-    ctx.fillText('空头强平密集区 97,400 - 97,850', padL + 10, yb - 5);
+    ctx.fillStyle = '#F0B90B'; ctx.font = '11px "Microsoft YaHei UI"';
+    ctx.fillText('CoinGlass 空单强平密集带 (97,250 - 97,650 · 约$4.8亿)', padL + 10, yb - 5);
   }
 
-  const step = pw / kBars.length;
-  const xOf = i => padL + step * i + step / 2;
-  kBars.forEach(([o,h,l,c], i) => {
-    const x = xOf(i), up = c >= o;
-    ctx.strokeStyle = up ? '#0ECB81' : '#F6465D';
-    ctx.fillStyle = up ? '#0ECB81' : '#F6465D';
+  const step = pw / bars.length;
+  const xOf = i => padL + step * i + step * 0.5;
+
+  // Candles + Volume Sub-pane
+  bars.forEach(([o,h,l,c,v], i) => {
+    const x = xOf(i), up = c >= o, col = up ? '#2EBD85' : '#F6465D';
+    ctx.strokeStyle = col; ctx.fillStyle = col;
     ctx.beginPath(); ctx.moveTo(x, yOf(h)); ctx.lineTo(x, yOf(l)); ctx.stroke();
-    const top = yOf(Math.max(o,c)), bot = yOf(Math.min(o,c));
-    ctx.fillRect(x - step*0.28, top, step*0.56, Math.max(2, bot - top));
+    const bt = yOf(Math.max(o,c)), bb = yOf(Math.min(o,c));
+    ctx.fillRect(x - step*0.3, bt, step*0.6, Math.max(2, bb - bt));
+
+    // Volume bar
+    const vh = (v / 100) * volH;
+    ctx.globalAlpha = 0.75;
+    ctx.fillRect(x - step*0.3, volTop + volH - vh, step*0.6, vh);
+    ctx.globalAlpha = 1;
   });
 
-  // Optional Lead Trader Markers & Cost Line
-  if (document.getElementById('chk-lead').checked) {
-    const yAvg = yOf(93800);
-    ctx.save(); ctx.strokeStyle = '#F0B90B'; ctx.setLineDash([5, 4]);
-    ctx.beginPath(); ctx.moveTo(padL, yAvg); ctx.lineTo(W - padR, yAvg); ctx.stroke();
-    ctx.fillStyle = '#F0B90B'; ctx.fillRect(W - padR + 2, yAvg - 9, 68, 18);
-    ctx.fillStyle = '#181A20'; ctx.font = 'bold 10px Consolas'; ctx.fillText('鎏渊 93800', W - padR + 5, yAvg + 3);
+  // Smooth MA(7) & MA(25) Lines
+  function drawMA(period, color) {
+    ctx.strokeStyle = color; ctx.lineWidth = 1.3; ctx.beginPath();
+    bars.forEach((_, i) => {
+      const slice = bars.slice(Math.max(0, i - period + 1), i + 1);
+      const avg = slice.reduce((s, b) => s + b[3], 0) / slice.length;
+      const x = xOf(i), y = yOf(avg);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+  drawMA(4, '#F0B90B');
+  drawMA(9, '#EB40B5');
+
+  // Current Price Tag on Right Axis (#2EBD85)
+  const py = yOf(96420.5);
+  ctx.fillStyle = '#2EBD85'; ctx.fillRect(W - padR, py - 9, 66, 18);
+  ctx.fillStyle = '#FFFFFF'; ctx.font = 'bold 11px Consolas'; ctx.fillText('96,420.5', W - padR + 5, py + 4);
+
+  // Optional Layer: Lead Trader [鎏渊] Markers & Cost Line
+  if (document.getElementById('ov-trader').checked) {
+    const ay = yOf(93800);
+    ctx.save(); ctx.strokeStyle = '#FCD535'; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(padL, ay); ctx.lineTo(W - padR, ay); ctx.stroke();
+    ctx.fillStyle = '#FCD535'; ctx.fillRect(W - padR, ay - 9, 66, 18);
+    ctx.fillStyle = '#202630'; ctx.font = 'bold 10px Consolas'; ctx.fillText('鎏渊93800', W - padR + 3, ay + 3);
     ctx.restore();
 
-    [[0, 94010, 'B 建多 8.0', '#0ECB81', false], [3, 93420, 'B 加多 12.0', '#0ECB81', false], [11, 96520, 'S 减多 6.0', '#F6465D', true]]
-      .forEach(([idx, px, txt, col, above]) => {
-        const x = xOf(idx), y = yOf(px) + (above ? -18 : 20);
-        ctx.font = 'bold 11px "Microsoft YaHei UI", sans-serif';
-        const w = ctx.measureText(txt).width + 10;
-        ctx.fillStyle = col; ctx.beginPath(); ctx.roundRect(x - w/2, y - 9, w, 18, 2); ctx.fill();
-        ctx.fillStyle = '#FFFFFF'; ctx.fillText(txt, x - w/2 + 5, y + 4);
+    [[1, 93650, 'B 建多8.0', '#2EBD85', false], [2, 93380, 'B 加多12.0', '#2EBD85', false], [15, 96720, 'S 减多6.0', '#F6465D', true]]
+      .forEach(([idx, p, txt, bg, top]) => {
+        const x = xOf(idx), y = yOf(p) + (top ? -18 : 18);
+        ctx.font = 'bold 10px "Microsoft YaHei UI"';
+        const w = ctx.measureText(txt).width + 8;
+        ctx.fillStyle = bg; ctx.beginPath(); ctx.roundRect(x - w/2, y - 8, w, 16, 3); ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.fillText(txt, x - w/2 + 4, y + 3);
       });
   }
 }
-window.addEventListener('resize', renderFuturesChart);
-setTimeout(renderFuturesChart, 30);
+window.addEventListener('resize', drawDesktopChart);
+setTimeout(drawDesktopChart, 40);
 </script>
 </body>
 </html>
