@@ -1,0 +1,15 @@
+# Build & dependencies
+node_modules/
+dist/
+target/
+build/
+
+# Local runtime & temporary artifacts
+.tmp/
+.superpowers/
+*.log
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+.env
+.env.*
