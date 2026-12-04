@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/bcm-core",
     "crates/bcm-storage",
+    "crates/bcm-binance",
 ]
 
 [workspace.package]
@@ -12,10 +13,17 @@ license = "MIT"
 
 [workspace.dependencies]
 bcm-core = { path = "crates/bcm-core" }
+bcm-storage = { path = "crates/bcm-storage" }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.14"
 thiserror = "2.0"
+tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tokio-util = "0.7"
 ts-rs = "10.1"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

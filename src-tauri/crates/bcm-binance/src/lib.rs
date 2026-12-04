@@ -1,0 +1,223 @@
+pub mod endpoints;
+pub mod ws_ticker;
+
+pub use endpoints::{EndpointPool, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS};
+pub use ws_ticker::{
+    parse_mini_ticker_frame, spawn_mini_ticker_stream, DEFAULT_FSTREAM_WS_URLS,
+};
+
+use std::sync::Once;
+use thiserror::Error;
+
+static RUSTLS_INIT: Once = Once::new();
+
+pub(crate) fn ensure_rustls_provider() {
+    RUSTLS_INIT.call_once(|| {
+        // `ring` compiles purely with MSVC/NDK without requiring external CMake/NASM on Windows/Android.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum BinanceNetError {
+    #[error("rate limited: {0}")]
+    RateLimited(String),
+    #[error("region or firewall blocked: HTTP {0}")]
+    RegionBlocked(u16),
+    #[error("binance business busy: {0}")]
+    BusinessBusy(String),
+    #[error("all endpoints failed: {0}")]
+    AllEndpointsFailed(String),
+    #[error("network transport error: {0}")]
+    Transport(String),
+    #[error("invalid response payload: {0}")]
+    InvalidPayload(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcm_core::ProxyMode;
+    use futures_util::SinkExt;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    async fn spawn_http_stub(
+        status_line: &'static str,
+        body: &'static str,
+        delay: Duration,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn test_probe_all_ranks_fastest_healthy_endpoint_first() {
+        let slow_url = spawn_http_stub(
+            "200 OK",
+            r#"{"serverTime":1700000000000}"#,
+            Duration::from_millis(120),
+        )
+        .await;
+        let fast_url = spawn_http_stub(
+            "200 OK",
+            r#"{"serverTime":1700000000001}"#,
+            Duration::from_millis(5),
+        )
+        .await;
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind closed");
+        let closed_addr = closed_listener.local_addr().expect("closed addr");
+        drop(closed_listener);
+        let dead_url = format!("http://{closed_addr}");
+
+        let pool = EndpointPool::new(
+            vec![dead_url.clone(), slow_url.clone(), fast_url.clone()],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_millis(800),
+        )
+        .expect("create pool");
+
+        let report = pool.probe_all("/fapi/v1/time").await;
+        assert_eq!(report.len(), 3);
+        assert_eq!(report[0].base_url, fast_url);
+        assert!(report[0].healthy);
+        assert_eq!(report[1].base_url, slow_url);
+        assert!(report[1].healthy);
+        assert_eq!(report[2].base_url, dead_url);
+        assert!(!report[2].healthy);
+        assert!(report[2].last_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_failover_skips_451_and_11012005_to_healthy_mirror() {
+        let blocked_451 = spawn_http_stub(
+            "451 Unavailable For Legal Reasons",
+            r#"{"code":0,"msg":"Service unavailable"}"#,
+            Duration::ZERO,
+        )
+        .await;
+        let busy_11012005 = spawn_http_stub(
+            "200 OK",
+            r#"{"code":"11012005","message":"system busy","success":false}"#,
+            Duration::ZERO,
+        )
+        .await;
+        let healthy_mirror = spawn_http_stub(
+            "200 OK",
+            r#"{"serverTime":1700000000999}"#,
+            Duration::ZERO,
+        )
+        .await;
+
+        let pool = EndpointPool::new(
+            vec![
+                blocked_451.clone(),
+                busy_11012005.clone(),
+                healthy_mirror.clone(),
+            ],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+
+        let json = pool
+            .get_json("/bapi/futures/v1/friendly/future/copy-trade/home-page/query-list")
+            .await
+            .expect("failover should succeed on third endpoint");
+        assert_eq!(json["serverTime"], 1_700_000_000_999_i64);
+
+        let health = pool.snapshot_health().await;
+        let h_451 = health.iter().find(|h| h.base_url == blocked_451).unwrap();
+        let h_busy = health.iter().find(|h| h.base_url == busy_11012005).unwrap();
+        let h_ok = health.iter().find(|h| h.base_url == healthy_mirror).unwrap();
+        assert!(!h_451.healthy);
+        assert!(h_451.last_error.as_deref().unwrap_or("").contains("451"));
+        assert!(!h_busy.healthy);
+        assert!(
+            h_busy
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("11012005")
+        );
+        assert!(h_ok.healthy);
+    }
+
+    #[test]
+    fn test_parse_mini_ticker_skips_invalid_entries_and_keeps_valid_ticks() {
+        let raw = r#"[
+            {"e":"24hrMiniTicker","E":1700000001000,"s":"BTCUSDT","c":"96500.50","o":"94000.00","h":"97000.00","l":"93500.00","v":"12345.6","q":"1180000000.0"},
+            {"e":"24hrMiniTicker","E":1700000001001,"s":"BROKENUSDT","c":"not-a-number","o":"10.0","h":"11.0","l":"9.0","v":"1","q":"10"},
+            {"e":"24hrMiniTicker","E":1700000001002,"s":"ETHUSDT","c":"3620.25","o":"3500.00","h":"3650.00","l":"3480.00","v":"88000","q":"318000000.0"}
+        ]"#;
+
+        let ticks = parse_mini_ticker_frame(raw);
+        assert_eq!(ticks.len(), 2);
+        assert_eq!(ticks[0].symbol, "BTCUSDT");
+        assert!((ticks[0].last_price - 96500.50).abs() < 1e-6);
+        assert_eq!(ticks[1].symbol, "ETHUSDT");
+        assert!((ticks[1].last_price - 3620.25).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn test_spawn_mini_ticker_stream_receives_ws_batches_and_stops_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+        let addr = listener.local_addr().expect("ws addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream)
+                    .await
+                    .expect("accept ws");
+                let payload = r#"[{"e":"24hrMiniTicker","E":1700000002000,"s":"SOLUSDT","c":"215.5","o":"200.0","h":"218.0","l":"198.0","v":"5000","q":"1050000"}]"#;
+                let _ = ws
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        payload.into(),
+                    ))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        let cancel = CancellationToken::new();
+        let handle = spawn_mini_ticker_stream(
+            vec![format!("ws://{addr}/ws/!miniTicker@arr")],
+            tx,
+            cancel.clone(),
+        );
+
+        let batch = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ws timeout")
+            .expect("broadcast recv");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].symbol, "SOLUSDT");
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("join timeout");
+    }
+}
