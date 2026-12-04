@@ -6,6 +6,7 @@ build/
 
 # Local runtime & temporary artifacts
 .tmp/
+.worktrees/
 .superpowers/
 *.log
 *.sqlite3
