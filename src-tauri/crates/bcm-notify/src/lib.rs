@@ -1,0 +1,452 @@
+pub mod channels;
+pub mod cooldown;
+
+use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, AppSettings, VoicePhoneProvider};
+use channels::{send_channel_payload, validate_channel_credentials};
+use cooldown::CooldownGuard;
+use serde::{Deserialize, Serialize};
+use std::sync::Once;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+use ts_rs::TS;
+
+static RUSTLS_INIT: Once = Once::new();
+
+fn ensure_rustls_provider() {
+    RUSTLS_INIT.call_once(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum NotifyError {
+    #[error("invalid notification config: {0}")]
+    InvalidConfig(String),
+    #[error("phone alert cooldown active ({remaining_secs}s remaining)")]
+    CooldownActive { remaining_secs: u64 },
+    #[error("notification http delivery failed: {0}")]
+    HttpFailed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub enum ChannelKind {
+    FeishuWebhook,
+    WechatPushPlus,
+    WechatWxPusher,
+    VoicePhonePushPlus,
+    VoicePhoneMiaotixing,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelSecrets {
+    pub feishu_webhook_url: Option<String>,
+    pub pushplus_token: Option<String>,
+    pub wxpusher_app_token: Option<String>,
+    pub wxpusher_uid: Option<String>,
+    pub miaotixing_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyEndpointOverrides {
+    pub pushplus_wechat_url: String,
+    pub pushplus_voice_url: String,
+    pub wxpusher_url: String,
+    pub miaotixing_url: String,
+}
+
+impl Default for NotifyEndpointOverrides {
+    fn default() -> Self {
+        Self {
+            pushplus_wechat_url: "https://www.pushplus.plus/send".into(),
+            pushplus_voice_url: "https://www.pushplus.plus/send".into(),
+            wxpusher_url: "https://wxpusher.zjiecode.com/api/send/message".into(),
+            miaotixing_url: "https://miaotixing.com/trigger".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DispatchOutcome {
+    pub delivered: Vec<ChannelKind>,
+    pub skipped_cooldown: Vec<ChannelKind>,
+    pub errors: Vec<(ChannelKind, String)>,
+}
+
+pub struct NotificationBus {
+    http: reqwest::Client,
+    endpoints: NotifyEndpointOverrides,
+    phone_cooldown: CooldownGuard,
+}
+
+impl NotificationBus {
+    pub fn new_with_endpoints(http: reqwest::Client, endpoints: NotifyEndpointOverrides) -> Self {
+        ensure_rustls_provider();
+        Self {
+            http,
+            endpoints,
+            phone_cooldown: CooldownGuard::new(),
+        }
+    }
+
+    pub fn new_default() -> Self {
+        ensure_rustls_provider();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self::new_with_endpoints(http, NotifyEndpointOverrides::default())
+    }
+
+    pub async fn dispatch(
+        &self,
+        event: &AlertEvent,
+        settings: &AppSettings,
+        secrets: &ChannelSecrets,
+    ) -> DispatchOutcome {
+        let mut outcome = DispatchOutcome::default();
+
+        let mut msg_channels = Vec::new();
+        if settings.feishu_enabled {
+            msg_channels.push(ChannelKind::FeishuWebhook);
+        }
+        if settings.wechat_pushplus_enabled {
+            msg_channels.push(ChannelKind::WechatPushPlus);
+        }
+        if settings.wxpusher_enabled {
+            msg_channels.push(ChannelKind::WechatWxPusher);
+        }
+
+        for kind in msg_channels {
+            match send_channel_payload(&self.http, &self.endpoints, kind, event, secrets).await {
+                Ok(()) => outcome.delivered.push(kind),
+                Err(err) => outcome.errors.push((kind, err.to_string())),
+            }
+        }
+
+        if settings.voice_phone_enabled && event.severity == AlertSeverity::CriticalPhone {
+            let phone_kind = match settings.voice_phone_provider {
+                VoicePhoneProvider::PushPlusVoice => ChannelKind::VoicePhonePushPlus,
+                VoicePhoneProvider::Miaotixing => ChannelKind::VoicePhoneMiaotixing,
+            };
+
+            if let Err(err) = validate_channel_credentials(phone_kind, secrets) {
+                outcome.errors.push((phone_kind, err.to_string()));
+                return outcome;
+            }
+
+            let cooldown_key = if event.cooldown_key.trim().is_empty() {
+                "global:phone".to_string()
+            } else {
+                format!("phone:{}", event.cooldown_key.trim())
+            };
+            let cooldown_dur = Duration::from_secs(settings.phone_cooldown_secs);
+
+            match self.phone_cooldown.try_acquire(&cooldown_key, cooldown_dur) {
+                Ok(()) => {
+                    match send_channel_payload(
+                        &self.http,
+                        &self.endpoints,
+                        phone_kind,
+                        event,
+                        secrets,
+                    )
+                    .await
+                    {
+                        Ok(()) => outcome.delivered.push(phone_kind),
+                        Err(err) => {
+                            self.phone_cooldown.release(&cooldown_key);
+                            outcome.errors.push((phone_kind, err.to_string()));
+                        }
+                    }
+                }
+                Err(_remaining) => {
+                    outcome.skipped_cooldown.push(phone_kind);
+                }
+            }
+        }
+
+        outcome
+    }
+
+    pub async fn send_test(
+        &self,
+        kind: ChannelKind,
+        secrets: &ChannelSecrets,
+    ) -> Result<(), NotifyError> {
+        validate_channel_credentials(kind, secrets)?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let test_event = AlertEvent {
+            id: format!("test-{now_ms}"),
+            category: AlertCategory::SystemTest,
+            severity: AlertSeverity::CriticalPhone,
+            cooldown_key: format!("manual-test-{now_ms}"),
+            title: "币安增强终端 · 通道连通测试".into(),
+            summary: "如果您收到此消息或语音来电，说明通知与紧急叫醒通道已配置成功。".into(),
+            symbol: Some("BTCUSDT".into()),
+            timestamp_ms: now_ms,
+        };
+        send_channel_payload(&self.http, &self.endpoints, kind, &test_event, secrets).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, AppSettings, VoicePhoneProvider};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_capture_server(
+        status_line: &'static str,
+        resp_body: &'static str,
+        delay: Duration,
+    ) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+
+        let hits_clone = hits.clone();
+        let bodies_clone = bodies.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let h = hits_clone.clone();
+                let b = bodies_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some((_, body_part)) = raw.split_once("\r\n\r\n") {
+                        b.lock().unwrap().push(body_part.to_string());
+                    }
+                    h.fetch_add(1, Ordering::SeqCst);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), hits, bodies)
+    }
+
+    fn sample_event(severity: AlertSeverity, key: &str) -> AlertEvent {
+        AlertEvent {
+            id: "ev-notify-1".into(),
+            category: AlertCategory::MarketAnomaly,
+            severity,
+            cooldown_key: key.into(),
+            title: "ETHUSDT 1m 急速跳水 -3.8%".into(),
+            summary: "短时主力主动砸盘 4,200 万 USDT".into(),
+            symbol: Some("ETHUSDT".into()),
+            timestamp_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_feishu_and_pushplus_wechat_payload_format() {
+        let (feishu_url, feishu_hits, feishu_bodies) =
+            spawn_capture_server("200 OK", r#"{"code":0,"msg":"success"}"#, Duration::ZERO).await;
+        let (pp_url, pp_hits, pp_bodies) =
+            spawn_capture_server("200 OK", r#"{"code":200,"msg":"ok"}"#, Duration::ZERO).await;
+        let (voice_url, voice_hits, _) =
+            spawn_capture_server("200 OK", r#"{"code":200,"msg":"ok"}"#, Duration::ZERO).await;
+
+        let bus = NotificationBus::new_with_endpoints(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            NotifyEndpointOverrides {
+                pushplus_wechat_url: format!("{pp_url}/send"),
+                pushplus_voice_url: format!("{voice_url}/voice"),
+                wxpusher_url: "http://127.0.0.1:9/unused".into(),
+                miaotixing_url: "http://127.0.0.1:9/unused".into(),
+            },
+        );
+
+        let settings = AppSettings {
+            feishu_enabled: true,
+            wechat_pushplus_enabled: true,
+            voice_phone_enabled: true,
+            voice_phone_provider: VoicePhoneProvider::PushPlusVoice,
+            ..AppSettings::default()
+        };
+        let secrets = ChannelSecrets {
+            feishu_webhook_url: Some(format!("{feishu_url}/hook")),
+            pushplus_token: Some("pp_tok_123456".into()),
+            ..ChannelSecrets::default()
+        };
+
+        let outcome = bus
+            .dispatch(
+                &sample_event(AlertSeverity::Important, "ETHUSDT:dip"),
+                &settings,
+                &secrets,
+            )
+            .await;
+
+        assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+        assert_eq!(feishu_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(pp_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            voice_hits.load(Ordering::SeqCst),
+            0,
+            "Important (non-CriticalPhone) must NOT dial voice phone"
+        );
+
+        let feishu_json: serde_json::Value =
+            serde_json::from_str(&feishu_bodies.lock().unwrap()[0]).expect("feishu json");
+        assert_eq!(feishu_json["msg_type"], "interactive");
+
+        let pp_json: serde_json::Value =
+            serde_json::from_str(&pp_bodies.lock().unwrap()[0]).expect("pp json");
+        assert_eq!(pp_json["token"], "pp_tok_123456");
+        assert_eq!(pp_json["template"], "markdown");
+        assert_eq!(pp_json["channel"], "wechat");
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_triggers_only_dial_once_within_cooldown() {
+        let (voice_url, voice_hits, _) = spawn_capture_server(
+            "200 OK",
+            r#"{"code":200,"msg":"dialed"}"#,
+            Duration::from_millis(60),
+        )
+        .await;
+
+        let bus = NotificationBus::new_with_endpoints(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            NotifyEndpointOverrides {
+                pushplus_wechat_url: "http://127.0.0.1:9/unused".into(),
+                pushplus_voice_url: format!("{voice_url}/voice"),
+                wxpusher_url: "http://127.0.0.1:9/unused".into(),
+                miaotixing_url: "http://127.0.0.1:9/unused".into(),
+            },
+        );
+
+        let settings = AppSettings {
+            voice_phone_enabled: true,
+            voice_phone_provider: VoicePhoneProvider::PushPlusVoice,
+            phone_cooldown_secs: 300,
+            ..AppSettings::default()
+        };
+        let secrets = ChannelSecrets {
+            pushplus_token: Some("pp_voice_token_888".into()),
+            ..ChannelSecrets::default()
+        };
+
+        let ev1 = sample_event(AlertSeverity::CriticalPhone, "ETHUSDT:plunge");
+        let ev2 = sample_event(AlertSeverity::CriticalPhone, "ETHUSDT:plunge");
+
+        let (r1, r2) = tokio::join!(
+            bus.dispatch(&ev1, &settings, &secrets),
+            bus.dispatch(&ev2, &settings, &secrets),
+        );
+
+        assert_eq!(
+            voice_hits.load(Ordering::SeqCst),
+            1,
+            "Exactly one voice phone call must fire during concurrent burst"
+        );
+        let total_delivered = r1.delivered.len() + r2.delivered.len();
+        let total_skipped = r1.skipped_cooldown.len() + r2.skipped_cooldown.len();
+        assert_eq!(total_delivered, 1);
+        assert_eq!(total_skipped, 1);
+        assert!(
+            r1.skipped_cooldown
+                .contains(&ChannelKind::VoicePhonePushPlus)
+                || r2
+                    .skipped_cooldown
+                    .contains(&ChannelKind::VoicePhonePushPlus)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_failed_phone_transport_releases_cooldown_claim() {
+        let (fail_url, fail_hits, _) = spawn_capture_server(
+            "500 Internal Server Error",
+            r#"{"code":500,"msg":"gateway error"}"#,
+            Duration::ZERO,
+        )
+        .await;
+
+        let bus = NotificationBus::new_with_endpoints(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            NotifyEndpointOverrides {
+                pushplus_wechat_url: "http://127.0.0.1:9/unused".into(),
+                pushplus_voice_url: format!("{fail_url}/voice"),
+                wxpusher_url: "http://127.0.0.1:9/unused".into(),
+                miaotixing_url: "http://127.0.0.1:9/unused".into(),
+            },
+        );
+
+        let settings = AppSettings {
+            voice_phone_enabled: true,
+            voice_phone_provider: VoicePhoneProvider::PushPlusVoice,
+            phone_cooldown_secs: 300,
+            ..AppSettings::default()
+        };
+        let secrets = ChannelSecrets {
+            pushplus_token: Some("pp_voice_token_888".into()),
+            ..ChannelSecrets::default()
+        };
+
+        let ev = sample_event(AlertSeverity::CriticalPhone, "BTCUSDT:liq");
+        let first = bus.dispatch(&ev, &settings, &secrets).await;
+        assert_eq!(first.errors.len(), 1);
+        assert!(first.skipped_cooldown.is_empty());
+
+        let second = bus.dispatch(&ev, &settings, &secrets).await;
+        assert_eq!(
+            fail_hits.load(Ordering::SeqCst),
+            2,
+            "Failed transport must release cooldown claim so retry is not muted for 5 minutes"
+        );
+        assert!(second.skipped_cooldown.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_blank_credentials_fail_validation_without_consuming_cooldown() {
+        let (voice_url, voice_hits, _) =
+            spawn_capture_server("200 OK", r#"{"code":200,"msg":"ok"}"#, Duration::ZERO).await;
+
+        let bus = NotificationBus::new_with_endpoints(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            NotifyEndpointOverrides {
+                pushplus_wechat_url: "http://127.0.0.1:9/unused".into(),
+                pushplus_voice_url: format!("{voice_url}/voice"),
+                wxpusher_url: "http://127.0.0.1:9/unused".into(),
+                miaotixing_url: "http://127.0.0.1:9/unused".into(),
+            },
+        );
+
+        let err = bus
+            .send_test(
+                ChannelKind::VoicePhonePushPlus,
+                &ChannelSecrets {
+                    pushplus_token: Some("   ".into()),
+                    ..ChannelSecrets::default()
+                },
+            )
+            .await
+            .expect_err("blank token must fail validation");
+
+        assert!(matches!(err, NotifyError::InvalidConfig(_)));
+        assert_eq!(voice_hits.load(Ordering::SeqCst), 0);
+    }
+}

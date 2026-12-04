@@ -59,6 +59,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcm-notify"
+version = "0.1.0"
+dependencies = [
+ "bcm-core",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "ts-rs",
+]
+
+[[package]]
 name = "bcm-storage"
 version = "0.1.0"
 dependencies = [

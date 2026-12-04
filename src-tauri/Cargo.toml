@@ -4,6 +4,7 @@ members = [
     "crates/bcm-core",
     "crates/bcm-storage",
     "crates/bcm-binance",
+    "crates/bcm-notify",
 ]
 
 [workspace.package]
@@ -12,7 +13,9 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+bcm-binance = { path = "crates/bcm-binance" }
 bcm-core = { path = "crates/bcm-core" }
+bcm-notify = { path = "crates/bcm-notify" }
 bcm-storage = { path = "crates/bcm-storage" }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
