@@ -5,6 +5,7 @@ members = [
     "crates/bcm-storage",
     "crates/bcm-binance",
     "crates/bcm-notify",
+    "crates/bcm-app",
 ]
 
 [workspace.package]

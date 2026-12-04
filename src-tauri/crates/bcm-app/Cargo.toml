@@ -1,0 +1,28 @@
+[package]
+name = "bcm-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "binance-copy-monitor"
+
+[lib]
+name = "bcm_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "binance-copy-monitor"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.0", features = [] }
+
+[dependencies]
+bcm-binance.workspace = true
+bcm-core.workspace = true
+bcm-notify.workspace = true
+bcm-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2.2", features = ["tray-icon"] }
+tokio.workspace = true
+tokio-util.workspace = true
