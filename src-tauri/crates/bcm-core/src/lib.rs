@@ -1,17 +1,19 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub enum ThemeMode {
+    #[default]
     Dark,
     Light,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProxyMode {
+    #[default]
     DirectFirstAuto,
     SystemProxy,
     CustomProxy { url: String },
@@ -77,17 +79,21 @@ pub struct EndpointHealth {
     #[ts(type = "number | null")]
     pub latency_ms: Option<u64>,
     pub healthy: bool,
+    #[serde(default)]
+    pub via_proxy: bool,
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub enum VoicePhoneProvider {
+    #[default]
     PushPlusVoice,
     Miaotixing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct AppSettings {
     pub theme: ThemeMode,
@@ -172,5 +178,14 @@ mod tests {
         assert_eq!(s.proxy_mode, ProxyMode::DirectFirstAuto);
         assert_eq!(s.phone_cooldown_secs, 300);
         assert!(s.popup_enabled);
+    }
+
+    #[test]
+    fn test_app_settings_deserializes_partial_json_with_serde_default() {
+        let partial = r#"{"theme":"Light"}"#;
+        let parsed: AppSettings =
+            serde_json::from_str(partial).expect("partial AppSettings JSON must deserialize");
+        assert_eq!(parsed.theme, ThemeMode::Light);
+        assert_eq!(parsed.phone_cooldown_secs, 300);
     }
 }

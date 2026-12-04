@@ -1,20 +1,24 @@
 pub mod commands;
 
-use bcm_binance::{spawn_mini_ticker_stream, DEFAULT_FSTREAM_WS_URLS};
 use commands::AppCoreState;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tokio::sync::broadcast::error::RecvError;
 
 const PRIORITY_SYMBOLS: &[&str] = &[
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "DOGEUSDT", "XRPUSDT", "SUIUSDT", "ADAUSDT",
     "LINKUSDT", "AVAXUSDT",
 ];
 
+pub fn should_hide_on_window_close(label: &str) -> bool {
+    label == "main"
+}
+
 #[cfg(desktop)]
 fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::CancellationToken) {
     use tauri::menu::{Menu, MenuItem};
-    use tauri::tray::TrayIconBuilder;
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     let Ok(show_item) = MenuItem::with_id(app, "show_main", "显示主界面", true, None::<&str>) else {
         return;
@@ -29,6 +33,19 @@ fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::Cancellation
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
         .tooltip("Binance Futures & Copy Monitor")
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                if let Some(win) = tray.app_handle().get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+        })
         .on_menu_event(move |app_handle, event| match event.id.as_ref() {
             "show_main" => {
                 if let Some(win) = app_handle.get_webview_window("main") {
@@ -51,7 +68,15 @@ fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::Cancellation
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if should_hide_on_window_close(window.label()) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -61,13 +86,18 @@ pub fn run() {
 
             let state = Arc::new(
                 AppCoreState::open_at(&db_path)
-                    .or_else(|_| AppCoreState::new_in_memory())
-                    .expect("initialize AppCoreState"),
+                    .expect("failed to initialize persistent SQLite database"),
             );
             app.manage(state.clone());
 
             #[cfg(desktop)]
             setup_desktop_tray(app, state.shutdown.clone());
+
+            let initial_proxy = state
+                .get_settings_sync()
+                .map(|s| s.proxy_mode)
+                .unwrap_or_default();
+            state.restart_ws_stream(initial_proxy);
 
             let state_probe = state.clone();
             tauri::async_runtime::spawn(async move {
@@ -75,13 +105,7 @@ pub fn run() {
                 let _ = pool.probe_all("/fapi/v1/time").await;
             });
 
-            let (tx, mut rx) = tokio::sync::broadcast::channel(32);
-            let ws_urls: Vec<String> = DEFAULT_FSTREAM_WS_URLS
-                .iter()
-                .map(|u| (*u).to_string())
-                .collect();
-            let _ws_handle = spawn_mini_ticker_stream(ws_urls, tx, state.shutdown.clone());
-
+            let mut rx = state.ticker_tx.subscribe();
             let app_handle = app.handle().clone();
             let state_ticks = state.clone();
             tauri::async_runtime::spawn(async move {
@@ -90,20 +114,28 @@ pub fn run() {
                     tokio::select! {
                         _ = state_ticks.shutdown.cancelled() => break,
                         res = rx.recv() => {
-                            let Ok(batch) = res else { continue; };
-                            let mut emit_subset = Vec::new();
+                            let batch = match res {
+                                Ok(b) => b,
+                                Err(RecvError::Lagged(_)) => continue,
+                                Err(RecvError::Closed) => break,
+                            };
                             {
                                 let mut map = state_ticks.latest_ticks.write().await;
                                 for tick in batch {
-                                    if PRIORITY_SYMBOLS.contains(&tick.symbol.as_str()) {
-                                        emit_subset.push(tick.clone());
-                                    }
                                     map.insert(tick.symbol.clone(), tick);
                                 }
                             }
-                            if !emit_subset.is_empty() && last_emit.elapsed() >= Duration::from_millis(250) {
+                            if last_emit.elapsed() >= Duration::from_millis(250) {
                                 last_emit = Instant::now();
-                                let _ = app_handle.emit("ticker-batch", &emit_subset);
+                                let map = state_ticks.latest_ticks.read().await;
+                                let emit_subset: Vec<_> = PRIORITY_SYMBOLS
+                                    .iter()
+                                    .filter_map(|sym| map.get(*sym).cloned())
+                                    .collect();
+                                drop(map);
+                                if !emit_subset.is_empty() {
+                                    let _ = app_handle.emit("ticker-batch", &emit_subset);
+                                }
                             }
                         }
                     }
@@ -119,10 +151,20 @@ pub fn run() {
             commands::get_secret_status,
             commands::test_channel,
             commands::probe_endpoints,
+            commands::get_endpoint_health,
             commands::list_alerts,
             commands::get_initial_ticks,
             commands::trigger_demo_alert,
+            commands::dismiss_alert_overlay,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Binance Copy Monitor Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building Binance Copy Monitor Tauri application");
+
+    app.run(|app_handle, event| {
+        if matches!(event, RunEvent::Exit) {
+            if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
+                state.shutdown.cancel();
+            }
+        }
+    });
 }

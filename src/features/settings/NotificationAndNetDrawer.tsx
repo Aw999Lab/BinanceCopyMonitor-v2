@@ -108,10 +108,19 @@ export function NotificationAndNetDrawer({
     }
   };
 
+  const applySettingsSafely = async (next: AppSettings) => {
+    try {
+      await onSaveSettings(next);
+      setFeedbackMsg(null);
+    } catch (err) {
+      setFeedbackMsg(`保存配置失败：${String(err)}`);
+    }
+  };
+
   const updateProxyMode = async (kind: 'direct_first_auto' | 'system_proxy' | 'custom_proxy') => {
     const nextProxy: ProxyMode =
       kind === 'custom_proxy' ? { kind: 'custom_proxy', url: customProxyUrl } : { kind };
-    await onSaveSettings({ ...settings, proxy_mode: nextProxy });
+    await applySettingsSafely({ ...settings, proxy_mode: nextProxy });
   };
 
   const activeVoiceKind: ChannelKind =
@@ -483,7 +492,7 @@ export function NotificationAndNetDrawer({
                     type="button"
                     className="bn-btn-gray"
                     onClick={() =>
-                      void onSaveSettings({
+                      void applySettingsSafely({
                         ...settings,
                         proxy_mode: { kind: 'custom_proxy', url: customProxyUrl },
                       })
@@ -515,7 +524,11 @@ export function NotificationAndNetDrawer({
                     <tr key={ep.base_url}>
                       <td>{ep.base_url}</td>
                       <td style={{ color: ep.healthy ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                        {ep.healthy ? '健康直连' : ep.last_error ?? '不可达'}
+                        {ep.healthy
+                          ? ep.via_proxy
+                            ? '代理连通'
+                            : '免梯直连'
+                          : ep.last_error ?? '不可达'}
                       </td>
                       <td>{ep.latency_ms !== null ? `${ep.latency_ms} ms` : '--'}</td>
                     </tr>

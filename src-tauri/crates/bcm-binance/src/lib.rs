@@ -3,7 +3,8 @@ pub mod ws_ticker;
 
 pub use endpoints::{EndpointPool, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS};
 pub use ws_ticker::{
-    parse_mini_ticker_frame, spawn_mini_ticker_stream, DEFAULT_FSTREAM_WS_URLS,
+    parse_mini_ticker_frame, spawn_mini_ticker_stream, spawn_mini_ticker_stream_with_proxy,
+    DEFAULT_FSTREAM_WS_URLS,
 };
 
 use std::sync::Once;
@@ -219,5 +220,51 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .expect("join timeout");
+    }
+
+    #[tokio::test]
+    async fn test_get_json_demotes_unhealthy_endpoint_so_subsequent_calls_skip_it() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+        let addr_a = listener_a.local_addr().expect("addr a");
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_a_clone = hits_a.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener_a.accept().await {
+                let h = hits_a_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 451 Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let healthy_b =
+            spawn_http_stub("200 OK", r#"{"serverTime":1700000099999}"#, Duration::ZERO).await;
+
+        let pool = EndpointPool::new(
+            vec![format!("http://{addr_a}"), healthy_b],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+
+        let _ = pool.get_json("/fapi/v1/time").await.expect("call 1");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        // Call 2 MUST hit healthy_b first without hitting demoted 451 endpoint A again!
+        let _ = pool.get_json("/fapi/v1/time").await.expect("call 2");
+        assert_eq!(
+            hits_a.load(Ordering::SeqCst),
+            1,
+            "Demoted unhealthy endpoint must not be hit first on subsequent requests"
+        );
     }
 }

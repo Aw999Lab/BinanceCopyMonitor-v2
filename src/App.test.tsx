@@ -33,6 +33,11 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
     saveSettings: vi.fn().mockResolvedValue(undefined),
     saveSecret: vi.fn().mockResolvedValue(undefined),
     getSecretStatus: vi.fn().mockResolvedValue({
+      has_feishu_webhook: false,
+      has_pushplus_token: true,
+      has_wxpusher_app_token: false,
+      has_wxpusher_uid: false,
+      has_miaotixing_id: false,
       feishu_webhook_masked: '<empty>',
       pushplus_token_masked: 'pp_l****9999',
       wxpusher_app_token_masked: '<empty>',
@@ -48,12 +53,23 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
         base_url: 'https://fapi.binance.com',
         latency_ms: 14,
         healthy: true,
+        via_proxy: false,
         last_error: null,
       },
       {
         base_url: 'https://www.binance.com',
         latency_ms: 29,
         healthy: true,
+        via_proxy: false,
+        last_error: null,
+      },
+    ]),
+    getEndpointHealth: vi.fn().mockResolvedValue([
+      {
+        base_url: 'https://fapi.binance.com',
+        latency_ms: 14,
+        healthy: true,
+        via_proxy: false,
         last_error: null,
       },
     ]),
@@ -63,6 +79,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       skipped_cooldown: [],
       errors: [],
     }),
+    dismissOverlay: vi.fn().mockResolvedValue(undefined),
     getInitialTicks: vi.fn().mockResolvedValue([
       {
         symbol: 'BTCUSDT',
@@ -190,6 +207,43 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       expect(screen.getByRole('button', { name: '跟单穿透' })).toBeInTheDocument();
     } finally {
       window.matchMedia = origMatchMedia;
+    }
+  });
+
+  it('shows truthful connecting/offline state without fake 96,420.5 prices when ticks are empty and endpoints fail', async () => {
+    const bridge = createMockBridge({
+      getInitialTicks: vi.fn().mockResolvedValue([]),
+      getEndpointHealth: vi.fn().mockResolvedValue([
+        {
+          base_url: 'https://fapi.binance.com',
+          latency_ms: null,
+          healthy: false,
+          via_proxy: false,
+          last_error: 'timeout',
+        },
+      ]),
+    } as Partial<BcmBridge>);
+
+    render(<App bridge={bridge} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/网络连接异常/)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/96,420\.5/)).not.toBeInTheDocument();
+  });
+
+  it('short-circuits main terminal queries when mounted inside #alert-overlay window', async () => {
+    const prevHash = window.location.hash;
+    window.location.hash = '#alert-overlay';
+    try {
+      const bridge = createMockBridge();
+      render(<App bridge={bridge} />);
+      expect(await screen.findByRole('alert')).toBeInTheDocument();
+      expect(bridge.probeEndpoints).not.toHaveBeenCalled();
+      expect(bridge.getInitialTicks).not.toHaveBeenCalled();
+      expect(bridge.onTickerBatch).not.toHaveBeenCalled();
+    } finally {
+      window.location.hash = prevHash;
     }
   });
 });

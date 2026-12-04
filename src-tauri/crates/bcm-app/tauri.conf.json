@@ -37,7 +37,7 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' https://bin.bnbstatic.com data:; img-src 'self' https: data:; connect-src 'self' ipc: http://ipc.localhost https://*.binance.com wss://*.binance.com"
     }
   },
   "bundle": {

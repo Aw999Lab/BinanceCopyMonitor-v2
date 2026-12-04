@@ -1,10 +1,12 @@
 use crate::ensure_rustls_provider;
-use bcm_core::TickerTick;
+use bcm_core::{ProxyMode, TickerTick};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_FSTREAM_WS_URLS: &[&str] = &[
@@ -79,8 +81,99 @@ pub fn parse_mini_ticker_frame(raw_json: &str) -> Vec<TickerTick> {
     out
 }
 
+fn parse_http_proxy_host_port(proxy_url: &str) -> Option<(String, u16)> {
+    let rest = proxy_url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| proxy_url.trim().strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?;
+    let host_port = authority.rsplit('@').next()?;
+    if let Some((h, p)) = host_port.rsplit_once(':') {
+        let port = p.parse::<u16>().ok()?;
+        Some((h.to_string(), port))
+    } else {
+        Some((host_port.to_string(), 8080))
+    }
+}
+
+fn parse_ws_target_host_port(ws_url: &str) -> Option<(String, u16)> {
+    let (default_port, rest) = if let Some(r) = ws_url.strip_prefix("wss://") {
+        (443u16, r)
+    } else if let Some(r) = ws_url.strip_prefix("ws://") {
+        (80u16, r)
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next()?;
+    if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p.parse::<u16>().ok()?;
+        Some((h.to_string(), port))
+    } else {
+        Some((authority.to_string(), default_port))
+    }
+}
+
+async fn connect_ws_with_optional_proxy(
+    target_url: &str,
+    proxy_mode: &ProxyMode,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    let resolved_proxy = match proxy_mode {
+        ProxyMode::DirectFirstAuto => None,
+        ProxyMode::CustomProxy { url } => parse_http_proxy_host_port(url),
+        ProxyMode::SystemProxy => std::env::var("HTTPS_PROXY")
+            .or_else(|_| std::env::var("https_proxy"))
+            .or_else(|_| std::env::var("HTTP_PROXY"))
+            .or_else(|_| std::env::var("http_proxy"))
+            .ok()
+            .and_then(|u| parse_http_proxy_host_port(&u)),
+    };
+
+    if let Some((proxy_host, proxy_port)) = resolved_proxy {
+        if let Some((dst_host, dst_port)) = parse_ws_target_host_port(target_url) {
+            let mut tcp = TcpStream::connect((proxy_host.as_str(), proxy_port))
+                .await
+                .map_err(|e| format!("proxy connect failed: {e}"))?;
+            let connect_req = format!(
+                "CONNECT {dst_host}:{dst_port} HTTP/1.1\r\nHost: {dst_host}:{dst_port}\r\nConnection: keep-alive\r\n\r\n"
+            );
+            tcp.write_all(connect_req.as_bytes())
+                .await
+                .map_err(|e| format!("proxy write failed: {e}"))?;
+
+            let mut resp_buf = [0u8; 1024];
+            let n = tcp
+                .read(&mut resp_buf)
+                .await
+                .map_err(|e| format!("proxy read failed: {e}"))?;
+            let head = String::from_utf8_lossy(&resp_buf[..n]);
+            if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+                return Err(format!("proxy CONNECT rejected: {head}"));
+            }
+
+            let (ws, _) = tokio_tungstenite::client_async_tls(target_url, tcp)
+                .await
+                .map_err(|e| format!("ws handshake over proxy failed: {e}"))?;
+            return Ok(ws);
+        }
+    }
+
+    let (ws, _) = tokio_tungstenite::connect_async(target_url)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ws)
+}
+
 pub fn spawn_mini_ticker_stream(
     ws_urls: Vec<String>,
+    tx: broadcast::Sender<Vec<TickerTick>>,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
+    spawn_mini_ticker_stream_with_proxy(ws_urls, ProxyMode::DirectFirstAuto, tx, shutdown)
+}
+
+pub fn spawn_mini_ticker_stream_with_proxy(
+    ws_urls: Vec<String>,
+    proxy_mode: ProxyMode,
     tx: broadcast::Sender<Vec<TickerTick>>,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
@@ -98,11 +191,11 @@ pub fn spawn_mini_ticker_stream(
 
             let connect_res = tokio::select! {
                 _ = shutdown.cancelled() => break,
-                res = tokio_tungstenite::connect_async(target_url) => res,
+                res = connect_ws_with_optional_proxy(target_url, &proxy_mode) => res,
             };
 
             match connect_res {
-                Ok((mut ws_stream, _)) => {
+                Ok(mut ws_stream) => {
                     backoff_ms = 500;
                     loop {
                         let next_msg = tokio::select! {

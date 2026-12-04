@@ -1,18 +1,23 @@
-use bcm_binance::{EndpointPool, DEFAULT_FAPI_ENDPOINTS};
+use bcm_binance::{
+    spawn_mini_ticker_stream_with_proxy, EndpointPool, DEFAULT_FAPI_ENDPOINTS,
+    DEFAULT_FSTREAM_WS_URLS,
+};
 use bcm_core::{
     redact_secret, AlertCategory, AlertEvent, AlertSeverity, AppSettings, EndpointHealth,
-    TickerTick,
+    ProxyMode, TickerTick,
 };
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
 use bcm_storage::{DpapiCipher, Storage, StoredAlertRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::RwLock;
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
+use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
+use ts_rs::TS;
 
 const ALLOWED_SECRET_KEYS: &[&str] = &[
     "feishu_webhook",
@@ -22,7 +27,23 @@ const ALLOWED_SECRET_KEYS: &[&str] = &[
     "miaotixing_id",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default)]
+pub struct OverlayGeneration {
+    seq: AtomicU64,
+}
+
+impl OverlayGeneration {
+    pub fn bump(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn is_current(&self, gen_id: u64) -> bool {
+        self.seq.load(Ordering::SeqCst) == gen_id
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct SecretStatus {
     pub has_feishu_webhook: bool,
     pub has_pushplus_token: bool,
@@ -36,7 +57,8 @@ pub struct SecretStatus {
     pub miaotixing_id_masked: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct TestChannelResult {
     pub ok: bool,
     pub message: String,
@@ -47,6 +69,9 @@ pub struct AppCoreState {
     pub endpoint_pool: RwLock<Arc<EndpointPool>>,
     pub notify_bus: Arc<NotificationBus>,
     pub latest_ticks: Arc<RwLock<HashMap<String, TickerTick>>>,
+    pub ticker_tx: broadcast::Sender<Vec<TickerTick>>,
+    pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
+    pub overlay_gen: Arc<OverlayGeneration>,
     pub shutdown: CancellationToken,
 }
 
@@ -64,22 +89,57 @@ impl AppCoreState {
         Self::from_storage(storage)
     }
 
-    fn from_storage(storage: Arc<Storage>) -> Result<Self, String> {
-        let settings = storage.load_settings().map_err(|e| e.to_string())?;
+    fn build_fapi_pool(proxy_mode: ProxyMode) -> Result<EndpointPool, String> {
         let endpoints: Vec<String> = DEFAULT_FAPI_ENDPOINTS
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        let pool = EndpointPool::new(endpoints, settings.proxy_mode, Duration::from_secs(4))
-            .map_err(|e| e.to_string())?;
+        EndpointPool::new(endpoints, proxy_mode, Duration::from_secs(4)).map_err(|e| e.to_string())
+    }
+
+    fn from_storage(storage: Arc<Storage>) -> Result<Self, String> {
+        let settings = storage.load_settings().unwrap_or_default();
+        // Preserve on-disk DB even if persisted CustomProxy URL was malformed; fall back pool safely.
+        let pool = match Self::build_fapi_pool(settings.proxy_mode) {
+            Ok(p) => p,
+            Err(_) => Self::build_fapi_pool(ProxyMode::DirectFirstAuto)?,
+        };
+        let (ticker_tx, _) = broadcast::channel(32);
 
         Ok(Self {
             storage,
             endpoint_pool: RwLock::new(Arc::new(pool)),
             notify_bus: Arc::new(NotificationBus::new_default()),
             latest_ticks: Arc::new(RwLock::new(HashMap::new())),
+            ticker_tx,
+            ws_worker_cancel: Mutex::new(None),
+            overlay_gen: Arc::new(OverlayGeneration::default()),
             shutdown: CancellationToken::new(),
         })
+    }
+
+    pub fn restart_ws_stream(&self, proxy_mode: ProxyMode) {
+        let child_cancel = self.shutdown.child_token();
+        {
+            let mut guard = self
+                .ws_worker_cancel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = guard.take() {
+                prev.cancel();
+            }
+            *guard = Some(child_cancel.clone());
+        }
+        let ws_urls: Vec<String> = DEFAULT_FSTREAM_WS_URLS
+            .iter()
+            .map(|u| (*u).to_string())
+            .collect();
+        std::mem::drop(spawn_mini_ticker_stream_with_proxy(
+            ws_urls,
+            proxy_mode,
+            self.ticker_tx.clone(),
+            child_cancel,
+        ));
     }
 
     pub fn get_settings_sync(&self) -> Result<AppSettings, String> {
@@ -92,15 +152,30 @@ impl AppCoreState {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn apply_and_save_settings(
+        &self,
+        settings: AppSettings,
+    ) -> Result<Arc<EndpointPool>, String> {
+        let prev_proxy = self.get_settings_sync().map(|s| s.proxy_mode).ok();
+        let new_pool = Arc::new(Self::build_fapi_pool(settings.proxy_mode.clone())?);
+        self.save_settings_sync(settings.clone())?;
+        {
+            let mut guard = self.endpoint_pool.write().await;
+            *guard = new_pool.clone();
+        }
+        if prev_proxy.as_ref() != Some(&settings.proxy_mode) {
+            self.restart_ws_stream(settings.proxy_mode);
+        }
+        Ok(new_pool)
+    }
+
     pub fn save_secret_sync(&self, key: &str, value: &str) -> Result<(), String> {
         if !ALLOWED_SECRET_KEYS.contains(&key) {
             return Err(format!("unsupported secret key: {key}"));
         }
         let trimmed = value.trim();
         if trimmed.is_empty() {
-            self.storage
-                .delete_secret(key)
-                .map_err(|e| e.to_string())
+            self.storage.delete_secret(key).map_err(|e| e.to_string())
         } else {
             self.storage
                 .set_secret(key, trimmed)
@@ -194,6 +269,38 @@ impl AppCoreState {
     }
 }
 
+pub fn present_alert_on_host(app: &AppHandle, state: &AppCoreState, ev: &AlertEvent) {
+    let _ = app.emit("alert-event", ev);
+
+    let popup_enabled = state
+        .get_settings_sync()
+        .map(|s| s.popup_enabled)
+        .unwrap_or(true);
+    if !popup_enabled {
+        return;
+    }
+
+    if let Some(overlay) = app.get_webview_window("alert-overlay") {
+        if let Ok(Some(monitor)) = overlay.primary_monitor() {
+            let size = monitor.size();
+            let pos = monitor.position();
+            let x = pos.x + (size.width as i32) - 400;
+            let y = pos.y + (size.height as i32) - 180;
+            let _ = overlay.set_position(PhysicalPosition::new(x.max(0), y.max(0)));
+        }
+        let _ = overlay.show();
+        let gen_id = state.overlay_gen.bump();
+        let gen_tracker = state.overlay_gen.clone();
+        let overlay_clone = overlay.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            if gen_tracker.is_current(gen_id) {
+                let _ = overlay_clone.hide();
+            }
+        });
+    }
+}
+
 #[tauri::command]
 pub async fn get_settings(state: State<'_, Arc<AppCoreState>>) -> Result<AppSettings, String> {
     state.get_settings_sync()
@@ -204,16 +311,10 @@ pub async fn save_settings(
     settings: AppSettings,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
-    state.save_settings_sync(settings.clone())?;
-    let endpoints: Vec<String> = DEFAULT_FAPI_ENDPOINTS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    if let Ok(new_pool) = EndpointPool::new(endpoints, settings.proxy_mode, Duration::from_secs(4))
-    {
-        let mut guard = state.endpoint_pool.write().await;
-        *guard = Arc::new(new_pool);
-    }
+    let new_pool = state.apply_and_save_settings(settings).await?;
+    tauri::async_runtime::spawn(async move {
+        let _ = new_pool.probe_all("/fapi/v1/time").await;
+    });
     Ok(())
 }
 
@@ -260,6 +361,14 @@ pub async fn probe_endpoints(
 }
 
 #[tauri::command]
+pub async fn get_endpoint_health(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<EndpointHealth>, String> {
+    let pool = state.endpoint_pool.read().await.clone();
+    Ok(pool.snapshot_health().await)
+}
+
+#[tauri::command]
 pub async fn list_alerts(
     limit: usize,
     state: State<'_, Arc<AppCoreState>>,
@@ -280,22 +389,21 @@ pub async fn trigger_demo_alert(
     app: AppHandle,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<DispatchOutcome, String> {
-    let settings = state.get_settings_sync()?;
     let (ev, outcome) = state.dispatch_and_record_demo_alert().await?;
-    let _ = app.emit("alert-event", &ev);
-
-    if settings.popup_enabled {
-        if let Some(overlay) = app.get_webview_window("alert-overlay") {
-            let _ = overlay.show();
-            let overlay_clone = overlay.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(6)).await;
-                let _ = overlay_clone.hide();
-            });
-        }
-    }
-
+    present_alert_on_host(&app, &state, &ev);
     Ok(outcome)
+}
+
+#[tauri::command]
+pub async fn dismiss_alert_overlay(
+    app: AppHandle,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<(), String> {
+    let _ = state.overlay_gen.bump();
+    if let Some(overlay) = app.get_webview_window("alert-overlay") {
+        let _ = overlay.hide();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -338,5 +446,59 @@ mod tests {
         let logs = state.list_alerts_sync(10).expect("list alerts");
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].event.id, ev.id);
+    }
+
+    #[tokio::test]
+    async fn test_invalid_custom_proxy_rejected_and_corrupt_proxy_preserves_disk_db() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bcm_proxy_test_{}.sqlite3",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = AppCoreState::open_at(&tmp).expect("open disk state");
+        state
+            .save_secret_sync("pushplus_token", "pp_disk_survives_9999")
+            .expect("save secret");
+
+        let bad_settings = AppSettings {
+            proxy_mode: ProxyMode::CustomProxy {
+                url: "://not-a-valid-proxy-url".into(),
+            },
+            ..AppSettings::default()
+        };
+        let err = state
+            .apply_and_save_settings(bad_settings.clone())
+            .await
+            .expect_err("invalid custom proxy must be rejected before persisting");
+        assert!(err.contains("proxy"));
+
+        // Even if bad proxy settings were written to disk earlier, reopening MUST keep disk DB!
+        state
+            .storage
+            .save_settings(&bad_settings)
+            .expect("force bad settings on disk");
+        drop(state);
+
+        let reopened = AppCoreState::open_at(&tmp).expect("reopen must preserve disk db");
+        let st = reopened.get_secret_status_sync().expect("status");
+        assert!(
+            st.has_pushplus_token,
+            "On-disk secrets must survive invalid proxy fallback"
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_overlay_generation_and_close_to_tray_policy() {
+        assert!(crate::should_hide_on_window_close("main"));
+        assert!(!crate::should_hide_on_window_close("other"));
+
+        let tracker = OverlayGeneration::default();
+        let g1 = tracker.bump();
+        let g2 = tracker.bump();
+        assert!(!tracker.is_current(g1));
+        assert!(tracker.is_current(g2));
     }
 }

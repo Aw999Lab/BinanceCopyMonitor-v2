@@ -56,6 +56,7 @@ function calcChangePct(tick: TickerTick): number {
 function speakAlertIfAvailable(ev: AlertEvent) {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
   try {
+    window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(`${ev.title}。${ev.summary}`);
     utter.lang = 'zh-CN';
     utter.rate = 1.1;
@@ -70,6 +71,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     typeof window !== 'undefined' && window.location.hash === '#alert-overlay';
 
   const [settings, setSettings] = useState<AppSettings>(INITIAL_SETTINGS);
+  const settingsRef = useRef<AppSettings>(INITIAL_SETTINGS);
   const [section, setSection] = useState<NavSection>('futures');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [tickMap, setTickMap] = useState<Record<string, TickerTick>>({});
@@ -100,11 +102,34 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     let unlistenTicks: (() => void) | undefined;
     let unlistenAlerts: (() => void) | undefined;
 
+    if (isOverlayWindow) {
+      void bridge.getSettings().then((s) => {
+        if (!mounted) return;
+        document.documentElement.setAttribute(
+          'data-theme',
+          s.theme === 'Light' ? 'light' : 'dark',
+        );
+        settingsRef.current = s;
+        setSettings(s);
+      });
+
+      void bridge.onAlertEvent((ev) => {
+        if (mounted) setActiveToast(ev);
+      }).then((fn) => {
+        unlistenAlerts = fn;
+      });
+
+      return () => {
+        mounted = false;
+        unlistenAlerts?.();
+      };
+    }
+
     void Promise.all([
       bridge.getSettings(),
       bridge.getInitialTicks(),
       bridge.listAlerts(10),
-      bridge.probeEndpoints(),
+      bridge.getEndpointHealth(),
     ]).then(([s, initial, rows, eps]) => {
       if (!mounted) return;
       const nextTicks: Record<string, TickerTick> = {};
@@ -115,6 +140,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         'data-theme',
         s.theme === 'Light' ? 'light' : 'dark',
       );
+      settingsRef.current = s;
       setSettings(s);
       setTickMap((prev) => ({ ...nextTicks, ...prev }));
       setAlertHistory(rows);
@@ -137,6 +163,9 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     void bridge.onAlertEvent((ev) => {
       if (!mounted) return;
       setActiveToast(ev);
+      if (settingsRef.current.tts_enabled) {
+        speakAlertIfAvailable(ev);
+      }
     }).then((fn) => {
       unlistenAlerts = fn;
     });
@@ -146,25 +175,12 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       unlistenTicks?.();
       unlistenAlerts?.();
     };
-  }, [bridge]);
+  }, [bridge, isOverlayWindow]);
+
+  const btcTick: TickerTick | undefined = tickMap['BTCUSDT'];
 
   useEffect(() => {
-    if (activeToast && settings.tts_enabled && !isOverlayWindow) {
-      speakAlertIfAvailable(activeToast);
-    }
-  }, [activeToast, settings.tts_enabled, isOverlayWindow]);
-
-  const btcTick: TickerTick = tickMap['BTCUSDT'] ?? {
-    symbol: 'BTCUSDT',
-    last_price: 96420.5,
-    open_price: 93000.0,
-    high_price: 96880.0,
-    low_price: 93150.0,
-    quote_volume: 1_950_000_000,
-    event_time_ms: 0,
-  };
-
-  useEffect(() => {
+    if (isOverlayWindow) return;
     const cvs = canvasRef.current;
     if (!cvs || typeof cvs.getContext !== 'function') return;
     let ctx: CanvasRenderingContext2D | null = null;
@@ -232,15 +248,16 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       ctx.font = '11px Arial';
       ctx.fillText('重点监控带单员均价线 93,800.0 (实际动态杠杆 ~4.74x)', 14, avgY - 6);
     }
-  }, [btcTick.last_price, settings.theme, showTraderOverlay, showLiqOverlay, section]);
+  }, [btcTick?.last_price, settings.theme, showTraderOverlay, showLiqOverlay, section, isOverlayWindow]);
 
   const handleSaveSettings = async (next: AppSettings) => {
+    await bridge.saveSettings(next);
+    settingsRef.current = next;
     setSettings(next);
     document.documentElement.setAttribute(
       'data-theme',
       next.theme === 'Light' ? 'light' : 'dark',
     );
-    await bridge.saveSettings(next);
   };
 
   const handleToggleTheme = async () => {
@@ -254,11 +271,16 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     setAlertHistory(rows);
   };
 
-  const fastestHealthyMs = useMemo(() => {
-    const healthy = endpoints.filter((e) => e.healthy && e.latency_ms !== null);
+  const bestHealthyEndpoint = useMemo(() => {
+    const healthy = endpoints.filter((e) => e.healthy);
     if (healthy.length === 0) return null;
-    return Math.min(...healthy.map((e) => e.latency_ms ?? 999));
+    return [...healthy].sort(
+      (a, b) => (a.latency_ms ?? Number.MAX_SAFE_INTEGER) - (b.latency_ms ?? Number.MAX_SAFE_INTEGER),
+    )[0];
   }, [endpoints]);
+
+  const allEndpointsUnhealthy = endpoints.length > 0 && endpoints.every((e) => !e.healthy);
+  const hasLiveTicks = Object.keys(tickMap).length > 0;
 
   if (isOverlayWindow) {
     const fallbackAlert: AlertEvent = activeToast ?? {
@@ -271,27 +293,38 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       symbol: 'BTCUSDT',
       timestamp_ms: Date.now(),
     };
-    return <SignalToast event={fallbackAlert} standalone />;
+    return (
+      <SignalToast
+        event={fallbackAlert}
+        standalone
+        onDismiss={() => void bridge.dismissOverlay()}
+      />
+    );
   }
 
-  const btcPct = calcChangePct(btcTick);
+  const btcPct = btcTick ? calcChangePct(btcTick) : 0;
+  const btcRefPrice = btcTick?.last_price ?? 0;
   const capitalNum = Math.max(0, Number(capitalInput.replace(/,/g, '')) || 0);
   const suggestedNotional = capitalNum * 4.74 * copyRatio;
-  const suggestedBtcQty = btcTick.last_price > 0 ? suggestedNotional / btcTick.last_price : 0;
+  const suggestedBtcQty = btcRefPrice > 0 ? suggestedNotional / btcRefPrice : 0;
 
-  const asks = [0.6, 0.5, 0.4, 0.3, 0.2, 0.1].map((offset, idx) => ({
-    price: btcTick.last_price + offset * 5,
-    qty: 0.38 + idx * 0.27,
-    total: 1.2 + (6 - idx) * 0.65,
-    pct: 22 + (6 - idx) * 11,
-  }));
+  const asks = btcTick
+    ? [0.6, 0.5, 0.4, 0.3, 0.2, 0.1].map((offset, idx) => ({
+        price: btcTick.last_price + offset * 5,
+        qty: 0.38 + idx * 0.27,
+        total: 1.2 + (6 - idx) * 0.65,
+        pct: 22 + (6 - idx) * 11,
+      }))
+    : [];
 
-  const bids = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6].map((offset, idx) => ({
-    price: btcTick.last_price - offset * 5,
-    qty: 0.52 + idx * 0.31,
-    total: 0.9 + (idx + 1) * 0.72,
-    pct: 20 + (idx + 1) * 12,
-  }));
+  const bids = btcTick
+    ? [0.1, 0.2, 0.3, 0.4, 0.5, 0.6].map((offset, idx) => ({
+        price: btcTick.last_price - offset * 5,
+        qty: 0.52 + idx * 0.31,
+        total: 0.9 + (idx + 1) * 0.72,
+        pct: 20 + (idx + 1) * 12,
+      }))
+    : [];
 
   return (
     <div>
@@ -420,34 +453,41 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
                     style={{
                       fontSize: 20,
                       fontWeight: 700,
-                      color: btcPct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                      color: btcTick
+                        ? btcPct >= 0
+                          ? 'var(--color-Buy)'
+                          : 'var(--color-Sell)'
+                        : 'var(--color-TertiaryText)',
                       lineHeight: '22px',
                     }}
                   >
-                    {formatPrice(btcTick.last_price)}
+                    {btcTick ? formatPrice(btcTick.last_price) : '--'}
                   </div>
                   <div
                     style={{
                       fontSize: 11,
-                      color: btcPct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                      color: btcTick
+                        ? btcPct >= 0
+                          ? 'var(--color-Buy)'
+                          : 'var(--color-Sell)'
+                        : 'var(--color-TertiaryText)',
                     }}
                   >
-                    {btcPct >= 0 ? '+' : ''}
-                    {btcPct.toFixed(2)}%
+                    {btcTick ? `${btcPct >= 0 ? '+' : ''}${btcPct.toFixed(2)}%` : '等待实时行情'}
                   </div>
                 </div>
                 <div className="sym-stat">
                   <span className="sym-stat-k">24h最高价</span>
-                  <span className="sym-stat-v">{formatPrice(btcTick.high_price)}</span>
+                  <span className="sym-stat-v">{btcTick ? formatPrice(btcTick.high_price) : '--'}</span>
                 </div>
                 <div className="sym-stat">
                   <span className="sym-stat-k">24h最低价</span>
-                  <span className="sym-stat-v">{formatPrice(btcTick.low_price)}</span>
+                  <span className="sym-stat-v">{btcTick ? formatPrice(btcTick.low_price) : '--'}</span>
                 </div>
                 <div className="sym-stat">
                   <span className="sym-stat-k dashed-lbl">24h成交额(USDT)</span>
                   <span className="sym-stat-v">
-                    {(btcTick.quote_volume / 1e8).toFixed(2)}亿
+                    {btcTick ? `${(btcTick.quote_volume / 1e8).toFixed(2)}亿` : '--'}
                   </span>
                 </div>
                 <div className="sym-stat">
@@ -611,10 +651,14 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
                   gap: 8,
                   fontSize: 17,
                   fontWeight: 700,
-                  color: btcPct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                  color: btcTick
+                    ? btcPct >= 0
+                      ? 'var(--color-Buy)'
+                      : 'var(--color-Sell)'
+                    : 'var(--color-TertiaryText)',
                 }}
               >
-                {formatPrice(btcTick.last_price)}
+                {btcTick ? formatPrice(btcTick.last_price) : '--'}
               </div>
               <div className="num">
                 {bids.map((row) => (
@@ -635,8 +679,10 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
               <div style={{ fontWeight: 600, marginBottom: 8 }}>市场异动 (短线精灵槽位)</div>
               <div className="num" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span><b>BTCUSDT</b> 实时流连接</span>
-                  <span style={{ color: 'var(--color-Buy)' }}>WebSocket 活跃</span>
+                  <span><b>BTCUSDT</b> 实时行情流</span>
+                  <span style={{ color: hasLiveTicks ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
+                    {hasLiveTicks ? 'WebSocket 活跃' : '等待行情流...'}
+                  </span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span><b>语音直呼</b> 保护锁</span>
@@ -703,7 +749,9 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--color-TertiaryText)' }}>建议折算数量</span>
-                <b style={{ color: 'var(--color-BtnBg)' }}>{suggestedBtcQty.toFixed(3)} BTC</b>
+                <b style={{ color: 'var(--color-BtnBg)' }}>
+                  {btcTick ? `${suggestedBtcQty.toFixed(3)} BTC` : '--'}
+                </b>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--color-TertiaryText)' }}>折合名义仓位</span>
@@ -749,12 +797,21 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       {!isMobile ? (
         <footer className="bn-footer num">
           <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-            <span style={{ color: 'var(--color-Buy)' }}>
-              ● 系统连接稳定
-              {fastestHealthyMs !== null ? ` (免梯直连 ${fastestHealthyMs}ms)` : ''}
-            </span>
+            {allEndpointsUnhealthy ? (
+              <span style={{ color: 'var(--color-Sell)' }}>● 网络连接异常 (点击右上角诊断节点)</span>
+            ) : (
+              <span style={{ color: 'var(--color-Buy)' }}>
+                ● 系统连接稳定
+                {bestHealthyEndpoint && bestHealthyEndpoint.latency_ms !== null
+                  ? ` (${bestHealthyEndpoint.via_proxy ? '代理连通' : '免梯直连'} ${bestHealthyEndpoint.latency_ms}ms)`
+                  : ''}
+              </span>
+            )}
             <span>
-              BTCUSDT <span style={{ color: 'var(--color-Buy)' }}>{formatPrice(btcTick.last_price)}</span>
+              BTCUSDT{' '}
+              <span style={{ color: btcTick ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
+                {btcTick ? formatPrice(btcTick.last_price) : '--'}
+              </span>
             </span>
           </div>
           <div style={{ display: 'flex', gap: 16 }}>

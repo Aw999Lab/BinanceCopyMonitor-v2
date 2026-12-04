@@ -109,38 +109,12 @@ impl SecretCipher for DpapiCipher {
 
 #[cfg(not(windows))]
 impl SecretCipher for DpapiCipher {
-    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
-        const MAGIC: &[u8; 4] = b"BCM1";
-        const MASK: &[u8] = b"bcm-android-local-keystore-seal-v1";
-        let mut out = Vec::with_capacity(MAGIC.len() + plaintext.len() + 1);
-        out.extend_from_slice(MAGIC);
-        let mut checksum: u8 = 0x5A;
-        for (idx, &b) in plaintext.iter().enumerate() {
-            checksum = checksum.wrapping_add(b).rotate_left(1);
-            out.push(b ^ MASK[idx % MASK.len()]);
-        }
-        out.push(checksum);
-        Ok(out)
+    fn seal(&self, _plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
+        // Fail closed on non-Windows targets until Android Keystore AEAD is wired in M6.
+        Err(StorageError::SecretEncryptFailed)
     }
 
-    fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
-        const MAGIC: &[u8; 4] = b"BCM1";
-        const MASK: &[u8] = b"bcm-android-local-keystore-seal-v1";
-        if ciphertext.len() < 5 || &ciphertext[..4] != MAGIC {
-            return Err(StorageError::SecretDecryptFailed);
-        }
-        let expected_checksum = *ciphertext.last().ok_or(StorageError::SecretDecryptFailed)?;
-        let body = &ciphertext[4..ciphertext.len() - 1];
-        let mut plain = Vec::with_capacity(body.len());
-        let mut checksum: u8 = 0x5A;
-        for (idx, &c) in body.iter().enumerate() {
-            let b = c ^ MASK[idx % MASK.len()];
-            checksum = checksum.wrapping_add(b).rotate_left(1);
-            plain.push(b);
-        }
-        if checksum != expected_checksum {
-            return Err(StorageError::SecretDecryptFailed);
-        }
-        Ok(plain)
+    fn open(&self, _ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+        Err(StorageError::SecretDecryptFailed)
     }
 }

@@ -10,6 +10,10 @@ fn require_non_blank<'a>(val: Option<&'a String>, name: &str) -> Result<&'a str,
     Ok(trimmed)
 }
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 pub fn validate_channel_credentials(
     kind: ChannelKind,
     secrets: &ChannelSecrets,
@@ -79,7 +83,13 @@ pub async fn send_channel_payload(
                     ]
                 }
             });
-            post_and_expect_codes(http, url, &body, &["code", "StatusCode"], &[0]).await
+            let resp = http
+                .post(url)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| NotifyError::HttpFailed(e.to_string()))?;
+            verify_provider_response(resp, &["code", "StatusCode"], &[0]).await
         }
         ChannelKind::WechatPushPlus => {
             let token = secrets.pushplus_token.as_deref().unwrap_or("").trim();
@@ -90,8 +100,13 @@ pub async fn send_channel_payload(
                 "template": "markdown",
                 "channel": "wechat"
             });
-            post_and_expect_codes(http, &endpoints.pushplus_wechat_url, &body, &["code"], &[200])
+            let resp = http
+                .post(&endpoints.pushplus_wechat_url)
+                .json(&body)
+                .send()
                 .await
+                .map_err(|e| NotifyError::HttpFailed(e.to_string()))?;
+            verify_provider_response(resp, &["code"], &[200]).await
         }
         ChannelKind::WechatWxPusher => {
             let app_token = secrets.wxpusher_app_token.as_deref().unwrap_or("").trim();
@@ -103,49 +118,62 @@ pub async fn send_channel_payload(
                 "contentType": 3,
                 "uids": [uid]
             });
-            post_and_expect_codes(http, &endpoints.wxpusher_url, &body, &["code"], &[1000]).await
+            let resp = http
+                .post(&endpoints.wxpusher_url)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| NotifyError::HttpFailed(e.to_string()))?;
+            verify_provider_response(resp, &["code"], &[1000]).await
         }
         ChannelKind::VoicePhonePushPlus => {
             let token = secrets.pushplus_token.as_deref().unwrap_or("").trim();
-            let spoken = format!("币安终端紧急提醒：{}。{}", event.title, event.summary);
+            // PushPlus voice call reads `title` aloud on pickup; include concise summary in `title`.
+            let spoken = truncate_chars(
+                &format!("币安紧急提醒：{}，{}", event.title, event.summary),
+                160,
+            );
             let body = json!({
                 "token": token,
-                "title": event.title,
+                "title": spoken,
                 "content": spoken,
                 "template": "txt",
                 "channel": "voice"
             });
-            post_and_expect_codes(http, &endpoints.pushplus_voice_url, &body, &["code"], &[200])
+            let resp = http
+                .post(&endpoints.pushplus_voice_url)
+                .json(&body)
+                .send()
                 .await
+                .map_err(|e| NotifyError::HttpFailed(e.to_string()))?;
+            verify_provider_response(resp, &["code"], &[200]).await
         }
         ChannelKind::VoicePhoneMiaotixing => {
             let id = secrets.miaotixing_id.as_deref().unwrap_or("").trim();
-            let spoken = format!("{} {}", event.title, event.summary);
-            let body = json!({
-                "id": id,
-                "text": spoken,
-                "type": "json"
-            });
-            post_and_expect_codes(http, &endpoints.miaotixing_url, &body, &["code"], &[0, 200])
+            let spoken = truncate_chars(&format!("{} {}", event.title, event.summary), 160);
+            let resp = http
+                .post(&endpoints.miaotixing_url)
+                .form(&[("id", id), ("text", spoken.as_str()), ("type", "json")])
+                .send()
                 .await
+                .map_err(|e| NotifyError::HttpFailed(e.to_string()))?;
+            verify_provider_response(resp, &["code"], &[0, 200]).await
         }
     }
 }
 
-async fn post_and_expect_codes(
-    http: &reqwest::Client,
-    url: &str,
-    payload: &serde_json::Value,
+fn extract_code_as_i64(val: &serde_json::Value) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        return Some(n);
+    }
+    val.as_str().and_then(|s| s.trim().parse::<i64>().ok())
+}
+
+async fn verify_provider_response(
+    resp: reqwest::Response,
     code_fields: &[&str],
     accepted_codes: &[i64],
 ) -> Result<(), NotifyError> {
-    let resp = http
-        .post(url)
-        .json(payload)
-        .send()
-        .await
-        .map_err(|e| NotifyError::HttpFailed(e.to_string()))?;
-
     let status = resp.status();
     if !status.is_success() {
         return Err(NotifyError::HttpFailed(format!("HTTP {}", status.as_u16())));
@@ -156,14 +184,21 @@ async fn post_and_expect_codes(
         .await
         .map_err(|e| NotifyError::HttpFailed(e.to_string()))?;
     if text.trim().is_empty() {
-        return Ok(());
+        return Err(NotifyError::HttpFailed(
+            "empty response body from notification provider".into(),
+        ));
     }
 
     let json: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| NotifyError::HttpFailed(format!("invalid JSON response: {e}")))?;
 
     for field in code_fields {
-        if let Some(code_num) = json.get(*field).and_then(|v| v.as_i64()) {
+        if let Some(raw_val) = json.get(*field) {
+            let Some(code_num) = extract_code_as_i64(raw_val) else {
+                return Err(NotifyError::HttpFailed(format!(
+                    "non-numeric status field '{field}'"
+                )));
+            };
             if accepted_codes.contains(&code_num) {
                 return Ok(());
             }
@@ -176,5 +211,7 @@ async fn post_and_expect_codes(
         }
     }
 
-    Ok(())
+    Err(NotifyError::HttpFailed(
+        "provider response missing expected status code field".into(),
+    ))
 }

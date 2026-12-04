@@ -1,3 +1,5 @@
+import type { SecretStatus } from '../../src-tauri/crates/bcm-app/bindings/SecretStatus';
+import type { TestChannelResult } from '../../src-tauri/crates/bcm-app/bindings/TestChannelResult';
 import type { AlertCategory } from '../../src-tauri/crates/bcm-core/bindings/AlertCategory';
 import type { AlertEvent } from '../../src-tauri/crates/bcm-core/bindings/AlertEvent';
 import type { AlertSeverity } from '../../src-tauri/crates/bcm-core/bindings/AlertSeverity';
@@ -20,7 +22,9 @@ export type {
   DispatchOutcome,
   EndpointHealth,
   ProxyMode,
+  SecretStatus,
   StoredAlertRecord,
+  TestChannelResult,
   ThemeMode,
   TickerTick,
   VoicePhoneProvider,
@@ -33,19 +37,6 @@ export type SecretKey =
   | 'wxpusher_uid'
   | 'miaotixing_id';
 
-export interface SecretStatus {
-  feishu_webhook_masked: string;
-  pushplus_token_masked: string;
-  wxpusher_app_token_masked: string;
-  wxpusher_uid_masked: string;
-  miaotixing_id_masked: string;
-}
-
-export interface TestChannelResult {
-  ok: boolean;
-  message: string;
-}
-
 export interface BcmBridge {
   getSettings(): Promise<AppSettings>;
   saveSettings(settings: AppSettings): Promise<void>;
@@ -53,8 +44,10 @@ export interface BcmBridge {
   getSecretStatus(): Promise<SecretStatus>;
   testChannel(kind: ChannelKind): Promise<TestChannelResult>;
   probeEndpoints(): Promise<EndpointHealth[]>;
+  getEndpointHealth(): Promise<EndpointHealth[]>;
   listAlerts(limit: number): Promise<StoredAlertRecord[]>;
   triggerDemoAlert(): Promise<DispatchOutcome>;
+  dismissOverlay(): Promise<void>;
   getInitialTicks(): Promise<TickerTick[]>;
   onTickerBatch(cb: (ticks: TickerTick[]) => void): Promise<() => void>;
   onAlertEvent(cb: (ev: AlertEvent) => void): Promise<() => void>;

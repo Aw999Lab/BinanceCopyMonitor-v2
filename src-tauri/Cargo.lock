@@ -139,6 +139,7 @@ dependencies = [
  "tauri-build",
  "tokio",
  "tokio-util",
+ "ts-rs",
 ]
 
 [[package]]

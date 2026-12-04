@@ -449,4 +449,82 @@ mod tests {
         assert!(matches!(err, NotifyError::InvalidConfig(_)));
         assert_eq!(voice_hits.load(Ordering::SeqCst), 0);
     }
+
+    #[tokio::test]
+    async fn test_miaotixing_form_encoding_pushplus_voice_title_and_strict_code_check() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind miao");
+        let miao_addr = listener.local_addr().expect("addr");
+        let captured_raw = Arc::new(Mutex::new(String::new()));
+        let captured_clone = captured_raw.clone();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                *captured_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = r#"{"code":0,"msg":"ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let (pp_voice_url, _, pp_voice_bodies) =
+            spawn_capture_server("200 OK", r#"{"code":200,"msg":"ok"}"#, Duration::ZERO).await;
+        let (bad_code_url, _, _) =
+            spawn_capture_server("200 OK", r#"{"unexpected":"missing_code"}"#, Duration::ZERO)
+                .await;
+
+        let bus = NotificationBus::new_with_endpoints(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            NotifyEndpointOverrides {
+                pushplus_wechat_url: format!("{bad_code_url}/wechat"),
+                pushplus_voice_url: format!("{pp_voice_url}/voice"),
+                wxpusher_url: "http://127.0.0.1:9/unused".into(),
+                miaotixing_url: format!("http://{miao_addr}/trigger"),
+            },
+        );
+
+        let secrets = ChannelSecrets {
+            pushplus_token: Some("pp_tok_voice".into()),
+            miaotixing_id: Some("mtx_8888".into()),
+            ..ChannelSecrets::default()
+        };
+
+        // 1. Miaotixing must use application/x-www-form-urlencoded
+        bus.send_test(ChannelKind::VoicePhoneMiaotixing, &secrets)
+            .await
+            .expect("miaotixing test");
+        let raw_req = captured_raw.lock().unwrap().to_lowercase();
+        assert!(
+            raw_req.contains("content-type: application/x-www-form-urlencoded"),
+            "Miaotixing requires form-urlencoded, got: {raw_req}"
+        );
+        assert!(raw_req.contains("id=mtx_8888"));
+
+        // 2. PushPlus Voice must include summary details inside `title` (spoken by TTS)
+        let ev = sample_event(AlertSeverity::CriticalPhone, "BTCUSDT:voice-title");
+        let pp_settings = AppSettings {
+            voice_phone_enabled: true,
+            voice_phone_provider: VoicePhoneProvider::PushPlusVoice,
+            ..AppSettings::default()
+        };
+        let out = bus.dispatch(&ev, &pp_settings, &secrets).await;
+        assert!(out.errors.is_empty());
+        let voice_json: serde_json::Value =
+            serde_json::from_str(&pp_voice_bodies.lock().unwrap()[0]).expect("voice json");
+        let spoken_title = voice_json["title"].as_str().unwrap_or("");
+        assert!(
+            spoken_title.contains("4,200"),
+            "PushPlus voice title must include event summary so pickup TTS reads details, got: {spoken_title}"
+        );
+
+        // 3. Missing provider status code in 200 JSON must fail instead of false-positive Ok
+        let missing_code_err = bus
+            .send_test(ChannelKind::WechatPushPlus, &secrets)
+            .await
+            .expect_err("200 JSON without code field must fail");
+        assert!(matches!(missing_code_err, NotifyError::HttpFailed(_)));
+    }
 }

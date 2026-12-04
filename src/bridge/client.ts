@@ -31,7 +31,7 @@ const FALLBACK_SETTINGS: AppSettings = {
   voice_phone_enabled: false,
 };
 
-const FALLBACK_TICKS: TickerTick[] = [
+const BROWSER_PREVIEW_TICKS: TickerTick[] = [
   {
     symbol: 'BTCUSDT',
     last_price: 96420.5,
@@ -59,24 +59,6 @@ const FALLBACK_TICKS: TickerTick[] = [
     quote_volume: 420_000_000,
     event_time_ms: Date.now(),
   },
-  {
-    symbol: 'BNBUSDT',
-    last_price: 658.2,
-    open_price: 651.0,
-    high_price: 662.0,
-    low_price: 648.5,
-    quote_volume: 210_000_000,
-    event_time_ms: Date.now(),
-  },
-  {
-    symbol: 'DOGEUSDT',
-    last_price: 0.4125,
-    open_price: 0.4162,
-    high_price: 0.421,
-    low_price: 0.405,
-    quote_volume: 310_000_000,
-    event_time_ms: Date.now(),
-  },
 ];
 
 let localSettings: AppSettings = { ...FALLBACK_SETTINGS };
@@ -90,10 +72,10 @@ export const defaultBridge: BcmBridge = {
   },
 
   async saveSettings(settings: AppSettings) {
-    localSettings = { ...settings };
     if (isTauriRuntime()) {
       await invoke('save_settings', { settings });
     }
+    localSettings = { ...settings };
   },
 
   async saveSecret(key: SecretKey, value: string) {
@@ -107,6 +89,11 @@ export const defaultBridge: BcmBridge = {
       return invoke<SecretStatus>('get_secret_status');
     }
     return {
+      has_feishu_webhook: false,
+      has_pushplus_token: false,
+      has_wxpusher_app_token: false,
+      has_wxpusher_uid: false,
+      has_miaotixing_id: false,
       feishu_webhook_masked: '<empty>',
       pushplus_token_masked: '<empty>',
       wxpusher_app_token_masked: '<empty>',
@@ -121,7 +108,7 @@ export const defaultBridge: BcmBridge = {
     }
     return {
       ok: true,
-      message: `[预览模式] 已模拟触发 ${kind}`,
+      message: `[浏览器预览模式] 已模拟触发 ${kind}`,
     };
   },
 
@@ -134,15 +121,24 @@ export const defaultBridge: BcmBridge = {
         base_url: 'https://fapi.binance.com',
         latency_ms: 16,
         healthy: true,
+        via_proxy: false,
         last_error: null,
       },
       {
         base_url: 'https://www.binance.com',
         latency_ms: 28,
         healthy: true,
+        via_proxy: false,
         last_error: null,
       },
     ];
+  },
+
+  async getEndpointHealth() {
+    if (isTauriRuntime()) {
+      return invoke<EndpointHealth[]>('get_endpoint_health');
+    }
+    return this.probeEndpoints();
   },
 
   async listAlerts(limit: number) {
@@ -163,12 +159,17 @@ export const defaultBridge: BcmBridge = {
     };
   },
 
+  async dismissOverlay() {
+    if (isTauriRuntime()) {
+      await invoke('dismiss_alert_overlay');
+    }
+  },
+
   async getInitialTicks() {
     if (isTauriRuntime()) {
-      const live = await invoke<TickerTick[]>('get_initial_ticks');
-      return live.length > 0 ? live : FALLBACK_TICKS;
+      return invoke<TickerTick[]>('get_initial_ticks');
     }
-    return FALLBACK_TICKS;
+    return BROWSER_PREVIEW_TICKS;
   },
 
   async onTickerBatch(cb: (ticks: TickerTick[]) => void) {
