@@ -1,3 +1,4 @@
+pub mod anomaly_worker;
 pub mod commands;
 pub mod copy_poller;
 
@@ -111,6 +112,7 @@ pub fn run() {
             });
 
             copy_poller::spawn_copy_monitor_poller(app.handle().clone(), state.clone());
+            anomaly_worker::spawn_anomaly_monitor(app.handle().clone(), state.clone());
 
             let mut rx = state.ticker_tx.subscribe();
             let app_handle = app.handle().clone();
@@ -169,6 +171,13 @@ pub fn run() {
             commands::list_watched_traders,
             commands::upsert_watched_trader,
             commands::remove_watched_trader,
+            commands::get_derivatives_overview,
+            commands::list_elf_anomalies,
+            commands::get_anomaly_rule_config,
+            commands::save_anomaly_rule_config,
+            commands::list_price_alert_rules,
+            commands::upsert_price_alert_rule,
+            commands::delete_price_alert_rule,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Binance Copy Monitor Tauri application");
