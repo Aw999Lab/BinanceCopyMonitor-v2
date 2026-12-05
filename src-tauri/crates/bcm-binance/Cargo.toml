@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bcm-anomaly.workspace = true
 bcm-core.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true

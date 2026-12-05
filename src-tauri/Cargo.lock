@@ -156,6 +156,7 @@ dependencies = [
 name = "bcm-binance"
 version = "0.1.0"
 dependencies = [
+ "bcm-anomaly",
  "bcm-core",
  "futures-util",
  "reqwest 0.12.28",
