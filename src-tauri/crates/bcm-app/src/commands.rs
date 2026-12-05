@@ -1,13 +1,13 @@
 use bcm_binance::{
-    spawn_mini_ticker_stream_with_proxy, EndpointPool, DEFAULT_FAPI_ENDPOINTS,
-    DEFAULT_FSTREAM_WS_URLS,
+    spawn_mini_ticker_stream_with_proxy, CopyTradeClient, EndpointPool, LobbyPage, LobbyQuery,
+    TraderFullSnapshot, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS, DEFAULT_FSTREAM_WS_URLS,
 };
 use bcm_core::{
     redact_secret, AlertCategory, AlertEvent, AlertSeverity, AppSettings, EndpointHealth,
     ProxyMode, TickerTick,
 };
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
-use bcm_storage::{DpapiCipher, Storage, StoredAlertRecord};
+use bcm_storage::{DpapiCipher, Storage, StoredAlertRecord, WatchedTraderRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -67,6 +67,7 @@ pub struct TestChannelResult {
 pub struct AppCoreState {
     pub storage: Arc<Storage>,
     pub endpoint_pool: RwLock<Arc<EndpointPool>>,
+    pub bapi_pool: RwLock<Arc<EndpointPool>>,
     pub notify_bus: Arc<NotificationBus>,
     pub latest_ticks: Arc<RwLock<HashMap<String, TickerTick>>>,
     pub ticker_tx: broadcast::Sender<Vec<TickerTick>>,
@@ -97,18 +98,31 @@ impl AppCoreState {
         EndpointPool::new(endpoints, proxy_mode, Duration::from_secs(4)).map_err(|e| e.to_string())
     }
 
+    fn build_bapi_pool(proxy_mode: ProxyMode) -> Result<EndpointPool, String> {
+        let endpoints: Vec<String> = DEFAULT_BAPI_ENDPOINTS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        EndpointPool::new(endpoints, proxy_mode, Duration::from_secs(6)).map_err(|e| e.to_string())
+    }
+
     fn from_storage(storage: Arc<Storage>) -> Result<Self, String> {
         let settings = storage.load_settings().unwrap_or_default();
         // Preserve on-disk DB even if persisted CustomProxy URL was malformed; fall back pool safely.
-        let pool = match Self::build_fapi_pool(settings.proxy_mode) {
+        let pool = match Self::build_fapi_pool(settings.proxy_mode.clone()) {
             Ok(p) => p,
             Err(_) => Self::build_fapi_pool(ProxyMode::DirectFirstAuto)?,
+        };
+        let bapi = match Self::build_bapi_pool(settings.proxy_mode) {
+            Ok(p) => p,
+            Err(_) => Self::build_bapi_pool(ProxyMode::DirectFirstAuto)?,
         };
         let (ticker_tx, _) = broadcast::channel(32);
 
         Ok(Self {
             storage,
             endpoint_pool: RwLock::new(Arc::new(pool)),
+            bapi_pool: RwLock::new(Arc::new(bapi)),
             notify_bus: Arc::new(NotificationBus::new_default()),
             latest_ticks: Arc::new(RwLock::new(HashMap::new())),
             ticker_tx,
@@ -116,6 +130,19 @@ impl AppCoreState {
             overlay_gen: Arc::new(OverlayGeneration::default()),
             shutdown: CancellationToken::new(),
         })
+    }
+
+    pub async fn copy_client(&self) -> CopyTradeClient {
+        let pool = self.bapi_pool.read().await.clone();
+        CopyTradeClient::new(pool)
+    }
+
+    pub async fn snapshot_mark_prices(&self) -> HashMap<String, f64> {
+        let guard = self.latest_ticks.read().await;
+        guard
+            .iter()
+            .map(|(sym, tick)| (sym.clone(), tick.last_price))
+            .collect()
     }
 
     pub fn restart_ws_stream(&self, proxy_mode: ProxyMode) {
@@ -158,10 +185,15 @@ impl AppCoreState {
     ) -> Result<Arc<EndpointPool>, String> {
         let prev_proxy = self.get_settings_sync().map(|s| s.proxy_mode).ok();
         let new_pool = Arc::new(Self::build_fapi_pool(settings.proxy_mode.clone())?);
+        let new_bapi = Arc::new(Self::build_bapi_pool(settings.proxy_mode.clone())?);
         self.save_settings_sync(settings.clone())?;
         {
             let mut guard = self.endpoint_pool.write().await;
             *guard = new_pool.clone();
+        }
+        {
+            let mut bguard = self.bapi_pool.write().await;
+            *bguard = new_bapi;
         }
         if prev_proxy.as_ref() != Some(&settings.proxy_mode) {
             self.restart_ws_stream(settings.proxy_mode);
@@ -404,6 +436,92 @@ pub async fn dismiss_alert_overlay(
         let _ = overlay.hide();
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn query_copy_lobby(
+    query: LobbyQuery,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<LobbyPage, String> {
+    let client = state.copy_client().await;
+    client.query_lobby(&query).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_trader_snapshot(
+    portfolio_id: String,
+    time_range: String,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<TraderFullSnapshot, String> {
+    let marks = state.snapshot_mark_prices().await;
+    let client = state.copy_client().await;
+    let snap = client
+        .fetch_trader_snapshot(&portfolio_id, &time_range, &marks)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(raw) = serde_json::to_string(&snap) {
+        let _ = state.storage.save_trader_snapshot_json(&portfolio_id, &raw);
+    }
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn get_cached_trader_snapshots(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<TraderFullSnapshot>, String> {
+    let watched = state
+        .storage
+        .list_watched_traders()
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for w in watched {
+        if let Ok(Some(raw)) = state.storage.load_trader_snapshot_json(&w.portfolio_id) {
+            if let Ok(snap) = serde_json::from_str::<TraderFullSnapshot>(&raw) {
+                out.push(snap);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn list_watched_traders(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<WatchedTraderRecord>, String> {
+    state
+        .storage
+        .list_watched_traders()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn upsert_watched_trader(
+    record: WatchedTraderRecord,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<WatchedTraderRecord>, String> {
+    state
+        .storage
+        .upsert_watched_trader(&record)
+        .map_err(|e| e.to_string())?;
+    state
+        .storage
+        .list_watched_traders()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn remove_watched_trader(
+    portfolio_id: String,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<WatchedTraderRecord>, String> {
+    state
+        .storage
+        .remove_watched_trader(&portfolio_id)
+        .map_err(|e| e.to_string())?;
+    state
+        .storage
+        .list_watched_traders()
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

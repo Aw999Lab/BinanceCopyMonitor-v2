@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod copy_poller;
 
 use commands::AppCoreState;
 use std::sync::Arc;
@@ -102,8 +103,14 @@ pub fn run() {
             let state_probe = state.clone();
             tauri::async_runtime::spawn(async move {
                 let pool = state_probe.endpoint_pool.read().await.clone();
-                let _ = pool.probe_all("/fapi/v1/time").await;
+                let bapi = state_probe.bapi_pool.read().await.clone();
+                let _ = tokio::join!(
+                    pool.probe_all("/fapi/v1/time"),
+                    bapi.probe_all("/bapi/futures/v1/public/future/common/get-funding-info")
+                );
             });
+
+            copy_poller::spawn_copy_monitor_poller(app.handle().clone(), state.clone());
 
             let mut rx = state.ticker_tx.subscribe();
             let app_handle = app.handle().clone();
@@ -156,6 +163,12 @@ pub fn run() {
             commands::get_initial_ticks,
             commands::trigger_demo_alert,
             commands::dismiss_alert_overlay,
+            commands::query_copy_lobby,
+            commands::get_trader_snapshot,
+            commands::get_cached_trader_snapshots,
+            commands::list_watched_traders,
+            commands::upsert_watched_trader,
+            commands::remove_watched_trader,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Binance Copy Monitor Tauri application");
