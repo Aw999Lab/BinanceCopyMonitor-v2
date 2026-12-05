@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/bcm-core",
+    "crates/bcm-anomaly",
     "crates/bcm-storage",
     "crates/bcm-binance",
     "crates/bcm-notify",
@@ -14,6 +15,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+bcm-anomaly = { path = "crates/bcm-anomaly" }
 bcm-binance = { path = "crates/bcm-binance" }
 bcm-core = { path = "crates/bcm-core" }
 bcm-notify = { path = "crates/bcm-notify" }
