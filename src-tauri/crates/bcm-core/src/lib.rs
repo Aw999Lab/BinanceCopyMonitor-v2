@@ -1,3 +1,6 @@
+pub mod copy;
+pub use copy::*;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 

@@ -1,0 +1,74 @@
+{
+  "orders": [
+    {
+      "symbol": "SKHYNIXUSDT",
+      "side": "BUY",
+      "position_side": "LONG",
+      "executed_qty": 1000.0,
+      "avg_price": 763.6,
+      "total_pnl": 0.0,
+      "order_time_ms": 1795188961326,
+      "order_update_time_ms": 1795188961326
+    },
+    {
+      "symbol": "ETHUSDT",
+      "side": "SELL",
+      "position_side": "SHORT",
+      "executed_qty": 500.0,
+      "avg_price": 1900.0,
+      "total_pnl": 0.0,
+      "order_time_ms": 1794411321411,
+      "order_update_time_ms": 1794411321411
+    },
+    {
+      "symbol": "ETHUSDT",
+      "side": "SELL",
+      "position_side": "SHORT",
+      "executed_qty": 350.0,
+      "avg_price": 1839.645,
+      "total_pnl": 0.0,
+      "order_time_ms": 1794411380000,
+      "order_update_time_ms": 1794411380000
+    },
+    {
+      "symbol": "ETHUSDT",
+      "side": "BUY",
+      "position_side": "SHORT",
+      "executed_qty": 200.0,
+      "avg_price": 1560.0,
+      "total_pnl": 63029.6,
+      "order_time_ms": 1796424152996,
+      "order_update_time_ms": 1796425627005
+    }
+  ],
+  "pos_history": [
+    {
+      "symbol": "SKHYNIXUSDT",
+      "side": "Long",
+      "status": "All Closed",
+      "opened_ms": 1795188961326,
+      "closed_ms": 1795591572867,
+      "avg_cost": 763.6,
+      "avg_close_price": 766.0,
+      "closing_pnl": 1073.41,
+      "max_open_interest": 1000.0,
+      "closed_volume": 1000.0,
+      "leverage": 19,
+      "update_time_ms": 1795591572867
+    },
+    {
+      "symbol": "ETHUSDT",
+      "side": "Short",
+      "status": "Partially Closed",
+      "opened_ms": 1794411321411,
+      "closed_ms": null,
+      "avg_cost": 1875.14814815,
+      "avg_close_price": 1560.0,
+      "closing_pnl": 63029.6,
+      "max_open_interest": 850.0,
+      "closed_volume": 200.0,
+      "leverage": 44,
+      "update_time_ms": 1796425627005
+    }
+  ]
+}

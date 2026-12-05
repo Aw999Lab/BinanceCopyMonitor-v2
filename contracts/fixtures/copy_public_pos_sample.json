@@ -1,0 +1,17 @@
+{
+  "margin_balance_usdt": 533120.38237602,
+  "positions": [
+    {
+      "symbol": "BTCUSDT",
+      "side": "Short",
+      "qty": 33.888,
+      "entry_price": 58982.11661945,
+      "mark_price": 45070.7027961,
+      "unrealized_pnl": 471429.99164568,
+      "roe_pct": 2315.0,
+      "leverage": 75,
+      "leverage_inferred": false,
+      "is_hidden_penetrated": false
+    }
+  ]
+}
