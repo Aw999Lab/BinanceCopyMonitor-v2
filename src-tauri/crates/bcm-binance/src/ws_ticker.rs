@@ -12,11 +12,13 @@ use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_FSTREAM_WS_URLS: &[&str] = &[
     "wss://fstream.binance.com/ws/!miniTicker@arr",
+    "wss://fstream.binance.info/ws/!miniTicker@arr",
     "wss://fstream-auth.binance.com/ws/!miniTicker@arr",
 ];
 
 pub const DEFAULT_ANOMALY_WS_URLS: &[&str] = &[
     "wss://fstream.binance.com/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
+    "wss://fstream.binance.info/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
     "wss://fstream-auth.binance.com/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
 ];
 
@@ -302,13 +304,114 @@ async fn connect_ws_via_http_proxy(
     Ok(ws)
 }
 
-fn env_http_proxy_host_port() -> Option<(String, u16)> {
+pub fn parse_windows_registry_proxy_server(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('=') {
+        let mut fallback_http: Option<&str> = None;
+        for part in trimmed.split(';') {
+            let part = part.trim();
+            if let Some(v) = part.strip_prefix("https=") {
+                return parse_bare_or_url_proxy(v);
+            }
+            if let Some(v) = part.strip_prefix("http=") {
+                fallback_http = Some(v);
+            }
+        }
+        if let Some(v) = fallback_http {
+            return parse_bare_or_url_proxy(v);
+        }
+        None
+    } else {
+        parse_bare_or_url_proxy(trimmed)
+    }
+}
+
+fn parse_bare_or_url_proxy(val: &str) -> Option<(String, u16)> {
+    let v = val.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if v.starts_with("http://") || v.starts_with("https://") {
+        parse_http_proxy_host_port(v)
+    } else {
+        parse_http_proxy_host_port(&format!("http://{v}"))
+    }
+}
+
+#[cfg(windows)]
+fn windows_registry_http_proxy_host_port() -> Option<(String, u16)> {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    };
+
+    fn wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let enable_name = wide_null("ProxyEnable");
+    let mut enable_val: u32 = 0;
+    let mut enable_len = std::mem::size_of::<u32>() as u32;
+
+    // SAFETY: Valid null-terminated UTF-16 strings and properly sized stack output buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            enable_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut enable_val as *mut u32).cast(),
+            &mut enable_len,
+        )
+    };
+    if status != 0 || enable_val == 0 {
+        return None;
+    }
+
+    let server_name = wide_null("ProxyServer");
+    let mut buf = [0u16; 512];
+    let mut buf_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    // SAFETY: `buf` is 1024 bytes of valid writable memory and `buf_bytes` tracks exact byte length.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            server_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut buf_bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let u16_len = (buf_bytes as usize / 2).min(buf.len());
+    let nul_pos = buf[..u16_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(u16_len);
+    let proxy_str = String::from_utf16_lossy(&buf[..nul_pos]);
+    parse_windows_registry_proxy_server(&proxy_str)
+}
+
+#[cfg(not(windows))]
+fn windows_registry_http_proxy_host_port() -> Option<(String, u16)> {
+    None
+}
+
+fn system_http_proxy_host_port() -> Option<(String, u16)> {
     std::env::var("HTTPS_PROXY")
         .or_else(|_| std::env::var("https_proxy"))
         .or_else(|_| std::env::var("HTTP_PROXY"))
         .or_else(|_| std::env::var("http_proxy"))
         .ok()
         .and_then(|u| parse_http_proxy_host_port(&u))
+        .or_else(windows_registry_http_proxy_host_port)
 }
 
 async fn connect_ws_with_optional_proxy(
@@ -329,7 +432,7 @@ async fn connect_ws_with_optional_proxy(
             }
         }
         ProxyMode::SystemProxy => {
-            if let Some((ph, pp)) = env_http_proxy_host_port() {
+            if let Some((ph, pp)) = system_http_proxy_host_port() {
                 return tokio::time::timeout(
                     timeout_dur,
                     connect_ws_via_http_proxy(target_url, &ph, pp),
@@ -343,7 +446,7 @@ async fn connect_ws_with_optional_proxy(
             if let Ok(Ok((ws, _))) = direct {
                 return Ok(ws);
             }
-            if let Some((ph, pp)) = env_http_proxy_host_port() {
+            if let Some((ph, pp)) = system_http_proxy_host_port() {
                 return tokio::time::timeout(
                     timeout_dur,
                     connect_ws_via_http_proxy(target_url, &ph, pp),
@@ -493,5 +596,29 @@ mod tests {
         }
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[test]
+    fn test_parse_windows_registry_proxy_server_and_ws_mirrors() {
+        assert_eq!(
+            parse_windows_registry_proxy_server("127.0.0.1:7897"),
+            Some(("127.0.0.1".to_string(), 7897))
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7897;socks=127.0.0.1:7891"),
+            Some(("127.0.0.1".to_string(), 7897))
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_server("http://127.0.0.1:10809"),
+            Some(("127.0.0.1".to_string(), 10809))
+        );
+        assert_eq!(parse_windows_registry_proxy_server(""), None);
+
+        assert!(DEFAULT_FSTREAM_WS_URLS
+            .iter()
+            .any(|u| u.contains("fstream.binance.info")));
+        assert!(DEFAULT_ANOMALY_WS_URLS
+            .iter()
+            .any(|u| u.contains("fstream.binance.info")));
     }
 }

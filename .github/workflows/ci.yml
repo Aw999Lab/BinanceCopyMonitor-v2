@@ -1,0 +1,47 @@
+name: CI Quality Gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-windows:
+    name: TypeScript + Vitest + Rust Workspace + Clippy
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run 5-stage quality gates
+        shell: pwsh
+        run: ./scripts/check.ps1
+
+      - name: Verify standalone custom-protocol release compilation
+        run: cargo check --manifest-path src-tauri/Cargo.toml -p bcm-app --bin binance-copy-monitor --release --features custom-protocol

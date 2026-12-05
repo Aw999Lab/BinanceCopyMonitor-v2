@@ -17,3 +17,6 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 ts-rs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
