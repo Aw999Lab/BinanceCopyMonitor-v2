@@ -197,6 +197,7 @@ dependencies = [
 name = "bcm-storage"
 version = "0.1.0"
 dependencies = [
+ "bcm-anomaly",
  "bcm-core",
  "rusqlite",
  "serde",
