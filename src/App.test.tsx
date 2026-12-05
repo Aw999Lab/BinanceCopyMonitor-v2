@@ -38,11 +38,13 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       has_wxpusher_app_token: false,
       has_wxpusher_uid: false,
       has_miaotixing_id: false,
+      has_coinglass_api_key: false,
       feishu_webhook_masked: '<empty>',
       pushplus_token_masked: 'pp_l****9999',
       wxpusher_app_token_masked: '<empty>',
       wxpusher_uid_masked: '<empty>',
       miaotixing_id_masked: '<empty>',
+      coinglass_api_key_masked: '<empty>',
     }),
     testChannel: vi.fn().mockResolvedValue({
       ok: true,
@@ -216,6 +218,104 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
     upsertWatchedTrader: vi.fn().mockImplementation(async (rec) => [rec]),
     removeWatchedTrader: vi.fn().mockResolvedValue([]),
     onTraderSnapshotUpdated: vi.fn().mockResolvedValue(() => {}),
+    getDerivativesOverview: vi.fn().mockResolvedValue({
+      symbol: 'BTCUSDT',
+      period: '5m',
+      mark_price: 96420.5,
+      index_price: 96410.0,
+      funding_rate_pct: -0.0185,
+      next_funding_time_ms: 1796457600000,
+      current_oi_usdt: 5120000000,
+      oi_change_5m_pct: 3.42,
+      oi_change_1h_pct: 6.15,
+      top_trader_long_pct: 68.17,
+      top_trader_short_pct: 31.83,
+      top_trader_ls_ratio: 2.14,
+      taker_buy_pct: 56.0,
+      taker_sell_pct: 44.0,
+      taker_bs_ratio: 1.27,
+      liq_long_1h_usdt: 1420000,
+      liq_short_1h_usdt: 3850000,
+      oi_series: [
+        { timestamp_ms: 1796453100000, open_interest_qty: 51000, open_interest_usdt: 4950000000, change_pct: 0.0 },
+        { timestamp_ms: 1796453400000, open_interest_qty: 53100, open_interest_usdt: 5120000000, change_pct: 3.42 },
+      ],
+      top_ls_series: [
+        { timestamp_ms: 1796453400000, long_account_pct: 68.17, short_account_pct: 31.83, long_short_ratio: 2.14 },
+      ],
+      taker_vol_series: [
+        { timestamp_ms: 1796453400000, buy_vol: 495.7, sell_vol: 389.5, buy_sell_ratio: 1.27 },
+      ],
+      liquidation_bands: [
+        {
+          leverage_tier: 50,
+          is_short_liquidation: true,
+          band_low: 97800,
+          band_high: 98120,
+          center_price: 97960,
+          intensity_usdt: 168000000,
+          intensity_pct: 100,
+          label: '50x 空单强平磁吸带',
+        },
+        {
+          leverage_tier: 50,
+          is_short_liquidation: false,
+          band_low: 94750,
+          band_high: 95050,
+          center_price: 94900,
+          intensity_usdt: 215000000,
+          intensity_pct: 92,
+          label: '50x 多单强平磁吸带',
+        },
+      ],
+      funding_top_positive: [
+        { symbol: 'AGTUSDT', mark_price: 0.023, index_price: 0.0229, funding_rate_pct: 0.158, annualized_pct: 173.0, next_funding_time_ms: 1796457600000 },
+      ],
+      funding_top_negative: [
+        { symbol: 'COMPUSDT', mark_price: 12.3, index_price: 12.28, funding_rate_pct: -0.142, annualized_pct: -155.5, next_funding_time_ms: 1796457600000 },
+      ],
+      recent_liquidations: [
+        { symbol: 'BTCUSDT', side: 'BUY', price: 96450, qty: 2.5, notional_usdt: 241125, timestamp_ms: 1796453450000 },
+      ],
+      coinglass_api_enhanced: false,
+      fetched_at_ms: 1796453500000,
+    }),
+    listElfAnomalies: vi.fn().mockResolvedValue([
+      {
+        id: 'elf-init-1',
+        kind: 'RapidPump',
+        symbol: 'BTCUSDT',
+        is_bullish: true,
+        headline: '[短线精灵] BTCUSDT 1m 急速拉升 +2.68%',
+        detail: '最新价 96420.5000 · 短时买盘动能激增',
+        price: 96420.5,
+        delta_pct: 2.68,
+        notional_usdt: null,
+        phone_triggered: true,
+        timestamp_ms: 1796453480000,
+      },
+    ]),
+    getAnomalyRuleConfig: vi.fn().mockResolvedValue({
+      rapid_move_1m_pct: 2.2,
+      rapid_move_5m_pct: 4.0,
+      volume_surge_mult: 3.5,
+      whale_trade_usdt: 500000,
+      single_liq_usdt: 100000,
+      cascade_liq_60s_usdt: 500000,
+      extreme_funding_pct: 0.1,
+      oi_surge_5m_pct: 3.0,
+      symbol_cooldown_secs: 300,
+      phone_on_rapid_move: true,
+      phone_on_liquidation_cascade: true,
+      phone_on_oi_funding: false,
+    }),
+    saveAnomalyRuleConfig: vi.fn().mockImplementation(async (cfg) => cfg),
+    listPriceAlertRules: vi.fn().mockResolvedValue([]),
+    upsertPriceAlertRule: vi.fn().mockImplementation(async (r) => [r]),
+    deletePriceAlertRule: vi.fn().mockResolvedValue([]),
+    onElfAnomalyEvent: vi.fn().mockResolvedValue(() => {}),
+    onLiquidationTick: vi.fn().mockResolvedValue(() => {}),
+    onDerivativesOverviewUpdated: vi.fn().mockResolvedValue(() => {}),
     ...overrides,
   };
 }
@@ -504,5 +604,43 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
     expect(await screen.findByText(/\+16\.000/)).toBeInTheDocument();
     expect(screen.getByText(/\+888\.88%/)).toBeInTheDocument();
+  });
+
+  it('renders 1:1 数据与异动 (CoinGlass derivatives + 短线精灵), creates custom price phone alert rule, saves anomaly thresholds, and syncs live 市场异动 in 合约 tab', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    // 1) 合约 tab middle column already shows live 短线精灵 item from listElfAnomalies
+    expect(await screen.findByText(/1m 急速拉升 \+2\.68%/)).toBeInTheDocument();
+
+    // 2) Navigate to 数据与异动
+    await user.click(screen.getByRole('button', { name: '数据与异动' }));
+    expect(bridge.getDerivativesOverview).toHaveBeenCalledWith('BTCUSDT', '5m');
+
+    // Verify CoinGlass derivatives metrics, Liquidation Magnet Bands, and Extreme Funding Leaderboard
+    expect(await screen.findByText(/50x 空单强平磁吸带/)).toBeInTheDocument();
+    expect(screen.getAllByText(/68\.17%/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText('AGTUSDT')).toBeInTheDocument();
+    expect(screen.getByText('COMPUSDT')).toBeInTheDocument();
+
+    // 3) Switch to 电话预警与异动阈值配置 tab, add a BTCUSDT CrossAbove 98000 phone alert rule, and save thresholds
+    await user.click(screen.getByRole('button', { name: /电话预警与异动阈值/ }));
+    const priceInput = screen.getByPlaceholderText(/输入预警目标价/);
+    await user.clear(priceInput);
+    await user.type(priceInput, '98000');
+    await user.click(screen.getByRole('button', { name: '添加点位电话预警' }));
+
+    expect(bridge.upsertPriceAlertRule).toHaveBeenCalledWith(
+      expect.objectContaining({
+        symbol: 'BTCUSDT',
+        condition: 'CrossAbove',
+        target_price: 98000,
+        phone_call_enabled: true,
+      }),
+    );
+
+    await user.click(screen.getByRole('button', { name: '保存短线精灵阈值配置' }));
+    expect(bridge.saveAnomalyRuleConfig).toHaveBeenCalled();
   });
 });

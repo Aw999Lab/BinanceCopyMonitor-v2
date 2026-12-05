@@ -1,0 +1,1187 @@
+import { useEffect, useMemo, useState } from 'react';
+import type {
+  AnomalyKind,
+  AnomalyRuleConfig,
+  BcmBridge,
+  DerivativesOverview,
+  ElfAnomalyItem,
+  LiquidationOrderTick,
+  OiSeriesPoint,
+  PriceAlertRule,
+  PriceCondition,
+} from '../../bridge/types';
+
+interface AnomalyRadarProps {
+  bridge: BcmBridge;
+  elfItems: ElfAnomalyItem[];
+  liveLiqs: LiquidationOrderTick[];
+  rules: PriceAlertRule[];
+  ruleConfig: AnomalyRuleConfig;
+  onRefreshRules: (next: PriceAlertRule[]) => void;
+  onRefreshConfig: (next: AnomalyRuleConfig) => void;
+  onOverviewLoaded?: (ov: DerivativesOverview) => void;
+}
+
+type ElfFilter = 'ALL' | 'MOVE' | 'WHALE_VOL' | 'DERIV' | 'TARGET';
+
+const QUICK_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT'] as const;
+const PERIODS = ['5m', '15m', '1h', '4h'] as const;
+
+function formatCompactUsd(val: number): string {
+  const abs = Math.abs(val);
+  if (abs >= 1_000_000_000) return `$${(val / 1_000_000_000).toFixed(2)}B`;
+  if (abs >= 1_000_000) return `$${(val / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `$${(val / 1_000).toFixed(1)}K`;
+  return `$${val.toFixed(0)}`;
+}
+
+function formatSmartPrice(val: number): string {
+  if (val >= 1000) return val.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 });
+  if (val >= 1) return val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+  return val.toFixed(5);
+}
+
+function kindBadgeLabel(kind: AnomalyKind): string {
+  switch (kind) {
+    case 'RapidPump':
+      return '急速拉升';
+    case 'RapidDump':
+      return '高台跳水';
+    case 'IntegerBreakout':
+      return '整数关口';
+    case 'StageExtreme':
+      return '阶段极值';
+    case 'WhaleTrade':
+      return '主力大单';
+    case 'VolumeSurge':
+      return '短时放量';
+    case 'LargeLiquidation':
+      return '强平爆仓';
+    case 'ExtremeFunding':
+      return '极端费率';
+    case 'OiSurge':
+      return 'OI异动';
+    case 'PriceTargetHit':
+      return '点位触达';
+  }
+}
+
+function matchesFilter(kind: AnomalyKind, filter: ElfFilter): boolean {
+  if (filter === 'ALL') return true;
+  if (filter === 'MOVE') {
+    return kind === 'RapidPump' || kind === 'RapidDump' || kind === 'IntegerBreakout' || kind === 'StageExtreme';
+  }
+  if (filter === 'WHALE_VOL') {
+    return kind === 'WhaleTrade' || kind === 'VolumeSurge';
+  }
+  if (filter === 'DERIV') {
+    return kind === 'LargeLiquidation' || kind === 'ExtremeFunding' || kind === 'OiSurge';
+  }
+  return kind === 'PriceTargetHit';
+}
+
+function OiMiniAreaChart({ points }: { points: OiSeriesPoint[] }) {
+  if (points.length < 2) {
+    return (
+      <div style={{ height: 112, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--color-TertiaryText)' }}>
+        等待持仓量序列数据...
+      </div>
+    );
+  }
+  const w = 360;
+  const h = 112;
+  const vals = points.map((p) => p.open_interest_usdt);
+  const minV = Math.min(...vals);
+  const maxV = Math.max(...vals);
+  const span = Math.max(maxV - minV, maxV * 0.002, 1);
+
+  const coords = points.map((pt, idx) => {
+    const x = 8 + (idx / (points.length - 1)) * (w - 16);
+    const y = h - 14 - ((pt.open_interest_usdt - minV) / span) * (h - 28);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const rising = points[points.length - 1].open_interest_usdt >= points[0].open_interest_usdt;
+  const stroke = rising ? '#2EBD85' : '#F6465D';
+  const poly = `8,${h - 8} ${coords.join(' ')} ${w - 8},${h - 8}`;
+
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 112, display: 'block' }}>
+      <polygon points={poly} fill={rising ? 'rgba(46,189,133,0.14)' : 'rgba(246,70,93,0.14)'} />
+      <polyline points={coords.join(' ')} fill="none" stroke={stroke} strokeWidth="2" />
+    </svg>
+  );
+}
+
+export function AnomalyRadarView({
+  bridge,
+  elfItems,
+  liveLiqs,
+  rules,
+  ruleConfig,
+  onRefreshRules,
+  onRefreshConfig,
+  onOverviewLoaded,
+}: AnomalyRadarProps) {
+  const [symbol, setSymbol] = useState('BTCUSDT');
+  const [customSymbol, setCustomSymbol] = useState('');
+  const [period, setPeriod] = useState<string>('5m');
+  const [subTab, setSubTab] = useState<'dashboard' | 'rules'>('dashboard');
+  const [elfFilter, setElfFilter] = useState<ElfFilter>('ALL');
+
+  const [overview, setOverview] = useState<DerivativesOverview | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Price rule creator form
+  const [ruleSym, setRuleSym] = useState('BTCUSDT');
+  const [ruleCond, setRuleCond] = useState<PriceCondition>('CrossAbove');
+  const [rulePrice, setRulePrice] = useState('');
+  const [ruleNote, setRuleNote] = useState('');
+  const [rulePhone, setRulePhone] = useState(true);
+  const [ruleOneShot, setRuleOneShot] = useState(true);
+  const [ruleStatusMsg, setRuleStatusMsg] = useState<string | null>(null);
+
+  // Editable AnomalyRuleConfig draft
+  const [cfgDraft, setCfgDraft] = useState<AnomalyRuleConfig>(ruleConfig);
+
+  useEffect(() => {
+    setCfgDraft(ruleConfig);
+  }, [ruleConfig]);
+
+  const fetchOverview = async (sym: string, per: string) => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const ov = await bridge.getDerivativesOverview(sym, per);
+      setOverview(ov);
+      if (sym === 'BTCUSDT') {
+        onOverviewLoaded?.(ov);
+      }
+    } catch (err) {
+      setLoadError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void fetchOverview(symbol, period);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [symbol, period]);
+
+  const filteredElf = useMemo(
+    () => elfItems.filter((item) => matchesFilter(item.kind, elfFilter)),
+    [elfItems, elfFilter],
+  );
+
+  const mergedLiqs = useMemo(() => {
+    const base = overview?.recent_liquidations ?? [];
+    const combined = [...liveLiqs, ...base];
+    const seen = new Set<string>();
+    const deduped: LiquidationOrderTick[] = [];
+    for (const l of combined) {
+      const k = `${l.symbol}-${l.side}-${l.timestamp_ms}-${l.price}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        deduped.push(l);
+      }
+      if (deduped.length >= 20) break;
+    }
+    return deduped;
+  }, [liveLiqs, overview]);
+
+  const shortBands = useMemo(
+    () => (overview?.liquidation_bands ?? []).filter((b) => b.is_short_liquidation),
+    [overview],
+  );
+  const longBands = useMemo(
+    () => (overview?.liquidation_bands ?? []).filter((b) => !b.is_short_liquidation),
+    [overview],
+  );
+
+  const handleAddPriceRule = async () => {
+    const target = Number(rulePrice.replace(/,/g, '').trim());
+    if (!Number.isFinite(target) || target <= 0) {
+      setRuleStatusMsg('请输入大于 0 的有效预警目标价格');
+      return;
+    }
+    const cleanSym = ruleSym.trim().toUpperCase() || symbol;
+    try {
+      const next = await bridge.upsertPriceAlertRule({
+        id: `prule-${cleanSym}-${Date.now()}`,
+        symbol: cleanSym,
+        condition: ruleCond,
+        target_price: target,
+        note: ruleNote.trim(),
+        phone_call_enabled: rulePhone,
+        one_shot: ruleOneShot,
+        enabled: true,
+        triggered_at_ms: null,
+        created_at_ms: Date.now(),
+      });
+      onRefreshRules(next);
+      setRulePrice('');
+      setRuleNote('');
+      setRuleStatusMsg(`已添加 ${cleanSym} 点位预警（满足条件即刻弹窗${rulePhone ? '并拨打语音电话' : ''}）`);
+    } catch (err) {
+      setRuleStatusMsg(`保存失败：${String(err)}`);
+    }
+  };
+
+  const handleSaveConfig = async () => {
+    try {
+      const saved = await bridge.saveAnomalyRuleConfig(cfgDraft);
+      onRefreshConfig(saved);
+      setRuleStatusMsg('短线精灵异动阈值与防骚扰冷却参数已生效并持久化');
+    } catch (err) {
+      setRuleStatusMsg(`阈值保存失败：${String(err)}`);
+    }
+  };
+
+  return (
+    <div className="ar-container">
+      {/* Top Symbol / Period / Sub-View Bar */}
+      <div
+        className="ar-card"
+        style={{
+          padding: '12px 16px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: 12,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginRight: 6 }}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="var(--color-PrimaryYellow)" aria-hidden="true">
+              <path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z" />
+            </svg>
+            <span style={{ fontSize: 16, fontWeight: 700 }}>衍生品筹码与短线精灵</span>
+          </div>
+
+          {QUICK_SYMBOLS.map((sym) => (
+            <button
+              key={sym}
+              type="button"
+              className={`bn-pill-tab num ${symbol === sym ? 'active' : ''}`}
+              onClick={() => {
+                setSymbol(sym);
+                setRuleSym(sym);
+              }}
+            >
+              {sym}
+            </button>
+          ))}
+
+          <div style={{ display: 'flex', gap: 4 }}>
+            <div className="bn-field num" style={{ width: 124, height: 28 }}>
+              <input
+                placeholder="合约如 XRPUSDT"
+                value={customSymbol}
+                onChange={(e) => setCustomSymbol(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && customSymbol.trim()) {
+                    const s = customSymbol.trim().toUpperCase();
+                    setSymbol(s);
+                    setRuleSym(s);
+                    setCustomSymbol('');
+                  }
+                }}
+              />
+            </div>
+            {customSymbol.trim() && (
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => {
+                  const s = customSymbol.trim().toUpperCase();
+                  setSymbol(s);
+                  setRuleSym(s);
+                  setCustomSymbol('');
+                }}
+              >
+                切换
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 4 }}>
+            {PERIODS.map((p) => (
+              <button
+                key={p}
+                type="button"
+                className={`bn-pill-tab num ${period === p ? 'active' : ''}`}
+                onClick={() => setPeriod(p)}
+              >
+                {p}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            className={subTab === 'dashboard' ? 'bn-btn-yellow' : 'bn-btn-gray'}
+            style={{ height: 30, padding: '0 12px', fontSize: 12 }}
+            onClick={() => setSubTab('dashboard')}
+          >
+            衍生品与短线精灵同屏
+          </button>
+          <button
+            type="button"
+            className={subTab === 'rules' ? 'bn-btn-yellow' : 'bn-btn-gray'}
+            style={{ height: 30, padding: '0 12px', fontSize: 12 }}
+            onClick={() => setSubTab('rules')}
+          >
+            电话预警与异动阈值 ({rules.filter((r) => r.enabled).length})
+          </button>
+          <button
+            type="button"
+            className="bn-tiny-btn"
+            onClick={() => void fetchOverview(symbol, period)}
+          >
+            {loading ? '同步中...' : '刷新'}
+          </button>
+        </div>
+      </div>
+
+      {loadError && (
+        <div
+          style={{
+            marginTop: 12,
+            padding: '10px 14px',
+            borderRadius: 8,
+            border: '1px solid var(--color-Sell)',
+            background: 'var(--color-DepthSellBg)',
+            color: 'var(--color-PrimaryText)',
+          }}
+        >
+          拉取 {symbol} 衍生品指标失败：{loadError}
+        </div>
+      )}
+
+      {subTab === 'dashboard' ? (
+        <>
+          {/* 6-Metric CoinGlass KPI Strip in 1:1 Binance Cards */}
+          <div className="ar-kpi-grid num">
+            <div className="ar-kpi-card">
+              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                {symbol} 合约持仓量 (OI)
+              </span>
+              <b style={{ fontSize: 16 }}>
+                {overview ? formatCompactUsd(overview.current_oi_usdt) : '--'}
+              </b>
+              <div style={{ display: 'flex', gap: 8, fontSize: 11 }}>
+                <span
+                  style={{
+                    color:
+                      (overview?.oi_change_5m_pct ?? 0) >= 0
+                        ? 'var(--color-Buy)'
+                        : 'var(--color-Sell)',
+                  }}
+                >
+                  5m {(overview?.oi_change_5m_pct ?? 0) >= 0 ? '+' : ''}
+                  {(overview?.oi_change_5m_pct ?? 0).toFixed(2)}%
+                </span>
+                <span
+                  style={{
+                    color:
+                      (overview?.oi_change_1h_pct ?? 0) >= 0
+                        ? 'var(--color-Buy)'
+                        : 'var(--color-Sell)',
+                  }}
+                >
+                  1h {(overview?.oi_change_1h_pct ?? 0) >= 0 ? '+' : ''}
+                  {(overview?.oi_change_1h_pct ?? 0).toFixed(2)}%
+                </span>
+              </div>
+            </div>
+
+            <div className="ar-kpi-card">
+              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>实时资金费率 / 年化</span>
+              <b
+                style={{
+                  fontSize: 16,
+                  color:
+                    (overview?.funding_rate_pct ?? 0) >= 0
+                      ? 'var(--color-EmphasizeText)'
+                      : 'var(--color-Buy)',
+                }}
+              >
+                {overview
+                  ? `${overview.funding_rate_pct >= 0 ? '+' : ''}${overview.funding_rate_pct.toFixed(4)}%`
+                  : '--'}
+              </b>
+              <span style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
+                折合年化{' '}
+                {overview ? `${(overview.funding_rate_pct * 3 * 365).toFixed(1)}%` : '--'}
+              </span>
+            </div>
+
+            <div className="ar-kpi-card">
+              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>大户持仓多空比</span>
+              <b style={{ fontSize: 16 }}>{overview ? overview.top_trader_ls_ratio.toFixed(2) : '--'}</b>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+                <span style={{ color: 'var(--color-Buy)' }}>
+                  多 {overview ? `${overview.top_trader_long_pct.toFixed(2)}%` : '--'}
+                </span>
+                <span style={{ color: 'var(--color-Sell)' }}>
+                  空 {overview ? `${overview.top_trader_short_pct.toFixed(2)}%` : '--'}
+                </span>
+              </div>
+            </div>
+
+            <div className="ar-kpi-card">
+              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>主动吃单买卖比</span>
+              <b style={{ fontSize: 16 }}>{overview ? overview.taker_bs_ratio.toFixed(2) : '--'}</b>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+                <span style={{ color: 'var(--color-Buy)' }}>
+                  买 {overview ? `${overview.taker_buy_pct.toFixed(1)}%` : '--'}
+                </span>
+                <span style={{ color: 'var(--color-Sell)' }}>
+                  卖 {overview ? `${overview.taker_sell_pct.toFixed(1)}%` : '--'}
+                </span>
+              </div>
+            </div>
+
+            <div className="ar-kpi-card">
+              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>1H 多单强平爆仓</span>
+              <b style={{ fontSize: 16, color: 'var(--color-Sell)' }}>
+                {overview ? formatCompactUsd(overview.liq_long_1h_usdt) : '--'}
+              </b>
+              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>多头被动止损砸盘</span>
+            </div>
+
+            <div className="ar-kpi-card">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>1H 空单强平爆仓</span>
+                {overview?.coinglass_api_enhanced && (
+                  <span className="bn-badge-tag">CG增强</span>
+                )}
+              </div>
+              <b style={{ fontSize: 16, color: 'var(--color-Buy)' }}>
+                {overview ? formatCompactUsd(overview.liq_short_1h_usdt) : '--'}
+              </b>
+              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>空头燃料轧空拉升</span>
+            </div>
+          </div>
+
+          <div className="ar-split-grid">
+            {/* Left Main Column: Liquidation Magnet Wall + OI/LS Charts + Funding Leaderboard + ForceOrder Tape */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {/* CoinGlass Liquidation Magnet Wall */}
+              <div className="ar-card num">
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginBottom: 12,
+                  }}
+                >
+                  <span style={{ fontSize: 15, fontWeight: 700 }}>
+                    {symbol} 清算密集磁吸墙 (本地 OI × 多空比高倍筹码分布估算)
+                  </span>
+                  <span style={{ color: 'var(--color-TertiaryText)', fontSize: 12 }}>
+                    已同步至合约 K 线叠图图层
+                  </span>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {shortBands.map((b) => (
+                    <div
+                      key={`short-${b.leverage_tier}`}
+                      style={{
+                        position: 'relative',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '6px 10px',
+                        borderRadius: 6,
+                        background: 'var(--color-CardBg)',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <div
+                        style={{
+                          position: 'absolute',
+                          left: 0,
+                          top: 0,
+                          bottom: 0,
+                          width: `${b.intensity_pct}%`,
+                          background: 'rgba(252, 213, 53, 0.14)',
+                        }}
+                      />
+                      <span style={{ zIndex: 1, color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
+                        {b.label}
+                      </span>
+                      <span style={{ zIndex: 1 }}>
+                        {formatSmartPrice(b.band_low)} ~ {formatSmartPrice(b.band_high)}
+                      </span>
+                      <span style={{ zIndex: 1, color: 'var(--color-Buy)', fontWeight: 600 }}>
+                        估算强度 {formatCompactUsd(b.intensity_usdt)}
+                      </span>
+                    </div>
+                  ))}
+
+                  <div
+                    style={{
+                      padding: '6px 12px',
+                      borderRadius: 6,
+                      border: '1px dashed var(--color-PrimaryYellow)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      fontWeight: 700,
+                      color: 'var(--color-PrimaryYellow)',
+                    }}
+                  >
+                    <span>当前合约标记价锚点</span>
+                    <span>{overview ? formatSmartPrice(overview.mark_price) : '--'} USDT</span>
+                  </div>
+
+                  {longBands.map((b) => (
+                    <div
+                      key={`long-${b.leverage_tier}`}
+                      style={{
+                        position: 'relative',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '6px 10px',
+                        borderRadius: 6,
+                        background: 'var(--color-CardBg)',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <div
+                        style={{
+                          position: 'absolute',
+                          left: 0,
+                          top: 0,
+                          bottom: 0,
+                          width: `${b.intensity_pct}%`,
+                          background: 'rgba(246, 70, 93, 0.16)',
+                        }}
+                      />
+                      <span style={{ zIndex: 1, color: 'var(--color-Sell)', fontWeight: 600 }}>
+                        {b.label}
+                      </span>
+                      <span style={{ zIndex: 1 }}>
+                        {formatSmartPrice(b.band_low)} ~ {formatSmartPrice(b.band_high)}
+                      </span>
+                      <span style={{ zIndex: 1, color: 'var(--color-Sell)', fontWeight: 600 }}>
+                        估算强度 {formatCompactUsd(b.intensity_usdt)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* OI Curve + Long/Short Ratio Dual Cards */}
+              <div className="ar-two-col num">
+                <div className="ar-card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+                    <span style={{ fontWeight: 700 }}>合约持仓量 (OI) 趋势 ({period})</span>
+                    <span style={{ color: 'var(--color-TertiaryText)' }}>
+                      {overview ? formatCompactUsd(overview.current_oi_usdt) : '--'}
+                    </span>
+                  </div>
+                  <OiMiniAreaChart points={overview?.oi_series ?? []} />
+                </div>
+
+                <div className="ar-card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
+                  <div style={{ fontWeight: 700 }}>大户持仓结构与主动成交情绪 ({period})</div>
+                  <div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: 12 }}>
+                      <span style={{ color: 'var(--color-Buy)' }}>
+                        顶级大户多头 {overview ? `${overview.top_trader_long_pct.toFixed(2)}%` : '50.00%'}
+                      </span>
+                      <span style={{ color: 'var(--color-Sell)' }}>
+                        顶级大户空头 {overview ? `${overview.top_trader_short_pct.toFixed(2)}%` : '50.00%'}
+                      </span>
+                    </div>
+                    <div style={{ height: 10, borderRadius: 5, background: 'var(--color-Sell)', overflow: 'hidden' }}>
+                      <div
+                        style={{
+                          width: `${overview?.top_trader_long_pct ?? 50}%`,
+                          height: '100%',
+                          background: 'var(--color-Buy)',
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: 12 }}>
+                      <span style={{ color: 'var(--color-Buy)' }}>
+                        主动吃单买量 {overview ? `${overview.taker_buy_pct.toFixed(1)}%` : '50.0%'}
+                      </span>
+                      <span style={{ color: 'var(--color-Sell)' }}>
+                        主动砸盘卖量 {overview ? `${overview.taker_sell_pct.toFixed(1)}%` : '50.0%'}
+                      </span>
+                    </div>
+                    <div style={{ height: 10, borderRadius: 5, background: 'var(--color-Sell)', overflow: 'hidden' }}>
+                      <div
+                        style={{
+                          width: `${overview?.taker_buy_pct ?? 50}%`,
+                          height: '100%',
+                          background: 'var(--color-Buy)',
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Extreme Positive & Negative Funding Leaderboards */}
+              <div className="ar-two-col num">
+                <div className="ar-card">
+                  <div style={{ fontWeight: 700, marginBottom: 8 }}>
+                    正向资金费率极值排行 (多头拥挤)
+                  </div>
+                  <table className="bn-tbl">
+                    <thead>
+                      <tr>
+                        <th>永续合约</th>
+                        <th>标记价</th>
+                        <th>当期费率</th>
+                        <th>年化</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(overview?.funding_top_positive ?? []).map((item) => (
+                        <tr
+                          key={item.symbol}
+                          style={{ cursor: 'pointer' }}
+                          onClick={() => {
+                            setSymbol(item.symbol);
+                            setRuleSym(item.symbol);
+                          }}
+                        >
+                          <td><b>{item.symbol}</b></td>
+                          <td>{formatSmartPrice(item.mark_price)}</td>
+                          <td style={{ color: 'var(--color-EmphasizeText)', fontWeight: 600 }}>
+                            +{item.funding_rate_pct.toFixed(4)}%
+                          </td>
+                          <td>+{item.annualized_pct.toFixed(1)}%</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="ar-card">
+                  <div style={{ fontWeight: 700, marginBottom: 8 }}>
+                    负向资金费率极值排行 (空头付费 / 防轧空)
+                  </div>
+                  <table className="bn-tbl">
+                    <thead>
+                      <tr>
+                        <th>永续合约</th>
+                        <th>标记价</th>
+                        <th>当期费率</th>
+                        <th>年化</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(overview?.funding_top_negative ?? []).map((item) => (
+                        <tr
+                          key={item.symbol}
+                          style={{ cursor: 'pointer' }}
+                          onClick={() => {
+                            setSymbol(item.symbol);
+                            setRuleSym(item.symbol);
+                          }}
+                        >
+                          <td><b>{item.symbol}</b></td>
+                          <td>{formatSmartPrice(item.mark_price)}</td>
+                          <td style={{ color: 'var(--color-Buy)', fontWeight: 600 }}>
+                            {item.funding_rate_pct.toFixed(4)}%
+                          </td>
+                          <td>{item.annualized_pct.toFixed(1)}%</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Live Forced Liquidations Stream */}
+              <div className="ar-card num">
+                <div style={{ fontWeight: 700, marginBottom: 8 }}>
+                  全市场实时强平爆仓流水 (!forceOrder@arr)
+                </div>
+                <table className="bn-tbl">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>合约</th>
+                      <th>强平类型</th>
+                      <th>执行价格</th>
+                      <th>强平名义金额</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {mergedLiqs.map((liq, idx) => {
+                      const isLongLiq = liq.side.toUpperCase() === 'SELL';
+                      return (
+                        <tr key={`${liq.symbol}-${liq.timestamp_ms}-${idx}`}>
+                          <td>{new Date(liq.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}</td>
+                          <td><b>{liq.symbol}</b></td>
+                          <td
+                            style={{
+                              color: isLongLiq ? 'var(--color-Sell)' : 'var(--color-Buy)',
+                              fontWeight: 600,
+                            }}
+                          >
+                            {isLongLiq ? '多单爆仓' : '空单爆仓'}
+                          </td>
+                          <td>{formatSmartPrice(liq.price)}</td>
+                          <td style={{ fontWeight: 600 }}>{formatCompactUsd(liq.notional_usdt)}</td>
+                        </tr>
+                      );
+                    })}
+                    {mergedLiqs.length === 0 && (
+                      <tr>
+                        <td colSpan={5} style={{ color: 'var(--color-TertiaryText)' }}>
+                          已连接全网强平 WebSocket 流，捕获到大额爆仓时将实时滚动展示。
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Right 396px Column: 1:1 Bicoin 短线精灵 Live Feed */}
+            <aside className="ar-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontSize: 15, fontWeight: 700 }}>币coin 短线精灵实时异动流</span>
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => setSubTab('rules')}
+                >
+                  点位闹钟设置
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                {(
+                  [
+                    ['ALL', '全部'],
+                    ['MOVE', '急涨急跌'],
+                    ['WHALE_VOL', '大单/放量'],
+                    ['DERIV', '爆仓/费率/OI'],
+                    ['TARGET', '点位预警'],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className={`bn-pill-tab ${elfFilter === k ? 'active' : ''}`}
+                    onClick={() => setElfFilter(k)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div
+                className="num"
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  maxHeight: 740,
+                  overflowY: 'auto',
+                }}
+              >
+                {filteredElf.map((item) => (
+                  <div key={item.id} className="ar-elf-card">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span
+                          style={{
+                            padding: '1px 6px',
+                            borderRadius: 4,
+                            fontSize: 11,
+                            fontWeight: 700,
+                            background: item.is_bullish
+                              ? 'var(--color-DepthBuyBg)'
+                              : 'var(--color-DepthSellBg)',
+                            color: item.is_bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                          }}
+                        >
+                          {kindBadgeLabel(item.kind)}
+                        </span>
+                        <b>{item.symbol}</b>
+                        {item.phone_triggered && (
+                          <span className="bn-badge-tag" style={{ color: 'var(--color-PrimaryYellow)' }}>
+                            语音电话联动
+                          </span>
+                        )}
+                      </div>
+                      <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                        {new Date(item.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        fontWeight: 600,
+                        color: item.is_bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                      }}
+                    >
+                      {item.headline}
+                    </div>
+                    <div style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
+                      {item.detail}
+                    </div>
+                  </div>
+                ))}
+
+                {filteredElf.length === 0 && (
+                  <div style={{ padding: '24px 8px', textAlign: 'center', color: 'var(--color-TertiaryText)' }}>
+                    短线精灵引擎正在实时扫描急涨急跌、整数关口、主力大单、连环爆仓与极端费率...
+                  </div>
+                )}
+              </div>
+            </aside>
+          </div>
+        </>
+      ) : (
+        /* Sub-View 2: Custom Price Phone Alert Rules + ShortTermElf Threshold & Cooldown Manager */
+        <div className="ar-two-col" style={{ marginTop: 14 }}>
+          <div className="ar-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ fontSize: 16, fontWeight: 700 }}>
+              自定义价格突破 / 跌破语音电话闹钟
+            </div>
+
+            {ruleStatusMsg && (
+              <div
+                style={{
+                  padding: '8px 12px',
+                  borderRadius: 6,
+                  background: 'var(--color-CardBg)',
+                  border: '1px solid var(--color-PrimaryYellow)',
+                  color: 'var(--color-PrimaryYellow)',
+                }}
+              >
+                {ruleStatusMsg}
+              </div>
+            )}
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>监控合约</div>
+                <div className="bn-field num" style={{ height: 36 }}>
+                  <input
+                    aria-label="预警合约代码"
+                    value={ruleSym}
+                    onChange={(e) => setRuleSym(e.target.value.toUpperCase())}
+                    placeholder="BTCUSDT"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>触发方向</div>
+                <select
+                  aria-label="预警触发方向"
+                  className="ct-select"
+                  style={{ width: '100%', height: 36 }}
+                  value={ruleCond}
+                  onChange={(e) => setRuleCond(e.target.value as PriceCondition)}
+                >
+                  <option value="CrossAbove">向上突破 (&gt;=)</option>
+                  <option value="CrossBelow">向下跌破 (&lt;=)</option>
+                </select>
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>预警目标价格 (USDT)</div>
+                <div className="bn-field num" style={{ height: 36 }}>
+                  <input
+                    placeholder="输入预警目标价"
+                    value={rulePrice}
+                    onChange={(e) => setRulePrice(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>战术备注 (选填)</div>
+                <div className="bn-field" style={{ height: 36 }}>
+                  <input
+                    placeholder="例如：突破周线颈线追多"
+                    value={ruleNote}
+                    onChange={(e) => setRuleNote(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={rulePhone}
+                  onChange={(e) => setRulePhone(e.target.checked)}
+                  style={{ accentColor: '#FCD535' }}
+                />
+                <span>触发时立即拨打国内语音电话</span>
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={ruleOneShot}
+                  onChange={(e) => setRuleOneShot(e.target.checked)}
+                  style={{ accentColor: '#FCD535' }}
+                />
+                <span>单次触发后自动关闭 (防重复响铃)</span>
+              </label>
+            </div>
+
+            <button
+              type="button"
+              className="bn-btn-yellow"
+              style={{ height: 38 }}
+              onClick={() => void handleAddPriceRule()}
+            >
+              添加点位电话预警
+            </button>
+
+            <table className="bn-tbl num" style={{ marginTop: 6 }}>
+              <thead>
+                <tr>
+                  <th>合约</th>
+                  <th>条件与目标价</th>
+                  <th>电话</th>
+                  <th>状态</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rules.map((r) => (
+                  <tr key={r.id}>
+                    <td><b>{r.symbol}</b></td>
+                    <td
+                      style={{
+                        color: r.condition === 'CrossAbove' ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                        fontWeight: 600,
+                      }}
+                    >
+                      {r.condition === 'CrossAbove' ? '>=' : '<='} {formatSmartPrice(r.target_price)}
+                    </td>
+                    <td>{r.phone_call_enabled ? '直呼开启' : '仅弹窗'}</td>
+                    <td style={{ color: r.enabled ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
+                      {r.enabled ? '监控中' : '已触发关闭'}
+                    </td>
+                    <td style={{ display: 'flex', gap: 6 }}>
+                      {!r.enabled && (
+                        <button
+                          type="button"
+                          className="bn-tiny-btn"
+                          onClick={async () => {
+                            const next = await bridge.upsertPriceAlertRule({
+                              ...r,
+                              enabled: true,
+                              triggered_at_ms: null,
+                            });
+                            onRefreshRules(next);
+                          }}
+                        >
+                          重开
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="bn-tiny-btn"
+                        onClick={async () => {
+                          const next = await bridge.deletePriceAlertRule(r.id);
+                          onRefreshRules(next);
+                        }}
+                      >
+                        删除
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {rules.length === 0 && (
+                  <tr>
+                    <td colSpan={5} style={{ color: 'var(--color-TertiaryText)' }}>
+                      暂无自定义点位闹钟，上方输入目标价即可设置半夜破位电话叫醒。
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="ar-card num" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ fontSize: 16, fontWeight: 700 }}>
+              短线精灵异动阈值与防骚扰冷却锁配置
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>1m 急涨急跌幅度 (%)</div>
+                <div className="bn-field" style={{ height: 34 }}>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={cfgDraft.rapid_move_1m_pct}
+                    onChange={(e) =>
+                      setCfgDraft({ ...cfgDraft, rapid_move_1m_pct: Number(e.target.value) || 2.2 })
+                    }
+                  />
+                </div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>5m 急涨急跌幅度 (%)</div>
+                <div className="bn-field" style={{ height: 34 }}>
+                  <input
+                    type="number"
+                    step="0.2"
+                    value={cfgDraft.rapid_move_5m_pct}
+                    onChange={(e) =>
+                      setCfgDraft({ ...cfgDraft, rapid_move_5m_pct: Number(e.target.value) || 4.0 })
+                    }
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>主力大单成交额门槛 (USDT)</div>
+                <div className="bn-field" style={{ height: 34 }}>
+                  <input
+                    type="number"
+                    step="50000"
+                    value={cfgDraft.whale_trade_usdt}
+                    onChange={(e) =>
+                      setCfgDraft({ ...cfgDraft, whale_trade_usdt: Number(e.target.value) || 500000 })
+                    }
+                  />
+                </div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>60s 连环爆仓门槛 (USDT)</div>
+                <div className="bn-field" style={{ height: 34 }}>
+                  <input
+                    type="number"
+                    step="50000"
+                    value={cfgDraft.cascade_liq_60s_usdt}
+                    onChange={(e) =>
+                      setCfgDraft({ ...cfgDraft, cascade_liq_60s_usdt: Number(e.target.value) || 500000 })
+                    }
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>极端资金费率阈值 (%)</div>
+                <div className="bn-field" style={{ height: 34 }}>
+                  <input
+                    type="number"
+                    step="0.02"
+                    value={cfgDraft.extreme_funding_pct}
+                    onChange={(e) =>
+                      setCfgDraft({ ...cfgDraft, extreme_funding_pct: Number(e.target.value) || 0.1 })
+                    }
+                  />
+                </div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>5m OI 持仓突增阈值 (%)</div>
+                <div className="bn-field" style={{ height: 34 }}>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={cfgDraft.oi_surge_5m_pct}
+                    onChange={(e) =>
+                      setCfgDraft({ ...cfgDraft, oi_surge_5m_pct: Number(e.target.value) || 3.0 })
+                    }
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>1m 放量激增倍数 (x)</div>
+                <div className="bn-field" style={{ height: 34 }}>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={cfgDraft.volume_surge_mult}
+                    onChange={(e) =>
+                      setCfgDraft({ ...cfgDraft, volume_surge_mult: Number(e.target.value) || 3.5 })
+                    }
+                  />
+                </div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>同币种防骚扰冷却秒数 (s)</div>
+                <div className="bn-field" style={{ height: 34 }}>
+                  <input
+                    type="number"
+                    step="30"
+                    value={cfgDraft.symbol_cooldown_secs}
+                    onChange={(e) =>
+                      setCfgDraft({
+                        ...cfgDraft,
+                        symbol_cooldown_secs: Math.max(30, Number(e.target.value) || 300),
+                      })
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>1m / 5m 急速拉升与跳水联动拨打语音电话</span>
+                <input
+                  type="checkbox"
+                  checked={cfgDraft.phone_on_rapid_move}
+                  onChange={(e) => setCfgDraft({ ...cfgDraft, phone_on_rapid_move: e.target.checked })}
+                  style={{ accentColor: '#FCD535' }}
+                />
+              </label>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>60s 大额连环爆仓联动拨打语音电话</span>
+                <input
+                  type="checkbox"
+                  checked={cfgDraft.phone_on_liquidation_cascade}
+                  onChange={(e) =>
+                    setCfgDraft({ ...cfgDraft, phone_on_liquidation_cascade: e.target.checked })
+                  }
+                  style={{ accentColor: '#FCD535' }}
+                />
+              </label>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>极端资金费率 / OI 突增联动拨打语音电话</span>
+                <input
+                  type="checkbox"
+                  checked={cfgDraft.phone_on_oi_funding}
+                  onChange={(e) => setCfgDraft({ ...cfgDraft, phone_on_oi_funding: e.target.checked })}
+                  style={{ accentColor: '#FCD535' }}
+                />
+              </label>
+            </div>
+
+            <button
+              type="button"
+              className="bn-btn-yellow"
+              style={{ height: 38 }}
+              onClick={() => void handleSaveConfig()}
+            >
+              保存短线精灵阈值配置
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
