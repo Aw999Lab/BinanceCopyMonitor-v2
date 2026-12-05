@@ -598,3 +598,90 @@ table.bn-tbl td {
   color: var(--color-PrimaryYellow);
   font-weight: 600;
 }
+
+/* ==================== M2: 1:1 Copy-Trading Lobby & Lead Detail ==================== */
+.ct-container {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 24px 16px 56px;
+}
+
+.ct-filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 16px 0;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.ct-select {
+  height: 38px;
+  background: var(--color-BasicBg);
+  border: 1px solid var(--color-Line);
+  border-radius: 8px;
+  color: var(--color-PrimaryText);
+  padding: 0 12px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.ct-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 16px;
+}
+
+@media (max-width: 1200px) {
+  .ct-cards-grid {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+
+@media (max-width: 900px) {
+  .ct-cards-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+@media (max-width: 600px) {
+  .ct-cards-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ct-card {
+  background: var(--color-BasicBg);
+  border: 1px solid var(--color-Line);
+  border-radius: 16px;
+  padding: 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+
+.ct-card:hover {
+  border-color: var(--color-PrimaryYellow);
+}
+
+.ld-grid {
+  display: grid;
+  grid-template-columns: 384px 1fr;
+  gap: 24px;
+  margin-top: 20px;
+}
+
+@media (max-width: 960px) {
+  .ld-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ld-card {
+  border: 1px solid var(--color-Line);
+  border-radius: 16px;
+  padding: 24px;
+  background: var(--color-BasicBg);
+}

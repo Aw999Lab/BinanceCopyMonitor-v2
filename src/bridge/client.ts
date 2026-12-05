@@ -7,11 +7,15 @@ import type {
   ChannelKind,
   DispatchOutcome,
   EndpointHealth,
+  LobbyPage,
+  LobbyQuery,
   SecretKey,
   SecretStatus,
   StoredAlertRecord,
   TestChannelResult,
   TickerTick,
+  TraderFullSnapshot,
+  WatchedTraderRecord,
 } from './types';
 
 function isTauriRuntime(): boolean {
@@ -185,6 +189,61 @@ export const defaultBridge: BcmBridge = {
   async onAlertEvent(cb: (ev: AlertEvent) => void) {
     if (isTauriRuntime()) {
       const unlisten = await listen<AlertEvent>('alert-event', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
+  async queryCopyLobby(query: LobbyQuery) {
+    if (isTauriRuntime()) {
+      return invoke<LobbyPage>('query_copy_lobby', { query });
+    }
+    return { total: 0, items: [] };
+  },
+
+  async getTraderSnapshot(portfolioId: string, timeRange = '30D') {
+    if (isTauriRuntime()) {
+      return invoke<TraderFullSnapshot>('get_trader_snapshot', {
+        portfolioId,
+        timeRange,
+      });
+    }
+    throw new Error(`Tauri runtime required to fetch live portfolio ${portfolioId}`);
+  },
+
+  async getCachedTraderSnapshots() {
+    if (isTauriRuntime()) {
+      return invoke<TraderFullSnapshot[]>('get_cached_trader_snapshots');
+    }
+    return [];
+  },
+
+  async listWatchedTraders() {
+    if (isTauriRuntime()) {
+      return invoke<WatchedTraderRecord[]>('list_watched_traders');
+    }
+    return [];
+  },
+
+  async upsertWatchedTrader(record: WatchedTraderRecord) {
+    if (isTauriRuntime()) {
+      return invoke<WatchedTraderRecord[]>('upsert_watched_trader', { record });
+    }
+    return [record];
+  },
+
+  async removeWatchedTrader(portfolioId: string) {
+    if (isTauriRuntime()) {
+      return invoke<WatchedTraderRecord[]>('remove_watched_trader', { portfolioId });
+    }
+    return [];
+  },
+
+  async onTraderSnapshotUpdated(cb: (snap: TraderFullSnapshot) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<TraderFullSnapshot>('trader-snapshot-updated', (ev) => {
         cb(ev.payload);
       });
       return unlisten;

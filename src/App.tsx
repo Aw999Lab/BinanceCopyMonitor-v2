@@ -7,6 +7,8 @@ import type {
   EndpointHealth,
   StoredAlertRecord,
   TickerTick,
+  TraderFullSnapshot,
+  WatchedTraderRecord,
 } from './bridge/types';
 import {
   BinanceLogoSvg,
@@ -18,6 +20,7 @@ import {
   SettingsHexIcon,
   ThemeMoonIcon,
 } from './design-system/icons';
+import { CopyTradingView } from './features/copy-trading/CopyTradingView';
 import { NotificationAndNetDrawer } from './features/settings/NotificationAndNetDrawer';
 import { SignalToast } from './windows/alert-overlay/SignalToast';
 
@@ -78,6 +81,9 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const [activeToast, setActiveToast] = useState<AlertEvent | null>(null);
   const [alertHistory, setAlertHistory] = useState<StoredAlertRecord[]>([]);
   const [endpoints, setEndpoints] = useState<EndpointHealth[]>([]);
+  const [watchedTraders, setWatchedTraders] = useState<WatchedTraderRecord[]>([]);
+  const [traderSnapshots, setTraderSnapshots] = useState<Record<string, TraderFullSnapshot>>({});
+  const [benchmarkTraderId, setBenchmarkTraderId] = useState<string | null>(null);
   const [copyRatio, setCopyRatio] = useState<number>(0.5);
   const [capitalInput, setCapitalInput] = useState<string>('10000');
   const [showTraderOverlay, setShowTraderOverlay] = useState(true);
@@ -101,6 +107,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     let mounted = true;
     let unlistenTicks: (() => void) | undefined;
     let unlistenAlerts: (() => void) | undefined;
+    let unlistenSnapshots: (() => void) | undefined;
 
     if (isOverlayWindow) {
       void bridge.getSettings().then((s) => {
@@ -130,11 +137,17 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       bridge.getInitialTicks(),
       bridge.listAlerts(10),
       bridge.getEndpointHealth(),
-    ]).then(([s, initial, rows, eps]) => {
+      bridge.listWatchedTraders(),
+      bridge.getCachedTraderSnapshots(),
+    ]).then(([s, initial, rows, eps, watched, snaps]) => {
       if (!mounted) return;
       const nextTicks: Record<string, TickerTick> = {};
       for (const t of initial) {
         nextTicks[t.symbol] = t;
+      }
+      const nextSnaps: Record<string, TraderFullSnapshot> = {};
+      for (const sn of snaps) {
+        nextSnaps[sn.portfolio_id] = sn;
       }
       document.documentElement.setAttribute(
         'data-theme',
@@ -145,6 +158,11 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       setTickMap((prev) => ({ ...nextTicks, ...prev }));
       setAlertHistory(rows);
       setEndpoints(eps);
+      setWatchedTraders(watched);
+      setTraderSnapshots((prev) => ({ ...nextSnaps, ...prev }));
+      if (watched.length > 0) {
+        setBenchmarkTraderId((prev) => prev ?? watched[0].portfolio_id);
+      }
     });
 
     void bridge.onTickerBatch((batch) => {
@@ -170,10 +188,18 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       unlistenAlerts = fn;
     });
 
+    void bridge.onTraderSnapshotUpdated((snap) => {
+      if (!mounted) return;
+      setTraderSnapshots((prev) => ({ ...prev, [snap.portfolio_id]: snap }));
+    }).then((fn) => {
+      unlistenSnapshots = fn;
+    });
+
     return () => {
       mounted = false;
       unlistenTicks?.();
       unlistenAlerts?.();
+      unlistenSnapshots?.();
     };
   }, [bridge, isOverlayWindow]);
 
@@ -304,8 +330,10 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
 
   const btcPct = btcTick ? calcChangePct(btcTick) : 0;
   const btcRefPrice = btcTick?.last_price ?? 0;
+  const activeBenchSnap = benchmarkTraderId ? traderSnapshots[benchmarkTraderId] : undefined;
+  const benchmarkEffLev = activeBenchSnap?.leverage_summary.effective_leverage ?? 4.74;
   const capitalNum = Math.max(0, Number(capitalInput.replace(/,/g, '')) || 0);
-  const suggestedNotional = capitalNum * 4.74 * copyRatio;
+  const suggestedNotional = capitalNum * benchmarkEffLev * copyRatio;
   const suggestedBtcQty = btcRefPrice > 0 ? suggestedNotional / btcRefPrice : 0;
 
   const asks = btcTick
@@ -744,8 +772,10 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
               }}
             >
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: 'var(--color-TertiaryText)' }}>对标实际动态杠杆</span>
-                <b style={{ color: 'var(--color-Buy)' }}>~4.74x</b>
+                <span style={{ color: 'var(--color-TertiaryText)' }}>
+                  对标{activeBenchSnap ? ` (${activeBenchSnap.nickname})` : '实际动态杠杆'}
+                </span>
+                <b style={{ color: 'var(--color-Buy)' }}>~{benchmarkEffLev.toFixed(2)}x</b>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--color-TertiaryText)' }}>建议折算数量</span>
@@ -771,7 +801,28 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         </main>
       )}
 
-      {section !== 'futures' && (
+      {section === 'copy' && (
+        <CopyTradingView
+          bridge={bridge}
+          watched={watchedTraders}
+          cachedSnapshots={traderSnapshots}
+          onRefreshWatched={(next) => {
+            setWatchedTraders(next);
+            if (next.length > 0 && !benchmarkTraderId) {
+              setBenchmarkTraderId(next[0].portfolio_id);
+            }
+          }}
+          onCacheSnapshot={(snap) =>
+            setTraderSnapshots((prev) => ({ ...prev, [snap.portfolio_id]: snap }))
+          }
+          onSelectTraderForFutures={(pid) => {
+            setBenchmarkTraderId(pid);
+            setSection('futures');
+          }}
+        />
+      )}
+
+      {section !== 'futures' && section !== 'copy' && (
         <main style={{ maxWidth: 1200, margin: '24px auto', padding: '0 16px 64px' }}>
           <div
             style={{
@@ -782,7 +833,6 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
             }}
           >
             <h2 style={{ fontSize: 20, fontWeight: 700 }}>
-              {section === 'copy' && '合约跟单交易 · 隐藏持仓穿透与操作时间线 (M2 实装模块)'}
               {section === 'data' && '币coin 短线精灵 × CoinGlass 衍生品筹码看板 (M3 实装模块)'}
               {section === 'square' && '1:1 币安广场纯浏览终端 · 支持查看完整短帖与公开评论区 (M5 实装模块)'}
               {section === 'academy' && '币安交易学院 · 12 课仓位风控实战演练 (M6 实装模块)'}

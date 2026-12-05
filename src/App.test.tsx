@@ -110,6 +110,110 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       void alertListener;
       return Promise.resolve(() => {});
     }),
+    queryCopyLobby: vi.fn().mockResolvedValue({
+      total: 9120,
+      items: [
+        {
+          portfolio_id: '5108371059752839168',
+          nickname: '鎏渊',
+          avatar_url: null,
+          current_copy_count: 600,
+          max_copy_count: 600,
+          roi: 105.44,
+          pnl: 1083097.48,
+          aum: 2452784.07,
+          mdd: 20.21,
+          win_rate: 78.18,
+          sharp_ratio: 2.43,
+          tags: ['Top Performer', 'TradFi'],
+          sparkline: [
+            { timestamp_ms: 1, value: -13.6 },
+            { timestamp_ms: 2, value: 42.5 },
+            { timestamp_ms: 3, value: 105.44 },
+          ],
+        },
+      ],
+    }),
+    getTraderSnapshot: vi.fn().mockResolvedValue({
+      portfolio_id: '5108371059752839168',
+      nickname: '鎏渊',
+      avatar_url: null,
+      status: 'Active',
+      position_show: false,
+      current_copy_count: 600,
+      max_copy_count: 600,
+      total_copy_count: 2718,
+      close_lead_count: 6,
+      aum_usdt: 2452784.07,
+      copy_aum_usdt: 1304246.05,
+      margin_balance_usdt: 1148538.02,
+      copier_pnl_usdt: 1142109.01,
+      profit_sharing_rate: 15.0,
+      min_copy_usdt: 200.0,
+      roi_30d: 105.44,
+      pnl_30d: 1083097.48,
+      mdd_30d: 20.21,
+      win_rate_30d: 78.18,
+      sharp_ratio: 2.43,
+      win_orders: 9,
+      total_orders: 11,
+      tags: ['Top Performer', 'TradFi'],
+      roi_curve: [
+        { timestamp_ms: 1, value: -12.0 },
+        { timestamp_ms: 2, value: 105.44 },
+      ],
+      coin_preferences: [
+        { asset: 'BTC', ratio_pct: 60.0 },
+        { asset: 'ETH', ratio_pct: 40.0 },
+      ],
+      leverage_summary: {
+        static_wallet_usdt: 1111851.02,
+        dynamic_equity_usdt: 1148538.02,
+        total_notional_usdt: 5444887.0,
+        total_unrealized_pnl_usdt: 36687.0,
+        nominal_leverage: 4.9,
+        effective_leverage: 4.74,
+      },
+      positions: [
+        {
+          symbol: 'BTCUSDT',
+          side: 'Long',
+          qty: 14.0,
+          entry_price: 93800.0,
+          mark_price: 96420.5,
+          unrealized_pnl: 36687.0,
+          roe_pct: 139.6,
+          leverage: 50,
+          leverage_inferred: true,
+          is_hidden_penetrated: true,
+        },
+      ],
+      timeline: [
+        {
+          id: 'tl-1',
+          symbol: 'BTCUSDT',
+          side: 'Long',
+          action: 'ReduceTakeProfit',
+          start_time_ms: 1796425000000,
+          end_time_ms: 1796425100000,
+          fill_count: 4,
+          total_qty: 6.0,
+          avg_price: 96350.0,
+          realized_pnl: 15300.0,
+          qty_before: 20.0,
+          qty_after: 14.0,
+          avg_cost_after: 93800.0,
+        },
+      ],
+      recent_orders: [],
+      position_history: [],
+      fetched_at_ms: 1796425200000,
+    }),
+    getCachedTraderSnapshots: vi.fn().mockResolvedValue([]),
+    listWatchedTraders: vi.fn().mockResolvedValue([]),
+    upsertWatchedTrader: vi.fn().mockImplementation(async (rec) => [rec]),
+    removeWatchedTrader: vi.fn().mockResolvedValue([]),
+    onTraderSnapshotUpdated: vi.fn().mockResolvedValue(() => {}),
     ...overrides,
   };
 }
@@ -245,5 +349,39 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     } finally {
       window.location.hash = prevHash;
     }
+  });
+
+  it('renders 1:1 Copy-Trading Lobby, opens Lead Trader Detail with penetrated positions & 3-tier leverage, switches to 操作时间线, and adds VIP watch', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: '跟单交易' }));
+    expect(await screen.findByText('鎏渊')).toBeInTheDocument();
+    expect(bridge.queryCopyLobby).toHaveBeenCalled();
+
+    // Open 1:1 Lead Trader Detail (384px + 792px layout)
+    await user.click(screen.getByText('鎏渊'));
+    expect(bridge.getTraderSnapshot).toHaveBeenCalledWith('5108371059752839168', '30D');
+
+    // Verify 3-tier leverage & penetrated hidden position table
+    expect(await screen.findByText(/~50x/)).toBeInTheDocument();
+    expect(screen.getByText(/4\.90x/)).toBeInTheDocument();
+    expect(screen.getByText(/4\.74x/)).toBeInTheDocument();
+    expect(screen.getByText(/\+14\.000/)).toBeInTheDocument();
+
+    // Switch to visual Operation Timeline tab
+    await user.click(screen.getByRole('button', { name: /操作时间线/ }));
+    expect(await screen.findByText(/合并4笔成交/)).toBeInTheDocument();
+    expect(screen.getByText(/\+15,300\.00/)).toBeInTheDocument();
+
+    // Toggle VIP 1s monitoring
+    await user.click(screen.getByRole('button', { name: /加入重点监控/ }));
+    expect(bridge.upsertWatchedTrader).toHaveBeenCalledWith(
+      expect.objectContaining({
+        portfolio_id: '5108371059752839168',
+        tier: 'VipSubSecond',
+      }),
+    );
   });
 });
