@@ -156,6 +156,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "ts-rs",
 ]
 
 [[package]]

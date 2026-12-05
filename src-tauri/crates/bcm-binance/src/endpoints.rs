@@ -13,10 +13,7 @@ pub const DEFAULT_FAPI_ENDPOINTS: &[&str] = &[
 
 pub const DEFAULT_BAPI_ENDPOINTS: &[&str] = &[
     "https://www.binance.com",
-    "https://api.binance.com",
-    "https://api1.binance.com",
-    "https://api2.binance.com",
-    "https://api3.binance.com",
+    "https://www.binance.info",
 ];
 
 #[derive(Debug)]
@@ -140,13 +137,18 @@ impl EndpointPool {
         client: &reqwest::Client,
         base_url: &str,
         path_and_query: &str,
+        post_body: Option<&serde_json::Value>,
     ) -> Result<(serde_json::Value, u64), BinanceNetError> {
         let sep = if path_and_query.starts_with('/') { "" } else { "/" };
         let url = format!("{}{}{}", base_url.trim_end_matches('/'), sep, path_and_query);
         let started = Instant::now();
 
-        let resp = client
-            .get(&url)
+        let req = match post_body {
+            Some(body) => client.post(&url).json(body),
+            None => client.get(&url),
+        };
+
+        let resp = req
             .send()
             .await
             .map_err(|e| BinanceNetError::Transport(e.to_string()))?;
@@ -194,7 +196,7 @@ impl EndpointPool {
             let fallback = self.fallback_proxy_client.clone();
             let path = health_path.to_string();
             async move {
-                match Self::fetch_checked(&client, &base_url, &path).await {
+                match Self::fetch_checked(&client, &base_url, &path, None).await {
                     Ok((_, latency_ms)) => EndpointHealth {
                         base_url,
                         latency_ms: Some(latency_ms),
@@ -206,7 +208,7 @@ impl EndpointPool {
                         if let Some(sys_client) = fallback {
                             if !base_url.starts_with("http://127.0.0.1") {
                                 if let Ok((_, latency_ms)) =
-                                    Self::fetch_checked(&sys_client, &base_url, &path).await
+                                    Self::fetch_checked(&sys_client, &base_url, &path, None).await
                                 {
                                     return EndpointHealth {
                                         base_url,
@@ -246,6 +248,22 @@ impl EndpointPool {
     }
 
     pub async fn get_json(&self, path_and_query: &str) -> Result<serde_json::Value, BinanceNetError> {
+        self.request_json(path_and_query, None).await
+    }
+
+    pub async fn post_json(
+        &self,
+        path_and_query: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, BinanceNetError> {
+        self.request_json(path_and_query, Some(body)).await
+    }
+
+    async fn request_json(
+        &self,
+        path_and_query: &str,
+        post_body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, BinanceNetError> {
         let urls: Vec<String> = {
             let guard = self.state.read().await;
             guard.iter().map(|e| e.base_url.clone()).collect()
@@ -260,7 +278,7 @@ impl EndpointPool {
                         continue;
                     }
                     if let Ok((json, latency_ms)) =
-                        Self::fetch_checked(sys_client, base_url, path_and_query).await
+                        Self::fetch_checked(sys_client, base_url, path_and_query, post_body).await
                     {
                         self.record_outcome(base_url, Some(latency_ms), true, true, None)
                             .await;
@@ -272,7 +290,9 @@ impl EndpointPool {
         }
 
         for base_url in &urls {
-            match Self::fetch_checked(&self.primary_client, base_url, path_and_query).await {
+            match Self::fetch_checked(&self.primary_client, base_url, path_and_query, post_body)
+                .await
+            {
                 Ok((json, latency_ms)) => {
                     self.record_outcome(
                         base_url,
@@ -286,8 +306,14 @@ impl EndpointPool {
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    self.record_outcome(base_url, None, false, self.primary_uses_proxy, Some(msg.clone()))
-                        .await;
+                    self.record_outcome(
+                        base_url,
+                        None,
+                        false,
+                        self.primary_uses_proxy,
+                        Some(msg.clone()),
+                    )
+                    .await;
                     errors.push(format!("{base_url} -> {msg}"));
                 }
             }
@@ -299,7 +325,7 @@ impl EndpointPool {
                     continue;
                 }
                 if let Ok((json, latency_ms)) =
-                    Self::fetch_checked(sys_client, base_url, path_and_query).await
+                    Self::fetch_checked(sys_client, base_url, path_and_query, post_body).await
                 {
                     self.prefer_fallback_proxy.store(true, Ordering::Relaxed);
                     self.record_outcome(base_url, Some(latency_ms), true, true, None)

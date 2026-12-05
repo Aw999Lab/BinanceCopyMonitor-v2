@@ -1,5 +1,8 @@
+pub mod copy_api;
 pub mod endpoints;
 pub mod ws_ticker;
+
+pub use copy_api::*;
 
 pub use endpoints::{EndpointPool, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS};
 pub use ws_ticker::{

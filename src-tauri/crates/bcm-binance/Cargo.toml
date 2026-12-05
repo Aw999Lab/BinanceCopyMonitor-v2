@@ -15,3 +15,4 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
+ts-rs.workspace = true
