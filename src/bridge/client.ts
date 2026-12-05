@@ -196,6 +196,16 @@ export const defaultBridge: BcmBridge = {
     return () => {};
   },
 
+  async onAlertToastSilentUpdate(cb: (ev: AlertEvent) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<AlertEvent>('alert-toast-silent-update', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
   async queryCopyLobby(query: LobbyQuery) {
     if (isTauriRuntime()) {
       return invoke<LobbyPage>('query_copy_lobby', { query });

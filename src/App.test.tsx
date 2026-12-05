@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
@@ -110,6 +110,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       void alertListener;
       return Promise.resolve(() => {});
     }),
+    onAlertToastSilentUpdate: vi.fn().mockResolvedValue(() => {}),
     queryCopyLobby: vi.fn().mockResolvedValue({
       total: 9120,
       items: [
@@ -140,6 +141,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       avatar_url: null,
       status: 'Active',
       position_show: false,
+      time_range: '30D',
       current_copy_count: 600,
       max_copy_count: 600,
       total_copy_count: 2718,
@@ -383,5 +385,124 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
         tier: 'VipSubSecond',
       }),
     );
+  });
+
+  it('merges 30D poller updates without clobbering 90D detail metrics, renders house-money ∞ leverage, refreshes live alert log, and syncs bottom 监控带单持仓 table', async () => {
+    const user = userEvent.setup();
+    const hooks: {
+      emitSnapshot?: (snap: Awaited<ReturnType<BcmBridge['getTraderSnapshot']>>) => void;
+      emitAlert?: (ev: {
+        id: string;
+        category: 'TraderAction' | 'MarketAnomaly' | 'SquarePost' | 'SystemTest';
+        severity: 'Info' | 'Important' | 'CriticalPhone';
+        cooldown_key: string;
+        title: string;
+        summary: string;
+        symbol: string | null;
+        timestamp_ms: number;
+      }) => void;
+    } = {};
+
+    const baseBridge = createMockBridge();
+    const baseSnap = await baseBridge.getTraderSnapshot('5108371059752839168', '30D');
+
+    const bridge = createMockBridge({
+      listWatchedTraders: vi.fn().mockResolvedValue([
+        {
+          portfolio_id: '5108371059752839168',
+          nickname: '鎏渊',
+          avatar_url: null,
+          tier: 'VipSubSecond',
+          alerts_enabled: true,
+          phone_call_enabled: true,
+          added_at_ms: 1000,
+        },
+      ]),
+      getCachedTraderSnapshots: vi.fn().mockResolvedValue([baseSnap]),
+      getTraderSnapshot: vi.fn().mockImplementation(async (_pid: string, range?: string) => {
+        if (range === '90D') {
+          return {
+            ...baseSnap,
+            time_range: '90D',
+            roi_30d: 888.88,
+            leverage_summary: {
+              ...baseSnap.leverage_summary,
+              nominal_leverage: null,
+            },
+          };
+        }
+        return baseSnap;
+      }),
+      onTraderSnapshotUpdated: vi.fn().mockImplementation((cb) => {
+        hooks.emitSnapshot = cb;
+        return Promise.resolve(() => {});
+      }),
+      onAlertEvent: vi.fn().mockImplementation((cb) => {
+        hooks.emitAlert = cb;
+        return Promise.resolve(() => {});
+      }),
+      listAlerts: vi
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockResolvedValue([
+          {
+            event: {
+              id: 'live-alert-1',
+              category: 'TraderAction',
+              severity: 'CriticalPhone',
+              cooldown_key: 'trader:p1:BTCUSDT:Long:entry',
+              title: '[鎏渊] BTCUSDT 加仓做多 +2.0000',
+              summary: '总持仓 14.0000 -> 16.0000',
+              symbol: 'BTCUSDT',
+              timestamp_ms: 1796426000000,
+            },
+            delivered_channels: ['VoicePhonePushPlus'],
+          },
+        ]),
+    });
+
+    render(<App bridge={bridge} />);
+
+    // 1) Futures bottom panel has 监控带单持仓 tab showing live penetrated BTCUSDT position
+    await user.click(await screen.findByRole('button', { name: /监控带单持仓/ }));
+    expect(await screen.findByText(/\+14\.000/)).toBeInTheDocument();
+
+    // 2) Switch back to alert log tab and verify incoming onAlertEvent refreshes listAlerts live
+    await user.click(screen.getByRole('button', { name: /最近信号与电话触发日志/ }));
+    await act(async () => {
+      hooks.emitAlert?.({
+        id: 'live-alert-1',
+        category: 'TraderAction',
+        severity: 'CriticalPhone',
+        cooldown_key: 'trader:p1:BTCUSDT:Long:entry',
+        title: '[鎏渊] BTCUSDT 加仓做多 +2.0000',
+        summary: '总持仓 14.0000 -> 16.0000',
+        symbol: 'BTCUSDT',
+        timestamp_ms: 1796426000000,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getAllByText(/加仓做多 \+2\.0000/).length).toBeGreaterThanOrEqual(2);
+    });
+
+    // 3) Open Lead Detail, switch to 90D (888.88% ROI + house-money nominal_leverage = null -> 纯浮盈 (∞))
+    await user.click(screen.getByRole('button', { name: '跟单交易' }));
+    await user.click(await screen.findByText('鎏渊'));
+    const rangeSelects = screen.getAllByDisplayValue('30 天');
+    await user.selectOptions(rangeSelects[0], '90D');
+    expect(await screen.findByText(/\+888\.88%/)).toBeInTheDocument();
+    expect(screen.getByText(/纯浮盈 \(∞\)/)).toBeInTheDocument();
+
+    // 4) Background poller emits a 30D fast update with qty=16.0: positions update to +16.000 WITHOUT clobbering +888.88% 90D ROI!
+    await act(async () => {
+      hooks.emitSnapshot?.({
+        ...baseSnap,
+        time_range: '30D',
+        roi_30d: 105.44,
+        positions: [{ ...baseSnap.positions[0], qty: 16.0 }],
+      });
+    });
+    expect(await screen.findByText(/\+16\.000/)).toBeInTheDocument();
+    expect(screen.getByText(/\+888\.88%/)).toBeInTheDocument();
   });
 });

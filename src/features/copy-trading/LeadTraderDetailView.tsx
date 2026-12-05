@@ -420,7 +420,11 @@ export function LeadTraderDetailView({
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span className="dashed-lbl">名义杠杆 (总仓位÷静态本金)</span>
               <b style={{ color: 'var(--color-PrimaryYellow)' }}>
-                {nomLev !== null ? `${levPrefix}${nomLev.toFixed(2)}x` : '0.00x'}
+                {nomLev !== null
+                  ? `${levPrefix}${nomLev.toFixed(2)}x`
+                  : snapshot.positions.length > 0
+                    ? '纯浮盈 (∞)'
+                    : '0.00x'}
               </b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
@@ -428,12 +432,17 @@ export function LeadTraderDetailView({
               <b
                 style={{
                   color:
-                    effLev !== null && effLev >= 10
+                    (effLev === null && snapshot.positions.length > 0) ||
+                    (effLev !== null && effLev >= 10)
                       ? 'var(--color-Sell)'
                       : 'var(--color-Buy)',
                 }}
               >
-                {effLev !== null ? `${levPrefix}${effLev.toFixed(2)}x` : '0.00x'}
+                {effLev !== null
+                  ? `${levPrefix}${effLev.toFixed(2)}x`
+                  : snapshot.positions.length > 0
+                    ? '高危 (∞)'
+                    : '0.00x'}
               </b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>

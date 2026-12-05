@@ -84,6 +84,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const [watchedTraders, setWatchedTraders] = useState<WatchedTraderRecord[]>([]);
   const [traderSnapshots, setTraderSnapshots] = useState<Record<string, TraderFullSnapshot>>({});
   const [benchmarkTraderId, setBenchmarkTraderId] = useState<string | null>(null);
+  const [bottomTab, setBottomTab] = useState<'alerts' | 'watched_positions'>('alerts');
   const [copyRatio, setCopyRatio] = useState<number>(0.5);
   const [capitalInput, setCapitalInput] = useState<string>('10000');
   const [showTraderOverlay, setShowTraderOverlay] = useState(true);
@@ -107,6 +108,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     let mounted = true;
     let unlistenTicks: (() => void) | undefined;
     let unlistenAlerts: (() => void) | undefined;
+    let unlistenSilentAlerts: (() => void) | undefined;
     let unlistenSnapshots: (() => void) | undefined;
 
     if (isOverlayWindow) {
@@ -126,9 +128,16 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         unlistenAlerts = fn;
       });
 
+      void bridge.onAlertToastSilentUpdate((ev) => {
+        if (mounted) setActiveToast(ev);
+      }).then((fn) => {
+        unlistenSilentAlerts = fn;
+      });
+
       return () => {
         mounted = false;
         unlistenAlerts?.();
+        unlistenSilentAlerts?.();
       };
     }
 
@@ -184,13 +193,54 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       if (settingsRef.current.tts_enabled) {
         speakAlertIfAvailable(ev);
       }
+      void bridge.listAlerts(10).then((rows) => {
+        if (mounted) setAlertHistory(rows);
+      });
     }).then((fn) => {
       unlistenAlerts = fn;
     });
 
+    void bridge.onAlertToastSilentUpdate((ev) => {
+      if (!mounted) return;
+      setActiveToast((prev) => (prev ? ev : null));
+      void bridge.listAlerts(10).then((rows) => {
+        if (mounted) setAlertHistory(rows);
+      });
+    }).then((fn) => {
+      unlistenSilentAlerts = fn;
+    });
+
     void bridge.onTraderSnapshotUpdated((snap) => {
       if (!mounted) return;
-      setTraderSnapshots((prev) => ({ ...prev, [snap.portfolio_id]: snap }));
+      setTraderSnapshots((prev) => {
+        const existing = prev[snap.portfolio_id];
+        if (
+          existing &&
+          existing.time_range &&
+          snap.time_range &&
+          existing.time_range !== snap.time_range
+        ) {
+          return {
+            ...prev,
+            [snap.portfolio_id]: {
+              ...existing,
+              status: snap.status,
+              current_copy_count: snap.current_copy_count,
+              max_copy_count: snap.max_copy_count,
+              aum_usdt: snap.aum_usdt,
+              copy_aum_usdt: snap.copy_aum_usdt,
+              margin_balance_usdt: snap.margin_balance_usdt,
+              leverage_summary: snap.leverage_summary,
+              positions: snap.positions,
+              timeline: snap.timeline,
+              recent_orders: snap.recent_orders,
+              position_history: snap.position_history,
+              fetched_at_ms: snap.fetched_at_ms,
+            },
+          };
+        }
+        return { ...prev, [snap.portfolio_id]: snap };
+      });
     }).then((fn) => {
       unlistenSnapshots = fn;
     });
@@ -199,6 +249,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       mounted = false;
       unlistenTicks?.();
       unlistenAlerts?.();
+      unlistenSilentAlerts?.();
       unlistenSnapshots?.();
     };
   }, [bridge, isOverlayWindow]);
@@ -272,9 +323,15 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       ctx.restore();
       ctx.fillStyle = '#FCD535';
       ctx.font = '11px Arial';
-      ctx.fillText('重点监控带单员均价线 93,800.0 (实际动态杠杆 ~4.74x)', 14, avgY - 6);
+      const benchSnap = benchmarkTraderId ? traderSnapshots[benchmarkTraderId] : undefined;
+      const benchPos = benchSnap?.positions.find((p) => p.symbol === 'BTCUSDT') ?? benchSnap?.positions[0];
+      const benchEff = benchSnap?.leverage_summary.effective_leverage;
+      const overlayLabel = benchSnap && benchPos
+        ? `重点监控 [${benchSnap.nickname}] ${benchPos.symbol} 均价线 ${benchPos.entry_price.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 })} (实际动态杠杆 ${benchEff !== null && benchEff !== undefined ? `~${benchEff.toFixed(2)}x` : '高危 ∞'})`
+        : '重点监控带单员均价叠图就绪 (加入监控后实时映射开仓均价线)';
+      ctx.fillText(overlayLabel, 14, avgY - 6);
     }
-  }, [btcTick?.last_price, settings.theme, showTraderOverlay, showLiqOverlay, section, isOverlayWindow]);
+  }, [btcTick?.last_price, settings.theme, showTraderOverlay, showLiqOverlay, section, isOverlayWindow, benchmarkTraderId, traderSnapshots]);
 
   const handleSaveSettings = async (next: AppSettings) => {
     await bridge.saveSettings(next);
@@ -331,10 +388,20 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const btcPct = btcTick ? calcChangePct(btcTick) : 0;
   const btcRefPrice = btcTick?.last_price ?? 0;
   const activeBenchSnap = benchmarkTraderId ? traderSnapshots[benchmarkTraderId] : undefined;
-  const benchmarkEffLev = activeBenchSnap?.leverage_summary.effective_leverage ?? 4.74;
+  const benchmarkEffLev = activeBenchSnap?.leverage_summary.effective_leverage ?? 0;
   const capitalNum = Math.max(0, Number(capitalInput.replace(/,/g, '')) || 0);
   const suggestedNotional = capitalNum * benchmarkEffLev * copyRatio;
   const suggestedBtcQty = btcRefPrice > 0 ? suggestedNotional / btcRefPrice : 0;
+  const allWatchedPositions = watchedTraders.flatMap((w) => {
+    const sn = traderSnapshots[w.portfolio_id];
+    if (!sn) return [];
+    return sn.positions.map((pos) => ({
+      portfolioId: w.portfolio_id,
+      nickname: sn.nickname || w.nickname,
+      effectiveLev: sn.leverage_summary.effective_leverage,
+      pos,
+    }));
+  });
 
   const asks = btcTick
     ? [0.6, 0.5, 0.4, 0.3, 0.2, 0.1].map((offset, idx) => ({
@@ -587,37 +654,121 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
                   gap: 8,
                 }}
               >
-                <span className="bn-pill-tab active">最近信号与电话触发日志 ({alertHistory.length})</span>
+                <button
+                  type="button"
+                  className={`bn-pill-tab ${bottomTab === 'alerts' ? 'active' : ''}`}
+                  onClick={() => setBottomTab('alerts')}
+                >
+                  最近信号与电话触发日志 ({alertHistory.length})
+                </button>
+                <button
+                  type="button"
+                  className={`bn-pill-tab ${bottomTab === 'watched_positions' ? 'active' : ''}`}
+                  onClick={() => setBottomTab('watched_positions')}
+                >
+                  监控带单持仓 ({allWatchedPositions.length})
+                </button>
               </div>
-              <table className="bn-tbl num">
-                <thead>
-                  <tr>
-                    <th>时间</th>
-                    <th>标的</th>
-                    <th>事件标题</th>
-                    <th>摘要</th>
-                    <th>已投递通道</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {alertHistory.map((item) => (
-                    <tr key={item.event.id}>
-                      <td>{new Date(item.event.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}</td>
-                      <td><b>{item.event.symbol ?? 'SYS'}</b></td>
-                      <td style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>{item.event.title}</td>
-                      <td>{item.event.summary}</td>
-                      <td>{item.delivered_channels.join(', ') || '本机置顶弹窗'}</td>
-                    </tr>
-                  ))}
-                  {alertHistory.length === 0 && (
+              {bottomTab === 'alerts' ? (
+                <table className="bn-tbl num">
+                  <thead>
                     <tr>
-                      <td colSpan={5} style={{ color: 'var(--color-TertiaryText)' }}>
-                        暂无历史信号，可点击右上角“模拟信号弹窗”或打开通知中枢拨打测试电话验证全链路。
-                      </td>
+                      <th>时间</th>
+                      <th>标的</th>
+                      <th>事件标题</th>
+                      <th>摘要</th>
+                      <th>已投递通道</th>
                     </tr>
-                  )}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {alertHistory.map((item) => (
+                      <tr key={item.event.id}>
+                        <td>{new Date(item.event.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}</td>
+                        <td><b>{item.event.symbol ?? 'SYS'}</b></td>
+                        <td style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>{item.event.title}</td>
+                        <td>{item.event.summary}</td>
+                        <td>{item.delivered_channels.join(', ') || '本机置顶弹窗'}</td>
+                      </tr>
+                    ))}
+                    {alertHistory.length === 0 && (
+                      <tr>
+                        <td colSpan={5} style={{ color: 'var(--color-TertiaryText)' }}>
+                          暂无历史信号，可点击右上角“模拟信号弹窗”或打开通知中枢拨打测试电话验证全链路。
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              ) : (
+                <table className="bn-tbl num">
+                  <thead>
+                    <tr>
+                      <th>带单员</th>
+                      <th>合约</th>
+                      <th>方向 · 面板杠杆</th>
+                      <th>持仓数量</th>
+                      <th>开仓均价</th>
+                      <th>标记价格</th>
+                      <th>未实现盈亏 (ROE)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {allWatchedPositions.map((row) => (
+                      <tr key={`${row.portfolioId}-${row.pos.symbol}-${row.pos.side}`}>
+                        <td style={{ fontWeight: 600 }}>{row.nickname}</td>
+                        <td>
+                          <b>{row.pos.symbol}</b>{' '}
+                          {row.pos.is_hidden_penetrated && (
+                            <span className="bn-badge-tag">隐藏已穿透</span>
+                          )}
+                        </td>
+                        <td
+                          style={{
+                            color: row.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                            fontWeight: 600,
+                          }}
+                        >
+                          {row.pos.side === 'Long' ? '做多' : '做空'}{' '}
+                          {row.pos.leverage
+                            ? `${row.pos.leverage_inferred ? '~' : ''}${row.pos.leverage}x`
+                            : '全仓'}
+                        </td>
+                        <td
+                          style={{
+                            color: row.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                          }}
+                        >
+                          {row.pos.side === 'Long' ? '+' : '-'}
+                          {row.pos.qty.toLocaleString('en-US', {
+                            minimumFractionDigits: 3,
+                            maximumFractionDigits: 4,
+                          })}
+                        </td>
+                        <td>{row.pos.entry_price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}</td>
+                        <td>{row.pos.mark_price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 })}</td>
+                        <td
+                          style={{
+                            color: row.pos.unrealized_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                            fontWeight: 600,
+                          }}
+                        >
+                          {row.pos.unrealized_pnl >= 0 ? '+' : ''}
+                          {row.pos.unrealized_pnl.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT (
+                          {row.pos.roe_pct >= 0 ? '+' : ''}
+                          {row.pos.roe_pct.toFixed(2)}%)
+                        </td>
+                      </tr>
+                    ))}
+                    {allWatchedPositions.length === 0 && (
+                      <tr>
+                        <td colSpan={7} style={{ color: 'var(--color-TertiaryText)' }}>
+                          暂无监控带单持仓，可在“跟单交易”页将带单员加入重点监控。
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              )}
             </div>
           </div>
 
@@ -817,6 +968,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           }
           onSelectTraderForFutures={(pid) => {
             setBenchmarkTraderId(pid);
+            setBottomTab('watched_positions');
             setSection('futures');
           }}
         />

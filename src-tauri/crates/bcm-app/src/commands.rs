@@ -19,6 +19,9 @@ use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
+pub const FAPI_HEALTH_PATH: &str = "/fapi/v1/time";
+pub const BAPI_HEALTH_PATH: &str = "/bapi/futures/v1/public/future/common/get-funding-info";
+
 const ALLOWED_SECRET_KEYS: &[&str] = &[
     "feishu_webhook",
     "pushplus_token",
@@ -182,23 +185,29 @@ impl AppCoreState {
     pub async fn apply_and_save_settings(
         &self,
         settings: AppSettings,
-    ) -> Result<Arc<EndpointPool>, String> {
+    ) -> Result<Option<(Arc<EndpointPool>, Arc<EndpointPool>)>, String> {
         let prev_proxy = self.get_settings_sync().map(|s| s.proxy_mode).ok();
-        let new_pool = Arc::new(Self::build_fapi_pool(settings.proxy_mode.clone())?);
-        let new_bapi = Arc::new(Self::build_bapi_pool(settings.proxy_mode.clone())?);
-        self.save_settings_sync(settings.clone())?;
-        {
-            let mut guard = self.endpoint_pool.write().await;
-            *guard = new_pool.clone();
-        }
-        {
-            let mut bguard = self.bapi_pool.write().await;
-            *bguard = new_bapi;
-        }
-        if prev_proxy.as_ref() != Some(&settings.proxy_mode) {
+        let proxy_changed = prev_proxy.as_ref() != Some(&settings.proxy_mode);
+
+        if proxy_changed {
+            let new_pool = Arc::new(Self::build_fapi_pool(settings.proxy_mode.clone())?);
+            let new_bapi = Arc::new(Self::build_bapi_pool(settings.proxy_mode.clone())?);
+            self.save_settings_sync(settings.clone())?;
+            {
+                let mut guard = self.endpoint_pool.write().await;
+                *guard = new_pool.clone();
+            }
+            {
+                let mut bguard = self.bapi_pool.write().await;
+                *bguard = new_bapi.clone();
+            }
             self.restart_ws_stream(settings.proxy_mode);
+            Ok(Some((new_pool, new_bapi)))
+        } else {
+            let _ = Self::build_fapi_pool(settings.proxy_mode.clone())?;
+            self.save_settings_sync(settings)?;
+            Ok(None)
         }
-        Ok(new_pool)
     }
 
     pub fn save_secret_sync(&self, key: &str, value: &str) -> Result<(), String> {
@@ -261,6 +270,40 @@ impl AppCoreState {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn snapshot_all_endpoint_health(&self) -> Vec<EndpointHealth> {
+        let fapi = self.endpoint_pool.read().await.snapshot_health().await;
+        let bapi = self.bapi_pool.read().await.snapshot_health().await;
+        Self::merge_endpoint_health(fapi, bapi)
+    }
+
+    pub async fn probe_all_endpoints(&self) -> Vec<EndpointHealth> {
+        let fapi_pool = self.endpoint_pool.read().await.clone();
+        let bapi_pool = self.bapi_pool.read().await.clone();
+        let (fapi, bapi) = tokio::join!(
+            fapi_pool.probe_all(FAPI_HEALTH_PATH),
+            bapi_pool.probe_all(BAPI_HEALTH_PATH)
+        );
+        Self::merge_endpoint_health(fapi, bapi)
+    }
+
+    fn merge_endpoint_health(
+        mut primary: Vec<EndpointHealth>,
+        bapi: Vec<EndpointHealth>,
+    ) -> Vec<EndpointHealth> {
+        for bh in bapi {
+            if let Some(existing) = primary.iter_mut().find(|p| p.base_url == bh.base_url) {
+                if (!existing.healthy && bh.healthy)
+                    || (existing.latency_ms.is_none() && bh.latency_ms.is_some())
+                {
+                    *existing = bh;
+                }
+            } else {
+                primary.push(bh);
+            }
+        }
+        primary
+    }
+
     pub async fn dispatch_and_record_alert(
         &self,
         event: &AlertEvent,
@@ -301,7 +344,17 @@ impl AppCoreState {
     }
 }
 
-pub fn present_alert_on_host(app: &AppHandle, state: &AppCoreState, ev: &AlertEvent) {
+pub fn present_alert_on_host(
+    app: &AppHandle,
+    state: &AppCoreState,
+    ev: &AlertEvent,
+    wake_popup_and_tts: bool,
+) {
+    if !wake_popup_and_tts {
+        let _ = app.emit("alert-toast-silent-update", ev);
+        return;
+    }
+
     let _ = app.emit("alert-event", ev);
 
     let popup_enabled = state
@@ -343,10 +396,14 @@ pub async fn save_settings(
     settings: AppSettings,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
-    let new_pool = state.apply_and_save_settings(settings).await?;
-    tauri::async_runtime::spawn(async move {
-        let _ = new_pool.probe_all("/fapi/v1/time").await;
-    });
+    if let Some((new_fapi, new_bapi)) = state.apply_and_save_settings(settings).await? {
+        tauri::async_runtime::spawn(async move {
+            let _ = tokio::join!(
+                new_fapi.probe_all(FAPI_HEALTH_PATH),
+                new_bapi.probe_all(BAPI_HEALTH_PATH)
+            );
+        });
+    }
     Ok(())
 }
 
@@ -388,16 +445,14 @@ pub async fn test_channel(
 pub async fn probe_endpoints(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<EndpointHealth>, String> {
-    let pool = state.endpoint_pool.read().await.clone();
-    Ok(pool.probe_all("/fapi/v1/time").await)
+    Ok(state.probe_all_endpoints().await)
 }
 
 #[tauri::command]
 pub async fn get_endpoint_health(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<EndpointHealth>, String> {
-    let pool = state.endpoint_pool.read().await.clone();
-    Ok(pool.snapshot_health().await)
+    Ok(state.snapshot_all_endpoint_health().await)
 }
 
 #[tauri::command]
@@ -422,7 +477,7 @@ pub async fn trigger_demo_alert(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<DispatchOutcome, String> {
     let (ev, outcome) = state.dispatch_and_record_demo_alert().await?;
-    present_alert_on_host(&app, &state, &ev);
+    present_alert_on_host(&app, &state, &ev, true);
     Ok(outcome)
 }
 
@@ -618,5 +673,34 @@ mod tests {
         let g2 = tracker.bump();
         assert!(!tracker.is_current(g1));
         assert!(tracker.is_current(g2));
+    }
+
+    #[tokio::test]
+    async fn test_non_proxy_save_settings_preserves_pools_and_health_includes_bapi_pool() {
+        let state = AppCoreState::new_in_memory().expect("state");
+        let fapi_before = state.endpoint_pool.read().await.clone();
+        let bapi_before = state.bapi_pool.read().await.clone();
+
+        // Saving a non-proxy setting (theme/TTS) MUST preserve learned pool instances
+        let mut s = state.get_settings_sync().expect("settings");
+        s.tts_enabled = !s.tts_enabled;
+        let _ = state.apply_and_save_settings(s).await.expect("save non-proxy");
+
+        let fapi_after = state.endpoint_pool.read().await.clone();
+        let bapi_after = state.bapi_pool.read().await.clone();
+        assert!(
+            Arc::ptr_eq(&fapi_before, &fapi_after),
+            "Non-proxy settings save must not wipe learned fapi_pool state"
+        );
+        assert!(
+            Arc::ptr_eq(&bapi_before, &bapi_after),
+            "Non-proxy settings save must not wipe learned bapi_pool state"
+        );
+
+        let all_health = state.snapshot_all_endpoint_health().await;
+        assert!(
+            all_health.iter().any(|h| h.base_url == "https://www.binance.info"),
+            "Combined endpoint health must include bapi_pool mirrors"
+        );
     }
 }

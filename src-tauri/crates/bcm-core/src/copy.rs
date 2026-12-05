@@ -165,12 +165,20 @@ fn resolve_fill_leg_and_is_open(
     }
 }
 
+fn opposite_side(side: PositionSideLabel) -> PositionSideLabel {
+    match side {
+        PositionSideLabel::Long => PositionSideLabel::Short,
+        PositionSideLabel::Short => PositionSideLabel::Long,
+    }
+}
+
 pub fn reconstruct_hidden_positions(
     orders: &[RawOrderFill],
     pos_history: &[RawPositionHistory],
     mark_prices: &HashMap<String, f64>,
 ) -> Vec<TraderPosition> {
     let mut last_all_closed: HashMap<(String, PositionSideLabel), i64> = HashMap::new();
+    let mut last_all_closed_sym: HashMap<String, i64> = HashMap::new();
     let mut active_partial: HashMap<(String, PositionSideLabel), &RawPositionHistory> =
         HashMap::new();
     let mut inferred_lev_by_leg: HashMap<(String, PositionSideLabel), (i64, u32)> = HashMap::new();
@@ -199,6 +207,10 @@ pub fn reconstruct_hidden_positions(
         }
 
         if ph.status.eq_ignore_ascii_case("All Closed") {
+            let sym_anchor = last_all_closed_sym.entry(sym.clone()).or_insert(i64::MIN);
+            if ts > *sym_anchor {
+                *sym_anchor = ts;
+            }
             let anchor = last_all_closed.entry((sym, side)).or_insert(i64::MIN);
             if ts > *anchor {
                 *anchor = ts;
@@ -226,8 +238,17 @@ pub fn reconstruct_hidden_positions(
 
     let mut legs: HashMap<(String, PositionSideLabel), RunningLeg> = HashMap::new();
 
-    for fill in sorted {
+    for fill in &sorted {
         let sym = fill.symbol.trim().to_string();
+        let is_both = fill.position_side.trim().eq_ignore_ascii_case("BOTH");
+        if is_both {
+            if let Some(&sym_closed_ts) = last_all_closed_sym.get(&sym) {
+                if fill.order_update_time_ms <= sym_closed_ts {
+                    continue;
+                }
+            }
+        }
+
         let l_qty = legs
             .get(&(sym.clone(), PositionSideLabel::Long))
             .map(|l| l.qty)
@@ -247,12 +268,11 @@ pub fn reconstruct_hidden_positions(
             }
         }
 
-        let leg = legs.entry((sym, leg_side)).or_insert(RunningLeg {
-            qty: 0.0,
-            avg_cost: 0.0,
-        });
-
         if is_open {
+            let leg = legs.entry((sym, leg_side)).or_insert(RunningLeg {
+                qty: 0.0,
+                avg_cost: 0.0,
+            });
             let new_qty = leg.qty + fill.executed_qty;
             leg.avg_cost = if new_qty > 1e-12 {
                 (leg.qty * leg.avg_cost + fill.executed_qty * fill.avg_price) / new_qty
@@ -261,10 +281,73 @@ pub fn reconstruct_hidden_positions(
             };
             leg.qty = new_qty;
         } else {
-            leg.qty = (leg.qty - fill.executed_qty).max(0.0);
-            if leg.qty <= 1e-8 {
-                leg.qty = 0.0;
-                leg.avg_cost = 0.0;
+            let prev_qty = legs
+                .get(&(sym.clone(), leg_side))
+                .map(|l| l.qty)
+                .unwrap_or(0.0);
+            if is_both && prev_qty > 1e-8 && fill.executed_qty > prev_qty + 1e-8 {
+                let remainder = fill.executed_qty - prev_qty;
+                legs.insert(
+                    (sym.clone(), leg_side),
+                    RunningLeg {
+                        qty: 0.0,
+                        avg_cost: 0.0,
+                    },
+                );
+                let opp = opposite_side(leg_side);
+                legs.insert(
+                    (sym, opp),
+                    RunningLeg {
+                        qty: remainder,
+                        avg_cost: fill.avg_price,
+                    },
+                );
+            } else {
+                let leg = legs.entry((sym, leg_side)).or_insert(RunningLeg {
+                    qty: 0.0,
+                    avg_cost: 0.0,
+                });
+                leg.qty = (leg.qty - fill.executed_qty).max(0.0);
+                if leg.qty <= 1e-8 {
+                    leg.qty = 0.0;
+                    leg.avg_cost = 0.0;
+                }
+            }
+        }
+    }
+
+    // Rescue aged-out open positions (>60d / >page limit) calibrated by active "Partially Closed" history
+    for ((sym, side), ph) in &active_partial {
+        let closed_anchor = last_all_closed
+            .get(&(sym.clone(), *side))
+            .copied()
+            .unwrap_or(i64::MIN);
+        if ph.update_time_ms <= closed_anchor {
+            continue;
+        }
+        let existing_qty = legs
+            .get(&(sym.clone(), *side))
+            .map(|l| l.qty)
+            .unwrap_or(0.0);
+        if existing_qty <= 1e-8 {
+            let mut rem = (ph.max_open_interest - ph.closed_volume).max(0.0);
+            for fill in &sorted {
+                if fill.symbol.trim() == sym && fill.order_update_time_ms > ph.update_time_ms {
+                    if let Some((f_side, is_open)) = resolve_fill_leg_and_is_open(fill, 0.0, 0.0) {
+                        if f_side == *side && !is_open {
+                            rem = (rem - fill.executed_qty).max(0.0);
+                        }
+                    }
+                }
+            }
+            if rem > 1e-8 && ph.avg_cost > 0.0 {
+                legs.insert(
+                    (sym.clone(), *side),
+                    RunningLeg {
+                        qty: rem,
+                        avg_cost: ph.avg_cost,
+                    },
+                );
             }
         }
     }
@@ -340,16 +423,20 @@ pub fn compute_three_tier_leverage(
     let dynamic_equity_usdt = margin_balance_usdt.max(0.0);
     let static_wallet_raw = margin_balance_usdt - total_unrealized_pnl_usdt;
 
-    let effective_leverage = if dynamic_equity_usdt > 1.0 {
-        Some(total_notional_usdt / dynamic_equity_usdt)
+    let (effective_leverage, nominal_leverage) = if total_notional_usdt <= 1e-8 {
+        (Some(0.0), Some(0.0))
     } else {
-        None
-    };
-
-    let nominal_leverage = if static_wallet_raw > 1.0 {
-        Some(total_notional_usdt / static_wallet_raw)
-    } else {
-        None
+        let eff = if dynamic_equity_usdt > 1.0 {
+            Some(total_notional_usdt / dynamic_equity_usdt)
+        } else {
+            None
+        };
+        let nom = if static_wallet_raw > 1.0 {
+            Some(total_notional_usdt / static_wallet_raw)
+        } else {
+            None
+        };
+        (eff, nom)
     };
 
     ThreeTierLeverage {
@@ -369,6 +456,71 @@ fn is_entry_kind(kind: TimelineActionKind) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_or_merge_timeline_node(
+    nodes: &mut Vec<TimelineNode>,
+    id_suffix: String,
+    sym: String,
+    side: PositionSideLabel,
+    step_action: TimelineActionKind,
+    ts: i64,
+    step_qty: f64,
+    avg_price: f64,
+    step_pnl: f64,
+    qty_before: f64,
+    qty_after: f64,
+    avg_cost_after: f64,
+    merge_window_ms: i64,
+) {
+    let can_merge = nodes.last().is_some_and(|prev| {
+        prev.symbol == sym
+            && prev.side == side
+            && is_entry_kind(prev.action) == is_entry_kind(step_action)
+            && (ts - prev.end_time_ms) <= merge_window_ms
+    });
+
+    if can_merge {
+        let prev = nodes.last_mut().expect("checked last");
+        let combined_qty = prev.total_qty + step_qty;
+        prev.avg_price = if combined_qty > 1e-12 {
+            (prev.total_qty * prev.avg_price + step_qty * avg_price) / combined_qty
+        } else {
+            avg_price
+        };
+        prev.total_qty = combined_qty;
+        prev.realized_pnl += step_pnl;
+        prev.fill_count += 1;
+        prev.end_time_ms = ts;
+        prev.qty_after = qty_after;
+        prev.avg_cost_after = avg_cost_after;
+        if !is_entry_kind(prev.action) {
+            if prev.qty_before > 1e-8 && qty_after <= 1e-8 {
+                prev.action = TimelineActionKind::FullClose;
+            } else if prev.realized_pnl >= 0.0 {
+                prev.action = TimelineActionKind::ReduceTakeProfit;
+            } else {
+                prev.action = TimelineActionKind::ReduceStopLoss;
+            }
+        }
+    } else {
+        nodes.push(TimelineNode {
+            id: format!("tl-{sym}-{ts}-{id_suffix}"),
+            symbol: sym,
+            side,
+            action: step_action,
+            start_time_ms: ts,
+            end_time_ms: ts,
+            fill_count: 1,
+            total_qty: step_qty,
+            avg_price,
+            realized_pnl: step_pnl,
+            qty_before,
+            qty_after,
+            avg_cost_after,
+        });
+    }
+}
+
 pub fn build_operation_timeline(orders: &[RawOrderFill], merge_window_ms: i64) -> Vec<TimelineNode> {
     let mut sorted: Vec<&RawOrderFill> = orders
         .iter()
@@ -381,6 +533,7 @@ pub fn build_operation_timeline(orders: &[RawOrderFill], merge_window_ms: i64) -
 
     for (idx, fill) in sorted.into_iter().enumerate() {
         let sym = fill.symbol.trim().to_string();
+        let is_both = fill.position_side.trim().eq_ignore_ascii_case("BOTH");
         let l_qty = legs
             .get(&(sym.clone(), PositionSideLabel::Long))
             .map(|l| l.qty)
@@ -394,13 +547,14 @@ pub fn build_operation_timeline(orders: &[RawOrderFill], merge_window_ms: i64) -
             continue;
         };
 
-        let leg = legs.entry((sym.clone(), side)).or_insert(RunningLeg {
-            qty: 0.0,
-            avg_cost: 0.0,
-        });
+        let ts = fill.order_update_time_ms;
 
-        let qty_before = leg.qty;
-        let step_action = if is_open {
+        if is_open {
+            let leg = legs.entry((sym.clone(), side)).or_insert(RunningLeg {
+                qty: 0.0,
+                avg_cost: 0.0,
+            });
+            let qty_before = leg.qty;
             let new_qty = leg.qty + fill.executed_qty;
             leg.avg_cost = if new_qty > 1e-12 {
                 (leg.qty * leg.avg_cost + fill.executed_qty * fill.avg_price) / new_qty
@@ -408,75 +562,123 @@ pub fn build_operation_timeline(orders: &[RawOrderFill], merge_window_ms: i64) -
                 fill.avg_price
             };
             leg.qty = new_qty;
-            if qty_before <= 1e-8 {
+            let step_action = if qty_before <= 1e-8 {
                 TimelineActionKind::OpenEntry
             } else {
                 TimelineActionKind::AddPosition
-            }
-        } else {
-            leg.qty = (leg.qty - fill.executed_qty).max(0.0);
-            if leg.qty <= 1e-8 {
-                leg.qty = 0.0;
-                leg.avg_cost = 0.0;
-                TimelineActionKind::FullClose
-            } else if fill.total_pnl >= 0.0 {
-                TimelineActionKind::ReduceTakeProfit
-            } else {
-                TimelineActionKind::ReduceStopLoss
-            }
-        };
-
-        let qty_after = leg.qty;
-        let avg_cost_after = leg.avg_cost;
-        let ts = fill.order_update_time_ms;
-
-        let can_merge = nodes.last().is_some_and(|prev| {
-            prev.symbol == sym
-                && prev.side == side
-                && is_entry_kind(prev.action) == is_entry_kind(step_action)
-                && (ts - prev.end_time_ms) <= merge_window_ms
-        });
-
-        if can_merge {
-            let prev = nodes.last_mut().expect("checked last");
-            let combined_qty = prev.total_qty + fill.executed_qty;
-            prev.avg_price = if combined_qty > 1e-12 {
-                (prev.total_qty * prev.avg_price + fill.executed_qty * fill.avg_price)
-                    / combined_qty
-            } else {
-                fill.avg_price
             };
-            prev.total_qty = combined_qty;
-            prev.realized_pnl += fill.total_pnl;
-            prev.fill_count += 1;
-            prev.end_time_ms = ts;
-            prev.qty_after = qty_after;
-            prev.avg_cost_after = avg_cost_after;
-            if !is_entry_kind(prev.action) {
-                if qty_after <= 1e-8 {
-                    prev.action = TimelineActionKind::FullClose;
-                } else if prev.realized_pnl >= 0.0 {
-                    prev.action = TimelineActionKind::ReduceTakeProfit;
-                } else {
-                    prev.action = TimelineActionKind::ReduceStopLoss;
-                }
-            }
-        } else {
-            nodes.push(TimelineNode {
-                id: format!("tl-{sym}-{ts}-{idx}"),
-                symbol: sym,
+            let qty_after = leg.qty;
+            let avg_cost_after = leg.avg_cost;
+
+            push_or_merge_timeline_node(
+                &mut nodes,
+                idx.to_string(),
+                sym,
                 side,
-                action: step_action,
-                start_time_ms: ts,
-                end_time_ms: ts,
-                fill_count: 1,
-                total_qty: fill.executed_qty,
-                avg_price: fill.avg_price,
-                realized_pnl: fill.total_pnl,
+                step_action,
+                ts,
+                fill.executed_qty,
+                fill.avg_price,
+                fill.total_pnl,
                 qty_before,
                 qty_after,
                 avg_cost_after,
-            });
+                merge_window_ms,
+            );
+        } else {
+            let qty_before = legs
+                .get(&(sym.clone(), side))
+                .map(|l| l.qty)
+                .unwrap_or(0.0);
+
+            if is_both && qty_before > 1e-8 && fill.executed_qty > qty_before + 1e-8 {
+                let remainder = fill.executed_qty - qty_before;
+                legs.insert(
+                    (sym.clone(), side),
+                    RunningLeg {
+                        qty: 0.0,
+                        avg_cost: 0.0,
+                    },
+                );
+                push_or_merge_timeline_node(
+                    &mut nodes,
+                    format!("{idx}a"),
+                    sym.clone(),
+                    side,
+                    TimelineActionKind::FullClose,
+                    ts,
+                    qty_before,
+                    fill.avg_price,
+                    fill.total_pnl,
+                    qty_before,
+                    0.0,
+                    0.0,
+                    merge_window_ms,
+                );
+
+                let opp = opposite_side(side);
+                legs.insert(
+                    (sym.clone(), opp),
+                    RunningLeg {
+                        qty: remainder,
+                        avg_cost: fill.avg_price,
+                    },
+                );
+                push_or_merge_timeline_node(
+                    &mut nodes,
+                    format!("{idx}b"),
+                    sym,
+                    opp,
+                    TimelineActionKind::OpenEntry,
+                    ts,
+                    remainder,
+                    fill.avg_price,
+                    0.0,
+                    0.0,
+                    remainder,
+                    fill.avg_price,
+                    merge_window_ms,
+                );
+            } else {
+                let leg = legs.entry((sym.clone(), side)).or_insert(RunningLeg {
+                    qty: 0.0,
+                    avg_cost: 0.0,
+                });
+                leg.qty = (leg.qty - fill.executed_qty).max(0.0);
+                let step_action = if leg.qty <= 1e-8 {
+                    leg.qty = 0.0;
+                    leg.avg_cost = 0.0;
+                    if qty_before > 1e-8 {
+                        TimelineActionKind::FullClose
+                    } else if fill.total_pnl >= 0.0 {
+                        TimelineActionKind::ReduceTakeProfit
+                    } else {
+                        TimelineActionKind::ReduceStopLoss
+                    }
+                } else if fill.total_pnl >= 0.0 {
+                    TimelineActionKind::ReduceTakeProfit
+                } else {
+                    TimelineActionKind::ReduceStopLoss
+                };
+                let qty_after = leg.qty;
+                let avg_cost_after = leg.avg_cost;
+
+                push_or_merge_timeline_node(
+                    &mut nodes,
+                    idx.to_string(),
+                    sym,
+                    side,
+                    step_action,
+                    ts,
+                    fill.executed_qty,
+                    fill.avg_price,
+                    fill.total_pnl,
+                    qty_before,
+                    qty_after,
+                    avg_cost_after,
+                    merge_window_ms,
+                );
+            }
         }
     }
 
@@ -533,7 +735,8 @@ pub fn diff_positions_for_alerts(
             }
             Some(p_pos) => {
                 let delta = c_pos.qty - p_pos.qty;
-                if delta > p_pos.qty * 0.005 {
+                let eps = (p_pos.qty * 1e-6).max(1e-8);
+                if delta > eps {
                     events.push(AlertEvent {
                         id: format!("copy-{portfolio_id}-{symbol}-{side:?}-add-{now_ms}"),
                         category: AlertCategory::TraderAction,
@@ -547,7 +750,7 @@ pub fn diff_positions_for_alerts(
                         symbol: Some(symbol.clone()),
                         timestamp_ms: now_ms,
                     });
-                } else if -delta > p_pos.qty * 0.005 {
+                } else if -delta > eps {
                     let reduced = -delta;
                     events.push(AlertEvent {
                         id: format!("copy-{portfolio_id}-{symbol}-{side:?}-reduce-{now_ms}"),
@@ -746,5 +949,163 @@ mod tests {
         assert!(alerts
             .iter()
             .any(|a| a.symbol.as_deref() == Some("ETHUSDT") && a.title.contains("新开")));
+    }
+
+    #[test]
+    fn test_one_way_both_mode_breakeven_all_closed_and_position_flip() {
+        // 1) Breakeven All Closed in BOTH mode must NOT create a phantom Long position
+        let orders_scratch = vec![
+            RawOrderFill {
+                symbol: "SOLUSDT".into(),
+                side: "SELL".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 10.0,
+                avg_price: 200.0,
+                total_pnl: 0.0,
+                order_time_ms: 1_000,
+                order_update_time_ms: 1_000,
+            },
+            RawOrderFill {
+                symbol: "SOLUSDT".into(),
+                side: "BUY".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 10.0,
+                avg_price: 200.0,
+                total_pnl: 0.0,
+                order_time_ms: 2_000,
+                order_update_time_ms: 2_000,
+            },
+        ];
+        let pos_hist_scratch = vec![RawPositionHistory {
+            symbol: "SOLUSDT".into(),
+            side: "Short".into(),
+            status: "All Closed".into(),
+            opened_ms: 1_000,
+            closed_ms: Some(2_000),
+            avg_cost: 200.0,
+            avg_close_price: 200.0,
+            closing_pnl: 0.0,
+            max_open_interest: 10.0,
+            closed_volume: 10.0,
+            leverage: Some(20),
+            update_time_ms: 2_000,
+        }];
+        let open_after_scratch =
+            reconstruct_hidden_positions(&orders_scratch, &pos_hist_scratch, &HashMap::new());
+        assert!(
+            open_after_scratch.is_empty(),
+            "Breakeven BOTH close before All Closed must not fabricate a phantom position, got: {open_after_scratch:?}"
+        );
+
+        // 2) Single-order position flip in BOTH mode: Long 5 -> SELL 12 -> closes Long 5 and opens Short 7
+        let orders_flip = vec![
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "BUY".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 5.0,
+                avg_price: 94_000.0,
+                total_pnl: 0.0,
+                order_time_ms: 10_000,
+                order_update_time_ms: 10_000,
+            },
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 12.0,
+                avg_price: 95_000.0,
+                total_pnl: 5_000.0,
+                order_time_ms: 20_000,
+                order_update_time_ms: 20_000,
+            },
+        ];
+        let flipped = reconstruct_hidden_positions(&orders_flip, &[], &HashMap::new());
+        assert_eq!(flipped.len(), 1);
+        assert_eq!(flipped[0].side, PositionSideLabel::Short);
+        assert!((flipped[0].qty - 7.0).abs() < 1e-6);
+        assert!((flipped[0].entry_price - 95_000.0).abs() < 1e-6);
+
+        let tl = build_operation_timeline(&orders_flip, 300_000);
+        assert_eq!(tl.len(), 3, "Timeline should show Open Long 5, FullClose Long 5, Open Short 7");
+        assert_eq!(tl[0].side, PositionSideLabel::Short);
+        assert_eq!(tl[0].action, TimelineActionKind::OpenEntry);
+        assert!((tl[0].total_qty - 7.0).abs() < 1e-6);
+        assert_eq!(tl[1].side, PositionSideLabel::Long);
+        assert_eq!(tl[1].action, TimelineActionKind::FullClose);
+        assert!((tl[1].total_qty - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_aged_out_partially_closed_fallback_and_timeline_partial_reduce() {
+        // Opening fills aged out (>60d ago); orders only has a recent partial close of 200 ETH
+        let orders = vec![RawOrderFill {
+            symbol: "ETHUSDT".into(),
+            side: "BUY".into(),
+            position_side: "SHORT".into(),
+            executed_qty: 200.0,
+            avg_price: 1560.0,
+            total_pnl: 63_029.6,
+            order_time_ms: 1_796_424_152_996,
+            order_update_time_ms: 1_796_425_627_005,
+        }];
+        let pos_hist = vec![RawPositionHistory {
+            symbol: "ETHUSDT".into(),
+            side: "Short".into(),
+            status: "Partially Closed".into(),
+            opened_ms: 1_780_000_000_000,
+            closed_ms: None,
+            avg_cost: 1875.15,
+            avg_close_price: 1560.0,
+            closing_pnl: 63_029.6,
+            max_open_interest: 850.0,
+            closed_volume: 200.0,
+            leverage: Some(44),
+            update_time_ms: 1_796_425_627_005,
+        }];
+
+        let positions = reconstruct_hidden_positions(&orders, &pos_hist, &HashMap::new());
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].side, PositionSideLabel::Short);
+        assert!((positions[0].qty - 650.0).abs() < 1e-6);
+        assert_eq!(positions[0].leverage, Some(44));
+
+        let tl = build_operation_timeline(&orders, 300_000);
+        assert_eq!(tl.len(), 1);
+        assert_eq!(
+            tl[0].action,
+            TimelineActionKind::ReduceTakeProfit,
+            "Close fill without visible open must be ReduceTakeProfit, not false FullClose"
+        );
+    }
+
+    #[test]
+    fn test_flat_leverage_is_zero_while_house_money_is_none_and_twap_delta_triggers() {
+        let flat = compute_three_tier_leverage(0.0, &[]);
+        assert_eq!(flat.nominal_leverage, Some(0.0));
+        assert_eq!(flat.effective_leverage, Some(0.0));
+
+        let house_pos = vec![TraderPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 100.0,
+            entry_price: 80_000.0,
+            mark_price: 95_000.0,
+            unrealized_pnl: 1_500_000.0,
+            roe_pct: 375.0,
+            leverage: Some(20),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        }];
+        let house = compute_three_tier_leverage(1_400_000.0, &house_pos);
+        assert_eq!(house.nominal_leverage, None);
+        assert!(house.effective_leverage.unwrap() > 6.0);
+
+        // TWAP +0.4 BTC on 100.0 BTC (0.4% < old 0.5% threshold) MUST still emit an Add alert
+        let mut next_pos = house_pos.clone();
+        next_pos[0].qty = 100.4;
+        let alerts = diff_positions_for_alerts("p1", "鎏渊", &house_pos, &next_pos, true, 5_000);
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].title.contains("加仓"));
     }
 }

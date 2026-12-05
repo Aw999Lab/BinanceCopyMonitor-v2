@@ -62,6 +62,10 @@ pub struct CoinPreferenceItem {
     pub ratio_pct: f64,
 }
 
+fn default_time_range() -> String {
+    "30D".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TraderFullSnapshot {
@@ -70,6 +74,8 @@ pub struct TraderFullSnapshot {
     pub avatar_url: Option<String>,
     pub status: PortfolioStatus,
     pub position_show: bool,
+    #[serde(default = "default_time_range")]
+    pub time_range: String,
     pub current_copy_count: u32,
     pub max_copy_count: u32,
     pub total_copy_count: u32,
@@ -101,10 +107,59 @@ pub struct TraderFullSnapshot {
 
 fn num_f64(v: Option<&Value>) -> f64 {
     match v {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-        Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0),
+        Some(Value::Number(n)) => n.as_f64().filter(|x| x.is_finite()).unwrap_or(0.0),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .unwrap_or(0.0),
         _ => 0.0,
     }
+}
+
+fn validate_portfolio_id(raw: &str) -> Result<&str, BinanceNetError> {
+    let pid = raw.trim();
+    if pid.is_empty()
+        || pid.len() > 64
+        || !pid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(BinanceNetError::InvalidPayload(format!(
+            "invalid portfolio_id: {raw}"
+        )));
+    }
+    Ok(pid)
+}
+
+fn normalize_time_range(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "7D" => "7D",
+        "90D" => "90D",
+        "180D" => "180D",
+        _ => "30D",
+    }
+}
+
+fn ensure_bapi_ok(root: &Value, ctx: &str) -> Result<(), BinanceNetError> {
+    if let Some(code) = root.get("code").and_then(|v| v.as_str()) {
+        if code != "000000" {
+            let msg = root
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("non-zero business code");
+            return Err(BinanceNetError::InvalidPayload(format!(
+                "{ctx} failed ({code}): {msg}"
+            )));
+        }
+    }
+    if root.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        return Err(BinanceNetError::InvalidPayload(format!(
+            "{ctx} returned success=false"
+        )));
+    }
+    Ok(())
 }
 
 fn opt_f64(v: Option<&Value>) -> Option<f64> {
@@ -242,18 +297,56 @@ impl CopyTradeClient {
         Ok(LobbyPage { total, items })
     }
 
+    async fn fetch_paginated_orders(
+        &self,
+        pid: &str,
+        start_ms: i64,
+        end_ms: i64,
+        max_pages: usize,
+    ) -> Result<Vec<RawOrderFill>, BinanceNetError> {
+        let mut cursor_end = end_ms;
+        let mut all = Vec::new();
+        for _ in 0..max_pages.max(1) {
+            let orders_body = json!({
+                "portfolioId": pid,
+                "startTime": start_ms,
+                "endTime": cursor_end,
+                "pageSize": 100
+            });
+            let root = self
+                .pool
+                .post_json(
+                    "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/order-history",
+                    &orders_body,
+                )
+                .await?;
+            ensure_bapi_ok(&root, "order-history")?;
+            let page = Self::parse_orders(Some(&root));
+            let count = page.len();
+            let oldest_ts = page
+                .iter()
+                .map(|o| o.order_time_ms.min(o.order_update_time_ms))
+                .min();
+            all.extend(page);
+            if count < 100 {
+                break;
+            }
+            match oldest_ts {
+                Some(ts) if ts > start_ms => cursor_end = ts - 1,
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
     pub async fn fetch_trader_snapshot(
         &self,
         portfolio_id: &str,
         time_range: &str,
         mark_prices: &HashMap<String, f64>,
     ) -> Result<TraderFullSnapshot, BinanceNetError> {
-        let pid = portfolio_id.trim();
-        let range = if time_range.trim().is_empty() {
-            "30D"
-        } else {
-            time_range.trim()
-        };
+        let pid = validate_portfolio_id(portfolio_id)?;
+        let range = normalize_time_range(time_range);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -268,8 +361,9 @@ impl CopyTradeClient {
 
         let code = detail_root.get("code").and_then(|v| v.as_str());
         if is_closed_portfolio_code(code) {
-            return Ok(Self::closed_snapshot_placeholder(pid, now_ms));
+            return Ok(Self::closed_snapshot_placeholder(pid, None, range, now_ms));
         }
+        ensure_bapi_ok(&detail_root, "lead-portfolio/detail")?;
 
         let detail = detail_root.get("data").unwrap_or(&Value::Null);
         if detail.is_null() {
@@ -307,16 +401,7 @@ impl CopyTradeClient {
         let perf_fut = self.pool.get_json(&perf_path);
         let chart_fut = self.pool.get_json(&chart_path);
         let coin_fut = self.pool.get_json(&coin_path);
-        let orders_body = json!({
-            "portfolioId": pid,
-            "startTime": start_60d_ms,
-            "endTime": end_ms,
-            "pageSize": 100
-        });
-        let orders_fut = self.pool.post_json(
-            "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/order-history",
-            &orders_body,
-        );
+        let orders_fut = self.fetch_paginated_orders(pid, start_60d_ms, end_ms, 3);
         let pos_hist_body = json!({
             "pageNumber": 1,
             "pageSize": 50,
@@ -361,25 +446,29 @@ impl CopyTradeClient {
             })
             .collect();
 
-        let recent_orders = Self::parse_orders(orders_res.ok().as_ref());
-        let position_history = Self::parse_position_history(pos_hist_res.ok().as_ref());
-
-        let positions = if position_show {
-            let pub_res = self
+        let (positions, recent_orders, position_history) = if position_show {
+            let pub_root = self
                 .pool
                 .get_json(&format!(
                     "/bapi/futures/v1/friendly/future/copy-trade/lead-data/positions?portfolioId={pid}"
                 ))
-                .await
-                .ok();
-            let pub_positions = Self::parse_public_positions(pub_res.as_ref(), mark_prices);
-            if pub_positions.is_empty() && !recent_orders.is_empty() {
-                reconstruct_hidden_positions(&recent_orders, &position_history, mark_prices)
-            } else {
-                pub_positions
-            }
+                .await?;
+            ensure_bapi_ok(&pub_root, "lead-data/positions")?;
+            let pub_positions = Self::parse_public_positions(Some(&pub_root), mark_prices);
+            let orders = orders_res.unwrap_or_default();
+            let hist = pos_hist_res
+                .ok()
+                .filter(|r| ensure_bapi_ok(r, "position-history").is_ok())
+                .map(|r| Self::parse_position_history(Some(&r)))
+                .unwrap_or_default();
+            (pub_positions, orders, hist)
         } else {
-            reconstruct_hidden_positions(&recent_orders, &position_history, mark_prices)
+            let orders = orders_res?;
+            let hist_root = pos_hist_res?;
+            ensure_bapi_ok(&hist_root, "position-history")?;
+            let hist = Self::parse_position_history(Some(&hist_root));
+            let penetrated = reconstruct_hidden_positions(&orders, &hist, mark_prices);
+            (penetrated, orders, hist)
         };
 
         let margin_balance_usdt = num_f64(detail.get("marginBalance"));
@@ -415,6 +504,7 @@ impl CopyTradeClient {
                 .map(str::to_string),
             status,
             position_show,
+            time_range: range.to_string(),
             current_copy_count: num_u32(detail.get("currentCopyCount")),
             max_copy_count: num_u32(detail.get("maxCopyCount")),
             total_copy_count: num_u32(detail.get("totalCopyCount")),
@@ -445,13 +535,181 @@ impl CopyTradeClient {
         })
     }
 
-    fn closed_snapshot_placeholder(portfolio_id: &str, now_ms: i64) -> TraderFullSnapshot {
+    pub async fn fetch_trader_positions_fast(
+        &self,
+        portfolio_id: &str,
+        cached: Option<&TraderFullSnapshot>,
+        fallback_nickname: Option<&str>,
+        mark_prices: &HashMap<String, f64>,
+    ) -> Result<TraderFullSnapshot, BinanceNetError> {
+        let pid = validate_portfolio_id(portfolio_id)?;
+        let range = cached.map(|c| c.time_range.as_str()).unwrap_or("30D");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let detail_root = self
+            .pool
+            .get_json(&format!(
+                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/detail?portfolioId={pid}"
+            ))
+            .await?;
+
+        let code = detail_root.get("code").and_then(|v| v.as_str());
+        if is_closed_portfolio_code(code) {
+            let preserved_name = fallback_nickname
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| cached.map(|c| c.nickname.as_str()));
+            return Ok(Self::closed_snapshot_placeholder(
+                pid,
+                preserved_name,
+                range,
+                now_ms,
+            ));
+        }
+        ensure_bapi_ok(&detail_root, "lead-portfolio/detail")?;
+
+        let detail = detail_root.get("data").unwrap_or(&Value::Null);
+        if detail.is_null() {
+            return Err(BinanceNetError::InvalidPayload(format!(
+                "missing portfolio detail data for {pid}"
+            )));
+        }
+
+        let status_str = detail
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ACTIVE");
+        let status = if status_str.eq_ignore_ascii_case("ACTIVE") {
+            PortfolioStatus::Active
+        } else {
+            PortfolioStatus::Closed
+        };
+        let position_show = detail
+            .get("positionShow")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let start_60d_ms = (now_ms - 60_i64 * 86_400_000).max(0);
+        let end_ms = now_ms + 60_000;
+
+        let (positions, recent_orders, position_history, timeline) = if position_show {
+            let pub_root = self
+                .pool
+                .get_json(&format!(
+                    "/bapi/futures/v1/friendly/future/copy-trade/lead-data/positions?portfolioId={pid}"
+                ))
+                .await?;
+            ensure_bapi_ok(&pub_root, "lead-data/positions")?;
+            let pub_positions = Self::parse_public_positions(Some(&pub_root), mark_prices);
+            let orders = cached.map(|c| c.recent_orders.clone()).unwrap_or_default();
+            let hist = cached
+                .map(|c| c.position_history.clone())
+                .unwrap_or_default();
+            let tl = cached.map(|c| c.timeline.clone()).unwrap_or_default();
+            (pub_positions, orders, hist, tl)
+        } else {
+            let orders_fut = self.fetch_paginated_orders(pid, start_60d_ms, end_ms, 1);
+            let pos_hist_body = json!({
+                "pageNumber": 1,
+                "pageSize": 50,
+                "portfolioId": pid,
+                "sort": "OPENING"
+            });
+            let pos_hist_fut = self.pool.post_json(
+                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history",
+                &pos_hist_body,
+            );
+            let (orders_res, pos_hist_res) = tokio::join!(orders_fut, pos_hist_fut);
+            let orders = orders_res?;
+            let hist_root = pos_hist_res?;
+            ensure_bapi_ok(&hist_root, "position-history")?;
+            let hist = Self::parse_position_history(Some(&hist_root));
+            let penetrated = reconstruct_hidden_positions(&orders, &hist, mark_prices);
+            let tl = build_operation_timeline(&orders, 300_000);
+            (penetrated, orders, hist, tl)
+        };
+
+        let margin_balance_usdt = num_f64(detail.get("marginBalance"));
+        let leverage_summary = compute_three_tier_leverage(margin_balance_usdt, &positions);
+
+        let tags: Vec<String> = detail
+            .get("tagItemVos")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| {
+                        t.get("tagLangKeyMessage")
+                            .or_else(|| t.get("tagName"))
+                            .and_then(|s| s.as_str())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(TraderFullSnapshot {
+            portfolio_id: pid.to_string(),
+            nickname: detail
+                .get("nickname")
+                .and_then(|v| v.as_str())
+                .or(fallback_nickname)
+                .unwrap_or(pid)
+                .to_string(),
+            avatar_url: detail
+                .get("avatarUrl")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            status,
+            position_show,
+            time_range: range.to_string(),
+            current_copy_count: num_u32(detail.get("currentCopyCount")),
+            max_copy_count: num_u32(detail.get("maxCopyCount")),
+            total_copy_count: num_u32(detail.get("totalCopyCount")),
+            close_lead_count: num_u32(detail.get("closeLeadCount")),
+            aum_usdt: num_f64(detail.get("aumAmount")),
+            copy_aum_usdt: num_f64(detail.get("copyAum")),
+            margin_balance_usdt,
+            copier_pnl_usdt: num_f64(detail.get("copierPnl")),
+            profit_sharing_rate: num_f64(detail.get("profitSharingRate")),
+            min_copy_usdt: num_f64(detail.get("fixedAmountMinCopyUsd")),
+            roi_30d: cached.map(|c| c.roi_30d).unwrap_or(0.0),
+            pnl_30d: cached.map(|c| c.pnl_30d).unwrap_or(0.0),
+            mdd_30d: cached.map(|c| c.mdd_30d).unwrap_or(0.0),
+            win_rate_30d: cached.map(|c| c.win_rate_30d).unwrap_or(0.0),
+            sharp_ratio: opt_f64(detail.get("sharpRatio"))
+                .or_else(|| cached.and_then(|c| c.sharp_ratio)),
+            win_orders: cached.map(|c| c.win_orders).unwrap_or(0),
+            total_orders: cached.map(|c| c.total_orders).unwrap_or(0),
+            tags,
+            roi_curve: cached.map(|c| c.roi_curve.clone()).unwrap_or_default(),
+            coin_preferences: cached
+                .map(|c| c.coin_preferences.clone())
+                .unwrap_or_default(),
+            leverage_summary,
+            positions,
+            timeline,
+            recent_orders,
+            position_history,
+            fetched_at_ms: now_ms,
+        })
+    }
+
+    fn closed_snapshot_placeholder(
+        portfolio_id: &str,
+        fallback_nickname: Option<&str>,
+        time_range: &str,
+        now_ms: i64,
+    ) -> TraderFullSnapshot {
         TraderFullSnapshot {
             portfolio_id: portfolio_id.to_string(),
-            nickname: portfolio_id.to_string(),
+            nickname: fallback_nickname.unwrap_or(portfolio_id).to_string(),
             avatar_url: None,
             status: PortfolioStatus::Closed,
             position_show: false,
+            time_range: time_range.to_string(),
             current_copy_count: 0,
             max_copy_count: 0,
             total_copy_count: 0,
@@ -649,6 +907,12 @@ mod tests {
                         r#"{"code":"000000","data":{"total":9120,"list":[{"leadPortfolioId":"5108371059752839168","nickname":"鎏渊","avatarUrl":"https://img.example/a.jpg","currentCopyCount":600,"maxCopyCount":600,"roi":982.52,"pnl":2171359.75,"aum":2452784.07,"mdd":20.21,"winRate":78.18,"sharpRatio":2.29,"tradFiTag":"Tradfi","chartItems":[{"value":-13.6,"dateTime":1794096000000},{"value":119.8,"dateTime":1794268800000}]}]},"success":true}"#
                     } else if first_line.contains("portfolioId=CLOSED_999") {
                         r#"{"code":"11012028","message":"当前项目已关闭。","success":false}"#
+                    } else if first_line.contains("lead-portfolio/detail?portfolioId=FLAKY_HIDDEN") {
+                        r#"{"code":"000000","data":{"leadPortfolioId":"FLAKY_HIDDEN","nickname":"熬鹰资本","status":"ACTIVE","marginBalance":"500000.0","positionShow":false},"success":true}"#
+                    } else if first_line.contains("lead-portfolio/detail?portfolioId=FLAKY_PUBLIC") {
+                        r#"{"code":"000000","data":{"leadPortfolioId":"FLAKY_PUBLIC","nickname":"公开测试","status":"ACTIVE","marginBalance":"500000.0","positionShow":true},"success":true}"#
+                    } else if first_line.contains("lead-data/positions?portfolioId=FLAKY_PUBLIC") {
+                        r#"{"code":"500001","message":"upstream degraded","success":false}"#
                     } else if first_line
                         .contains("lead-portfolio/detail?portfolioId=5108371059752839168")
                     {
@@ -662,7 +926,11 @@ mod tests {
                     } else if first_line.contains(
                         "POST /bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/order-history",
                     ) {
-                        r#"{"code":"000000","data":{"total":2,"list":[{"symbol":"BTCUSDT","side":"BUY","positionSide":"LONG","executedQty":8.0,"avgPrice":94000.0,"totalPnl":0.0,"orderTime":1796000000000,"orderUpdateTime":1796000000000},{"symbol":"BTCUSDT","side":"BUY","positionSide":"LONG","executedQty":6.0,"avgPrice":93533.3333,"totalPnl":0.0,"orderTime":1796000060000,"orderUpdateTime":1796000060000}]},"success":true}"#
+                        if req.contains("FLAKY_HIDDEN") {
+                            r#"{"code":"500001","message":"order-history degraded","success":false}"#
+                        } else {
+                            r#"{"code":"000000","data":{"total":2,"list":[{"symbol":"BTCUSDT","side":"BUY","positionSide":"LONG","executedQty":8.0,"avgPrice":94000.0,"totalPnl":0.0,"orderTime":1796000000000,"orderUpdateTime":1796000000000},{"symbol":"BTCUSDT","side":"BUY","positionSide":"LONG","executedQty":6.0,"avgPrice":93533.3333,"totalPnl":0.0,"orderTime":1796000060000,"orderUpdateTime":1796000060000}]},"success":true}"#
+                        }
                     } else if first_line.contains(
                         "POST /bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history",
                     ) {
@@ -772,5 +1040,60 @@ mod tests {
             health[0].healthy,
             "Closed portfolio code 11012028 must NOT mark the Binance mirror unhealthy"
         );
+    }
+
+    #[tokio::test]
+    async fn test_sub_endpoint_error_propagates_instead_of_false_empty_positions_and_validation() {
+        let live_url = spawn_router_server().await;
+        let pool = Arc::new(
+            EndpointPool::new(vec![live_url], ProxyMode::DirectFirstAuto, Duration::from_secs(2))
+                .unwrap(),
+        );
+        let client = CopyTradeClient::new(pool);
+
+        // Critical #1a: Hidden trader with degraded order-history MUST return Err, never Ok(positions: [])
+        let err_hidden = client
+            .fetch_trader_snapshot("FLAKY_HIDDEN", "30D", &HashMap::new())
+            .await
+            .expect_err("degraded order-history must return Err to prevent false close alerts");
+        assert!(err_hidden.to_string().contains("500001"));
+
+        // Critical #1b: Public trader with degraded lead-data/positions MUST return Err, never fallback to partial orders
+        let err_pub = client
+            .fetch_trader_snapshot("FLAKY_PUBLIC", "30D", &HashMap::new())
+            .await
+            .expect_err("degraded public positions must return Err");
+        assert!(err_pub.to_string().contains("500001"));
+
+        // Invalid portfolio_id injection rejected upfront
+        let err_bad_id = client
+            .fetch_trader_snapshot("12345&timeRange=bad", "30D", &HashMap::new())
+            .await
+            .expect_err("malformed portfolio_id must be rejected");
+        assert!(err_bad_id.to_string().contains("portfolio"));
+
+        // Closed portfolio in fast poll preserves known trader nickname instead of raw ID
+        let closed_snap = client
+            .fetch_trader_positions_fast("CLOSED_999", None, Some("玺九爺HBJX"), &HashMap::new())
+            .await
+            .expect("closed fast poll");
+        assert_eq!(closed_snap.status, PortfolioStatus::Closed);
+        assert_eq!(closed_snap.nickname, "玺九爺HBJX");
+
+        // Fast poll preserves cached ROI curve & 90D range while refreshing live positions
+        let full = client
+            .fetch_trader_snapshot("5108371059752839168", "90D", &HashMap::new())
+            .await
+            .expect("full 90D");
+        assert_eq!(full.time_range, "90D");
+        assert_eq!(full.roi_curve.len(), 2);
+
+        let fast = client
+            .fetch_trader_positions_fast("5108371059752839168", Some(&full), Some("鎏渊"), &HashMap::new())
+            .await
+            .expect("fast poll");
+        assert_eq!(fast.time_range, "90D");
+        assert_eq!(fast.roi_curve.len(), 2);
+        assert_eq!(fast.positions.len(), 1);
     }
 }

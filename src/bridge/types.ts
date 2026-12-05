@@ -83,6 +83,7 @@ export interface BcmBridge {
   getInitialTicks(): Promise<TickerTick[]>;
   onTickerBatch(cb: (ticks: TickerTick[]) => void): Promise<() => void>;
   onAlertEvent(cb: (ev: AlertEvent) => void): Promise<() => void>;
+  onAlertToastSilentUpdate(cb: (ev: AlertEvent) => void): Promise<() => void>;
 
   queryCopyLobby(query: LobbyQuery): Promise<LobbyPage>;
   getTraderSnapshot(portfolioId: string, timeRange?: string): Promise<TraderFullSnapshot>;
