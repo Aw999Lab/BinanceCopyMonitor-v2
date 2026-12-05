@@ -303,7 +303,7 @@ impl DerivativesClient {
             .take(30)
             .cloned()
             .collect();
-        sym_recent.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
+        sym_recent.sort_by_key(|b| std::cmp::Reverse(b.timestamp_ms));
 
         Ok(DerivativesOverview {
             symbol: sym,
