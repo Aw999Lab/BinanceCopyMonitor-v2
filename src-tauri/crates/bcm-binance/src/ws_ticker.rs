@@ -1,18 +1,176 @@
 use crate::ensure_rustls_provider;
+use bcm_anomaly::{AggTradeSample, LiquidationOrderTick};
 use bcm_core::{ProxyMode, TickerTick};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_FSTREAM_WS_URLS: &[&str] = &[
     "wss://fstream.binance.com/ws/!miniTicker@arr",
+    "wss://fstream.binance.info/ws/!miniTicker@arr",
     "wss://fstream-auth.binance.com/ws/!miniTicker@arr",
 ];
+
+pub const DEFAULT_ANOMALY_WS_URLS: &[&str] = &[
+    "wss://fstream.binance.com/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
+    "wss://fstream.binance.info/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
+    "wss://fstream-auth.binance.com/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnomalyWsEvent {
+    Liquidation(LiquidationOrderTick),
+    WhaleAggTrade(AggTradeSample),
+}
+
+pub fn parse_anomaly_ws_frame(raw: &str, min_whale_usdt: f64) -> Option<AnomalyWsEvent> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return None;
+    };
+    let data = root.get("data").unwrap_or(&root);
+    let event_type = data.get("e").and_then(|v| v.as_str())?;
+
+    match event_type {
+        "forceOrder" => {
+            let ord = data.get("o")?;
+            let symbol = ord
+                .get("s")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let side = ord
+                .get("S")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let qty = parse_finite_f64(ord.get("q")).filter(|&q| q > 0.0)?;
+            let price = parse_finite_f64(ord.get("ap"))
+                .filter(|&p| p > 0.0)
+                .or_else(|| parse_finite_f64(ord.get("p")).filter(|&p| p > 0.0))?;
+            let timestamp_ms = ord
+                .get("T")
+                .or_else(|| data.get("E"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let notional_usdt = price * qty;
+            if !notional_usdt.is_finite() || notional_usdt <= 0.0 {
+                return None;
+            }
+            Some(AnomalyWsEvent::Liquidation(LiquidationOrderTick {
+                symbol,
+                side,
+                price,
+                qty,
+                notional_usdt,
+                timestamp_ms,
+            }))
+        }
+        "aggTrade" => {
+            let symbol = data
+                .get("s")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let price = parse_finite_f64(data.get("p")).filter(|&p| p > 0.0)?;
+            let qty = parse_finite_f64(data.get("q")).filter(|&q| q > 0.0)?;
+            let notional = price * qty;
+            if !notional.is_finite() || notional < min_whale_usdt.max(1.0) {
+                return None;
+            }
+            let is_buyer_maker = data.get("m").and_then(|v| v.as_bool()).unwrap_or(false);
+            let timestamp_ms = data
+                .get("T")
+                .or_else(|| data.get("E"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            Some(AnomalyWsEvent::WhaleAggTrade(AggTradeSample {
+                symbol,
+                price,
+                qty,
+                is_buyer_maker,
+                timestamp_ms,
+            }))
+        }
+        _ => None,
+    }
+}
+
+pub fn spawn_anomaly_ws_stream(
+    ws_urls: Vec<String>,
+    proxy_mode: ProxyMode,
+    min_whale_usdt: f64,
+    tx: mpsc::Sender<AnomalyWsEvent>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    ensure_rustls_provider();
+    tokio::spawn(async move {
+        if ws_urls.is_empty() {
+            return;
+        }
+        let mut idx = 0usize;
+        let mut backoff_ms = 500u64;
+
+        while !cancel.is_cancelled() {
+            let target_url = &ws_urls[idx % ws_urls.len()];
+            idx = idx.wrapping_add(1);
+
+            let connect_res = tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = connect_ws_with_optional_proxy(target_url, &proxy_mode) => res,
+            };
+
+            match connect_res {
+                Ok(mut ws_stream) => {
+                    backoff_ms = 500;
+                    loop {
+                        let next_msg = tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            msg = ws_stream.next() => msg,
+                        };
+                        match next_msg {
+                            Some(Ok(Message::Text(txt))) => {
+                                if let Some(ev) = parse_anomaly_ws_frame(&txt, min_whale_usdt) {
+                                    if tx.send(ev).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Binary(bin))) => {
+                                if let Ok(txt) = std::str::from_utf8(&bin) {
+                                    if let Some(ev) = parse_anomaly_ws_frame(txt, min_whale_usdt) {
+                                        if tx.send(ev).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Ping(payload))) => {
+                                let _ = ws_stream.send(Message::Pong(payload)).await;
+                            }
+                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                            _ => {}
+                        }
+                    }
+                }
+                Err(_) => {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                    backoff_ms = (backoff_ms * 2).min(10_000);
+                }
+            }
+        }
+    })
+}
 
 fn parse_finite_f64(val: Option<&serde_json::Value>) -> Option<f64> {
     let raw = val?;
@@ -113,52 +271,196 @@ fn parse_ws_target_host_port(ws_url: &str) -> Option<(String, u16)> {
     }
 }
 
+async fn connect_ws_via_http_proxy(
+    target_url: &str,
+    proxy_host: &str,
+    proxy_port: u16,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    let (dst_host, dst_port) = parse_ws_target_host_port(target_url)
+        .ok_or_else(|| format!("invalid ws target url: {target_url}"))?;
+    let mut tcp = TcpStream::connect((proxy_host, proxy_port))
+        .await
+        .map_err(|e| format!("proxy connect failed: {e}"))?;
+    let connect_req = format!(
+        "CONNECT {dst_host}:{dst_port} HTTP/1.1\r\nHost: {dst_host}:{dst_port}\r\nConnection: keep-alive\r\n\r\n"
+    );
+    tcp.write_all(connect_req.as_bytes())
+        .await
+        .map_err(|e| format!("proxy write failed: {e}"))?;
+
+    let mut resp_buf = [0u8; 1024];
+    let n = tcp
+        .read(&mut resp_buf)
+        .await
+        .map_err(|e| format!("proxy read failed: {e}"))?;
+    let head = String::from_utf8_lossy(&resp_buf[..n]);
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return Err(format!("proxy CONNECT rejected: {head}"));
+    }
+
+    let (ws, _) = tokio_tungstenite::client_async_tls(target_url, tcp)
+        .await
+        .map_err(|e| format!("ws handshake over proxy failed: {e}"))?;
+    Ok(ws)
+}
+
+pub fn parse_windows_registry_proxy_server(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('=') {
+        let mut fallback_http: Option<&str> = None;
+        for part in trimmed.split(';') {
+            let part = part.trim();
+            if let Some(v) = part.strip_prefix("https=") {
+                return parse_bare_or_url_proxy(v);
+            }
+            if let Some(v) = part.strip_prefix("http=") {
+                fallback_http = Some(v);
+            }
+        }
+        if let Some(v) = fallback_http {
+            return parse_bare_or_url_proxy(v);
+        }
+        None
+    } else {
+        parse_bare_or_url_proxy(trimmed)
+    }
+}
+
+fn parse_bare_or_url_proxy(val: &str) -> Option<(String, u16)> {
+    let v = val.trim();
+    if v.is_empty() {
+        return None;
+    }
+    if v.starts_with("http://") || v.starts_with("https://") {
+        parse_http_proxy_host_port(v)
+    } else {
+        parse_http_proxy_host_port(&format!("http://{v}"))
+    }
+}
+
+#[cfg(windows)]
+fn windows_registry_http_proxy_host_port() -> Option<(String, u16)> {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    };
+
+    fn wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let enable_name = wide_null("ProxyEnable");
+    let mut enable_val: u32 = 0;
+    let mut enable_len = std::mem::size_of::<u32>() as u32;
+
+    // SAFETY: Valid null-terminated UTF-16 strings and properly sized stack output buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            enable_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut enable_val as *mut u32).cast(),
+            &mut enable_len,
+        )
+    };
+    if status != 0 || enable_val == 0 {
+        return None;
+    }
+
+    let server_name = wide_null("ProxyServer");
+    let mut buf = [0u16; 512];
+    let mut buf_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    // SAFETY: `buf` is 1024 bytes of valid writable memory and `buf_bytes` tracks exact byte length.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            server_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut buf_bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let u16_len = (buf_bytes as usize / 2).min(buf.len());
+    let nul_pos = buf[..u16_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(u16_len);
+    let proxy_str = String::from_utf16_lossy(&buf[..nul_pos]);
+    parse_windows_registry_proxy_server(&proxy_str)
+}
+
+#[cfg(not(windows))]
+fn windows_registry_http_proxy_host_port() -> Option<(String, u16)> {
+    None
+}
+
+fn system_http_proxy_host_port() -> Option<(String, u16)> {
+    std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("https_proxy"))
+        .or_else(|_| std::env::var("HTTP_PROXY"))
+        .or_else(|_| std::env::var("http_proxy"))
+        .ok()
+        .and_then(|u| parse_http_proxy_host_port(&u))
+        .or_else(windows_registry_http_proxy_host_port)
+}
+
 async fn connect_ws_with_optional_proxy(
     target_url: &str,
     proxy_mode: &ProxyMode,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
-    let resolved_proxy = match proxy_mode {
-        ProxyMode::DirectFirstAuto => None,
-        ProxyMode::CustomProxy { url } => parse_http_proxy_host_port(url),
-        ProxyMode::SystemProxy => std::env::var("HTTPS_PROXY")
-            .or_else(|_| std::env::var("https_proxy"))
-            .or_else(|_| std::env::var("HTTP_PROXY"))
-            .or_else(|_| std::env::var("http_proxy"))
-            .ok()
-            .and_then(|u| parse_http_proxy_host_port(&u)),
-    };
+    let timeout_dur = Duration::from_secs(5);
 
-    if let Some((proxy_host, proxy_port)) = resolved_proxy {
-        if let Some((dst_host, dst_port)) = parse_ws_target_host_port(target_url) {
-            let mut tcp = TcpStream::connect((proxy_host.as_str(), proxy_port))
+    match proxy_mode {
+        ProxyMode::CustomProxy { url } => {
+            if let Some((ph, pp)) = parse_http_proxy_host_port(url) {
+                return tokio::time::timeout(
+                    timeout_dur,
+                    connect_ws_via_http_proxy(target_url, &ph, pp),
+                )
                 .await
-                .map_err(|e| format!("proxy connect failed: {e}"))?;
-            let connect_req = format!(
-                "CONNECT {dst_host}:{dst_port} HTTP/1.1\r\nHost: {dst_host}:{dst_port}\r\nConnection: keep-alive\r\n\r\n"
-            );
-            tcp.write_all(connect_req.as_bytes())
-                .await
-                .map_err(|e| format!("proxy write failed: {e}"))?;
-
-            let mut resp_buf = [0u8; 1024];
-            let n = tcp
-                .read(&mut resp_buf)
-                .await
-                .map_err(|e| format!("proxy read failed: {e}"))?;
-            let head = String::from_utf8_lossy(&resp_buf[..n]);
-            if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-                return Err(format!("proxy CONNECT rejected: {head}"));
+                .map_err(|_| "ws proxy connect timed out".to_string())?;
             }
-
-            let (ws, _) = tokio_tungstenite::client_async_tls(target_url, tcp)
+        }
+        ProxyMode::SystemProxy => {
+            if let Some((ph, pp)) = system_http_proxy_host_port() {
+                return tokio::time::timeout(
+                    timeout_dur,
+                    connect_ws_via_http_proxy(target_url, &ph, pp),
+                )
                 .await
-                .map_err(|e| format!("ws handshake over proxy failed: {e}"))?;
-            return Ok(ws);
+                .map_err(|_| "ws system proxy connect timed out".to_string())?;
+            }
+        }
+        ProxyMode::DirectFirstAuto => {
+            let direct = tokio::time::timeout(timeout_dur, tokio_tungstenite::connect_async(target_url)).await;
+            if let Ok(Ok((ws, _))) = direct {
+                return Ok(ws);
+            }
+            if let Some((ph, pp)) = system_http_proxy_host_port() {
+                return tokio::time::timeout(
+                    timeout_dur,
+                    connect_ws_via_http_proxy(target_url, &ph, pp),
+                )
+                .await
+                .map_err(|_| "ws fallback proxy connect timed out".to_string())?;
+            }
+            return Err("direct ws connect failed and no fallback proxy configured".into());
         }
     }
 
-    let (ws, _) = tokio_tungstenite::connect_async(target_url)
+    let (ws, _) = tokio::time::timeout(timeout_dur, tokio_tungstenite::connect_async(target_url))
         .await
+        .map_err(|_| "ws connect timed out".to_string())?
         .map_err(|e| e.to_string())?;
     Ok(ws)
 }
@@ -235,4 +537,88 @@ pub fn spawn_mini_ticker_stream_with_proxy(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn test_parse_and_stream_force_order_and_whale_agg_trade_frames() {
+        let force_frame = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1796454000000,"o":{"s":"BTCUSDT","S":"SELL","o":"LIMIT","q":"3.0","p":"45000.0","ap":"44980.0","X":"FILLED","T":1796454000005}}}"#;
+        let parsed_liq = parse_anomaly_ws_frame(force_frame, 250_000.0).expect("liq frame");
+        match parsed_liq {
+            AnomalyWsEvent::Liquidation(l) => {
+                assert_eq!(l.symbol, "BTCUSDT");
+                assert_eq!(l.side, "SELL");
+                assert!((l.notional_usdt - 3.0 * 44_980.0).abs() < 1e-3);
+            }
+            _ => panic!("expected Liquidation"),
+        }
+
+        // Small $4,500 aggTrade below min_whale_usdt must return None
+        let small_agg = r#"{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1796454001000,"s":"BTCUSDT","p":"45000.0","q":"0.1","T":1796454001000,"m":false}}"#;
+        assert!(parse_anomaly_ws_frame(small_agg, 250_000.0).is_none());
+
+        // Whale $675k aggTrade must parse & stream over WS
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let whale_frame = r#"{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1796454002000,"s":"BTCUSDT","p":"45000.0","q":"15.0","T":1796454002000,"m":false}}"#;
+                let _ = ws.send(Message::Text(whale_frame.into())).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = spawn_anomaly_ws_stream(
+            vec![format!("ws://{addr}/stream")],
+            ProxyMode::DirectFirstAuto,
+            250_000.0,
+            tx,
+            cancel.clone(),
+        );
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ws recv timeout")
+            .expect("channel msg");
+        match ev {
+            AnomalyWsEvent::WhaleAggTrade(w) => {
+                assert_eq!(w.symbol, "BTCUSDT");
+                assert!(!w.is_buyer_maker);
+            }
+            _ => panic!("expected WhaleAggTrade"),
+        }
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[test]
+    fn test_parse_windows_registry_proxy_server_and_ws_mirrors() {
+        assert_eq!(
+            parse_windows_registry_proxy_server("127.0.0.1:7897"),
+            Some(("127.0.0.1".to_string(), 7897))
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7897;socks=127.0.0.1:7891"),
+            Some(("127.0.0.1".to_string(), 7897))
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_server("http://127.0.0.1:10809"),
+            Some(("127.0.0.1".to_string(), 10809))
+        );
+        assert_eq!(parse_windows_registry_proxy_server(""), None);
+
+        assert!(DEFAULT_FSTREAM_WS_URLS
+            .iter()
+            .any(|u| u.contains("fstream.binance.info")));
+        assert!(DEFAULT_ANOMALY_WS_URLS
+            .iter()
+            .any(|u| u.contains("fstream.binance.info")));
+    }
 }

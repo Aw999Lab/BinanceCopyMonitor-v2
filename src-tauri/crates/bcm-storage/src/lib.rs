@@ -2,6 +2,7 @@ pub mod dpapi;
 
 pub use dpapi::DpapiCipher;
 
+use bcm_anomaly::{AnomalyRuleConfig, ElfAnomalyItem, PriceAlertRule};
 use bcm_core::{AlertEvent, AppSettings, WatchTier};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -118,6 +119,26 @@ impl Storage {
                 snapshot_json TEXT NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS kv_anomaly_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS price_alert_rules (
+                id TEXT PRIMARY KEY,
+                created_at_ms INTEGER NOT NULL,
+                rule_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS elf_anomalies (
+                id TEXT PRIMARY KEY,
+                timestamp_ms INTEGER NOT NULL,
+                item_json TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_elf_anomalies_timestamp_desc
+                ON elf_anomalies (timestamp_ms DESC);
             ",
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -369,6 +390,147 @@ impl Storage {
         .optional()
         .map_err(|e| StorageError::Sqlite(e.to_string()))
     }
+
+    pub fn get_anomaly_config(&self) -> Result<AnomalyRuleConfig, StorageError> {
+        let conn = self.lock_conn()?;
+        let row: Option<String> = conn
+            .query_row("SELECT json FROM kv_anomaly_config WHERE id = 1", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        match row {
+            Some(raw) => serde_json::from_str(&raw).map_err(|e| StorageError::Json(e.to_string())),
+            None => Ok(AnomalyRuleConfig::default()),
+        }
+    }
+
+    pub fn save_anomaly_config(&self, cfg: &AnomalyRuleConfig) -> Result<(), StorageError> {
+        let raw = serde_json::to_string(cfg).map_err(|e| StorageError::Json(e.to_string()))?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO kv_anomaly_config (id, json) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET json = excluded.json",
+            params![raw],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn upsert_price_alert_rule(&self, rule: &PriceAlertRule) -> Result<(), StorageError> {
+        let raw = serde_json::to_string(rule).map_err(|e| StorageError::Json(e.to_string()))?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO price_alert_rules (id, created_at_ms, rule_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET rule_json = excluded.rule_json",
+            params![rule.id.trim(), rule.created_at_ms, raw],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn delete_price_alert_rule(&self, id: &str) -> Result<(), StorageError> {
+        let conn = self.lock_conn()?;
+        conn.execute("DELETE FROM price_alert_rules WHERE id = ?1", params![id.trim()])
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn mark_price_alert_rule_triggered(
+        &self,
+        id: &str,
+        disable: bool,
+        triggered_at_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT rule_json FROM price_alert_rules WHERE id = ?1",
+                params![id.trim()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let Some(raw) = existing else {
+            return Ok(false);
+        };
+        let mut parsed: PriceAlertRule =
+            serde_json::from_str(&raw).map_err(|e| StorageError::Json(e.to_string()))?;
+        if disable {
+            parsed.enabled = false;
+        }
+        parsed.triggered_at_ms = Some(triggered_at_ms);
+        let next_json =
+            serde_json::to_string(&parsed).map_err(|e| StorageError::Json(e.to_string()))?;
+        let rows = conn
+            .execute(
+                "UPDATE price_alert_rules SET rule_json = ?1 WHERE id = ?2",
+                params![next_json, id.trim()],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_price_alert_rules(&self) -> Result<Vec<PriceAlertRule>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT rule_json FROM price_alert_rules
+                 ORDER BY created_at_ms DESC",
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let raw = r.map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            let parsed: PriceAlertRule =
+                serde_json::from_str(&raw).map_err(|e| StorageError::Json(e.to_string()))?;
+            out.push(parsed);
+        }
+        Ok(out)
+    }
+
+    pub fn append_elf_anomaly(&self, item: &ElfAnomalyItem) -> Result<(), StorageError> {
+        let raw = serde_json::to_string(item).map_err(|e| StorageError::Json(e.to_string()))?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO elf_anomalies (id, timestamp_ms, item_json)
+             VALUES (?1, ?2, ?3)",
+            params![item.id, item.timestamp_ms, raw],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let _ = conn.execute(
+            "DELETE FROM elf_anomalies
+             WHERE id NOT IN (
+                SELECT id FROM elf_anomalies ORDER BY timestamp_ms DESC LIMIT 500
+             )",
+            [],
+        );
+        Ok(())
+    }
+
+    pub fn list_elf_anomalies(&self, limit: usize) -> Result<Vec<ElfAnomalyItem>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT item_json FROM elf_anomalies
+                 ORDER BY timestamp_ms DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 500) as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let raw = r.map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            let parsed: ElfAnomalyItem =
+                serde_json::from_str(&raw).map_err(|e| StorageError::Json(e.to_string()))?;
+            out.push(parsed);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -565,5 +727,87 @@ mod tests {
             .remove_watched_trader("5108371059752839168")
             .expect("remove t1");
         assert_eq!(store.list_watched_traders().expect("list after remove").len(), 1);
+    }
+
+    #[test]
+    fn test_price_alert_rules_and_anomaly_config_sqlite_roundtrip() {
+        use bcm_anomaly::PriceCondition;
+
+        let store = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("in memory");
+
+        let default_cfg = store.get_anomaly_config().expect("default cfg");
+        assert!((default_cfg.rapid_move_1m_pct - 2.2).abs() < 1e-6);
+
+        let mut custom_cfg = default_cfg;
+        custom_cfg.rapid_move_1m_pct = 3.5;
+        custom_cfg.symbol_cooldown_secs = 600;
+        store.save_anomaly_config(&custom_cfg).expect("save cfg");
+        let loaded_cfg = store.get_anomaly_config().expect("load cfg");
+        assert!((loaded_cfg.rapid_move_1m_pct - 3.5).abs() < 1e-6);
+        assert_eq!(loaded_cfg.symbol_cooldown_secs, 600);
+
+        let mut rule = PriceAlertRule {
+            id: "rule-btc-1".into(),
+            symbol: "BTCUSDT".into(),
+            condition: PriceCondition::CrossAbove,
+            target_price: 46_000.0,
+            note: "突破打电话".into(),
+            phone_call_enabled: true,
+            one_shot: true,
+            enabled: true,
+            triggered_at_ms: None,
+            created_at_ms: 1000,
+        };
+        store.upsert_price_alert_rule(&rule).expect("insert rule");
+        assert_eq!(store.list_price_alert_rules().unwrap().len(), 1);
+
+        // Simulate atomic one-shot disable persistence (Review Focus #5)
+        rule.enabled = false;
+        rule.triggered_at_ms = Some(5000);
+        store.upsert_price_alert_rule(&rule).expect("update rule");
+        let updated = store.list_price_alert_rules().unwrap();
+        assert!(!updated[0].enabled);
+        assert_eq!(updated[0].triggered_at_ms, Some(5000));
+
+        store.delete_price_alert_rule("rule-btc-1").expect("delete");
+        assert!(store.list_price_alert_rules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_elf_anomaly_log_newest_first_and_bounded_retention() {
+        use bcm_anomaly::AnomalyKind;
+
+        let store = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("in memory");
+        for i in 0..5 {
+            store
+                .append_elf_anomaly(&ElfAnomalyItem {
+                    id: format!("elf-{i}"),
+                    kind: AnomalyKind::RapidPump,
+                    symbol: "SOLUSDT".into(),
+                    is_bullish: true,
+                    headline: format!("SOL pull {i}"),
+                    detail: "detail".into(),
+                    price: 200.0 + (i as f64),
+                    delta_pct: Some(2.5),
+                    notional_usdt: None,
+                    phone_triggered: false,
+                    timestamp_ms: 1000 + i * 100,
+                })
+                .expect("append elf");
+        }
+        let latest3 = store.list_elf_anomalies(3).expect("list 3");
+        assert_eq!(latest3.len(), 3);
+        assert_eq!(latest3[0].id, "elf-4");
+        assert_eq!(latest3[2].id, "elf-2");
+    }
+
+    #[test]
+    fn test_mark_price_rule_triggered_does_not_resurrect_deleted_rule() {
+        let store = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("in memory");
+        let updated = store
+            .mark_price_alert_rule_triggered("deleted-rule", true, 9_999)
+            .expect("mark deleted");
+        assert!(!updated);
+        assert!(store.list_price_alert_rules().unwrap().is_empty());
     }
 }

@@ -2,9 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { defaultBridge } from './bridge/client';
 import type {
   AlertEvent,
+  AnomalyRuleConfig,
   AppSettings,
   BcmBridge,
+  DerivativesOverview,
+  ElfAnomalyItem,
   EndpointHealth,
+  LiquidationOrderTick,
+  PriceAlertRule,
   StoredAlertRecord,
   TickerTick,
   TraderFullSnapshot,
@@ -20,11 +25,27 @@ import {
   SettingsHexIcon,
   ThemeMoonIcon,
 } from './design-system/icons';
+import { AnomalyRadarView } from './features/anomaly-radar/AnomalyRadarView';
 import { CopyTradingView } from './features/copy-trading/CopyTradingView';
 import { NotificationAndNetDrawer } from './features/settings/NotificationAndNetDrawer';
 import { SignalToast } from './windows/alert-overlay/SignalToast';
 
 type NavSection = 'futures' | 'copy' | 'data' | 'square' | 'academy';
+
+const DEFAULT_ANOMALY_CONFIG: AnomalyRuleConfig = {
+  rapid_move_1m_pct: 2.2,
+  rapid_move_5m_pct: 4.0,
+  volume_surge_mult: 3.5,
+  whale_trade_usdt: 500_000,
+  single_liq_usdt: 100_000,
+  cascade_liq_60s_usdt: 500_000,
+  extreme_funding_pct: 0.1,
+  oi_surge_5m_pct: 3.0,
+  symbol_cooldown_secs: 300,
+  phone_on_rapid_move: true,
+  phone_on_liquidation_cascade: true,
+  phone_on_oi_funding: false,
+};
 
 const INITIAL_SETTINGS: AppSettings = {
   theme: 'Dark',
@@ -84,6 +105,11 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const [watchedTraders, setWatchedTraders] = useState<WatchedTraderRecord[]>([]);
   const [traderSnapshots, setTraderSnapshots] = useState<Record<string, TraderFullSnapshot>>({});
   const [benchmarkTraderId, setBenchmarkTraderId] = useState<string | null>(null);
+  const [elfAnomalies, setElfAnomalies] = useState<ElfAnomalyItem[]>([]);
+  const [liveLiqs, setLiveLiqs] = useState<LiquidationOrderTick[]>([]);
+  const [priceRules, setPriceRules] = useState<PriceAlertRule[]>([]);
+  const [anomalyConfig, setAnomalyConfig] = useState<AnomalyRuleConfig>(DEFAULT_ANOMALY_CONFIG);
+  const [btcDerivatives, setBtcDerivatives] = useState<DerivativesOverview | null>(null);
   const [bottomTab, setBottomTab] = useState<'alerts' | 'watched_positions'>('alerts');
   const [copyRatio, setCopyRatio] = useState<number>(0.5);
   const [capitalInput, setCapitalInput] = useState<string>('10000');
@@ -110,6 +136,9 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     let unlistenAlerts: (() => void) | undefined;
     let unlistenSilentAlerts: (() => void) | undefined;
     let unlistenSnapshots: (() => void) | undefined;
+    let unlistenElf: (() => void) | undefined;
+    let unlistenLiq: (() => void) | undefined;
+    let unlistenDeriv: (() => void) | undefined;
 
     if (isOverlayWindow) {
       void bridge.getSettings().then((s) => {
@@ -148,7 +177,11 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       bridge.getEndpointHealth(),
       bridge.listWatchedTraders(),
       bridge.getCachedTraderSnapshots(),
-    ]).then(([s, initial, rows, eps, watched, snaps]) => {
+      bridge.listElfAnomalies(60),
+      bridge.listPriceAlertRules(),
+      bridge.getAnomalyRuleConfig(),
+      bridge.getDerivativesOverview('BTCUSDT', '5m').catch(() => null),
+    ]).then(([s, initial, rows, eps, watched, snaps, elfs, pRules, aCfg, btcOv]) => {
       if (!mounted) return;
       const nextTicks: Record<string, TickerTick> = {};
       for (const t of initial) {
@@ -169,6 +202,10 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       setEndpoints(eps);
       setWatchedTraders(watched);
       setTraderSnapshots((prev) => ({ ...nextSnaps, ...prev }));
+      setElfAnomalies(elfs);
+      setPriceRules(pRules);
+      setAnomalyConfig(aCfg);
+      if (btcOv) setBtcDerivatives(btcOv);
       if (watched.length > 0) {
         setBenchmarkTraderId((prev) => prev ?? watched[0].portfolio_id);
       }
@@ -245,12 +282,43 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       unlistenSnapshots = fn;
     });
 
+    void bridge.onElfAnomalyEvent((item) => {
+      if (!mounted) return;
+      setElfAnomalies((prev) => [item, ...prev.filter((p) => p.id !== item.id)].slice(0, 120));
+      if (item.kind === 'PriceTargetHit') {
+        void bridge.listPriceAlertRules().then((nextRules) => {
+          if (mounted) setPriceRules(nextRules);
+        });
+      }
+    }).then((fn) => {
+      unlistenElf = fn;
+    });
+
+    void bridge.onLiquidationTick((liq) => {
+      if (!mounted) return;
+      setLiveLiqs((prev) => [liq, ...prev].slice(0, 60));
+    }).then((fn) => {
+      unlistenLiq = fn;
+    });
+
+    void bridge.onDerivativesOverviewUpdated((ov) => {
+      if (!mounted) return;
+      if (ov.symbol === 'BTCUSDT') {
+        setBtcDerivatives(ov);
+      }
+    }).then((fn) => {
+      unlistenDeriv = fn;
+    });
+
     return () => {
       mounted = false;
       unlistenTicks?.();
       unlistenAlerts?.();
       unlistenSilentAlerts?.();
       unlistenSnapshots?.();
+      unlistenElf?.();
+      unlistenLiq?.();
+      unlistenDeriv?.();
     };
   }, [bridge, isOverlayWindow]);
 
@@ -292,7 +360,13 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       ctx.fillRect(0, 38, width - 56, 20);
       ctx.fillStyle = '#F0B90B';
       ctx.font = '11px Arial';
-      ctx.fillText('CoinGlass 空单强平密集磁吸带 $97,200 - $97,650', 14, 52);
+      const topShort = btcDerivatives?.liquidation_bands
+        .filter((b) => b.is_short_liquidation)
+        .sort((a, b) => b.intensity_usdt - a.intensity_usdt)[0];
+      const liqText = topShort
+        ? `CoinGlass ${topShort.label} $${topShort.band_low.toLocaleString('en-US', { maximumFractionDigits: 1 })} - $${topShort.band_high.toLocaleString('en-US', { maximumFractionDigits: 1 })}`
+        : 'CoinGlass 清算密集磁吸带实时估算同步中...';
+      ctx.fillText(liqText, 14, 52);
     }
 
     const candles = 34;
@@ -331,7 +405,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         : '重点监控带单员均价叠图就绪 (加入监控后实时映射开仓均价线)';
       ctx.fillText(overlayLabel, 14, avgY - 6);
     }
-  }, [btcTick?.last_price, settings.theme, showTraderOverlay, showLiqOverlay, section, isOverlayWindow, benchmarkTraderId, traderSnapshots]);
+  }, [btcTick?.last_price, settings.theme, showTraderOverlay, showLiqOverlay, section, isOverlayWindow, benchmarkTraderId, traderSnapshots, btcDerivatives]);
 
   const handleSaveSettings = async (next: AppSettings) => {
     await bridge.saveSettings(next);
@@ -854,19 +928,63 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
               </div>
             </div>
 
-            <div className="f-panel" style={{ flex: 1, padding: '8px 12px' }}>
-              <div style={{ fontWeight: 600, marginBottom: 8 }}>市场异动 (短线精灵槽位)</div>
+            <div className="f-panel" style={{ flex: 1, padding: '8px 12px', overflowY: 'auto' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  marginBottom: 8,
+                }}
+              >
+                <span style={{ fontWeight: 600 }}>市场异动 (短线精灵)</span>
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => setSection('data')}
+                >
+                  全部异动
+                </button>
+              </div>
               <div className="num" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span><b>BTCUSDT</b> 实时行情流</span>
-                  <span style={{ color: hasLiveTicks ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
-                    {hasLiveTicks ? 'WebSocket 活跃' : '等待行情流...'}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span><b>语音直呼</b> 保护锁</span>
-                  <span style={{ color: 'var(--color-PrimaryYellow)' }}>{settings.phone_cooldown_secs}s</span>
-                </div>
+                {elfAnomalies.slice(0, 6).map((item) => (
+                  <div
+                    key={item.id}
+                    style={{
+                      padding: '4px 6px',
+                      borderRadius: 4,
+                      background: 'var(--color-CardBg)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 2,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+                      <b style={{ color: item.is_bullish ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                        {item.symbol}
+                      </b>
+                      <span style={{ color: 'var(--color-TertiaryText)' }}>
+                        {new Date(item.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11,
+                        color: item.is_bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                      }}
+                    >
+                      {item.headline}
+                    </div>
+                  </div>
+                ))}
+                {elfAnomalies.length === 0 && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span><b>BTCUSDT</b> 实时异动扫描</span>
+                    <span style={{ color: hasLiveTicks ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
+                      {hasLiveTicks ? '监控活跃' : '等待行情流...'}
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -974,7 +1092,22 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         />
       )}
 
-      {section !== 'futures' && section !== 'copy' && (
+      {section === 'data' && (
+        <AnomalyRadarView
+          bridge={bridge}
+          elfItems={elfAnomalies}
+          liveLiqs={liveLiqs}
+          rules={priceRules}
+          ruleConfig={anomalyConfig}
+          voicePhoneEnabled={settings.voice_phone_enabled}
+          onOpenSettingsDrawer={() => setDrawerOpen(true)}
+          onRefreshRules={setPriceRules}
+          onRefreshConfig={setAnomalyConfig}
+          onOverviewLoaded={setBtcDerivatives}
+        />
+      )}
+
+      {section !== 'futures' && section !== 'copy' && section !== 'data' && (
         <main style={{ maxWidth: 1200, margin: '24px auto', padding: '0 16px 64px' }}>
           <div
             style={{
@@ -985,12 +1118,11 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
             }}
           >
             <h2 style={{ fontSize: 20, fontWeight: 700 }}>
-              {section === 'data' && '币coin 短线精灵 × CoinGlass 衍生品筹码看板 (M3 实装模块)'}
               {section === 'square' && '1:1 币安广场纯浏览终端 · 支持查看完整短帖与公开评论区 (M5 实装模块)'}
               {section === 'academy' && '币安交易学院 · 12 课仓位风控实战演练 (M6 实装模块)'}
             </h2>
             <p style={{ color: 'var(--color-SecondaryText)', marginTop: 8 }}>
-              当前 M1 底座已接通免梯多域名测速直连、实时合约行情流、DPAPI 加密存储及飞书/微信/国内直呼语音电话中枢。
+              当前 M1–M3 已完成免梯多域名网络、跟单隐藏穿透与操作时间线、币coin短线精灵 × CoinGlass 衍生品筹码墙及国内直呼语音电话预警。
             </p>
           </div>
         </main>

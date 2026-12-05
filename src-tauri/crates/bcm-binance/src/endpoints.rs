@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 pub const DEFAULT_FAPI_ENDPOINTS: &[&str] = &[
     "https://fapi.binance.com",
     "https://www.binance.com",
+    "https://www.binance.info",
 ];
 
 pub const DEFAULT_BAPI_ENDPOINTS: &[&str] = &[

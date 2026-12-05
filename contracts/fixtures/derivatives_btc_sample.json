@@ -1,0 +1,14 @@
+{
+  "mark_price": 45100.0,
+  "index_price": 45110.0,
+  "current_oi_usdt": 5100559771.17,
+  "long_account_pct": 68.17,
+  "taker_bs_ratio": 1.2725,
+  "funding_items": [
+    { "symbol": "AGTUSDT", "mark_price": 0.0230, "index_price": 0.0229, "funding_rate_pct": 0.058828, "annualized_pct": 64.42, "next_funding_time_ms": 1796457600000 },
+    { "symbol": "ZESTUSDT", "mark_price": 0.0954, "index_price": 0.0949, "funding_rate_pct": 0.051333, "annualized_pct": 56.21, "next_funding_time_ms": 1796457600000 },
+    { "symbol": "BTCUSDT", "mark_price": 45100.0, "index_price": 45110.0, "funding_rate_pct": -0.001805, "annualized_pct": -1.98, "next_funding_time_ms": 1796457600000 },
+    { "symbol": "COMPUSDT", "mark_price": 12.297, "index_price": 12.288, "funding_rate_pct": -0.056715, "annualized_pct": -62.10, "next_funding_time_ms": 1796457600000 },
+    { "symbol": "1000SHIBUSDC", "mark_price": 0.00299, "index_price": 0.00299, "funding_rate_pct": -0.040405, "annualized_pct": -44.24, "next_funding_time_ms": 1796457600000 }
+  ]
+}

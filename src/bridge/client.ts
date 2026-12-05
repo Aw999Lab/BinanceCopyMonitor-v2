@@ -2,13 +2,18 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
   AlertEvent,
+  AnomalyRuleConfig,
   AppSettings,
   BcmBridge,
   ChannelKind,
+  DerivativesOverview,
   DispatchOutcome,
+  ElfAnomalyItem,
   EndpointHealth,
+  LiquidationOrderTick,
   LobbyPage,
   LobbyQuery,
+  PriceAlertRule,
   SecretKey,
   SecretStatus,
   StoredAlertRecord,
@@ -98,11 +103,13 @@ export const defaultBridge: BcmBridge = {
       has_wxpusher_app_token: false,
       has_wxpusher_uid: false,
       has_miaotixing_id: false,
+      has_coinglass_api_key: false,
       feishu_webhook_masked: '<empty>',
       pushplus_token_masked: '<empty>',
       wxpusher_app_token_masked: '<empty>',
       wxpusher_uid_masked: '<empty>',
       miaotixing_id_masked: '<empty>',
+      coinglass_api_key_masked: '<empty>',
     };
   },
 
@@ -254,6 +261,98 @@ export const defaultBridge: BcmBridge = {
   async onTraderSnapshotUpdated(cb: (snap: TraderFullSnapshot) => void) {
     if (isTauriRuntime()) {
       const unlisten = await listen<TraderFullSnapshot>('trader-snapshot-updated', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
+  async getDerivativesOverview(symbol: string, period = '5m') {
+    if (isTauriRuntime()) {
+      return invoke<DerivativesOverview>('get_derivatives_overview', { symbol, period });
+    }
+    throw new Error(`Tauri runtime required to query derivatives for ${symbol}`);
+  },
+
+  async listElfAnomalies(limit: number) {
+    if (isTauriRuntime()) {
+      return invoke<ElfAnomalyItem[]>('list_elf_anomalies', { limit });
+    }
+    return [];
+  },
+
+  async getAnomalyRuleConfig() {
+    if (isTauriRuntime()) {
+      return invoke<AnomalyRuleConfig>('get_anomaly_rule_config');
+    }
+    return {
+      rapid_move_1m_pct: 2.2,
+      rapid_move_5m_pct: 4.0,
+      volume_surge_mult: 3.5,
+      whale_trade_usdt: 500_000,
+      single_liq_usdt: 100_000,
+      cascade_liq_60s_usdt: 500_000,
+      extreme_funding_pct: 0.1,
+      oi_surge_5m_pct: 3.0,
+      symbol_cooldown_secs: 300,
+      phone_on_rapid_move: true,
+      phone_on_liquidation_cascade: true,
+      phone_on_oi_funding: false,
+    };
+  },
+
+  async saveAnomalyRuleConfig(config: AnomalyRuleConfig) {
+    if (isTauriRuntime()) {
+      return invoke<AnomalyRuleConfig>('save_anomaly_rule_config', { config });
+    }
+    return config;
+  },
+
+  async listPriceAlertRules() {
+    if (isTauriRuntime()) {
+      return invoke<PriceAlertRule[]>('list_price_alert_rules');
+    }
+    return [];
+  },
+
+  async upsertPriceAlertRule(rule: PriceAlertRule) {
+    if (isTauriRuntime()) {
+      return invoke<PriceAlertRule[]>('upsert_price_alert_rule', { rule });
+    }
+    return [rule];
+  },
+
+  async deletePriceAlertRule(id: string) {
+    if (isTauriRuntime()) {
+      return invoke<PriceAlertRule[]>('delete_price_alert_rule', { id });
+    }
+    return [];
+  },
+
+  async onElfAnomalyEvent(cb: (item: ElfAnomalyItem) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<ElfAnomalyItem>('elf-anomaly-event', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
+  async onLiquidationTick(cb: (tick: LiquidationOrderTick) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<LiquidationOrderTick>('liquidation-tick', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
+  async onDerivativesOverviewUpdated(cb: (ov: DerivativesOverview) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<DerivativesOverview>('derivatives-overview-updated', (ev) => {
         cb(ev.payload);
       });
       return unlisten;

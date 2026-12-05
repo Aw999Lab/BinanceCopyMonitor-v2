@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bcm-anomaly.workspace = true
 bcm-core.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
@@ -16,3 +17,6 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 ts-rs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

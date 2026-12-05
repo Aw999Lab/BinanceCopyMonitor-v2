@@ -32,6 +32,7 @@ export function NotificationAndNetDrawer({
   const [miaotixingInput, setMiaotixingInput] = useState('');
   const [wxAppTokenInput, setWxAppTokenInput] = useState('');
   const [wxUidInput, setWxUidInput] = useState('');
+  const [coinglassKeyInput, setCoinglassKeyInput] = useState('');
   const [customProxyUrl, setCustomProxyUrl] = useState(
     settings.proxy_mode.kind === 'custom_proxy' ? settings.proxy_mode.url : 'http://127.0.0.1:7890',
   );
@@ -90,6 +91,13 @@ export function NotificationAndNetDrawer({
     }
     await refreshSecrets();
     setFeedbackMsg('WxPusher 配置已加密保存');
+  };
+
+  const handleSaveCoinGlass = async () => {
+    await bridge.saveSecret('coinglass_api_key', coinglassKeyInput);
+    setCoinglassKeyInput('');
+    await refreshSecrets();
+    setFeedbackMsg('CoinGlass Open API Key 已通过 DPAPI 加密保存');
   };
 
   const handleTestChannel = async (kind: ChannelKind) => {
@@ -433,6 +441,25 @@ export function NotificationAndNetDrawer({
                 <button type="button" className="bn-btn-gray" onClick={() => void handleSaveWxPusher()}>
                   保存
                 </button>
+              </div>
+
+              <div style={{ marginTop: 4 }}>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
+                  可选 CoinGlass Open API Key（爆仓增强 · 当前：{secretStatus?.coinglass_api_key_masked ?? '<empty>'}）
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <div className="bn-field" style={{ flex: 1, height: 32 }}>
+                    <input
+                      type="password"
+                      placeholder="选填 CoinGlass API Key（不填默认使用币安官方流）"
+                      value={coinglassKeyInput}
+                      onChange={(e) => setCoinglassKeyInput(e.target.value)}
+                    />
+                  </div>
+                  <button type="button" className="bn-btn-gray" onClick={() => void handleSaveCoinGlass()}>
+                    保存 CG Key
+                  </button>
+                </div>
               </div>
             </div>
           </div>

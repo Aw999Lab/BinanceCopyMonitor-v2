@@ -1,6 +1,12 @@
+use bcm_anomaly::{
+    AnomalyRuleConfig, DerivativesOverview, ElfAnomalyItem, FundingRateRankItem,
+    LiquidationOrderTick, PriceAlertRule,
+};
 use bcm_binance::{
-    spawn_mini_ticker_stream_with_proxy, CopyTradeClient, EndpointPool, LobbyPage, LobbyQuery,
-    TraderFullSnapshot, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS, DEFAULT_FSTREAM_WS_URLS,
+    spawn_anomaly_ws_stream, spawn_mini_ticker_stream_with_proxy, AnomalyWsEvent, CopyTradeClient,
+    DerivativesClient, EndpointPool, LobbyPage, LobbyQuery, TraderFullSnapshot,
+    DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
+    DEFAULT_FSTREAM_WS_URLS,
 };
 use bcm_core::{
     redact_secret, AlertCategory, AlertEvent, AlertSeverity, AppSettings, EndpointHealth,
@@ -9,13 +15,13 @@ use bcm_core::{
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
 use bcm_storage::{DpapiCipher, Storage, StoredAlertRecord, WatchedTraderRecord};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
@@ -28,6 +34,7 @@ const ALLOWED_SECRET_KEYS: &[&str] = &[
     "wxpusher_app_token",
     "wxpusher_uid",
     "miaotixing_id",
+    "coinglass_api_key",
 ];
 
 #[derive(Debug, Default)]
@@ -53,11 +60,15 @@ pub struct SecretStatus {
     pub has_wxpusher_app_token: bool,
     pub has_wxpusher_uid: bool,
     pub has_miaotixing_id: bool,
+    #[serde(default)]
+    pub has_coinglass_api_key: bool,
     pub feishu_webhook_masked: String,
     pub pushplus_token_masked: String,
     pub wxpusher_app_token_masked: String,
     pub wxpusher_uid_masked: String,
     pub miaotixing_id_masked: String,
+    #[serde(default)]
+    pub coinglass_api_key_masked: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -74,6 +85,10 @@ pub struct AppCoreState {
     pub notify_bus: Arc<NotificationBus>,
     pub latest_ticks: Arc<RwLock<HashMap<String, TickerTick>>>,
     pub ticker_tx: broadcast::Sender<Vec<TickerTick>>,
+    pub anomaly_ws_tx: mpsc::Sender<AnomalyWsEvent>,
+    pub anomaly_ws_rx: Mutex<Option<mpsc::Receiver<AnomalyWsEvent>>>,
+    pub funding_cache: RwLock<Vec<FundingRateRankItem>>,
+    pub recent_liquidations: RwLock<VecDeque<LiquidationOrderTick>>,
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
     pub overlay_gen: Arc<OverlayGeneration>,
     pub shutdown: CancellationToken,
@@ -121,6 +136,7 @@ impl AppCoreState {
             Err(_) => Self::build_bapi_pool(ProxyMode::DirectFirstAuto)?,
         };
         let (ticker_tx, _) = broadcast::channel(32);
+        let (anomaly_ws_tx, anomaly_ws_rx) = mpsc::channel(256);
 
         Ok(Self {
             storage,
@@ -129,6 +145,10 @@ impl AppCoreState {
             notify_bus: Arc::new(NotificationBus::new_default()),
             latest_ticks: Arc::new(RwLock::new(HashMap::new())),
             ticker_tx,
+            anomaly_ws_tx,
+            anomaly_ws_rx: Mutex::new(Some(anomaly_ws_rx)),
+            funding_cache: RwLock::new(Vec::new()),
+            recent_liquidations: RwLock::new(VecDeque::new()),
             ws_worker_cancel: Mutex::new(None),
             overlay_gen: Arc::new(OverlayGeneration::default()),
             shutdown: CancellationToken::new(),
@@ -138,6 +158,15 @@ impl AppCoreState {
     pub async fn copy_client(&self) -> CopyTradeClient {
         let pool = self.bapi_pool.read().await.clone();
         CopyTradeClient::new(pool)
+    }
+
+    pub async fn derivatives_client(&self) -> DerivativesClient {
+        let pool = self.endpoint_pool.read().await.clone();
+        let proxy = self
+            .get_settings_sync()
+            .map(|s| s.proxy_mode)
+            .unwrap_or_default();
+        DerivativesClient::with_proxy(pool, &proxy)
     }
 
     pub async fn snapshot_mark_prices(&self) -> HashMap<String, f64> {
@@ -166,8 +195,25 @@ impl AppCoreState {
             .collect();
         std::mem::drop(spawn_mini_ticker_stream_with_proxy(
             ws_urls,
-            proxy_mode,
+            proxy_mode.clone(),
             self.ticker_tx.clone(),
+            child_cancel.clone(),
+        ));
+
+        let anomaly_urls: Vec<String> = DEFAULT_ANOMALY_WS_URLS
+            .iter()
+            .map(|u| (*u).to_string())
+            .collect();
+        let min_whale_usdt = self
+            .storage
+            .get_anomaly_config()
+            .map(|c| (c.whale_trade_usdt * 0.5).clamp(1_000.0, 250_000.0))
+            .unwrap_or(150_000.0);
+        std::mem::drop(spawn_anomaly_ws_stream(
+            anomaly_urls,
+            proxy_mode,
+            min_whale_usdt,
+            self.anomaly_ws_tx.clone(),
             child_cancel,
         ));
     }
@@ -249,6 +295,11 @@ impl AppCoreState {
             mask_opt(&secrets.wxpusher_app_token);
         let (has_wxpusher_uid, wxpusher_uid_masked) = mask_opt(&secrets.wxpusher_uid);
         let (has_miaotixing_id, miaotixing_id_masked) = mask_opt(&secrets.miaotixing_id);
+        let cg_raw = self
+            .storage
+            .get_secret("coinglass_api_key")
+            .map_err(|e| e.to_string())?;
+        let (has_coinglass_api_key, coinglass_api_key_masked) = mask_opt(&cg_raw);
 
         Ok(SecretStatus {
             has_feishu_webhook,
@@ -256,11 +307,13 @@ impl AppCoreState {
             has_wxpusher_app_token,
             has_wxpusher_uid,
             has_miaotixing_id,
+            has_coinglass_api_key,
             feishu_webhook_masked,
             pushplus_token_masked,
             wxpusher_app_token_masked,
             wxpusher_uid_masked,
             miaotixing_id_masked,
+            coinglass_api_key_masked,
         })
     }
 
@@ -579,6 +632,153 @@ pub async fn remove_watched_trader(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub async fn get_derivatives_overview(
+    symbol: String,
+    period: String,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<DerivativesOverview, String> {
+    let client = state.derivatives_client().await;
+    let mut rates = state.funding_cache.read().await.clone();
+    if rates.is_empty() {
+        if let Ok(fresh) = client.fetch_perpetual_funding_rates().await {
+            let mut w = state.funding_cache.write().await;
+            *w = fresh.clone();
+            rates = fresh;
+        }
+    }
+    let liqs: Vec<LiquidationOrderTick> = state
+        .recent_liquidations
+        .read()
+        .await
+        .iter()
+        .cloned()
+        .collect();
+    let cg_key = state.storage.get_secret("coinglass_api_key").ok().flatten();
+    client
+        .fetch_derivatives_overview(&symbol, &period, &rates, &liqs, cg_key.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_elf_anomalies(
+    limit: usize,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<ElfAnomalyItem>, String> {
+    state
+        .storage
+        .list_elf_anomalies(limit.clamp(1, 300))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_anomaly_rule_config(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<AnomalyRuleConfig, String> {
+    state
+        .storage
+        .get_anomaly_config()
+        .map_err(|e| e.to_string())
+}
+
+pub fn validate_anomaly_rule_config(config: &AnomalyRuleConfig) -> Result<(), String> {
+    let valid_floats = config.rapid_move_1m_pct.is_finite()
+        && config.rapid_move_1m_pct >= 0.1
+        && config.rapid_move_5m_pct.is_finite()
+        && config.rapid_move_5m_pct >= 0.2
+        && config.volume_surge_mult.is_finite()
+        && config.volume_surge_mult >= 1.2
+        && config.whale_trade_usdt.is_finite()
+        && config.whale_trade_usdt >= 1_000.0
+        && config.single_liq_usdt.is_finite()
+        && config.single_liq_usdt >= 1_000.0
+        && config.cascade_liq_60s_usdt.is_finite()
+        && config.cascade_liq_60s_usdt >= 1_000.0
+        && config.extreme_funding_pct.is_finite()
+        && config.extreme_funding_pct >= 0.01
+        && config.oi_surge_5m_pct.is_finite()
+        && config.oi_surge_5m_pct >= 0.2
+        && config.symbol_cooldown_secs >= 30;
+    if !valid_floats {
+        return Err("异动阈值必须为合法正数，且冷却秒数不得小于 30 秒".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_anomaly_rule_config(
+    config: AnomalyRuleConfig,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<AnomalyRuleConfig, String> {
+    validate_anomaly_rule_config(&config)?;
+    let prev_whale = state
+        .storage
+        .get_anomaly_config()
+        .map(|c| c.whale_trade_usdt)
+        .unwrap_or(config.whale_trade_usdt);
+    state
+        .storage
+        .save_anomaly_config(&config)
+        .map_err(|e| e.to_string())?;
+    if (prev_whale - config.whale_trade_usdt).abs() > 1.0 {
+        let proxy = state
+            .get_settings_sync()
+            .map(|s| s.proxy_mode)
+            .unwrap_or_default();
+        state.restart_ws_stream(proxy);
+    }
+    Ok(config)
+}
+
+#[tauri::command]
+pub async fn list_price_alert_rules(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<PriceAlertRule>, String> {
+    state
+        .storage
+        .list_price_alert_rules()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn upsert_price_alert_rule(
+    rule: PriceAlertRule,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<PriceAlertRule>, String> {
+    let sym = rule.symbol.trim();
+    if sym.is_empty()
+        || !sym.chars().all(|c| c.is_ascii_alphanumeric())
+        || !rule.target_price.is_finite()
+        || rule.target_price <= 0.0
+    {
+        return Err("请输入合法的合约代码与大于 0 的预警目标价".into());
+    }
+    state
+        .storage
+        .upsert_price_alert_rule(&rule)
+        .map_err(|e| e.to_string())?;
+    state
+        .storage
+        .list_price_alert_rules()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_price_alert_rule(
+    id: String,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<PriceAlertRule>, String> {
+    state
+        .storage
+        .delete_price_alert_rule(&id)
+        .map_err(|e| e.to_string())?;
+    state
+        .storage
+        .list_price_alert_rules()
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +902,20 @@ mod tests {
             all_health.iter().any(|h| h.base_url == "https://www.binance.info"),
             "Combined endpoint health must include bapi_pool mirrors"
         );
+    }
+
+    #[test]
+    fn test_validate_anomaly_rule_config_rejects_negative_or_short_cooldown() {
+        let bad = AnomalyRuleConfig {
+            rapid_move_5m_pct: -1.0,
+            ..Default::default()
+        };
+        assert!(validate_anomaly_rule_config(&bad).is_err());
+
+        let bad_cd = AnomalyRuleConfig {
+            symbol_cooldown_secs: 5,
+            ..Default::default()
+        };
+        assert!(validate_anomaly_rule_config(&bad_cd).is_err());
     }
 }

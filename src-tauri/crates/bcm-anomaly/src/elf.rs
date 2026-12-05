@@ -1,0 +1,1095 @@
+use crate::coinglass::LiquidationOrderTick;
+use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, TickerTick};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use ts_rs::TS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub enum AnomalyKind {
+    RapidPump,
+    RapidDump,
+    IntegerBreakout,
+    StageExtreme,
+    WhaleTrade,
+    VolumeSurge,
+    LargeLiquidation,
+    ExtremeFunding,
+    OiSurge,
+    PriceTargetHit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub enum PriceCondition {
+    CrossAbove,
+    CrossBelow,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PriceAlertRule {
+    pub id: String,
+    pub symbol: String,
+    pub condition: PriceCondition,
+    pub target_price: f64,
+    pub note: String,
+    pub phone_call_enabled: bool,
+    pub one_shot: bool,
+    pub enabled: bool,
+    #[ts(type = "number | null")]
+    pub triggered_at_ms: Option<i64>,
+    #[ts(type = "number")]
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct AnomalyRuleConfig {
+    pub rapid_move_1m_pct: f64,
+    pub rapid_move_5m_pct: f64,
+    pub volume_surge_mult: f64,
+    pub whale_trade_usdt: f64,
+    pub single_liq_usdt: f64,
+    pub cascade_liq_60s_usdt: f64,
+    pub extreme_funding_pct: f64,
+    pub oi_surge_5m_pct: f64,
+    #[ts(type = "number")]
+    pub symbol_cooldown_secs: u64,
+    pub phone_on_rapid_move: bool,
+    pub phone_on_liquidation_cascade: bool,
+    pub phone_on_oi_funding: bool,
+}
+
+impl Default for AnomalyRuleConfig {
+    fn default() -> Self {
+        Self {
+            rapid_move_1m_pct: 2.2,
+            rapid_move_5m_pct: 4.0,
+            volume_surge_mult: 3.5,
+            whale_trade_usdt: 500_000.0,
+            single_liq_usdt: 100_000.0,
+            cascade_liq_60s_usdt: 500_000.0,
+            extreme_funding_pct: 0.10,
+            oi_surge_5m_pct: 3.0,
+            symbol_cooldown_secs: 300,
+            phone_on_rapid_move: true,
+            phone_on_liquidation_cascade: true,
+            phone_on_oi_funding: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ElfAnomalyItem {
+    pub id: String,
+    pub kind: AnomalyKind,
+    pub symbol: String,
+    pub is_bullish: bool,
+    pub headline: String,
+    pub detail: String,
+    pub price: f64,
+    pub delta_pct: Option<f64>,
+    pub notional_usdt: Option<f64>,
+    pub phone_triggered: bool,
+    #[ts(type = "number")]
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AggTradeSample {
+    pub symbol: String,
+    pub price: f64,
+    pub qty: f64,
+    pub is_buyer_maker: bool,
+    #[ts(type = "number")]
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AnomalyEmission {
+    pub item: ElfAnomalyItem,
+    pub alert: AlertEvent,
+    pub triggered_rule_id: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct SymbolWindow {
+    samples: VecDeque<(i64, f64)>,
+    prev_price: Option<f64>,
+    prev_high: f64,
+    prev_low: f64,
+    prev_quote_vol: Option<f64>,
+    minute_vols: VecDeque<(i64, f64, bool)>,
+}
+
+#[derive(Default)]
+pub struct ShortTermElfEngine {
+    windows: HashMap<String, SymbolWindow>,
+    liq_cascades: HashMap<(String, bool), VecDeque<(i64, f64)>>,
+    cooldowns: HashMap<String, i64>,
+    seq: u64,
+}
+
+fn major_integer_step(symbol: &str, price: f64) -> Option<f64> {
+    let sym = symbol.trim().to_ascii_uppercase();
+    if sym.starts_with("BTC") {
+        Some(1_000.0)
+    } else if sym.starts_with("ETH") {
+        Some(100.0)
+    } else if sym.starts_with("SOL") || sym.starts_with("BNB") {
+        if price >= 100.0 {
+            Some(50.0)
+        } else {
+            Some(10.0)
+        }
+    } else if price >= 10_000.0 {
+        Some(1_000.0)
+    } else if price >= 1_000.0 {
+        Some(100.0)
+    } else if price >= 100.0 {
+        Some(10.0)
+    } else {
+        None
+    }
+}
+
+impl ShortTermElfEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn next_id(&mut self, prefix: &str, sym: &str, ts: i64) -> String {
+        self.seq = self.seq.wrapping_add(1);
+        format!("{prefix}-{sym}-{ts}-{}", self.seq)
+    }
+
+    fn try_claim_cooldown(&mut self, key: &str, now_ms: i64, window_ms: i64) -> bool {
+        if let Some(&last_ms) = self.cooldowns.get(key) {
+            if now_ms.saturating_sub(last_ms) < window_ms {
+                return false;
+            }
+        }
+        self.cooldowns.insert(key.to_string(), now_ms);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_emission(
+        &mut self,
+        kind: AnomalyKind,
+        symbol: &str,
+        is_bullish: bool,
+        headline: String,
+        detail: String,
+        price: f64,
+        delta_pct: Option<f64>,
+        notional_usdt: Option<f64>,
+        phone_urgent: bool,
+        cooldown_key: String,
+        ts: i64,
+        triggered_rule_id: Option<String>,
+    ) -> AnomalyEmission {
+        let id = self.next_id("elf", symbol, ts);
+        let severity = if phone_urgent {
+            AlertSeverity::CriticalPhone
+        } else {
+            AlertSeverity::Important
+        };
+        let item = ElfAnomalyItem {
+            id: id.clone(),
+            kind,
+            symbol: symbol.to_string(),
+            is_bullish,
+            headline: headline.clone(),
+            detail: detail.clone(),
+            price,
+            delta_pct,
+            notional_usdt,
+            phone_triggered: phone_urgent,
+            timestamp_ms: ts,
+        };
+        let alert = AlertEvent {
+            id,
+            category: AlertCategory::MarketAnomaly,
+            severity,
+            cooldown_key,
+            title: headline,
+            summary: detail,
+            symbol: Some(symbol.to_string()),
+            timestamp_ms: ts,
+        };
+        AnomalyEmission {
+            item,
+            alert,
+            triggered_rule_id,
+        }
+    }
+
+    pub fn ingest_ticker(
+        &mut self,
+        tick: &TickerTick,
+        config: &AnomalyRuleConfig,
+        rules: &mut [PriceAlertRule],
+    ) -> Vec<AnomalyEmission> {
+        if !tick.last_price.is_finite() || tick.last_price <= 0.0 {
+            return Vec::new();
+        }
+        let sym = tick.symbol.trim().to_ascii_uppercase();
+        let ts = tick.event_time_ms;
+        let price = tick.last_price;
+        let cd_ms = (config.symbol_cooldown_secs.max(5) as i64) * 1_000;
+        let mut out = Vec::new();
+
+        // 1) Custom user price alert rules (evaluated on every tick including first tick)
+        for rule in rules.iter_mut() {
+            if !rule.enabled
+                || !rule.symbol.trim().eq_ignore_ascii_case(&sym)
+                || !rule.target_price.is_finite()
+                || rule.target_price <= 0.0
+            {
+                continue;
+            }
+            let hit = match rule.condition {
+                PriceCondition::CrossAbove => price >= rule.target_price,
+                PriceCondition::CrossBelow => price <= rule.target_price,
+            };
+            if !hit {
+                continue;
+            }
+
+            let rule_cd_key = format!("prule:{}:{}", rule.id, rule.created_at_ms);
+            if !rule.one_shot && !self.try_claim_cooldown(&rule_cd_key, ts, cd_ms) {
+                continue;
+            }
+            if rule.one_shot {
+                rule.enabled = false;
+            }
+            rule.triggered_at_ms = Some(ts);
+
+            let is_bull = rule.condition == PriceCondition::CrossAbove;
+            let dir_cn = if is_bull { "向上突破" } else { "向下跌破" };
+            let note_suffix = if rule.note.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", rule.note.trim())
+            };
+            out.push(self.build_emission(
+                AnomalyKind::PriceTargetHit,
+                &sym,
+                is_bull,
+                format!("[点位预警] {sym} {dir_cn} {:.4}", rule.target_price),
+                format!("当前成交价 {price:.4}{note_suffix}"),
+                price,
+                None,
+                None,
+                rule.phone_call_enabled,
+                rule_cd_key,
+                ts,
+                Some(rule.id.clone()),
+            ));
+        }
+
+        // Snapshot previous state before mutating window
+        let (
+            prev_price,
+            prev_high,
+            prev_low,
+            min_1m,
+            max_1m,
+            min_5m,
+            max_5m,
+            vol_surge_ratio,
+            cur_min_vol,
+        ) = {
+            let win = self.windows.entry(sym.clone()).or_default();
+            while let Some(&(old_ts, _)) = win.samples.front() {
+                if ts.saturating_sub(old_ts) > 300_000 {
+                    win.samples.pop_front();
+                } else {
+                    break;
+                }
+            }
+
+            let mut min_1m = f64::INFINITY;
+            let mut max_1m = f64::NEG_INFINITY;
+            let mut min_5m = f64::INFINITY;
+            let mut max_5m = f64::NEG_INFINITY;
+            for &(s_ts, s_p) in &win.samples {
+                if ts.saturating_sub(s_ts) <= 60_000 {
+                    min_1m = min_1m.min(s_p);
+                    max_1m = max_1m.max(s_p);
+                }
+                min_5m = min_5m.min(s_p);
+                max_5m = max_5m.max(s_p);
+            }
+
+            // Clamp negative 24h rolling quote_volume deltas to 0.0 & taint partial/roll-off buckets
+            let is_initial_tick = win.prev_quote_vol.is_none();
+            let mut rolloff_tainted = false;
+            let qv_delta = match win.prev_quote_vol {
+                Some(prev_qv) if tick.quote_volume.is_finite() => {
+                    let raw_diff = tick.quote_volume - prev_qv;
+                    if raw_diff < -1e-6 {
+                        rolloff_tainted = true;
+                        0.0
+                    } else {
+                        raw_diff.max(0.0)
+                    }
+                }
+                _ => 0.0,
+            };
+            win.prev_quote_vol = Some(tick.quote_volume);
+
+            let min_bucket = ts.div_euclid(60_000);
+            match win.minute_vols.back_mut() {
+                Some((b, vol, tainted)) if *b == min_bucket => {
+                    *vol += qv_delta;
+                    if rolloff_tainted || is_initial_tick {
+                        *tainted = true;
+                    }
+                }
+                _ => {
+                    win.minute_vols.push_back((
+                        min_bucket,
+                        qv_delta,
+                        is_initial_tick || rolloff_tainted,
+                    ));
+                    while win.minute_vols.len() > 8 {
+                        win.minute_vols.pop_front();
+                    }
+                }
+            }
+
+            let (cur_min_vol, cur_tainted) = win
+                .minute_vols
+                .back()
+                .map(|x| (x.1, x.2))
+                .unwrap_or((0.0, true));
+            let prior_pos: Vec<f64> = win
+                .minute_vols
+                .iter()
+                .rev()
+                .skip(1)
+                .filter(|&&(_, v, tainted)| !tainted && v > 0.0)
+                .map(|x| x.1)
+                .collect();
+            let vol_surge_ratio = if !cur_tainted && prior_pos.len() >= 3 {
+                let avg = prior_pos.iter().sum::<f64>() / (prior_pos.len() as f64);
+                if avg > 1e-6 && cur_min_vol >= 500_000.0 {
+                    Some(cur_min_vol / avg)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let pp = win.prev_price;
+            let ph = win.prev_high;
+            let pl = win.prev_low;
+
+            win.samples.push_back((ts, price));
+            win.prev_price = Some(price);
+            if tick.high_price > 0.0 {
+                win.prev_high = tick.high_price;
+            }
+            if tick.low_price > 0.0 {
+                win.prev_low = tick.low_price;
+            }
+
+            (
+                pp,
+                ph,
+                pl,
+                min_1m,
+                max_1m,
+                min_5m,
+                max_5m,
+                vol_surge_ratio,
+                cur_min_vol,
+            )
+        };
+
+        // Initial session tick seeds baseline only — never fire IntegerBreakout / StageExtreme / RapidMove on tick 0
+        let Some(prev_p) = prev_price else {
+            return out;
+        };
+
+        // 2) RapidPump / RapidDump (1m & 5m)
+        let pump_1m = if min_1m.is_finite() && min_1m > 0.0 {
+            (price - min_1m) / min_1m * 100.0
+        } else {
+            0.0
+        };
+        let pump_5m = if min_5m.is_finite() && min_5m > 0.0 {
+            (price - min_5m) / min_5m * 100.0
+        } else {
+            0.0
+        };
+        if pump_1m >= config.rapid_move_1m_pct || pump_5m >= config.rapid_move_5m_pct {
+            let (win_lbl, pct) = if pump_1m >= config.rapid_move_1m_pct {
+                ("1m", pump_1m)
+            } else {
+                ("5m", pump_5m)
+            };
+            let key = format!("elf:{sym}:pump");
+            if self.try_claim_cooldown(&key, ts, cd_ms) {
+                out.push(self.build_emission(
+                    AnomalyKind::RapidPump,
+                    &sym,
+                    true,
+                    format!("[短线精灵] {sym} {win_lbl} 急速拉升 +{pct:.2}%"),
+                    format!("最新价 {price:.4} · 短时买盘动能激增"),
+                    price,
+                    Some(pct),
+                    None,
+                    config.phone_on_rapid_move,
+                    key,
+                    ts,
+                    None,
+                ));
+            }
+        }
+
+        let dump_1m = if max_1m.is_finite() && max_1m > 0.0 {
+            (max_1m - price) / max_1m * 100.0
+        } else {
+            0.0
+        };
+        let dump_5m = if max_5m.is_finite() && max_5m > 0.0 {
+            (max_5m - price) / max_5m * 100.0
+        } else {
+            0.0
+        };
+        if dump_1m >= config.rapid_move_1m_pct || dump_5m >= config.rapid_move_5m_pct {
+            let (win_lbl, pct) = if dump_1m >= config.rapid_move_1m_pct {
+                ("1m", dump_1m)
+            } else {
+                ("5m", dump_5m)
+            };
+            let key = format!("elf:{sym}:dump");
+            if self.try_claim_cooldown(&key, ts, cd_ms) {
+                out.push(self.build_emission(
+                    AnomalyKind::RapidDump,
+                    &sym,
+                    false,
+                    format!("[短线精灵] {sym} {win_lbl} 高台跳水 -{pct:.2}%"),
+                    format!("最新价 {price:.4} · 短时抛压急速宣泄"),
+                    price,
+                    Some(-pct),
+                    None,
+                    config.phone_on_rapid_move,
+                    key,
+                    ts,
+                    None,
+                ));
+            }
+        }
+
+        // 3) IntegerBreakout with hysteresis/cooldown (Review Focus #1)
+        if let Some(step) = major_integer_step(&sym, price) {
+            let prev_idx = (prev_p / step).floor() as i64;
+            let curr_idx = (price / step).floor() as i64;
+            if curr_idx != prev_idx {
+                let is_up = price > prev_p;
+                let crossed_level = if is_up {
+                    (curr_idx as f64) * step
+                } else {
+                    (prev_idx as f64) * step
+                };
+                let lvl_i64 = crossed_level.round() as i64;
+                let key = format!("elf:{sym}:int:{lvl_i64}");
+                if self.try_claim_cooldown(&key, ts, cd_ms) {
+                    let act = if is_up { "向上突破整数关口" } else { "向下失守整数关口" };
+                    out.push(self.build_emission(
+                        AnomalyKind::IntegerBreakout,
+                        &sym,
+                        is_up,
+                        format!("[短线精灵] {sym} {act} {crossed_level:.0}"),
+                        format!("最新成交价 {price:.4}"),
+                        price,
+                        None,
+                        None,
+                        false,
+                        key,
+                        ts,
+                        None,
+                    ));
+                }
+            }
+        }
+
+        // 4) StageExtreme (rolling 24h High / 24h Low breakout without sticky all-time ratchet)
+        if prev_high > 0.0 && prev_p <= prev_high && price > prev_high {
+            let key = format!("elf:{sym}:stage_high");
+            if self.try_claim_cooldown(&key, ts, cd_ms) {
+                out.push(self.build_emission(
+                    AnomalyKind::StageExtreme,
+                    &sym,
+                    true,
+                    format!("[短线精灵] {sym} 刷新 24H 阶段新高"),
+                    format!("突破前高 {prev_high:.4} -> 现价 {price:.4}"),
+                    price,
+                    None,
+                    None,
+                    false,
+                    key,
+                    ts,
+                    None,
+                ));
+            }
+        } else if prev_low > 0.0 && prev_p >= prev_low && price < prev_low {
+            let key = format!("elf:{sym}:stage_low");
+            if self.try_claim_cooldown(&key, ts, cd_ms) {
+                out.push(self.build_emission(
+                    AnomalyKind::StageExtreme,
+                    &sym,
+                    false,
+                    format!("[短线精灵] {sym} 跌破 24H 阶段新低"),
+                    format!("失守前低 {prev_low:.4} -> 现价 {price:.4}"),
+                    price,
+                    None,
+                    None,
+                    false,
+                    key,
+                    ts,
+                    None,
+                ));
+            }
+        }
+
+        // 5) VolumeSurge
+        if let Some(mult) = vol_surge_ratio {
+            if mult >= config.volume_surge_mult {
+                let key = format!("elf:{sym}:vol_surge");
+                if self.try_claim_cooldown(&key, ts, cd_ms) {
+                    let is_bull = price >= prev_p;
+                    out.push(self.build_emission(
+                        AnomalyKind::VolumeSurge,
+                        &sym,
+                        is_bull,
+                        format!("[短线精灵] {sym} 短时放量激增 {mult:.1}x"),
+                        format!(
+                            "当前1m成交额 ${:.2}M · 最新价 {price:.4}",
+                            cur_min_vol / 1_000_000.0
+                        ),
+                        price,
+                        None,
+                        Some(cur_min_vol),
+                        false,
+                        key,
+                        ts,
+                        None,
+                    ));
+                }
+            }
+        }
+
+        out
+    }
+
+    pub fn ingest_agg_trade(
+        &mut self,
+        trade: &AggTradeSample,
+        config: &AnomalyRuleConfig,
+    ) -> Option<AnomalyEmission> {
+        let notional = trade.price * trade.qty;
+        if !notional.is_finite() || notional < config.whale_trade_usdt {
+            return None;
+        }
+        let sym = trade.symbol.trim().to_ascii_uppercase();
+        // In Binance aggTrade, `is_buyer_maker == false` means Taker is BUYER (active market buy)
+        let is_taker_buy = !trade.is_buyer_maker;
+        let key = format!("elf:{sym}:whale:{is_taker_buy}");
+        if !self.try_claim_cooldown(&key, trade.timestamp_ms, 30_000) {
+            return None;
+        }
+        let act = if is_taker_buy {
+            "主力大笔主动吃单买入"
+        } else {
+            "主力大笔主动砸盘卖出"
+        };
+        Some(self.build_emission(
+            AnomalyKind::WhaleTrade,
+            &sym,
+            is_taker_buy,
+            format!(
+                "[短线精灵] {sym} {act} ${:.1}K",
+                notional / 1_000.0
+            ),
+            format!("成交价 {:.4} · 数量 {:.4}", trade.price, trade.qty),
+            trade.price,
+            None,
+            Some(notional),
+            false,
+            key,
+            trade.timestamp_ms,
+            None,
+        ))
+    }
+
+    pub fn ingest_liquidation(
+        &mut self,
+        liq: &LiquidationOrderTick,
+        config: &AnomalyRuleConfig,
+    ) -> Option<AnomalyEmission> {
+        if !liq.notional_usdt.is_finite() || liq.notional_usdt <= 0.0 {
+            return None;
+        }
+        let sym = liq.symbol.trim().to_ascii_uppercase();
+        // Review Focus #3: Forced order `SELL` = Long liquidated (bearish); `BUY` = Short liquidated (bullish)
+        let is_long_liquidated = liq.side.trim().eq_ignore_ascii_case("SELL");
+        let is_bullish = !is_long_liquidated;
+        let ts = liq.timestamp_ms;
+
+        let sum_60s = {
+            let dq = self
+                .liq_cascades
+                .entry((sym.clone(), is_long_liquidated))
+                .or_default();
+            while let Some(&(old_ts, _)) = dq.front() {
+                if ts.saturating_sub(old_ts) > 60_000 {
+                    dq.pop_front();
+                } else {
+                    break;
+                }
+            }
+            dq.push_back((ts, liq.notional_usdt));
+            dq.iter().map(|x| x.1).sum::<f64>()
+        };
+
+        let side_cn = if is_long_liquidated { "多单" } else { "空单" };
+        let cd_ms = (config.symbol_cooldown_secs.max(5) as i64) * 1_000;
+
+        if sum_60s >= config.cascade_liq_60s_usdt {
+            let key = format!("elf:{sym}:liq_cascade:{is_long_liquidated}");
+            if self.try_claim_cooldown(&key, ts, cd_ms) {
+                return Some(self.build_emission(
+                    AnomalyKind::LargeLiquidation,
+                    &sym,
+                    is_bullish,
+                    format!(
+                        "[连环爆仓] {sym} 60s {side_cn}连环爆仓 ${:.1}K",
+                        sum_60s / 1_000.0
+                    ),
+                    format!("最新强平价 {:.4} · 单笔 ${:.1}K", liq.price, liq.notional_usdt / 1_000.0),
+                    liq.price,
+                    None,
+                    Some(sum_60s),
+                    config.phone_on_liquidation_cascade,
+                    key,
+                    ts,
+                    None,
+                ));
+            }
+        }
+
+        if liq.notional_usdt >= config.single_liq_usdt {
+            let key = format!("elf:{sym}:liq_single:{is_long_liquidated}");
+            if self.try_claim_cooldown(&key, ts, 15_000) {
+                return Some(self.build_emission(
+                    AnomalyKind::LargeLiquidation,
+                    &sym,
+                    is_bullish,
+                    format!(
+                        "[大额爆仓] {sym} {side_cn}爆仓 ${:.1}K",
+                        liq.notional_usdt / 1_000.0
+                    ),
+                    format!("强平执行价 {:.4} · 数量 {:.4}", liq.price, liq.qty),
+                    liq.price,
+                    None,
+                    Some(liq.notional_usdt),
+                    false,
+                    key,
+                    ts,
+                    None,
+                ));
+            }
+        }
+
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_funding_and_oi(
+        &mut self,
+        symbol: &str,
+        mark_price: f64,
+        funding_pct: f64,
+        oi_change_5m_pct: f64,
+        current_oi_usdt: f64,
+        now_ms: i64,
+        config: &AnomalyRuleConfig,
+    ) -> Vec<AnomalyEmission> {
+        let sym = symbol.trim().to_ascii_uppercase();
+        let cd_ms = (config.symbol_cooldown_secs.max(5) as i64) * 1_000;
+        let mut out = Vec::new();
+
+        if funding_pct.is_finite() && funding_pct.abs() >= config.extreme_funding_pct {
+            let key = format!("elf:{sym}:funding");
+            if self.try_claim_cooldown(&key, now_ms, cd_ms) {
+                let is_neg = funding_pct < 0.0;
+                let note = if is_neg {
+                    "负费率极值 · 空头拥挤谨防轧空"
+                } else {
+                    "正费率极值 · 多头拥挤谨防洗盘"
+                };
+                out.push(self.build_emission(
+                    AnomalyKind::ExtremeFunding,
+                    &sym,
+                    is_neg,
+                    format!("[极端费率] {sym} 资金费率 {:+.4}%", funding_pct),
+                    format!("{note} · 标记价 {mark_price:.4}"),
+                    mark_price,
+                    Some(funding_pct),
+                    None,
+                    config.phone_on_oi_funding,
+                    key,
+                    now_ms,
+                    None,
+                ));
+            }
+        }
+
+        if oi_change_5m_pct.is_finite()
+            && oi_change_5m_pct.abs() >= config.oi_surge_5m_pct
+            && current_oi_usdt >= 5_000_000.0
+        {
+            let key = format!("elf:{sym}:oi_surge");
+            if self.try_claim_cooldown(&key, now_ms, cd_ms) {
+                let is_surge = oi_change_5m_pct > 0.0;
+                let lbl = if is_surge { "5m 持仓量突增" } else { "5m 持仓量锐减" };
+                out.push(self.build_emission(
+                    AnomalyKind::OiSurge,
+                    &sym,
+                    is_surge,
+                    format!("[OI异动] {sym} {lbl} {:+.2}%", oi_change_5m_pct),
+                    format!("当前总持仓 ${:.2}M · 标记价 {mark_price:.4}", current_oi_usdt / 1_000_000.0),
+                    mark_price,
+                    Some(oi_change_5m_pct),
+                    Some(current_oi_usdt),
+                    config.phone_on_oi_funding,
+                    key,
+                    now_ms,
+                    None,
+                ));
+            }
+        }
+
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_tick(symbol: &str, price: f64, high: f64, low: f64, quote_vol: f64, ts: i64) -> TickerTick {
+        TickerTick {
+            symbol: symbol.into(),
+            last_price: price,
+            open_price: price * 0.99,
+            high_price: high,
+            low_price: low,
+            quote_volume: quote_vol,
+            event_time_ms: ts,
+        }
+    }
+
+    #[test]
+    fn test_rapid_pump_and_dump_detection_with_cooldown() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![];
+
+        assert!(engine
+            .ingest_ticker(&mk_tick("SOLUSDT", 200.0, 205.0, 195.0, 1e8, 10_000), &cfg, &mut rules)
+            .is_empty());
+
+        let up = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 206.0, 206.0, 195.0, 1.05e8, 40_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(up.iter().any(|e| e.item.kind == AnomalyKind::RapidPump && e.item.is_bullish));
+
+        let dup = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 206.4, 206.4, 195.0, 1.06e8, 45_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(!dup.iter().any(|e| e.item.kind == AnomalyKind::RapidPump));
+
+        let down = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 199.0, 206.4, 195.0, 1.10e8, 65_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(down.iter().any(|e| e.item.kind == AnomalyKind::RapidDump && !e.item.is_bullish));
+    }
+
+    #[test]
+    fn test_integer_breakout_requires_live_crossing_and_suppresses_oscillation_spam() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![];
+
+        let init = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 45_001.0, 45_001.0, 44_100.0, 5e8, 1_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(init.is_empty(), "Initial session tick must only seed baseline");
+
+        let _ = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 45_990.0, 46_500.0, 44_100.0, 5.1e8, 10_000),
+            &cfg,
+            &mut rules,
+        );
+        let crossed = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 46_005.0, 46_500.0, 44_100.0, 5.2e8, 12_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(crossed.iter().any(|e| e.item.kind == AnomalyKind::IntegerBreakout));
+
+        let osc1 = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 45_998.0, 46_500.0, 44_100.0, 5.21e8, 14_000),
+            &cfg,
+            &mut rules,
+        );
+        let osc2 = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 46_002.0, 46_500.0, 44_100.0, 5.22e8, 16_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(!osc1.iter().any(|e| e.item.kind == AnomalyKind::IntegerBreakout));
+        assert!(!osc2.iter().any(|e| e.item.kind == AnomalyKind::IntegerBreakout));
+    }
+
+    #[test]
+    fn test_rolling_24h_quote_volume_drop_never_panics_or_fires_false_surge() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![];
+
+        let _ = engine.ingest_ticker(
+            &mk_tick("ETHUSDT", 2500.0, 2550.0, 2450.0, 1_000_000_000.0, 60_000),
+            &cfg,
+            &mut rules,
+        );
+        let drop_out = engine.ingest_ticker(
+            &mk_tick("ETHUSDT", 2501.0, 2550.0, 2450.0, 920_000_000.0, 120_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(!drop_out.iter().any(|e| e.item.kind == AnomalyKind::VolumeSurge));
+
+        let _ = engine.ingest_ticker(
+            &mk_tick("ETHUSDT", 2502.0, 2550.0, 2450.0, 921_000_000.0, 180_000),
+            &cfg,
+            &mut rules,
+        );
+        let _ = engine.ingest_ticker(
+            &mk_tick("ETHUSDT", 2503.0, 2550.0, 2450.0, 922_000_000.0, 240_000),
+            &cfg,
+            &mut rules,
+        );
+        let _ = engine.ingest_ticker(
+            &mk_tick("ETHUSDT", 2504.0, 2550.0, 2450.0, 923_000_000.0, 300_000),
+            &cfg,
+            &mut rules,
+        );
+        let surge = engine.ingest_ticker(
+            &mk_tick("ETHUSDT", 2510.0, 2550.0, 2450.0, 929_000_000.0, 360_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(surge.iter().any(|e| e.item.kind == AnomalyKind::VolumeSurge));
+    }
+
+    #[test]
+    fn test_force_order_sell_is_long_liquidation_and_60s_cascade_aggregates() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+
+        let single = engine
+            .ingest_liquidation(
+                &LiquidationOrderTick {
+                    symbol: "BTCUSDT".into(),
+                    side: "SELL".into(),
+                    price: 45_000.0,
+                    qty: 3.5,
+                    notional_usdt: 157_500.0,
+                    timestamp_ms: 10_000,
+                },
+                &cfg,
+            )
+            .expect("single >= $100k liquidation must emit");
+        assert!(!single.item.is_bullish, "Forced SELL is Long liquidation (bearish)");
+        assert!(single.item.headline.contains("多单爆仓"));
+
+        let mut cascade_hit = None;
+        for i in 0..6 {
+            let res = engine.ingest_liquidation(
+                &LiquidationOrderTick {
+                    symbol: "ETHUSDT".into(),
+                    side: "BUY".into(),
+                    price: 2_500.0,
+                    qty: 36.0,
+                    notional_usdt: 90_000.0,
+                    timestamp_ms: 20_000 + i * 5_000,
+                },
+                &cfg,
+            );
+            if res.is_some() {
+                cascade_hit = res;
+            }
+        }
+        let cascade = cascade_hit.expect("60s $540k cascade must emit");
+        assert!(cascade.item.is_bullish, "Forced BUY is Short liquidation (bullish)");
+        assert!(cascade.item.headline.contains("空单连环爆仓"));
+        assert_eq!(cascade.alert.severity, AlertSeverity::CriticalPhone);
+
+        let whale = engine
+            .ingest_agg_trade(
+                &AggTradeSample {
+                    symbol: "BTCUSDT".into(),
+                    price: 45_100.0,
+                    qty: 15.0,
+                    is_buyer_maker: false,
+                    timestamp_ms: 60_000,
+                },
+                &cfg,
+            )
+            .expect("whale taker buy");
+        assert!(whale.item.is_bullish);
+        assert!(whale.item.headline.contains("主动吃单买入"));
+    }
+
+    #[test]
+    fn test_price_alert_one_shot_disables_atomically_and_recurring_respects_cooldown() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![
+            PriceAlertRule {
+                id: "r-oneshot".into(),
+                symbol: "BTCUSDT".into(),
+                condition: PriceCondition::CrossAbove,
+                target_price: 46_000.0,
+                note: "突破关键压力位".into(),
+                phone_call_enabled: true,
+                one_shot: true,
+                enabled: true,
+                triggered_at_ms: None,
+                created_at_ms: 1_000,
+            },
+            PriceAlertRule {
+                id: "r-recur".into(),
+                symbol: "BTCUSDT".into(),
+                condition: PriceCondition::CrossAbove,
+                target_price: 46_000.0,
+                note: "持续站上46k提醒".into(),
+                phone_call_enabled: false,
+                one_shot: false,
+                enabled: true,
+                triggered_at_ms: None,
+                created_at_ms: 1_000,
+            },
+        ];
+
+        let e1 = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 46_050.0, 46_100.0, 45_000.0, 5e8, 10_000),
+            &cfg,
+            &mut rules,
+        );
+        assert_eq!(
+            e1.iter().filter(|x| x.item.kind == AnomalyKind::PriceTargetHit).count(),
+            2
+        );
+        assert!(!rules[0].enabled, "One-shot rule must disable immediately after firing");
+        assert_eq!(rules[0].triggered_at_ms, Some(10_000));
+        assert!(rules[1].enabled, "Recurring rule remains enabled");
+
+        let e2 = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 46_080.0, 46_100.0, 45_000.0, 5.01e8, 11_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(!e2.iter().any(|x| x.item.kind == AnomalyKind::PriceTargetHit));
+    }
+
+    #[test]
+    fn test_stage_extreme_gradual_breakout_and_24h_rolloff_plus_tainted_volume_bucket_and_rearm_key() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![PriceAlertRule {
+            id: "r-rearm".into(),
+            symbol: "BTCUSDT".into(),
+            condition: PriceCondition::CrossAbove,
+            target_price: 45_005.0,
+            note: "rearm".into(),
+            phone_call_enabled: true,
+            one_shot: true,
+            enabled: true,
+            triggered_at_ms: None,
+            created_at_ms: 1_000,
+        }];
+
+        // Seed at 45,000 with 24h high 48,000
+        let _ = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 45_000.0, 48_000.0, 44_000.0, 5e8, 10_000),
+            &cfg,
+            &mut rules,
+        );
+
+        // 24h window rolls off the old 48,000 spike down to 45,005
+        let _ = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 45_002.0, 45_005.0, 44_000.0, 5.001e8, 11_000),
+            &cfg,
+            &mut rules,
+        );
+
+        // Gradual +2 bps breakout (45,002 -> 45,010 > prev 24h high 45,005) MUST emit StageExtreme!
+        let brk = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 45_010.0, 45_010.0, 44_000.0, 5.002e8, 12_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            brk.iter().any(|e| e.item.kind == AnomalyKind::StageExtreme),
+            "Gradual 1s breakout past rolled-off 24h high must emit StageExtreme"
+        );
+
+        // Re-arming rule with updated created_at_ms must produce a fresh cooldown_key
+        let first_cd_key = brk
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::PriceTargetHit)
+            .unwrap()
+            .alert
+            .cooldown_key
+            .clone();
+        rules[0].enabled = true;
+        rules[0].created_at_ms = 20_000;
+        let brk2 = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 45_012.0, 45_012.0, 44_000.0, 5.003e8, 13_000),
+            &cfg,
+            &mut rules,
+        );
+        let second_cd_key = brk2
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::PriceTargetHit)
+            .unwrap()
+            .alert
+            .cooldown_key
+            .clone();
+        assert_ne!(
+            first_cd_key, second_cd_key,
+            "Re-armed one-shot rule must get a fresh phone cooldown key"
+        );
+    }
+}

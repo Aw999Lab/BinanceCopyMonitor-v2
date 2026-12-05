@@ -1,3 +1,15 @@
+import type { AnomalyKind } from '../../src-tauri/crates/bcm-anomaly/bindings/AnomalyKind';
+import type { AnomalyRuleConfig } from '../../src-tauri/crates/bcm-anomaly/bindings/AnomalyRuleConfig';
+import type { DerivativesOverview } from '../../src-tauri/crates/bcm-anomaly/bindings/DerivativesOverview';
+import type { ElfAnomalyItem } from '../../src-tauri/crates/bcm-anomaly/bindings/ElfAnomalyItem';
+import type { FundingRateRankItem } from '../../src-tauri/crates/bcm-anomaly/bindings/FundingRateRankItem';
+import type { LiquidationClusterBand } from '../../src-tauri/crates/bcm-anomaly/bindings/LiquidationClusterBand';
+import type { LiquidationOrderTick } from '../../src-tauri/crates/bcm-anomaly/bindings/LiquidationOrderTick';
+import type { LongShortRatioPoint } from '../../src-tauri/crates/bcm-anomaly/bindings/LongShortRatioPoint';
+import type { OiSeriesPoint } from '../../src-tauri/crates/bcm-anomaly/bindings/OiSeriesPoint';
+import type { PriceAlertRule } from '../../src-tauri/crates/bcm-anomaly/bindings/PriceAlertRule';
+import type { PriceCondition } from '../../src-tauri/crates/bcm-anomaly/bindings/PriceCondition';
+import type { TakerVolumePoint } from '../../src-tauri/crates/bcm-anomaly/bindings/TakerVolumePoint';
 import type { SecretStatus } from '../../src-tauri/crates/bcm-app/bindings/SecretStatus';
 import type { TestChannelResult } from '../../src-tauri/crates/bcm-app/bindings/TestChannelResult';
 import type { CoinPreferenceItem } from '../../src-tauri/crates/bcm-binance/bindings/CoinPreferenceItem';
@@ -33,22 +45,34 @@ export type {
   AlertCategory,
   AlertEvent,
   AlertSeverity,
+  AnomalyKind,
+  AnomalyRuleConfig,
   AppSettings,
   ChannelKind,
   CoinPreferenceItem,
+  DerivativesOverview,
   DispatchOutcome,
+  ElfAnomalyItem,
   EndpointHealth,
+  FundingRateRankItem,
+  LiquidationClusterBand,
+  LiquidationOrderTick,
   LobbyPage,
   LobbyQuery,
   LobbyTraderCard,
+  LongShortRatioPoint,
+  OiSeriesPoint,
   PortfolioStatus,
   PositionSideLabel,
+  PriceAlertRule,
+  PriceCondition,
   ProxyMode,
   RawOrderFill,
   RawPositionHistory,
   SecretStatus,
   SparklinePoint,
   StoredAlertRecord,
+  TakerVolumePoint,
   TestChannelResult,
   ThemeMode,
   ThreeTierLeverage,
@@ -67,7 +91,8 @@ export type SecretKey =
   | 'pushplus_token'
   | 'wxpusher_app_token'
   | 'wxpusher_uid'
-  | 'miaotixing_id';
+  | 'miaotixing_id'
+  | 'coinglass_api_key';
 
 export interface BcmBridge {
   getSettings(): Promise<AppSettings>;
@@ -92,4 +117,15 @@ export interface BcmBridge {
   upsertWatchedTrader(record: WatchedTraderRecord): Promise<WatchedTraderRecord[]>;
   removeWatchedTrader(portfolioId: string): Promise<WatchedTraderRecord[]>;
   onTraderSnapshotUpdated(cb: (snap: TraderFullSnapshot) => void): Promise<() => void>;
+
+  getDerivativesOverview(symbol: string, period?: string): Promise<DerivativesOverview>;
+  listElfAnomalies(limit: number): Promise<ElfAnomalyItem[]>;
+  getAnomalyRuleConfig(): Promise<AnomalyRuleConfig>;
+  saveAnomalyRuleConfig(config: AnomalyRuleConfig): Promise<AnomalyRuleConfig>;
+  listPriceAlertRules(): Promise<PriceAlertRule[]>;
+  upsertPriceAlertRule(rule: PriceAlertRule): Promise<PriceAlertRule[]>;
+  deletePriceAlertRule(id: string): Promise<PriceAlertRule[]>;
+  onElfAnomalyEvent(cb: (item: ElfAnomalyItem) => void): Promise<() => void>;
+  onLiquidationTick(cb: (tick: LiquidationOrderTick) => void): Promise<() => void>;
+  onDerivativesOverviewUpdated(cb: (ov: DerivativesOverview) => void): Promise<() => void>;
 }
