@@ -435,6 +435,41 @@ impl Storage {
         Ok(())
     }
 
+    pub fn mark_price_alert_rule_triggered(
+        &self,
+        id: &str,
+        disable: bool,
+        triggered_at_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT rule_json FROM price_alert_rules WHERE id = ?1",
+                params![id.trim()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let Some(raw) = existing else {
+            return Ok(false);
+        };
+        let mut parsed: PriceAlertRule =
+            serde_json::from_str(&raw).map_err(|e| StorageError::Json(e.to_string()))?;
+        if disable {
+            parsed.enabled = false;
+        }
+        parsed.triggered_at_ms = Some(triggered_at_ms);
+        let next_json =
+            serde_json::to_string(&parsed).map_err(|e| StorageError::Json(e.to_string()))?;
+        let rows = conn
+            .execute(
+                "UPDATE price_alert_rules SET rule_json = ?1 WHERE id = ?2",
+                params![next_json, id.trim()],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(rows > 0)
+    }
+
     pub fn list_price_alert_rules(&self) -> Result<Vec<PriceAlertRule>, StorageError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
@@ -764,5 +799,15 @@ mod tests {
         assert_eq!(latest3.len(), 3);
         assert_eq!(latest3[0].id, "elf-4");
         assert_eq!(latest3[2].id, "elf-2");
+    }
+
+    #[test]
+    fn test_mark_price_rule_triggered_does_not_resurrect_deleted_rule() {
+        let store = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("in memory");
+        let updated = store
+            .mark_price_alert_rule_triggered("deleted-rule", true, 9_999)
+            .expect("mark deleted");
+        assert!(!updated);
+        assert!(store.list_price_alert_rules().unwrap().is_empty());
     }
 }

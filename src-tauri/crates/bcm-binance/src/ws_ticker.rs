@@ -269,52 +269,95 @@ fn parse_ws_target_host_port(ws_url: &str) -> Option<(String, u16)> {
     }
 }
 
+async fn connect_ws_via_http_proxy(
+    target_url: &str,
+    proxy_host: &str,
+    proxy_port: u16,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    let (dst_host, dst_port) = parse_ws_target_host_port(target_url)
+        .ok_or_else(|| format!("invalid ws target url: {target_url}"))?;
+    let mut tcp = TcpStream::connect((proxy_host, proxy_port))
+        .await
+        .map_err(|e| format!("proxy connect failed: {e}"))?;
+    let connect_req = format!(
+        "CONNECT {dst_host}:{dst_port} HTTP/1.1\r\nHost: {dst_host}:{dst_port}\r\nConnection: keep-alive\r\n\r\n"
+    );
+    tcp.write_all(connect_req.as_bytes())
+        .await
+        .map_err(|e| format!("proxy write failed: {e}"))?;
+
+    let mut resp_buf = [0u8; 1024];
+    let n = tcp
+        .read(&mut resp_buf)
+        .await
+        .map_err(|e| format!("proxy read failed: {e}"))?;
+    let head = String::from_utf8_lossy(&resp_buf[..n]);
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return Err(format!("proxy CONNECT rejected: {head}"));
+    }
+
+    let (ws, _) = tokio_tungstenite::client_async_tls(target_url, tcp)
+        .await
+        .map_err(|e| format!("ws handshake over proxy failed: {e}"))?;
+    Ok(ws)
+}
+
+fn env_http_proxy_host_port() -> Option<(String, u16)> {
+    std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("https_proxy"))
+        .or_else(|_| std::env::var("HTTP_PROXY"))
+        .or_else(|_| std::env::var("http_proxy"))
+        .ok()
+        .and_then(|u| parse_http_proxy_host_port(&u))
+}
+
 async fn connect_ws_with_optional_proxy(
     target_url: &str,
     proxy_mode: &ProxyMode,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
-    let resolved_proxy = match proxy_mode {
-        ProxyMode::DirectFirstAuto => None,
-        ProxyMode::CustomProxy { url } => parse_http_proxy_host_port(url),
-        ProxyMode::SystemProxy => std::env::var("HTTPS_PROXY")
-            .or_else(|_| std::env::var("https_proxy"))
-            .or_else(|_| std::env::var("HTTP_PROXY"))
-            .or_else(|_| std::env::var("http_proxy"))
-            .ok()
-            .and_then(|u| parse_http_proxy_host_port(&u)),
-    };
+    let timeout_dur = Duration::from_secs(5);
 
-    if let Some((proxy_host, proxy_port)) = resolved_proxy {
-        if let Some((dst_host, dst_port)) = parse_ws_target_host_port(target_url) {
-            let mut tcp = TcpStream::connect((proxy_host.as_str(), proxy_port))
+    match proxy_mode {
+        ProxyMode::CustomProxy { url } => {
+            if let Some((ph, pp)) = parse_http_proxy_host_port(url) {
+                return tokio::time::timeout(
+                    timeout_dur,
+                    connect_ws_via_http_proxy(target_url, &ph, pp),
+                )
                 .await
-                .map_err(|e| format!("proxy connect failed: {e}"))?;
-            let connect_req = format!(
-                "CONNECT {dst_host}:{dst_port} HTTP/1.1\r\nHost: {dst_host}:{dst_port}\r\nConnection: keep-alive\r\n\r\n"
-            );
-            tcp.write_all(connect_req.as_bytes())
-                .await
-                .map_err(|e| format!("proxy write failed: {e}"))?;
-
-            let mut resp_buf = [0u8; 1024];
-            let n = tcp
-                .read(&mut resp_buf)
-                .await
-                .map_err(|e| format!("proxy read failed: {e}"))?;
-            let head = String::from_utf8_lossy(&resp_buf[..n]);
-            if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
-                return Err(format!("proxy CONNECT rejected: {head}"));
+                .map_err(|_| "ws proxy connect timed out".to_string())?;
             }
-
-            let (ws, _) = tokio_tungstenite::client_async_tls(target_url, tcp)
+        }
+        ProxyMode::SystemProxy => {
+            if let Some((ph, pp)) = env_http_proxy_host_port() {
+                return tokio::time::timeout(
+                    timeout_dur,
+                    connect_ws_via_http_proxy(target_url, &ph, pp),
+                )
                 .await
-                .map_err(|e| format!("ws handshake over proxy failed: {e}"))?;
-            return Ok(ws);
+                .map_err(|_| "ws system proxy connect timed out".to_string())?;
+            }
+        }
+        ProxyMode::DirectFirstAuto => {
+            let direct = tokio::time::timeout(timeout_dur, tokio_tungstenite::connect_async(target_url)).await;
+            if let Ok(Ok((ws, _))) = direct {
+                return Ok(ws);
+            }
+            if let Some((ph, pp)) = env_http_proxy_host_port() {
+                return tokio::time::timeout(
+                    timeout_dur,
+                    connect_ws_via_http_proxy(target_url, &ph, pp),
+                )
+                .await
+                .map_err(|_| "ws fallback proxy connect timed out".to_string())?;
+            }
+            return Err("direct ws connect failed and no fallback proxy configured".into());
         }
     }
 
-    let (ws, _) = tokio_tungstenite::connect_async(target_url)
+    let (ws, _) = tokio::time::timeout(timeout_dur, tokio_tungstenite::connect_async(target_url))
         .await
+        .map_err(|_| "ws connect timed out".to_string())?
         .map_err(|e| e.to_string())?;
     Ok(ws)
 }

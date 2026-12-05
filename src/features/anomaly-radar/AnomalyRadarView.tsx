@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AnomalyKind,
   AnomalyRuleConfig,
@@ -17,6 +17,8 @@ interface AnomalyRadarProps {
   liveLiqs: LiquidationOrderTick[];
   rules: PriceAlertRule[];
   ruleConfig: AnomalyRuleConfig;
+  voicePhoneEnabled: boolean;
+  onOpenSettingsDrawer: () => void;
   onRefreshRules: (next: PriceAlertRule[]) => void;
   onRefreshConfig: (next: AnomalyRuleConfig) => void;
   onOverviewLoaded?: (ov: DerivativesOverview) => void;
@@ -118,6 +120,8 @@ export function AnomalyRadarView({
   liveLiqs,
   rules,
   ruleConfig,
+  voicePhoneEnabled,
+  onOpenSettingsDrawer,
   onRefreshRules,
   onRefreshConfig,
   onOverviewLoaded,
@@ -131,6 +135,7 @@ export function AnomalyRadarView({
   const [overview, setOverview] = useState<DerivativesOverview | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
 
   // Price rule creator form
   const [ruleSym, setRuleSym] = useState('BTCUSDT');
@@ -149,18 +154,23 @@ export function AnomalyRadarView({
   }, [ruleConfig]);
 
   const fetchOverview = async (sym: string, per: string) => {
+    const mySeq = ++reqSeqRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const ov = await bridge.getDerivativesOverview(sym, per);
+      if (mySeq !== reqSeqRef.current) return;
       setOverview(ov);
       if (sym === 'BTCUSDT') {
         onOverviewLoaded?.(ov);
       }
     } catch (err) {
+      if (mySeq !== reqSeqRef.current) return;
       setLoadError(String(err));
     } finally {
-      setLoading(false);
+      if (mySeq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -168,6 +178,23 @@ export function AnomalyRadarView({
     void fetchOverview(symbol, period);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [symbol, period]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void bridge.onDerivativesOverviewUpdated((ov) => {
+      if (!active) return;
+      if (ov.symbol === symbol && ov.period === period) {
+        setOverview(ov);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [bridge, symbol, period]);
 
   const filteredElf = useMemo(
     () => elfItems.filter((item) => matchesFilter(item.kind, elfFilter)),
@@ -222,7 +249,11 @@ export function AnomalyRadarView({
       onRefreshRules(next);
       setRulePrice('');
       setRuleNote('');
-      setRuleStatusMsg(`已添加 ${cleanSym} 点位预警（满足条件即刻弹窗${rulePhone ? '并拨打语音电话' : ''}）`);
+      setRuleStatusMsg(
+        rulePhone && !voicePhoneEnabled
+          ? `已添加 ${cleanSym} 点位预警（注意：请开启全局语音电话直呼以激活手机响铃）`
+          : `已添加 ${cleanSym} 点位预警（满足条件即刻弹窗${rulePhone ? '并拨打语音电话' : ''}）`,
+      );
     } catch (err) {
       setRuleStatusMsg(`保存失败：${String(err)}`);
     }
@@ -859,6 +890,34 @@ export function AnomalyRadarView({
               自定义价格突破 / 跌破语音电话闹钟
             </div>
 
+            {!voicePhoneEnabled && (
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  background: 'var(--color-DepthSellBg)',
+                  border: '1px solid var(--color-Sell)',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span style={{ color: 'var(--color-PrimaryText)' }}>
+                  全局语音电话直呼当前未开启，规则触发时仅本机弹窗与语音播报，不会呼入手机。
+                </span>
+                <button
+                  type="button"
+                  className="bn-btn-yellow"
+                  style={{ height: 28, padding: '0 10px', fontSize: 12 }}
+                  onClick={onOpenSettingsDrawer}
+                >
+                  去开启电话直呼与配置密钥
+                </button>
+              </div>
+            )}
+
             {ruleStatusMsg && (
               <div
                 style={{
@@ -990,6 +1049,7 @@ export function AnomalyRadarView({
                               ...r,
                               enabled: true,
                               triggered_at_ms: null,
+                              created_at_ms: Date.now(),
                             });
                             onRefreshRules(next);
                           }}
@@ -1035,7 +1095,10 @@ export function AnomalyRadarView({
                     step="0.1"
                     value={cfgDraft.rapid_move_1m_pct}
                     onChange={(e) =>
-                      setCfgDraft({ ...cfgDraft, rapid_move_1m_pct: Number(e.target.value) || 2.2 })
+                      setCfgDraft({
+                        ...cfgDraft,
+                        rapid_move_1m_pct: Math.max(0.1, Number(e.target.value) || 2.2),
+                      })
                     }
                   />
                 </div>
@@ -1048,7 +1111,10 @@ export function AnomalyRadarView({
                     step="0.2"
                     value={cfgDraft.rapid_move_5m_pct}
                     onChange={(e) =>
-                      setCfgDraft({ ...cfgDraft, rapid_move_5m_pct: Number(e.target.value) || 4.0 })
+                      setCfgDraft({
+                        ...cfgDraft,
+                        rapid_move_5m_pct: Math.max(0.2, Number(e.target.value) || 4.0),
+                      })
                     }
                   />
                 </div>
@@ -1062,7 +1128,10 @@ export function AnomalyRadarView({
                     step="50000"
                     value={cfgDraft.whale_trade_usdt}
                     onChange={(e) =>
-                      setCfgDraft({ ...cfgDraft, whale_trade_usdt: Number(e.target.value) || 500000 })
+                      setCfgDraft({
+                        ...cfgDraft,
+                        whale_trade_usdt: Math.max(1000, Number(e.target.value) || 500000),
+                      })
                     }
                   />
                 </div>
@@ -1075,7 +1144,10 @@ export function AnomalyRadarView({
                     step="50000"
                     value={cfgDraft.cascade_liq_60s_usdt}
                     onChange={(e) =>
-                      setCfgDraft({ ...cfgDraft, cascade_liq_60s_usdt: Number(e.target.value) || 500000 })
+                      setCfgDraft({
+                        ...cfgDraft,
+                        cascade_liq_60s_usdt: Math.max(1000, Number(e.target.value) || 500000),
+                      })
                     }
                   />
                 </div>
@@ -1089,7 +1161,10 @@ export function AnomalyRadarView({
                     step="0.02"
                     value={cfgDraft.extreme_funding_pct}
                     onChange={(e) =>
-                      setCfgDraft({ ...cfgDraft, extreme_funding_pct: Number(e.target.value) || 0.1 })
+                      setCfgDraft({
+                        ...cfgDraft,
+                        extreme_funding_pct: Math.max(0.01, Number(e.target.value) || 0.1),
+                      })
                     }
                   />
                 </div>
@@ -1102,7 +1177,10 @@ export function AnomalyRadarView({
                     step="0.5"
                     value={cfgDraft.oi_surge_5m_pct}
                     onChange={(e) =>
-                      setCfgDraft({ ...cfgDraft, oi_surge_5m_pct: Number(e.target.value) || 3.0 })
+                      setCfgDraft({
+                        ...cfgDraft,
+                        oi_surge_5m_pct: Math.max(0.2, Number(e.target.value) || 3.0),
+                      })
                     }
                   />
                 </div>
@@ -1116,7 +1194,10 @@ export function AnomalyRadarView({
                     step="0.5"
                     value={cfgDraft.volume_surge_mult}
                     onChange={(e) =>
-                      setCfgDraft({ ...cfgDraft, volume_surge_mult: Number(e.target.value) || 3.5 })
+                      setCfgDraft({
+                        ...cfgDraft,
+                        volume_surge_mult: Math.max(1.2, Number(e.target.value) || 3.5),
+                      })
                     }
                   />
                 </div>

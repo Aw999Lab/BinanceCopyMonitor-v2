@@ -643,4 +643,84 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(screen.getByRole('button', { name: '保存短线精灵阈值配置' }));
     expect(bridge.saveAnomalyRuleConfig).toHaveBeenCalled();
   });
+
+  it('warns when voice_phone_enabled is false in 电话预警 tab and refreshes rules live on PriceTargetHit', async () => {
+    const user = userEvent.setup();
+    const hooks: { emitElf?: (item: Awaited<ReturnType<BcmBridge['listElfAnomalies']>>[number]) => void } = {};
+    const bridge = createMockBridge({
+      getSettings: vi.fn().mockResolvedValue({
+        theme: 'Dark',
+        proxy_mode: { kind: 'direct_first_auto' },
+        phone_cooldown_secs: 300,
+        tts_enabled: true,
+        popup_enabled: true,
+        feishu_enabled: false,
+        wechat_pushplus_enabled: true,
+        wxpusher_enabled: false,
+        voice_phone_provider: 'PushPlusVoice',
+        voice_phone_enabled: false,
+      }),
+      listPriceAlertRules: vi
+        .fn()
+        .mockResolvedValueOnce([
+          {
+            id: 'r-live-1',
+            symbol: 'BTCUSDT',
+            condition: 'CrossAbove',
+            target_price: 98000,
+            note: '',
+            phone_call_enabled: true,
+            one_shot: true,
+            enabled: true,
+            triggered_at_ms: null,
+            created_at_ms: 1000,
+          },
+        ])
+        .mockResolvedValue([
+          {
+            id: 'r-live-1',
+            symbol: 'BTCUSDT',
+            condition: 'CrossAbove',
+            target_price: 98000,
+            note: '',
+            phone_call_enabled: true,
+            one_shot: true,
+            enabled: false,
+            triggered_at_ms: 2000,
+            created_at_ms: 1000,
+          },
+        ]),
+      onElfAnomalyEvent: vi.fn().mockImplementation((cb) => {
+        hooks.emitElf = cb;
+        return Promise.resolve(() => {});
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '数据与异动' }));
+    await user.click(await screen.findByRole('button', { name: /电话预警与异动阈值/ }));
+
+    // Must warn user that global voice_phone_enabled is currently OFF
+    expect(await screen.findByText(/全局语音电话直呼当前未开启/)).toBeInTheDocument();
+    expect(screen.getByText('监控中')).toBeInTheDocument();
+
+    // Emitting PriceTargetHit refreshes rules list -> row shows 已触发关闭 + 重开 button!
+    await act(async () => {
+      hooks.emitElf?.({
+        id: 'elf-hit-1',
+        kind: 'PriceTargetHit',
+        symbol: 'BTCUSDT',
+        is_bullish: true,
+        headline: '[点位预警] BTCUSDT 向上突破 98000',
+        detail: '当前成交价 98010',
+        price: 98010,
+        delta_pct: null,
+        notional_usdt: null,
+        phone_triggered: false,
+        timestamp_ms: 2000,
+      });
+    });
+    expect(await screen.findByText('已触发关闭')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重开' })).toBeInTheDocument();
+  });
 });

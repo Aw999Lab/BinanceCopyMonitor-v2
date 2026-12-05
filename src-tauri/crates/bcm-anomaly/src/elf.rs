@@ -123,7 +123,7 @@ struct SymbolWindow {
     prev_high: f64,
     prev_low: f64,
     prev_quote_vol: Option<f64>,
-    minute_vols: VecDeque<(i64, f64)>,
+    minute_vols: VecDeque<(i64, f64, bool)>,
 }
 
 #[derive(Default)]
@@ -261,7 +261,7 @@ impl ShortTermElfEngine {
                 continue;
             }
 
-            let rule_cd_key = format!("prule:{}", rule.id);
+            let rule_cd_key = format!("prule:{}:{}", rule.id, rule.created_at_ms);
             if !rule.one_shot && !self.try_claim_cooldown(&rule_cd_key, ts, cd_ms) {
                 continue;
             }
@@ -327,10 +327,18 @@ impl ShortTermElfEngine {
                 max_5m = max_5m.max(s_p);
             }
 
-            // Clamp negative 24h rolling quote_volume deltas to 0.0 (Review Focus #2)
+            // Clamp negative 24h rolling quote_volume deltas to 0.0 & taint partial/roll-off buckets
+            let is_initial_tick = win.prev_quote_vol.is_none();
+            let mut rolloff_tainted = false;
             let qv_delta = match win.prev_quote_vol {
                 Some(prev_qv) if tick.quote_volume.is_finite() => {
-                    (tick.quote_volume - prev_qv).max(0.0)
+                    let raw_diff = tick.quote_volume - prev_qv;
+                    if raw_diff < -1e-6 {
+                        rolloff_tainted = true;
+                        0.0
+                    } else {
+                        raw_diff.max(0.0)
+                    }
                 }
                 _ => 0.0,
             };
@@ -338,27 +346,38 @@ impl ShortTermElfEngine {
 
             let min_bucket = ts.div_euclid(60_000);
             match win.minute_vols.back_mut() {
-                Some((b, vol)) if *b == min_bucket => {
+                Some((b, vol, tainted)) if *b == min_bucket => {
                     *vol += qv_delta;
+                    if rolloff_tainted || is_initial_tick {
+                        *tainted = true;
+                    }
                 }
                 _ => {
-                    win.minute_vols.push_back((min_bucket, qv_delta));
-                    while win.minute_vols.len() > 6 {
+                    win.minute_vols.push_back((
+                        min_bucket,
+                        qv_delta,
+                        is_initial_tick || rolloff_tainted,
+                    ));
+                    while win.minute_vols.len() > 8 {
                         win.minute_vols.pop_front();
                     }
                 }
             }
 
-            let cur_min_vol = win.minute_vols.back().map(|x| x.1).unwrap_or(0.0);
+            let (cur_min_vol, cur_tainted) = win
+                .minute_vols
+                .back()
+                .map(|x| (x.1, x.2))
+                .unwrap_or((0.0, true));
             let prior_pos: Vec<f64> = win
                 .minute_vols
                 .iter()
                 .rev()
                 .skip(1)
+                .filter(|&&(_, v, tainted)| !tainted && v > 0.0)
                 .map(|x| x.1)
-                .filter(|&v| v > 0.0)
                 .collect();
-            let vol_surge_ratio = if prior_pos.len() >= 3 {
+            let vol_surge_ratio = if !cur_tainted && prior_pos.len() >= 3 {
                 let avg = prior_pos.iter().sum::<f64>() / (prior_pos.len() as f64);
                 if avg > 1e-6 && cur_min_vol >= 500_000.0 {
                     Some(cur_min_vol / avg)
@@ -375,12 +394,12 @@ impl ShortTermElfEngine {
 
             win.samples.push_back((ts, price));
             win.prev_price = Some(price);
-            win.prev_high = win.prev_high.max(tick.high_price);
-            win.prev_low = if win.prev_low > 0.0 {
-                win.prev_low.min(tick.low_price)
-            } else {
-                tick.low_price
-            };
+            if tick.high_price > 0.0 {
+                win.prev_high = tick.high_price;
+            }
+            if tick.low_price > 0.0 {
+                win.prev_low = tick.low_price;
+            }
 
             (
                 pp,
@@ -504,8 +523,8 @@ impl ShortTermElfEngine {
             }
         }
 
-        // 4) StageExtreme (24h High / 24h Low breakout)
-        if prev_high > 0.0 && price > prev_high * 1.0005 {
+        // 4) StageExtreme (rolling 24h High / 24h Low breakout without sticky all-time ratchet)
+        if prev_high > 0.0 && prev_p <= prev_high && price > prev_high {
             let key = format!("elf:{sym}:stage_high");
             if self.try_claim_cooldown(&key, ts, cd_ms) {
                 out.push(self.build_emission(
@@ -523,7 +542,7 @@ impl ShortTermElfEngine {
                     None,
                 ));
             }
-        } else if prev_low > 0.0 && price < prev_low * 0.9995 {
+        } else if prev_low > 0.0 && prev_p >= prev_low && price < prev_low {
             let key = format!("elf:{sym}:stage_low");
             if self.try_claim_cooldown(&key, ts, cd_ms) {
                 out.push(self.build_emission(
@@ -1002,5 +1021,75 @@ mod tests {
             &mut rules,
         );
         assert!(!e2.iter().any(|x| x.item.kind == AnomalyKind::PriceTargetHit));
+    }
+
+    #[test]
+    fn test_stage_extreme_gradual_breakout_and_24h_rolloff_plus_tainted_volume_bucket_and_rearm_key() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![PriceAlertRule {
+            id: "r-rearm".into(),
+            symbol: "BTCUSDT".into(),
+            condition: PriceCondition::CrossAbove,
+            target_price: 45_005.0,
+            note: "rearm".into(),
+            phone_call_enabled: true,
+            one_shot: true,
+            enabled: true,
+            triggered_at_ms: None,
+            created_at_ms: 1_000,
+        }];
+
+        // Seed at 45,000 with 24h high 48,000
+        let _ = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 45_000.0, 48_000.0, 44_000.0, 5e8, 10_000),
+            &cfg,
+            &mut rules,
+        );
+
+        // 24h window rolls off the old 48,000 spike down to 45,005
+        let _ = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 45_002.0, 45_005.0, 44_000.0, 5.001e8, 11_000),
+            &cfg,
+            &mut rules,
+        );
+
+        // Gradual +2 bps breakout (45,002 -> 45,010 > prev 24h high 45,005) MUST emit StageExtreme!
+        let brk = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 45_010.0, 45_010.0, 44_000.0, 5.002e8, 12_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            brk.iter().any(|e| e.item.kind == AnomalyKind::StageExtreme),
+            "Gradual 1s breakout past rolled-off 24h high must emit StageExtreme"
+        );
+
+        // Re-arming rule with updated created_at_ms must produce a fresh cooldown_key
+        let first_cd_key = brk
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::PriceTargetHit)
+            .unwrap()
+            .alert
+            .cooldown_key
+            .clone();
+        rules[0].enabled = true;
+        rules[0].created_at_ms = 20_000;
+        let brk2 = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 45_012.0, 45_012.0, 44_000.0, 5.003e8, 13_000),
+            &cfg,
+            &mut rules,
+        );
+        let second_cd_key = brk2
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::PriceTargetHit)
+            .unwrap()
+            .alert
+            .cooldown_key
+            .clone();
+        assert_ne!(
+            first_cd_key, second_cd_key,
+            "Re-armed one-shot rule must get a fresh phone cooldown key"
+        );
     }
 }

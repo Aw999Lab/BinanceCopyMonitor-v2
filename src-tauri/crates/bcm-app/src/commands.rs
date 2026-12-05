@@ -162,7 +162,11 @@ impl AppCoreState {
 
     pub async fn derivatives_client(&self) -> DerivativesClient {
         let pool = self.endpoint_pool.read().await.clone();
-        DerivativesClient::new(pool)
+        let proxy = self
+            .get_settings_sync()
+            .map(|s| s.proxy_mode)
+            .unwrap_or_default();
+        DerivativesClient::with_proxy(pool, &proxy)
     }
 
     pub async fn snapshot_mark_prices(&self) -> HashMap<String, f64> {
@@ -203,7 +207,7 @@ impl AppCoreState {
         let min_whale_usdt = self
             .storage
             .get_anomaly_config()
-            .map(|c| (c.whale_trade_usdt * 0.5).clamp(25_000.0, 250_000.0))
+            .map(|c| (c.whale_trade_usdt * 0.5).clamp(1_000.0, 250_000.0))
             .unwrap_or(150_000.0);
         std::mem::drop(spawn_anomaly_ws_stream(
             anomaly_urls,
@@ -678,18 +682,36 @@ pub async fn get_anomaly_rule_config(
         .map_err(|e| e.to_string())
 }
 
+pub fn validate_anomaly_rule_config(config: &AnomalyRuleConfig) -> Result<(), String> {
+    let valid_floats = config.rapid_move_1m_pct.is_finite()
+        && config.rapid_move_1m_pct >= 0.1
+        && config.rapid_move_5m_pct.is_finite()
+        && config.rapid_move_5m_pct >= 0.2
+        && config.volume_surge_mult.is_finite()
+        && config.volume_surge_mult >= 1.2
+        && config.whale_trade_usdt.is_finite()
+        && config.whale_trade_usdt >= 1_000.0
+        && config.single_liq_usdt.is_finite()
+        && config.single_liq_usdt >= 1_000.0
+        && config.cascade_liq_60s_usdt.is_finite()
+        && config.cascade_liq_60s_usdt >= 1_000.0
+        && config.extreme_funding_pct.is_finite()
+        && config.extreme_funding_pct >= 0.01
+        && config.oi_surge_5m_pct.is_finite()
+        && config.oi_surge_5m_pct >= 0.2
+        && config.symbol_cooldown_secs >= 30;
+    if !valid_floats {
+        return Err("异动阈值必须为合法正数，且冷却秒数不得小于 30 秒".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn save_anomaly_rule_config(
     config: AnomalyRuleConfig,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<AnomalyRuleConfig, String> {
-    if !config.rapid_move_1m_pct.is_finite()
-        || config.rapid_move_1m_pct <= 0.1
-        || !config.whale_trade_usdt.is_finite()
-        || config.whale_trade_usdt <= 1_000.0
-    {
-        return Err("异动阈值必须为合法正数".into());
-    }
+    validate_anomaly_rule_config(&config)?;
     let prev_whale = state
         .storage
         .get_anomaly_config()
@@ -880,5 +902,20 @@ mod tests {
             all_health.iter().any(|h| h.base_url == "https://www.binance.info"),
             "Combined endpoint health must include bapi_pool mirrors"
         );
+    }
+
+    #[test]
+    fn test_validate_anomaly_rule_config_rejects_negative_or_short_cooldown() {
+        let bad = AnomalyRuleConfig {
+            rapid_move_5m_pct: -1.0,
+            ..Default::default()
+        };
+        assert!(validate_anomaly_rule_config(&bad).is_err());
+
+        let bad_cd = AnomalyRuleConfig {
+            symbol_cooldown_secs: 5,
+            ..Default::default()
+        };
+        assert!(validate_anomaly_rule_config(&bad_cd).is_err());
     }
 }

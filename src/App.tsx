@@ -285,6 +285,11 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     void bridge.onElfAnomalyEvent((item) => {
       if (!mounted) return;
       setElfAnomalies((prev) => [item, ...prev.filter((p) => p.id !== item.id)].slice(0, 120));
+      if (item.kind === 'PriceTargetHit') {
+        void bridge.listPriceAlertRules().then((nextRules) => {
+          if (mounted) setPriceRules(nextRules);
+        });
+      }
     }).then((fn) => {
       unlistenElf = fn;
     });
@@ -1094,6 +1099,8 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           liveLiqs={liveLiqs}
           rules={priceRules}
           ruleConfig={anomalyConfig}
+          voicePhoneEnabled={settings.voice_phone_enabled}
+          onOpenSettingsDrawer={() => setDrawerOpen(true)}
           onRefreshRules={setPriceRules}
           onRefreshConfig={setAnomalyConfig}
           onOverviewLoaded={setBtcDerivatives}
