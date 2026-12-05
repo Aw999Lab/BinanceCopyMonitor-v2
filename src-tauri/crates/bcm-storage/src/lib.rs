@@ -2,7 +2,7 @@ pub mod dpapi;
 
 pub use dpapi::DpapiCipher;
 
-use bcm_core::{AlertEvent, AppSettings};
+use bcm_core::{AlertEvent, AppSettings, WatchTier};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -33,6 +33,19 @@ pub trait SecretCipher: Send + Sync {
 pub struct StoredAlertRecord {
     pub event: AlertEvent,
     pub delivered_channels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct WatchedTraderRecord {
+    pub portfolio_id: String,
+    pub nickname: String,
+    pub avatar_url: Option<String>,
+    pub tier: WatchTier,
+    pub alerts_enabled: bool,
+    pub phone_call_enabled: bool,
+    #[ts(type = "number")]
+    pub added_at_ms: i64,
 }
 
 pub struct Storage {
@@ -89,6 +102,22 @@ impl Storage {
 
             CREATE INDEX IF NOT EXISTS idx_alert_logs_timestamp_desc
                 ON alert_logs (timestamp_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS watched_traders (
+                portfolio_id TEXT PRIMARY KEY,
+                nickname TEXT NOT NULL,
+                avatar_url TEXT,
+                tier TEXT NOT NULL,
+                alerts_enabled INTEGER NOT NULL,
+                phone_call_enabled INTEGER NOT NULL,
+                added_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS trader_snapshots (
+                portfolio_id TEXT PRIMARY KEY,
+                snapshot_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
             ",
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -226,6 +255,119 @@ impl Storage {
             });
         }
         Ok(out)
+    }
+
+    pub fn upsert_watched_trader(&self, rec: &WatchedTraderRecord) -> Result<(), StorageError> {
+        let tier_json =
+            serde_json::to_string(&rec.tier).map_err(|e| StorageError::Json(e.to_string()))?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO watched_traders (
+                portfolio_id, nickname, avatar_url, tier, alerts_enabled, phone_call_enabled, added_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(portfolio_id) DO UPDATE SET
+                nickname = excluded.nickname,
+                avatar_url = excluded.avatar_url,
+                tier = excluded.tier,
+                alerts_enabled = excluded.alerts_enabled,
+                phone_call_enabled = excluded.phone_call_enabled",
+            params![
+                rec.portfolio_id.trim(),
+                rec.nickname.trim(),
+                rec.avatar_url.as_deref(),
+                tier_json,
+                i32::from(rec.alerts_enabled),
+                i32::from(rec.phone_call_enabled),
+                rec.added_at_ms,
+            ],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn remove_watched_trader(&self, portfolio_id: &str) -> Result<(), StorageError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM watched_traders WHERE portfolio_id = ?1",
+            params![portfolio_id.trim()],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_watched_traders(&self) -> Result<Vec<WatchedTraderRecord>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT portfolio_id, nickname, avatar_url, tier, alerts_enabled, phone_call_enabled, added_at_ms
+                 FROM watched_traders
+                 ORDER BY added_at_ms ASC",
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let tier_raw: String = row.get(3)?;
+                let tier: WatchTier = serde_json::from_str(&tier_raw).unwrap_or_default();
+                let alerts_int: i32 = row.get(4)?;
+                let phone_int: i32 = row.get(5)?;
+                Ok(WatchedTraderRecord {
+                    portfolio_id: row.get(0)?,
+                    nickname: row.get(1)?,
+                    avatar_url: row.get(2)?,
+                    tier,
+                    alerts_enabled: alerts_int != 0,
+                    phone_call_enabled: phone_int != 0,
+                    added_at_ms: row.get(6)?,
+                })
+            })
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r.map_err(|e| StorageError::Sqlite(e.to_string()))?);
+        }
+        list.sort_by_key(|r| match r.tier {
+            WatchTier::VipSubSecond => (0u8, r.added_at_ms),
+            WatchTier::StandardSilent => (1u8, r.added_at_ms),
+        });
+        Ok(list)
+    }
+
+    pub fn save_trader_snapshot_json(
+        &self,
+        portfolio_id: &str,
+        snapshot_json: &str,
+    ) -> Result<(), StorageError> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO trader_snapshots (portfolio_id, snapshot_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(portfolio_id) DO UPDATE SET
+                snapshot_json = excluded.snapshot_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![portfolio_id.trim(), snapshot_json, now_ms],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_trader_snapshot_json(
+        &self,
+        portfolio_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT snapshot_json FROM trader_snapshots WHERE portfolio_id = ?1",
+            params![portfolio_id.trim()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| StorageError::Sqlite(e.to_string()))
     }
 }
 
@@ -373,5 +515,55 @@ mod tests {
                 "VoicePhonePushPlus".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn test_watched_traders_crud_and_snapshot_cache_roundtrip() {
+        use bcm_core::WatchTier;
+
+        let store = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("in memory");
+
+        let t1 = WatchedTraderRecord {
+            portfolio_id: "5108371059752839168".into(),
+            nickname: "鎏渊".into(),
+            avatar_url: Some("https://img.example/liuyuan.jpg".into()),
+            tier: WatchTier::VipSubSecond,
+            alerts_enabled: true,
+            phone_call_enabled: true,
+            added_at_ms: 1000,
+        };
+        let t2 = WatchedTraderRecord {
+            portfolio_id: "5075281354358777856".into(),
+            nickname: "熬鹰资本".into(),
+            avatar_url: None,
+            tier: WatchTier::StandardSilent,
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            added_at_ms: 2000,
+        };
+
+        store.upsert_watched_trader(&t1).expect("upsert t1");
+        store.upsert_watched_trader(&t2).expect("upsert t2");
+
+        // VIP traders sort ahead of StandardSilent
+        let all = store.list_watched_traders().expect("list watched");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].portfolio_id, "5108371059752839168");
+        assert_eq!(all[0].tier, WatchTier::VipSubSecond);
+
+        store
+            .save_trader_snapshot_json("5108371059752839168", r#"{"portfolio_id":"5108371059752839168"}"#)
+            .expect("save snap");
+        assert_eq!(
+            store
+                .load_trader_snapshot_json("5108371059752839168")
+                .expect("load snap"),
+            Some(r#"{"portfolio_id":"5108371059752839168"}"#.to_string())
+        );
+
+        store
+            .remove_watched_trader("5108371059752839168")
+            .expect("remove t1");
+        assert_eq!(store.list_watched_traders().expect("list after remove").len(), 1);
     }
 }
