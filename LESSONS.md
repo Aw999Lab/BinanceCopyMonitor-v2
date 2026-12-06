@@ -69,6 +69,13 @@ Read this file before changing code. Format each entry as **Rule → Why → Evi
 - **Evidence**: `122f0da` (`scripts/smoke-launch.ps1` + `.github/workflows/release.yml`) → `Issue #25` (`v0.4.2` second-launch WebView2 panic) → `55b83aa` (full rework of `scripts/smoke-launch.ps1` with `-CheckSecondInstance`).
 - **Seen**: `1×` (2026-12-06)
 
+### 9. Never leak local paths, usernames, hostnames, or PIDs into GitHub Issues, PRs, or automated dogfood reports
+
+- **Rule**: Every automated GitHub reporter (`scripts/dogfood/file-issues.mjs` via `scripts/dogfood/lib/redact.mjs`) must scrub `os.homedir()`, local user paths, OS usernames, and hostnames before posting; `scripts/check.ps1` enforces this with a unit test and a tracked-file `git grep` privacy gate.
+- **Why**: Crash stack traces, dogfood `exePath`/`screenshot` paths, and pasted local diagnostics contain the maintainer's OS username (`<HOME>\...`), and GitHub preserves Issue edit history publicly once posted.
+- **Evidence**: User privacy audit caught local username paths in Issues `#15`, `#26`, `#27`, `#30` and comment on `#27`; all four were deleted and replaced with scrubbed issue reporting (`2026-12-06`).
+- **Seen**: `1×` (2026-12-06)
+
 ---
 
 ## Done Right (Patterns to Keep)

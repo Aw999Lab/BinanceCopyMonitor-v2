@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { redact } from './lib/redact.mjs';
 
 const REPO = 'Aw999Lab/BinanceCopyMonitor-v2';
 
@@ -35,7 +36,7 @@ export function normalizeError(err) {
   const panicLine = lines.find((l) => /panicked at/i.test(l));
   const smokeLine = lines.find((l) => /LAUNCH SMOKE FAILED:/i.test(l));
   const picked = panicLine || smokeLine || lines[0] || 'unknown error';
-  return picked
+  return redact(picked)
     .replace(/^.*LAUNCH SMOKE FAILED:\s*/i, '')
     .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, '<ts>')
     .replace(/\bPID=\d+\b/gi, 'PID=<n>')
@@ -133,7 +134,7 @@ for (const fail of failures) {
 
   const consoleSnippet = (fail.consoleErrors || [])
     .slice(0, 8)
-    .map((c) => `- [${c.at}] ${c.text}`)
+    .map((c) => `- [${c.at}] ${redact(c.text)}`)
     .join('\n');
 
   if (existing) {
@@ -150,23 +151,23 @@ for (const fail of failures) {
       String(c.body || '').includes('再次出现'),
     ).length;
     const count = prevRecurrence + 2;
-    const commentBody = [
+    const commentBody = redact([
       `### 持续试用复现：再次出现 ${count}×`,
       ``,
       `- **Signature**: \`dogfood-sig:${sig}\``,
-      `- **Run ID**: \`${report.runId}\``,
-      `- **Version**: \`${version}\``,
-      `- **Scenario**: \`${fail.name}\``,
-      fail.screenshot ? `- **Screenshot**: \`${fail.screenshot}\`` : null,
+      `- **Run ID**: \`${redact(report.runId)}\``,
+      `- **Version**: \`${redact(version)}\``,
+      `- **Scenario**: \`${redact(fail.name)}\``,
+      fail.screenshot ? `- **Screenshot**: \`${redact(fail.screenshot)}\`` : null,
       ``,
       `#### 错误摘要`,
       '```text',
-      stripAnsi(fail.error).slice(0, 2000),
+      redact(stripAnsi(fail.error)).slice(0, 2000),
       '```',
       consoleSnippet ? `\n#### Console Errors\n${consoleSnippet}` : null,
     ]
       .filter(Boolean)
-      .join('\n');
+      .join('\n'));
 
     if (dryRun) {
       actions.push({ action: 'would-comment', issueNumber: existing.number, sig, count });
@@ -180,33 +181,33 @@ for (const fail of failures) {
     }
   } else {
     const shortTitleErr = norm.slice(0, 64);
-    const title = `[Dogfood] ${fail.name} 失败 (${version}): ${shortTitleErr}`;
+    const title = redact(`[Dogfood] ${fail.name} 失败 (${version}): ${shortTitleErr}`);
     const labels = fail.name === 'launch-smoke'
       ? 'agent-found,dogfood,bug,P0'
       : 'agent-found,dogfood,bug';
-    const body = [
+    const body = redact([
       `<!-- dogfood-sig:${sig} -->`,
       `### 持续试用自动发现异常`,
       ``,
       `- **Signature**: \`dogfood-sig:${sig}\``,
-      `- **Run ID**: \`${report.runId}\``,
-      `- **Version**: \`${version}\``,
-      `- **Scenario**: \`${fail.name}\``,
-      fail.screenshot ? `- **Screenshot**: \`${fail.screenshot}\`` : null,
+      `- **Run ID**: \`${redact(report.runId)}\``,
+      `- **Version**: \`${redact(version)}\``,
+      `- **Scenario**: \`${redact(fail.name)}\``,
+      fail.screenshot ? `- **Screenshot**: \`${redact(fail.screenshot)}\`` : null,
       ``,
       `#### 失败详情`,
       '```text',
-      stripAnsi(fail.error).slice(0, 2500),
+      redact(stripAnsi(fail.error)).slice(0, 2500),
       '```',
       consoleSnippet ? `\n#### Console Errors\n${consoleSnippet}` : null,
       ``,
       `#### 复现命令`,
       '```powershell',
-      `pwsh -NoProfile -File scripts/dogfood/run.ps1 -Tag ${version} -SkipInstall -SkipFileIssues`,
+      `pwsh -NoProfile -File scripts/dogfood/run.ps1 -Tag ${redact(version)} -SkipInstall -SkipFileIssues`,
       '```',
     ]
       .filter(Boolean)
-      .join('\n');
+      .join('\n'));
 
     if (dryRun) {
       actions.push({ action: 'would-create', title, sig, labels });
