@@ -830,7 +830,7 @@ export function FuturesWorkspaceView({
         <div className="f-panel">
           {/* 60px Symbol Header */}
           <div className="sym-header num">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div className="sym-header-pair">
               <select
                 aria-label="切换合约交易对"
                 className="ct-select"
@@ -856,27 +856,18 @@ export function FuturesWorkspaceView({
                 ) && <option value="__CUSTOM__">{activeSymbol}</option>}
               </select>
               <span className="micro-badge">永续</span>
-              <form onSubmit={handleSymbolSubmit} style={{ display: 'inline-flex', gap: 4 }}>
+              <form onSubmit={handleSymbolSubmit} className="sym-header-search-form">
                 <input
                   aria-label="输入合约代码"
                   placeholder="搜合约 如 SUIUSDT"
+                  className="sym-header-search-input"
                   value={customSymInput}
                   onChange={(e) => setCustomSymInput(e.target.value)}
-                  style={{
-                    width: 112,
-                    height: 26,
-                    background: 'var(--color-Input)',
-                    border: '1px solid var(--color-Line)',
-                    borderRadius: 4,
-                    color: 'var(--color-PrimaryText)',
-                    padding: '0 6px',
-                    fontSize: 11,
-                  }}
                 />
               </form>
             </div>
 
-            <div>
+            <div className="sym-header-price">
               <div
                 style={{
                   fontSize: 20,
@@ -909,65 +900,67 @@ export function FuturesWorkspaceView({
               </div>
             </div>
 
-            <div className="sym-stat">
-              <span className="sym-stat-k">标记价格</span>
-              <span className="sym-stat-v">
-                {derivatives
-                  ? formatByPrecision(derivatives.mark_price, symbolSpec.price_precision)
-                  : refPrice > 0
-                    ? formatByPrecision(refPrice, symbolSpec.price_precision)
+            <div className="sym-header-stats">
+              <div className="sym-stat">
+                <span className="sym-stat-k">标记价格</span>
+                <span className="sym-stat-v">
+                  {derivatives
+                    ? formatByPrecision(derivatives.mark_price, symbolSpec.price_precision)
+                    : refPrice > 0
+                      ? formatByPrecision(refPrice, symbolSpec.price_precision)
+                      : '--'}
+                </span>
+              </div>
+
+              <div className="sym-stat">
+                <span className="sym-stat-k dashed-lbl">资金费率</span>
+                <span
+                  className="sym-stat-v"
+                  style={{
+                    color: derivatives
+                      ? derivatives.funding_rate_pct >= 0
+                        ? 'var(--color-EmphasizeText)'
+                        : 'var(--color-Buy)'
+                      : 'var(--color-PrimaryText)',
+                  }}
+                >
+                  {derivatives
+                    ? `${derivatives.funding_rate_pct >= 0 ? '+' : ''}${derivatives.funding_rate_pct.toFixed(4)}%`
                     : '--'}
-              </span>
-            </div>
+                </span>
+              </div>
 
-            <div className="sym-stat">
-              <span className="sym-stat-k dashed-lbl">资金费率</span>
-              <span
-                className="sym-stat-v"
-                style={{
-                  color: derivatives
-                    ? derivatives.funding_rate_pct >= 0
-                      ? 'var(--color-EmphasizeText)'
-                      : 'var(--color-Buy)'
-                    : 'var(--color-PrimaryText)',
-                }}
-              >
-                {derivatives
-                  ? `${derivatives.funding_rate_pct >= 0 ? '+' : ''}${derivatives.funding_rate_pct.toFixed(4)}%`
-                  : '--'}
-              </span>
-            </div>
+              <div className="sym-stat">
+                <span className="sym-stat-k">24h最高价</span>
+                <span className="sym-stat-v">
+                  {activeTick
+                    ? formatByPrecision(activeTick.high_price, symbolSpec.price_precision)
+                    : '--'}
+                </span>
+              </div>
 
-            <div className="sym-stat">
-              <span className="sym-stat-k">24h最高价</span>
-              <span className="sym-stat-v">
-                {activeTick
-                  ? formatByPrecision(activeTick.high_price, symbolSpec.price_precision)
-                  : '--'}
-              </span>
-            </div>
+              <div className="sym-stat">
+                <span className="sym-stat-k">24h最低价</span>
+                <span className="sym-stat-v">
+                  {activeTick
+                    ? formatByPrecision(activeTick.low_price, symbolSpec.price_precision)
+                    : '--'}
+                </span>
+              </div>
 
-            <div className="sym-stat">
-              <span className="sym-stat-k">24h最低价</span>
-              <span className="sym-stat-v">
-                {activeTick
-                  ? formatByPrecision(activeTick.low_price, symbolSpec.price_precision)
-                  : '--'}
-              </span>
-            </div>
+              <div className="sym-stat">
+                <span className="sym-stat-k dashed-lbl">持仓量(USDT)</span>
+                <span className="sym-stat-v">
+                  {derivatives ? `$${formatCompactUsd(derivatives.current_oi_usdt)}` : '--'}
+                </span>
+              </div>
 
-            <div className="sym-stat">
-              <span className="sym-stat-k dashed-lbl">持仓量(USDT)</span>
-              <span className="sym-stat-v">
-                {derivatives ? `$${formatCompactUsd(derivatives.current_oi_usdt)}` : '--'}
-              </span>
-            </div>
-
-            <div className="sym-stat">
-              <span className="sym-stat-k dashed-lbl">语音电话防骚扰锁</span>
-              <span className="sym-stat-v" style={{ color: 'var(--color-PrimaryYellow)' }}>
-                {settings.phone_cooldown_secs}s 冷却
-              </span>
+              <div className="sym-stat">
+                <span className="sym-stat-k dashed-lbl">语音电话防骚扰锁</span>
+                <span className="sym-stat-v" style={{ color: 'var(--color-PrimaryYellow)' }}>
+                  {settings.phone_cooldown_secs}s 冷却
+                </span>
+              </div>
             </div>
           </div>
 

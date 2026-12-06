@@ -1463,4 +1463,43 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(bridge.checkAppUpdate).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: '更新 v0.4.6' })).not.toBeInTheDocument();
   });
+
+  it('structures mobile futures sym-header with non-wrapped pair row, unclipped price nth-child(2), and stats strip (#63)', async () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(max-width: 767px)',
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    try {
+      const bridge = createMockBridge();
+      render(<App bridge={bridge} />);
+
+      expect((await screen.findAllByText('96,420.5')).length).toBeGreaterThan(0);
+      const symHeader = document.querySelector('.sym-header');
+      expect(symHeader).toBeInTheDocument();
+
+      const pairRow = symHeader?.querySelector('.sym-header-pair');
+      expect(pairRow).toBeInTheDocument();
+      expect(pairRow?.querySelector('.micro-badge')?.textContent?.trim()).toBe('永续');
+      expect(pairRow?.querySelector('.sym-header-search-input')).toBeInTheDocument();
+
+      // Keep dogfood scenario 01-futures-kline selector `.sym-header > div:nth-child(2) > div:first-child` intact
+      const priceNode = symHeader?.querySelector(':scope > div:nth-child(2) > div:first-child');
+      expect(priceNode?.textContent?.trim()).toBe('96,420.5');
+      expect(symHeader?.querySelector(':scope > div:nth-child(2)')).toHaveClass('sym-header-price');
+
+      const statsStrip = symHeader?.querySelector(':scope > .sym-header-stats');
+      expect(statsStrip).toBeInTheDocument();
+      expect(statsStrip?.querySelectorAll('.sym-stat').length).toBeGreaterThanOrEqual(4);
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  });
 });
