@@ -31,3 +31,6 @@ tauri = { version = "2.2", features = ["tray-icon"] }
 tokio.workspace = true
 tokio-util.workspace = true
 ts-rs.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
+tauri-plugin-single-instance = "2"

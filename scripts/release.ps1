@@ -31,16 +31,27 @@ try {
         throw "Refusing to cut release tag '$Tag': HEAD ($headSha) is already tagged with: $($existingTagsOnHead -join ', ')."
     }
 
-    Write-Host "==> Pre-flight check: ensure desktop release exe passed ./scripts/smoke-launch.ps1 (if local release binary exists, running smoke launch now)..." -ForegroundColor Cyan
+    Write-Host "==> Pre-flight check: ensure desktop release exe passed ./scripts/smoke-launch.ps1 -CheckSecondInstance (if local release binary exists)..." -ForegroundColor Cyan
     $localCandidates = @(
         (Join-Path $RepoRoot "src-tauri\target\x86_64-pc-windows-msvc\release\binance-copy-monitor.exe"),
         (Join-Path $RepoRoot "src-tauri\target\release\binance-copy-monitor.exe")
     )
     foreach ($candidate in $localCandidates) {
         if (Test-Path -LiteralPath $candidate) {
-            & (Join-Path $PSScriptRoot "smoke-launch.ps1") -Exe $candidate -Seconds 15
-            if ($LASTEXITCODE -ne 0) {
-                throw "Refusing to cut release tag '$Tag': smoke-launch failed on $candidate."
+            $smokeDeadline = (Get-Date).AddMinutes(20)
+            while ($true) {
+                & (Join-Path $PSScriptRoot "smoke-launch.ps1") -Exe $candidate -Seconds 15 -CheckSecondInstance
+                $smokeExit = $LASTEXITCODE
+                if ($smokeExit -eq 0) { break }
+                if ($smokeExit -eq 2) {
+                    if ((Get-Date) -ge $smokeDeadline) {
+                        throw "Refusing to cut release tag '$Tag': smoke-launch stayed BLOCKED for 20 minutes on $candidate."
+                    }
+                    Write-Host "Pre-flight smoke-launch BLOCKED by concurrent harness/instance; waiting 20s to retry..." -ForegroundColor Yellow
+                    Start-Sleep -Seconds 20
+                    continue
+                }
+                throw "Refusing to cut release tag '$Tag': smoke-launch failed (exit=$smokeExit) on $candidate."
             }
             break
         }
