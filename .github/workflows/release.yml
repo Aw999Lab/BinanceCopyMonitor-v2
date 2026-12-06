@@ -181,23 +181,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: "temurin"
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Configure Android SDK & NDK
+      - name: Configure preinstalled Android SDK & NDK
         run: |
           set -euo pipefail
-          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
           if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
             echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
           else
-            yes | sdkmanager --licenses >/dev/null || true
-            sdkmanager --install "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0"
-            echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+            NDK_FOUND=$(ls -d "$SDK_DIR"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$NDK_FOUND" ] && [ -d "$NDK_FOUND" ]; then
+              echo "NDK_HOME=$NDK_FOUND" >> "$GITHUB_ENV"
+            else
+              SDKMGR=$(ls "$SDK_DIR"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)
+              yes | "$SDKMGR" --licenses >/dev/null || true
+              "$SDKMGR" --install "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0"
+              echo "NDK_HOME=$SDK_DIR/ndk/27.0.12077973" >> "$GITHUB_ENV"
+            fi
           fi
 
       - uses: actions/setup-node@v4
