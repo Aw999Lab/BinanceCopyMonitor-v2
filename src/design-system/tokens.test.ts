@@ -54,4 +54,38 @@ describe('Binance design-system layout tokens', () => {
     expect(Math.max(mobileOverrideIdx, mobileOverrideIdxCrlf)).toBeGreaterThan(baseCtPos);
     expect(css.slice(baseCtPos + 1)).toMatch(/\.ct-container\s*\{[^}]*padding:\s*10px\s+12px/s);
   });
+
+  it('prevents micro-badge wrapping and configures mobile 390px sym-header wrap + hidden scrollbars (#63)', () => {
+    const badge = document.createElement('span');
+    badge.className = 'micro-badge';
+    badge.textContent = '永续';
+    document.body.append(badge);
+
+    try {
+      const badgeStyle = getComputedStyle(badge);
+      expect(badgeStyle.whiteSpace).toBe('nowrap');
+      expect(badgeStyle.flexShrink).toBe('0');
+    } finally {
+      badge.remove();
+    }
+
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const mobileIdx = css.indexOf('@media (max-width: 767px)');
+    expect(mobileIdx).toBeGreaterThan(-1);
+    const mobileCss = css.slice(mobileIdx);
+
+    // Mobile sym-header stacks pair row above price+stats row without clipping latest price
+    expect(mobileCss).toMatch(/\.sym-header\s*\{[^}]*height:\s*auto;[^}]*flex-wrap:\s*wrap;/s);
+    expect(mobileCss).toMatch(/\.sym-header-pair\s*\{[^}]*flex:\s*1\s+1\s+100%/s);
+    expect(mobileCss).toMatch(/\.sym-header-price\s*\{[^}]*flex-shrink:\s*0/s);
+    expect(mobileCss).toMatch(/\.sym-header-stats\s*\{[^}]*overflow-x:\s*auto/s);
+
+    // Mobile horizontal strips hide native scrollbars while preserving touch scroll
+    expect(mobileCss).toMatch(/\.ticker-tape[\s\S]*scrollbar-width:\s*none;/);
+    expect(mobileCss).toMatch(/\.ticker-tape::-webkit-scrollbar[\s\S]*display:\s*none;/);
+    expect(mobileCss).toMatch(/\.sym-header-stats::-webkit-scrollbar[\s\S]*display:\s*none;/);
+  });
 });

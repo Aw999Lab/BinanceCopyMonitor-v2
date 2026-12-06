@@ -367,6 +367,40 @@ select {
   overflow-x: auto;
 }
 
+.sym-header-pair {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.sym-header-search-form {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.sym-header-search-input {
+  width: 112px;
+  height: 26px;
+  background: var(--color-Input);
+  border: 1px solid var(--color-Line);
+  border-radius: 4px;
+  color: var(--color-PrimaryText);
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.sym-header-price {
+  flex-shrink: 0;
+}
+
+.sym-header-stats {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  flex-shrink: 0;
+}
+
 .sym-stat {
   display: flex;
   flex-direction: column;
@@ -509,6 +543,8 @@ table.bn-tbl td {
   background: var(--color-Input);
   color: var(--color-PrimaryText);
   font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .bn-footer {
@@ -583,6 +619,67 @@ table.bn-tbl td {
   .futures-workspace {
     grid-template-columns: 1fr;
     padding-bottom: calc(74px + env(safe-area-inset-bottom));
+  }
+  .ticker-tape {
+    gap: 14px;
+    padding: 0 12px;
+  }
+  .sym-header {
+    height: auto;
+    padding: 8px 12px;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    overflow-x: visible;
+  }
+  .sym-header-pair {
+    flex: 1 1 100%;
+    gap: 6px;
+    min-width: 0;
+  }
+  .sym-header-pair select {
+    flex-shrink: 0;
+  }
+  .sym-header-search-form {
+    flex: 1;
+    min-width: 0;
+    justify-content: flex-end;
+  }
+  .sym-header-search-input {
+    width: 100%;
+    max-width: 132px;
+    min-width: 72px;
+  }
+  .sym-header-price {
+    flex: 0 0 auto;
+    flex-shrink: 0;
+  }
+  .sym-header-stats {
+    flex: 1 1 0%;
+    min-width: 0;
+    gap: 14px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .ticker-tape,
+  .sym-header,
+  .sym-header-stats,
+  .bn-line-tabs,
+  .ct-presets-bar,
+  .sq-mobile-tabs,
+  .sq-mobile-filters {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .ticker-tape::-webkit-scrollbar,
+  .sym-header::-webkit-scrollbar,
+  .sym-header-stats::-webkit-scrollbar,
+  .bn-line-tabs::-webkit-scrollbar,
+  .ct-presets-bar::-webkit-scrollbar,
+  .sq-mobile-tabs::-webkit-scrollbar,
+  .sq-mobile-filters::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
   }
   .chart-body {
     grid-template-columns: 1fr;
@@ -1035,6 +1132,7 @@ table.bn-tbl td {
   cursor: pointer;
   padding: 2px 4px;
   border-radius: 3px;
+  flex-shrink: 0;
 }
 
 .ticker-tape-btn:hover,
