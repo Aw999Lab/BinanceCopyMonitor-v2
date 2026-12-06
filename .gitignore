@@ -9,6 +9,7 @@ build/
 .worktrees/
 .superpowers/
 dogfood-runs/
+ui-parity-runs/
 *.log
 *.sqlite3
 *.sqlite3-shm

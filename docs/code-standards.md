@@ -17,12 +17,12 @@ Every change, PR review, and release in `BinanceCopyMonitor-v2` is checked again
 
 ---
 
-## 2. Seven Mandatory Acceptance Checks (Before Merge or Release)
+## 2. Eight Mandatory Acceptance Checks (Before Merge or Release)
 
 1. **Red Check (Regression Test Must Actually Fail)**
    - Write the test first (or stash the fix and run the new test). It must fail with a real behavioral `FAIL` assertion — a compile error or skipped test does not count. Restore the fix and confirm `PASS`.
-2. **Full 5-Stage Quality Gate (`./scripts/check.ps1`)**
-   - Always run the full workspace suite (`npm run typecheck`, `npm test`, `npm run build`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`), never only the single crate you touched.
+2. **Full 6-Stage Quality Gate (`./scripts/check.ps1`)**
+   - Always run the full workspace suite (`npm run typecheck`, `npm test`, `npm run build`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and privacy/redaction gate), never only the single crate you touched.
 3. **Real Surface Verification**
    - Changes to Binance REST/WS clients must be verified against live endpoints (or explicitly state why live verification could not run). Changes affecting desktop packaging, windows, tray, or IPC must verify `npm run tauri:build` output (`WINDOWS_GUI` subsystem, embedded `dist/`).
 4. **Explicitly List `Not run`**
@@ -33,3 +33,6 @@ Every change, PR review, and release in `BinanceCopyMonitor-v2` is checked again
    - When merging PRs via `gh pr merge`, pass `--match-head-commit <reviewed-sha>`. After `.github/workflows/release.yml` finishes publishing the GitHub Release assets, comment on the corresponding GitHub Issue with the root cause, version tag, and direct Release download URL.
 7. **Candidate Dogfooding & Soak Gate**
    - Before cutting any `v*` release tag, install the `npm run tauri:build` NSIS installer locally, pass a full `scripts/dogfood/run.ps1` scenario sweep, and verify the running app survives at least `30 minutes` without crashing. P0 hotfixes require at least passing launch smoke (`launch-smoke.ps1`) plus one full scenario sweep (`run.ps1`).
+8. **UI Overall Layout Parity vs Official Binance**
+   - Any change touching `src/**` layout or UI must run `node scripts/ui-parity/run.mjs --pages <affected>` and attach the `layoutScore` plus column/band diff table as text in the PR description (fixing any new layout drift or justifying it explicitly).
+   - Official Binance pages are captured logged-out only; screenshots stay local and are never uploaded if they could contain personal data; if an official page is challenge-gated (`BLOCKED`), record it under `Not run`; re-extract [docs/ui-spec/binance-extracted-tokens.md](ui-spec/binance-extracted-tokens.md) whenever official tokens diverge from the spec.
