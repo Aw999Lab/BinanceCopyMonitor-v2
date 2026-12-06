@@ -1,5 +1,19 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import {
+  buildDemoDerivativesOverview,
+  buildDemoFuturesSnapshot,
+  buildDemoLobbyPage,
+  buildDemoSquareComments,
+  buildDemoSquareFeed,
+  DEMO_ALERT_RECORDS,
+  DEMO_ELF_ANOMALIES,
+  DEMO_PRICE_RULES,
+  DEMO_TICKS,
+  DEMO_TRADER_SNAPSHOTS,
+  DEMO_WATCHED_CREATORS,
+  DEMO_WATCHED_TRADERS,
+} from './demoFixtures';
 import type {
   AlertEvent,
   AnomalyRuleConfig,
@@ -51,36 +65,6 @@ const FALLBACK_SETTINGS: AppSettings = {
   voice_phone_enabled: false,
   personal_readonly_api_enabled: false,
 };
-
-const BROWSER_PREVIEW_TICKS: TickerTick[] = [
-  {
-    symbol: 'BTCUSDT',
-    last_price: 96420.5,
-    open_price: 93000.0,
-    high_price: 96880.0,
-    low_price: 93150.0,
-    quote_volume: 1_950_000_000,
-    event_time_ms: Date.now(),
-  },
-  {
-    symbol: 'ETHUSDT',
-    last_price: 3620.25,
-    open_price: 3500.0,
-    high_price: 3660.0,
-    low_price: 3480.0,
-    quote_volume: 890_000_000,
-    event_time_ms: Date.now(),
-  },
-  {
-    symbol: 'SOLUSDT',
-    last_price: 215.4,
-    open_price: 204.8,
-    high_price: 218.0,
-    low_price: 202.1,
-    quote_volume: 420_000_000,
-    event_time_ms: Date.now(),
-  },
-];
 
 let localSettings: AppSettings = { ...FALLBACK_SETTINGS };
 
@@ -173,7 +157,7 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<StoredAlertRecord[]>('list_alerts', { limit });
     }
-    return [];
+    return DEMO_ALERT_RECORDS.slice(0, limit);
   },
 
   async triggerDemoAlert() {
@@ -197,7 +181,7 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<TickerTick[]>('get_initial_ticks');
     }
-    return BROWSER_PREVIEW_TICKS;
+    return DEMO_TICKS;
   },
 
   async onTickerBatch(cb: (ticks: TickerTick[]) => void) {
@@ -234,7 +218,13 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<LobbyPage>('query_copy_lobby', { query });
     }
-    return { total: 0, items: [] };
+    const page = buildDemoLobbyPage();
+    const kw = query.nickname?.trim().toLowerCase();
+    if (!kw) return page;
+    const filtered = page.items.filter(
+      (c) => c.nickname.toLowerCase().includes(kw) || c.portfolio_id.includes(kw),
+    );
+    return { total: filtered.length, items: filtered };
   },
 
   async getTraderSnapshot(portfolioId: string, timeRange = '30D') {
@@ -244,21 +234,23 @@ export const defaultBridge: BcmBridge = {
         timeRange,
       });
     }
-    throw new Error(`Tauri runtime required to fetch live portfolio ${portfolioId}`);
+    const base =
+      DEMO_TRADER_SNAPSHOTS[portfolioId] ?? Object.values(DEMO_TRADER_SNAPSHOTS)[0];
+    return { ...base, portfolio_id: portfolioId, time_range: timeRange };
   },
 
   async getCachedTraderSnapshots() {
     if (isTauriRuntime()) {
       return invoke<TraderFullSnapshot[]>('get_cached_trader_snapshots');
     }
-    return [];
+    return Object.values(DEMO_TRADER_SNAPSHOTS);
   },
 
   async listWatchedTraders() {
     if (isTauriRuntime()) {
       return invoke<WatchedTraderRecord[]>('list_watched_traders');
     }
-    return [];
+    return DEMO_WATCHED_TRADERS;
   },
 
   async upsertWatchedTrader(record: WatchedTraderRecord) {
@@ -289,14 +281,14 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<DerivativesOverview>('get_derivatives_overview', { symbol, period });
     }
-    throw new Error(`Tauri runtime required to query derivatives for ${symbol}`);
+    return buildDemoDerivativesOverview(symbol, period);
   },
 
   async listElfAnomalies(limit: number) {
     if (isTauriRuntime()) {
       return invoke<ElfAnomalyItem[]>('list_elf_anomalies', { limit });
     }
-    return [];
+    return DEMO_ELF_ANOMALIES.slice(0, limit);
   },
 
   async getAnomalyRuleConfig() {
@@ -330,7 +322,7 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<PriceAlertRule[]>('list_price_alert_rules');
     }
-    return [];
+    return DEMO_PRICE_RULES;
   },
 
   async upsertPriceAlertRule(rule: PriceAlertRule) {
@@ -384,80 +376,7 @@ export const defaultBridge: BcmBridge = {
         interval,
       });
     }
-    const cleanSym = symbol.trim().toUpperCase() || 'BTCUSDT';
-    const refTick =
-      BROWSER_PREVIEW_TICKS.find((t) => t.symbol === cleanSym) ?? BROWSER_PREVIEW_TICKS[0];
-    const base = refTick.last_price;
-    const now = Date.now();
-    const stepMs =
-      interval === '1m'
-        ? 60_000
-        : interval === '5m'
-          ? 300_000
-          : interval === '15m'
-            ? 900_000
-            : interval === '1h'
-              ? 3_600_000
-              : interval === '4h'
-                ? 14_400_000
-                : 86_400_000;
-    const klines = Array.from({ length: 48 }, (_, idx) => {
-      const openTime = now - (48 - idx) * stepMs;
-      const open = base * (0.985 + idx * 0.0003);
-      const close = base * (0.986 + idx * 0.00032);
-      return {
-        open_time_ms: openTime,
-        open,
-        high: Math.max(open, close) * 1.002,
-        low: Math.min(open, close) * 0.998,
-        close,
-        volume: 120 + idx * 8,
-        close_time_ms: openTime + stepMs - 1,
-        quote_volume: (120 + idx * 8) * close,
-        is_closed: idx < 47,
-      };
-    });
-    return {
-      symbol: cleanSym,
-      interval,
-      spec: {
-        symbol: cleanSym,
-        base_asset: cleanSym.replace(/USDT$|USDC$/, ''),
-        quote_asset: cleanSym.endsWith('USDC') ? 'USDC' : 'USDT',
-        tick_size: base >= 1000 ? 0.1 : 0.01,
-        step_size: base >= 1000 ? 0.001 : 0.01,
-        min_qty: base >= 1000 ? 0.001 : 0.01,
-        min_notional: base >= 10000 ? 100 : 20,
-        price_precision: base >= 1000 ? 1 : 2,
-        quantity_precision: base >= 1000 ? 3 : 2,
-      },
-      klines,
-      depth: {
-        symbol: cleanSym,
-        asks: [1, 2, 3, 4, 5, 6].map((i) => ({
-          price: base + i * 0.5,
-          qty: 0.4 + i * 0.3,
-          total: i * 1.2,
-        })),
-        bids: [1, 2, 3, 4, 5, 6].map((i) => ({
-          price: base - i * 0.5,
-          qty: 0.5 + i * 0.35,
-          total: i * 1.4,
-        })),
-        updated_at_ms: now,
-      },
-      recent_trades: [
-        {
-          id: 1,
-          symbol: cleanSym,
-          price: base,
-          qty: 0.42,
-          is_buyer_maker: false,
-          timestamp_ms: now,
-        },
-      ],
-      fetched_at_ms: now,
-    };
+    return buildDemoFuturesSnapshot(symbol, interval);
   },
 
   async subscribeFuturesMarket(symbol: string, interval: string) {
@@ -500,11 +419,8 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<SquareFeedPage>('query_square_feed', { query });
     }
-    return {
-      posts: [],
-      has_more: false,
-      fetched_at_ms: Date.now(),
-    };
+    void query;
+    return buildDemoSquareFeed();
   },
 
   async getSquareComments(postId: string, pageIndex: number, pageSize: number) {
@@ -515,19 +431,16 @@ export const defaultBridge: BcmBridge = {
         pageSize,
       });
     }
-    return {
-      post_id: postId,
-      comments: [],
-      has_more: false,
-      page_index: pageIndex,
-    };
+    void pageIndex;
+    void pageSize;
+    return buildDemoSquareComments(postId);
   },
 
   async listWatchedSquareCreators() {
     if (isTauriRuntime()) {
       return invoke<WatchedSquareCreatorRecord[]>('list_watched_square_creators');
     }
-    return [];
+    return DEMO_WATCHED_CREATORS;
   },
 
   async upsertWatchedSquareCreator(record: WatchedSquareCreatorRecord) {
