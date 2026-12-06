@@ -15,6 +15,10 @@ New-Item -ItemType Directory -Force -Path $RunsRoot, $TmpDir | Out-Null
 . (Join-Path $PSScriptRoot "lib\concurrency.ps1")
 $pwshPath = Resolve-SystemPwsh
 $nodePath = Resolve-SystemNode
+if (-not (Ensure-DogfoodNodeDeps -RepoRoot $RepoRoot -NodePath $nodePath)) {
+    Write-Host "BLOCKED: Dogfood harness dependency 'playwright-core' is missing and could not be restored." -ForegroundColor Yellow
+    exit 2
+}
 
 $targetTag = if ($Tag) { $Tag } else { "local" }
 $exePath = $Exe
@@ -48,6 +52,11 @@ $smokeErr = Join-Path $TmpDir "ensure-$stamp.stderr.log"
 $sp = Start-Process -FilePath $pwshPath -ArgumentList $smokeArgs `
     -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr -NoNewWindow -PassThru
 $sp.WaitForExit()
+if ($sp.ExitCode -eq 2) {
+    $outText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -ErrorAction SilentlyContinue } else { "" }
+    if ($outText) { Write-Host $outText.Trim() -ForegroundColor Yellow }
+    exit 2
+}
 if ($sp.ExitCode -ne 0) {
     $errText = if (Test-Path $smokeErr) { Get-Content $smokeErr -Raw -ErrorAction SilentlyContinue } else { "" }
     $outText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -ErrorAction SilentlyContinue } else { "" }

@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest';
-import { computeSignature, normalizeError } from './file-issues.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { computeSignature, isHarnessEnvError, normalizeError, runCli } from './file-issues.mjs';
 
 describe('dogfood file-issues deduplication', () => {
   it('produces identical normalized error and signature when live price snapshots differ', () => {
@@ -35,5 +38,40 @@ describe('dogfood file-issues deduplication', () => {
     expect(computeSignature('copy-trading', normA, 'v0.4.2')).not.toBe(
       computeSignature('copy-trading', normB, 'v0.4.2'),
     );
+  });
+
+  it('skips filing product bugs when launch-smoke fails due to missing playwright-core dependency', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-file-issues-'));
+    const reportPath = path.join(tmpDir, 'report.json');
+    try {
+      fs.writeFileSync(
+        reportPath,
+        JSON.stringify({
+          runId: '20261206-125433',
+          version: 'v0.4.6',
+          status: 'failed',
+          launchFailure:
+            "LAUNCH SMOKE FAILED: CDP endpoint 127.0.0.1:9333 unreachable or #root empty after 30s. Details: Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'playwright-core' imported from scripts/dogfood/lib/cdp.mjs",
+          consoleErrors: [],
+          pageErrors: [],
+          scenarios: [],
+        }),
+        'utf8',
+      );
+      const logs = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((msg) => logs.push(String(msg)));
+      try {
+        runCli(['--report', reportPath, '--dry-run']);
+      } finally {
+        spy.mockRestore();
+      }
+      const parsed = JSON.parse(logs.at(-1));
+      expect(parsed.actions).toHaveLength(1);
+      expect(parsed.actions[0].action).toBe('skipped-harness-env-error');
+      expect(isHarnessEnvError('panicked at there is no reactor running')).toBe(false);
+      expect(isHarnessEnvError('CDP endpoint 127.0.0.1:9333 unreachable or #root empty after 30s')).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

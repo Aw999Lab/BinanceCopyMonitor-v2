@@ -47,6 +47,104 @@ function Resolve-SystemNode {
     return (Get-Command node).Source
 }
 
+function Resolve-SystemNpm {
+    param([string]$NodePath = "")
+    if (-not [string]::IsNullOrWhiteSpace($NodePath)) {
+        $nodeDir = Split-Path -Parent $NodePath
+        $siblingNpm = Join-Path $nodeDir "npm.cmd"
+        if (Test-Path -LiteralPath $siblingNpm) {
+            return $siblingNpm
+        }
+    }
+    $preferred = "C:\Program Files\nodejs\npm.cmd"
+    if (Test-Path -LiteralPath $preferred) {
+        return $preferred
+    }
+    $nonCodex = Get-Command npm.cmd -All -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -notmatch 'CodexTools|OpenAI' } |
+        Select-Object -First 1
+    if ($nonCodex) { return $nonCodex.Source }
+    $fallback = Get-Command npm -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($fallback) { return $fallback.Source }
+    return $null
+}
+
+function Find-PlaywrightCoreDir {
+    param([Parameter(Mandatory = $true)][string]$RepoRoot)
+
+    $candidates = @($RepoRoot)
+    if ($RepoRoot -match '[\\/]\.worktrees[\\/]') {
+        $mainRoot = ($RepoRoot -split '[\\/]\.worktrees[\\/]')[0]
+        if ($mainRoot -and ($candidates -notcontains $mainRoot)) {
+            $candidates += $mainRoot
+        }
+    }
+
+    foreach ($root in $candidates) {
+        $pwDir = Join-Path $root "node_modules\playwright-core"
+        $pwPkg = Join-Path $pwDir "package.json"
+        if (Test-Path -LiteralPath $pwPkg) {
+            return $pwDir
+        }
+    }
+    return $null
+}
+
+function Test-NodeModuleMissingError {
+    param([string]$OutputText = "")
+    return [bool]($OutputText -match 'ERR_MODULE_NOT_FOUND|Cannot find package|Cannot find module')
+}
+
+function Ensure-DogfoodNodeDeps {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [string]$NodePath = ""
+    )
+
+    if (Find-PlaywrightCoreDir -RepoRoot $RepoRoot) {
+        return $true
+    }
+
+    if ($env:BCM_DOGFOOD_NO_NPM_INSTALL -eq "1") {
+        return $false
+    }
+
+    $installRoot = $RepoRoot
+    if ($RepoRoot -match '[\\/]\.worktrees[\\/]') {
+        $mainRoot = ($RepoRoot -split '[\\/]\.worktrees[\\/]')[0]
+        if ($mainRoot -and (Test-Path -LiteralPath (Join-Path $mainRoot "package.json"))) {
+            $installRoot = $mainRoot
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath (Join-Path $installRoot "package.json"))) {
+        return $false
+    }
+
+    $npmCmd = Resolve-SystemNpm -NodePath $NodePath
+    if (-not $npmCmd) {
+        return $false
+    }
+
+    $npmArgs = if (Test-Path -LiteralPath (Join-Path $installRoot "package-lock.json")) {
+        @("ci", "--no-audit", "--no-fund")
+    } else {
+        @("install", "--no-audit", "--no-fund")
+    }
+
+    Write-Host "==> Restoring missing dogfood dependency 'playwright-core' via npm..." -ForegroundColor Yellow
+    Push-Location $installRoot
+    try {
+        & $npmCmd @npmArgs | Out-Null
+    } catch {
+        # Handled by post-install verification below
+    } finally {
+        Pop-Location
+    }
+
+    return [bool](Find-PlaywrightCoreDir -RepoRoot $RepoRoot)
+}
+
 function Get-SandboxInstancePath {
     param([string]$RepoRoot)
     return (Join-Path $RepoRoot "dogfood-runs\sandbox-instance.json")
