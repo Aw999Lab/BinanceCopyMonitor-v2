@@ -187,18 +187,21 @@ jobs:
           java-version: "17"
 
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Configure Android SDK & NDK
         run: |
           set -euo pipefail
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          yes | sdkmanager --licenses >/dev/null || true
           if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
             echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
           else
-            yes | sdkmanager --licenses >/dev/null || true
-            sdkmanager --install "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0"
+            sdkmanager --install "ndk;27.0.12077973"
             echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
           fi
+          sdkmanager --install "platforms;android-34" "build-tools;34.0.0"
 
       - uses: actions/setup-node@v4
         with:
