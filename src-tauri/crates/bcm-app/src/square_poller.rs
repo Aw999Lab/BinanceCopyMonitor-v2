@@ -15,22 +15,15 @@ pub struct SquarePollDiff {
 
 pub fn matches_watched_creator(post: &SquarePost, creator: &WatchedSquareCreatorRecord) -> bool {
     let cid = creator.author_id.trim();
-    if !cid.is_empty()
+    let c_uname = creator.username.trim();
+    let c_name = creator.author_name.trim();
+
+    (!cid.is_empty()
         && (post.author_id.eq_ignore_ascii_case(cid)
             || post.username.eq_ignore_ascii_case(cid)
-            || post.author_name.eq_ignore_ascii_case(cid))
-    {
-        return true;
-    }
-    let c_uname = creator.username.trim();
-    if !c_uname.is_empty() && post.username.eq_ignore_ascii_case(c_uname) {
-        return true;
-    }
-    let c_name = creator.author_name.trim();
-    if !c_name.is_empty() && post.author_name.eq_ignore_ascii_case(c_name) {
-        return true;
-    }
-    false
+            || post.author_name.eq_ignore_ascii_case(cid)))
+        || (!c_uname.is_empty() && post.username.eq_ignore_ascii_case(c_uname))
+        || (!c_name.is_empty() && post.author_name.eq_ignore_ascii_case(c_name))
 }
 
 fn summarize_post_for_alert(post: &SquarePost) -> String {
