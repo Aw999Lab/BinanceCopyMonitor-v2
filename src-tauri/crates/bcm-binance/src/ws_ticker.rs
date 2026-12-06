@@ -167,6 +167,75 @@ pub fn parse_futures_market_ws_frame(raw: &str) -> Option<FuturesWsEvent> {
     }
 }
 
+/// Runs the futures market WebSocket loop until `cancel` is triggered.
+/// Safe to pass into any async runtime (e.g. `tauri::async_runtime::spawn`).
+pub async fn run_futures_market_ws_stream(
+    ws_urls: Vec<String>,
+    proxy_mode: ProxyMode,
+    tx: mpsc::Sender<FuturesWsEvent>,
+    cancel: CancellationToken,
+) {
+    ensure_rustls_provider();
+    if ws_urls.is_empty() {
+        return;
+    }
+    let mut idx = 0usize;
+    let mut backoff_ms = 500u64;
+
+    while !cancel.is_cancelled() {
+        let target_url = &ws_urls[idx % ws_urls.len()];
+        idx = idx.wrapping_add(1);
+
+        let connect_res = tokio::select! {
+            _ = cancel.cancelled() => break,
+            res = connect_ws_with_optional_proxy(target_url, &proxy_mode) => res,
+        };
+
+        match connect_res {
+            Ok(mut ws_stream) => {
+                backoff_ms = 500;
+                loop {
+                    let next_msg = tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        msg = ws_stream.next() => msg,
+                    };
+                    match next_msg {
+                        Some(Ok(Message::Text(txt))) => {
+                            if let Some(ev) = parse_futures_market_ws_frame(&txt) {
+                                if tx.send(ev).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Binary(bin))) => {
+                            if let Ok(txt) = std::str::from_utf8(&bin) {
+                                if let Some(ev) = parse_futures_market_ws_frame(txt) {
+                                    if tx.send(ev).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            let _ = ws_stream.send(Message::Pong(payload)).await;
+                        }
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        _ => {}
+                    }
+                }
+            }
+            Err(_) => {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+                backoff_ms = (backoff_ms * 2).min(10_000);
+            }
+        }
+    }
+}
+
+/// Spawns `run_futures_market_ws_stream` onto the current Tokio runtime.
 pub fn spawn_futures_market_ws_stream(
     ws_urls: Vec<String>,
     proxy_mode: ProxyMode,
@@ -174,65 +243,7 @@ pub fn spawn_futures_market_ws_stream(
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     ensure_rustls_provider();
-    tokio::spawn(async move {
-        if ws_urls.is_empty() {
-            return;
-        }
-        let mut idx = 0usize;
-        let mut backoff_ms = 500u64;
-
-        while !cancel.is_cancelled() {
-            let target_url = &ws_urls[idx % ws_urls.len()];
-            idx = idx.wrapping_add(1);
-
-            let connect_res = tokio::select! {
-                _ = cancel.cancelled() => break,
-                res = connect_ws_with_optional_proxy(target_url, &proxy_mode) => res,
-            };
-
-            match connect_res {
-                Ok(mut ws_stream) => {
-                    backoff_ms = 500;
-                    loop {
-                        let next_msg = tokio::select! {
-                            _ = cancel.cancelled() => return,
-                            msg = ws_stream.next() => msg,
-                        };
-                        match next_msg {
-                            Some(Ok(Message::Text(txt))) => {
-                                if let Some(ev) = parse_futures_market_ws_frame(&txt) {
-                                    if tx.send(ev).await.is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                            Some(Ok(Message::Binary(bin))) => {
-                                if let Ok(txt) = std::str::from_utf8(&bin) {
-                                    if let Some(ev) = parse_futures_market_ws_frame(txt) {
-                                        if tx.send(ev).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                            Some(Ok(Message::Ping(payload))) => {
-                                let _ = ws_stream.send(Message::Pong(payload)).await;
-                            }
-                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                            _ => {}
-                        }
-                    }
-                }
-                Err(_) => {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                    }
-                    backoff_ms = (backoff_ms * 2).min(10_000);
-                }
-            }
-        }
-    })
+    tokio::spawn(run_futures_market_ws_stream(ws_urls, proxy_mode, tx, cancel))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -316,6 +327,76 @@ pub fn parse_anomaly_ws_frame(raw: &str, min_whale_usdt: f64) -> Option<AnomalyW
     }
 }
 
+/// Runs the anomaly forceOrder/aggTrade WebSocket loop until `cancel` is triggered.
+/// Safe to pass into any async runtime (e.g. `tauri::async_runtime::spawn`).
+pub async fn run_anomaly_ws_stream(
+    ws_urls: Vec<String>,
+    proxy_mode: ProxyMode,
+    min_whale_usdt: f64,
+    tx: mpsc::Sender<AnomalyWsEvent>,
+    cancel: CancellationToken,
+) {
+    ensure_rustls_provider();
+    if ws_urls.is_empty() {
+        return;
+    }
+    let mut idx = 0usize;
+    let mut backoff_ms = 500u64;
+
+    while !cancel.is_cancelled() {
+        let target_url = &ws_urls[idx % ws_urls.len()];
+        idx = idx.wrapping_add(1);
+
+        let connect_res = tokio::select! {
+            _ = cancel.cancelled() => break,
+            res = connect_ws_with_optional_proxy(target_url, &proxy_mode) => res,
+        };
+
+        match connect_res {
+            Ok(mut ws_stream) => {
+                backoff_ms = 500;
+                loop {
+                    let next_msg = tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        msg = ws_stream.next() => msg,
+                    };
+                    match next_msg {
+                        Some(Ok(Message::Text(txt))) => {
+                            if let Some(ev) = parse_anomaly_ws_frame(&txt, min_whale_usdt) {
+                                if tx.send(ev).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Binary(bin))) => {
+                            if let Ok(txt) = std::str::from_utf8(&bin) {
+                                if let Some(ev) = parse_anomaly_ws_frame(txt, min_whale_usdt) {
+                                    if tx.send(ev).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            let _ = ws_stream.send(Message::Pong(payload)).await;
+                        }
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        _ => {}
+                    }
+                }
+            }
+            Err(_) => {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+                backoff_ms = (backoff_ms * 2).min(10_000);
+            }
+        }
+    }
+}
+
+/// Spawns `run_anomaly_ws_stream` onto the current Tokio runtime.
 pub fn spawn_anomaly_ws_stream(
     ws_urls: Vec<String>,
     proxy_mode: ProxyMode,
@@ -324,65 +405,13 @@ pub fn spawn_anomaly_ws_stream(
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     ensure_rustls_provider();
-    tokio::spawn(async move {
-        if ws_urls.is_empty() {
-            return;
-        }
-        let mut idx = 0usize;
-        let mut backoff_ms = 500u64;
-
-        while !cancel.is_cancelled() {
-            let target_url = &ws_urls[idx % ws_urls.len()];
-            idx = idx.wrapping_add(1);
-
-            let connect_res = tokio::select! {
-                _ = cancel.cancelled() => break,
-                res = connect_ws_with_optional_proxy(target_url, &proxy_mode) => res,
-            };
-
-            match connect_res {
-                Ok(mut ws_stream) => {
-                    backoff_ms = 500;
-                    loop {
-                        let next_msg = tokio::select! {
-                            _ = cancel.cancelled() => return,
-                            msg = ws_stream.next() => msg,
-                        };
-                        match next_msg {
-                            Some(Ok(Message::Text(txt))) => {
-                                if let Some(ev) = parse_anomaly_ws_frame(&txt, min_whale_usdt) {
-                                    if tx.send(ev).await.is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                            Some(Ok(Message::Binary(bin))) => {
-                                if let Ok(txt) = std::str::from_utf8(&bin) {
-                                    if let Some(ev) = parse_anomaly_ws_frame(txt, min_whale_usdt) {
-                                        if tx.send(ev).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                            Some(Ok(Message::Ping(payload))) => {
-                                let _ = ws_stream.send(Message::Pong(payload)).await;
-                            }
-                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                            _ => {}
-                        }
-                    }
-                }
-                Err(_) => {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                    }
-                    backoff_ms = (backoff_ms * 2).min(10_000);
-                }
-            }
-        }
-    })
+    tokio::spawn(run_anomaly_ws_stream(
+        ws_urls,
+        proxy_mode,
+        min_whale_usdt,
+        tx,
+        cancel,
+    ))
 }
 
 fn parse_finite_f64(val: Option<&serde_json::Value>) -> Option<f64> {
@@ -677,6 +706,73 @@ async fn connect_ws_with_optional_proxy(
     Ok(ws)
 }
 
+/// Runs the `!miniTicker@arr` WebSocket loop until `shutdown` is triggered.
+/// Safe to pass into any async runtime (e.g. `tauri::async_runtime::spawn`).
+pub async fn run_mini_ticker_stream_with_proxy(
+    ws_urls: Vec<String>,
+    proxy_mode: ProxyMode,
+    tx: broadcast::Sender<Vec<TickerTick>>,
+    shutdown: CancellationToken,
+) {
+    ensure_rustls_provider();
+    if ws_urls.is_empty() {
+        return;
+    }
+    let mut idx = 0usize;
+    let mut backoff_ms = 500u64;
+
+    while !shutdown.is_cancelled() {
+        let target_url = &ws_urls[idx % ws_urls.len()];
+        idx = idx.wrapping_add(1);
+
+        let connect_res = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            res = connect_ws_with_optional_proxy(target_url, &proxy_mode) => res,
+        };
+
+        match connect_res {
+            Ok(mut ws_stream) => {
+                backoff_ms = 500;
+                loop {
+                    let next_msg = tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        msg = ws_stream.next() => msg,
+                    };
+                    match next_msg {
+                        Some(Ok(Message::Text(txt))) => {
+                            let ticks = parse_mini_ticker_frame(&txt);
+                            if !ticks.is_empty() {
+                                let _ = tx.send(ticks);
+                            }
+                        }
+                        Some(Ok(Message::Binary(bin))) => {
+                            if let Ok(txt) = std::str::from_utf8(&bin) {
+                                let ticks = parse_mini_ticker_frame(txt);
+                                if !ticks.is_empty() {
+                                    let _ = tx.send(ticks);
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            let _ = ws_stream.send(Message::Pong(payload)).await;
+                        }
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        _ => {}
+                    }
+                }
+            }
+            Err(_) => {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+                backoff_ms = (backoff_ms * 2).min(10_000);
+            }
+        }
+    }
+}
+
+/// Spawns `run_mini_ticker_stream_with_proxy` onto the current Tokio runtime.
 pub fn spawn_mini_ticker_stream(
     ws_urls: Vec<String>,
     tx: broadcast::Sender<Vec<TickerTick>>,
@@ -685,6 +781,7 @@ pub fn spawn_mini_ticker_stream(
     spawn_mini_ticker_stream_with_proxy(ws_urls, ProxyMode::DirectFirstAuto, tx, shutdown)
 }
 
+/// Spawns `run_mini_ticker_stream_with_proxy` onto the current Tokio runtime.
 pub fn spawn_mini_ticker_stream_with_proxy(
     ws_urls: Vec<String>,
     proxy_mode: ProxyMode,
@@ -692,63 +789,9 @@ pub fn spawn_mini_ticker_stream_with_proxy(
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
     ensure_rustls_provider();
-    tokio::spawn(async move {
-        if ws_urls.is_empty() {
-            return;
-        }
-        let mut idx = 0usize;
-        let mut backoff_ms = 500u64;
-
-        while !shutdown.is_cancelled() {
-            let target_url = &ws_urls[idx % ws_urls.len()];
-            idx = idx.wrapping_add(1);
-
-            let connect_res = tokio::select! {
-                _ = shutdown.cancelled() => break,
-                res = connect_ws_with_optional_proxy(target_url, &proxy_mode) => res,
-            };
-
-            match connect_res {
-                Ok(mut ws_stream) => {
-                    backoff_ms = 500;
-                    loop {
-                        let next_msg = tokio::select! {
-                            _ = shutdown.cancelled() => return,
-                            msg = ws_stream.next() => msg,
-                        };
-                        match next_msg {
-                            Some(Ok(Message::Text(txt))) => {
-                                let ticks = parse_mini_ticker_frame(&txt);
-                                if !ticks.is_empty() {
-                                    let _ = tx.send(ticks);
-                                }
-                            }
-                            Some(Ok(Message::Binary(bin))) => {
-                                if let Ok(txt) = std::str::from_utf8(&bin) {
-                                    let ticks = parse_mini_ticker_frame(txt);
-                                    if !ticks.is_empty() {
-                                        let _ = tx.send(ticks);
-                                    }
-                                }
-                            }
-                            Some(Ok(Message::Ping(payload))) => {
-                                let _ = ws_stream.send(Message::Pong(payload)).await;
-                            }
-                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                            _ => {}
-                        }
-                    }
-                }
-                Err(_) => {
-                    tokio::select! {
-                        _ = shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                    }
-                    backoff_ms = (backoff_ms * 2).min(10_000);
-                }
-            }
-        }
-    })
+    tokio::spawn(run_mini_ticker_stream_with_proxy(
+        ws_urls, proxy_mode, tx, shutdown,
+    ))
 }
 
 #[cfg(test)]

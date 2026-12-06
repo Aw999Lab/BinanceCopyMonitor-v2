@@ -45,9 +45,30 @@ jobs:
         shell: pwsh
         run: ./scripts/check.ps1
 
-      - name: Verify Windows amd64 & arm64 custom-protocol release compilation
+      - name: Verify Windows amd64 custom-protocol release build & cold-start smoke test
+        shell: pwsh
         run: |
-          cargo check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc -p bcm-app --bin binance-copy-monitor --release --features custom-protocol
+          $ErrorActionPreference = "Stop"
+          npx tauri build --target x86_64-pc-windows-msvc --no-bundle
+          $exe = "src-tauri/target/x86_64-pc-windows-msvc/release/binance-copy-monitor.exe"
+          if (-not (Test-Path $exe)) { throw "Missing release binary: $exe" }
+          $tmpData = Join-Path $env:RUNNER_TEMP "bcm-cold-start-smoke"
+          New-Item -ItemType Directory -Force -Path $tmpData | Out-Null
+          $errFile = Join-Path $tmpData "stderr.txt"
+          $env:APPDATA = $tmpData
+          $env:LOCALAPPDATA = $tmpData
+          $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $tmpData "wv2"
+          $env:RUST_BACKTRACE = "1"
+          $proc = Start-Process -FilePath $exe -RedirectStandardError $errFile -PassThru
+          Start-Sleep -Seconds 5
+          if ($proc.HasExited) {
+            $errOut = if (Test-Path $errFile) { Get-Content $errFile -Raw } else { "(no stderr)" }
+            throw "binance-copy-monitor.exe exited prematurely during cold-start smoke test with code $($proc.ExitCode):`n$errOut"
+          }
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+
+      - name: Verify Windows arm64 custom-protocol release compilation
+        run: |
           cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-pc-windows-msvc -p bcm-app --bin binance-copy-monitor --release --features custom-protocol
 
   verify-linux:

@@ -3,8 +3,8 @@ use bcm_anomaly::{
     LiquidationOrderTick, PriceAlertRule,
 };
 use bcm_binance::{
-    build_futures_market_ws_urls, normalize_kline_interval, spawn_anomaly_ws_stream,
-    spawn_futures_market_ws_stream, spawn_mini_ticker_stream_with_proxy, validate_futures_symbol,
+    build_futures_market_ws_urls, normalize_kline_interval, run_anomaly_ws_stream,
+    run_futures_market_ws_stream, run_mini_ticker_stream_with_proxy, validate_futures_symbol,
     AnomalyWsEvent, CopyTradeClient, DerivativesClient, EndpointPool, FuturesMarketClient,
     FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery, PersonalAccountClient,
     SquareClient, SquareCommentsPage, SquareFeedPage, SquareFeedQuery, SquarePost,
@@ -268,6 +268,37 @@ impl AppCoreState {
         Ok(())
     }
 
+    fn spawn_futures_ws_workers<F>(
+        ws_urls: Vec<String>,
+        proxy_mode: ProxyMode,
+        child_cancel: CancellationToken,
+        mut on_event: F,
+    ) where
+        F: FnMut(FuturesWsEvent) + Send + 'static,
+    {
+        let (tx, mut rx) = mpsc::channel::<FuturesWsEvent>(256);
+        tauri::async_runtime::spawn(run_futures_market_ws_stream(
+            ws_urls,
+            proxy_mode,
+            tx,
+            child_cancel.clone(),
+        ));
+
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = child_cancel.cancelled() => break,
+                    ev_opt = rx.recv() => {
+                        let Some(ev) = ev_opt else {
+                            break;
+                        };
+                        on_event(ev);
+                    }
+                }
+            }
+        });
+    }
+
     pub fn restart_futures_ws_stream(&self, proxy_mode: ProxyMode) {
         let (symbol, interval) = {
             self.active_futures_sub
@@ -298,38 +329,26 @@ impl AppCoreState {
         };
 
         let ws_urls = build_futures_market_ws_urls(&symbol, &interval);
-        let (tx, mut rx) = mpsc::channel::<FuturesWsEvent>(256);
-        std::mem::drop(spawn_futures_market_ws_stream(
-            ws_urls,
-            proxy_mode,
-            tx,
-            child_cancel.clone(),
-        ));
-
-        tauri::async_runtime::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = child_cancel.cancelled() => break,
-                    ev_opt = rx.recv() => {
-                        let Some(ev) = ev_opt else {
-                            break;
-                        };
-                        match ev {
-                            FuturesWsEvent::Kline { symbol, interval, bar } => {
-                                let _ = app.emit(
-                                    "futures-kline-update",
-                                    FuturesKlineUpdate { symbol, interval, bar },
-                                );
-                            }
-                            FuturesWsEvent::Depth(ob) => {
-                                let _ = app.emit("futures-depth-update", ob);
-                            }
-                            FuturesWsEvent::Trade(tr) => {
-                                let _ = app.emit("futures-trade-tick", tr);
-                            }
-                        }
-                    }
-                }
+        Self::spawn_futures_ws_workers(ws_urls, proxy_mode, child_cancel, move |ev| match ev {
+            FuturesWsEvent::Kline {
+                symbol,
+                interval,
+                bar,
+            } => {
+                let _ = app.emit(
+                    "futures-kline-update",
+                    FuturesKlineUpdate {
+                        symbol,
+                        interval,
+                        bar,
+                    },
+                );
+            }
+            FuturesWsEvent::Depth(ob) => {
+                let _ = app.emit("futures-depth-update", ob);
+            }
+            FuturesWsEvent::Trade(tr) => {
+                let _ = app.emit("futures-trade-tick", tr);
             }
         });
     }
@@ -358,7 +377,7 @@ impl AppCoreState {
             .iter()
             .map(|u| (*u).to_string())
             .collect();
-        std::mem::drop(spawn_mini_ticker_stream_with_proxy(
+        tauri::async_runtime::spawn(run_mini_ticker_stream_with_proxy(
             ws_urls,
             proxy_mode.clone(),
             self.ticker_tx.clone(),
@@ -374,7 +393,7 @@ impl AppCoreState {
             .get_anomaly_config()
             .map(|c| (c.whale_trade_usdt * 0.5).clamp(1_000.0, 250_000.0))
             .unwrap_or(150_000.0);
-        std::mem::drop(spawn_anomaly_ws_stream(
+        tauri::async_runtime::spawn(run_anomaly_ws_stream(
             anomaly_urls,
             proxy_mode.clone(),
             min_whale_usdt,
@@ -1386,5 +1405,30 @@ mod tests {
             .expect("enabled personal API loads decrypted keys");
         assert_eq!(k, "bn_ro_key_1234567890abcd");
         assert_eq!(s, "bn_ro_sec_0987654321zyxw");
+    }
+
+    #[test]
+    fn test_restart_ws_stream_without_tokio_reactor_does_not_panic() {
+        let handle = std::thread::spawn(|| {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "test thread must simulate Tauri setup() with no active Tokio reactor"
+            );
+            let state = AppCoreState::new_in_memory().expect("in-memory state");
+            state.restart_ws_stream(ProxyMode::DirectFirstAuto);
+
+            let cancel = state.shutdown.child_token();
+            AppCoreState::spawn_futures_ws_workers(
+                Vec::new(),
+                ProxyMode::DirectFirstAuto,
+                cancel,
+                |_| {},
+            );
+
+            state.shutdown.cancel();
+        });
+        handle
+            .join()
+            .expect("restart_ws_stream and futures WS workers must not panic when called outside a Tokio runtime");
     }
 }
