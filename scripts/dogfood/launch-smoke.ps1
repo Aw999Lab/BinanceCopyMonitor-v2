@@ -146,7 +146,7 @@ if (-not $failedReason -and -not $cdpVerified) {
     }
 }
 
-if ($StopAfterSmoke -and $proc -and (-not $proc.HasExited)) {
+if (($StopAfterSmoke -or $failedReason) -and $proc -and (-not $proc.HasExited)) {
     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
 }
 

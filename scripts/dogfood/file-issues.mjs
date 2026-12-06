@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const REPO = 'Aw999Lab/BinanceCopyMonitor-v2';
 
@@ -21,8 +23,15 @@ function gh(args) {
   return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
-function normalizeError(err) {
-  const lines = String(err || 'unknown error').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+function stripAnsi(text) {
+  return String(text || '').replace(/\u001b\[[0-9;]*m/g, '');
+}
+
+export function normalizeError(err) {
+  const lines = stripAnsi(err || 'unknown error')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
   const panicLine = lines.find((l) => /panicked at/i.test(l));
   const smokeLine = lines.find((l) => /LAUNCH SMOKE FAILED:/i.test(l));
   const picked = panicLine || smokeLine || lines[0] || 'unknown error';
@@ -31,11 +40,14 @@ function normalizeError(err) {
     .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, '<ts>')
     .replace(/\bPID=\d+\b/gi, 'PID=<n>')
     .replace(/\b\d+ms\b/g, '<n>ms')
+    .replace(/\(single snapshot:[^)]*\)/gi, '(single snapshot: <snapshot>)')
+    .replace(/\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b/g, '<num>')
+    .replace(/\b\d+\.\d+\b/g, '<num>')
     .trim()
     .slice(0, 160);
 }
 
-function computeSignature(scenario, assertion, version) {
+export function computeSignature(scenario, assertion, version) {
   return crypto
     .createHash('sha1')
     .update(`${scenario}:${assertion}:${version}`)
@@ -82,7 +94,8 @@ function findMatchingIssue(sig, scenario, version) {
   return null;
 }
 
-const { reportPath, dryRun } = parseArgs(process.argv.slice(2));
+export function runCli(argv = process.argv.slice(2)) {
+const { reportPath, dryRun } = parseArgs(argv);
 const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
 const version = report.version || 'unknown';
 
@@ -148,7 +161,7 @@ for (const fail of failures) {
       ``,
       `#### 错误摘要`,
       '```text',
-      String(fail.error).slice(0, 2000),
+      stripAnsi(fail.error).slice(0, 2000),
       '```',
       consoleSnippet ? `\n#### Console Errors\n${consoleSnippet}` : null,
     ]
@@ -183,7 +196,7 @@ for (const fail of failures) {
       ``,
       `#### 失败详情`,
       '```text',
-      String(fail.error).slice(0, 2500),
+      stripAnsi(fail.error).slice(0, 2500),
       '```',
       consoleSnippet ? `\n#### Console Errors\n${consoleSnippet}` : null,
       ``,
@@ -211,3 +224,12 @@ for (const fail of failures) {
 }
 
 console.log(JSON.stringify({ ok: true, actions }, null, 2));
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isMain) {
+  runCli();
+}

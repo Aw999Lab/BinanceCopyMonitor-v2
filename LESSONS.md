@@ -1,4 +1,4 @@
-<!-- reviewed-through: b6d5b7d (2026-12-06) -->
+<!-- reviewed-through: 55b83aa (2026-12-06) -->
 # Lessons from Merged Work
 
 `BinanceCopyMonitor-v2`'s code is written, reviewed, merged, and released by agents. Each night (and after any user-reported regression), recent commits and issues are audited for three failure modes:
@@ -53,6 +53,20 @@ Read this file before changing code. Format each entry as **Rule → Why → Evi
 - **Rule**: Register `tauri_plugin_single_instance` on desktop so a second launch unminimizes/shows/focuses the existing `main` window and exits cleanly (`0`), and verify `-CheckSecondInstance` via `./scripts/smoke-launch.ps1`. Any automated smoke script sharing a WebView2 profile or process name must classify concurrent dogfood/foreign runs as `BLOCKED` (exit `2`) rather than reporting false `PASS` or `FAIL`.
 - **Why**: Closing a close-to-tray window leaves the primary process holding `%LOCALAPPDATA%\com.bcm.terminal\EBWebView` and WebView2 resources; double-clicking the desktop shortcut a second time without single-instance handling hits `HRESULT(0x800700AA)` and silently exits (`101`), looking identical to "won't open". Conversely, concurrent dogfood harnesses running `-ForceRestart` kill sibling `binance-copy-monitor` processes (`ExitCode=-1`) and contaminate test runs unless explicitly blocked and retried.
 - **Evidence**: `Issue #25` caught WebView2 `0x800700AA` on second launch (`b6d5b7d`) plus concurrent `.worktrees/dogfood-harness` `-ForceRestart` (`ExitCode=-1`) interference during verification (`2026-12-06`).
+- **Seen**: `1×` (2026-12-06)
+
+### 7. Dogfood and automation scripts that hash error output must normalize dynamic tokens and carry unit tests
+
+- **Rule**: Any automation script (`scripts/dogfood/file-issues.mjs`, etc.) that hashes or groups failure output must strip ANSI escape sequences and normalize dynamic runtime values (live market prices, snapshots, counts, durations) and include unit tests under `npm test` before merging.
+- **Why**: `122f0da` shipped `scripts/dogfood/file-issues.mjs` with zero unit tests; `normalizeError()` only stripped timestamps, `PID=...`, and `<n>ms`, leaving live BTC price snapshots (`44,772.3` vs `44,789.3`) unstripped and producing distinct SHA1 signatures for the exact same `v0.4.2` `futures-kline` timeout, while also leaking raw ANSI escape codes into issue comments.
+- **Evidence**: `122f0da` (`scripts/dogfood/file-issues.mjs` + `01-futures-kline.mjs`) caused duplicate Issue `#30` alongside `#26` on `v0.4.2` and raw `^[[2m` ANSI codes in `#27` recurrence comments.
+- **Seen**: `1×` (2026-12-06)
+
+### 8. Never weaken release smoke gates by redirecting `WEBVIEW2_USER_DATA_FOLDER` or skipping `-CheckSecondInstance`
+
+- **Rule**: Release launch-smoke gates (`scripts/smoke-launch.ps1` and `.github/workflows/release.yml`) must test the real default WebView2 user-data profile and verify `-CheckSecondInstance`; never replace the release smoke gate with an isolated-profile CDP harness.
+- **Why**: `122f0da` replaced `scripts/smoke-launch.ps1` with a wrapper around `scripts/dogfood/launch-smoke.ps1` (which isolates `WEBVIEW2_USER_DATA_FOLDER` to `dogfood-runs/webview2-<port>` and omits second-instance verification), hiding the `%LOCALAPPDATA%\com.bcm.terminal\EBWebView` lock collision (`0x800700AA`) until users hit `Issue #25` and forcing `scripts/smoke-launch.ps1` to be completely reworked 7 minutes later in `55b83aa` (while `.github/workflows/release.yml` still invokes `dogfood/launch-smoke.ps1` without `-CheckSecondInstance`).
+- **Evidence**: `122f0da` (`scripts/smoke-launch.ps1` + `.github/workflows/release.yml`) → `Issue #25` (`v0.4.2` second-launch WebView2 panic) → `55b83aa` (full rework of `scripts/smoke-launch.ps1` with `-CheckSecondInstance`).
 - **Seen**: `1×` (2026-12-06)
 
 ---
