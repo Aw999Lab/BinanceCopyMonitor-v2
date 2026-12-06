@@ -14,6 +14,20 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $ExePath = (Resolve-Path $Exe).Path
 $ExeName = [System.IO.Path]::GetFileName($ExePath)
 
+$mySelf = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue
+$ancestorIds = @($PID)
+if ($mySelf -and $mySelf.ParentProcessId) { $ancestorIds += [int]$mySelf.ParentProcessId }
+
+$activePeer = Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object {
+        ($ancestorIds -notcontains [int]$_.ProcessId) -and
+        ($_.CommandLine -match "dogfood[\\/](run|launch-smoke)\.ps1|scripts[\\/]smoke-launch\.ps1")
+    }
+if ($activePeer) {
+    Write-Host ("BLOCKED: Concurrent dogfood/smoke process detected (PID={0})." -f ($activePeer.ProcessId -join ",")) -ForegroundColor Yellow
+    exit 2
+}
+
 function Test-CdpListening {
     param([int]$CdpPort)
     try {

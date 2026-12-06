@@ -12,6 +12,39 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $RunsRoot = Join-Path $RepoRoot "dogfood-runs"
+New-Item -ItemType Directory -Force -Path $RunsRoot | Out-Null
+
+$mySelf = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue
+$ancestorIds = @($PID)
+if ($mySelf -and $mySelf.ParentProcessId) { $ancestorIds += [int]$mySelf.ParentProcessId }
+
+$activePeer = Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object {
+        ($ancestorIds -notcontains [int]$_.ProcessId) -and
+        ($_.CommandLine -match "dogfood[\\/](run|launch-smoke)\.ps1|scripts[\\/]smoke-launch\.ps1")
+    }
+if ($activePeer) {
+    Write-Host ("BLOCKED: Concurrent dogfood/smoke process detected (PID={0}). Skipping overlapping run." -f ($activePeer.ProcessId -join ",")) -ForegroundColor Yellow
+    exit 2
+}
+
+$lockFile = Join-Path $RunsRoot ".dogfood.lock"
+if (Test-Path -LiteralPath $lockFile) {
+    $lockPidRaw = (Get-Content -LiteralPath $lockFile -Raw -ErrorAction SilentlyContinue)
+    if ($lockPidRaw -match '^\s*(\d+)\s*$') {
+        $lockPid = [int]$matches[1]
+        if ($lockPid -ne $PID) {
+            $lockProc = Get-Process -Id $lockPid -ErrorAction SilentlyContinue
+            if ($lockProc -and ($lockProc.ProcessName -match 'pwsh|powershell')) {
+                Write-Host "BLOCKED: Active dogfood lock held by PID=$lockPid. Skipping overlapping run." -ForegroundColor Yellow
+                exit 2
+            }
+        }
+    }
+}
+
+Set-Content -LiteralPath $lockFile -Value "$PID" -Encoding ASCII
+try {
 $RunId = Get-Date -Format "yyyyMMdd-HHmmss"
 $RunDir = Join-Path $RunsRoot $RunId
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
@@ -75,6 +108,11 @@ $smokeOutput = ($smokeOutText + "`n" + $smokeErrText).Trim()
 
 $reportPath = Join-Path $RunDir "report.json"
 $summaryPath = Join-Path $RunDir "summary.md"
+
+if ($smokeExit -eq 2) {
+    Write-Host "BLOCKED: Launch smoke reported concurrent interference; skipping scenario run." -ForegroundColor Yellow
+    exit 2
+}
 
 if ($smokeExit -ne 0) {
     Write-Warning "Launch smoke failed for $targetTag!"
@@ -154,3 +192,11 @@ if (-not $SkipFileIssues -and (Test-Path $reportPath)) {
 Write-Host "==> Dogfood report: $summaryPath" -ForegroundColor Cyan
 if ($scExit -ne 0) { exit $scExit }
 exit 0
+} finally {
+    if (Test-Path -LiteralPath $lockFile) {
+        $owner = (Get-Content -LiteralPath $lockFile -Raw -ErrorAction SilentlyContinue)
+        if ($owner -and $owner.Trim() -eq "$PID") {
+            Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}

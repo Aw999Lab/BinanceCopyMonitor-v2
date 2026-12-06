@@ -1,7 +1,10 @@
 export const name = 'copy-trading';
 
 export async function run(page, ctx) {
-  await page.getByRole('button', { name: '跟单交易', exact: true }).click();
+  await page.bringToFront().catch(() => {});
+  const copyNavBtn = page.getByRole('button', { name: '跟单交易', exact: true });
+  await copyNavBtn.waitFor({ state: 'visible', timeout: 10000 });
+  await copyNavBtn.click();
   await page.locator('.ct-container').waitFor({ state: 'visible', timeout: 10000 });
 
   // Ensure we're on the public lobby tab
@@ -27,8 +30,17 @@ export async function run(page, ctx) {
   let addedWatch = false;
   try {
     await page.locator('.ct-card', { hasText: targetNickname }).first().click();
-    // Wait for LeadTraderDetailView to load
-    await page.getByText('项目表现').waitFor({ state: 'visible', timeout: 20000 });
+    // Wait for LeadTraderDetailView to load (or fail fast if backend error banner renders)
+    await Promise.race([
+      page.getByText('项目表现').waitFor({ state: 'visible', timeout: 20000 }),
+      page
+        .locator('.ct-container', { hasText: /获取带单主页失败：/ })
+        .waitFor({ state: 'visible', timeout: 20000 })
+        .then(async () => {
+          const msg = await page.locator('.ct-container').innerText();
+          throw new Error(msg.slice(0, 400));
+        }),
+    ]);
 
     // Use StandardSilent ("观察池") so phone_call_enabled is false (zero risk of accidental phone alert)
     const watchBtn = page.getByRole('button', { name: '观察池', exact: true });
