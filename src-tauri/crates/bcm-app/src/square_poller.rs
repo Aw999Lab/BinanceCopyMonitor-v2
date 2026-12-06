@@ -26,13 +26,112 @@ pub fn matches_watched_creator(post: &SquarePost, creator: &WatchedSquareCreator
         || (!c_name.is_empty() && post.author_name.eq_ignore_ascii_case(c_name))
 }
 
+fn is_url_like_target(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("//")
+        || lower.starts_with('/')
+        || lower.starts_with("www.")
+        || lower.starts_with("mailto:")
+}
+
+fn find_balanced_paren_end(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' && bytes.get(idx + 1) == Some(&b'\n') {
+            return None;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+pub fn strip_markdown_links(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+
+    while i < raw.len() {
+        let rest = &raw[i..];
+        let is_image = rest.starts_with("![");
+        let bracket_start = if is_image { i + 1 } else { i };
+
+        if (is_image || rest.starts_with('[')) && raw[bracket_start..].starts_with('[') {
+            if let Some(rel_close) = raw[bracket_start + 1..].find(']') {
+                let bracket_close = bracket_start + 1 + rel_close;
+                let label = &raw[bracket_start + 1..bracket_close];
+                if !label.contains('[') && !label.contains("\n\n") {
+                    let mut after = &raw[bracket_close + 1..];
+                    let mut seen_nl = false;
+                    while let Some(first) = after.chars().next() {
+                        if first == ' ' || first == '\t' {
+                            after = &after[first.len_utf8()..];
+                        } else if (first == '\r' || first == '\n') && !seen_nl {
+                            after = after
+                                .strip_prefix("\r\n")
+                                .unwrap_or_else(|| &after[first.len_utf8()..]);
+                            seen_nl = true;
+                        } else {
+                            break;
+                        }
+                    }
+                    if after.starts_with('(') {
+                        if let Some(paren_end) = find_balanced_paren_end(after) {
+                            let target = after[1..paren_end].trim();
+                            if is_url_like_target(target) {
+                                let clean_label =
+                                    label.split_whitespace().collect::<Vec<_>>().join(" ");
+                                if is_image {
+                                    if !clean_label.is_empty()
+                                        && !clean_label.eq_ignore_ascii_case("image")
+                                        && !clean_label.eq_ignore_ascii_case("img")
+                                    {
+                                        out.push_str(&format!("[图片: {clean_label}]"));
+                                    }
+                                } else if target.to_ascii_lowercase().contains("/square/profile/") {
+                                    if !clean_label.starts_with('@') {
+                                        out.push('@');
+                                    }
+                                    out.push_str(&clean_label);
+                                } else {
+                                    out.push_str(&clean_label);
+                                }
+                                i = raw.len() - after[paren_end + 1..].len();
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
 fn summarize_post_for_alert(post: &SquarePost) -> String {
     let raw = post
         .title
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&post.body);
-    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = strip_markdown_links(raw);
+    let compact: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let clipped: String = compact.chars().take(90).collect();
     if compact.chars().count() > 90 {
         format!("{clipped}…")
@@ -299,5 +398,20 @@ mod tests {
         assert_eq!(ev.severity, AlertSeverity::Important);
         assert_eq!(ev.symbol.as_deref(), Some("BTCUSDT"));
         assert!(ev.title.contains("首席操盘手"));
+    }
+
+    #[test]
+    fn test_summarize_post_for_alert_strips_markdown_links() {
+        let mut post = sample_post("post-md", "UID_CHIEF", 1_796_000_500);
+        post.body = "Watch [Ivan Labrie](https://www.binance.com/en/square/profile/ivan_labrie) and [FOMC Note](https://www.binance.com/en/square/post/999) now.".into();
+        let summary = summarize_post_for_alert(&post);
+        assert!(
+            summary.contains("@Ivan Labrie") && summary.contains("FOMC Note"),
+            "unexpected summary: {summary}"
+        );
+        assert!(
+            !summary.contains("https://") && !summary.contains("]("),
+            "raw markdown link leaked into alert summary: {summary}"
+        );
     }
 }

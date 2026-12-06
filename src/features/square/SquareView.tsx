@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BcmBridge,
   SquareComment,
@@ -7,6 +7,12 @@ import type {
   WatchedSquareCreatorRecord,
 } from '../../bridge/types';
 import { SquareActionSvg, SquareVerifiedBadgeSvg } from '../../design-system/icons';
+import {
+  formatSquareText,
+  parseSquareTextSegments,
+  truncateSquareSegments,
+  type SquareTextSegment,
+} from './formatSquareText';
 
 type SquareLeftTab = 'discover' | 'watched' | 'news' | 'bookmarks';
 
@@ -21,6 +27,30 @@ interface SquareViewProps {
   onRefreshWatchedCreators: (list: WatchedSquareCreatorRecord[]) => void;
   onRefreshBookmarks: (list: SquarePost[]) => void;
   onJumpToFuturesChart: (symbol: string) => void;
+}
+
+function SquareRichText({ segments }: { segments: SquareTextSegment[] }) {
+  return (
+    <>
+      {segments.map((seg, idx) => {
+        if (seg.kind === 'mention') {
+          return (
+            <span key={idx} className="sq-inline-mention">
+              {seg.text}
+            </span>
+          );
+        }
+        if (seg.kind === 'link') {
+          return (
+            <span key={idx} className="sq-inline-link" title={seg.url}>
+              {seg.text}
+            </span>
+          );
+        }
+        return <Fragment key={idx}>{seg.text}</Fragment>;
+      })}
+    </>
+  );
 }
 
 function formatCompactCount(n: number): string {
@@ -316,7 +346,7 @@ export function SquareView({
         p.author_name.toLowerCase().includes(q) ||
         p.username.toLowerCase().includes(q) ||
         (p.title ?? '').toLowerCase().includes(q) ||
-        p.body.toLowerCase().includes(q) ||
+        formatSquareText(p.body).toLowerCase().includes(q) ||
         p.coin_tags.some((t) => t.code.toLowerCase().includes(q)),
     );
   }, [
@@ -468,6 +498,10 @@ export function SquareView({
   const renderQuoteCard = (post: SquarePost) => {
     const q = post.quote_post;
     if (!q) return null;
+    const { segments: quoteSegments } = truncateSquareSegments(
+      parseSquareTextSegments(q.body),
+      180,
+    );
     return (
       <div
         style={{
@@ -484,8 +518,7 @@ export function SquareView({
         </div>
         {q.title && <div style={{ fontWeight: 600, marginBottom: 4 }}>{q.title}</div>}
         <div style={{ color: 'var(--color-SecondaryText)', lineHeight: '18px' }}>
-          {q.body.slice(0, 180)}
-          {q.body.length > 180 ? '…' : ''}
+          <SquareRichText segments={quoteSegments} />
         </div>
       </div>
     );
@@ -817,7 +850,7 @@ export function SquareView({
                     color: 'var(--color-PrimaryText)',
                   }}
                 >
-                  {detailPost.body}
+                  <SquareRichText segments={parseSquareTextSegments(detailPost.body)} />
                 </div>
 
                 {detailPost.images.length > 0 && (
@@ -914,7 +947,7 @@ export function SquareView({
                         </div>
                       )}
                       <p style={{ fontSize: 13, lineHeight: '20px', marginTop: 5, whiteSpace: 'pre-wrap' }}>
-                        {cmt.comment}
+                        <SquareRichText segments={parseSquareTextSegments(cmt.comment)} />
                       </p>
                       <div
                         style={{
@@ -1040,8 +1073,8 @@ export function SquareView({
 
               {visiblePosts.map((post) => {
                 const watched = isPostAuthorWatched(post);
-                const previewBody =
-                  post.body.length > 260 ? `${post.body.slice(0, 260)}…` : post.body;
+                const { segments: previewSegments, truncated: isBodyTruncated } =
+                  truncateSquareSegments(parseSquareTextSegments(post.body), 260);
                 return (
                   <article
                     key={post.id}
@@ -1095,9 +1128,9 @@ export function SquareView({
                         wordBreak: 'break-word',
                       }}
                     >
-                      {previewBody}
+                      <SquareRichText segments={previewSegments} />
                     </p>
-                    {post.body.length > 260 && (
+                    {isBodyTruncated && (
                       <div style={{ color: 'var(--color-PrimaryYellow)', fontSize: 12, marginTop: 4 }}>
                         展开全文与公开评论 ({post.comment_count}) →
                       </div>
