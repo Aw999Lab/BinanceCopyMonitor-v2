@@ -1,0 +1,552 @@
+use crate::{BinanceNetError, EndpointPool};
+use bcm_core::{
+    default_symbol_trade_spec, KlineBar, OrderBookLevel, OrderBookSnapshot, PublicTradeTick,
+    SymbolTradeSpec,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::RwLock;
+use ts_rs::TS;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FuturesMarketSnapshot {
+    pub symbol: String,
+    pub interval: String,
+    pub spec: SymbolTradeSpec,
+    pub klines: Vec<KlineBar>,
+    pub depth: OrderBookSnapshot,
+    pub recent_trades: Vec<PublicTradeTick>,
+    #[ts(type = "number")]
+    pub fetched_at_ms: i64,
+}
+
+pub fn normalize_kline_interval(raw: &str) -> Result<&'static str, BinanceNetError> {
+    match raw.trim() {
+        "1m" => Ok("1m"),
+        "5m" => Ok("5m"),
+        "15m" => Ok("15m"),
+        "1h" => Ok("1h"),
+        "4h" => Ok("4h"),
+        "1d" => Ok("1d"),
+        other => Err(BinanceNetError::InvalidPayload(format!(
+            "unsupported kline interval: {other}"
+        ))),
+    }
+}
+
+pub fn validate_futures_symbol(raw: &str) -> Result<String, BinanceNetError> {
+    let s = raw.trim().to_ascii_uppercase();
+    if s.is_empty() || s.len() > 24 || !s.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(BinanceNetError::InvalidPayload(format!(
+            "invalid contract symbol: {raw}"
+        )));
+    }
+    Ok(s)
+}
+
+pub fn parse_f64_val(v: Option<&Value>) -> Option<f64> {
+    let raw = v?;
+    let parsed = match raw {
+        Value::Number(n) => n.as_f64()?,
+        Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    parsed.is_finite().then_some(parsed)
+}
+
+pub fn parse_i64_val(v: Option<&Value>) -> Option<i64> {
+    let raw = v?;
+    match raw {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+pub fn parse_depth_levels(arr: Option<&Vec<Value>>, limit: usize) -> Vec<OrderBookLevel> {
+    let Some(rows) = arr else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(rows.len().min(limit));
+    let mut running = 0.0_f64;
+    for row in rows {
+        let Some(pair) = row.as_array() else {
+            continue;
+        };
+        let Some(price) = parse_f64_val(pair.first()).filter(|&p| p > 0.0) else {
+            continue;
+        };
+        let Some(qty) = parse_f64_val(pair.get(1)).filter(|&q| q > 0.0) else {
+            continue;
+        };
+        running += qty;
+        out.push(OrderBookLevel {
+            price,
+            qty,
+            total: running,
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+fn decimals_from_step_str(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let (_, frac) = trimmed.split_once('.')?;
+    let sig = frac.trim_end_matches('0');
+    Some(sig.len() as u32)
+}
+
+#[derive(Debug, Clone)]
+pub struct FuturesMarketClient {
+    pool: Arc<EndpointPool>,
+    specs_cache: Arc<RwLock<HashMap<String, SymbolTradeSpec>>>,
+}
+
+impl FuturesMarketClient {
+    pub fn new(pool: Arc<EndpointPool>) -> Self {
+        Self {
+            pool,
+            specs_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_shared_cache(
+        pool: Arc<EndpointPool>,
+        specs_cache: Arc<RwLock<HashMap<String, SymbolTradeSpec>>>,
+    ) -> Self {
+        Self { pool, specs_cache }
+    }
+
+    pub async fn fetch_exchange_specs(
+        &self,
+    ) -> Result<HashMap<String, SymbolTradeSpec>, BinanceNetError> {
+        let root = self.pool.get_json("/fapi/v1/exchangeInfo").await?;
+        let Some(symbols) = root.get("symbols").and_then(|v| v.as_array()) else {
+            return Err(BinanceNetError::InvalidPayload(
+                "expected symbols array from /fapi/v1/exchangeInfo".into(),
+            ));
+        };
+
+        let mut map = HashMap::with_capacity(symbols.len());
+        for item in symbols {
+            let Some(sym) = item
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let base_asset = item
+                .get("baseAsset")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let quote_asset = item
+                .get("quoteAsset")
+                .and_then(|v| v.as_str())
+                .unwrap_or("USDT")
+                .to_string();
+            let mut price_precision = item
+                .get("pricePrecision")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2) as u32;
+            let mut quantity_precision = item
+                .get("quantityPrecision")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3) as u32;
+
+            let mut tick_size = 0.01;
+            let mut step_size = 0.001;
+            let mut min_qty = 0.001;
+            let mut min_notional = 5.0;
+
+            if let Some(filters) = item.get("filters").and_then(|v| v.as_array()) {
+                for f in filters {
+                    let ftype = f.get("filterType").and_then(|v| v.as_str()).unwrap_or("");
+                    match ftype {
+                        "PRICE_FILTER" => {
+                            if let Some(ts_str) = f.get("tickSize").and_then(|v| v.as_str()) {
+                                if let Some(ts) = ts_str.parse::<f64>().ok().filter(|&x| x > 0.0) {
+                                    tick_size = ts;
+                                    if let Some(d) = decimals_from_step_str(ts_str) {
+                                        price_precision = d;
+                                    }
+                                }
+                            }
+                        }
+                        "LOT_SIZE" => {
+                            if let Some(ss_str) = f.get("stepSize").and_then(|v| v.as_str()) {
+                                if let Some(ss) = ss_str.parse::<f64>().ok().filter(|&x| x > 0.0) {
+                                    step_size = ss;
+                                    quantity_precision = decimals_from_step_str(ss_str).unwrap_or(0);
+                                }
+                            }
+                            if let Some(mq) = parse_f64_val(f.get("minQty")).filter(|&x| x > 0.0) {
+                                min_qty = mq;
+                            }
+                        }
+                        "MIN_NOTIONAL" => {
+                            if let Some(mn) = parse_f64_val(f.get("notional")).filter(|&x| x > 0.0)
+                            {
+                                min_notional = mn;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            map.insert(
+                sym.clone(),
+                SymbolTradeSpec {
+                    symbol: sym,
+                    base_asset,
+                    quote_asset,
+                    tick_size,
+                    step_size,
+                    min_qty,
+                    min_notional,
+                    price_precision,
+                    quantity_precision,
+                },
+            );
+        }
+
+        if map.is_empty() {
+            return Err(BinanceNetError::InvalidPayload(
+                "empty symbol specs in /fapi/v1/exchangeInfo".into(),
+            ));
+        }
+
+        {
+            let mut guard = self.specs_cache.write().await;
+            *guard = map.clone();
+        }
+        Ok(map)
+    }
+
+    pub async fn get_or_fetch_spec(&self, symbol: &str) -> SymbolTradeSpec {
+        let sym = symbol.trim().to_ascii_uppercase();
+        if let Some(cached) = self.specs_cache.read().await.get(&sym).cloned() {
+            return cached;
+        }
+        if let Ok(map) = self.fetch_exchange_specs().await {
+            if let Some(found) = map.get(&sym).cloned() {
+                return found;
+            }
+        }
+        default_symbol_trade_spec(&sym)
+    }
+
+    pub async fn fetch_klines(
+        &self,
+        symbol: &str,
+        interval: &str,
+        limit: usize,
+    ) -> Result<Vec<KlineBar>, BinanceNetError> {
+        let sym = validate_futures_symbol(symbol)?;
+        let int = normalize_kline_interval(interval)?;
+        let lim = limit.clamp(10, 500);
+        let path = format!("/fapi/v1/klines?symbol={sym}&interval={int}&limit={lim}");
+        let root = self.pool.get_json(&path).await?;
+        let Some(rows) = root.as_array() else {
+            return Err(BinanceNetError::InvalidPayload(
+                "expected array from /fapi/v1/klines".into(),
+            ));
+        };
+
+        let mut bars = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(cols) = row.as_array() else {
+                continue;
+            };
+            let Some(open_time_ms) = parse_i64_val(cols.first()) else {
+                continue;
+            };
+            let Some(open) = parse_f64_val(cols.get(1)).filter(|&v| v > 0.0) else {
+                continue;
+            };
+            let Some(high) = parse_f64_val(cols.get(2)).filter(|&v| v > 0.0) else {
+                continue;
+            };
+            let Some(low) = parse_f64_val(cols.get(3)).filter(|&v| v > 0.0) else {
+                continue;
+            };
+            let Some(close) = parse_f64_val(cols.get(4)).filter(|&v| v > 0.0) else {
+                continue;
+            };
+            let volume = parse_f64_val(cols.get(5)).unwrap_or(0.0);
+            let close_time_ms = parse_i64_val(cols.get(6)).unwrap_or(open_time_ms);
+            let quote_volume = parse_f64_val(cols.get(7)).unwrap_or(0.0);
+            bars.push(KlineBar {
+                open_time_ms,
+                open,
+                high,
+                low,
+                close,
+                volume,
+                close_time_ms,
+                quote_volume,
+                is_closed: true,
+            });
+        }
+        if let Some(last) = bars.last_mut() {
+            last.is_closed = false;
+        }
+        if bars.is_empty() {
+            return Err(BinanceNetError::InvalidPayload(format!(
+                "no valid klines returned for {sym} {int}"
+            )));
+        }
+        Ok(bars)
+    }
+
+    pub async fn fetch_depth(
+        &self,
+        symbol: &str,
+        limit: usize,
+    ) -> Result<OrderBookSnapshot, BinanceNetError> {
+        let sym = validate_futures_symbol(symbol)?;
+        let lim = match limit {
+            0..=5 => 5,
+            6..=10 => 10,
+            11..=20 => 20,
+            21..=50 => 50,
+            _ => 100,
+        };
+        let path = format!("/fapi/v1/depth?symbol={sym}&limit={lim}");
+        let root = self.pool.get_json(&path).await?;
+        let asks = parse_depth_levels(root.get("asks").and_then(|v| v.as_array()), lim);
+        let bids = parse_depth_levels(root.get("bids").and_then(|v| v.as_array()), lim);
+        if asks.is_empty() && bids.is_empty() {
+            return Err(BinanceNetError::InvalidPayload(format!(
+                "empty order book returned for {sym}"
+            )));
+        }
+        let updated_at_ms = parse_i64_val(root.get("T"))
+            .or_else(|| parse_i64_val(root.get("E")))
+            .unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0)
+            });
+        Ok(OrderBookSnapshot {
+            symbol: sym,
+            asks,
+            bids,
+            updated_at_ms,
+        })
+    }
+
+    pub async fn fetch_recent_trades(
+        &self,
+        symbol: &str,
+        limit: usize,
+    ) -> Result<Vec<PublicTradeTick>, BinanceNetError> {
+        let sym = validate_futures_symbol(symbol)?;
+        let lim = limit.clamp(1, 100);
+        let path = format!("/fapi/v1/aggTrades?symbol={sym}&limit={lim}");
+        let root = self.pool.get_json(&path).await?;
+        let Some(rows) = root.as_array() else {
+            return Err(BinanceNetError::InvalidPayload(
+                "expected array from /fapi/v1/aggTrades".into(),
+            ));
+        };
+        let mut trades = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(price) = parse_f64_val(row.get("p")).filter(|&v| v > 0.0) else {
+                continue;
+            };
+            let Some(qty) = parse_f64_val(row.get("q")).filter(|&v| v > 0.0) else {
+                continue;
+            };
+            let id = parse_i64_val(row.get("a")).unwrap_or(0);
+            let timestamp_ms = parse_i64_val(row.get("T")).unwrap_or(0);
+            let is_buyer_maker = row.get("m").and_then(|v| v.as_bool()).unwrap_or(false);
+            trades.push(PublicTradeTick {
+                id,
+                symbol: sym.clone(),
+                price,
+                qty,
+                is_buyer_maker,
+                timestamp_ms,
+            });
+        }
+        trades.sort_by_key(|t| std::cmp::Reverse((t.timestamp_ms, t.id)));
+        Ok(trades)
+    }
+
+    pub async fn fetch_market_snapshot(
+        &self,
+        symbol: &str,
+        interval: &str,
+    ) -> Result<FuturesMarketSnapshot, BinanceNetError> {
+        let sym = validate_futures_symbol(symbol)?;
+        let int = normalize_kline_interval(interval)?;
+        let (klines_res, depth_res, trades_res, spec) = tokio::join!(
+            self.fetch_klines(&sym, int, 200),
+            self.fetch_depth(&sym, 20),
+            self.fetch_recent_trades(&sym, 30),
+            self.get_or_fetch_spec(&sym),
+        );
+        let klines = klines_res?;
+        let depth = depth_res?;
+        let recent_trades = trades_res.unwrap_or_default();
+        let fetched_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        Ok(FuturesMarketSnapshot {
+            symbol: sym,
+            interval: int.to_string(),
+            spec,
+            klines,
+            depth,
+            recent_trades,
+            fetched_at_ms,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcm_core::ProxyMode;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_futures_router() -> (String, String) {
+        let l451 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr451 = l451.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l451.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 1024];
+                    let _ = s.read(&mut b).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 451 Restricted\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let lok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addrok = lok.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = lok.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+
+                    let body = if first.contains("/fapi/v1/exchangeInfo") {
+                        r#"{"symbols":[{"symbol":"SOLUSDT","baseAsset":"SOL","quoteAsset":"USDT","pricePrecision":4,"quantityPrecision":0,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.0100"},{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1"},{"filterType":"MIN_NOTIONAL","notional":"5"}]}]}"#.to_string()
+                    } else if first.contains("/fapi/v1/klines") {
+                        r#"[
+                            [1796450000000,"210.50","215.00","209.00","214.20","12000.0",1796450899999,"2550000.0",510,"7000","1480000","0"],
+                            [1796450900000,"214.20","218.50","213.80","217.90","15400.0",1796451799999,"3320000.0",620,"9200","1990000","0"]
+                        ]"#.to_string()
+                    } else if first.contains("/fapi/v1/depth") {
+                        r#"{"lastUpdateId":999,"T":1796451799000,"asks":[["218.00","10.5"],["218.05","20.0"]],"bids":[["217.90","15.0"],["217.85","25.5"]]}"#.to_string()
+                    } else if first.contains("/fapi/v1/aggTrades") {
+                        r#"[{"a":1001,"p":"217.88","q":"5.2","T":1796451798000,"m":true},{"a":1002,"p":"217.90","q":"12.4","T":1796451799000,"m":false}]"#.to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        (format!("http://{addr451}"), format!("http://{addrok}"))
+    }
+
+    #[tokio::test]
+    async fn test_futures_market_client_fails_over_451_and_parses_klines_depth_trades_and_specs() {
+        let (u451, uok) = spawn_futures_router().await;
+        let pool = Arc::new(
+            EndpointPool::new(vec![u451, uok], ProxyMode::DirectFirstAuto, Duration::from_secs(2))
+                .unwrap(),
+        );
+        let client = FuturesMarketClient::new(pool);
+
+        let snap = client
+            .fetch_market_snapshot("SOLUSDT", "15m")
+            .await
+            .expect("failover and fetch snapshot");
+
+        assert_eq!(snap.symbol, "SOLUSDT");
+        assert_eq!(snap.interval, "15m");
+        assert_eq!(snap.spec.step_size, 1.0);
+        assert_eq!(snap.spec.quantity_precision, 0);
+        assert_eq!(snap.spec.min_notional, 5.0);
+        assert_eq!(snap.klines.len(), 2);
+        assert!((snap.klines[1].close - 217.90).abs() < 1e-6);
+        assert_eq!(snap.depth.asks.len(), 2);
+        assert!((snap.depth.asks[1].total - 30.5).abs() < 1e-6);
+        assert_eq!(snap.depth.bids.len(), 2);
+        assert!((snap.depth.bids[1].total - 40.5).abs() < 1e-6);
+        assert_eq!(snap.recent_trades.len(), 2);
+        assert_eq!(snap.recent_trades[0].id, 1002);
+    }
+
+    #[test]
+    fn test_normalize_kline_interval_accepts_6_timeframes_and_rejects_invalid() {
+        for tf in ["1m", "5m", "15m", "1h", "4h", "1d"] {
+            assert_eq!(normalize_kline_interval(tf).unwrap(), tf);
+        }
+        assert!(normalize_kline_interval("3y").is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live Binance endpoints; run manually for real surface verification"]
+    async fn test_live_binance_futures_klines_depth_trades_and_specs() {
+        use crate::DEFAULT_FAPI_ENDPOINTS;
+        let urls: Vec<String> = DEFAULT_FAPI_ENDPOINTS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let pool = Arc::new(
+            EndpointPool::new(urls, ProxyMode::DirectFirstAuto, Duration::from_secs(6)).unwrap(),
+        );
+        let client = FuturesMarketClient::new(pool);
+        let snap = client
+            .fetch_market_snapshot("BTCUSDT", "15m")
+            .await
+            .expect("live BTCUSDT 15m snapshot");
+        assert_eq!(snap.symbol, "BTCUSDT");
+        assert!(snap.klines.len() >= 100);
+        assert!(!snap.depth.asks.is_empty());
+        assert!(!snap.depth.bids.is_empty());
+        assert!(!snap.recent_trades.is_empty());
+        assert!(snap.spec.step_size > 0.0);
+        println!(
+            "LIVE_VERIFY BTCUSDT 15m: klines={} close={} asks={} bids={} trades={} step_size={} min_notional={}",
+            snap.klines.len(),
+            snap.klines.last().unwrap().close,
+            snap.depth.asks.len(),
+            snap.depth.bids.len(),
+            snap.recent_trades.len(),
+            snap.spec.step_size,
+            snap.spec.min_notional
+        );
+    }
+}

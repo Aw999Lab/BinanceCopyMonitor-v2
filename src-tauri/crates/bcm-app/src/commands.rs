@@ -3,14 +3,16 @@ use bcm_anomaly::{
     LiquidationOrderTick, PriceAlertRule,
 };
 use bcm_binance::{
-    spawn_anomaly_ws_stream, spawn_mini_ticker_stream_with_proxy, AnomalyWsEvent, CopyTradeClient,
-    DerivativesClient, EndpointPool, LobbyPage, LobbyQuery, TraderFullSnapshot,
+    build_futures_market_ws_urls, normalize_kline_interval, spawn_anomaly_ws_stream,
+    spawn_futures_market_ws_stream, spawn_mini_ticker_stream_with_proxy, validate_futures_symbol,
+    AnomalyWsEvent, CopyTradeClient, DerivativesClient, EndpointPool, FuturesMarketClient,
+    FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery, TraderFullSnapshot,
     DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
     DEFAULT_FSTREAM_WS_URLS,
 };
 use bcm_core::{
     redact_secret, AlertCategory, AlertEvent, AlertSeverity, AppSettings, EndpointHealth,
-    ProxyMode, TickerTick,
+    KlineBar, ProxyMode, SymbolTradeSpec, TickerTick,
 };
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
 use bcm_storage::{
@@ -76,11 +78,19 @@ pub struct SecretStatus {
     pub coinglass_api_key_masked: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TestChannelResult {
     pub ok: bool,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FuturesKlineUpdate {
+    pub symbol: String,
+    pub interval: String,
+    pub bar: KlineBar,
 }
 
 pub struct AppCoreState {
@@ -94,6 +104,10 @@ pub struct AppCoreState {
     pub anomaly_ws_rx: Mutex<Option<mpsc::Receiver<AnomalyWsEvent>>>,
     pub funding_cache: RwLock<Vec<FundingRateRankItem>>,
     pub recent_liquidations: RwLock<VecDeque<LiquidationOrderTick>>,
+    pub futures_specs_cache: Arc<RwLock<HashMap<String, SymbolTradeSpec>>>,
+    pub futures_ws_cancel: Mutex<Option<CancellationToken>>,
+    pub futures_app_handle: Mutex<Option<AppHandle>>,
+    pub active_futures_sub: Mutex<(String, String)>,
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
     pub overlay_gen: Arc<OverlayGeneration>,
     pub shutdown: CancellationToken,
@@ -153,6 +167,10 @@ impl AppCoreState {
             anomaly_ws_rx: Mutex::new(Some(anomaly_ws_rx)),
             funding_cache: RwLock::new(Vec::new()),
             recent_liquidations: RwLock::new(VecDeque::new()),
+            futures_specs_cache: Arc::new(RwLock::new(HashMap::new())),
+            futures_ws_cancel: Mutex::new(None),
+            futures_app_handle: Mutex::new(None),
+            active_futures_sub: Mutex::new(("BTCUSDT".to_string(), "15m".to_string())),
             ws_worker_cancel: Mutex::new(None),
             overlay_gen: Arc::new(OverlayGeneration::default()),
             shutdown: CancellationToken::new(),
@@ -171,6 +189,103 @@ impl AppCoreState {
             .map(|s| s.proxy_mode)
             .unwrap_or_default();
         DerivativesClient::with_proxy(pool, &proxy)
+    }
+
+    pub async fn futures_client(&self) -> FuturesMarketClient {
+        let pool = self.endpoint_pool.read().await.clone();
+        FuturesMarketClient::with_shared_cache(pool, self.futures_specs_cache.clone())
+    }
+
+    pub fn set_futures_app_handle(&self, app: AppHandle) {
+        let mut guard = self
+            .futures_app_handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = Some(app);
+    }
+
+    pub fn subscribe_futures_stream(&self, symbol: &str, interval: &str) -> Result<(), String> {
+        let sym = validate_futures_symbol(symbol).map_err(|e| e.to_string())?;
+        let int = normalize_kline_interval(interval).map_err(|e| e.to_string())?;
+        {
+            let mut sub = self
+                .active_futures_sub
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *sub = (sym, int.to_string());
+        }
+        let proxy = self
+            .get_settings_sync()
+            .map(|s| s.proxy_mode)
+            .unwrap_or_default();
+        self.restart_futures_ws_stream(proxy);
+        Ok(())
+    }
+
+    pub fn restart_futures_ws_stream(&self, proxy_mode: ProxyMode) {
+        let (symbol, interval) = {
+            self.active_futures_sub
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        };
+        let app_opt = {
+            self.futures_app_handle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        };
+        let child_cancel = self.shutdown.child_token();
+        {
+            let mut guard = self
+                .futures_ws_cancel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = guard.take() {
+                prev.cancel();
+            }
+            *guard = Some(child_cancel.clone());
+        }
+
+        let Some(app) = app_opt else {
+            return;
+        };
+
+        let ws_urls = build_futures_market_ws_urls(&symbol, &interval);
+        let (tx, mut rx) = mpsc::channel::<FuturesWsEvent>(256);
+        std::mem::drop(spawn_futures_market_ws_stream(
+            ws_urls,
+            proxy_mode,
+            tx,
+            child_cancel.clone(),
+        ));
+
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = child_cancel.cancelled() => break,
+                    ev_opt = rx.recv() => {
+                        let Some(ev) = ev_opt else {
+                            break;
+                        };
+                        match ev {
+                            FuturesWsEvent::Kline { symbol, interval, bar } => {
+                                let _ = app.emit(
+                                    "futures-kline-update",
+                                    FuturesKlineUpdate { symbol, interval, bar },
+                                );
+                            }
+                            FuturesWsEvent::Depth(ob) => {
+                                let _ = app.emit("futures-depth-update", ob);
+                            }
+                            FuturesWsEvent::Trade(tr) => {
+                                let _ = app.emit("futures-trade-tick", tr);
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     pub async fn snapshot_mark_prices(&self) -> HashMap<String, f64> {
@@ -215,11 +330,12 @@ impl AppCoreState {
             .unwrap_or(150_000.0);
         std::mem::drop(spawn_anomaly_ws_stream(
             anomaly_urls,
-            proxy_mode,
+            proxy_mode.clone(),
             min_whale_usdt,
             self.anomaly_ws_tx.clone(),
             child_cancel,
         ));
+        self.restart_futures_ws_stream(proxy_mode);
     }
 
     pub fn get_settings_sync(&self) -> Result<AppSettings, String> {
@@ -790,6 +906,30 @@ pub async fn delete_price_alert_rule(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub async fn get_futures_market_snapshot(
+    symbol: String,
+    interval: String,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<FuturesMarketSnapshot, String> {
+    let client = state.futures_client().await;
+    client
+        .fetch_market_snapshot(&symbol, &interval)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn subscribe_futures_market(
+    symbol: String,
+    interval: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<(), String> {
+    state.set_futures_app_handle(app);
+    state.subscribe_futures_stream(&symbol, &interval)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,5 +1068,22 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_anomaly_rule_config(&bad_cd).is_err());
+    }
+
+    #[test]
+    fn test_subscribe_futures_stream_validates_symbol_and_interval_and_tracks_active_sub() {
+        let state = AppCoreState::new_in_memory().expect("state");
+        assert!(state.subscribe_futures_stream("BTCUSDT", "99x").is_err());
+        assert!(state.subscribe_futures_stream("INVALID SYMBOL!", "15m").is_err());
+        {
+            let sub = state.active_futures_sub.lock().unwrap();
+            assert_eq!(*sub, ("BTCUSDT".to_string(), "15m".to_string()));
+        }
+
+        state
+            .subscribe_futures_stream("ethusdt", "4h")
+            .expect("valid futures sub");
+        let sub = state.active_futures_sub.lock().unwrap();
+        assert_eq!(*sub, ("ETHUSDT".to_string(), "4h".to_string()));
     }
 }

@@ -128,6 +128,7 @@ pub fn run() {
                 .get_settings_sync()
                 .map(|s| s.proxy_mode)
                 .unwrap_or_default();
+            state.set_futures_app_handle(app.handle().clone());
             state.restart_ws_stream(initial_proxy);
 
             let state_probe = state.clone();
@@ -207,6 +208,8 @@ pub fn run() {
             commands::list_price_alert_rules,
             commands::upsert_price_alert_rule,
             commands::delete_price_alert_rule,
+            commands::get_futures_market_snapshot,
+            commands::subscribe_futures_market,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Binance Copy Monitor Tauri application");

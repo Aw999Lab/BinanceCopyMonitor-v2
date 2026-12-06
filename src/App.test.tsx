@@ -316,6 +316,76 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
     onElfAnomalyEvent: vi.fn().mockResolvedValue(() => {}),
     onLiquidationTick: vi.fn().mockResolvedValue(() => {}),
     onDerivativesOverviewUpdated: vi.fn().mockResolvedValue(() => {}),
+    getFuturesMarketSnapshot: vi.fn().mockImplementation(async (symbol: string, interval: string) => {
+      const isEth = symbol === 'ETHUSDT';
+      const base = isEth ? 3620.25 : 96420.5;
+      return {
+        symbol,
+        interval,
+        spec: {
+          symbol,
+          base_asset: isEth ? 'ETH' : 'BTC',
+          quote_asset: 'USDT',
+          tick_size: isEth ? 0.01 : 0.1,
+          step_size: 0.001,
+          min_qty: 0.001,
+          min_notional: isEth ? 20 : 100,
+          price_precision: isEth ? 2 : 1,
+          quantity_precision: 3,
+        },
+        klines: [
+          {
+            open_time_ms: 1796450000000,
+            open: base * 0.99,
+            high: base * 1.005,
+            low: base * 0.985,
+            close: base * 0.998,
+            volume: 1420,
+            close_time_ms: 1796450899999,
+            quote_volume: 1420 * base,
+            is_closed: true,
+          },
+          {
+            open_time_ms: 1796450900000,
+            open: base * 0.998,
+            high: base * 1.006,
+            low: base * 0.994,
+            close: base,
+            volume: 1850,
+            close_time_ms: 1796451799999,
+            quote_volume: 1850 * base,
+            is_closed: false,
+          },
+        ],
+        depth: {
+          symbol,
+          asks: [
+            { price: base + 1.0, qty: 2.345, total: 2.345 },
+            { price: base + 2.0, qty: 4.1, total: 6.445 },
+          ],
+          bids: [
+            { price: base - 1.0, qty: 3.12, total: 3.12 },
+            { price: base - 2.0, qty: 5.5, total: 8.62 },
+          ],
+          updated_at_ms: 1796451800000,
+        },
+        recent_trades: [
+          {
+            id: 9001,
+            symbol,
+            price: base,
+            qty: 0.875,
+            is_buyer_maker: false,
+            timestamp_ms: 1796451800000,
+          },
+        ],
+        fetched_at_ms: 1796451800000,
+      };
+    }),
+    subscribeFuturesMarket: vi.fn().mockResolvedValue(undefined),
+    onFuturesKlineUpdate: vi.fn().mockResolvedValue(() => {}),
+    onFuturesDepthUpdate: vi.fn().mockResolvedValue(() => {}),
+    onFuturesTradeTick: vi.fn().mockResolvedValue(() => {}),
     ...overrides,
   };
 }
@@ -419,6 +489,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
   it('shows truthful connecting/offline state without fake 96,420.5 prices when ticks are empty and endpoints fail', async () => {
     const bridge = createMockBridge({
       getInitialTicks: vi.fn().mockResolvedValue([]),
+      getDerivativesOverview: vi.fn().mockRejectedValue(new Error('offline')),
+      getFuturesMarketSnapshot: vi.fn().mockRejectedValue(new Error('offline')),
       getEndpointHealth: vi.fn().mockResolvedValue([
         {
           base_url: 'https://fapi.binance.com',
@@ -722,5 +794,70 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
     expect(await screen.findByText('已触发关闭')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '重开' })).toBeInTheDocument();
+  });
+
+  it('supports M4 multi-timeframe K-line (1m-1d), symbol switching, live depth/trades, trader+CoinGlass overlays, and precision-aware copy sizing', async () => {
+    const user = userEvent.setup();
+    const baseBridge = createMockBridge();
+    const baseSnap = await baseBridge.getTraderSnapshot('5108371059752839168', '30D');
+    const bridge = createMockBridge({
+      listWatchedTraders: vi.fn().mockResolvedValue([
+        {
+          portfolio_id: '5108371059752839168',
+          nickname: '鎏渊',
+          avatar_url: null,
+          tier: 'VipSubSecond',
+          alerts_enabled: true,
+          phone_call_enabled: true,
+          added_at_ms: 1000,
+        },
+      ]),
+      getCachedTraderSnapshots: vi.fn().mockResolvedValue([baseSnap]),
+    });
+
+    render(<App bridge={bridge} />);
+
+    // 1) Initial 15m snapshot loaded and all 6 M4 timeframes are selectable
+    await waitFor(() => {
+      expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('BTCUSDT', '15m');
+      expect(bridge.subscribeFuturesMarket).toHaveBeenCalledWith('BTCUSDT', '15m');
+    });
+    for (const tf of ['1m', '5m', '15m', '1h', '4h', '1d']) {
+      expect(screen.getByRole('button', { name: tf })).toBeInTheDocument();
+    }
+
+    // Switch timeframe to 4h
+    await user.click(screen.getByRole('button', { name: '4h' }));
+    await waitFor(() => {
+      expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('BTCUSDT', '4h');
+      expect(bridge.subscribeFuturesMarket).toHaveBeenCalledWith('BTCUSDT', '4h');
+    });
+
+    // 2) Trader entry + liquidation estimate overlay badge & CoinGlass 8-band legend visible
+    expect((await screen.findAllByText(/93,800\.0/)).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/92,299\.2/)).toBeInTheDocument();
+    expect(screen.getAllByText(/50x 空单强平磁吸带/).length).toBeGreaterThan(0);
+
+    // 3) Latest trades tab displays real recent_trades stream
+    await user.click(screen.getByRole('button', { name: '最新成交' }));
+    expect(await screen.findByText(/0\.875/)).toBeInTheDocument();
+
+    // 4) Precision-aware proportional copy sizer computes suggested qty & stop-loss risk, and warns below MIN_NOTIONAL
+    const capitalInput = screen.getByLabelText('我的参考本金');
+    await user.clear(capitalInput);
+    await user.type(capitalInput, '100000');
+    expect(await screen.findByText('止损风险额')).toBeInTheDocument();
+    expect(screen.getByText(/0\.609 BTC/)).toBeInTheDocument();
+
+    await user.clear(capitalInput);
+    await user.type(capitalInput, '10');
+    expect(await screen.findByText(/低于 BTCUSDT 最小下单要求/)).toBeInTheDocument();
+
+    // 5) Switching symbol to ETHUSDT updates K-line & derivatives stream
+    await user.click(screen.getByRole('button', { name: /ETHUSDT/ }));
+    await waitFor(() => {
+      expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('ETHUSDT', '4h');
+      expect(bridge.getDerivativesOverview).toHaveBeenCalledWith('ETHUSDT', '5m');
+    });
   });
 });

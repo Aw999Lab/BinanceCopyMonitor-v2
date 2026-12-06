@@ -1,6 +1,9 @@
 use crate::ensure_rustls_provider;
+use crate::futures_api::{parse_depth_levels, parse_f64_val, parse_i64_val};
 use bcm_anomaly::{AggTradeSample, LiquidationOrderTick};
-use bcm_core::{ProxyMode, TickerTick};
+use bcm_core::{
+    KlineBar, OrderBookSnapshot, ProxyMode, PublicTradeTick, TickerTick,
+};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,6 +24,216 @@ pub const DEFAULT_ANOMALY_WS_URLS: &[&str] = &[
     "wss://fstream.binance.info/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
     "wss://fstream-auth.binance.com/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
 ];
+
+pub const DEFAULT_FSTREAM_WS_BASES: &[&str] = &[
+    "wss://fstream.binance.com",
+    "wss://fstream.binance.info",
+    "wss://fstream-auth.binance.com",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FuturesWsEvent {
+    Kline {
+        symbol: String,
+        interval: String,
+        bar: KlineBar,
+    },
+    Depth(OrderBookSnapshot),
+    Trade(PublicTradeTick),
+}
+
+pub fn build_futures_market_ws_urls(symbol: &str, interval: &str) -> Vec<String> {
+    let sym_lower = symbol.trim().to_ascii_lowercase();
+    let int_trim = interval.trim();
+    DEFAULT_FSTREAM_WS_BASES
+        .iter()
+        .map(|base| {
+            format!(
+                "{base}/stream?streams={sym_lower}@kline_{int_trim}/{sym_lower}@depth20@100ms/{sym_lower}@aggTrade"
+            )
+        })
+        .collect()
+}
+
+pub fn parse_futures_market_ws_frame(raw: &str) -> Option<FuturesWsEvent> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return None;
+    };
+    let stream_name = root.get("stream").and_then(|v| v.as_str()).unwrap_or("");
+    let data = root.get("data").unwrap_or(&root);
+    let event_type = data.get("e").and_then(|v| v.as_str()).unwrap_or("");
+
+    match event_type {
+        "kline" => {
+            let k = data.get("k")?;
+            let symbol = k
+                .get("s")
+                .or_else(|| data.get("s"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())?;
+            let interval = k
+                .get("i")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let open_time_ms = parse_i64_val(k.get("t"))?;
+            let close_time_ms = parse_i64_val(k.get("T")).unwrap_or(open_time_ms);
+            let open = parse_f64_val(k.get("o")).filter(|&v| v > 0.0)?;
+            let high = parse_f64_val(k.get("h")).filter(|&v| v > 0.0)?;
+            let low = parse_f64_val(k.get("l")).filter(|&v| v > 0.0)?;
+            let close = parse_f64_val(k.get("c")).filter(|&v| v > 0.0)?;
+            let volume = parse_f64_val(k.get("v")).unwrap_or(0.0);
+            let quote_volume = parse_f64_val(k.get("q")).unwrap_or(0.0);
+            let is_closed = k.get("x").and_then(|v| v.as_bool()).unwrap_or(false);
+            Some(FuturesWsEvent::Kline {
+                symbol,
+                interval,
+                bar: KlineBar {
+                    open_time_ms,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume,
+                    close_time_ms,
+                    quote_volume,
+                    is_closed,
+                },
+            })
+        }
+        "depthUpdate" | "" if data.get("b").is_some() || data.get("bids").is_some() => {
+            let symbol = data
+                .get("s")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    stream_name
+                        .split('@')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_uppercase())
+                })?;
+            let asks = parse_depth_levels(
+                data.get("a")
+                    .or_else(|| data.get("asks"))
+                    .and_then(|v| v.as_array()),
+                20,
+            );
+            let bids = parse_depth_levels(
+                data.get("b")
+                    .or_else(|| data.get("bids"))
+                    .and_then(|v| v.as_array()),
+                20,
+            );
+            if asks.is_empty() && bids.is_empty() {
+                return None;
+            }
+            let updated_at_ms = parse_i64_val(data.get("T"))
+                .or_else(|| parse_i64_val(data.get("E")))
+                .unwrap_or(0);
+            Some(FuturesWsEvent::Depth(OrderBookSnapshot {
+                symbol,
+                asks,
+                bids,
+                updated_at_ms,
+            }))
+        }
+        "aggTrade" => {
+            let symbol = data
+                .get("s")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())?;
+            let price = parse_f64_val(data.get("p")).filter(|&v| v > 0.0)?;
+            let qty = parse_f64_val(data.get("q")).filter(|&v| v > 0.0)?;
+            let id = parse_i64_val(data.get("a")).unwrap_or(0);
+            let is_buyer_maker = data.get("m").and_then(|v| v.as_bool()).unwrap_or(false);
+            let timestamp_ms = parse_i64_val(data.get("T"))
+                .or_else(|| parse_i64_val(data.get("E")))
+                .unwrap_or(0);
+            Some(FuturesWsEvent::Trade(PublicTradeTick {
+                id,
+                symbol,
+                price,
+                qty,
+                is_buyer_maker,
+                timestamp_ms,
+            }))
+        }
+        _ => None,
+    }
+}
+
+pub fn spawn_futures_market_ws_stream(
+    ws_urls: Vec<String>,
+    proxy_mode: ProxyMode,
+    tx: mpsc::Sender<FuturesWsEvent>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    ensure_rustls_provider();
+    tokio::spawn(async move {
+        if ws_urls.is_empty() {
+            return;
+        }
+        let mut idx = 0usize;
+        let mut backoff_ms = 500u64;
+
+        while !cancel.is_cancelled() {
+            let target_url = &ws_urls[idx % ws_urls.len()];
+            idx = idx.wrapping_add(1);
+
+            let connect_res = tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = connect_ws_with_optional_proxy(target_url, &proxy_mode) => res,
+            };
+
+            match connect_res {
+                Ok(mut ws_stream) => {
+                    backoff_ms = 500;
+                    loop {
+                        let next_msg = tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            msg = ws_stream.next() => msg,
+                        };
+                        match next_msg {
+                            Some(Ok(Message::Text(txt))) => {
+                                if let Some(ev) = parse_futures_market_ws_frame(&txt) {
+                                    if tx.send(ev).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Binary(bin))) => {
+                                if let Ok(txt) = std::str::from_utf8(&bin) {
+                                    if let Some(ev) = parse_futures_market_ws_frame(txt) {
+                                        if tx.send(ev).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Ping(payload))) => {
+                                let _ = ws_stream.send(Message::Pong(payload)).await;
+                            }
+                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                            _ => {}
+                        }
+                    }
+                }
+                Err(_) => {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                    backoff_ms = (backoff_ms * 2).min(10_000);
+                }
+            }
+        }
+    })
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnomalyWsEvent {
@@ -619,5 +832,45 @@ mod tests {
         assert!(DEFAULT_ANOMALY_WS_URLS
             .iter()
             .any(|u| u.contains("fstream.binance.info")));
+    }
+
+    #[test]
+    fn test_parse_futures_market_ws_frames_kline_depth_and_trade_plus_info_mirror() {
+        let urls = build_futures_market_ws_urls("BTCUSDT", "15m");
+        assert!(urls.iter().any(|u| u.contains("fstream.binance.info/stream?streams=btcusdt@kline_15m/btcusdt@depth20@100ms/btcusdt@aggTrade")));
+
+        let kline_raw = r#"{"stream":"btcusdt@kline_15m","data":{"e":"kline","E":1796454000000,"s":"BTCUSDT","k":{"t":1796453700000,"T":1796454599999,"s":"BTCUSDT","i":"15m","o":"96100.0","c":"96420.5","h":"96500.0","l":"96050.0","v":"125.4","x":false,"q":"12050000.0"}}}"#;
+        match parse_futures_market_ws_frame(kline_raw).expect("kline frame") {
+            FuturesWsEvent::Kline { symbol, interval, bar } => {
+                assert_eq!(symbol, "BTCUSDT");
+                assert_eq!(interval, "15m");
+                assert!((bar.close - 96420.5).abs() < 1e-6);
+                assert!(!bar.is_closed);
+            }
+            _ => panic!("expected Kline"),
+        }
+
+        let depth_raw = r#"{"stream":"btcusdt@depth20@100ms","data":{"e":"depthUpdate","E":1796454000500,"s":"BTCUSDT","b":[["96420.0","1.5"],["96419.5","2.5"]],"a":[["96420.5","2.0"],["96421.0","3.0"]]}}"#;
+        match parse_futures_market_ws_frame(depth_raw).expect("depth frame") {
+            FuturesWsEvent::Depth(ob) => {
+                assert_eq!(ob.symbol, "BTCUSDT");
+                assert_eq!(ob.bids.len(), 2);
+                assert!((ob.bids[1].total - 4.0).abs() < 1e-6);
+                assert_eq!(ob.asks.len(), 2);
+                assert!((ob.asks[1].total - 5.0).abs() < 1e-6);
+            }
+            _ => panic!("expected Depth"),
+        }
+
+        let trade_raw = r#"{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1796454001000,"a":556677,"s":"BTCUSDT","p":"96420.5","q":"0.42","T":1796454001000,"m":false}}"#;
+        match parse_futures_market_ws_frame(trade_raw).expect("trade frame") {
+            FuturesWsEvent::Trade(tr) => {
+                assert_eq!(tr.id, 556677);
+                assert_eq!(tr.symbol, "BTCUSDT");
+                assert!((tr.qty - 0.42).abs() < 1e-6);
+                assert!(!tr.is_buyer_maker);
+            }
+            _ => panic!("expected Trade"),
+        }
     }
 }
