@@ -1502,4 +1502,94 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       window.matchMedia = origMatchMedia;
     }
   });
+
+  it('formats Markdown links in Square feed, quote card, detail view, and comments without exposing raw URLs (#61)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge({
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [
+          {
+            id: '395313014141279',
+            card_type: 'BUZZ_SHORT',
+            is_long_article: false,
+            title: null,
+            body: 'Two traders, @Athu and [Ivan Labrie]\n(https://www.binance.com/en/square/profile/ivan_labrie) go head-to-head. See [Dec FOMC Briefing](https://www.binance.com/en/square/post/999) for details.',
+            author_id: 'official-square',
+            username: 'BinanceSquareOfficial',
+            author_name: 'Binance Square Official',
+            author_avatar: null,
+            author_verified: true,
+            author_verification_type: 2,
+            published_at_sec: 1796535000,
+            images: [],
+            coin_tags: [],
+            hashtags: [],
+            futures_share: null,
+            quote_post: {
+              id: 'q-1',
+              author_name: 'MacroDesk',
+              author_avatar: null,
+              title: null,
+              body: 'Quoted take by [MacroDesk](https://www.binance.com/en/square/profile/macrodesk) on rate cut.',
+            },
+            like_count: 88,
+            comment_count: 2,
+            quote_count: 4,
+            share_count: 3,
+            view_count: 5200,
+            web_link: 'https://www.binance.com/en/square/post/395313014141279',
+          },
+        ],
+        has_more: false,
+        fetched_at_ms: 1796539010000,
+      }),
+      getSquareComments: vi.fn().mockResolvedValue({
+        post_id: '395313014141279',
+        comments: [
+          {
+            comment_id: 'c-61',
+            post_id: '395313014141279',
+            square_uid: 'U61',
+            nickname: 'Observer',
+            username: 'observer',
+            avatar_url: null,
+            verified_type: 0,
+            comment: 'Agree with [Ivan Labrie](https://www.binance.com/en/square/profile/ivan_labrie)!',
+            like_count: 5,
+            reply_count: 0,
+            is_author: false,
+            is_pinned: false,
+            is_ai_reply: false,
+            comment_time_label: '5分钟前',
+            comment_timestamp_ms: 1796536000000,
+            parent_comment_id: null,
+            parent_display_name: null,
+          },
+        ],
+        has_more: false,
+        page_index: 1,
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '广场' }));
+
+    const card = (await screen.findByText(/Two traders/)).closest('article');
+    expect(card).toBeTruthy();
+    expect(card?.textContent).toContain('@Ivan Labrie');
+    expect(card?.textContent).toContain('Dec FOMC Briefing');
+    expect(card?.textContent).toContain('@MacroDesk');
+    expect(card?.textContent).not.toContain('https://www.binance.com/');
+    expect(card?.textContent).not.toContain('[Ivan Labrie]');
+
+    // Open detail view and verify post body + comments are also formatted
+    await user.click(card!);
+    expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+    const detailArticle = document.querySelector('main.sq-mid article');
+    expect(detailArticle?.textContent).toContain('@Ivan Labrie');
+    expect(detailArticle?.textContent).not.toContain('https://www.binance.com/');
+    const commentText = (await screen.findByText(/Agree with/)).closest('p');
+    expect(commentText?.textContent).toContain('@Ivan Labrie');
+    expect(commentText?.textContent).not.toContain('https://www.binance.com/');
+  });
 });

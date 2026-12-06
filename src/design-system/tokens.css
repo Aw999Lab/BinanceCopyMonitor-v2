@@ -1210,6 +1210,16 @@ table.bn-tbl td {
   background: var(--color-CardBg);
 }
 
+.sq-inline-mention {
+  color: var(--color-PrimaryYellow);
+  font-weight: 500;
+}
+
+.sq-inline-link {
+  color: var(--color-PrimaryText);
+  border-bottom: 1px dotted var(--color-InputLine);
+}
+
 .sq-img-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
