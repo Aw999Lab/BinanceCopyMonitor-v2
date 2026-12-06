@@ -1967,7 +1967,7 @@ export function FuturesWorkspaceView({
         </div>
       </div>
 
-      {/* Right 284px Column: Symbol-Aware Proportional Copy Sizer (Calc Only) */}
+      {/* Right 300px Column: Symbol-Aware Proportional Copy Sizer (Calc Only) */}
       <div
         className="f-panel"
         style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}
