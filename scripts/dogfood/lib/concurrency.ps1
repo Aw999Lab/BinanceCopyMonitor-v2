@@ -12,12 +12,20 @@ function Get-BcmAncestorProcessIds {
     return @($ids)
 }
 
+function Test-DogfoodProcessCommandLine {
+    param([string]$CommandLine)
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) {
+        return $false
+    }
+    return [bool]($CommandLine -match "dogfood[\\/](run|launch-smoke|ensure-sandbox)\.ps1|scripts[\\/](smoke-launch|release)\.ps1")
+}
+
 function Get-ConcurrentDogfoodProcess {
     $ancestorIds = Get-BcmAncestorProcessIds -StartPid $PID
     return @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object {
             ($ancestorIds -notcontains [int]$_.ProcessId) -and
-            ($_.CommandLine -match "dogfood[\\/](run|launch-smoke)\.ps1|scripts[\\/]smoke-launch\.ps1")
+            (Test-DogfoodProcessCommandLine -CommandLine $_.CommandLine)
         })
 }
 
@@ -150,14 +158,44 @@ function Get-SandboxInstancePath {
     return (Join-Path $RepoRoot "dogfood-runs\sandbox-instance.json")
 }
 
-function Get-SandboxProcess {
+function Get-SandboxInstance {
     param([string]$RepoRoot)
     $instPath = Get-SandboxInstancePath -RepoRoot $RepoRoot
     if (-not (Test-Path -LiteralPath $instPath)) {
         return $null
     }
     try {
-        $rec = Get-Content -LiteralPath $instPath -Raw | ConvertFrom-Json
+        return (Get-Content -LiteralPath $instPath -Raw | ConvertFrom-Json)
+    } catch {
+        return $null
+    }
+}
+
+function Test-SandboxInstanceMatches {
+    param(
+        $Instance,
+        [string]$ExePath,
+        [int]$Port
+    )
+    if ($null -eq $Instance) { return $false }
+    if ($Instance.port -and ([int]$Instance.port -ne $Port)) { return $false }
+    if ([string]::IsNullOrWhiteSpace([string]$Instance.exe_path) -or [string]::IsNullOrWhiteSpace($ExePath)) {
+        return $false
+    }
+    try {
+        $normInst = [System.IO.Path]::GetFullPath([string]$Instance.exe_path).TrimEnd('\', '/')
+        $normReq = [System.IO.Path]::GetFullPath($ExePath).TrimEnd('\', '/')
+        return $normInst.Equals($normReq, [System.StringComparison]::OrdinalIgnoreCase)
+    } catch {
+        return $false
+    }
+}
+
+function Get-SandboxProcess {
+    param([string]$RepoRoot)
+    $rec = Get-SandboxInstance -RepoRoot $RepoRoot
+    if (-not $rec) { return $null }
+    try {
         if (-not $rec.pid) { return $null }
         $proc = Get-Process -Id ([int]$rec.pid) -ErrorAction SilentlyContinue
         if ($proc -and -not $proc.HasExited -and $proc.ProcessName -eq "binance-copy-monitor") {

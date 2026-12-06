@@ -85,4 +85,51 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
       fs.rmSync(tmpMain, { recursive: true, force: true });
     }
   });
+
+  it('classifies scripts/release.ps1 and ensure-sandbox.ps1 as concurrent dogfood processes', () => {
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const psCmd = `
+      . '${scriptPath}';
+      $hits = @(
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts/release.ps1 -Tag v0.4.8'),
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\dogfood\\ensure-sandbox.ps1'),
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\dogfood\\run.ps1'),
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\other.ps1')
+      );
+      $hits -join ','
+    `;
+    const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+
+    expect(res.status).toBe(0);
+    expect((res.stdout || '').trim()).toBe('True,True,True,False');
+  });
+
+  it('rejects reusing a sandbox instance whose exe_path or port differs from the requested binary', () => {
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-sandbox-match-'));
+    try {
+      const exeA = path.join(tmpDir, 'v0.4.7', 'binance-copy-monitor.exe');
+      const exeB = path.join(tmpDir, 'v0.4.8-rc', 'binance-copy-monitor.exe');
+      const psCmd = `
+        . '${scriptPath}';
+        $inst = [pscustomobject]@{ pid = 1234; port = 9333; exe_path = '${exeB}' };
+        $same = Test-SandboxInstanceMatches -Instance $inst -ExePath '${exeB}' -Port 9333;
+        $diffExe = Test-SandboxInstanceMatches -Instance $inst -ExePath '${exeA}' -Port 9333;
+        $diffPort = Test-SandboxInstanceMatches -Instance $inst -ExePath '${exeB}' -Port 9334;
+        "$same,$diffExe,$diffPort"
+      `;
+      const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+
+      expect(res.status).toBe(0);
+      expect((res.stdout || '').trim()).toBe('True,False,False');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
