@@ -1,0 +1,33 @@
+# Code & Release Standards
+
+Every change, PR review, and release in `BinanceCopyMonitor-v2` is checked against the rules below. A change that misses any rule is not merged or tagged.
+
+---
+
+## 1. What a Change Must Hold
+
+| Rule | What Reviewer & Author Verify |
+| --- | --- |
+| **Single-goal scope** | Each PR/commit does only what its linked GitHub Issue or milestone task requires. Unrelated refactors go in separate changes. |
+| **Whole-path verification** | Trace from UI interaction → TypeScript `invoke` bridge → Tauri command → Rust worker/storage → SQLite/network and back. One unit-tested helper does not prove end-to-end wiring. |
+| **Fix every sibling** | `git grep` for the same pattern across all crates and React views (`bcm-binance`, `bcm-anomaly`, `bcm-notify`, `CopyTradingView`, `AnomalyRadarView`, `NotificationAndNetDrawer`) and fix siblings in the same commit. |
+| **Failed read means "unknown", never "empty"** | A network timeout, HTTP `451`/`429`, or JSON parse error must return `Err`, never `Ok(vec![])` or default state that could trigger false close/reopen phone calls or wipe cached SQLite state. |
+| **Never block under a lock or hot WS select loop** | Never `.await` HTTP/disk I/O while holding a mutex/write lock or inside a real-time WebSocket frame `select!` loop. |
+| **Never override user-saved settings** | Schema additions use `#[serde(default = "...")]` and preserve all existing user configuration and DPAPI-encrypted secrets. |
+
+---
+
+## 2. Six Mandatory Acceptance Checks (Before Merge or Release)
+
+1. **Red Check (Regression Test Must Actually Fail)**
+   - Write the test first (or stash the fix and run the new test). It must fail with a real behavioral `FAIL` assertion — a compile error or skipped test does not count. Restore the fix and confirm `PASS`.
+2. **Full 5-Stage Quality Gate (`./scripts/check.ps1`)**
+   - Always run the full workspace suite (`npm run typecheck`, `npm test`, `npm run build`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`), never only the single crate you touched.
+3. **Real Surface Verification**
+   - Changes to Binance REST/WS clients must be verified against live endpoints (or explicitly state why live verification could not run). Changes affecting desktop packaging, windows, tray, or IPC must verify `npm run tauri:build` output (`WINDOWS_GUI` subsystem, embedded `dist/`).
+4. **Explicitly List `Not run`**
+   - In PR/commit/Issue verification notes, anything not tested on a real device or live credential (e.g., Android physical `.apk` or live PushPlus voice dial without user token) must be explicitly listed under `Not run:` — never silently omitted.
+5. **Green CI Before Tagging a Release**
+   - Never push a `v*` release tag until the exact target commit on `main` has completed `.github/workflows/ci.yml` with status `success` (`gh run list --branch main`). A run cancelled by a newer push does not count.
+6. **Atomic SHA Merge & Issue Closure**
+   - When merging PRs via `gh pr merge`, pass `--match-head-commit <reviewed-sha>`. After `.github/workflows/release.yml` finishes publishing the GitHub Release assets, comment on the corresponding GitHub Issue with the root cause, version tag, and direct Release download URL.
