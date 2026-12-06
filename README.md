@@ -1,6 +1,19 @@
 # BinanceCopyMonitor v2
 
-基于 **Tauri 2 (Rust + React 19 + TypeScript)** 从零构建的跨平台原生增强终端（Windows `.exe` / Android `.apk`），统一采用币安官方设计规范（`#181A20` 深色 / `#FFFFFF` 浅色），集成 **U 本位合约行情看盘、带单员隐藏仓位穿透与操作时间线、短线精灵异动雷达、CoinGlass 衍生品清算磁吸带，以及多通道强提醒（置顶弹窗 / 语音播报 / 飞书 / PushPlus / 国内语音电话防轰炸）**。
+基于 **Tauri 2 (Rust + React 19 + TypeScript)** 从零构建的全平台原生增强终端（**Windows `amd64/arm64` · macOS `arm64/amd64` · Linux `amd64/arm64` · Android `arm64 APK`**），统一采用币安官方设计规范（`#181A20` 深色 / `#FFFFFF` 浅色），集成 **U 本位合约行情看盘、带单员隐藏仓位穿透与操作时间线、短线精灵异动雷达、CoinGlass 衍生品清算磁吸带，以及多通道强提醒（置顶弹窗 / 语音播报 / 飞书 / PushPlus / 国内语音电话防轰炸）**。
+
+---
+
+## 支持平台与安装包下载
+
+直接前往 **[GitHub Releases](https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases)** 下载对应系统产物（每次发版均附带 `SHA256SUMS` 哈希校验清单）：
+
+| 操作系统 | 架构 | 发布产物 |
+| --- | --- | --- |
+| **Windows 10 / 11** | `amd64` (`x86_64`) / `arm64` | `*-windows-amd64-setup.exe`、`*-windows-amd64.exe`、`*-windows-arm64-setup.exe`、`*-windows-arm64.exe` |
+| **macOS** | Apple Silicon `arm64` / Intel `amd64` | `*-darwin-arm64.dmg`、`*-darwin-arm64.zip`、`*-darwin-amd64.dmg`、`*-darwin-amd64.zip` |
+| **Linux** | `amd64` (`x86_64`) / `arm64` (`aarch64`) | `*-linux-amd64.deb`、`*-linux-amd64`、`*-linux-arm64.deb`、`*-linux-arm64` |
+| **Android 手机端** | `arm64` (`aarch64`) | `*-android-arm64.apk`（已签名，手机直接安装） |
 
 ---
 

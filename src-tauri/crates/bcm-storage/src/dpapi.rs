@@ -110,11 +110,150 @@ impl SecretCipher for DpapiCipher {
 #[cfg(not(windows))]
 impl SecretCipher for DpapiCipher {
     fn seal(&self, _plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
-        // Fail closed on non-Windows targets until Android Keystore AEAD is wired in M6.
         Err(StorageError::SecretEncryptFailed)
     }
 
     fn open(&self, _ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
         Err(StorageError::SecretDecryptFailed)
+    }
+}
+
+pub struct LocalKeyAeadCipher {
+    key: ring::aead::LessSafeKey,
+    rng: ring::rand::SystemRandom,
+}
+
+impl LocalKeyAeadCipher {
+    pub fn from_key_bytes(key_bytes: &[u8; 32]) -> Result<Self, StorageError> {
+        let unbound = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, key_bytes)
+            .map_err(|_| StorageError::SecretEncryptFailed)?;
+        Ok(Self {
+            key: ring::aead::LessSafeKey::new(unbound),
+            rng: ring::rand::SystemRandom::new(),
+        })
+    }
+
+    pub fn ephemeral() -> Result<Self, StorageError> {
+        use ring::rand::SecureRandom;
+        let rng = ring::rand::SystemRandom::new();
+        let mut key_bytes = [0u8; 32];
+        rng.fill(&mut key_bytes)
+            .map_err(|_| StorageError::SecretEncryptFailed)?;
+        Self::from_key_bytes(&key_bytes)
+    }
+
+    pub fn from_or_create_key_file(key_path: &std::path::Path) -> Result<Self, StorageError> {
+        use ring::rand::SecureRandom;
+        use std::io::Write;
+
+        if key_path.exists() {
+            let raw = std::fs::read(key_path).map_err(|_| StorageError::SecretDecryptFailed)?;
+            let arr: [u8; 32] = raw
+                .try_into()
+                .map_err(|_| StorageError::SecretDecryptFailed)?;
+            return Self::from_key_bytes(&arr);
+        }
+
+        if let Some(parent) = key_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| StorageError::Sqlite(format!("create key dir: {e}")))?;
+            }
+        }
+
+        let rng = ring::rand::SystemRandom::new();
+        let mut key_bytes = [0u8; 32];
+        rng.fill(&mut key_bytes)
+            .map_err(|_| StorageError::SecretEncryptFailed)?;
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(key_path)
+            .map_err(|_| StorageError::SecretEncryptFailed)?;
+        file.write_all(&key_bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| StorageError::SecretEncryptFailed)?;
+
+        Self::from_key_bytes(&key_bytes)
+    }
+}
+
+impl SecretCipher for LocalKeyAeadCipher {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
+        use ring::aead::{Aad, Nonce, NONCE_LEN};
+        use ring::rand::SecureRandom;
+
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        self.rng
+            .fill(&mut nonce_bytes)
+            .map_err(|_| StorageError::SecretEncryptFailed)?;
+
+        let mut in_out = plaintext.to_vec();
+        self.key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(b"bcm-v2-secret"),
+                &mut in_out,
+            )
+            .map_err(|_| StorageError::SecretEncryptFailed)?;
+
+        let mut out = Vec::with_capacity(NONCE_LEN + in_out.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&in_out);
+        Ok(out)
+    }
+
+    fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+        use ring::aead::{Aad, Nonce, CHACHA20_POLY1305, NONCE_LEN};
+
+        if ciphertext.len() < NONCE_LEN + CHACHA20_POLY1305.tag_len() {
+            return Err(StorageError::SecretDecryptFailed);
+        }
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        nonce_bytes.copy_from_slice(&ciphertext[..NONCE_LEN]);
+        let mut in_out = ciphertext[NONCE_LEN..].to_vec();
+        let plain = self
+            .key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(b"bcm-v2-secret"),
+                &mut in_out,
+            )
+            .map_err(|_| StorageError::SecretDecryptFailed)?;
+        Ok(plain.to_vec())
+    }
+}
+
+pub fn platform_cipher_for_db(
+    db_path: &std::path::Path,
+) -> Result<std::sync::Arc<dyn SecretCipher>, StorageError> {
+    #[cfg(windows)]
+    {
+        let _ = db_path;
+        Ok(std::sync::Arc::new(DpapiCipher))
+    }
+    #[cfg(not(windows))]
+    {
+        let key_path = db_path.with_extension("master.key");
+        Ok(std::sync::Arc::new(
+            LocalKeyAeadCipher::from_or_create_key_file(&key_path)?,
+        ))
+    }
+}
+
+pub fn platform_cipher_in_memory() -> Result<std::sync::Arc<dyn SecretCipher>, StorageError> {
+    #[cfg(windows)]
+    {
+        Ok(std::sync::Arc::new(DpapiCipher))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(std::sync::Arc::new(LocalKeyAeadCipher::ephemeral()?))
     }
 }

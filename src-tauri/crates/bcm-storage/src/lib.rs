@@ -1,6 +1,8 @@
 pub mod dpapi;
 
-pub use dpapi::DpapiCipher;
+pub use dpapi::{
+    platform_cipher_for_db, platform_cipher_in_memory, DpapiCipher, LocalKeyAeadCipher,
+};
 
 use bcm_anomaly::{AnomalyRuleConfig, ElfAnomalyItem, PriceAlertRule};
 use bcm_core::{AlertEvent, AppSettings, WatchTier};
@@ -549,7 +551,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("bcm.sqlite3");
 
-        let cipher: Arc<dyn SecretCipher> = Arc::new(DpapiCipher);
+        let cipher: Arc<dyn SecretCipher> = platform_cipher_for_db(&db_path).expect("cipher");
         let store = Storage::open(&db_path, cipher.clone()).expect("open storage");
 
         let raw_conn = Connection::open(&db_path).expect("inspect sqlite");
@@ -583,7 +585,8 @@ mod tests {
     fn test_dpapi_seals_secret_so_sqlite_never_stores_plaintext() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("secrets.sqlite3");
-        let store = Storage::open(&db_path, Arc::new(DpapiCipher)).expect("open");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher).expect("open");
 
         let secret_val = "https://open.feishu.cn/open-apis/bot/v2/hook/secret-token-123";
         store
@@ -621,7 +624,8 @@ mod tests {
     fn test_corrupted_ciphertext_returns_clean_error_without_leak() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("corrupt.sqlite3");
-        let store = Storage::open(&db_path, Arc::new(DpapiCipher)).expect("open");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher).expect("open");
 
         store
             .set_secret("pushplus_token", "pp_super_secret_999")
@@ -646,7 +650,8 @@ mod tests {
 
     #[test]
     fn test_alert_log_append_and_newest_first_limit() {
-        let store = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("in memory");
+        let store = Storage::open_in_memory(platform_cipher_in_memory().expect("cipher"))
+            .expect("in memory");
 
         for (idx, ts) in [(1, 1000_i64), (2, 3000_i64), (3, 2000_i64)] {
             let ev = AlertEvent {
@@ -683,7 +688,8 @@ mod tests {
     fn test_watched_traders_crud_and_snapshot_cache_roundtrip() {
         use bcm_core::WatchTier;
 
-        let store = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("in memory");
+        let store = Storage::open_in_memory(platform_cipher_in_memory().expect("cipher"))
+            .expect("in memory");
 
         let t1 = WatchedTraderRecord {
             portfolio_id: "5108371059752839168".into(),
@@ -733,7 +739,8 @@ mod tests {
     fn test_price_alert_rules_and_anomaly_config_sqlite_roundtrip() {
         use bcm_anomaly::PriceCondition;
 
-        let store = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("in memory");
+        let store = Storage::open_in_memory(platform_cipher_in_memory().expect("cipher"))
+            .expect("in memory");
 
         let default_cfg = store.get_anomaly_config().expect("default cfg");
         assert!((default_cfg.rapid_move_1m_pct - 2.2).abs() < 1e-6);
@@ -777,7 +784,8 @@ mod tests {
     fn test_elf_anomaly_log_newest_first_and_bounded_retention() {
         use bcm_anomaly::AnomalyKind;
 
-        let store = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("in memory");
+        let store = Storage::open_in_memory(platform_cipher_in_memory().expect("cipher"))
+            .expect("in memory");
         for i in 0..5 {
             store
                 .append_elf_anomaly(&ElfAnomalyItem {
@@ -803,11 +811,49 @@ mod tests {
 
     #[test]
     fn test_mark_price_rule_triggered_does_not_resurrect_deleted_rule() {
-        let store = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("in memory");
+        let store = Storage::open_in_memory(platform_cipher_in_memory().expect("cipher"))
+            .expect("in memory");
         let updated = store
             .mark_price_alert_rule_triggered("deleted-rule", true, 9_999)
             .expect("mark deleted");
         assert!(!updated);
         assert!(store.list_price_alert_rules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_local_key_aead_cipher_roundtrip_persistence_and_tamper_rejection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join(".bcm_v2.master.key");
+        let db_path = dir.path().join("cross_platform.sqlite3");
+
+        let cipher1 = Arc::new(LocalKeyAeadCipher::from_or_create_key_file(&key_path).expect("key1"));
+        let store1 = Storage::open(&db_path, cipher1).expect("open store1");
+        store1
+            .set_secret("pushplus_token", "pp-cross-platform-secret-999")
+            .expect("seal secret with AEAD");
+        drop(store1);
+
+        // Raw SQLite file must never contain plaintext secret
+        let raw_db = std::fs::read(&db_path).expect("read db");
+        assert!(
+            !raw_db
+                .windows(b"pp-cross-platform-secret-999".len())
+                .any(|w| w == b"pp-cross-platform-secret-999"),
+            "sqlite must never contain plaintext secret"
+        );
+
+        // Re-opening with persisted key file decrypts cleanly
+        let cipher2 = Arc::new(LocalKeyAeadCipher::from_or_create_key_file(&key_path).expect("key2"));
+        let store2 = Storage::open(&db_path, cipher2.clone()).expect("open store2");
+        assert_eq!(
+            store2.get_secret("pushplus_token").expect("unseal secret"),
+            Some("pp-cross-platform-secret-999".to_string())
+        );
+
+        // Tampering any byte of ciphertext must fail closed with SecretDecryptFailed
+        let mut sealed = cipher2.seal(b"sensitive-key").expect("seal");
+        let last = sealed.len() - 1;
+        sealed[last] ^= 0x55;
+        assert_eq!(cipher2.open(&sealed), Err(StorageError::SecretDecryptFailed));
     }
 }
