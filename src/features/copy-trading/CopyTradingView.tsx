@@ -362,7 +362,7 @@ export function CopyTradingView({
         </div>
 
         <div className="ct-hero-card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+          <div className="ct-hero-card-head">
             <div>
               <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--color-PrimaryText)' }}>
                 热门带单员直达穿透
@@ -377,7 +377,7 @@ export function CopyTradingView({
               <path d="M22 12H27V17" stroke="#2EBD85" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
           </div>
-          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+          <div className="ct-presets-bar" style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
             {PRESET_TRADERS.map((p) => (
               <button
                 key={p.id}
@@ -443,9 +443,9 @@ export function CopyTradingView({
               </label>
             </div>
 
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div className="ct-search-wrap" style={{ display: 'flex', gap: 8 }}>
               <div
-                className="bn-field"
+                className="bn-field ct-search-field"
                 style={{ width: 260, height: 38, background: 'var(--color-BasicBg)', borderColor: 'var(--color-Line)' }}
               >
                 <input

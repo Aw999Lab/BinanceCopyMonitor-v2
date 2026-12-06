@@ -122,6 +122,7 @@ export function SquareView({
 }: SquareViewProps) {
   const [leftTab, setLeftTab] = useState<SquareLeftTab>('discover');
   const [selectedCoin, setSelectedCoin] = useState<string>('全部');
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState<boolean>(false);
   const [keywordFilter, setKeywordFilter] = useState<string>('');
   const [selectedCreatorFilter, setSelectedCreatorFilter] = useState<string | null>(null);
 
@@ -555,7 +556,7 @@ export function SquareView({
       <div className="sq-mobile-tabs" role="tablist" aria-label="币安广场手机端分区">
         <button
           type="button"
-          className={`bn-pill-tab ${leftTab === 'discover' ? 'active' : ''}`}
+          className={`sq-mobile-tab ${leftTab === 'discover' ? 'active' : ''}`}
           onClick={() => {
             setDetailPost(null);
             setLeftTab('discover');
@@ -565,17 +566,18 @@ export function SquareView({
         </button>
         <button
           type="button"
-          className={`bn-pill-tab ${leftTab === 'watched' ? 'active' : ''}`}
+          className={`sq-mobile-tab ${leftTab === 'watched' ? 'active' : ''}`}
+          aria-label={`监控博主 (${watchedCreators.length})`}
           onClick={() => {
             setDetailPost(null);
             setLeftTab('watched');
           }}
         >
-          监控博主 ({watchedCreators.length})
+          监控 ({watchedCreators.length})
         </button>
         <button
           type="button"
-          className={`bn-pill-tab ${leftTab === 'news' ? 'active' : ''}`}
+          className={`sq-mobile-tab ${leftTab === 'news' ? 'active' : ''}`}
           onClick={() => {
             setDetailPost(null);
             setLeftTab('news');
@@ -585,7 +587,7 @@ export function SquareView({
         </button>
         <button
           type="button"
-          className={`bn-pill-tab ${leftTab === 'bookmarks' ? 'active' : ''}`}
+          className={`sq-mobile-tab ${leftTab === 'bookmarks' ? 'active' : ''}`}
           onClick={() => {
             setDetailPost(null);
             setLeftTab('bookmarks');
@@ -593,9 +595,44 @@ export function SquareView({
         >
           书签 ({bookmarks.length})
         </button>
+        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          {leftTab === 'discover' && (
+            <button
+              type="button"
+              className={`bn-pill-tab ${mobileFiltersOpen || selectedCoin !== '全部' ? 'active' : ''}`}
+              aria-label="展开币种筛选"
+              aria-expanded={mobileFiltersOpen}
+              onClick={() => setMobileFiltersOpen((v) => !v)}
+              style={{
+                color:
+                  selectedCoin !== '全部' ? 'var(--color-PrimaryYellow)' : undefined,
+              }}
+            >
+              {selectedCoin === '全部' ? '币种' : `$${selectedCoin}`}
+            </button>
+          )}
+          {(leftTab === 'discover' || leftTab === 'news' || leftTab === 'watched') && (
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              disabled={loadingFeed}
+              aria-label="刷新广场动态"
+              onClick={() =>
+                void loadFeed(
+                  leftTab === 'news' ? 'News' : 'Discover',
+                  1,
+                  leftTab === 'watched' ? '全部' : selectedCoin,
+                  false,
+                )
+              }
+            >
+              {loadingFeed ? '...' : '刷新'}
+            </button>
+          )}
+        </div>
       </div>
 
-      <div className="sq-mobile-filters">
+      <div className={`sq-mobile-filters ${mobileFiltersOpen ? 'open' : ''}`}>
         {COIN_FILTER_CHIPS.map((coin) => (
           <button
             key={`mob-${coin}`}
@@ -604,6 +641,7 @@ export function SquareView({
             onClick={() => {
               setDetailPost(null);
               setSelectedCoin(coin);
+              setMobileFiltersOpen(false);
               if (leftTab !== 'discover') setLeftTab('discover');
             }}
           >
@@ -704,6 +742,7 @@ export function SquareView({
           {detailPost ? (
             <div>
               <div
+                className="sq-detail-topbar"
                 style={{
                   height: 50,
                   padding: '0 18px',
@@ -712,7 +751,6 @@ export function SquareView({
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   position: 'sticky',
-                  top: 64,
                   background: 'var(--color-BasicBg)',
                   zIndex: 10,
                 }}
@@ -917,17 +955,7 @@ export function SquareView({
             </div>
           ) : (
             <div>
-              <div
-                style={{
-                  padding: '12px 20px',
-                  borderBottom: '1px solid var(--color-LineSubtle)',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  gap: 8,
-                }}
-              >
+              <div className="sq-mid-header">
                 <div>
                   <div style={{ fontSize: 16, fontWeight: 700 }}>
                     {leftTab === 'discover' && `发现广场${selectedCoin !== '全部' ? ` · $${selectedCoin}` : ''}`}
