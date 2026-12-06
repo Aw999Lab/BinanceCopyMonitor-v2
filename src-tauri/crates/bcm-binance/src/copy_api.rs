@@ -334,8 +334,8 @@ impl CopyTradeClient {
             match oldest_ts {
                 Some(ts) if ts > start_ms => {
                     cursor_end = ts - 1;
-                    // Brief spacing reduces Binance 11012005 anti-burst rejections across consecutive pages.
-                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    // Brief spacing reduces Binance 11012005 / 90801003 anti-burst rejections across consecutive pages.
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
                 _ => break,
             }
@@ -402,23 +402,60 @@ impl CopyTradeClient {
         let coin_path = format!(
             "/bapi/futures/v1/public/future/copy-trade/lead-portfolio/performance/coin?portfolioId={pid}&timeRange={range}"
         );
-        let perf_fut = self.pool.get_json(&perf_path);
-        let chart_fut = self.pool.get_json(&chart_path);
-        let coin_fut = self.pool.get_json(&coin_path);
-        let orders_fut = self.fetch_paginated_orders(pid, start_60d_ms, end_ms, 3);
         let pos_hist_body = json!({
             "pageNumber": 1,
             "pageSize": 50,
             "portfolioId": pid,
             "sort": "OPENING"
         });
-        let pos_hist_fut = self.pool.post_json(
-            "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history",
-            &pos_hist_body,
-        );
 
-        let (perf_res, chart_res, coin_res, orders_res, pos_hist_res) =
-            tokio::join!(perf_fut, chart_fut, coin_fut, orders_fut, pos_hist_fut);
+        // Wave 1 (critical position data): keep <= 2 concurrent /bapi calls so Binance anti-burst
+        // limits (11012005 / 90801003) are not triggered by firing all 6 sub-endpoints at once.
+        let (positions, recent_orders, position_history) = if position_show {
+            let pub_root = self
+                .pool
+                .get_json(&format!(
+                    "/bapi/futures/v1/friendly/future/copy-trade/lead-data/positions?portfolioId={pid}"
+                ))
+                .await?;
+            ensure_bapi_ok(&pub_root, "lead-data/positions")?;
+            let pub_positions = Self::parse_public_positions(Some(&pub_root), mark_prices);
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let orders_fut = self.fetch_paginated_orders(pid, start_60d_ms, end_ms, 1);
+            let pos_hist_fut = self.pool.post_json(
+                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history",
+                &pos_hist_body,
+            );
+            let (orders_res, pos_hist_res) = tokio::join!(orders_fut, pos_hist_fut);
+            let orders = orders_res.unwrap_or_default();
+            let hist = pos_hist_res
+                .ok()
+                .filter(|r| ensure_bapi_ok(r, "position-history").is_ok())
+                .map(|r| Self::parse_position_history(Some(&r)))
+                .unwrap_or_default();
+            (pub_positions, orders, hist)
+        } else {
+            let orders_fut = self.fetch_paginated_orders(pid, start_60d_ms, end_ms, 3);
+            let pos_hist_fut = self.pool.post_json(
+                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/position-history",
+                &pos_hist_body,
+            );
+            let (orders_res, pos_hist_res) = tokio::join!(orders_fut, pos_hist_fut);
+            let orders = orders_res?;
+            let hist_root = pos_hist_res?;
+            ensure_bapi_ok(&hist_root, "position-history")?;
+            let hist = Self::parse_position_history(Some(&hist_root));
+            let penetrated = reconstruct_hidden_positions(&orders, &hist, mark_prices);
+            (penetrated, orders, hist)
+        };
+
+        // Wave 2 (non-critical stats/charts, <= 3 concurrent GETs after brief breather).
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let (perf_res, chart_res, coin_res) = tokio::join!(
+            self.pool.get_json(&perf_path),
+            self.pool.get_json(&chart_path),
+            self.pool.get_json(&coin_path),
+        );
 
         let perf_data = perf_res
             .ok()
@@ -449,31 +486,6 @@ impl CopyTradeClient {
                 })
             })
             .collect();
-
-        let (positions, recent_orders, position_history) = if position_show {
-            let pub_root = self
-                .pool
-                .get_json(&format!(
-                    "/bapi/futures/v1/friendly/future/copy-trade/lead-data/positions?portfolioId={pid}"
-                ))
-                .await?;
-            ensure_bapi_ok(&pub_root, "lead-data/positions")?;
-            let pub_positions = Self::parse_public_positions(Some(&pub_root), mark_prices);
-            let orders = orders_res.unwrap_or_default();
-            let hist = pos_hist_res
-                .ok()
-                .filter(|r| ensure_bapi_ok(r, "position-history").is_ok())
-                .map(|r| Self::parse_position_history(Some(&r)))
-                .unwrap_or_default();
-            (pub_positions, orders, hist)
-        } else {
-            let orders = orders_res?;
-            let hist_root = pos_hist_res?;
-            ensure_bapi_ok(&hist_root, "position-history")?;
-            let hist = Self::parse_position_history(Some(&hist_root));
-            let penetrated = reconstruct_hidden_positions(&orders, &hist, mark_prices);
-            (penetrated, orders, hist)
-        };
 
         let margin_balance_usdt = num_f64(detail.get("marginBalance"));
         let leverage_summary = compute_three_tier_leverage(margin_balance_usdt, &positions);
@@ -1099,6 +1111,77 @@ mod tests {
         assert_eq!(fast.time_range, "90D");
         assert_eq!(fast.roi_curve.len(), 2);
         assert_eq!(fast.positions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_trader_snapshot_limits_concurrent_burst_to_avoid_throttle() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let active_c = active.clone();
+        let max_active_c = max_active.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let active_r = active_c.clone();
+                let max_r = max_active_c.clone();
+                tokio::spawn(async move {
+                    let cur = active_r.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_r.fetch_max(cur, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+
+                    let body = if cur > 3 {
+                        r#"{"code":"11012005","message":"The system is currently busy. Please try again later.","success":false}"#
+                    } else if first_line.contains("lead-portfolio/detail?") {
+                        r#"{"code":"000000","data":{"leadPortfolioId":"5108371059752839168","nickname":"鎏渊","status":"ACTIVE","marginBalance":"100000.0","positionShow":false},"success":true}"#
+                    } else if first_line.contains("lead-portfolio/performance?") {
+                        r#"{"code":"000000","data":{"roi":10.0,"pnl":1000.0,"mdd":5.0,"winRate":60.0,"winOrders":3,"totalOrder":5},"success":true}"#
+                    } else if first_line.contains("lead-portfolio/chart-data?") {
+                        r#"{"code":"000000","data":[],"success":true}"#
+                    } else if first_line.contains("lead-portfolio/performance/coin?") {
+                        r#"{"code":"000000","data":{"data":[]},"success":true}"#
+                    } else if first_line.contains("order-history") {
+                        r#"{"code":"000000","data":{"total":1,"list":[{"symbol":"BTCUSDT","side":"BUY","positionSide":"LONG","executedQty":1.0,"avgPrice":90000.0,"totalPnl":0.0,"orderTime":1796000000000,"orderUpdateTime":1796000000000}]},"success":true}"#
+                    } else {
+                        r#"{"code":"000000","data":{"total":0,"list":[]},"success":true}"#
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    active_r.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+        let snap = client
+            .fetch_trader_snapshot("5108371059752839168", "30D", &HashMap::new())
+            .await
+            .expect("paced snapshot fetch should avoid concurrent burst > 3");
+        assert_eq!(snap.nickname, "鎏渊");
+        assert!(
+            max_active.load(Ordering::SeqCst) <= 3,
+            "peak concurrent requests must stay <= 3, got {}",
+            max_active.load(Ordering::SeqCst)
+        );
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 use crate::commands::{present_alert_on_host, AppCoreState};
-use bcm_binance::TraderFullSnapshot;
+use bcm_binance::{BinanceNetError, TraderFullSnapshot};
 use bcm_core::{diff_positions_for_alerts, AlertEvent, TraderPosition, WatchTier};
 use bcm_storage::WatchedTraderRecord;
 use std::collections::{HashMap, HashSet};
@@ -98,6 +98,15 @@ pub fn is_trader_poll_due(tier: WatchTier, last_polled_ms: Option<i64>, now_ms: 
     now_ms.saturating_sub(last) >= interval_ms
 }
 
+pub fn next_poll_anchor_after_error(now_ms: i64, err: &BinanceNetError) -> i64 {
+    match err {
+        BinanceNetError::BusinessBusy(_)
+        | BinanceNetError::RateLimited(_)
+        | BinanceNetError::AllEndpointsFailed(_) => now_ms.saturating_add(5_000),
+        _ => now_ms,
+    }
+}
+
 fn current_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -181,8 +190,13 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                         .await
                 };
 
-                let Ok(mut curr_snap) = fetch_res else {
-                    continue;
+                let mut curr_snap = match fetch_res {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        let anchor = next_poll_anchor_after_error(current_epoch_ms(), &err);
+                        last_polled.insert(trader.portfolio_id.clone(), anchor);
+                        continue;
+                    }
                 };
                 if curr_snap.nickname == trader.portfolio_id && !trader.nickname.trim().is_empty() {
                     curr_snap.nickname = trader.nickname.clone();
@@ -244,6 +258,19 @@ mod tests {
             WatchTier::StandardSilent,
             Some(2_000),
             18_000
+        ));
+
+        let busy_anchor =
+            next_poll_anchor_after_error(10_000, &BinanceNetError::BusinessBusy("11012005".into()));
+        assert!(!is_trader_poll_due(
+            WatchTier::VipSubSecond,
+            Some(busy_anchor),
+            12_000
+        ));
+        assert!(is_trader_poll_due(
+            WatchTier::VipSubSecond,
+            Some(busy_anchor),
+            16_500
         ));
     }
 
