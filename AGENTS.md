@@ -8,7 +8,7 @@ Before changing any subsystem, read [docs/subsystems/README.md](docs/subsystems/
 
 ## 2. Code & Release Standards
 
-Write, review, merge, and release strictly against [docs/code-standards.md](docs/code-standards.md). Every fix or feature must pass all acceptance checks before merging or tagging. UI/layout changes under `src/**` must also run `node scripts/ui-parity/run.mjs --pages <affected>` against the official Binance layout (see check #8 in `docs/code-standards.md`). Before cutting any release affecting startup, setup, packaging, or runtimes, run `./scripts/smoke-launch.ps1 -Exe <release-exe> -Seconds 15` (pre-flight in `./scripts/release.ps1`) to confirm the standalone release executable stays running without panicking.
+Write, review, merge, and release strictly against [docs/code-standards.md](docs/code-standards.md). Every fix or feature must pass all acceptance checks before merging or tagging. UI/layout changes under `src/**` must also run `node scripts/ui-parity/run.mjs --pages <affected>` against the official Binance layout (see check #8 in `docs/code-standards.md`). Before UI work, read the canvas in `taste/binance`: its `:root` values, header rules and the pieces of the kinds the work needs. Before cutting any release affecting startup, setup, packaging, or runtimes, run `./scripts/smoke-launch.ps1 -Exe <release-exe> -Seconds 15` (pre-flight in `./scripts/release.ps1`) to confirm the standalone release executable stays running without panicking.
 
 ## 3. Community PRs & Harm Gate
 
