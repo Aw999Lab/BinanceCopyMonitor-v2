@@ -40,6 +40,7 @@ try {
         if (Test-Path -LiteralPath $candidate) {
             $smokeDeadline = (Get-Date).AddMinutes(20)
             while ($true) {
+                $global:LASTEXITCODE = 0
                 & (Join-Path $PSScriptRoot "smoke-launch.ps1") -Exe $candidate -Seconds 15 -CheckSecondInstance
                 $smokeExit = $LASTEXITCODE
                 if ($smokeExit -eq 0) { break }
