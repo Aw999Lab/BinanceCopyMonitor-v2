@@ -16,6 +16,7 @@ export async function connectMainPage(port = 9333, timeoutMs = 15000) {
         }) || pages.find((p) => !p.url().includes('#alert-overlay'));
 
       if (mainPage) {
+        await mainPage.bringToFront().catch(() => {});
         await mainPage.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
         const hasRoot = await mainPage
           .evaluate(() => {
@@ -37,6 +38,29 @@ export async function connectMainPage(port = 9333, timeoutMs = 15000) {
   throw new Error(
     `Failed to attach to WebView2 main page over CDP (${endpoint}) within ${timeoutMs}ms: ${lastErr ? String(lastErr) : 'main page #root empty or not found'}`,
   );
+}
+
+export async function prepareScenarioPage(page) {
+  if (!page) return;
+  await page.bringToFront().catch(() => {});
+
+  const drawer = page.locator('aside[aria-label="通知与网络配置抽屉"]');
+  if (await drawer.isVisible().catch(() => false)) {
+    const closeBtn = drawer.getByRole('button', { name: '关闭', exact: true });
+    if (await closeBtn.isVisible().catch(() => false)) {
+      await closeBtn.click().catch(() => {});
+    } else {
+      await page.keyboard.press('Escape').catch(() => {});
+    }
+  }
+
+  await page
+    .evaluate(() => {
+      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+        window.scrollTo(0, 0);
+      }
+    })
+    .catch(() => {});
 }
 
 export async function getRenderedSummary(page) {

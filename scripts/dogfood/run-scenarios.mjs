@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { connectMainPage } from './lib/cdp.mjs';
+import { connectMainPage, prepareScenarioPage } from './lib/cdp.mjs';
 
 function parseArgs(argv) {
   const args = { port: 9333, outDir: '', version: 'unknown' };
@@ -74,6 +74,7 @@ try {
     };
 
     try {
+      await prepareScenarioPage(page);
       const details = await mod.run(page, ctx);
       const durationMs = Date.now() - t0;
       const newPageErrors = currentPageErrors.slice(pErrStart);
@@ -92,7 +93,8 @@ try {
     } catch (err) {
       const durationMs = Date.now() - t0;
       const failShot = path.join(screenshotsDir, `${scenarioName}-FAIL.png`);
-      await page.screenshot({ path: failShot, fullPage: false }).catch(() => {});
+      await page.bringToFront().catch(() => {});
+      await page.screenshot({ path: failShot, fullPage: false, timeout: 8000 }).catch(() => {});
       report.status = 'failed';
       report.scenarios.push({
         name: scenarioName,
