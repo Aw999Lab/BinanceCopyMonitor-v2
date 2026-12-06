@@ -10,10 +10,14 @@ import type {
   DispatchOutcome,
   ElfAnomalyItem,
   EndpointHealth,
+  FuturesKlineUpdate,
+  FuturesMarketSnapshot,
   LiquidationOrderTick,
   LobbyPage,
   LobbyQuery,
+  OrderBookSnapshot,
   PriceAlertRule,
+  PublicTradeTick,
   SecretKey,
   SecretStatus,
   StoredAlertRecord,
@@ -353,6 +357,125 @@ export const defaultBridge: BcmBridge = {
   async onDerivativesOverviewUpdated(cb: (ov: DerivativesOverview) => void) {
     if (isTauriRuntime()) {
       const unlisten = await listen<DerivativesOverview>('derivatives-overview-updated', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
+  async getFuturesMarketSnapshot(symbol: string, interval: string) {
+    if (isTauriRuntime()) {
+      return invoke<FuturesMarketSnapshot>('get_futures_market_snapshot', {
+        symbol,
+        interval,
+      });
+    }
+    const cleanSym = symbol.trim().toUpperCase() || 'BTCUSDT';
+    const refTick =
+      BROWSER_PREVIEW_TICKS.find((t) => t.symbol === cleanSym) ?? BROWSER_PREVIEW_TICKS[0];
+    const base = refTick.last_price;
+    const now = Date.now();
+    const stepMs =
+      interval === '1m'
+        ? 60_000
+        : interval === '5m'
+          ? 300_000
+          : interval === '15m'
+            ? 900_000
+            : interval === '1h'
+              ? 3_600_000
+              : interval === '4h'
+                ? 14_400_000
+                : 86_400_000;
+    const klines = Array.from({ length: 48 }, (_, idx) => {
+      const openTime = now - (48 - idx) * stepMs;
+      const open = base * (0.985 + idx * 0.0003);
+      const close = base * (0.986 + idx * 0.00032);
+      return {
+        open_time_ms: openTime,
+        open,
+        high: Math.max(open, close) * 1.002,
+        low: Math.min(open, close) * 0.998,
+        close,
+        volume: 120 + idx * 8,
+        close_time_ms: openTime + stepMs - 1,
+        quote_volume: (120 + idx * 8) * close,
+        is_closed: idx < 47,
+      };
+    });
+    return {
+      symbol: cleanSym,
+      interval,
+      spec: {
+        symbol: cleanSym,
+        base_asset: cleanSym.replace(/USDT$|USDC$/, ''),
+        quote_asset: cleanSym.endsWith('USDC') ? 'USDC' : 'USDT',
+        tick_size: base >= 1000 ? 0.1 : 0.01,
+        step_size: base >= 1000 ? 0.001 : 0.01,
+        min_qty: base >= 1000 ? 0.001 : 0.01,
+        min_notional: base >= 10000 ? 100 : 20,
+        price_precision: base >= 1000 ? 1 : 2,
+        quantity_precision: base >= 1000 ? 3 : 2,
+      },
+      klines,
+      depth: {
+        symbol: cleanSym,
+        asks: [1, 2, 3, 4, 5, 6].map((i) => ({
+          price: base + i * 0.5,
+          qty: 0.4 + i * 0.3,
+          total: i * 1.2,
+        })),
+        bids: [1, 2, 3, 4, 5, 6].map((i) => ({
+          price: base - i * 0.5,
+          qty: 0.5 + i * 0.35,
+          total: i * 1.4,
+        })),
+        updated_at_ms: now,
+      },
+      recent_trades: [
+        {
+          id: 1,
+          symbol: cleanSym,
+          price: base,
+          qty: 0.42,
+          is_buyer_maker: false,
+          timestamp_ms: now,
+        },
+      ],
+      fetched_at_ms: now,
+    };
+  },
+
+  async subscribeFuturesMarket(symbol: string, interval: string) {
+    if (isTauriRuntime()) {
+      await invoke('subscribe_futures_market', { symbol, interval });
+    }
+  },
+
+  async onFuturesKlineUpdate(cb: (upd: FuturesKlineUpdate) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<FuturesKlineUpdate>('futures-kline-update', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
+  async onFuturesDepthUpdate(cb: (ob: OrderBookSnapshot) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<OrderBookSnapshot>('futures-depth-update', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
+  async onFuturesTradeTick(cb: (tr: PublicTradeTick) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<PublicTradeTick>('futures-trade-tick', (ev) => {
         cb(ev.payload);
       });
       return unlisten;

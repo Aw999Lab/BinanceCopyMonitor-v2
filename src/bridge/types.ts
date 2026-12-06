@@ -10,9 +10,11 @@ import type { OiSeriesPoint } from '../../src-tauri/crates/bcm-anomaly/bindings/
 import type { PriceAlertRule } from '../../src-tauri/crates/bcm-anomaly/bindings/PriceAlertRule';
 import type { PriceCondition } from '../../src-tauri/crates/bcm-anomaly/bindings/PriceCondition';
 import type { TakerVolumePoint } from '../../src-tauri/crates/bcm-anomaly/bindings/TakerVolumePoint';
+import type { FuturesKlineUpdate } from '../../src-tauri/crates/bcm-app/bindings/FuturesKlineUpdate';
 import type { SecretStatus } from '../../src-tauri/crates/bcm-app/bindings/SecretStatus';
 import type { TestChannelResult } from '../../src-tauri/crates/bcm-app/bindings/TestChannelResult';
 import type { CoinPreferenceItem } from '../../src-tauri/crates/bcm-binance/bindings/CoinPreferenceItem';
+import type { FuturesMarketSnapshot } from '../../src-tauri/crates/bcm-binance/bindings/FuturesMarketSnapshot';
 import type { LobbyPage } from '../../src-tauri/crates/bcm-binance/bindings/LobbyPage';
 import type { LobbyQuery } from '../../src-tauri/crates/bcm-binance/bindings/LobbyQuery';
 import type { LobbyTraderCard } from '../../src-tauri/crates/bcm-binance/bindings/LobbyTraderCard';
@@ -22,12 +24,19 @@ import type { AlertCategory } from '../../src-tauri/crates/bcm-core/bindings/Ale
 import type { AlertEvent } from '../../src-tauri/crates/bcm-core/bindings/AlertEvent';
 import type { AlertSeverity } from '../../src-tauri/crates/bcm-core/bindings/AlertSeverity';
 import type { AppSettings } from '../../src-tauri/crates/bcm-core/bindings/AppSettings';
+import type { CopySizingInput } from '../../src-tauri/crates/bcm-core/bindings/CopySizingInput';
+import type { CopySizingResult } from '../../src-tauri/crates/bcm-core/bindings/CopySizingResult';
 import type { EndpointHealth } from '../../src-tauri/crates/bcm-core/bindings/EndpointHealth';
+import type { KlineBar } from '../../src-tauri/crates/bcm-core/bindings/KlineBar';
+import type { OrderBookLevel } from '../../src-tauri/crates/bcm-core/bindings/OrderBookLevel';
+import type { OrderBookSnapshot } from '../../src-tauri/crates/bcm-core/bindings/OrderBookSnapshot';
 import type { PortfolioStatus } from '../../src-tauri/crates/bcm-core/bindings/PortfolioStatus';
 import type { PositionSideLabel } from '../../src-tauri/crates/bcm-core/bindings/PositionSideLabel';
 import type { ProxyMode } from '../../src-tauri/crates/bcm-core/bindings/ProxyMode';
+import type { PublicTradeTick } from '../../src-tauri/crates/bcm-core/bindings/PublicTradeTick';
 import type { RawOrderFill } from '../../src-tauri/crates/bcm-core/bindings/RawOrderFill';
 import type { RawPositionHistory } from '../../src-tauri/crates/bcm-core/bindings/RawPositionHistory';
+import type { SymbolTradeSpec } from '../../src-tauri/crates/bcm-core/bindings/SymbolTradeSpec';
 import type { ThemeMode } from '../../src-tauri/crates/bcm-core/bindings/ThemeMode';
 import type { ThreeTierLeverage } from '../../src-tauri/crates/bcm-core/bindings/ThreeTierLeverage';
 import type { TickerTick } from '../../src-tauri/crates/bcm-core/bindings/TickerTick';
@@ -50,11 +59,16 @@ export type {
   AppSettings,
   ChannelKind,
   CoinPreferenceItem,
+  CopySizingInput,
+  CopySizingResult,
   DerivativesOverview,
   DispatchOutcome,
   ElfAnomalyItem,
   EndpointHealth,
   FundingRateRankItem,
+  FuturesKlineUpdate,
+  FuturesMarketSnapshot,
+  KlineBar,
   LiquidationClusterBand,
   LiquidationOrderTick,
   LobbyPage,
@@ -62,16 +76,20 @@ export type {
   LobbyTraderCard,
   LongShortRatioPoint,
   OiSeriesPoint,
+  OrderBookLevel,
+  OrderBookSnapshot,
   PortfolioStatus,
   PositionSideLabel,
   PriceAlertRule,
   PriceCondition,
   ProxyMode,
+  PublicTradeTick,
   RawOrderFill,
   RawPositionHistory,
   SecretStatus,
   SparklinePoint,
   StoredAlertRecord,
+  SymbolTradeSpec,
   TakerVolumePoint,
   TestChannelResult,
   ThemeMode,
@@ -128,4 +146,10 @@ export interface BcmBridge {
   onElfAnomalyEvent(cb: (item: ElfAnomalyItem) => void): Promise<() => void>;
   onLiquidationTick(cb: (tick: LiquidationOrderTick) => void): Promise<() => void>;
   onDerivativesOverviewUpdated(cb: (ov: DerivativesOverview) => void): Promise<() => void>;
+
+  getFuturesMarketSnapshot(symbol: string, interval: string): Promise<FuturesMarketSnapshot>;
+  subscribeFuturesMarket(symbol: string, interval: string): Promise<void>;
+  onFuturesKlineUpdate(cb: (upd: FuturesKlineUpdate) => void): Promise<() => void>;
+  onFuturesDepthUpdate(cb: (ob: OrderBookSnapshot) => void): Promise<() => void>;
+  onFuturesTradeTick(cb: (tr: PublicTradeTick) => void): Promise<() => void>;
 }

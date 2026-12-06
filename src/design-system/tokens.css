@@ -765,3 +765,57 @@ table.bn-tbl td {
   gap: 5px;
 }
 
+/* ==================== M4: Futures K-Line & OrderBook ==================== */
+.chart-tf-bar {
+  height: 32px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--color-LineSubtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--color-TertiaryText);
+}
+
+.tf-btn {
+  background: none;
+  border: none;
+  color: var(--color-TertiaryText);
+  font-size: 12px;
+  padding: 2px 6px;
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.tf-btn.active,
+.tf-btn:hover {
+  color: var(--color-PrimaryText);
+  font-weight: 600;
+  background: var(--color-Input);
+}
+
+.ohlc-overlay {
+  position: absolute;
+  top: 6px;
+  left: 10px;
+  pointer-events: none;
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ticker-tape-btn {
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 3px;
+}
+
+.ticker-tape-btn:hover,
+.ticker-tape-btn.active {
+  background: var(--color-Input);
+}
+
