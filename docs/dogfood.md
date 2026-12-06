@@ -40,6 +40,6 @@ pwsh -NoProfile -File scripts/dogfood/register-task.ps1
 
 ## Safety Invariants
 
-1. **Zero interference with user client**: Sandbox mode never checks, focuses, restarts, or kills the user's running `binance-copy-monitor.exe` or modifies `%APPDATA%\com.bcm.terminal\bcm_v2.sqlite3`.
+1. **Zero interference with user client**: Sandbox mode never checks, focuses, restarts, or kills the user's running `binance-copy-monitor.exe` or modifies `%APPDATA%\com.bcm.terminal\bcm_v2.sqlite3`. Release pre-flight ([`scripts/release.ps1`](../scripts/release.ps1)) also skips stale local binaries and uses the isolated `试用分身` sandbox smoke when the user client is running, so cutting a release never requires closing the user's client.
 2. **Zero outbound spam**: Outbound alerts and channel tests are hard-blocked inside Rust `AppCoreState` when `BCM_PROFILE` is set; AI User journeys also prohibit clicking `模拟信号弹窗` or entering any tokens/keys.
 3. **Public privacy redline**: Never upload screenshots or logs containing OS usernames, absolute local paths, hostnames, PIDs, or secrets to GitHub.
