@@ -13,6 +13,7 @@ import type { TakerVolumePoint } from '../../src-tauri/crates/bcm-anomaly/bindin
 import type { AppUpdateInfo } from '../../src-tauri/crates/bcm-app/bindings/AppUpdateInfo';
 import type { AppUpdateProgress } from '../../src-tauri/crates/bcm-app/bindings/AppUpdateProgress';
 import type { FuturesKlineUpdate } from '../../src-tauri/crates/bcm-app/bindings/FuturesKlineUpdate';
+import type { RuntimeProfileInfo } from '../../src-tauri/crates/bcm-app/bindings/RuntimeProfileInfo';
 import type { SecretStatus } from '../../src-tauri/crates/bcm-app/bindings/SecretStatus';
 import type { TestChannelResult } from '../../src-tauri/crates/bcm-app/bindings/TestChannelResult';
 import type { CoinPreferenceItem } from '../../src-tauri/crates/bcm-binance/bindings/CoinPreferenceItem';
@@ -110,6 +111,7 @@ export type {
   PublicTradeTick,
   RawOrderFill,
   RawPositionHistory,
+  RuntimeProfileInfo,
   SecretStatus,
   SparklinePoint,
   SquareCoinTag,
@@ -209,4 +211,5 @@ export interface BcmBridge {
   checkAppUpdate(): Promise<AppUpdateInfo>;
   installAppUpdate(): Promise<boolean>;
   onAppUpdateProgress(cb: (progress: AppUpdateProgress) => void): Promise<() => void>;
+  getRuntimeProfile(): Promise<RuntimeProfileInfo>;
 }

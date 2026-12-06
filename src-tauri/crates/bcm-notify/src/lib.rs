@@ -100,6 +100,16 @@ impl NotificationBus {
         Self::new_with_endpoints(http, NotifyEndpointOverrides::default())
     }
 
+    pub fn new_with_endpoints_no_proxy(endpoints: NotifyEndpointOverrides) -> Self {
+        ensure_rustls_provider();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self::new_with_endpoints(http, endpoints)
+    }
+
     pub async fn dispatch(
         &self,
         event: &AlertEvent,

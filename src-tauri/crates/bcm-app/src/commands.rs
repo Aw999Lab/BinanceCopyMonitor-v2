@@ -24,7 +24,7 @@ use bcm_storage::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -109,6 +109,13 @@ pub struct FuturesKlineUpdate {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
+pub struct RuntimeProfileInfo {
+    pub profile: Option<String>,
+    pub sandbox: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct AppUpdateInfo {
     pub supported: bool,
     pub update_available: bool,
@@ -151,6 +158,8 @@ pub struct AppCoreState {
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
     pub overlay_gen: Arc<OverlayGeneration>,
     pub shutdown: CancellationToken,
+    pub sandbox: AtomicBool,
+    pub runtime_profile: Mutex<Option<String>>,
 }
 
 impl AppCoreState {
@@ -215,7 +224,36 @@ impl AppCoreState {
             ws_worker_cancel: Mutex::new(None),
             overlay_gen: Arc::new(OverlayGeneration::default()),
             shutdown: CancellationToken::new(),
+            sandbox: AtomicBool::new(false),
+            runtime_profile: Mutex::new(None),
         })
+    }
+
+    pub fn set_runtime_profile(&self, profile: Option<String>) {
+        self.sandbox.store(profile.is_some(), Ordering::SeqCst);
+        if let Ok(mut guard) = self.runtime_profile.lock() {
+            *guard = profile;
+        }
+    }
+
+    pub fn is_sandbox(&self) -> bool {
+        self.sandbox.load(Ordering::SeqCst)
+    }
+
+    pub fn get_runtime_profile_info(&self) -> RuntimeProfileInfo {
+        let profile = self
+            .runtime_profile
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(None);
+        RuntimeProfileInfo {
+            sandbox: self.is_sandbox(),
+            profile,
+        }
+    }
+
+    pub fn set_notify_bus_for_test(&mut self, notify_bus: Arc<NotificationBus>) {
+        self.notify_bus = notify_bus;
     }
 
     pub async fn copy_client(&self) -> CopyTradeClient {
@@ -629,9 +667,13 @@ impl AppCoreState {
         &self,
         event: &AlertEvent,
     ) -> Result<DispatchOutcome, String> {
-        let settings = self.get_settings_sync()?;
-        let secrets = self.load_channel_secrets_sync()?;
-        let outcome = self.notify_bus.dispatch(event, &settings, &secrets).await;
+        let outcome = if self.is_sandbox() {
+            DispatchOutcome::default()
+        } else {
+            let settings = self.get_settings_sync()?;
+            let secrets = self.load_channel_secrets_sync()?;
+            self.notify_bus.dispatch(event, &settings, &secrets).await
+        };
         let delivered_names: Vec<String> = outcome
             .delivered
             .iter()
@@ -662,6 +704,26 @@ impl AppCoreState {
         };
         let outcome = self.dispatch_and_record_alert(&ev).await?;
         Ok((ev, outcome))
+    }
+
+    pub async fn run_test_channel(&self, kind: ChannelKind) -> Result<TestChannelResult, String> {
+        if self.is_sandbox() {
+            return Ok(TestChannelResult {
+                ok: false,
+                message: "试用分身已屏蔽外发通道".into(),
+            });
+        }
+        let secrets = self.load_channel_secrets_sync()?;
+        match self.notify_bus.send_test(kind, &secrets).await {
+            Ok(()) => Ok(TestChannelResult {
+                ok: true,
+                message: format!("{kind:?} 测试消息/语音电话拨号请求已成功送达"),
+            }),
+            Err(err) => Ok(TestChannelResult {
+                ok: false,
+                message: format!("{kind:?} 测试未通过：{err}"),
+            }),
+        }
     }
 }
 
@@ -712,6 +774,13 @@ pub fn present_alert_on_host(
 }
 
 #[tauri::command]
+pub async fn get_runtime_profile(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<RuntimeProfileInfo, String> {
+    Ok(state.get_runtime_profile_info())
+}
+
+#[tauri::command]
 pub async fn get_settings(state: State<'_, Arc<AppCoreState>>) -> Result<AppSettings, String> {
     state.get_settings_sync()
 }
@@ -753,17 +822,7 @@ pub async fn test_channel(
     kind: ChannelKind,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<TestChannelResult, String> {
-    let secrets = state.load_channel_secrets_sync()?;
-    match state.notify_bus.send_test(kind, &secrets).await {
-        Ok(()) => Ok(TestChannelResult {
-            ok: true,
-            message: format!("{kind:?} 测试消息/语音电话拨号请求已成功送达"),
-        }),
-        Err(err) => Ok(TestChannelResult {
-            ok: false,
-            message: format!("{kind:?} 测试未通过：{err}"),
-        }),
-    }
+    state.run_test_channel(kind).await
 }
 
 #[tauri::command]
@@ -1764,5 +1823,91 @@ mod tests {
             },
         );
         assert!((map.get("BTCUSDT").unwrap().last_price - 45200.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn test_sandbox_blocks_outbound_notifications_and_test_channel() {
+        use bcm_notify::NotifyEndpointOverrides;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let h = hits_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"code":200,"msg":"ok"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        let bus = Arc::new(NotificationBus::new_with_endpoints_no_proxy(
+            NotifyEndpointOverrides {
+                pushplus_wechat_url: format!("{base_url}/pp_wechat"),
+                pushplus_voice_url: format!("{base_url}/pp_voice"),
+                wxpusher_url: format!("{base_url}/wxpusher"),
+                miaotixing_url: format!("{base_url}/miao"),
+            },
+        ));
+
+        let mut state = AppCoreState::new_in_memory().expect("in-memory state");
+        state.set_notify_bus_for_test(bus);
+        state.set_runtime_profile(Some("dogfood".into()));
+        state
+            .save_settings_sync(AppSettings {
+                feishu_enabled: true,
+                wechat_pushplus_enabled: true,
+                wxpusher_enabled: true,
+                voice_phone_enabled: true,
+                ..AppSettings::default()
+            })
+            .expect("save settings");
+        state
+            .save_secret_sync("feishu_webhook", &format!("{base_url}/feishu"))
+            .expect("feishu secret");
+        state
+            .save_secret_sync("pushplus_token", "pp_tok_sandbox_test")
+            .expect("pp secret");
+
+        let (_ev, outcome) = state
+            .dispatch_and_record_demo_alert()
+            .await
+            .expect("demo alert in sandbox must still succeed locally");
+        assert!(
+            outcome.delivered.is_empty(),
+            "sandbox must not report delivered outbound channels"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "sandbox must never send HTTP notifications"
+        );
+        let logs = state.list_alerts_sync(10).expect("alert logs");
+        assert_eq!(logs.len(), 1, "alert must still be recorded in SQLite");
+
+        let test_res = state
+            .run_test_channel(ChannelKind::WechatPushPlus)
+            .await
+            .expect("test channel result");
+        assert!(!test_res.ok);
+        assert!(
+            test_res.message.contains("试用分身已屏蔽外发通道"),
+            "unexpected test_channel message: {}",
+            test_res.message
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 }

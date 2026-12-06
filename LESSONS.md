@@ -76,6 +76,13 @@ Read this file before changing code. Format each entry as **Rule → Why → Evi
 - **Evidence**: User privacy audit caught local username paths in Issues `#15`, `#26`, `#27`, `#30` and comment on `#27`; all four were deleted and replaced with scrubbed issue reporting (`2026-12-06`).
 - **Seen**: `1×` (2026-12-06)
 
+### 10. 向用户提问时必须写明选项对频率、覆盖面与是否打扰的影响，禁止凭可执行文件路径猜任务归属
+
+- **Rule**: 涉及后台定时任务的去留或接管提问时，每个选项必须明确说明改变后的**运行频率、覆盖范围以及是否打扰用户客户端**；严禁仅因脚本路径恰好解析到某工具目录（如 `pwsh`/`node` 路径）就推断该任务属于外部工具并提议删除或合并降频。
+- **Why**: 选项未说明「并入夜间循环」会把每 15 分钟全天候试用降频为每日凌晨 3 点一次且客户端开着即跳过，导致用户误选后持续试用中断约 5.5 小时；彻底消除打扰的正解是应用原生沙箱分身（`BCM_PROFILE=dogfood`）。
+- **Evidence**: `2026-12-06 04:39`，`BCM Dogfood` 计划任务被误判为 Codex 任务并经 `ask_question` 删除（空窗至 `11:09`）。
+- **Seen**: `1×` (2026-12-06)
+
 ---
 
 ## Done Right (Patterns to Keep)

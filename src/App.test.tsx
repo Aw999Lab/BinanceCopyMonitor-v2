@@ -552,6 +552,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
     }),
     installAppUpdate: vi.fn().mockResolvedValue(false),
     onAppUpdateProgress: vi.fn().mockResolvedValue(() => {}),
+    getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false }),
     ...overrides,
   };
 }
@@ -1440,5 +1441,26 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const bar = await screen.findByRole('progressbar');
     expect(bar).toHaveAttribute('aria-valuenow', '50');
     expect(screen.getByText(/50% · 5\.0 MB \/ 10\.0 MB/)).toBeInTheDocument();
+  });
+
+  it('shows 试用分身 micro-badge and skips update check and update badge in sandbox profile', async () => {
+    const bridge = createMockBridge({
+      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: 'dogfood', sandbox: true }),
+      checkAppUpdate: vi.fn().mockResolvedValue({
+        supported: true,
+        update_available: true,
+        current_version: '0.4.5',
+        latest_version: '0.4.6',
+        release_notes: 'should stay hidden',
+        published_at: null,
+        release_url: 'https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest',
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+
+    expect(await screen.findByText('试用分身')).toBeInTheDocument();
+    expect(bridge.checkAppUpdate).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: '更新 v0.4.6' })).not.toBeInTheDocument();
   });
 });

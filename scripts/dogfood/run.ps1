@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Tag = "",
     [string]$Exe = "",
     [int]$Port = 9333,
@@ -7,11 +7,13 @@ param(
     [switch]$SkipFileIssues,
     [switch]$ForceRestart,
     [switch]$SkipIfUserRunning,
-    [switch]$StopAfterRun
+    [switch]$StopAfterRun,
+    [switch]$Installer
 )
 
 $ErrorActionPreference = "Stop"
 
+$useSandbox = -not $Installer
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $RunsRoot = Join-Path $RepoRoot "dogfood-runs"
 New-Item -ItemType Directory -Force -Path $RunsRoot | Out-Null
@@ -40,174 +42,200 @@ if (Test-Path -LiteralPath $lockFile) {
 
 Set-Content -LiteralPath $lockFile -Value "$PID" -Encoding ASCII
 $startedFresh = $false
+$sandboxUnsupported = $false
 try {
-if ($SkipIfUserRunning -and -not $ForceRestart) {
-    $userProc = Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($userProc) {
-        Write-Host "SKIPPED: User client is running (PID=$($userProc.Id)); leaving it untouched." -ForegroundColor Yellow
-        exit 0
+    if ($SkipIfUserRunning -and $useSandbox) {
+        Write-Host "INFO: -SkipIfUserRunning is a no-op in sandbox mode (isolated profile & PID never touches user client)." -ForegroundColor Cyan
     }
-}
 
-$pwshPath = Resolve-SystemPwsh
-$nodePath = Resolve-SystemNode
-$startedFresh = -not (Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue)
+    $pwshPath = Resolve-SystemPwsh
+    $nodePath = Resolve-SystemNode
+    $existingSandbox = Get-SandboxProcess -RepoRoot $RepoRoot
+    $startedFresh = ($null -eq $existingSandbox)
 
-$RunId = Get-Date -Format "yyyyMMdd-HHmmss"
-$RunDir = Join-Path $RunsRoot $RunId
-New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
+    $RunId = Get-Date -Format "yyyyMMdd-HHmmss"
+    $RunDir = Join-Path $RunsRoot $RunId
+    New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 
-$targetTag = if ($Tag) { $Tag } else { "unknown" }
-$exePath = $Exe
+    $targetTag = if ($Tag) { $Tag } else { "unknown" }
+    $exePath = $Exe
 
-if (-not $SkipInstall -and [string]::IsNullOrWhiteSpace($exePath)) {
-    Write-Host "==> [1/4] Checking latest GitHub Release installation..." -ForegroundColor Cyan
-    $installArgs = @("-NoProfile", "-File", (Join-Path $PSScriptRoot "install-latest.ps1"), "-Json")
-    if ($Tag) {
-        $installArgs += @("-Tag", $Tag)
+    if (-not $SkipInstall -and [string]::IsNullOrWhiteSpace($exePath)) {
+        Write-Host "==> [1/4] Checking latest GitHub Release binary (portable=$useSandbox)..." -ForegroundColor Cyan
+        $installArgs = @("-NoProfile", "-File", (Join-Path $PSScriptRoot "install-latest.ps1"), "-Json")
+        if ($Installer) {
+            $installArgs += "-Installer"
+        }
+        if ($Tag) {
+            $installArgs += @("-Tag", $Tag)
+        }
+        $installOut = & $pwshPath @installArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "install-latest.ps1 failed: $installOut"
+        }
+        $installInfo = ($installOut | Select-Object -Last 1) | ConvertFrom-Json
+        $targetTag = [string]$installInfo.tag
+        $exePath = [string]$installInfo.exe_path
+    } elseif ([string]::IsNullOrWhiteSpace($exePath)) {
+        $stateFile = Join-Path $RunsRoot ($(if ($useSandbox) { "sandbox.json" } else { "installed.json" }))
+        if (Test-Path $stateFile) {
+            $st = Get-Content $stateFile -Raw | ConvertFrom-Json
+            if (-not $Tag -and $st.tag) { $targetTag = [string]$st.tag }
+            if ($st.exe_path -and (Test-Path $st.exe_path -PathType Leaf)) { $exePath = [string]$st.exe_path }
+        }
+        if ([string]::IsNullOrWhiteSpace($exePath) -and -not $useSandbox) {
+            $fallback = Join-Path $env:LOCALAPPDATA "Binance\binance-copy-monitor.exe"
+            if (Test-Path $fallback) { $exePath = $fallback }
+        }
     }
-    $installOut = & $pwshPath @installArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "install-latest.ps1 failed: $installOut"
+
+    if ([string]::IsNullOrWhiteSpace($exePath) -or -not (Test-Path $exePath -PathType Leaf)) {
+        throw "Target executable not found: '$exePath'"
     }
-    $installInfo = ($installOut | Select-Object -Last 1) | ConvertFrom-Json
-    $targetTag = [string]$installInfo.tag
-    $exePath = [string]$installInfo.exe_path
-} elseif ([string]::IsNullOrWhiteSpace($exePath)) {
-    $stateFile = Join-Path $RunsRoot "installed.json"
-    if (Test-Path $stateFile) {
-        $st = Get-Content $stateFile -Raw | ConvertFrom-Json
-        if (-not $Tag -and $st.tag) { $targetTag = [string]$st.tag }
-        if ($st.exe_path -and (Test-Path $st.exe_path)) { $exePath = [string]$st.exe_path }
+
+    Write-Host "==> [2/4] Running launch smoke against $exePath ($targetTag, sandbox=$useSandbox)..." -ForegroundColor Cyan
+    $smokeScript = Join-Path $PSScriptRoot "launch-smoke.ps1"
+    $smokeArgs = @(
+        "-NoProfile", "-File", "`"$smokeScript`"",
+        "-Exe", "`"$exePath`"",
+        "-Seconds", $SmokeSeconds,
+        "-Port", $Port
+    )
+    if ($useSandbox) {
+        $smokeArgs += "-Sandbox"
     }
-    if ([string]::IsNullOrWhiteSpace($exePath)) {
-        $fallback = Join-Path $env:LOCALAPPDATA "Binance\binance-copy-monitor.exe"
-        if (Test-Path $fallback) { $exePath = $fallback }
+    if ($ForceRestart) {
+        $smokeArgs += "-ForceRestart"
     }
-}
 
-if ([string]::IsNullOrWhiteSpace($exePath) -or -not (Test-Path $exePath)) {
-    throw "Target executable not found: '$exePath'"
-}
+    $smokeOut = Join-Path $RunDir "smoke.stdout.log"
+    $smokeErr = Join-Path $RunDir "smoke.stderr.log"
+    $sp = Start-Process -FilePath $pwshPath -ArgumentList $smokeArgs `
+        -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr -NoNewWindow -PassThru
+    $sp.WaitForExit()
+    $smokeExit = $sp.ExitCode
+    $smokeOutText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -ErrorAction SilentlyContinue } else { "" }
+    $smokeErrText = if (Test-Path $smokeErr) { Get-Content $smokeErr -Raw -ErrorAction SilentlyContinue } else { "" }
+    $smokeOutput = ($smokeOutText + "`n" + $smokeErrText).Trim()
 
-Write-Host "==> [2/4] Running launch smoke against $exePath ($targetTag)..." -ForegroundColor Cyan
-$smokeScript = Join-Path $PSScriptRoot "launch-smoke.ps1"
-$smokeArgs = @(
-    "-NoProfile", "-File", "`"$smokeScript`"",
-    "-Exe", "`"$exePath`"",
-    "-Seconds", $SmokeSeconds,
-    "-Port", $Port
-)
-if ($ForceRestart) {
-    $smokeArgs += "-ForceRestart"
-}
-if ($SkipIfUserRunning) {
-    $smokeArgs += "-SkipIfUserRunning"
-}
+    $reportPath = Join-Path $RunDir "report.json"
+    $summaryPath = Join-Path $RunDir "summary.md"
 
-$smokeOut = Join-Path $RunDir "smoke.stdout.log"
-$smokeErr = Join-Path $RunDir "smoke.stderr.log"
-$sp = Start-Process -FilePath $pwshPath -ArgumentList $smokeArgs `
-    -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr -NoNewWindow -PassThru
-$sp.WaitForExit()
-$smokeExit = $sp.ExitCode
-$smokeOutText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -ErrorAction SilentlyContinue } else { "" }
-$smokeErrText = if (Test-Path $smokeErr) { Get-Content $smokeErr -Raw -ErrorAction SilentlyContinue } else { "" }
-$smokeOutput = ($smokeOutText + "`n" + $smokeErrText).Trim()
-
-$reportPath = Join-Path $RunDir "report.json"
-$summaryPath = Join-Path $RunDir "summary.md"
-
-if ($smokeExit -eq 2) {
-    Write-Host "BLOCKED: Launch smoke reported concurrent interference; skipping scenario run." -ForegroundColor Yellow
-    Remove-Item -LiteralPath $RunDir -Recurse -Force -ErrorAction SilentlyContinue
-    exit 2
-}
-
-if ($smokeExit -ne 0) {
-    Write-Warning "Launch smoke failed for $targetTag!"
-    $failReport = [ordered]@{
-        runId = $RunId
-        version = $targetTag
-        exePath = $exePath
-        startedAt = (Get-Date).ToUniversalTime().ToString("o")
-        finishedAt = (Get-Date).ToUniversalTime().ToString("o")
-        status = "failed"
-        launchFailure = $smokeOutput.Trim()
-        consoleErrors = @()
-        pageErrors = @()
-        scenarios = @()
+    if ($smokeExit -eq 2) {
+        Write-Host "BLOCKED: Launch smoke reported concurrent interference; skipping scenario run." -ForegroundColor Yellow
+        Remove-Item -LiteralPath $RunDir -Recurse -Force -ErrorAction SilentlyContinue
+        exit 2
     }
-    $failReport | ConvertTo-Json -Depth 6 | Set-Content -Path $reportPath -Encoding UTF8
-    @(
-        "# Dogfood Run ``$RunId``",
-        "",
-        "- **Version**: ``$targetTag``",
-        "- **Status**: **FAILED (Launch Smoke)**",
-        "- **Exe**: ``$exePath``",
-        "",
-        "``````text",
-        $smokeOutput.Trim(),
-        "``````"
-    ) -join "`n" | Set-Content -Path $summaryPath -Encoding UTF8
 
-    if (-not $SkipFileIssues) {
-        Write-Host "==> [4/4] Filing/updating GitHub Issue for launch failure..." -ForegroundColor Yellow
-        & $nodePath (Join-Path $PSScriptRoot "file-issues.mjs") --report $reportPath
+    if ($smokeExit -ne 0) {
+        Write-Warning "Launch smoke failed for $targetTag!"
+        $failReport = [ordered]@{
+            runId = $RunId
+            version = $targetTag
+            exePath = $exePath
+            startedAt = (Get-Date).ToUniversalTime().ToString("o")
+            finishedAt = (Get-Date).ToUniversalTime().ToString("o")
+            status = "failed"
+            launchFailure = $smokeOutput.Trim()
+            consoleErrors = @()
+            pageErrors = @()
+            scenarios = @()
+        }
+        $failReport | ConvertTo-Json -Depth 6 | Set-Content -Path $reportPath -Encoding UTF8
+        @(
+            "# Dogfood Run ``$RunId``",
+            "",
+            "- **Version**: ``$targetTag``",
+            "- **Status**: **FAILED (Launch Smoke)**",
+            "- **Exe**: ``$exePath``",
+            "",
+            "``````text",
+            $smokeOutput.Trim(),
+            "``````"
+        ) -join "`n" | Set-Content -Path $summaryPath -Encoding UTF8
+
+        if (-not $SkipFileIssues) {
+            Write-Host "==> [4/4] Filing/updating GitHub Issue for launch failure..." -ForegroundColor Yellow
+            & $nodePath (Join-Path $PSScriptRoot "file-issues.mjs") --report $reportPath
+        }
+        exit 1
     }
-    exit 1
-}
 
-Write-Host "==> [3/4] Running full UI scenarios over CDP (port $Port)..." -ForegroundColor Cyan
-Push-Location $RepoRoot
-try {
-    & $nodePath (Join-Path $PSScriptRoot "run-scenarios.mjs") --port $Port --out $RunDir --version $targetTag
-    $scExit = $LASTEXITCODE
+    if ($useSandbox) {
+        & $nodePath (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 10000 --require-sandbox | Out-Null
+        if ($LASTEXITCODE -eq 3) {
+            $sandboxUnsupported = $true
+            Write-Warning "Connected release ($targetTag) does not expose 试用分身 badge; marking run sandbox-unsupported without filing issues or killing processes."
+            $unsupReport = [ordered]@{
+                runId = $RunId
+                version = $targetTag
+                exePath = $exePath
+                startedAt = (Get-Date).ToUniversalTime().ToString("o")
+                finishedAt = (Get-Date).ToUniversalTime().ToString("o")
+                status = "sandbox-unsupported"
+                consoleErrors = @()
+                pageErrors = @()
+                scenarios = @()
+            }
+            $unsupReport | ConvertTo-Json -Depth 4 | Set-Content -Path $reportPath -Encoding UTF8
+            @(
+                "# Dogfood Run ``$RunId``",
+                "",
+                "- **Version**: ``$targetTag``",
+                "- **Status**: **SANDBOX-UNSUPPORTED**",
+                "- **Note**: Release lacks ``试用分身`` sandbox support; skipped scenarios without filing issues."
+            ) -join "`n" | Set-Content -Path $summaryPath -Encoding UTF8
+            exit 0
+        }
+    }
+
+    Write-Host "==> [3/4] Running full UI scenarios over CDP (port $Port)..." -ForegroundColor Cyan
+    Push-Location $RepoRoot
+    try {
+        & $nodePath (Join-Path $PSScriptRoot "run-scenarios.mjs") --port $Port --out $RunDir --version $targetTag
+        $scExit = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+
+    $aliveProc = Get-SandboxProcess -RepoRoot $RepoRoot
+    if (-not $aliveProc -and (Test-Path $reportPath)) {
+        Write-Warning "Sandbox process is no longer running after scenarios!"
+        $repObj = Get-Content $reportPath -Raw | ConvertFrom-Json
+        $repObj.status = "failed"
+        $aliveEntry = [PSCustomObject]@{
+            name = "app-alive-after-scenarios"
+            file = "runtime"
+            status = "failed"
+            durationMs = 0
+            error = "Sandbox process exited during/after scenarios"
+            screenshot = $null
+            consoleErrors = @()
+        }
+        $repObj.scenarios = @($repObj.scenarios) + @($aliveEntry)
+        $repObj | ConvertTo-Json -Depth 10 | Set-Content -Path $reportPath -Encoding UTF8
+        if (Test-Path $summaryPath) {
+            Add-Content -Path $summaryPath -Value "| app-alive-after-scenarios | failed | 0ms | **Sandbox process exited during/after scenarios** |" -Encoding UTF8
+        }
+        $scExit = 1
+    }
+
+    if (-not $SkipFileIssues -and (Test-Path $reportPath)) {
+        $rep = Get-Content $reportPath -Raw | ConvertFrom-Json
+        if ($rep.status -ne "passed") {
+            Write-Host "==> [4/4] Filing/updating GitHub Issues for failed scenarios..." -ForegroundColor Yellow
+            & $nodePath (Join-Path $PSScriptRoot "file-issues.mjs") --report $reportPath
+        } else {
+            Write-Host "==> [4/4] All scenarios passed; no issues to file." -ForegroundColor Green
+        }
+    }
+
+    Write-Host "==> Dogfood report: $summaryPath" -ForegroundColor Cyan
+    if ($scExit -ne 0) { exit $scExit }
+    exit 0
 } finally {
-    Pop-Location
-}
-
-$aliveProc = Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $aliveProc -and (Test-Path $reportPath)) {
-    Write-Warning "App process binance-copy-monitor is no longer running after scenarios!"
-    $repObj = Get-Content $reportPath -Raw | ConvertFrom-Json
-    $repObj.status = "failed"
-    $aliveEntry = [PSCustomObject]@{
-        name = "app-alive-after-scenarios"
-        file = "runtime"
-        status = "failed"
-        durationMs = 0
-        error = "App process exited during/after scenarios"
-        screenshot = $null
-        consoleErrors = @()
-    }
-    $repObj.scenarios = @($repObj.scenarios) + @($aliveEntry)
-    $repObj | ConvertTo-Json -Depth 10 | Set-Content -Path $reportPath -Encoding UTF8
-    if (Test-Path $summaryPath) {
-        Add-Content -Path $summaryPath -Value "| app-alive-after-scenarios | failed | 0ms | **App process exited during/after scenarios** |" -Encoding UTF8
-    }
-    $scExit = 1
-}
-
-if (-not $SkipFileIssues -and (Test-Path $reportPath)) {
-    $rep = Get-Content $reportPath -Raw | ConvertFrom-Json
-    if ($rep.status -ne "passed") {
-        Write-Host "==> [4/4] Filing/updating GitHub Issues for failed scenarios..." -ForegroundColor Yellow
-        & $nodePath (Join-Path $PSScriptRoot "file-issues.mjs") --report $reportPath
-    } else {
-        Write-Host "==> [4/4] All scenarios passed; no issues to file." -ForegroundColor Green
-    }
-}
-
-Write-Host "==> Dogfood report: $summaryPath" -ForegroundColor Cyan
-if ($scExit -ne 0) { exit $scExit }
-exit 0
-} finally {
-    if ($StopAfterRun -and $startedFresh) {
-        Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -match ("dogfood-runs[\\/]webview2-{0}" -f $Port) } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    if ($StopAfterRun -and $startedFresh -and -not $sandboxUnsupported) {
+        Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port
     }
     if (Test-Path -LiteralPath $lockFile) {
         $owner = (Get-Content -LiteralPath $lockFile -Raw -ErrorAction SilentlyContinue)
