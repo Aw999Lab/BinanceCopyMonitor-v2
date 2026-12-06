@@ -345,9 +345,9 @@ select {
 
 .futures-workspace {
   display: grid;
-  grid-template-columns: 1fr 260px 284px;
+  grid-template-columns: 1fr 260px 300px;
   gap: 4px;
-  padding: 4px 4px 28px;
+  padding: 4px 4px 32px;
   background: var(--color-TradeBg);
   min-height: calc(100vh - 92px);
 }
@@ -516,7 +516,7 @@ table.bn-tbl td {
   bottom: 0;
   left: 0;
   right: 0;
-  height: 24px;
+  height: 28px;
   background: var(--color-BasicBg);
   border-top: 1px solid var(--color-LineSubtle);
   display: flex;
