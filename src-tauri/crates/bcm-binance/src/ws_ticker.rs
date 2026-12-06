@@ -5,6 +5,7 @@ use bcm_core::{
     KlineBar, OrderBookSnapshot, ProxyMode, PublicTradeTick, TickerTick,
 };
 use futures_util::{SinkExt, StreamExt};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -31,6 +32,9 @@ pub const DEFAULT_FSTREAM_WS_BASES: &[&str] = &[
     "wss://fstream-auth.binance.com",
 ];
 
+const DEFAULT_WS_IDLE_ROTATE: Duration = Duration::from_secs(20);
+static WS_PREFER_FALLBACK_PROXY: AtomicBool = AtomicBool::new(false);
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum FuturesWsEvent {
     Kline {
@@ -49,7 +53,7 @@ pub fn build_futures_market_ws_urls(symbol: &str, interval: &str) -> Vec<String>
         .iter()
         .map(|base| {
             format!(
-                "{base}/stream?streams={sym_lower}@kline_{int_trim}/{sym_lower}@depth20@100ms/{sym_lower}@aggTrade"
+                "{base}/stream?streams={sym_lower}@kline_{int_trim}/{sym_lower}@depth20@100ms/{sym_lower}@aggTrade/{sym_lower}@trade"
             )
         })
         .collect()
@@ -141,7 +145,7 @@ pub fn parse_futures_market_ws_frame(raw: &str) -> Option<FuturesWsEvent> {
                 updated_at_ms,
             }))
         }
-        "aggTrade" => {
+        "aggTrade" | "trade" => {
             let symbol = data
                 .get("s")
                 .and_then(|v| v.as_str())
@@ -149,7 +153,9 @@ pub fn parse_futures_market_ws_frame(raw: &str) -> Option<FuturesWsEvent> {
                 .filter(|s| !s.is_empty())?;
             let price = parse_f64_val(data.get("p")).filter(|&v| v > 0.0)?;
             let qty = parse_f64_val(data.get("q")).filter(|&v| v > 0.0)?;
-            let id = parse_i64_val(data.get("a")).unwrap_or(0);
+            let id = parse_i64_val(data.get("a"))
+                .or_else(|| parse_i64_val(data.get("t")))
+                .unwrap_or(0);
             let is_buyer_maker = data.get("m").and_then(|v| v.as_bool()).unwrap_or(false);
             let timestamp_ms = parse_i64_val(data.get("T"))
                 .or_else(|| parse_i64_val(data.get("E")))
@@ -193,14 +199,20 @@ pub fn spawn_futures_market_ws_stream(
             match connect_res {
                 Ok(mut ws_stream) => {
                     backoff_ms = 500;
+                    let idle_sleep = tokio::time::sleep(DEFAULT_WS_IDLE_ROTATE);
+                    tokio::pin!(idle_sleep);
                     loop {
                         let next_msg = tokio::select! {
                             _ = cancel.cancelled() => return,
+                            _ = &mut idle_sleep => break,
                             msg = ws_stream.next() => msg,
                         };
                         match next_msg {
                             Some(Ok(Message::Text(txt))) => {
                                 if let Some(ev) = parse_futures_market_ws_frame(&txt) {
+                                    idle_sleep
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + DEFAULT_WS_IDLE_ROTATE);
                                     if tx.send(ev).await.is_err() {
                                         return;
                                     }
@@ -209,6 +221,9 @@ pub fn spawn_futures_market_ws_stream(
                             Some(Ok(Message::Binary(bin))) => {
                                 if let Ok(txt) = std::str::from_utf8(&bin) {
                                     if let Some(ev) = parse_futures_market_ws_frame(txt) {
+                                        idle_sleep
+                                            .as_mut()
+                                            .reset(tokio::time::Instant::now() + DEFAULT_WS_IDLE_ROTATE);
                                         if tx.send(ev).await.is_err() {
                                             return;
                                         }
@@ -654,17 +669,37 @@ async fn connect_ws_with_optional_proxy(
             }
         }
         ProxyMode::DirectFirstAuto => {
-            let direct = tokio::time::timeout(timeout_dur, tokio_tungstenite::connect_async(target_url)).await;
+            if WS_PREFER_FALLBACK_PROXY.load(Ordering::Relaxed) {
+                if let Some((ph, pp)) = system_http_proxy_host_port() {
+                    if let Ok(Ok(ws)) = tokio::time::timeout(
+                        timeout_dur,
+                        connect_ws_via_http_proxy(target_url, &ph, pp),
+                    )
+                    .await
+                    {
+                        return Ok(ws);
+                    }
+                    WS_PREFER_FALLBACK_PROXY.store(false, Ordering::Relaxed);
+                }
+            }
+            let direct_timeout = Duration::from_secs(3);
+            let direct =
+                tokio::time::timeout(direct_timeout, tokio_tungstenite::connect_async(target_url))
+                    .await;
             if let Ok(Ok((ws, _))) = direct {
                 return Ok(ws);
             }
             if let Some((ph, pp)) = system_http_proxy_host_port() {
-                return tokio::time::timeout(
+                let res = tokio::time::timeout(
                     timeout_dur,
                     connect_ws_via_http_proxy(target_url, &ph, pp),
                 )
                 .await
                 .map_err(|_| "ws fallback proxy connect timed out".to_string())?;
+                if res.is_ok() {
+                    WS_PREFER_FALLBACK_PROXY.store(true, Ordering::Relaxed);
+                }
+                return res;
             }
             return Err("direct ws connect failed and no fallback proxy configured".into());
         }
@@ -691,6 +726,22 @@ pub fn spawn_mini_ticker_stream_with_proxy(
     tx: broadcast::Sender<Vec<TickerTick>>,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
+    spawn_mini_ticker_stream_with_idle_timeout(
+        ws_urls,
+        proxy_mode,
+        DEFAULT_WS_IDLE_ROTATE,
+        tx,
+        shutdown,
+    )
+}
+
+pub fn spawn_mini_ticker_stream_with_idle_timeout(
+    ws_urls: Vec<String>,
+    proxy_mode: ProxyMode,
+    idle_rotate: Duration,
+    tx: broadcast::Sender<Vec<TickerTick>>,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
     ensure_rustls_provider();
     tokio::spawn(async move {
         if ws_urls.is_empty() {
@@ -711,15 +762,21 @@ pub fn spawn_mini_ticker_stream_with_proxy(
             match connect_res {
                 Ok(mut ws_stream) => {
                     backoff_ms = 500;
+                    let idle_sleep = tokio::time::sleep(idle_rotate);
+                    tokio::pin!(idle_sleep);
                     loop {
                         let next_msg = tokio::select! {
                             _ = shutdown.cancelled() => return,
+                            _ = &mut idle_sleep => break,
                             msg = ws_stream.next() => msg,
                         };
                         match next_msg {
                             Some(Ok(Message::Text(txt))) => {
                                 let ticks = parse_mini_ticker_frame(&txt);
                                 if !ticks.is_empty() {
+                                    idle_sleep
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + idle_rotate);
                                     let _ = tx.send(ticks);
                                 }
                             }
@@ -727,6 +784,9 @@ pub fn spawn_mini_ticker_stream_with_proxy(
                                 if let Ok(txt) = std::str::from_utf8(&bin) {
                                     let ticks = parse_mini_ticker_frame(txt);
                                     if !ticks.is_empty() {
+                                        idle_sleep
+                                            .as_mut()
+                                            .reset(tokio::time::Instant::now() + idle_rotate);
                                         let _ = tx.send(ticks);
                                     }
                                 }
@@ -872,5 +932,74 @@ mod tests {
             }
             _ => panic!("expected Trade"),
         }
+    }
+
+    #[test]
+    fn test_futures_market_ws_subscribes_and_parses_raw_trade_stream_events() {
+        let urls = build_futures_market_ws_urls("BTCUSDT", "15m");
+        assert!(
+            urls.iter().all(|u| u.contains("btcusdt@trade")),
+            "all futures WS URLs must include raw @trade stream, got: {urls:?}"
+        );
+
+        let raw_trade = r#"{"stream":"btcusdt@trade","data":{"e":"trade","E":1796554202058,"T":1796554202058,"s":"BTCUSDT","t":8455656031,"p":"44821.70","q":"0.191","X":"MARKET","m":true,"st":1}}"#;
+        match parse_futures_market_ws_frame(raw_trade).expect("raw trade frame must parse") {
+            FuturesWsEvent::Trade(tr) => {
+                assert_eq!(tr.id, 8455656031);
+                assert_eq!(tr.symbol, "BTCUSDT");
+                assert!((tr.price - 44821.70).abs() < 1e-6);
+                assert!((tr.qty - 0.191).abs() < 1e-6);
+                assert!(tr.is_buyer_maker);
+            }
+            other => panic!("expected Trade, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mini_ticker_stream_rotates_away_from_silent_ws_mirror() {
+        let silent_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind silent");
+        let silent_addr = silent_listener.local_addr().expect("silent addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = silent_listener.accept().await {
+                let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                // Intentionally hold connection open with zero market frames (simulates silent Binance edge).
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let active_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind active");
+        let active_addr = active_listener.local_addr().expect("active addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = active_listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let payload = r#"[{"s":"BTCUSDT","c":"44850.5","o":"44000.0","h":"45100.0","l":"43500.0","q":"123456789.0","E":1796554300000}]"#;
+                let _ = ws.send(Message::Text(payload.into())).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        });
+
+        let (tx, mut rx) = broadcast::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = spawn_mini_ticker_stream_with_idle_timeout(
+            vec![
+                format!("ws://{silent_addr}/ws/!miniTicker@arr"),
+                format!("ws://{active_addr}/ws/!miniTicker@arr"),
+            ],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_millis(150),
+            tx,
+            cancel.clone(),
+        );
+
+        let batch = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("rotation timeout")
+            .expect("tick batch");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].symbol, "BTCUSDT");
+        assert!((batch[0].last_price - 44850.5).abs() < 1e-6);
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
 }

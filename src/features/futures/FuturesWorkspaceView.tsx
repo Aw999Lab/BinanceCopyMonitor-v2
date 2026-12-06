@@ -152,6 +152,7 @@ export function FuturesWorkspaceView({
   const [klines, setKlines] = useState<KlineBar[]>([]);
   const [depth, setDepth] = useState<OrderBookSnapshot | null>(null);
   const [recentTrades, setRecentTrades] = useState<PublicTradeTick[]>([]);
+  const [liveTradeTick, setLiveTradeTick] = useState<PublicTradeTick | null>(null);
   const [symbolSpec, setSymbolSpec] = useState<SymbolTradeSpec>(() =>
     defaultSymbolTradeSpec(activeSymbol),
   );
@@ -218,6 +219,7 @@ export function FuturesWorkspaceView({
   };
 
   useEffect(() => {
+    setLiveTradeTick(null);
     setSymbolSpec(defaultSymbolTradeSpec(activeSymbol));
     void loadMarketData(activeSymbol, interval);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -285,9 +287,23 @@ export function FuturesWorkspaceView({
     void bridge
       .onFuturesTradeTick((tr) => {
         if (!mounted || tr.symbol !== activeSymbol) return;
+        setLiveTradeTick(tr);
         setRecentTrades((prev) => {
           if (prev.some((p) => p.id === tr.id && p.timestamp_ms === tr.timestamp_ms)) return prev;
           return [tr, ...prev].slice(0, 30);
+        });
+        setKlines((prev) => {
+          if (prev.length === 0) return prev;
+          const last = prev[prev.length - 1];
+          if (tr.timestamp_ms < last.open_time_ms) return prev;
+          const copy = prev.slice();
+          copy[copy.length - 1] = {
+            ...last,
+            close: tr.price,
+            high: Math.max(last.high, tr.price),
+            low: Math.min(last.low, tr.price),
+          };
+          return copy;
         });
       })
       .then((fn) => {
@@ -304,7 +320,12 @@ export function FuturesWorkspaceView({
 
   const activeTick = tickMap[activeSymbol];
   const latestBar = klines.length > 0 ? klines[klines.length - 1] : null;
-  const refPrice = activeTick?.last_price ?? latestBar?.close ?? derivatives?.mark_price ?? 0;
+  const activeTradeTick =
+    liveTradeTick && liveTradeTick.symbol === activeSymbol ? liveTradeTick : null;
+  const refPrice =
+    activeTradeTick && (!activeTick || activeTradeTick.timestamp_ms >= activeTick.event_time_ms)
+      ? activeTradeTick.price
+      : (activeTick?.last_price ?? latestBar?.close ?? derivatives?.mark_price ?? 0);
   const priceChangePct = activeTick
     ? activeTick.open_price > 0
       ? ((activeTick.last_price - activeTick.open_price) / activeTick.open_price) * 100

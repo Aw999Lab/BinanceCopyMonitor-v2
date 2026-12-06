@@ -1175,4 +1175,31 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       window.matchMedia = origMatchMedia;
     }
   });
+
+  it('updates displayed futures header price live when onFuturesTradeTick fires without miniTicker', async () => {
+    let tradeListener: ((tr: { id: number; symbol: string; price: number; qty: number; is_buyer_maker: boolean; timestamp_ms: number }) => void) | null = null;
+    const bridge = createMockBridge({
+      getInitialTicks: vi.fn().mockResolvedValue([]),
+      onFuturesTradeTick: vi.fn().mockImplementation((cb) => {
+        tradeListener = cb;
+        return Promise.resolve(() => {});
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    expect((await screen.findAllByText('96,420.5')).length).toBeGreaterThan(0);
+
+    act(() => {
+      tradeListener?.({
+        id: 9999,
+        symbol: 'BTCUSDT',
+        price: 96555.5,
+        qty: 0.25,
+        is_buyer_maker: false,
+        timestamp_ms: 1796451805000,
+      });
+    });
+
+    expect((await screen.findAllByText('96,555.5')).length).toBeGreaterThan(0);
+  });
 });

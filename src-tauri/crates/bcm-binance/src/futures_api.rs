@@ -1,7 +1,7 @@
 use crate::{BinanceNetError, EndpointPool};
 use bcm_core::{
     default_symbol_trade_spec, KlineBar, OrderBookLevel, OrderBookSnapshot, PublicTradeTick,
-    SymbolTradeSpec,
+    SymbolTradeSpec, TickerTick,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -101,6 +101,52 @@ fn decimals_from_step_str(raw: &str) -> Option<u32> {
     let (_, frac) = trimmed.split_once('.')?;
     let sig = frac.trim_end_matches('0');
     Some(sig.len() as u32)
+}
+
+pub fn parse_24hr_tickers(root: &Value) -> Vec<TickerTick> {
+    let rows: Vec<&Value> = if let Some(arr) = root.as_array() {
+        arr.iter().collect()
+    } else if root.is_object() {
+        vec![root]
+    } else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(symbol) = row
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(last_price) = parse_f64_val(row.get("lastPrice")).filter(|&v| v > 0.0) else {
+            continue;
+        };
+        let open_price = parse_f64_val(row.get("openPrice"))
+            .filter(|&v| v > 0.0)
+            .unwrap_or(last_price);
+        let high_price = parse_f64_val(row.get("highPrice"))
+            .filter(|&v| v > 0.0)
+            .unwrap_or(last_price);
+        let low_price = parse_f64_val(row.get("lowPrice"))
+            .filter(|&v| v > 0.0)
+            .unwrap_or(last_price);
+        let quote_volume = parse_f64_val(row.get("quoteVolume")).unwrap_or(0.0);
+        let event_time_ms = parse_i64_val(row.get("closeTime")).unwrap_or(0);
+        out.push(TickerTick {
+            symbol,
+            last_price,
+            open_price,
+            high_price,
+            low_price,
+            quote_volume,
+            event_time_ms,
+        });
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -415,6 +461,17 @@ impl FuturesMarketClient {
             fetched_at_ms,
         })
     }
+
+    pub async fn fetch_24hr_tickers(&self) -> Result<Vec<TickerTick>, BinanceNetError> {
+        let root = self.pool.get_json("/fapi/v1/ticker/24hr").await?;
+        let ticks = parse_24hr_tickers(&root);
+        if ticks.is_empty() {
+            return Err(BinanceNetError::InvalidPayload(
+                "no valid tickers returned from /fapi/v1/ticker/24hr".into(),
+            ));
+        }
+        Ok(ticks)
+    }
 }
 
 #[cfg(test)]
@@ -463,6 +520,8 @@ mod tests {
                         r#"{"lastUpdateId":999,"T":1796451799000,"asks":[["218.00","10.5"],["218.05","20.0"]],"bids":[["217.90","15.0"],["217.85","25.5"]]}"#.to_string()
                     } else if first.contains("/fapi/v1/aggTrades") {
                         r#"[{"a":1001,"p":"217.88","q":"5.2","T":1796451798000,"m":true},{"a":1002,"p":"217.90","q":"12.4","T":1796451799000,"m":false}]"#.to_string()
+                    } else if first.contains("/fapi/v1/ticker/24hr") {
+                        r#"[{"symbol":"BTCUSDT","lastPrice":"44875.10","openPrice":"44278.10","highPrice":"45111.00","lowPrice":"40797.10","quoteVolume":"26261327113.46","closeTime":1796554094723},{"symbol":"ETHUSDT","lastPrice":"2410.50","openPrice":"2380.00","highPrice":"2440.00","lowPrice":"2350.00","quoteVolume":"9123456789.0","closeTime":1796554094723}]"#.to_string()
                     } else {
                         "{}".to_string()
                     };
@@ -506,6 +565,18 @@ mod tests {
         assert!((snap.depth.bids[1].total - 40.5).abs() < 1e-6);
         assert_eq!(snap.recent_trades.len(), 2);
         assert_eq!(snap.recent_trades[0].id, 1002);
+
+        let ticks = client
+            .fetch_24hr_tickers()
+            .await
+            .expect("failover and fetch 24hr tickers");
+        assert_eq!(ticks.len(), 2);
+        assert_eq!(ticks[0].symbol, "BTCUSDT");
+        assert!((ticks[0].last_price - 44875.10).abs() < 1e-6);
+        assert!((ticks[0].open_price - 44278.10).abs() < 1e-6);
+        assert!((ticks[0].high_price - 45111.00).abs() < 1e-6);
+        assert!((ticks[0].low_price - 40797.10).abs() < 1e-6);
+        assert_eq!(ticks[1].symbol, "ETHUSDT");
     }
 
     #[test]
@@ -547,6 +618,26 @@ mod tests {
             snap.recent_trades.len(),
             snap.spec.step_size,
             snap.spec.min_notional
+        );
+
+        let ticks = client
+            .fetch_24hr_tickers()
+            .await
+            .expect("live 24hr tickers");
+        let btc = ticks
+            .iter()
+            .find(|t| t.symbol == "BTCUSDT")
+            .expect("BTCUSDT in 24hr tickers");
+        let eth = ticks
+            .iter()
+            .find(|t| t.symbol == "ETHUSDT")
+            .expect("ETHUSDT in 24hr tickers");
+        assert!(btc.last_price > 0.0 && eth.last_price > 0.0);
+        println!(
+            "LIVE_VERIFY 24hr_tickers: count={} BTCUSDT={} ETHUSDT={}",
+            ticks.len(),
+            btc.last_price,
+            eth.last_price
         );
     }
 }

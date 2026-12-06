@@ -3,9 +3,10 @@ pub mod commands;
 pub mod copy_poller;
 pub mod square_poller;
 
-use commands::AppCoreState;
+use commands::{merge_ticker_into_map, AppCoreState};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager, RunEvent};
 #[cfg(desktop)]
 use tauri::WindowEvent;
@@ -150,6 +151,33 @@ pub fn run() {
                     pool.probe_all("/fapi/v1/time"),
                     bapi.probe_all("/bapi/futures/v1/public/future/common/get-funding-info")
                 );
+                let client = state_probe.futures_client().await;
+                if let Ok(ticks) = client.fetch_24hr_tickers().await {
+                    let _ = state_probe.ticker_tx.send(ticks);
+                }
+            });
+
+            let state_rest_ticker = state.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = state_rest_ticker.shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    }
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let last_ws = state_rest_ticker
+                        .last_ws_mini_ticker_ms
+                        .load(Ordering::Relaxed);
+                    if last_ws == 0 || now_ms.saturating_sub(last_ws) >= 3_500 {
+                        let client = state_rest_ticker.futures_client().await;
+                        if let Ok(ticks) = client.fetch_24hr_tickers().await {
+                            let _ = state_rest_ticker.ticker_tx.send(ticks);
+                        }
+                    }
+                }
             });
 
             copy_poller::spawn_copy_monitor_poller(app.handle().clone(), state.clone());
@@ -170,19 +198,30 @@ pub fn run() {
                                 Err(RecvError::Lagged(_)) => continue,
                                 Err(RecvError::Closed) => break,
                             };
+                            let is_multi_symbol = batch.len() > 1;
                             {
                                 let mut map = state_ticks.latest_ticks.write().await;
                                 for tick in batch {
-                                    map.insert(tick.symbol.clone(), tick);
+                                    merge_ticker_into_map(&mut map, tick);
                                 }
                             }
-                            if last_emit.elapsed() >= Duration::from_millis(250) {
+                            if is_multi_symbol || last_emit.elapsed() >= Duration::from_millis(250) {
                                 last_emit = Instant::now();
+                                let active_sym = state_ticks
+                                    .active_futures_sub
+                                    .lock()
+                                    .map(|g| g.0.clone())
+                                    .unwrap_or_else(|p| p.into_inner().0.clone());
                                 let map = state_ticks.latest_ticks.read().await;
-                                let emit_subset: Vec<_> = PRIORITY_SYMBOLS
+                                let mut emit_subset: Vec<_> = PRIORITY_SYMBOLS
                                     .iter()
                                     .filter_map(|sym| map.get(*sym).cloned())
                                     .collect();
+                                if !PRIORITY_SYMBOLS.contains(&active_sym.as_str()) {
+                                    if let Some(active_tick) = map.get(&active_sym).cloned() {
+                                        emit_subset.push(active_tick);
+                                    }
+                                }
                                 drop(map);
                                 if !emit_subset.is_empty() {
                                     let _ = app_handle.emit("ticker-batch", &emit_subset);
