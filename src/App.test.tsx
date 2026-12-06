@@ -1287,4 +1287,62 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       }),
     );
   });
+
+  it('collapses mobile Square coin filters and marks compact mobile headers for Square and Copy-Trading (#44)', async () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(max-width: 767px)',
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    try {
+      const user = userEvent.setup();
+      const bridge = createMockBridge();
+      render(<App bridge={bridge} />);
+
+      // Navigate to Square via 5-tab mobile bar
+      await user.click(await screen.findByRole('button', { name: '广场' }));
+      expect(await screen.findByText(/93800 接多 \$SOL/)).toBeInTheDocument();
+
+      // Redundant desktop mid-header carries .sq-mid-header so mobile CSS collapses it
+      expect(document.querySelector('.sq-mid-header')).toBeInTheDocument();
+
+      // Mobile coin filters bar is collapsed by default on mobile
+      const filterToggle = screen.getByRole('button', { name: '展开币种筛选' });
+      expect(filterToggle).toHaveAttribute('aria-expanded', 'false');
+      expect(document.querySelector('.sq-mobile-filters.open')).not.toBeInTheDocument();
+
+      // Expanding filter toggle reveals coin chips and filters by BTC
+      await user.click(filterToggle);
+      expect(filterToggle).toHaveAttribute('aria-expanded', 'true');
+      const mobileFilters = document.querySelector('.sq-mobile-filters.open');
+      expect(mobileFilters).toBeInTheDocument();
+      const btcChip = Array.from(mobileFilters?.querySelectorAll('button') ?? []).find(
+        (b) => b.textContent?.trim() === 'BTC',
+      );
+      expect(btcChip).toBeTruthy();
+      await user.click(btcChip!);
+      await waitFor(() => {
+        expect(bridge.querySquareFeed).toHaveBeenCalledWith(
+          expect.objectContaining({ tab: 'Discover', coin: 'BTC' }),
+        );
+      });
+
+      // Mobile Copy-Trading exposes compact mobile header/tab classes
+      await user.click(screen.getByRole('button', { name: '跟单穿透' }));
+      expect(await screen.findByText('鎏渊')).toBeInTheDocument();
+      expect(document.querySelector('.ct-hero-card-head')).toBeInTheDocument();
+      expect(document.querySelector('.ct-hero-sub')).toBeInTheDocument();
+      expect(document.querySelector('.ct-presets-bar')).toBeInTheDocument();
+      expect(document.querySelector('.ct-tabs-bar')).toBeInTheDocument();
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  });
 });

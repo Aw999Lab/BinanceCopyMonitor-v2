@@ -32,4 +32,26 @@ describe('Binance design-system layout tokens', () => {
       container.remove();
     }
   });
+
+  it('compacts mobile Square & Copy-Trading chrome without desktop cascade overrides (#44)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    // Mobile Square collapses redundant mid-header and keeps filters collapsed until .open
+    expect(css).toMatch(/\.sq-mid-header\s*\{\s*display:\s*none;/);
+    expect(css).toMatch(/\.sq-mobile-filters\s*\{\s*display:\s*none;\s*\}/);
+    expect(css).toMatch(/\.sq-mobile-filters\.open\s*\{\s*display:\s*flex;/);
+
+    // Desktop .ct-container base rule must precede mobile override so mobile padding is not clobbered
+    const desktopCtIdx = css.indexOf('.ct-container {\n  max-width: 1248px;');
+    const desktopCtIdxCrlf = css.indexOf('.ct-container {\r\n  max-width: 1248px;');
+    const baseCtPos = Math.max(desktopCtIdx, desktopCtIdxCrlf);
+    expect(baseCtPos).toBeGreaterThan(-1);
+
+    const mobileOverrideIdx = css.indexOf('.ct-hero-sub {\n    display: none;');
+    const mobileOverrideIdxCrlf = css.indexOf('.ct-hero-sub {\r\n    display: none;');
+    expect(Math.max(mobileOverrideIdx, mobileOverrideIdxCrlf)).toBeGreaterThan(baseCtPos);
+    expect(css.slice(baseCtPos + 1)).toMatch(/\.ct-container\s*\{[^}]*padding:\s*10px\s+12px/s);
+  });
 });
