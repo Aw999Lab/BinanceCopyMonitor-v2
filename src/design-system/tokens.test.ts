@@ -20,4 +20,16 @@ describe('Binance design-system layout tokens', () => {
       footer.remove();
     }
   });
+
+  it('aligns copy-trading desktop container maxWidth to 1248px (#43)', () => {
+    const container = document.createElement('div');
+    container.className = 'ct-container';
+    document.body.append(container);
+
+    try {
+      expect(getComputedStyle(container).maxWidth).toBe('1248px');
+    } finally {
+      container.remove();
+    }
+  });
 });
