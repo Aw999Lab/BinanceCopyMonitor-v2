@@ -119,6 +119,7 @@ fn setup_desktop_alert_overlay(app: &tauri::App) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let active_profile = runtime_profile_from(std::env::var("BCM_PROFILE").ok().as_deref());
+    #[cfg(desktop)]
     let is_sandbox = active_profile.is_some();
 
     let builder = tauri::Builder::default();
