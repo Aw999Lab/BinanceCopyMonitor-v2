@@ -1,0 +1,914 @@
+use crate::{BinanceNetError, EndpointPool};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use ts_rs::TS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub enum SquareFeedTab {
+    #[default]
+    Discover,
+    News,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SquareFeedQuery {
+    pub tab: SquareFeedTab,
+    pub page_index: u32,
+    pub page_size: u32,
+    pub coin: Option<String>,
+}
+
+impl Default for SquareFeedQuery {
+    fn default() -> Self {
+        Self {
+            tab: SquareFeedTab::Discover,
+            page_index: 1,
+            page_size: 20,
+            coin: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SquareCoinTag {
+    pub code: String,
+    pub futures_symbol: String,
+    pub price: Option<String>,
+    pub price_change_pct: Option<f64>,
+    pub logo_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SquareFuturesShare {
+    pub symbol: String,
+    pub position_side: String,
+    pub leverage: Option<u32>,
+    pub entry_price: Option<String>,
+    pub mark_price: Option<String>,
+    pub pnl: Option<String>,
+    pub return_rate_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SquareQuotedPost {
+    pub id: String,
+    pub author_name: String,
+    pub author_avatar: Option<String>,
+    pub title: Option<String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SquarePost {
+    pub id: String,
+    pub card_type: String,
+    pub is_long_article: bool,
+    pub title: Option<String>,
+    pub body: String,
+    pub author_id: String,
+    pub username: String,
+    pub author_name: String,
+    pub author_avatar: Option<String>,
+    pub author_verified: bool,
+    pub author_verification_type: i32,
+    #[ts(type = "number")]
+    pub published_at_sec: i64,
+    pub images: Vec<String>,
+    pub coin_tags: Vec<SquareCoinTag>,
+    pub hashtags: Vec<String>,
+    pub futures_share: Option<SquareFuturesShare>,
+    pub quote_post: Option<SquareQuotedPost>,
+    #[ts(type = "number")]
+    pub like_count: u64,
+    #[ts(type = "number")]
+    pub comment_count: u64,
+    #[ts(type = "number")]
+    pub quote_count: u64,
+    #[ts(type = "number")]
+    pub share_count: u64,
+    #[ts(type = "number")]
+    pub view_count: u64,
+    pub web_link: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SquareFeedPage {
+    pub posts: Vec<SquarePost>,
+    pub has_more: bool,
+    #[ts(type = "number")]
+    pub fetched_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SquareComment {
+    pub comment_id: String,
+    pub post_id: String,
+    pub square_uid: String,
+    pub nickname: String,
+    pub username: String,
+    pub avatar_url: Option<String>,
+    pub verified_type: i32,
+    pub comment: String,
+    #[ts(type = "number")]
+    pub like_count: u64,
+    #[ts(type = "number")]
+    pub reply_count: u64,
+    pub is_author: bool,
+    pub is_pinned: bool,
+    pub is_ai_reply: bool,
+    pub comment_time_label: String,
+    #[ts(type = "number")]
+    pub comment_timestamp_ms: i64,
+    pub parent_comment_id: Option<String>,
+    pub parent_display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SquareCommentsPage {
+    pub post_id: String,
+    pub comments: Vec<SquareComment>,
+    pub has_more: bool,
+    pub page_index: u32,
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(|x| x.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn val_to_id_string(v: Option<&Value>) -> Option<String> {
+    match v {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn num_u64(v: Option<&Value>) -> u64 {
+    match v {
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn num_i64(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn num_f64_opt(v: Option<&Value>) -> Option<f64> {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().filter(|x| x.is_finite()),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
+        _ => None,
+    }
+}
+
+fn ensure_pgc_ok(root: &Value, ctx: &str) -> Result<(), BinanceNetError> {
+    if let Some(code) = root.get("code").and_then(|v| v.as_str()) {
+        if code != "000000" {
+            let msg = root
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("non-zero business code");
+            return Err(BinanceNetError::InvalidPayload(format!(
+                "{ctx} failed ({code}): {msg}"
+            )));
+        }
+    }
+    if root.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        return Err(BinanceNetError::InvalidPayload(format!(
+            "{ctx} returned success=false"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_post_id(raw: &str) -> Result<String, BinanceNetError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(BinanceNetError::InvalidPayload(format!(
+            "invalid square post_id: {raw}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn normalize_coin_filter(raw: Option<&str>) -> Option<String> {
+    let cleaned = raw?.trim().trim_start_matches('$').to_ascii_uppercase();
+    if cleaned.is_empty()
+        || cleaned.len() > 16
+        || !cleaned.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(
+        cleaned
+            .strip_suffix("USDT")
+            .filter(|base| !base.is_empty())
+            .unwrap_or(&cleaned)
+            .to_string(),
+    )
+}
+
+pub fn to_futures_symbol(code_or_symbol: &str) -> String {
+    let up = code_or_symbol
+        .trim()
+        .trim_start_matches('$')
+        .to_ascii_uppercase();
+    if up.ends_with("USDT") || up.ends_with("USDC") {
+        up
+    } else {
+        format!("{up}USDT")
+    }
+}
+
+/// Extracts uppercase cashtags written as `$BTC` when not already listed in `tradingPairsV2`.
+pub fn extract_coin_tags_from_text(text: &str) -> Vec<SquareCoinTag> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() && (end - start) < 12)
+            {
+                end += 1;
+            }
+            if end > start {
+                let raw_code = &text[start..end];
+                if raw_code.chars().any(|c| c.is_ascii_alphabetic())
+                    && !raw_code.chars().all(|c| c.is_ascii_digit())
+                {
+                    let up = raw_code.to_ascii_uppercase();
+                    let code = up
+                        .strip_suffix("USDT")
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or(&up)
+                        .to_string();
+                    let is_quote_only = matches!(
+                        code.as_str(),
+                        "USDT" | "USDC" | "FDUSD" | "BUSD" | "TUSD" | "USD"
+                    );
+                    if !is_quote_only && seen.insert(code.clone()) {
+                        out.push(SquareCoinTag {
+                            futures_symbol: to_futures_symbol(&code),
+                            code,
+                            price: None,
+                            price_change_pct: None,
+                            logo_url: None,
+                        });
+                    }
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_coin_tags(item: &Value, fallback_text: &str) -> Vec<SquareCoinTag> {
+    let mut seen = HashSet::new();
+    let mut tags = Vec::new();
+
+    let push_pair = |pair: &Value, seen: &mut HashSet<String>, tags: &mut Vec<SquareCoinTag>| {
+        let code = non_empty_str(pair.get("displayCode"))
+            .or_else(|| non_empty_str(pair.get("code")))
+            .map(|c| c.to_ascii_uppercase());
+        let Some(code) = code else {
+            return;
+        };
+        let futures_symbol = non_empty_str(pair.get("futuresSymbol"))
+            .or_else(|| non_empty_str(pair.get("symbol")))
+            .map(|s| to_futures_symbol(&s))
+            .unwrap_or_else(|| to_futures_symbol(&code));
+
+        if seen.insert(futures_symbol.clone()) {
+            tags.push(SquareCoinTag {
+                code,
+                futures_symbol,
+                price: non_empty_str(pair.get("price")),
+                price_change_pct: num_f64_opt(pair.get("priceChange")),
+                logo_url: non_empty_str(pair.get("logoUrl")),
+            });
+        }
+    };
+
+    if let Some(arr) = item.get("tradingPairsV2").and_then(|v| v.as_array()) {
+        for pair in arr {
+            push_pair(pair, &mut seen, &mut tags);
+        }
+    }
+    if tags.is_empty() {
+        if let Some(arr) = item.get("tradingPairs").and_then(|v| v.as_array()) {
+            for pair in arr {
+                push_pair(pair, &mut seen, &mut tags);
+            }
+        }
+    }
+
+    for text_tag in extract_coin_tags_from_text(fallback_text) {
+        if seen.insert(text_tag.futures_symbol.clone()) {
+            tags.push(text_tag);
+        }
+    }
+
+    tags
+}
+
+fn parse_futures_share(item: &Value) -> Option<SquareFuturesShare> {
+    let ft = item
+        .get("shareTrading")
+        .and_then(|st| st.get("futuresTrading"))?;
+    if ft.is_null() {
+        return None;
+    }
+    let symbol = non_empty_str(ft.get("symbol"))?;
+    let side = non_empty_str(ft.get("positionSide")).unwrap_or_else(|| "LONG".to_string());
+    let lev = ft
+        .get("leverage")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    let return_rate_pct = num_f64_opt(ft.get("returnRate")).map(|r| r * 100.0);
+
+    Some(SquareFuturesShare {
+        symbol: symbol.to_ascii_uppercase(),
+        position_side: side.to_ascii_uppercase(),
+        leverage: lev,
+        entry_price: non_empty_str(ft.get("entryPrice")),
+        mark_price: non_empty_str(ft.get("markPrice")),
+        pnl: non_empty_str(ft.get("pnl")),
+        return_rate_pct,
+    })
+}
+
+fn parse_quote_post(item: &Value) -> Option<SquareQuotedPost> {
+    let q = item.get("quoteContent")?;
+    if q.is_null() {
+        return None;
+    }
+    let id = val_to_id_string(q.get("id"))?;
+    let author_name = non_empty_str(q.get("authorName")).unwrap_or_else(|| "创作者".to_string());
+    let title = non_empty_str(q.get("title"));
+    let body = non_empty_str(q.get("content"))
+        .or_else(|| non_empty_str(q.get("subTitle")))
+        .or_else(|| title.clone())
+        .unwrap_or_default();
+
+    Some(SquareQuotedPost {
+        id,
+        author_name,
+        author_avatar: non_empty_str(q.get("authorAvatar")),
+        title,
+        body,
+    })
+}
+
+fn parse_square_post(item: &Value) -> Option<SquarePost> {
+    let id = val_to_id_string(item.get("id"))?;
+    let card_type =
+        non_empty_str(item.get("cardType")).unwrap_or_else(|| "BUZZ_SHORT".to_string());
+    let content_type = item.get("contentType").and_then(|v| v.as_i64()).unwrap_or(1);
+    let title = non_empty_str(item.get("title"));
+    let is_long_article = card_type == "BUZZ_LONG" || content_type == 2 || title.is_some();
+
+    let content = non_empty_str(item.get("content"));
+    let sub_title = non_empty_str(item.get("subTitle"));
+    let body = match (content, sub_title) {
+        (Some(c), Some(s)) if c.len() >= s.len() => c,
+        (Some(_), Some(s)) => s,
+        (Some(c), None) => c,
+        (None, Some(s)) => s,
+        (None, None) => title.clone().unwrap_or_default(),
+    };
+
+    let username = non_empty_str(item.get("username")).unwrap_or_default();
+    let author_id = non_empty_str(item.get("squareAuthorId"))
+        .or_else(|| (!username.is_empty()).then(|| username.clone()))
+        .unwrap_or_else(|| format!("author-{id}"));
+    let author_name = non_empty_str(item.get("authorName"))
+        .or_else(|| (!username.is_empty()).then(|| username.clone()))
+        .unwrap_or_else(|| "Binance Square".to_string());
+
+    let verification_type = item
+        .get("authorVerificationType")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
+    let author_verified = item
+        .get("authorIsVerified")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || verification_type > 0;
+
+    let images: Vec<String> = item
+        .get("images")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let hashtags: Vec<String> = item
+        .get("hashtagList")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("name").and_then(|n| n.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let combined_text = format!("{} {}", title.as_deref().unwrap_or(""), body);
+    let coin_tags = parse_coin_tags(item, &combined_text);
+
+    Some(SquarePost {
+        id,
+        card_type,
+        is_long_article,
+        title,
+        body,
+        author_id,
+        username,
+        author_name,
+        author_avatar: non_empty_str(item.get("authorAvatar")),
+        author_verified,
+        author_verification_type: verification_type,
+        published_at_sec: num_i64(item.get("date")),
+        images,
+        coin_tags,
+        hashtags,
+        futures_share: parse_futures_share(item),
+        quote_post: parse_quote_post(item),
+        like_count: num_u64(item.get("likeCount")),
+        comment_count: num_u64(item.get("commentCount")),
+        quote_count: num_u64(item.get("quoteCount")),
+        share_count: num_u64(item.get("shareCount")),
+        view_count: num_u64(item.get("viewCount")),
+        web_link: non_empty_str(item.get("webLink")),
+    })
+}
+
+pub fn parse_community_feed_response(
+    root: &Value,
+    requested_size: u32,
+) -> Result<SquareFeedPage, BinanceNetError> {
+    ensure_pgc_ok(root, "square community feed")?;
+    let contents = root
+        .get("data")
+        .and_then(|d| d.get("contents"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            BinanceNetError::InvalidPayload("square community feed missing data.contents".into())
+        })?;
+
+    let posts: Vec<SquarePost> = contents.iter().filter_map(parse_square_post).collect();
+    let has_more = !posts.is_empty() && contents.len() >= (requested_size.max(1) as usize / 2).max(1);
+    Ok(SquareFeedPage {
+        posts,
+        has_more,
+        fetched_at_ms: current_epoch_ms(),
+    })
+}
+
+pub fn parse_news_feed_response(
+    root: &Value,
+    requested_size: u32,
+) -> Result<SquareFeedPage, BinanceNetError> {
+    ensure_pgc_ok(root, "square news feed")?;
+    let vos = root
+        .get("data")
+        .and_then(|d| d.get("vos"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            BinanceNetError::InvalidPayload("square news feed missing data.vos".into())
+        })?;
+
+    let posts: Vec<SquarePost> = vos.iter().filter_map(parse_square_post).collect();
+    let has_more = vos.len() >= requested_size.max(1) as usize;
+    Ok(SquareFeedPage {
+        posts,
+        has_more,
+        fetched_at_ms: current_epoch_ms(),
+    })
+}
+
+pub fn parse_comments_response(
+    root: &Value,
+    post_id: &str,
+    page_index: u32,
+    requested_size: u32,
+) -> Result<SquareCommentsPage, BinanceNetError> {
+    ensure_pgc_ok(root, "square comment list")?;
+    let rows = root
+        .get("data")
+        .and_then(|d| d.get("data"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            BinanceNetError::InvalidPayload("square comment list missing data.data".into())
+        })?;
+
+    let comments: Vec<SquareComment> = rows
+        .iter()
+        .filter_map(|row| {
+            let comment_id = val_to_id_string(row.get("commentId"))?;
+            let comment = non_empty_str(row.get("comment"))?;
+            let username = non_empty_str(row.get("username")).unwrap_or_default();
+            let nickname = non_empty_str(row.get("nickName"))
+                .or_else(|| (!username.is_empty()).then(|| username.clone()))
+                .unwrap_or_else(|| "广场用户".to_string());
+            let square_uid = non_empty_str(row.get("squareUid"))
+                .or_else(|| (!username.is_empty()).then(|| username.clone()))
+                .unwrap_or_default();
+
+            Some(SquareComment {
+                comment_id,
+                post_id: post_id.to_string(),
+                square_uid,
+                nickname,
+                username,
+                avatar_url: non_empty_str(row.get("userIcon")),
+                verified_type: row
+                    .get("userVerificationType")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
+                comment,
+                like_count: num_u64(row.get("likeCount")),
+                reply_count: num_u64(row.get("replyCount")),
+                is_author: row.get("isAuthor").and_then(|v| v.as_bool()).unwrap_or(false),
+                is_pinned: row.get("isPinned").and_then(|v| v.as_bool()).unwrap_or(false),
+                is_ai_reply: row
+                    .get("isAIReply")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                comment_time_label: non_empty_str(row.get("commentTime"))
+                    .unwrap_or_else(|| "--".to_string()),
+                comment_timestamp_ms: num_i64(row.get("commentTimestamp")),
+                parent_comment_id: val_to_id_string(row.get("parentCommentId")),
+                parent_display_name: non_empty_str(row.get("parentCommentDisplayName")),
+            })
+        })
+        .collect();
+
+    let has_more = rows.len() >= requested_size.max(1) as usize;
+    Ok(SquareCommentsPage {
+        post_id: post_id.to_string(),
+        comments,
+        has_more,
+        page_index: page_index.max(1),
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct SquareClient {
+    pool: Arc<EndpointPool>,
+}
+
+impl SquareClient {
+    pub fn new(pool: Arc<EndpointPool>) -> Self {
+        Self { pool }
+    }
+
+    pub async fn fetch_feed(&self, query: &SquareFeedQuery) -> Result<SquareFeedPage, BinanceNetError> {
+        let page_index = query.page_index.max(1);
+        let page_size = query.page_size.clamp(5, 40);
+        match query.tab {
+            SquareFeedTab::Discover => {
+                let mut body = json!({
+                    "pageIndex": page_index,
+                    "pageSize": page_size,
+                });
+                if let Some(coin) = normalize_coin_filter(query.coin.as_deref()) {
+                    body["coin"] = Value::String(coin);
+                }
+                let json = self
+                    .pool
+                    .post_json("/bapi/composite/v2/friendly/pgc/feed/community/list", &body)
+                    .await?;
+                parse_community_feed_response(&json, page_size)
+            }
+            SquareFeedTab::News => {
+                let path = format!(
+                    "/bapi/composite/v4/friendly/pgc/feed/news/list?pageIndex={page_index}&pageSize={page_size}&strategy=6&tagId=0&featured=false"
+                );
+                let json = self.pool.get_json(&path).await?;
+                parse_news_feed_response(&json, page_size)
+            }
+        }
+    }
+
+    pub async fn fetch_comments(
+        &self,
+        post_id: &str,
+        page_index: u32,
+        page_size: u32,
+    ) -> Result<SquareCommentsPage, BinanceNetError> {
+        let valid_id = validate_post_id(post_id)?;
+        let safe_page = page_index.max(1);
+        let safe_size = page_size.clamp(5, 40);
+        let body = json!({
+            "contentId": valid_id,
+            "pageIndex": safe_page,
+            "pageSize": safe_size,
+            "offset": 0,
+        });
+        let json = self
+            .pool
+            .post_json("/bapi/composite/v4/friendly/pgc/comment/list", &body)
+            .await?;
+        parse_comments_response(&json, &valid_id, safe_page, safe_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcm_core::ProxyMode;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_square_stub(status: &'static str, body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body_clone = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_clone.len(),
+                        body_clone
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn test_extract_coin_tags_and_futures_symbol_mapping() {
+        let tags = extract_coin_tags_from_text(
+            "重点关注 $btc 和 $ETHUSDT 以及 $sol 突破，忽略 $1234 和纯稳定币 $USDT $USDC",
+        );
+        assert_eq!(tags.len(), 3);
+        assert_eq!(tags[0].code, "BTC");
+        assert_eq!(tags[0].futures_symbol, "BTCUSDT");
+        assert_eq!(tags[1].code, "ETH");
+        assert_eq!(tags[1].futures_symbol, "ETHUSDT");
+        assert_eq!(tags[2].code, "SOL");
+        assert_eq!(tags[2].futures_symbol, "SOLUSDT");
+
+        assert_eq!(normalize_coin_filter(Some(" $btcUsdt ")), Some("BTC".into()));
+        assert_eq!(normalize_coin_filter(Some("")), None);
+    }
+
+    #[test]
+    fn test_parse_community_feed_and_comments_extracts_rich_fields_and_errors_on_failure() {
+        let sample = json!({
+            "code": "000000",
+            "data": {
+                "contents": [
+                    {
+                        "id": "394922678479415",
+                        "cardType": "BUZZ_SHORT",
+                        "contentType": 1,
+                        "authorName": "首席操盘手",
+                        "authorAvatar": "https://img.example/a.png",
+                        "authorIsVerified": true,
+                        "authorVerificationType": 2,
+                        "squareAuthorId": "UID123",
+                        "username": "ChiefTrader",
+                        "date": 1796307869,
+                        "content": "93800 接多 $SOL 目标直指上方强平磁吸带",
+                        "images": ["https://img.example/1.png"],
+                        "tradingPairsV2": [
+                            {
+                                "code": "BTC",
+                                "symbol": "BTCUSDT",
+                                "futuresSymbol": "BTCUSDT",
+                                "price": "96420.5",
+                                "priceChange": "3.41"
+                            }
+                        ],
+                        "shareTrading": {
+                            "futuresTrading": {
+                                "symbol": "BTCUSDT",
+                                "positionSide": "LONG",
+                                "leverage": 20,
+                                "entryPrice": "93800",
+                                "markPrice": "96420.5",
+                                "pnl": "36687.00",
+                                "returnRate": "1.396"
+                            }
+                        },
+                        "likeCount": 111,
+                        "commentCount": 27,
+                        "quoteCount": 8,
+                        "shareCount": 5,
+                        "viewCount": 15300,
+                        "webLink": "https://www.binance.com/zh-CN/square/post/394922678479415"
+                    }
+                ]
+            },
+            "success": true
+        });
+
+        let page = parse_community_feed_response(&sample, 20).expect("parse community");
+        assert_eq!(page.posts.len(), 1);
+        let p = &page.posts[0];
+        assert_eq!(p.id, "394922678479415");
+        assert!(!p.is_long_article);
+        assert!(p.author_verified);
+        assert_eq!(p.coin_tags.len(), 2);
+        assert_eq!(p.coin_tags[0].futures_symbol, "BTCUSDT");
+        assert_eq!(p.coin_tags[1].futures_symbol, "SOLUSDT");
+        let fs = p.futures_share.as_ref().expect("futures share");
+        assert_eq!(fs.leverage, Some(20));
+        assert!((fs.return_rate_pct.unwrap() - 139.6).abs() < 0.01);
+
+        let cmt_json = json!({
+            "code": "000000",
+            "data": {
+                "data": [
+                    {
+                        "commentId": 543668961,
+                        "squareUid": "U1",
+                        "nickName": "Rebirth_",
+                        "username": "rebirth",
+                        "comment": "93800 接多稳如泰山",
+                        "likeCount": 12,
+                        "replyCount": 1,
+                        "isAuthor": false,
+                        "isPinned": true,
+                        "isAIReply": false,
+                        "commentTime": "15分钟前",
+                        "commentTimestamp": 1796532927000_i64,
+                        "parentCommentId": null,
+                        "parentCommentDisplayName": null
+                    }
+                ]
+            },
+            "success": true
+        });
+        let cmts = parse_comments_response(&cmt_json, "394922678479415", 1, 20).expect("cmts");
+        assert_eq!(cmts.comments.len(), 1);
+        assert!(cmts.comments[0].is_pinned);
+        assert_eq!(cmts.comments[0].comment_id, "543668961");
+
+        // Error response must return Err, never empty Ok
+        let err_json = json!({ "code": "000002", "message": "参数非法", "success": false });
+        assert!(parse_community_feed_response(&err_json, 20).is_err());
+        assert!(parse_comments_response(&err_json, "394922678479415", 1, 20).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_square_client_failover_and_comment_fetch() {
+        let blocked = spawn_square_stub("451 Unavailable", "{}".to_string()).await;
+        let feed_body = json!({
+            "code": "000000",
+            "data": {
+                "contents": [
+                    {
+                        "id": "394922678479415",
+                        "cardType": "BUZZ_LONG",
+                        "contentType": 2,
+                        "title": "长文复盘",
+                        "subTitle": "完整长文正文内容",
+                        "authorName": "鎏渊",
+                        "squareAuthorId": "UID_LY",
+                        "username": "liuyuan",
+                        "date": 1796539000,
+                        "likeCount": 5,
+                        "commentCount": 1
+                    }
+                ]
+            },
+            "success": true
+        })
+        .to_string();
+        let healthy = spawn_square_stub("200 OK", feed_body).await;
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![blocked, healthy],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = SquareClient::new(pool);
+        let page = client
+            .fetch_feed(&SquareFeedQuery {
+                tab: SquareFeedTab::Discover,
+                page_index: 1,
+                page_size: 20,
+                coin: Some("BTC".into()),
+            })
+            .await
+            .expect("failover feed");
+        assert_eq!(page.posts.len(), 1);
+        assert!(page.posts[0].is_long_article);
+        assert_eq!(page.posts[0].body, "完整长文正文内容");
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live Binance Square endpoints; run manually for real surface verification"]
+    async fn test_live_binance_square_feed_and_comments() {
+        let pool = Arc::new(
+            EndpointPool::new(
+                crate::DEFAULT_BAPI_ENDPOINTS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(8),
+            )
+            .expect("pool"),
+        );
+        let client = SquareClient::new(pool);
+
+        let discover = client
+            .fetch_feed(&SquareFeedQuery {
+                tab: SquareFeedTab::Discover,
+                page_index: 1,
+                page_size: 10,
+                coin: None,
+            })
+            .await
+            .expect("live Square Discover feed");
+        assert!(!discover.posts.is_empty(), "Discover feed must return posts");
+
+        let news = client
+            .fetch_feed(&SquareFeedQuery {
+                tab: SquareFeedTab::News,
+                page_index: 1,
+                page_size: 5,
+                coin: None,
+            })
+            .await
+            .expect("live Square News feed");
+        assert!(!news.posts.is_empty(), "News feed must return articles");
+
+        if let Some(post_with_cmts) = discover.posts.iter().find(|p| p.comment_count > 0) {
+            let cmts = client
+                .fetch_comments(&post_with_cmts.id, 1, 10)
+                .await
+                .expect("live Square comments");
+            assert!(
+                !cmts.comments.is_empty(),
+                "Post {} with comment_count={} must return comments",
+                post_with_cmts.id,
+                post_with_cmts.comment_count
+            );
+        }
+    }
+}

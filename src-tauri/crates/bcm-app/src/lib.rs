@@ -1,6 +1,7 @@
 pub mod anomaly_worker;
 pub mod commands;
 pub mod copy_poller;
+pub mod square_poller;
 
 use commands::AppCoreState;
 use std::sync::Arc;
@@ -143,6 +144,7 @@ pub fn run() {
 
             copy_poller::spawn_copy_monitor_poller(app.handle().clone(), state.clone());
             anomaly_worker::spawn_anomaly_monitor(app.handle().clone(), state.clone());
+            square_poller::spawn_square_monitor_poller(app.handle().clone(), state.clone());
 
             let mut rx = state.ticker_tx.subscribe();
             let app_handle = app.handle().clone();
@@ -210,6 +212,14 @@ pub fn run() {
             commands::delete_price_alert_rule,
             commands::get_futures_market_snapshot,
             commands::subscribe_futures_market,
+            commands::query_square_feed,
+            commands::get_square_comments,
+            commands::list_watched_square_creators,
+            commands::upsert_watched_square_creator,
+            commands::remove_watched_square_creator,
+            commands::list_square_bookmarks,
+            commands::toggle_square_bookmark,
+            commands::list_cached_square_posts,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Binance Copy Monitor Tauri application");

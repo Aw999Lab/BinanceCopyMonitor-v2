@@ -151,3 +151,92 @@ export function MobileTabIcon({ kind }: { kind: 'futures' | 'copy' | 'data' | 's
       );
   }
 }
+
+export function SquareVerifiedBadgeSvg({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <circle cx="10" cy="10" r="8.5" fill="#F0B90B" />
+      <path
+        d="M6.4 10.3l2.3 2.3 5-5"
+        stroke="#181A20"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function SquareActionSvg({
+  kind,
+  active = false,
+}: {
+  kind: 'comment' | 'repost' | 'like' | 'view' | 'bookmark';
+  active?: boolean;
+}) {
+  const stroke = active ? '#F0B90B' : 'currentColor';
+  switch (kind) {
+    case 'comment':
+      return (
+        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path
+            d="M3.5 4.5h13a1.5 1.5 0 011.5 1.5v7.5a1.5 1.5 0 01-1.5 1.5H8l-4 3v-3H3.5A1.5 1.5 0 012 13.5V6a1.5 1.5 0 011.5-1.5z"
+            stroke={stroke}
+            strokeWidth="1.5"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case 'repost':
+      return (
+        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path
+            d="M4 7.5l2.5-2.5L9 7.5M6.5 5v8a2 2 0 002 2H12M16 12.5L13.5 15 11 12.5M13.5 15V7a2 2 0 00-2-2H8"
+            stroke={stroke}
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case 'like':
+      return (
+        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path
+            d="M6.5 9.2V16.5H4a1 1 0 01-1-1v-5.3a1 1 0 011-1h2.5zm2 7.3h5.4a1.8 1.8 0 001.75-1.38l1.1-4.5A1.5 1.5 0 0015.3 8.8H12V5.3a1.8 1.8 0 00-1.8-1.8l-.6 2.8-2.3 2.9v7.3h1.2z"
+            stroke={stroke}
+            strokeWidth="1.5"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case 'view':
+      return (
+        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path
+            d="M4 15V9.5M8.5 15V5M13 15v-3.5M17 15V7.5"
+            stroke={stroke}
+            strokeWidth="1.6"
+            strokeLinecap="round"
+          />
+        </svg>
+      );
+    case 'bookmark':
+      return (
+        <svg
+          width="15"
+          height="15"
+          viewBox="0 0 20 20"
+          fill={active ? '#F0B90B' : 'none'}
+          aria-hidden="true"
+        >
+          <path
+            d="M5.5 3.5h9a1 1 0 011 1v12.2l-5.5-3.4-5.5 3.4V4.5a1 1 0 011-1z"
+            stroke={stroke}
+            strokeWidth="1.5"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+  }
+}

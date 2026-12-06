@@ -2,11 +2,13 @@ pub mod copy_api;
 pub mod derivatives_api;
 pub mod endpoints;
 pub mod futures_api;
+pub mod square_api;
 pub mod ws_ticker;
 
 pub use copy_api::*;
 pub use derivatives_api::*;
 pub use futures_api::*;
+pub use square_api::*;
 
 pub use endpoints::{EndpointPool, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS};
 pub use ws_ticker::{
