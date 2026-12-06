@@ -12,6 +12,7 @@ import type {
   EndpointHealth,
   LiquidationOrderTick,
   PriceAlertRule,
+  RuntimeProfileInfo,
   SquarePost,
   StoredAlertRecord,
   TickerTick,
@@ -107,6 +108,10 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTabKind>('notify');
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [runtimeProfile, setRuntimeProfile] = useState<RuntimeProfileInfo>({
+    profile: null,
+    sandbox: false,
+  });
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
@@ -358,13 +363,33 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     });
 
     void bridge
-      .checkAppUpdate()
-      .then((info) => {
+      .getRuntimeProfile()
+      .then((prof) => {
         if (!mounted) return;
-        setUpdateInfo(info);
+        setRuntimeProfile(prof);
+        if (!prof.sandbox) {
+          void bridge
+            .checkAppUpdate()
+            .then((info) => {
+              if (!mounted) return;
+              setUpdateInfo(info);
+            })
+            .catch(() => {
+              // Silent background update checks never disrupt trading startup.
+            });
+        }
       })
       .catch(() => {
-        // Silent background update checks never disrupt trading startup.
+        if (!mounted) return;
+        void bridge
+          .checkAppUpdate()
+          .then((info) => {
+            if (!mounted) return;
+            setUpdateInfo(info);
+          })
+          .catch(() => {
+            // Silent background update checks never disrupt trading startup.
+          });
       });
 
     return () => {
@@ -522,7 +547,16 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         </div>
 
         <div className="bn-h-right">
-          {updateInfo?.update_available && updateInfo.latest_version && (
+          {runtimeProfile.sandbox && (
+            <span
+              className="micro-badge"
+              style={{ color: 'var(--color-PrimaryYellow)', borderColor: 'var(--color-PrimaryYellow)' }}
+              title={runtimeProfile.profile ? `沙箱配置: ${runtimeProfile.profile}` : '试用分身模式'}
+            >
+              试用分身
+            </span>
+          )}
+          {!runtimeProfile.sandbox && updateInfo?.update_available && updateInfo.latest_version && (
             <button
               type="button"
               className="bn-btn-yellow num"
@@ -779,7 +813,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         settings={settings}
         onSaveSettings={handleSaveSettings}
         bridge={bridge}
-        updateInfo={updateInfo}
+        updateInfo={runtimeProfile.sandbox ? null : updateInfo}
         checkingUpdate={checkingUpdate}
         installingUpdate={installingUpdate}
         updateProgress={updateProgress}

@@ -36,6 +36,7 @@ import type {
   PositionComparisonReport,
   PriceAlertRule,
   PublicTradeTick,
+  RuntimeProfileInfo,
   SecretKey,
   SecretStatus,
   SquareCommentsPage,
@@ -538,5 +539,12 @@ export const defaultBridge: BcmBridge = {
       return unlisten;
     }
     return () => {};
+  },
+
+  async getRuntimeProfile() {
+    if (isTauriRuntime()) {
+      return invoke<RuntimeProfileInfo>('get_runtime_profile');
+    }
+    return { profile: null, sandbox: false };
   },
 };

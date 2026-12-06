@@ -1,26 +1,20 @@
 param(
     [string]$Repo = "Aw999Lab/BinanceCopyMonitor-v2",
     [string]$Tag = "",
+    [switch]$Portable,
+    [switch]$Installer,
     [switch]$Force,
     [switch]$Json
 )
 
 $ErrorActionPreference = "Stop"
 
+$usePortable = -not $Installer
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $RunsDir = Join-Path $RepoRoot "dogfood-runs"
 $TmpDir = Join-Path $RunsDir "tmp"
-$StateFile = Join-Path $RunsDir "installed.json"
-New-Item -ItemType Directory -Force -Path $RunsDir, $TmpDir | Out-Null
-
-$tauriConfPath = Join-Path $RepoRoot "src-tauri\crates\bcm-app\tauri.conf.json"
-$productName = "Binance"
-if (Test-Path $tauriConfPath) {
-    $tauriConf = Get-Content $tauriConfPath -Raw | ConvertFrom-Json
-    if ($tauriConf.productName) {
-        $productName = [string]$tauriConf.productName
-    }
-}
+$BinDir = Join-Path $RunsDir "bin"
+New-Item -ItemType Directory -Force -Path $RunsDir, $TmpDir, $BinDir | Out-Null
 
 if ([string]::IsNullOrWhiteSpace($Tag)) {
     $relJson = gh release view --repo $Repo --json tagName | ConvertFrom-Json
@@ -31,6 +25,78 @@ if ([string]::IsNullOrWhiteSpace($Tag)) {
 
 if ([string]::IsNullOrWhiteSpace($targetTag)) {
     throw "Failed to resolve target release tag for $Repo"
+}
+
+if ($usePortable) {
+    $StateFile = Join-Path $RunsDir "sandbox.json"
+    $targetBinDir = Join-Path $BinDir $targetTag
+    $targetExe = Join-Path $targetBinDir "binance-copy-monitor.exe"
+
+    if (-not $Force -and (Test-Path $StateFile)) {
+        try {
+            $prev = Get-Content $StateFile -Raw | ConvertFrom-Json
+            if ($prev.tag -eq $targetTag -and $prev.exe_path -and (Test-Path $prev.exe_path -PathType Leaf)) {
+                $result = [ordered]@{
+                    tag = $targetTag
+                    exe_path = [string]$prev.exe_path
+                    mode = "portable"
+                    skipped = $true
+                    downloaded_at = $prev.downloaded_at
+                }
+                if ($Json) { $result | ConvertTo-Json -Compress } else { Write-Output $prev.exe_path }
+                exit 0
+            }
+        } catch {
+            # Re-download if state file is corrupted
+        }
+    }
+
+    New-Item -ItemType Directory -Force -Path $targetBinDir | Out-Null
+    $dlDir = Join-Path $TmpDir "portable-$targetTag"
+    if (Test-Path $dlDir) { Remove-Item -Recurse -Force $dlDir }
+    New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+
+    Write-Host "==> Downloading $targetTag portable Windows amd64 binary..." -ForegroundColor Cyan
+    gh release download $targetTag --repo $Repo --pattern "BinanceCopyMonitor-v2-windows-amd64.exe" --dir $dlDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "gh release download failed for $targetTag portable binary"
+    }
+
+    $dlExe = Get-ChildItem $dlDir -Filter "BinanceCopyMonitor-v2-windows-amd64.exe" | Select-Object -First 1
+    if (-not $dlExe) {
+        throw "No BinanceCopyMonitor-v2-windows-amd64.exe found in $dlDir"
+    }
+
+    Copy-Item -LiteralPath $dlExe.FullName -Destination $targetExe -Force
+    $state = [ordered]@{
+        tag = $targetTag
+        exe_path = $targetExe
+        asset = $dlExe.Name
+        mode = "portable"
+        downloaded_at = (Get-Date).ToUniversalTime().ToString("o")
+    }
+    $state | ConvertTo-Json | Set-Content -Path $StateFile -Encoding UTF8
+
+    $out = [ordered]@{
+        tag = $targetTag
+        exe_path = $targetExe
+        mode = "portable"
+        skipped = $false
+        downloaded_at = $state.downloaded_at
+    }
+    if ($Json) { $out | ConvertTo-Json -Compress } else { Write-Output $targetExe }
+    exit 0
+}
+
+# Explicit -Installer mode (never used by default sandbox dogfooding)
+$StateFile = Join-Path $RunsDir "installed.json"
+$tauriConfPath = Join-Path $RepoRoot "src-tauri\crates\bcm-app\tauri.conf.json"
+$productName = "Binance"
+if (Test-Path $tauriConfPath) {
+    $tauriConf = Get-Content $tauriConfPath -Raw | ConvertFrom-Json
+    if ($tauriConf.productName) {
+        $productName = [string]$tauriConf.productName
+    }
 }
 
 function Resolve-InstalledExe {
@@ -55,14 +121,11 @@ if (-not $Force -and (Test-Path $StateFile)) {
             $result = [ordered]@{
                 tag = $targetTag
                 exe_path = $prev.exe_path
+                mode = "installer"
                 skipped = $true
                 installed_at = $prev.installed_at
             }
-            if ($Json) {
-                $result | ConvertTo-Json -Compress
-            } else {
-                Write-Output $prev.exe_path
-            }
+            if ($Json) { $result | ConvertTo-Json -Compress } else { Write-Output $prev.exe_path }
             exit 0
         }
     } catch {
@@ -71,9 +134,7 @@ if (-not $Force -and (Test-Path $StateFile)) {
 }
 
 $dlDir = Join-Path $TmpDir $targetTag
-if (Test-Path $dlDir) {
-    Remove-Item -Recurse -Force $dlDir
-}
+if (Test-Path $dlDir) { Remove-Item -Recurse -Force $dlDir }
 New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
 
 Write-Host "==> Downloading $targetTag Windows amd64 NSIS setup..." -ForegroundColor Cyan
@@ -86,9 +147,6 @@ $setup = Get-ChildItem $dlDir -Filter "*windows-amd64-setup.exe" | Select-Object
 if (-not $setup) {
     throw "No *windows-amd64-setup.exe found in $dlDir"
 }
-
-Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 600
 
 Write-Host "==> Installing $($setup.Name) silently (/S)..." -ForegroundColor Cyan
 $proc = Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait -PassThru
@@ -105,6 +163,7 @@ $state = [ordered]@{
     tag = $targetTag
     exe_path = $exePath
     setup_file = $setup.Name
+    mode = "installer"
     installed_at = (Get-Date).ToUniversalTime().ToString("o")
 }
 $state | ConvertTo-Json | Set-Content -Path $StateFile -Encoding UTF8
@@ -112,11 +171,8 @@ $state | ConvertTo-Json | Set-Content -Path $StateFile -Encoding UTF8
 $out = [ordered]@{
     tag = $targetTag
     exe_path = $exePath
+    mode = "installer"
     skipped = $false
     installed_at = $state.installed_at
 }
-if ($Json) {
-    $out | ConvertTo-Json -Compress
-} else {
-    Write-Output $exePath
-}
+if ($Json) { $out | ConvertTo-Json -Compress } else { Write-Output $exePath }

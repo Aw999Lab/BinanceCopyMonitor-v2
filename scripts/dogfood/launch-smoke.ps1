@@ -6,7 +6,8 @@ param(
     [switch]$CdpBestEffort,
     [switch]$StopAfterSmoke,
     [switch]$ForceRestart,
-    [switch]$SkipIfUserRunning
+    [switch]$SkipIfUserRunning,
+    [switch]$Sandbox
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,9 +26,10 @@ if ($activePeer.Count -gt 0) {
 $nodePath = Resolve-SystemNode
 
 if ($SkipIfUserRunning -and -not $ForceRestart) {
-    $running = Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($running) {
-        Write-Host "SKIPPED: User client is running (PID=$($running.Id)); leaving it untouched." -ForegroundColor Yellow
+    if ($Sandbox) {
+        Write-Host "INFO: -SkipIfUserRunning is a no-op in sandbox mode (isolated profile never touches user client)." -ForegroundColor Cyan
+    } else {
+        Write-Host "INFO: -SkipIfUserRunning requested without -Sandbox; skipping non-sandbox launch to avoid colliding with user instance." -ForegroundColor Yellow
         exit 0
     }
 }
@@ -62,22 +64,21 @@ function Get-RecentCrashEvents {
     return $events
 }
 
-if (-not $ForceRestart -and -not $StopAfterSmoke) {
-    $existing = Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($Sandbox -and -not $ForceRestart -and -not $StopAfterSmoke) {
+    $existing = Get-SandboxProcess -RepoRoot $RepoRoot
     if ($existing -and (Test-CdpListening -CdpPort $Port)) {
-        Write-Host "==> Reusing running CDP-enabled instance (PID=$($existing.Id), port=$Port)..." -ForegroundColor Cyan
+        Write-Host "==> Reusing running CDP-enabled sandbox instance (PID=$($existing.Id), port=$Port)..." -ForegroundColor Cyan
         $checkOut = & $nodePath (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 10000 2>&1
         if ($LASTEXITCODE -eq 0) {
             Write-Host $checkOut -ForegroundColor Green
             exit 0
         }
-        Write-Warning "Existing instance CDP check failed: $checkOut"
+        Write-Warning "Existing sandbox instance CDP check failed: $checkOut"
     }
 }
 
-if ($ForceRestart) {
-    Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 600
+if ($ForceRestart -and $Sandbox) {
+    Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port
 }
 
 $logDir = Join-Path $RepoRoot "dogfood-runs\tmp"
@@ -88,19 +89,30 @@ $stderrFile = Join-Path $logDir "smoke-$stamp.stderr.log"
 
 $prevWebViewArgs = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
 $prevWebViewData = $env:WEBVIEW2_USER_DATA_FOLDER
+$prevBcmProfile = $env:BCM_PROFILE
+
 $dogfoodWebViewDir = Join-Path $RepoRoot "dogfood-runs\webview2-$Port"
 New-Item -ItemType Directory -Force -Path $dogfoodWebViewDir | Out-Null
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port"
+
+if ($Sandbox) {
+    $env:BCM_PROFILE = "dogfood"
+    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port --disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows"
+} else {
+    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port"
+}
 $env:WEBVIEW2_USER_DATA_FOLDER = $dogfoodWebViewDir
 $launchStart = Get-Date
 
 $proc = $null
 try {
-    Write-Host "==> Launching $ExePath with CDP port $Port (observing ${Seconds}s)..." -ForegroundColor Cyan
+    Write-Host "==> Launching $ExePath (sandbox=$Sandbox) with CDP port $Port (observing ${Seconds}s)..." -ForegroundColor Cyan
     $proc = Start-Process -FilePath $ExePath `
         -RedirectStandardOutput $stdoutFile `
         -RedirectStandardError $stderrFile `
         -PassThru
+    if ($Sandbox -and $proc) {
+        Write-SandboxInstance -RepoRoot $RepoRoot -ProcessId $proc.Id -Port $Port -ExePath $ExePath
+    }
 } finally {
     if ($null -eq $prevWebViewArgs) {
         Remove-Item Env:\WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
@@ -111,6 +123,11 @@ try {
         Remove-Item Env:\WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
     } else {
         $env:WEBVIEW2_USER_DATA_FOLDER = $prevWebViewData
+    }
+    if ($null -eq $prevBcmProfile) {
+        Remove-Item Env:\BCM_PROFILE -ErrorAction SilentlyContinue
+    } else {
+        $env:BCM_PROFILE = $prevBcmProfile
     }
 }
 
@@ -183,5 +200,5 @@ if ($failedReason) {
     exit 1
 }
 
-Write-Host "==> LAUNCH SMOKE PASSED (PID=$($proc.Id), survived=${Seconds}s, cdpVerified=$cdpVerified)" -ForegroundColor Green
+Write-Host "==> LAUNCH SMOKE PASSED (PID=$($proc.Id), sandbox=$Sandbox, survived=${Seconds}s, cdpVerified=$cdpVerified)" -ForegroundColor Green
 exit 0

@@ -72,12 +72,18 @@ export async function getRenderedSummary(page) {
     const headerBg = document.querySelector('.bn-header')
       ? getComputedStyle(document.querySelector('.bn-header')).backgroundColor
       : '';
+    const hasSandboxBadge = Boolean(
+      Array.from(document.querySelectorAll('.bn-h-right .micro-badge')).find(
+        (el) => el.textContent?.trim() === '试用分身',
+      ),
+    );
     return {
       url: window.location.href,
       title: document.title,
       theme,
       bodyBg: bg,
       headerBg,
+      hasSandboxBadge,
       rootTextLength: text.length,
       preview: text.slice(0, 120),
     };

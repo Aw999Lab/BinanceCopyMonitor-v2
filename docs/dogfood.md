@@ -1,59 +1,45 @@
-# Continuous Dogfooding Harness (`scripts/dogfood/`)
+# Continuous Dogfooding & AI User Harness (`scripts/dogfood/`)
 
-`BinanceCopyMonitor-v2` runs a 24/7 autonomous dogfooding loop against the real packaged Windows Release binary (installed via the official GitHub Release NSIS setup or locally built `npm run tauri:build`), driving the real WebView2 UI through Chrome DevTools Protocol (CDP) without modifying application code.
+`BinanceCopyMonitor-v2` runs two non-intrusive 24/7 loops against the real packaged Windows Release binary without touching, killing, or overwriting the user's running desktop client:
+1. **Scripted Regression Loop (`BCM Dogfood`, every 15m)**: Runs deterministic Playwright-CDP checks across every tab and drawer on the isolated sandbox profile.
+2. **AI User Experience Loop (`BCM AI User Dogfood`, every 30m)**: Drives the sandbox app step-by-step via [`scripts/dogfood/drive.mjs`](../scripts/dogfood/drive.mjs), inspects screenshots directly, verifies public market figures, and files UX/usability/data Issues (`agent-found,ux`).
 
-## Architecture
+## Sandbox Isolation (`BCM_PROFILE=dogfood`)
 
-1. **WebView2 CDP Injection (Zero App Code Changes)**
-   - Launching the packaged `binance-copy-monitor.exe` with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333` instructs Microsoft Edge WebView2 to expose a local CDP endpoint at `http://127.0.0.1:9333`.
-   - `playwright-core` connects via `chromium.connectOverCDP('http://127.0.0.1:9333')`, selects the main window page (ignoring the hidden `#alert-overlay` toast window), and drives all user journeys end-to-end.
-2. **Components**
-   - [`scripts/dogfood/install-latest.ps1`](../scripts/dogfood/install-latest.ps1): Checks the latest GitHub Release tag, compares against `dogfood-runs/installed.json`, downloads `*windows-amd64-setup.exe` if newer, runs silent install (`/S`), and outputs the installed `.exe` path.
-   - [`scripts/dogfood/launch-smoke.ps1`](../scripts/dogfood/launch-smoke.ps1): Starts the target `.exe` with CDP enabled (or reuses an already-running CDP-enabled instance), verifies process survival for `-Seconds` (default `30s`), confirms CDP reachability, and asserts `#root` renders non-empty DOM content. On crash or early exit, collects Windows Application Error / WER event logs.
-   - [`scripts/dogfood/scenarios/*.mjs`](../scripts/dogfood/scenarios): Modular UI scenarios covering every tab and drawer:
-     - `01-futures-kline.mjs`: Futures workspace load, real-time price tick movement within 10s, timeframe switching (`15m` → `1h` → `5m`), and chart canvas rendering.
-     - `02-copy-trading.mjs`: Copy-trading lobby load, real lead-trader detail penetration, adding a trader to watch, verifying appearance in `我的监控` / timeline, and **strictly removing the added trader** in `finally`.
-     - `03-anomaly-radar.mjs`: Derivatives & Short-Term Elf radar load, OI/funding KPIs, and symbol/period switching.
-     - `04-square.mjs`: Read-only Binance Square feed load, opening post detail + comments modal/pane, and returning cleanly.
-     - `05-academy.mjs`: Offline Trading Academy load, switching lessons, and verifying structured content renders.
-     - `06-theme-and-network.mjs`: Toggling Dark/Light theme (`#181A20` / `#FFFFFF` computed background) and restoring original theme, plus opening the Network & Notification drawer and running endpoint probe (`网络测速诊断`).
-   - [`scripts/dogfood/run.ps1`](../scripts/dogfood/run.ps1): Master runner invoked every 15 minutes. Installs new releases if available, ensures the app is running with CDP, executes all scenarios, captures screenshots + console errors + timings into `dogfood-runs/<timestamp>/report.json` and `summary.md`, and invokes `file-issues.mjs`.
-   - [`scripts/dogfood/file-issues.mjs`](../scripts/dogfood/file-issues.mjs): Computes a deterministic signature `sha1(scenario + assertion + version).slice(0, 12)` for each failure, maps known launch blockers (e.g. `v0.4.0` crash → Issue `#15`) or searches `gh issue list --label dogfood --search <sig>`, commenting recurrence counts (`再次出现 N×`) on existing issues or creating a new `agent-found,dogfood,bug` issue with screenshots/logs.
-   - [`scripts/dogfood/register-task.ps1`](../scripts/dogfood/register-task.ps1): Registers the Windows Scheduled Task `BCM Dogfood` (current user, interactive logon only, every 15 minutes) to execute `scripts/dogfood/run.ps1`.
+Launching `binance-copy-monitor.exe` with `BCM_PROFILE=dogfood` activates the built-in sandbox runtime:
+- **Isolated Data Directory**: Persists SQLite and DPAPI secrets under `%APPDATA%\com.bcm.terminal\profiles\dogfood\bcm_v2.sqlite3`, leaving the user's `bcm_v2.sqlite3`, watched lists, and API keys completely untouched.
+- **Dual-Instance Coexistence**: Skips `tauri_plugin_single_instance` so the sandbox runs side-by-side with the user's client.
+- **Unobtrusive Window & No Tray/Overlay**: Skips system tray and `#alert-overlay`, sets title to `Binance [试用分身]`, hides from taskbar (`set_skip_taskbar(true)`), keeps behind user windows (`set_always_on_bottom(true)`), and never calls `set_focus`.
+- **Hard-Blocked Outbound Channels**: `AppCoreState` still writes local `alert_logs`, but blocks all outbound HTTP notifications (Feishu, PushPlus, WxPusher, Miaotixing, voice calls); `test_channel` returns `试用分身已屏蔽外发通道`.
+- **No Update Prompts**: Frontend reads `get_runtime_profile`, shows the `试用分身` micro-badge in the header, and skips automatic update checks/badges.
+
+## Portable Binary & Components
+
+- [`scripts/dogfood/install-latest.ps1`](../scripts/dogfood/install-latest.ps1): Defaults to `-Portable`, downloading `BinanceCopyMonitor-v2-windows-amd64.exe` to `dogfood-runs/bin/<tag>/binance-copy-monitor.exe` and tracking state in `dogfood-runs/sandbox.json` (never runs `Stop-Process` or NSIS `/S` unless `-Installer` is explicitly passed).
+- [`scripts/dogfood/launch-smoke.ps1`](../scripts/dogfood/launch-smoke.ps1): With `-Sandbox`, sets `BCM_PROFILE=dogfood` + isolated `WEBVIEW2_USER_DATA_FOLDER` + `--remote-debugging-port=9333` (with occlusion throttling disabled for background screenshots), tracks only the sandbox PID in `dogfood-runs/sandbox-instance.json`, verifies process survival and `#root` DOM rendering, and captures stderr/Windows Event Logs on failure.
+- [`scripts/dogfood/ensure-sandbox.ps1`](../scripts/dogfood/ensure-sandbox.ps1): Ensures the latest portable binary is downloaded and running in sandbox mode, outputting `{ port, pid, tag, sandbox }`.
+- [`scripts/dogfood/drive.mjs`](../scripts/dogfood/drive.mjs): Single-action CDP CLI (`elements`, `click-index`, `click-text`, `type`, `press`, `scroll`, `text`, `shot`, `viewport`, `perf`) for the AI User loop.
+- [`scripts/dogfood/run.ps1`](../scripts/dogfood/run.ps1): Runs Portable + Sandbox by default, checks for the `试用分身` badge (exiting `0` with `sandbox-unsupported` on older releases), executes `scenarios/*.mjs`, asserts sandbox PID survival, and invokes `file-issues.mjs`.
+- [`scripts/dogfood/file-issues.mjs`](../scripts/dogfood/file-issues.mjs): Deduplicates failures by `sha1(scenario + assertion + version).slice(0, 12)` and scrubs local paths/usernames via `lib/redact.mjs`.
+- [`scripts/dogfood/register-task.ps1`](../scripts/dogfood/register-task.ps1): Registers the 15-minute `BCM Dogfood` Windows Scheduled Task using system `pwsh`.
 
 ## How to Run Manually
 
 ```powershell
-# Launch smoke only on an installed or locally built exe
-pwsh -NoProfile -File scripts/dogfood/launch-smoke.ps1 -Exe "$env:LOCALAPPDATA\Binance\binance-copy-monitor.exe" -Seconds 30
+# Ensure portable sandbox is running and inspect via drive CLI
+pwsh -NoProfile -File scripts/dogfood/ensure-sandbox.ps1
+node scripts/dogfood/drive.mjs elements
+node scripts/dogfood/drive.mjs shot home
 
-# Full install-if-newer + smoke + all UI scenarios + issue filing
-pwsh -NoProfile -File scripts/dogfood/run.ps1
-
-# Dry-run without filing GitHub issues
+# Full sandbox scenario sweep (dry-run without filing GitHub issues)
 pwsh -NoProfile -File scripts/dogfood/run.ps1 -SkipFileIssues
 
 # Register 15-minute Windows Task Scheduler job
 pwsh -NoProfile -File scripts/dogfood/register-task.ps1
 ```
 
-## Signature Deduplication
+## Safety Invariants
 
-- Every failure emits `sig = sha1("${scenario}:${assertion}:${version}").slice(0, 12)`.
-- Issue bodies embed `<!-- dogfood-sig:<sig> -->` and the visible signature token `dogfood-sig:<sig>`.
-- Before opening a new issue, `file-issues.mjs` checks known version-matched open bugs (such as `#15` for `v0.4.0` launch failure) and searches existing `dogfood` issues by signature. Recurrences post a timestamped comment with the new `Run ID`, error details, and occurrence count instead of spamming duplicate issues.
-
-## Safety Invariants (Shared User Data Directory)
-
-Because dogfooding runs against the real packaged app sharing `%APPDATA%` / SQLite (`bcm_v2.sqlite3`) with the user:
-1. Scenarios that add any temporary entity (e.g., a watched lead trader) **must** record pre-existing state and remove only what they added in a `finally` block; never touch traders already watched by the user.
-2. Scenarios **never** edit notification settings, DPAPI secrets, tokens, or personal API keys.
-3. Scenarios **never** click phone dial (`拨打测试电话`), PushPlus/WxPusher/Feishu test send, or `模拟信号弹窗` buttons that could trigger external alerts.
-4. Personal API usage remains strictly read-only (`GET`) and untouched unless pre-configured by the user.
-
-## Known Limitations (`Not run` Scope)
-
-- **Android `.apk`**: Automated CDP harness targets Windows WebView2 desktop builds; Android verification requires a connected device/emulator via `mobile-mcp`.
-- **Live Voice Phone / Push Delivery**: Cannot verify real PushPlus/Miaotixing/WxPusher delivery without user-supplied test credentials.
-- **Personal Read-Only API Comparison**: Cannot verify live personal vs. trader position diff without a read-only API key/secret.
-- **Windows `arm64` Smoke**: CI runs on `windows-latest` (`x64`), so `arm64` binary launch smoke is not executed in GitHub Actions.
+1. **Zero interference with user client**: Sandbox mode never checks, focuses, restarts, or kills the user's running `binance-copy-monitor.exe` or modifies `%APPDATA%\com.bcm.terminal\bcm_v2.sqlite3`.
+2. **Zero outbound spam**: Outbound alerts and channel tests are hard-blocked inside Rust `AppCoreState` when `BCM_PROFILE` is set; AI User journeys also prohibit clicking `模拟信号弹窗` or entering any tokens/keys.
+3. **Public privacy redline**: Never upload screenshots or logs containing OS usernames, absolute local paths, hostnames, PIDs, or secrets to GitHub.

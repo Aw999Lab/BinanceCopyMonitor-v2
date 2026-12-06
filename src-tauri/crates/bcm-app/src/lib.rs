@@ -4,6 +4,7 @@ pub mod copy_poller;
 pub mod square_poller;
 
 use commands::{merge_ticker_into_map, AppCoreState};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +20,28 @@ const PRIORITY_SYMBOLS: &[&str] = &[
 
 pub fn should_hide_on_window_close(label: &str) -> bool {
     label == "main"
+}
+
+pub fn runtime_profile_from(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn profile_data_dir(base: &Path, profile: Option<&str>) -> PathBuf {
+    match runtime_profile_from(profile) {
+        Some(p) => base.join("profiles").join(p),
+        None => base.to_path_buf(),
+    }
 }
 
 #[cfg(desktop)]
@@ -95,45 +118,67 @@ fn setup_desktop_alert_overlay(app: &tauri::App) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let active_profile = runtime_profile_from(std::env::var("BCM_PROFILE").ok().as_deref());
+    let is_sandbox = active_profile.is_some();
+
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
-    let builder = builder
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
-        }))
-        .plugin(tauri_plugin_updater::Builder::new().build());
+    let builder = {
+        let b = if !is_sandbox {
+            builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }))
+        } else {
+            builder
+        };
+        b.plugin(tauri_plugin_updater::Builder::new().build())
+    };
 
+    let setup_profile = active_profile.clone();
     let app = builder
-        .on_window_event(|window, event| {
+        .on_window_event(move |window, event| {
             #[cfg(not(desktop))]
             let _ = (window, event);
             #[cfg(desktop)]
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if should_hide_on_window_close(window.label()) {
+                let sandbox_mode = window
+                    .app_handle()
+                    .try_state::<Arc<AppCoreState>>()
+                    .map(|s| s.is_sandbox())
+                    .unwrap_or(is_sandbox);
+                if !sandbox_mode && should_hide_on_window_close(window.label()) {
                     api.prevent_close();
                     let _ = window.hide();
                 }
             }
         })
-        .setup(|app| {
-            let data_dir = app
+        .setup(move |app| {
+            let base_data_dir = app
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("com.bcm.terminal"));
+            let data_dir = profile_data_dir(&base_data_dir, setup_profile.as_deref());
             let db_path = data_dir.join("bcm_v2.sqlite3");
 
             let state = Arc::new(
                 AppCoreState::open_at(&db_path)
                     .expect("failed to initialize persistent SQLite database"),
             );
+            state.set_runtime_profile(setup_profile.clone());
             app.manage(state.clone());
 
             #[cfg(desktop)]
-            {
+            if setup_profile.is_some() {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.set_title("Binance [试用分身]");
+                    let _ = win.set_skip_taskbar(true);
+                    let _ = win.set_always_on_bottom(true);
+                }
+            } else {
                 setup_desktop_tray(app, state.shutdown.clone());
                 setup_desktop_alert_overlay(app);
             }
@@ -275,6 +320,7 @@ pub fn run() {
             commands::compare_personal_with_trader,
             commands::check_app_update,
             commands::install_app_update,
+            commands::get_runtime_profile,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Binance Copy Monitor Tauri application");
@@ -286,4 +332,30 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{profile_data_dir, runtime_profile_from};
+    use std::path::Path;
+
+    #[test]
+    fn test_runtime_profile_validation_and_data_dir_isolation() {
+        assert_eq!(runtime_profile_from(Some("dogfood")), Some("dogfood".to_string()));
+        assert_eq!(runtime_profile_from(Some("ai-user-1")), Some("ai-user-1".to_string()));
+        assert_eq!(runtime_profile_from(None), None);
+        assert_eq!(runtime_profile_from(Some("")), None);
+        assert_eq!(runtime_profile_from(Some("../escape")), None);
+        assert_eq!(runtime_profile_from(Some("DogFood")), None);
+        let too_long = "a".repeat(33);
+        assert_eq!(runtime_profile_from(Some(&too_long)), None);
+
+        let base = Path::new("app_data_base");
+        assert_eq!(profile_data_dir(base, None), base);
+        assert_eq!(
+            profile_data_dir(base, Some("dogfood")),
+            base.join("profiles").join("dogfood")
+        );
+        assert_eq!(profile_data_dir(base, Some("../bad")), base);
+    }
 }
