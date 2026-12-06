@@ -128,3 +128,4 @@ try {
     }
     Remove-Item $outLog, $errLog, $out2Log, $err2Log -Force -ErrorAction SilentlyContinue
 }
+exit 0
