@@ -10,9 +10,11 @@ import type {
   EndpointHealth,
   LiquidationOrderTick,
   PriceAlertRule,
+  SquarePost,
   StoredAlertRecord,
   TickerTick,
   TraderFullSnapshot,
+  WatchedSquareCreatorRecord,
   WatchedTraderRecord,
 } from './bridge/types';
 import {
@@ -25,6 +27,7 @@ import { AnomalyRadarView } from './features/anomaly-radar/AnomalyRadarView';
 import { CopyTradingView } from './features/copy-trading/CopyTradingView';
 import { FuturesWorkspaceView } from './features/futures/FuturesWorkspaceView';
 import { NotificationAndNetDrawer } from './features/settings/NotificationAndNetDrawer';
+import { SquareView } from './features/square/SquareView';
 import { SignalToast } from './windows/alert-overlay/SignalToast';
 
 type NavSection = 'futures' | 'copy' | 'data' | 'square' | 'academy';
@@ -109,6 +112,10 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const [btcDerivatives, setBtcDerivatives] = useState<DerivativesOverview | null>(null);
   const [bottomTab, setBottomTab] = useState<'alerts' | 'watched_positions'>('alerts');
   const [activeSymbol, setActiveSymbol] = useState<string>('BTCUSDT');
+  const [watchedSquareCreators, setWatchedSquareCreators] = useState<WatchedSquareCreatorRecord[]>([]);
+  const [squareBookmarks, setSquareBookmarks] = useState<SquarePost[]>([]);
+  const [cachedSquarePosts, setCachedSquarePosts] = useState<SquarePost[]>([]);
+  const [liveSquarePosts, setLiveSquarePosts] = useState<SquarePost[]>([]);
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(max-width: 767px)').matches
@@ -132,6 +139,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     let unlistenElf: (() => void) | undefined;
     let unlistenLiq: (() => void) | undefined;
     let unlistenDeriv: (() => void) | undefined;
+    let unlistenSquarePost: (() => void) | undefined;
 
     if (isOverlayWindow) {
       void bridge.getSettings().then((s) => {
@@ -174,7 +182,10 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       bridge.listPriceAlertRules(),
       bridge.getAnomalyRuleConfig(),
       bridge.getDerivativesOverview('BTCUSDT', '5m').catch(() => null),
-    ]).then(([s, initial, rows, eps, watched, snaps, elfs, pRules, aCfg, btcOv]) => {
+      bridge.listWatchedSquareCreators(),
+      bridge.listSquareBookmarks(),
+      bridge.listCachedSquarePosts(60),
+    ]).then(([s, initial, rows, eps, watched, snaps, elfs, pRules, aCfg, btcOv, sqCreators, sqBookmarks, sqCached]) => {
       if (!mounted) return;
       const nextTicks: Record<string, TickerTick> = {};
       for (const t of initial) {
@@ -199,6 +210,9 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       setPriceRules(pRules);
       setAnomalyConfig(aCfg);
       if (btcOv) setBtcDerivatives(btcOv);
+      setWatchedSquareCreators(sqCreators);
+      setSquareBookmarks(sqBookmarks);
+      setCachedSquarePosts(sqCached);
       if (watched.length > 0) {
         setBenchmarkTraderId((prev) => prev ?? watched[0].portfolio_id);
       }
@@ -303,6 +317,13 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       unlistenDeriv = fn;
     });
 
+    void bridge.onSquareNewPost((post) => {
+      if (!mounted) return;
+      setLiveSquarePosts((prev) => [post, ...prev.filter((p) => p.id !== post.id)].slice(0, 60));
+    }).then((fn) => {
+      unlistenSquarePost = fn;
+    });
+
     return () => {
       mounted = false;
       unlistenTicks?.();
@@ -312,6 +333,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       unlistenElf?.();
       unlistenLiq?.();
       unlistenDeriv?.();
+      unlistenSquarePost?.();
     };
   }, [bridge, isOverlayWindow]);
 
@@ -561,7 +583,23 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         />
       )}
 
-      {section !== 'futures' && section !== 'copy' && section !== 'data' && (
+      {section === 'square' && (
+        <SquareView
+          bridge={bridge}
+          watchedCreators={watchedSquareCreators}
+          bookmarks={squareBookmarks}
+          cachedPosts={cachedSquarePosts}
+          liveNewPosts={liveSquarePosts}
+          onRefreshWatchedCreators={setWatchedSquareCreators}
+          onRefreshBookmarks={setSquareBookmarks}
+          onJumpToFuturesChart={(sym) => {
+            setActiveSymbol(sym.trim().toUpperCase() || 'BTCUSDT');
+            setSection('futures');
+          }}
+        />
+      )}
+
+      {section === 'academy' && (
         <main style={{ maxWidth: 1200, margin: '24px auto', padding: '0 16px 64px' }}>
           <div
             style={{
@@ -572,11 +610,10 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
             }}
           >
             <h2 style={{ fontSize: 20, fontWeight: 700 }}>
-              {section === 'square' && '1:1 币安广场纯浏览终端 · 支持查看完整短帖与公开评论区 (M5 实装模块)'}
-              {section === 'academy' && '币安交易学院 · 12 课仓位风控实战演练 (M6 实装模块)'}
+              币安交易学院 · 12 课仓位风控实战演练 (M6 实装模块)
             </h2>
             <p style={{ color: 'var(--color-SecondaryText)', marginTop: 8 }}>
-              当前 M1–M3 已完成免梯多域名网络、跟单隐藏穿透与操作时间线、币coin短线精灵 × CoinGlass 衍生品筹码墙及国内直呼语音电话预警。
+              当前 M1–M5 已完成免梯多域名网络、跟单隐藏穿透与操作时间线、短线精灵 × CoinGlass 衍生品筹码墙、U本位合约多周期叠图看盘台及 1:1 币安广场只读终端。
             </p>
           </div>
         </main>

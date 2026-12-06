@@ -6,7 +6,8 @@ use bcm_binance::{
     build_futures_market_ws_urls, normalize_kline_interval, spawn_anomaly_ws_stream,
     spawn_futures_market_ws_stream, spawn_mini_ticker_stream_with_proxy, validate_futures_symbol,
     AnomalyWsEvent, CopyTradeClient, DerivativesClient, EndpointPool, FuturesMarketClient,
-    FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery, TraderFullSnapshot,
+    FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery, SquareClient,
+    SquareCommentsPage, SquareFeedPage, SquareFeedQuery, SquarePost, TraderFullSnapshot,
     DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
     DEFAULT_FSTREAM_WS_URLS,
 };
@@ -17,7 +18,7 @@ use bcm_core::{
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
 use bcm_storage::{
     platform_cipher_for_db, platform_cipher_in_memory, Storage, StoredAlertRecord,
-    WatchedTraderRecord,
+    WatchedSquareCreatorRecord, WatchedTraderRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -180,6 +181,11 @@ impl AppCoreState {
     pub async fn copy_client(&self) -> CopyTradeClient {
         let pool = self.bapi_pool.read().await.clone();
         CopyTradeClient::new(pool)
+    }
+
+    pub async fn square_client(&self) -> SquareClient {
+        let pool = self.bapi_pool.read().await.clone();
+        SquareClient::new(pool)
     }
 
     pub async fn derivatives_client(&self) -> DerivativesClient {
@@ -928,6 +934,134 @@ pub async fn subscribe_futures_market(
 ) -> Result<(), String> {
     state.set_futures_app_handle(app);
     state.subscribe_futures_stream(&symbol, &interval)
+}
+
+#[tauri::command]
+pub async fn query_square_feed(
+    query: SquareFeedQuery,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<SquareFeedPage, String> {
+    let client = state.square_client().await;
+    let page = client.fetch_feed(&query).await.map_err(|e| e.to_string())?;
+    let to_cache: Vec<(String, String, i64, String)> = page
+        .posts
+        .iter()
+        .filter_map(|p| {
+            serde_json::to_string(p)
+                .ok()
+                .map(|raw| (p.id.clone(), p.author_id.clone(), p.published_at_sec, raw))
+        })
+        .collect();
+    if !to_cache.is_empty() {
+        let _ = state.storage.upsert_square_cached_posts(&to_cache);
+    }
+    Ok(page)
+}
+
+#[tauri::command]
+pub async fn get_square_comments(
+    post_id: String,
+    page_index: u32,
+    page_size: u32,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<SquareCommentsPage, String> {
+    let client = state.square_client().await;
+    client
+        .fetch_comments(&post_id, page_index, page_size)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_watched_square_creators(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<WatchedSquareCreatorRecord>, String> {
+    state
+        .storage
+        .list_watched_square_creators()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn upsert_watched_square_creator(
+    record: WatchedSquareCreatorRecord,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<WatchedSquareCreatorRecord>, String> {
+    if record.author_id.trim().is_empty() || record.author_name.trim().is_empty() {
+        return Err("作者 ID 与名称不能为空".into());
+    }
+    state
+        .storage
+        .upsert_watched_square_creator(&record)
+        .map_err(|e| e.to_string())?;
+    state
+        .storage
+        .list_watched_square_creators()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn remove_watched_square_creator(
+    author_id: String,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<WatchedSquareCreatorRecord>, String> {
+    state
+        .storage
+        .remove_watched_square_creator(&author_id)
+        .map_err(|e| e.to_string())?;
+    state
+        .storage
+        .list_watched_square_creators()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_square_bookmarks(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<SquarePost>, String> {
+    let rows = state
+        .storage
+        .list_square_bookmark_jsons()
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|raw| serde_json::from_str::<SquarePost>(&raw).ok())
+        .collect())
+}
+
+#[tauri::command]
+pub async fn toggle_square_bookmark(
+    post: SquarePost,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<SquarePost>, String> {
+    let raw = serde_json::to_string(&post).map_err(|e| e.to_string())?;
+    state
+        .storage
+        .toggle_square_bookmark(&post.id, &raw)
+        .map_err(|e| e.to_string())?;
+    let rows = state
+        .storage
+        .list_square_bookmark_jsons()
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| serde_json::from_str::<SquarePost>(&r).ok())
+        .collect())
+}
+
+#[tauri::command]
+pub async fn list_cached_square_posts(
+    limit: usize,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<SquarePost>, String> {
+    let rows = state
+        .storage
+        .list_square_cached_post_jsons(limit)
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|raw| serde_json::from_str::<SquarePost>(&raw).ok())
+        .collect())
 }
 
 #[cfg(test)]

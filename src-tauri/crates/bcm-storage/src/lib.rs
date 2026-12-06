@@ -51,6 +51,22 @@ pub struct WatchedTraderRecord {
     pub added_at_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct WatchedSquareCreatorRecord {
+    pub author_id: String,
+    pub username: String,
+    pub author_name: String,
+    pub avatar_url: Option<String>,
+    pub alerts_enabled: bool,
+    pub phone_call_enabled: bool,
+    pub last_seen_post_id: Option<String>,
+    #[ts(type = "number | null")]
+    pub last_seen_post_ts: Option<i64>,
+    #[ts(type = "number")]
+    pub added_at_ms: i64,
+}
+
 pub struct Storage {
     conn: Mutex<Connection>,
     cipher: Arc<dyn SecretCipher>,
@@ -141,6 +157,37 @@ impl Storage {
 
             CREATE INDEX IF NOT EXISTS idx_elf_anomalies_timestamp_desc
                 ON elf_anomalies (timestamp_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS watched_square_creators (
+                author_id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                avatar_url TEXT,
+                alerts_enabled INTEGER NOT NULL,
+                phone_call_enabled INTEGER NOT NULL,
+                last_seen_post_id TEXT,
+                last_seen_post_ts INTEGER,
+                added_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS square_bookmarks (
+                post_id TEXT PRIMARY KEY,
+                created_at_ms INTEGER NOT NULL,
+                post_json TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_square_bookmarks_created_desc
+                ON square_bookmarks (created_at_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS square_cached_posts (
+                post_id TEXT PRIMARY KEY,
+                author_id TEXT NOT NULL,
+                published_at_sec INTEGER NOT NULL,
+                post_json TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_square_cached_posts_pub_desc
+                ON square_cached_posts (published_at_sec DESC);
             ",
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -533,6 +580,210 @@ impl Storage {
         }
         Ok(out)
     }
+
+    pub fn upsert_watched_square_creator(
+        &self,
+        rec: &WatchedSquareCreatorRecord,
+    ) -> Result<(), StorageError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO watched_square_creators (
+                author_id, username, author_name, avatar_url, alerts_enabled,
+                phone_call_enabled, last_seen_post_id, last_seen_post_ts, added_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(author_id) DO UPDATE SET
+                username = excluded.username,
+                author_name = excluded.author_name,
+                avatar_url = COALESCE(excluded.avatar_url, watched_square_creators.avatar_url),
+                alerts_enabled = excluded.alerts_enabled,
+                phone_call_enabled = excluded.phone_call_enabled,
+                last_seen_post_id = COALESCE(excluded.last_seen_post_id, watched_square_creators.last_seen_post_id),
+                last_seen_post_ts = COALESCE(excluded.last_seen_post_ts, watched_square_creators.last_seen_post_ts)",
+            params![
+                rec.author_id.trim(),
+                rec.username.trim(),
+                rec.author_name.trim(),
+                rec.avatar_url.as_deref(),
+                i32::from(rec.alerts_enabled),
+                i32::from(rec.phone_call_enabled),
+                rec.last_seen_post_id.as_deref(),
+                rec.last_seen_post_ts,
+                rec.added_at_ms,
+            ],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn update_watched_square_creator_seen(
+        &self,
+        author_id: &str,
+        post_id: &str,
+        post_ts: i64,
+    ) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let rows = conn
+            .execute(
+                "UPDATE watched_square_creators
+                 SET last_seen_post_id = ?1, last_seen_post_ts = ?2
+                 WHERE author_id = ?3",
+                params![post_id.trim(), post_ts, author_id.trim()],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(rows > 0)
+    }
+
+    pub fn remove_watched_square_creator(&self, author_id: &str) -> Result<(), StorageError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM watched_square_creators WHERE author_id = ?1",
+            params![author_id.trim()],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_watched_square_creators(
+        &self,
+    ) -> Result<Vec<WatchedSquareCreatorRecord>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT author_id, username, author_name, avatar_url, alerts_enabled,
+                        phone_call_enabled, last_seen_post_id, last_seen_post_ts, added_at_ms
+                 FROM watched_square_creators
+                 ORDER BY added_at_ms ASC",
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let alerts_int: i32 = row.get(4)?;
+                let phone_int: i32 = row.get(5)?;
+                Ok(WatchedSquareCreatorRecord {
+                    author_id: row.get(0)?,
+                    username: row.get(1)?,
+                    author_name: row.get(2)?,
+                    avatar_url: row.get(3)?,
+                    alerts_enabled: alerts_int != 0,
+                    phone_call_enabled: phone_int != 0,
+                    last_seen_post_id: row.get(6)?,
+                    last_seen_post_ts: row.get(7)?,
+                    added_at_ms: row.get(8)?,
+                })
+            })
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r.map_err(|e| StorageError::Sqlite(e.to_string()))?);
+        }
+        Ok(list)
+    }
+
+    pub fn toggle_square_bookmark(
+        &self,
+        post_id: &str,
+        post_json: &str,
+    ) -> Result<bool, StorageError> {
+        let pid = post_id.trim();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let conn = self.lock_conn()?;
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT post_id FROM square_bookmarks WHERE post_id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+
+        if exists.is_some() {
+            conn.execute("DELETE FROM square_bookmarks WHERE post_id = ?1", params![pid])
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            Ok(false)
+        } else {
+            conn.execute(
+                "INSERT INTO square_bookmarks (post_id, created_at_ms, post_json)
+                 VALUES (?1, ?2, ?3)",
+                params![pid, now_ms, post_json],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            Ok(true)
+        }
+    }
+
+    pub fn list_square_bookmark_jsons(&self) -> Result<Vec<String>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT post_json FROM square_bookmarks ORDER BY created_at_ms DESC")
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| StorageError::Sqlite(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_square_cached_posts(
+        &self,
+        posts: &[(String, String, i64, String)],
+    ) -> Result<(), StorageError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO square_cached_posts (post_id, author_id, published_at_sec, post_json)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(post_id) DO UPDATE SET
+                        post_json = excluded.post_json,
+                        published_at_sec = excluded.published_at_sec",
+                )
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            for (post_id, author_id, published_at_sec, post_json) in posts {
+                stmt.execute(params![post_id, author_id, published_at_sec, post_json])
+                    .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            }
+        }
+        let _ = tx.execute(
+            "DELETE FROM square_cached_posts
+             WHERE post_id NOT IN (
+                SELECT post_id FROM square_cached_posts ORDER BY published_at_sec DESC LIMIT 250
+             )",
+            [],
+        );
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_square_cached_post_jsons(&self, limit: usize) -> Result<Vec<String>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT post_json FROM square_cached_posts
+                 ORDER BY published_at_sec DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 250) as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| StorageError::Sqlite(e.to_string()))?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -855,5 +1106,72 @@ mod tests {
         let last = sealed.len() - 1;
         sealed[last] ^= 0x55;
         assert_eq!(cipher2.open(&sealed), Err(StorageError::SecretDecryptFailed));
+    }
+
+    #[test]
+    fn test_square_creators_bookmarks_and_cached_posts_roundtrip() {
+        let store = Storage::open_in_memory(platform_cipher_in_memory().expect("cipher"))
+            .expect("in memory");
+
+        let creator = WatchedSquareCreatorRecord {
+            author_id: "WEc4e46eVUwRtGZD1djJbw".into(),
+            username: "ChiefTrader".into(),
+            author_name: "首席操盘手".into(),
+            avatar_url: Some("https://img.example/avatar.png".into()),
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            last_seen_post_id: None,
+            last_seen_post_ts: None,
+            added_at_ms: 1_000,
+        };
+        store
+            .upsert_watched_square_creator(&creator)
+            .expect("upsert creator");
+        assert!(store
+            .update_watched_square_creator_seen("WEc4e46eVUwRtGZD1djJbw", "394922678479415", 1_796_307_869)
+            .expect("update seen"));
+
+        // Re-upserting creator settings with None seen fields must preserve existing seen baseline
+        store
+            .upsert_watched_square_creator(&WatchedSquareCreatorRecord {
+                phone_call_enabled: true,
+                ..creator.clone()
+            })
+            .expect("upsert toggle");
+        let creators = store.list_watched_square_creators().expect("list creators");
+        assert_eq!(creators.len(), 1);
+        assert!(creators[0].phone_call_enabled);
+        assert_eq!(creators[0].last_seen_post_id.as_deref(), Some("394922678479415"));
+        assert_eq!(creators[0].last_seen_post_ts, Some(1_796_307_869));
+
+        // Bookmark toggle add & remove
+        let added = store
+            .toggle_square_bookmark("394922678479415", r#"{"id":"394922678479415"}"#)
+            .expect("bookmark add");
+        assert!(added);
+        assert_eq!(store.list_square_bookmark_jsons().unwrap().len(), 1);
+        let removed = store
+            .toggle_square_bookmark("394922678479415", r#"{"id":"394922678479415"}"#)
+            .expect("bookmark remove");
+        assert!(!removed);
+        assert!(store.list_square_bookmark_jsons().unwrap().is_empty());
+
+        // Cached posts upsert & newest-first query
+        store
+            .upsert_square_cached_posts(&[
+                ("p1".into(), "a1".into(), 100, r#"{"id":"p1"}"#.into()),
+                ("p2".into(), "a1".into(), 200, r#"{"id":"p2"}"#.into()),
+            ])
+            .expect("cache posts");
+        let cached = store.list_square_cached_post_jsons(10).expect("list cached");
+        assert_eq!(cached.len(), 2);
+        assert!(cached[0].contains("p2"));
+
+        store
+            .remove_watched_square_creator("WEc4e46eVUwRtGZD1djJbw")
+            .expect("remove creator");
+        assert!(!store
+            .update_watched_square_creator_seen("WEc4e46eVUwRtGZD1djJbw", "p9", 999)
+            .expect("no resurrect"));
     }
 }

@@ -386,6 +386,86 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
     onFuturesKlineUpdate: vi.fn().mockResolvedValue(() => {}),
     onFuturesDepthUpdate: vi.fn().mockResolvedValue(() => {}),
     onFuturesTradeTick: vi.fn().mockResolvedValue(() => {}),
+    querySquareFeed: vi.fn().mockResolvedValue({
+      posts: [
+        {
+          id: '394922678479415',
+          card_type: 'BUZZ_SHORT',
+          is_long_article: false,
+          title: null,
+          body: '公开发文让你 93800 接多 $SOL，目标直指上方空单强平磁吸带！',
+          author_id: 'UID_CHIEF_1',
+          username: 'ChiefTrader',
+          author_name: '首席操盘手',
+          author_avatar: null,
+          author_verified: true,
+          author_verification_type: 2,
+          published_at_sec: 1796539000,
+          images: ['https://img.example/chart-1.png'],
+          coin_tags: [
+            {
+              code: 'SOL',
+              futures_symbol: 'SOLUSDT',
+              price: '215.40',
+              price_change_pct: 5.18,
+              logo_url: null,
+            },
+          ],
+          hashtags: [],
+          futures_share: {
+            symbol: 'SOLUSDT',
+            position_side: 'LONG',
+            leverage: 20,
+            entry_price: '204.80',
+            mark_price: '215.40',
+            pnl: '18420.00',
+            return_rate_pct: 103.5,
+          },
+          quote_post: null,
+          like_count: 111,
+          comment_count: 27,
+          quote_count: 8,
+          share_count: 5,
+          view_count: 15300,
+          web_link: 'https://www.binance.com/zh-CN/square/post/394922678479415',
+        },
+      ],
+      has_more: false,
+      fetched_at_ms: 1796539010000,
+    }),
+    getSquareComments: vi.fn().mockResolvedValue({
+      post_id: '394922678479415',
+      comments: [
+        {
+          comment_id: '543668961',
+          post_id: '394922678479415',
+          square_uid: 'U1',
+          nickname: 'Rebirth_',
+          username: 'rebirth',
+          avatar_url: null,
+          verified_type: 0,
+          comment: '直播计算 93800 接多是真的稳，已经设好电话提醒！',
+          like_count: 12,
+          reply_count: 1,
+          is_author: false,
+          is_pinned: true,
+          is_ai_reply: false,
+          comment_time_label: '15分钟前',
+          comment_timestamp_ms: 1796532927000,
+          parent_comment_id: null,
+          parent_display_name: null,
+        },
+      ],
+      has_more: false,
+      page_index: 1,
+    }),
+    listWatchedSquareCreators: vi.fn().mockResolvedValue([]),
+    upsertWatchedSquareCreator: vi.fn().mockImplementation(async (rec) => [rec]),
+    removeWatchedSquareCreator: vi.fn().mockResolvedValue([]),
+    listSquareBookmarks: vi.fn().mockResolvedValue([]),
+    toggleSquareBookmark: vi.fn().mockImplementation(async (post) => [post]),
+    listCachedSquarePosts: vi.fn().mockResolvedValue([]),
+    onSquareNewPost: vi.fn().mockResolvedValue(() => {}),
     ...overrides,
   };
 }
@@ -858,6 +938,49 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await waitFor(() => {
       expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('ETHUSDT', '4h');
       expect(bridge.getDerivativesOverview).toHaveBeenCalledWith('ETHUSDT', '5m');
+    });
+  });
+
+  it('renders 1:1 read-only Binance Square (no compose/comment inputs), opens in-app post detail & comments, watches creator, bookmarks, and jumps coin tag to Futures K-line', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: '广场' }));
+    expect(bridge.querySquareFeed).toHaveBeenCalledWith(
+      expect.objectContaining({ tab: 'Discover', page_index: 1 }),
+    );
+    expect(await screen.findAllByText('首席操盘手')).not.toHaveLength(0);
+    expect(screen.getByText(/93800 接多 \$SOL/)).toBeInTheDocument();
+
+    // Must NOT expose any write/compose post or comment input boxes
+    expect(screen.queryByPlaceholderText(/写评论|发布帖子|说点什么/)).not.toBeInTheDocument();
+
+    // Watch creator from post card
+    await user.click(screen.getByRole('button', { name: '+ 监控博主' }));
+    expect(bridge.upsertWatchedSquareCreator).toHaveBeenCalledWith(
+      expect.objectContaining({
+        author_id: 'UID_CHIEF_1',
+        author_name: '首席操盘手',
+      }),
+    );
+
+    // Bookmark post
+    await user.click(screen.getByRole('button', { name: '加入书签收藏' }));
+    expect(bridge.toggleSquareBookmark).toHaveBeenCalled();
+
+    // Open in-app post detail & public comments without leaving app
+    await user.click(screen.getByRole('button', { name: /查看评论 \(27\)/ }));
+    expect(bridge.getSquareComments).toHaveBeenCalledWith('394922678479415', 1, 20);
+    expect(await screen.findByText(/直播计算 93800 接多是真的稳/)).toBeInTheDocument();
+    expect(screen.getByText('置顶')).toBeInTheDocument();
+    expect(screen.getByText(/已移除评论框/)).toBeInTheDocument();
+
+    // Click $SOL coin tag inside detail view -> jumps straight to 合约 SOLUSDT K-line
+    await user.click(screen.getByRole('button', { name: /\$SOL.*K线→/ }));
+    await waitFor(() => {
+      expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('SOLUSDT', '15m');
+      expect(bridge.subscribeFuturesMarket).toHaveBeenCalledWith('SOLUSDT', '15m');
     });
   });
 });

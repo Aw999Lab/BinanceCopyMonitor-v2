@@ -20,10 +20,15 @@ import type {
   PublicTradeTick,
   SecretKey,
   SecretStatus,
+  SquareCommentsPage,
+  SquareFeedPage,
+  SquareFeedQuery,
+  SquarePost,
   StoredAlertRecord,
   TestChannelResult,
   TickerTick,
   TraderFullSnapshot,
+  WatchedSquareCreatorRecord,
   WatchedTraderRecord,
 } from './types';
 
@@ -476,6 +481,85 @@ export const defaultBridge: BcmBridge = {
   async onFuturesTradeTick(cb: (tr: PublicTradeTick) => void) {
     if (isTauriRuntime()) {
       const unlisten = await listen<PublicTradeTick>('futures-trade-tick', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
+  async querySquareFeed(query: SquareFeedQuery) {
+    if (isTauriRuntime()) {
+      return invoke<SquareFeedPage>('query_square_feed', { query });
+    }
+    return {
+      posts: [],
+      has_more: false,
+      fetched_at_ms: Date.now(),
+    };
+  },
+
+  async getSquareComments(postId: string, pageIndex: number, pageSize: number) {
+    if (isTauriRuntime()) {
+      return invoke<SquareCommentsPage>('get_square_comments', {
+        postId,
+        pageIndex,
+        pageSize,
+      });
+    }
+    return {
+      post_id: postId,
+      comments: [],
+      has_more: false,
+      page_index: pageIndex,
+    };
+  },
+
+  async listWatchedSquareCreators() {
+    if (isTauriRuntime()) {
+      return invoke<WatchedSquareCreatorRecord[]>('list_watched_square_creators');
+    }
+    return [];
+  },
+
+  async upsertWatchedSquareCreator(record: WatchedSquareCreatorRecord) {
+    if (isTauriRuntime()) {
+      return invoke<WatchedSquareCreatorRecord[]>('upsert_watched_square_creator', { record });
+    }
+    return [record];
+  },
+
+  async removeWatchedSquareCreator(authorId: string) {
+    if (isTauriRuntime()) {
+      return invoke<WatchedSquareCreatorRecord[]>('remove_watched_square_creator', { authorId });
+    }
+    return [];
+  },
+
+  async listSquareBookmarks() {
+    if (isTauriRuntime()) {
+      return invoke<SquarePost[]>('list_square_bookmarks');
+    }
+    return [];
+  },
+
+  async toggleSquareBookmark(post: SquarePost) {
+    if (isTauriRuntime()) {
+      return invoke<SquarePost[]>('toggle_square_bookmark', { post });
+    }
+    return [post];
+  },
+
+  async listCachedSquarePosts(limit: number) {
+    if (isTauriRuntime()) {
+      return invoke<SquarePost[]>('list_cached_square_posts', { limit });
+    }
+    return [];
+  },
+
+  async onSquareNewPost(cb: (post: SquarePost) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<SquarePost>('square-new-post', (ev) => {
         cb(ev.payload);
       });
       return unlisten;

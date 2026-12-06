@@ -19,6 +19,15 @@ import type { LobbyPage } from '../../src-tauri/crates/bcm-binance/bindings/Lobb
 import type { LobbyQuery } from '../../src-tauri/crates/bcm-binance/bindings/LobbyQuery';
 import type { LobbyTraderCard } from '../../src-tauri/crates/bcm-binance/bindings/LobbyTraderCard';
 import type { SparklinePoint } from '../../src-tauri/crates/bcm-binance/bindings/SparklinePoint';
+import type { SquareCoinTag } from '../../src-tauri/crates/bcm-binance/bindings/SquareCoinTag';
+import type { SquareComment } from '../../src-tauri/crates/bcm-binance/bindings/SquareComment';
+import type { SquareCommentsPage } from '../../src-tauri/crates/bcm-binance/bindings/SquareCommentsPage';
+import type { SquareFeedPage } from '../../src-tauri/crates/bcm-binance/bindings/SquareFeedPage';
+import type { SquareFeedQuery } from '../../src-tauri/crates/bcm-binance/bindings/SquareFeedQuery';
+import type { SquareFeedTab } from '../../src-tauri/crates/bcm-binance/bindings/SquareFeedTab';
+import type { SquareFuturesShare } from '../../src-tauri/crates/bcm-binance/bindings/SquareFuturesShare';
+import type { SquarePost } from '../../src-tauri/crates/bcm-binance/bindings/SquarePost';
+import type { SquareQuotedPost } from '../../src-tauri/crates/bcm-binance/bindings/SquareQuotedPost';
 import type { TraderFullSnapshot } from '../../src-tauri/crates/bcm-binance/bindings/TraderFullSnapshot';
 import type { AlertCategory } from '../../src-tauri/crates/bcm-core/bindings/AlertCategory';
 import type { AlertEvent } from '../../src-tauri/crates/bcm-core/bindings/AlertEvent';
@@ -48,6 +57,7 @@ import type { WatchTier } from '../../src-tauri/crates/bcm-core/bindings/WatchTi
 import type { ChannelKind } from '../../src-tauri/crates/bcm-notify/bindings/ChannelKind';
 import type { DispatchOutcome } from '../../src-tauri/crates/bcm-notify/bindings/DispatchOutcome';
 import type { StoredAlertRecord } from '../../src-tauri/crates/bcm-storage/bindings/StoredAlertRecord';
+import type { WatchedSquareCreatorRecord } from '../../src-tauri/crates/bcm-storage/bindings/WatchedSquareCreatorRecord';
 import type { WatchedTraderRecord } from '../../src-tauri/crates/bcm-storage/bindings/WatchedTraderRecord';
 
 export type {
@@ -88,6 +98,15 @@ export type {
   RawPositionHistory,
   SecretStatus,
   SparklinePoint,
+  SquareCoinTag,
+  SquareComment,
+  SquareCommentsPage,
+  SquareFeedPage,
+  SquareFeedQuery,
+  SquareFeedTab,
+  SquareFuturesShare,
+  SquarePost,
+  SquareQuotedPost,
   StoredAlertRecord,
   SymbolTradeSpec,
   TakerVolumePoint,
@@ -100,6 +119,7 @@ export type {
   TraderFullSnapshot,
   TraderPosition,
   VoicePhoneProvider,
+  WatchedSquareCreatorRecord,
   WatchedTraderRecord,
   WatchTier,
 };
@@ -152,4 +172,14 @@ export interface BcmBridge {
   onFuturesKlineUpdate(cb: (upd: FuturesKlineUpdate) => void): Promise<() => void>;
   onFuturesDepthUpdate(cb: (ob: OrderBookSnapshot) => void): Promise<() => void>;
   onFuturesTradeTick(cb: (tr: PublicTradeTick) => void): Promise<() => void>;
+
+  querySquareFeed(query: SquareFeedQuery): Promise<SquareFeedPage>;
+  getSquareComments(postId: string, pageIndex: number, pageSize: number): Promise<SquareCommentsPage>;
+  listWatchedSquareCreators(): Promise<WatchedSquareCreatorRecord[]>;
+  upsertWatchedSquareCreator(record: WatchedSquareCreatorRecord): Promise<WatchedSquareCreatorRecord[]>;
+  removeWatchedSquareCreator(authorId: string): Promise<WatchedSquareCreatorRecord[]>;
+  listSquareBookmarks(): Promise<SquarePost[]>;
+  toggleSquareBookmark(post: SquarePost): Promise<SquarePost[]>;
+  listCachedSquarePosts(limit: number): Promise<SquarePost[]>;
+  onSquareNewPost(cb: (post: SquarePost) => void): Promise<() => void>;
 }

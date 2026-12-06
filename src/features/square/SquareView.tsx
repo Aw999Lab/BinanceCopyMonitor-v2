@@ -1,0 +1,1394 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  BcmBridge,
+  SquareComment,
+  SquareFeedTab,
+  SquarePost,
+  WatchedSquareCreatorRecord,
+} from '../../bridge/types';
+import { SquareActionSvg, SquareVerifiedBadgeSvg } from '../../design-system/icons';
+
+type SquareLeftTab = 'discover' | 'watched' | 'news' | 'bookmarks';
+
+const COIN_FILTER_CHIPS = ['全部', 'BTC', 'ETH', 'SOL', 'BNB', 'DOGE', 'XRP'] as const;
+
+interface SquareViewProps {
+  bridge: BcmBridge;
+  watchedCreators: WatchedSquareCreatorRecord[];
+  bookmarks: SquarePost[];
+  cachedPosts: SquarePost[];
+  liveNewPosts: SquarePost[];
+  onRefreshWatchedCreators: (list: WatchedSquareCreatorRecord[]) => void;
+  onRefreshBookmarks: (list: SquarePost[]) => void;
+  onJumpToFuturesChart: (symbol: string) => void;
+}
+
+function formatCompactCount(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 100_000) return `${(n / 10_000).toFixed(1)}万`;
+  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
+  return n.toLocaleString('en-US');
+}
+
+function formatPostTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '--';
+  const normalizedSec = sec > 1_000_000_000_000 ? Math.floor(sec / 1000) : sec;
+  const diffSec = Math.max(0, Math.floor(Date.now() / 1000) - normalizedSec);
+  if (diffSec < 60) return `${Math.max(1, diffSec)}秒前`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
+  if (diffSec < 86_400) return `${Math.floor(diffSec / 3600)}小时前`;
+  const d = new Date(normalizedSec * 1000);
+  return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function matchesCreatorRecord(post: SquarePost, creator: WatchedSquareCreatorRecord): boolean {
+  const cid = creator.author_id.trim().toLowerCase();
+  if (
+    cid &&
+    (post.author_id.toLowerCase() === cid ||
+      post.username.toLowerCase() === cid ||
+      post.author_name.toLowerCase() === cid)
+  ) {
+    return true;
+  }
+  const uname = creator.username.trim().toLowerCase();
+  if (uname && post.username.toLowerCase() === uname) {
+    return true;
+  }
+  const aname = creator.author_name.trim().toLowerCase();
+  if (aname && post.author_name.toLowerCase() === aname) {
+    return true;
+  }
+  return false;
+}
+
+function AuthorAvatar({ name, url, size = 40 }: { name: string; url: string | null; size?: number }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [url]);
+  if (url && !failed) {
+    return (
+      <img
+        src={url}
+        alt={name}
+        width={size}
+        height={size}
+        onError={() => setFailed(true)}
+        style={{
+          width: size,
+          height: size,
+          borderRadius: '50%',
+          objectFit: 'cover',
+          border: '1px solid var(--color-Line)',
+          flexShrink: 0,
+        }}
+      />
+    );
+  }
+  const initial = (name.trim()[0] ?? 'B').toUpperCase();
+  return (
+    <div
+      aria-hidden="true"
+      style={{
+        width: size,
+        height: size,
+        borderRadius: '50%',
+        background: 'var(--color-Input)',
+        border: '1px solid var(--color-PrimaryYellow)',
+        color: 'var(--color-BtnBg)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        fontWeight: 700,
+        fontSize: Math.max(12, Math.round(size * 0.42)),
+        flexShrink: 0,
+      }}
+    >
+      {initial}
+    </div>
+  );
+}
+
+export function SquareView({
+  bridge,
+  watchedCreators,
+  bookmarks,
+  cachedPosts,
+  liveNewPosts,
+  onRefreshWatchedCreators,
+  onRefreshBookmarks,
+  onJumpToFuturesChart,
+}: SquareViewProps) {
+  const [leftTab, setLeftTab] = useState<SquareLeftTab>('discover');
+  const [selectedCoin, setSelectedCoin] = useState<string>('全部');
+  const [keywordFilter, setKeywordFilter] = useState<string>('');
+  const [selectedCreatorFilter, setSelectedCreatorFilter] = useState<string | null>(null);
+
+  const [feedPosts, setFeedPosts] = useState<SquarePost[]>([]);
+  const [pageIndex, setPageIndex] = useState<number>(1);
+  const [hasMoreFeed, setHasMoreFeed] = useState<boolean>(false);
+  const [loadingFeed, setLoadingFeed] = useState<boolean>(false);
+  const [feedError, setFeedError] = useState<string | null>(null);
+
+  const [detailPost, setDetailPost] = useState<SquarePost | null>(null);
+  const [comments, setComments] = useState<SquareComment[]>([]);
+  const [commentPage, setCommentPage] = useState<number>(1);
+  const [hasMoreComments, setHasMoreComments] = useState<boolean>(false);
+  const [loadingComments, setLoadingComments] = useState<boolean>(false);
+  const [commentsError, setCommentsError] = useState<string | null>(null);
+
+  const [lightboxImages, setLightboxImages] = useState<string[] | null>(null);
+  const [lightboxIdx, setLightboxIdx] = useState<number>(0);
+
+  const [manualAuthorInput, setManualAuthorInput] = useState<string>('');
+  const [manualNameInput, setManualNameInput] = useState<string>('');
+  const [manualPhoneCall, setManualPhoneCall] = useState<boolean>(false);
+  const [creatorStatusMsg, setCreatorStatusMsg] = useState<string | null>(null);
+
+  const feedSeqRef = useRef<number>(0);
+  const commentSeqRef = useRef<number>(0);
+
+  const loadFeed = useCallback(
+    async (tab: SquareFeedTab, page: number, coin: string, append: boolean) => {
+      const reqId = ++feedSeqRef.current;
+      setLoadingFeed(true);
+      setFeedError(null);
+      try {
+        const res = await bridge.querySquareFeed({
+          tab,
+          page_index: page,
+          page_size: 20,
+          coin: tab === 'Discover' && coin !== '全部' ? coin : null,
+        });
+        if (reqId !== feedSeqRef.current) return;
+        setPageIndex(page);
+        setHasMoreFeed(res.has_more);
+        setFeedPosts((prev) => {
+          if (!append) return res.posts;
+          const seen = new Set(prev.map((p) => p.id));
+          return [...prev, ...res.posts.filter((p) => !seen.has(p.id))];
+        });
+      } catch (err) {
+        if (reqId !== feedSeqRef.current) return;
+        setFeedError(String(err));
+      } finally {
+        if (reqId === feedSeqRef.current) {
+          setLoadingFeed(false);
+        }
+      }
+    },
+    [bridge],
+  );
+
+  useEffect(() => {
+    if (leftTab === 'discover') {
+      void loadFeed('Discover', 1, selectedCoin, false);
+    } else if (leftTab === 'news') {
+      void loadFeed('News', 1, '全部', false);
+    }
+  }, [leftTab, selectedCoin, loadFeed]);
+
+  const loadComments = useCallback(
+    async (postId: string, page: number, append: boolean) => {
+      const reqId = ++commentSeqRef.current;
+      setLoadingComments(true);
+      setCommentsError(null);
+      try {
+        const res = await bridge.getSquareComments(postId, page, 20);
+        if (reqId !== commentSeqRef.current) return;
+        setCommentPage(res.page_index);
+        setHasMoreComments(res.has_more);
+        setComments((prev) => {
+          if (!append) return res.comments;
+          const seen = new Set(prev.map((c) => c.comment_id));
+          return [...prev, ...res.comments.filter((c) => !seen.has(c.comment_id))];
+        });
+      } catch (err) {
+        if (reqId !== commentSeqRef.current) return;
+        setCommentsError(String(err));
+      } finally {
+        if (reqId === commentSeqRef.current) {
+          setLoadingComments(false);
+        }
+      }
+    },
+    [bridge],
+  );
+
+  const openPostDetail = (post: SquarePost) => {
+    setDetailPost(post);
+    setComments([]);
+    setCommentPage(1);
+    setHasMoreComments(false);
+    void loadComments(post.id, 1, false);
+  };
+
+  const bookmarkedIds = useMemo(() => new Set(bookmarks.map((b) => b.id)), [bookmarks]);
+
+  const handleToggleBookmark = async (post: SquarePost) => {
+    const next = await bridge.toggleSquareBookmark(post);
+    onRefreshBookmarks(next);
+  };
+
+  const isPostAuthorWatched = useCallback(
+    (post: SquarePost) => watchedCreators.some((c) => matchesCreatorRecord(post, c)),
+    [watchedCreators],
+  );
+
+  const handleToggleWatchFromPost = async (post: SquarePost) => {
+    const existing = watchedCreators.find((c) => matchesCreatorRecord(post, c));
+    if (existing) {
+      const next = await bridge.removeWatchedSquareCreator(existing.author_id);
+      onRefreshWatchedCreators(next);
+      return;
+    }
+    const next = await bridge.upsertWatchedSquareCreator({
+      author_id: post.author_id,
+      username: post.username,
+      author_name: post.author_name,
+      avatar_url: post.author_avatar,
+      alerts_enabled: true,
+      phone_call_enabled: false,
+      last_seen_post_id: post.id,
+      last_seen_post_ts: post.published_at_sec,
+      added_at_ms: Date.now(),
+    });
+    onRefreshWatchedCreators(next);
+  };
+
+  const handleAddManualCreator = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const rawId = manualAuthorInput.trim().replace(/^@/, '');
+    const rawName = manualNameInput.trim() || rawId;
+    if (!rawId) {
+      setCreatorStatusMsg('请输入广场作者 ID 或 @用户名');
+      return;
+    }
+    const next = await bridge.upsertWatchedSquareCreator({
+      author_id: rawId,
+      username: rawId,
+      author_name: rawName,
+      avatar_url: null,
+      alerts_enabled: true,
+      phone_call_enabled: manualPhoneCall,
+      last_seen_post_id: null,
+      last_seen_post_ts: null,
+      added_at_ms: Date.now(),
+    });
+    onRefreshWatchedCreators(next);
+    setManualAuthorInput('');
+    setManualNameInput('');
+    setCreatorStatusMsg(`已加入监控：${rawName}（新帖将自动弹窗提醒）`);
+  };
+
+  const visiblePosts = useMemo(() => {
+    let base: SquarePost[] = [];
+    if (leftTab === 'bookmarks') {
+      base = bookmarks;
+    } else if (leftTab === 'watched') {
+      const merged = new Map<string, SquarePost>();
+      for (const p of [...liveNewPosts, ...feedPosts, ...cachedPosts]) {
+        if (!merged.has(p.id)) merged.set(p.id, p);
+      }
+      base = Array.from(merged.values())
+        .filter((p) => {
+          if (selectedCreatorFilter) {
+            const target = watchedCreators.find((c) => c.author_id === selectedCreatorFilter);
+            return target ? matchesCreatorRecord(p, target) : false;
+          }
+          return watchedCreators.some((c) => matchesCreatorRecord(p, c));
+        })
+        .sort((a, b) => b.published_at_sec - a.published_at_sec);
+    } else {
+      const merged = new Map<string, SquarePost>();
+      for (const p of [...(leftTab === 'discover' ? liveNewPosts : []), ...feedPosts]) {
+        if (!merged.has(p.id)) merged.set(p.id, p);
+      }
+      base = Array.from(merged.values());
+    }
+
+    const q = keywordFilter.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter(
+      (p) =>
+        p.author_name.toLowerCase().includes(q) ||
+        p.username.toLowerCase().includes(q) ||
+        (p.title ?? '').toLowerCase().includes(q) ||
+        p.body.toLowerCase().includes(q) ||
+        p.coin_tags.some((t) => t.code.toLowerCase().includes(q)),
+    );
+  }, [
+    leftTab,
+    bookmarks,
+    liveNewPosts,
+    feedPosts,
+    cachedPosts,
+    watchedCreators,
+    selectedCreatorFilter,
+    keywordFilter,
+  ]);
+
+  const discoveredAuthors = useMemo(() => {
+    const map = new Map<string, SquarePost>();
+    for (const p of [...liveNewPosts, ...feedPosts, ...cachedPosts]) {
+      if (!map.has(p.author_id)) {
+        map.set(p.author_id, p);
+      }
+      if (map.size >= 6) break;
+    }
+    return Array.from(map.values());
+  }, [liveNewPosts, feedPosts, cachedPosts]);
+
+  const hotCoinTags = useMemo(() => {
+    const counts = new Map<string, { code: string; futures_symbol: string; count: number }>();
+    for (const p of [...feedPosts, ...cachedPosts]) {
+      for (const t of p.coin_tags) {
+        const cur = counts.get(t.futures_symbol);
+        if (cur) {
+          cur.count += 1;
+        } else {
+          counts.set(t.futures_symbol, {
+            code: t.code,
+            futures_symbol: t.futures_symbol,
+            count: 1,
+          });
+        }
+      }
+    }
+    return Array.from(counts.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 8);
+  }, [feedPosts, cachedPosts]);
+
+  const renderCoinTagsRow = (post: SquarePost) => {
+    if (post.coin_tags.length === 0) return null;
+    return (
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 10 }} className="num">
+        {post.coin_tags.map((tag) => {
+          const pct = tag.price_change_pct;
+          const up = pct === null || pct >= 0;
+          return (
+            <button
+              key={tag.futures_symbol}
+              type="button"
+              className="micro-badge"
+              title={`点击跳转 ${tag.futures_symbol} 合约 K 线`}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onJumpToFuturesChart(tag.futures_symbol);
+              }}
+              style={{
+                height: 24,
+                padding: '0 9px',
+                border: '1px solid var(--color-Line)',
+                cursor: 'pointer',
+                color: pct === null ? 'var(--color-PrimaryYellow)' : up ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                fontWeight: 600,
+              }}
+            >
+              <span>${tag.code}</span>
+              {pct !== null && (
+                <span>
+                  {pct >= 0 ? '+' : ''}
+                  {pct.toFixed(2)}%
+                </span>
+              )}
+              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 10 }}>K线→</span>
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const renderFuturesShareCard = (post: SquarePost) => {
+    const fs = post.futures_share;
+    if (!fs) return null;
+    const isLong = fs.position_side === 'LONG';
+    const roe = fs.return_rate_pct;
+    const roePositive = roe === null || roe >= 0;
+    return (
+      <div
+        style={{
+          marginTop: 10,
+          background: 'var(--color-CardBg)',
+          border: '1px solid var(--color-Line)',
+          borderRadius: 10,
+          padding: '10px 12px',
+        }}
+        className="num"
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 700 }}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onJumpToFuturesChart(fs.symbol);
+              }}
+            >
+              {fs.symbol} 永续
+            </button>
+            <span
+              className="micro-badge"
+              style={{ color: isLong ? 'var(--color-Buy)' : 'var(--color-Sell)' }}
+            >
+              {isLong ? '做多' : '做空'} {fs.leverage ? `${fs.leverage}x` : ''}
+            </span>
+          </div>
+          {roe !== null && (
+            <b style={{ color: roePositive ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+              {roe >= 0 ? '+' : ''}
+              {roe.toFixed(2)}%
+            </b>
+          )}
+        </div>
+        <div
+          style={{
+            display: 'flex',
+            gap: 14,
+            marginTop: 6,
+            fontSize: 11,
+            color: 'var(--color-SecondaryText)',
+            flexWrap: 'wrap',
+          }}
+        >
+          {fs.entry_price && <span>开仓均价 {fs.entry_price}</span>}
+          {fs.mark_price && <span>标记价 {fs.mark_price}</span>}
+          {fs.pnl && <span>盈亏 {fs.pnl} USDT</span>}
+        </div>
+      </div>
+    );
+  };
+
+  const renderQuoteCard = (post: SquarePost) => {
+    const q = post.quote_post;
+    if (!q) return null;
+    return (
+      <div
+        style={{
+          marginTop: 10,
+          padding: '10px 12px',
+          background: 'var(--color-CardBg)',
+          border: '1px solid var(--color-Line)',
+          borderRadius: 10,
+          fontSize: 12,
+        }}
+      >
+        <div style={{ color: 'var(--color-SecondaryText)', fontWeight: 600, marginBottom: 4 }}>
+          引用 @{q.author_name}
+        </div>
+        {q.title && <div style={{ fontWeight: 600, marginBottom: 4 }}>{q.title}</div>}
+        <div style={{ color: 'var(--color-SecondaryText)', lineHeight: '18px' }}>
+          {q.body.slice(0, 180)}
+          {q.body.length > 180 ? '…' : ''}
+        </div>
+      </div>
+    );
+  };
+
+  const renderEngagementBar = (post: SquarePost) => {
+    const isSaved = bookmarkedIds.has(post.id);
+    return (
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          marginTop: 12,
+          color: 'var(--color-TertiaryText)',
+          fontSize: 12,
+        }}
+        className="num"
+      >
+        <button
+          type="button"
+          className="bn-pill-tab"
+          aria-label={`查看评论 (${post.comment_count})`}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            openPostDetail(post);
+          }}
+          style={{ gap: 5, padding: '2px 6px' }}
+        >
+          <SquareActionSvg kind="comment" />
+          <span>{formatCompactCount(post.comment_count)}</span>
+        </button>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          <SquareActionSvg kind="repost" />
+          <span>{formatCompactCount(post.quote_count)}</span>
+        </span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          <SquareActionSvg kind="like" />
+          <span>{formatCompactCount(post.like_count)}</span>
+        </span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          <SquareActionSvg kind="view" />
+          <span>{formatCompactCount(post.view_count)}</span>
+        </span>
+        <button
+          type="button"
+          className="bn-pill-tab"
+          aria-label={isSaved ? '取消书签收藏' : '加入书签收藏'}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            void handleToggleBookmark(post);
+          }}
+          style={{
+            gap: 4,
+            padding: '2px 6px',
+            color: isSaved ? 'var(--color-PrimaryYellow)' : 'var(--color-TertiaryText)',
+          }}
+        >
+          <SquareActionSvg kind="bookmark" active={isSaved} />
+          <span>{isSaved ? '已收藏' : '收藏'}</span>
+        </button>
+      </div>
+    );
+  };
+
+  return (
+    <div className="sq-shell">
+      <div className="sq-mobile-tabs" role="tablist" aria-label="币安广场手机端分区">
+        <button
+          type="button"
+          className={`bn-pill-tab ${leftTab === 'discover' ? 'active' : ''}`}
+          onClick={() => {
+            setDetailPost(null);
+            setLeftTab('discover');
+          }}
+        >
+          发现
+        </button>
+        <button
+          type="button"
+          className={`bn-pill-tab ${leftTab === 'watched' ? 'active' : ''}`}
+          onClick={() => {
+            setDetailPost(null);
+            setLeftTab('watched');
+          }}
+        >
+          监控博主 ({watchedCreators.length})
+        </button>
+        <button
+          type="button"
+          className={`bn-pill-tab ${leftTab === 'news' ? 'active' : ''}`}
+          onClick={() => {
+            setDetailPost(null);
+            setLeftTab('news');
+          }}
+        >
+          新闻
+        </button>
+        <button
+          type="button"
+          className={`bn-pill-tab ${leftTab === 'bookmarks' ? 'active' : ''}`}
+          onClick={() => {
+            setDetailPost(null);
+            setLeftTab('bookmarks');
+          }}
+        >
+          书签 ({bookmarks.length})
+        </button>
+      </div>
+
+      <div className="sq-mobile-filters">
+        {COIN_FILTER_CHIPS.map((coin) => (
+          <button
+            key={`mob-${coin}`}
+            type="button"
+            className={`bn-pill-tab ${selectedCoin === coin ? 'active' : ''}`}
+            onClick={() => {
+              setDetailPost(null);
+              setSelectedCoin(coin);
+              if (leftTab !== 'discover') setLeftTab('discover');
+            }}
+          >
+            {coin}
+          </button>
+        ))}
+      </div>
+
+      <div className="sq-grid">
+        {/* Left Navigation Column (Strictly Read-Only: NO Compose Post Input/Button) */}
+        <aside className="sq-left" aria-label="广场导航栏">
+          <div style={{ padding: '4px 10px 8px', fontSize: 16, fontWeight: 700 }}>
+            币安广场
+            <div style={{ fontSize: 11, fontWeight: 400, color: 'var(--color-TertiaryText)', marginTop: 2 }}>
+              纯净只读终端 · 免登录看全文与评论
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className={`sq-nav-btn ${leftTab === 'discover' ? 'active' : ''}`}
+            onClick={() => {
+              setDetailPost(null);
+              setLeftTab('discover');
+            }}
+          >
+            <span>发现</span>
+          </button>
+          <button
+            type="button"
+            className={`sq-nav-btn ${leftTab === 'watched' ? 'active' : ''}`}
+            onClick={() => {
+              setDetailPost(null);
+              setLeftTab('watched');
+            }}
+          >
+            <span>监控博主 ({watchedCreators.length})</span>
+          </button>
+          <button
+            type="button"
+            className={`sq-nav-btn ${leftTab === 'news' ? 'active' : ''}`}
+            onClick={() => {
+              setDetailPost(null);
+              setLeftTab('news');
+            }}
+          >
+            <span>新闻</span>
+          </button>
+          <button
+            type="button"
+            className={`sq-nav-btn ${leftTab === 'bookmarks' ? 'active' : ''}`}
+            onClick={() => {
+              setDetailPost(null);
+              setLeftTab('bookmarks');
+            }}
+          >
+            <span>书签 ({bookmarks.length})</span>
+          </button>
+
+          <div style={{ borderTop: '1px solid var(--color-LineSubtle)', marginTop: 10, paddingTop: 12 }}>
+            <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginBottom: 6, paddingLeft: 4 }}>
+              币种筛选
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+              {COIN_FILTER_CHIPS.map((coin) => (
+                <button
+                  key={coin}
+                  type="button"
+                  className={`bn-pill-tab ${selectedCoin === coin ? 'active' : ''}`}
+                  onClick={() => {
+                    setDetailPost(null);
+                    setSelectedCoin(coin);
+                    if (leftTab !== 'discover') setLeftTab('discover');
+                  }}
+                >
+                  {coin}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div style={{ marginTop: 10 }}>
+            <div className="bn-field" style={{ height: 34, padding: '0 10px' }}>
+              <input
+                type="text"
+                value={keywordFilter}
+                onChange={(e) => setKeywordFilter(e.target.value)}
+                placeholder="筛选博主/关键词/币种"
+                aria-label="筛选广场动态"
+                style={{ fontSize: 12 }}
+              />
+            </div>
+          </div>
+        </aside>
+
+        {/* Middle Feed / In-App Detail + Comments Column */}
+        <main className="sq-mid">
+          {detailPost ? (
+            <div>
+              <div
+                style={{
+                  height: 50,
+                  padding: '0 18px',
+                  borderBottom: '1px solid var(--color-LineSubtle)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  position: 'sticky',
+                  top: 64,
+                  background: 'var(--color-BasicBg)',
+                  zIndex: 10,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={() => setDetailPost(null)}
+                  >
+                    ← 返回广场
+                  </button>
+                  <span style={{ fontSize: 15, fontWeight: 700 }}>
+                    {detailPost.is_long_article ? '长文详情' : '短帖'}
+                  </span>
+                </div>
+                <span className="micro-badge" style={{ color: 'var(--color-TertiaryText)' }}>
+                  只读模式 · 已移除评论框
+                </span>
+              </div>
+
+              <article style={{ padding: '18px 20px', borderBottom: '1px solid var(--color-LineSubtle)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <AuthorAvatar
+                      name={detailPost.author_name}
+                      url={detailPost.author_avatar}
+                      size={44}
+                    />
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 15, fontWeight: 700 }}>
+                        <span>{detailPost.author_name}</span>
+                        {detailPost.author_verified && <SquareVerifiedBadgeSvg size={14} />}
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }} className="num">
+                        {detailPost.username ? `@${detailPost.username} · ` : ''}
+                        {formatPostTime(detailPost.published_at_sec)}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={isPostAuthorWatched(detailPost) ? 'bn-btn-yellow' : 'bn-btn-gray'}
+                    style={{ height: 30, fontSize: 12 }}
+                    onClick={() => void handleToggleWatchFromPost(detailPost)}
+                  >
+                    {isPostAuthorWatched(detailPost) ? '已监控新帖弹窗' : '+ 监控博主'}
+                  </button>
+                </div>
+
+                {detailPost.title && (
+                  <h2 style={{ fontSize: 18, fontWeight: 700, lineHeight: '26px', marginTop: 14 }}>
+                    {detailPost.title}
+                  </h2>
+                )}
+
+                <div
+                  style={{
+                    fontSize: 14,
+                    lineHeight: '23px',
+                    marginTop: 12,
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                    color: 'var(--color-PrimaryText)',
+                  }}
+                >
+                  {detailPost.body}
+                </div>
+
+                {detailPost.images.length > 0 && (
+                  <div className="sq-img-grid">
+                    {detailPost.images.map((imgUrl, idx) => (
+                      <img
+                        key={imgUrl}
+                        src={imgUrl}
+                        alt={`配图 ${idx + 1}`}
+                        className="sq-img-thumb"
+                        onClick={() => {
+                          setLightboxImages(detailPost.images);
+                          setLightboxIdx(idx);
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {renderFuturesShareCard(detailPost)}
+                {renderQuoteCard(detailPost)}
+                {renderCoinTagsRow(detailPost)}
+                {renderEngagementBar(detailPost)}
+              </article>
+
+              {/* Public Comments & Replies Section (Strictly Read-Only: ZERO Comment Input Box) */}
+              <section aria-label="公开评论与回复区">
+                <div
+                  style={{
+                    padding: '12px 20px',
+                    borderBottom: '1px solid var(--color-LineSubtle)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                  }}
+                  className="num"
+                >
+                  <b style={{ fontSize: 14 }}>回复 {detailPost.comment_count}</b>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={() => void loadComments(detailPost.id, 1, false)}
+                    disabled={loadingComments}
+                  >
+                    {loadingComments ? '加载中...' : '刷新评论'}
+                  </button>
+                </div>
+
+                {commentsError && (
+                  <div style={{ padding: '14px 20px', color: 'var(--color-Sell)' }}>
+                    拉取公开评论失败：{commentsError}
+                  </div>
+                )}
+
+                {!loadingComments && !commentsError && comments.length === 0 && (
+                  <div style={{ padding: '24px 20px', color: 'var(--color-TertiaryText)', textAlign: 'center' }}>
+                    暂无公开评论
+                  </div>
+                )}
+
+                {comments.map((cmt) => (
+                  <div
+                    key={cmt.comment_id}
+                    style={{
+                      padding: '14px 20px',
+                      borderBottom: '1px solid var(--color-LineSubtle)',
+                      display: 'flex',
+                      gap: 10,
+                      alignItems: 'flex-start',
+                    }}
+                  >
+                    <AuthorAvatar name={cmt.nickname} url={cmt.avatar_url} size={32} />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <b style={{ fontSize: 13 }}>{cmt.nickname}</b>
+                        {cmt.verified_type > 0 && <SquareVerifiedBadgeSvg size={12} />}
+                        {cmt.is_author && (
+                          <span className="micro-badge" style={{ color: 'var(--color-PrimaryYellow)' }}>
+                            作者
+                          </span>
+                        )}
+                        {cmt.is_pinned && (
+                          <span className="micro-badge" style={{ color: 'var(--color-Buy)' }}>
+                            置顶
+                          </span>
+                        )}
+                        <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }} className="num">
+                          · {cmt.comment_time_label}
+                        </span>
+                      </div>
+                      {cmt.parent_display_name && (
+                        <div style={{ fontSize: 11, color: 'var(--color-SecondaryText)', marginTop: 2 }}>
+                          回复 @{cmt.parent_display_name}
+                        </div>
+                      )}
+                      <p style={{ fontSize: 13, lineHeight: '20px', marginTop: 5, whiteSpace: 'pre-wrap' }}>
+                        {cmt.comment}
+                      </p>
+                      <div
+                        style={{
+                          display: 'flex',
+                          gap: 16,
+                          marginTop: 6,
+                          color: 'var(--color-TertiaryText)',
+                          fontSize: 11,
+                        }}
+                        className="num"
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <SquareActionSvg kind="like" />
+                          {cmt.like_count}
+                        </span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <SquareActionSvg kind="comment" />
+                          {cmt.reply_count}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+
+                {hasMoreComments && (
+                  <div style={{ padding: 16, textAlign: 'center' }}>
+                    <button
+                      type="button"
+                      className="bn-btn-gray"
+                      disabled={loadingComments}
+                      onClick={() => void loadComments(detailPost.id, commentPage + 1, true)}
+                    >
+                      {loadingComments ? '加载中...' : '加载更多评论'}
+                    </button>
+                  </div>
+                )}
+              </section>
+            </div>
+          ) : (
+            <div>
+              <div
+                style={{
+                  padding: '12px 20px',
+                  borderBottom: '1px solid var(--color-LineSubtle)',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                }}
+              >
+                <div>
+                  <div style={{ fontSize: 16, fontWeight: 700 }}>
+                    {leftTab === 'discover' && `发现广场${selectedCoin !== '全部' ? ` · $${selectedCoin}` : ''}`}
+                    {leftTab === 'watched' && `已监控创作者动态 (${watchedCreators.length})`}
+                    {leftTab === 'news' && '币安快讯与长文'}
+                    {leftTab === 'bookmarks' && `本地书签收藏 (${bookmarks.length})`}
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginTop: 2 }}>
+                    点击任意动态在应用内展开全文与评论区 · 点击币种标签直达合约 K 线
+                  </div>
+                </div>
+                {(leftTab === 'discover' || leftTab === 'news' || leftTab === 'watched') && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={loadingFeed}
+                    onClick={() =>
+                      void loadFeed(
+                        leftTab === 'news' ? 'News' : 'Discover',
+                        1,
+                        leftTab === 'watched' ? '全部' : selectedCoin,
+                        false,
+                      )
+                    }
+                  >
+                    {loadingFeed ? '刷新中...' : '刷新动态'}
+                  </button>
+                )}
+              </div>
+
+              {leftTab === 'watched' && watchedCreators.length > 0 && (
+                <div
+                  style={{
+                    padding: '10px 20px',
+                    borderBottom: '1px solid var(--color-LineSubtle)',
+                    display: 'flex',
+                    gap: 6,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <button
+                    type="button"
+                    className={`bn-pill-tab ${selectedCreatorFilter === null ? 'active' : ''}`}
+                    onClick={() => setSelectedCreatorFilter(null)}
+                  >
+                    全部监控作者
+                  </button>
+                  {watchedCreators.map((c) => (
+                    <button
+                      key={c.author_id}
+                      type="button"
+                      className={`bn-pill-tab ${selectedCreatorFilter === c.author_id ? 'active' : ''}`}
+                      onClick={() => setSelectedCreatorFilter(c.author_id)}
+                    >
+                      {c.author_name}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {feedError && (leftTab === 'discover' || leftTab === 'news') && (
+                <div style={{ padding: '14px 20px', color: 'var(--color-Sell)' }}>
+                  拉取广场动态失败：{feedError}
+                </div>
+              )}
+
+              {loadingFeed && visiblePosts.length === 0 && (
+                <div style={{ padding: '28px 20px', color: 'var(--color-SecondaryText)', textAlign: 'center' }}>
+                  正在直连拉取币安广场实时内容...
+                </div>
+              )}
+
+              {!loadingFeed && visiblePosts.length === 0 && (
+                <div style={{ padding: '32px 20px', color: 'var(--color-TertiaryText)', textAlign: 'center' }}>
+                  {leftTab === 'watched'
+                    ? '暂无已监控创作者的匹配动态，可在「发现」流点击 + 监控博主，或等待后台 30 秒轮询更新。'
+                    : leftTab === 'bookmarks'
+                      ? '暂无本地收藏的帖子，点击任意动态右下角「收藏」即可离线保存。'
+                      : '当前筛选条件下暂无动态。'}
+                </div>
+              )}
+
+              {visiblePosts.map((post) => {
+                const watched = isPostAuthorWatched(post);
+                const previewBody =
+                  post.body.length > 260 ? `${post.body.slice(0, 260)}…` : post.body;
+                return (
+                  <article
+                    key={post.id}
+                    className="sq-post-card"
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => openPostDetail(post)}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                        <AuthorAvatar name={post.author_name} url={post.author_avatar} size={40} />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                            <b style={{ fontSize: 14 }}>{post.author_name}</b>
+                            {post.author_verified && <SquareVerifiedBadgeSvg size={13} />}
+                            <span className="micro-badge" style={{ color: 'var(--color-TertiaryText)' }}>
+                              {post.is_long_article ? '长文' : '短帖'}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }} className="num">
+                            {post.username ? `@${post.username} · ` : ''}
+                            {formatPostTime(post.published_at_sec)}
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        className={watched ? 'bn-btn-yellow' : 'bn-tiny-btn'}
+                        style={{ height: 26, fontSize: 11, padding: '0 10px', flexShrink: 0 }}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          void handleToggleWatchFromPost(post);
+                        }}
+                      >
+                        {watched ? '已监控' : '+ 监控博主'}
+                      </button>
+                    </div>
+
+                    {post.title && (
+                      <h3 style={{ fontSize: 15, fontWeight: 700, lineHeight: '22px', marginTop: 10 }}>
+                        {post.title}
+                      </h3>
+                    )}
+
+                    <p
+                      style={{
+                        fontSize: 13,
+                        lineHeight: '21px',
+                        marginTop: 8,
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-word',
+                      }}
+                    >
+                      {previewBody}
+                    </p>
+                    {post.body.length > 260 && (
+                      <div style={{ color: 'var(--color-PrimaryYellow)', fontSize: 12, marginTop: 4 }}>
+                        展开全文与公开评论 ({post.comment_count}) →
+                      </div>
+                    )}
+
+                    {post.images.length > 0 && (
+                      <div className="sq-img-grid">
+                        {post.images.slice(0, 4).map((imgUrl, idx) => (
+                          <img
+                            key={imgUrl}
+                            src={imgUrl}
+                            alt={`配图 ${idx + 1}`}
+                            className="sq-img-thumb"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              setLightboxImages(post.images);
+                              setLightboxIdx(idx);
+                            }}
+                          />
+                        ))}
+                      </div>
+                    )}
+
+                    {renderFuturesShareCard(post)}
+                    {renderQuoteCard(post)}
+                    {renderCoinTagsRow(post)}
+                    {renderEngagementBar(post)}
+                  </article>
+                );
+              })}
+
+              {hasMoreFeed && (leftTab === 'discover' || leftTab === 'news') && (
+                <div style={{ padding: 18, textAlign: 'center' }}>
+                  <button
+                    type="button"
+                    className="bn-btn-gray"
+                    disabled={loadingFeed}
+                    onClick={() =>
+                      void loadFeed(
+                        leftTab === 'news' ? 'News' : 'Discover',
+                        pageIndex + 1,
+                        selectedCoin,
+                        true,
+                      )
+                    }
+                  >
+                    {loadingFeed ? '加载中...' : '加载更多动态'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </main>
+
+        {/* Right Sidebar: Watched Creators Monitor Radar + Discovered Creators (ZERO Login Ads) */}
+        <aside className="sq-right" aria-label="创作者监控与热门币种">
+          <div className="ar-card" style={{ padding: 14 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <b style={{ fontSize: 14 }}>重点广场作者监控</b>
+              <span className="micro-badge" style={{ color: 'var(--color-Buy)' }}>
+                30s 自动轮询
+              </span>
+            </div>
+            <div style={{ fontSize: 11, color: 'var(--color-SecondaryText)', marginTop: 4 }}>
+              添加带单员关联广场号或重点博主，发新帖时触发桌面置顶信号卡与通知总线。
+            </div>
+
+            <form
+              onSubmit={(e) => void handleAddManualCreator(e)}
+              style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}
+            >
+              <div className="bn-field" style={{ height: 34, padding: '0 10px' }}>
+                <input
+                  type="text"
+                  value={manualAuthorInput}
+                  onChange={(e) => setManualAuthorInput(e.target.value)}
+                  placeholder="广场 Author ID 或 @username"
+                  aria-label="广场作者 ID 或用户名"
+                  style={{ fontSize: 12 }}
+                />
+              </div>
+              <div className="bn-field" style={{ height: 34, padding: '0 10px' }}>
+                <input
+                  type="text"
+                  value={manualNameInput}
+                  onChange={(e) => setManualNameInput(e.target.value)}
+                  placeholder="显示昵称（如 首席操盘手）"
+                  aria-label="广场作者显示昵称"
+                  style={{ fontSize: 12 }}
+                />
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--color-SecondaryText)' }}>
+                <input
+                  type="checkbox"
+                  checked={manualPhoneCall}
+                  onChange={(e) => setManualPhoneCall(e.target.checked)}
+                />
+                <span>新帖同时联动语音电话直呼</span>
+              </label>
+              <button type="submit" className="bn-btn-yellow" style={{ height: 32, fontSize: 12 }}>
+                添加监控博主
+              </button>
+            </form>
+
+            {creatorStatusMsg && (
+              <div style={{ marginTop: 8, fontSize: 11, color: 'var(--color-Buy)' }}>
+                {creatorStatusMsg}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 12 }}>
+              {watchedCreators.length === 0 ? (
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                  尚未添加监控博主，可在左侧动态流直接点「+ 监控博主」。
+                </div>
+              ) : (
+                watchedCreators.map((creator) => (
+                  <div
+                    key={creator.author_id}
+                    style={{
+                      background: 'var(--color-CardBg)',
+                      border: '1px solid var(--color-LineSubtle)',
+                      borderRadius: 8,
+                      padding: '8px 10px',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                        <AuthorAvatar name={creator.author_name} url={creator.avatar_url} size={28} />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: 600, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {creator.author_name}
+                          </div>
+                          <div style={{ fontSize: 10, color: 'var(--color-TertiaryText)' }}>
+                            {creator.last_seen_post_ts
+                              ? `最近捕获 ${formatPostTime(creator.last_seen_post_ts)}`
+                              : '等待首次基线校准'}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="bn-tiny-btn"
+                        style={{ color: 'var(--color-Sell)' }}
+                        onClick={() =>
+                          void bridge
+                            .removeWatchedSquareCreator(creator.author_id)
+                            .then(onRefreshWatchedCreators)
+                        }
+                      >
+                        移除
+                      </button>
+                    </div>
+                    <div style={{ display: 'flex', gap: 12, marginTop: 6, fontSize: 11, color: 'var(--color-SecondaryText)' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={creator.alerts_enabled}
+                          onChange={(e) =>
+                            void bridge
+                              .upsertWatchedSquareCreator({
+                                ...creator,
+                                alerts_enabled: e.target.checked,
+                              })
+                              .then(onRefreshWatchedCreators)
+                          }
+                        />
+                        <span>弹窗提醒</span>
+                      </label>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={creator.phone_call_enabled}
+                          onChange={(e) =>
+                            void bridge
+                              .upsertWatchedSquareCreator({
+                                ...creator,
+                                phone_call_enabled: e.target.checked,
+                              })
+                              .then(onRefreshWatchedCreators)
+                          }
+                        />
+                        <span>语音电话</span>
+                      </label>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {hotCoinTags.length > 0 && (
+            <div className="ar-card" style={{ padding: 14 }}>
+              <b style={{ fontSize: 13 }}>广场热议合约标的</b>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 10 }} className="num">
+                {hotCoinTags.map((item) => (
+                  <button
+                    key={item.futures_symbol}
+                    type="button"
+                    className="micro-badge"
+                    style={{ height: 24, padding: '0 8px', cursor: 'pointer', border: '1px solid var(--color-Line)' }}
+                    onClick={() => onJumpToFuturesChart(item.futures_symbol)}
+                  >
+                    <span style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
+                      ${item.code}
+                    </span>
+                    <span style={{ color: 'var(--color-TertiaryText)' }}>({item.count})</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {discoveredAuthors.length > 0 && (
+            <div className="ar-card" style={{ padding: 14 }}>
+              <b style={{ fontSize: 13 }}>本屏活跃创作者</b>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
+                {discoveredAuthors.map((p) => {
+                  const watched = isPostAuthorWatched(p);
+                  return (
+                    <div
+                      key={p.author_id}
+                      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                        <AuthorAvatar name={p.author_name} url={p.author_avatar} size={28} />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4 }}>
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {p.author_name}
+                            </span>
+                            {p.author_verified && <SquareVerifiedBadgeSvg size={11} />}
+                          </div>
+                          <div style={{ fontSize: 10, color: 'var(--color-TertiaryText)' }}>
+                            {p.username ? `@${p.username}` : p.author_id}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className={watched ? 'bn-btn-yellow' : 'bn-tiny-btn'}
+                        style={{ height: 24, fontSize: 11, flexShrink: 0 }}
+                        onClick={() => void handleToggleWatchFromPost(p)}
+                      >
+                        {watched ? '已监控' : '+ 监控'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </aside>
+      </div>
+
+      {/* In-App Multi-Image Lightbox */}
+      {lightboxImages && lightboxImages.length > 0 && (
+        <div
+          className="sq-lightbox-backdrop"
+          role="dialog"
+          aria-label="广场图片预览"
+          onClick={() => setLightboxImages(null)}
+        >
+          <div
+            onClick={(ev) => ev.stopPropagation()}
+            style={{
+              maxWidth: '90vw',
+              maxHeight: '90vh',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: 12,
+            }}
+          >
+            <img
+              src={lightboxImages[lightboxIdx] ?? lightboxImages[0]}
+              alt={`大图 ${lightboxIdx + 1}`}
+              style={{
+                maxWidth: '88vw',
+                maxHeight: '78vh',
+                borderRadius: 10,
+                objectFit: 'contain',
+              }}
+            />
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center' }} className="num">
+              {lightboxImages.length > 1 && (
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  onClick={() =>
+                    setLightboxIdx((i) => (i - 1 + lightboxImages.length) % lightboxImages.length)
+                  }
+                >
+                  上一张
+                </button>
+              )}
+              <span style={{ color: '#EAECEF' }}>
+                {lightboxIdx + 1} / {lightboxImages.length}
+              </span>
+              {lightboxImages.length > 1 && (
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  onClick={() => setLightboxIdx((i) => (i + 1) % lightboxImages.length)}
+                >
+                  下一张
+                </button>
+              )}
+              <button
+                type="button"
+                className="bn-btn-yellow"
+                onClick={() => setLightboxImages(null)}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
