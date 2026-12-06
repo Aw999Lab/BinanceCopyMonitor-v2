@@ -1490,9 +1490,14 @@ pub async fn install_app_update(
             .map_err(|e| format!("下载并安装更新失败: {e}"))?;
 
         #[cfg(not(target_os = "windows"))]
-        app.restart();
+        {
+            app.restart()
+        }
 
-        Ok(true)
+        #[cfg(target_os = "windows")]
+        {
+            Ok(true)
+        }
     }
 }
 
