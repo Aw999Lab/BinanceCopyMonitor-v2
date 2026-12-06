@@ -3,7 +3,7 @@ use bcm_anomaly::{
     AnomalyEmission, AnomalyKind, DerivativesOverview, ElfAnomalyItem, FundingRateRankItem,
     ShortTermElfEngine,
 };
-use bcm_binance::AnomalyWsEvent;
+use bcm_binance::{AnomalyWsEvent, BinanceNetError};
 use bcm_core::TickerTick;
 use bcm_storage::Storage;
 use std::collections::HashSet;
@@ -170,6 +170,27 @@ fn emit_and_dispatch_nonblocking(
     }
 }
 
+pub fn rate_limit_backoff_duration(err: &BinanceNetError) -> Duration {
+    match err {
+        BinanceNetError::IpBanned(_) => Duration::from_secs(90),
+        BinanceNetError::RateLimited(_) => Duration::from_secs(45),
+        BinanceNetError::AllEndpointsFailed(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("418") || lower.contains("ip banned") {
+                Duration::from_secs(90)
+            } else if lower.contains("429")
+                || lower.contains("rate limited")
+                || lower.contains("90801003")
+            {
+                Duration::from_secs(45)
+            } else {
+                Duration::ZERO
+            }
+        }
+        _ => Duration::ZERO,
+    }
+}
+
 pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
     let Some(mut ws_rx) = state
         .anomaly_ws_rx
@@ -183,10 +204,16 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
     let mut tick_rx = state.ticker_tx.subscribe();
     let (deriv_tx, mut deriv_rx) = mpsc::channel::<PolledDerivativesBatch>(4);
 
-    // Separate slow 30s HTTP poller task so hot-path ticker/WS loop never blocks on network I/O
+    // Separate paced 45s HTTP poller task so hot-path ticker/WS loop never blocks on network I/O
+    // and startup App/Futures fetches do not collide into a rate-limit burst.
     let state_poll = state.clone();
     tauri::async_runtime::spawn(async move {
-        let mut deriv_timer = tokio::time::interval(Duration::from_secs(30));
+        tokio::select! {
+            _ = state_poll.shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+        }
+
+        let mut deriv_timer = tokio::time::interval(Duration::from_secs(45));
         deriv_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
@@ -196,43 +223,53 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
             }
 
             let client = state_poll.derivatives_client().await;
-            let Ok(rates) = client.fetch_perpetual_funding_rates().await else {
-                continue;
+            let rates = match client.fetch_perpetual_funding_rates().await {
+                Ok(rates) => rates,
+                Err(err) => {
+                    let backoff = rate_limit_backoff_duration(&err);
+                    if !backoff.is_zero() {
+                        tokio::select! {
+                            _ = state_poll.shutdown.cancelled() => return,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                    }
+                    continue;
+                }
             };
             {
                 let mut guard = state_poll.funding_cache.write().await;
                 *guard = rates.clone();
             }
 
-            let liq_snapshot: Vec<_> = state_poll
-                .recent_liquidations
-                .read()
-                .await
-                .iter()
-                .cloned()
-                .collect();
-            let cg_key = state_poll
-                .storage
-                .get_secret("coinglass_api_key")
-                .ok()
-                .flatten();
-
             let mut overviews = Vec::with_capacity(3);
-            for focus_sym in ["BTCUSDT", "ETHUSDT", "SOLUSDT"] {
+            let mut hit_backoff = Duration::ZERO;
+            for (idx, focus_sym) in ["BTCUSDT", "ETHUSDT", "SOLUSDT"].iter().enumerate() {
                 if state_poll.shutdown.is_cancelled() {
                     return;
                 }
-                if let Ok(ov) = client
-                    .fetch_derivatives_overview(
+                if idx > 0 {
+                    tokio::select! {
+                        _ = state_poll.shutdown.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(1_500)) => {}
+                    }
+                }
+                match state_poll
+                    .get_or_fetch_derivatives_overview_with_client(
+                        &client,
                         focus_sym,
                         "5m",
-                        &rates,
-                        &liq_snapshot,
-                        cg_key.as_deref(),
+                        AppCoreState::DERIVATIVES_CACHE_TTL_MS,
                     )
                     .await
                 {
-                    overviews.push(ov);
+                    Ok(ov) => overviews.push(ov),
+                    Err(err) => {
+                        let backoff = rate_limit_backoff_duration(&err);
+                        if !backoff.is_zero() {
+                            hit_backoff = backoff;
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -247,6 +284,13 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                     fetched_at_ms,
                 })
                 .await;
+
+            if !hit_backoff.is_zero() {
+                tokio::select! {
+                    _ = state_poll.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(hit_backoff) => {}
+                }
+            }
         }
     });
 
@@ -423,5 +467,27 @@ mod tests {
 
         let stored_elf = storage.list_elf_anomalies(10).expect("list elf");
         assert_eq!(stored_elf.len(), 3);
+    }
+
+    #[test]
+    fn test_rate_limit_backoff_duration_handles_ip_ban_and_429() {
+        assert_eq!(
+            rate_limit_backoff_duration(&BinanceNetError::IpBanned("HTTP 418".into())),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            rate_limit_backoff_duration(&BinanceNetError::AllEndpointsFailed(
+                "https://www.binance.com -> ip banned: HTTP 418".into()
+            )),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            rate_limit_backoff_duration(&BinanceNetError::RateLimited("HTTP 429".into())),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            rate_limit_backoff_duration(&BinanceNetError::Transport("timeout".into())),
+            Duration::ZERO
+        );
     }
 }

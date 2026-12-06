@@ -700,6 +700,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           onRefreshRules={setPriceRules}
           onRefreshConfig={setAnomalyConfig}
           onOverviewLoaded={setBtcDerivatives}
+          initialBtcOverview={btcDerivatives}
         />
       )}
 

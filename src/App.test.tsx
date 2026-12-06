@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import type { BcmBridge } from './bridge/types';
+import type { BcmBridge, DerivativesOverview } from './bridge/types';
 
 function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
   let tickerListener: ((ticks: Awaited<ReturnType<BcmBridge['getInitialTicks']>>) => void) | null = null;
@@ -1591,5 +1591,41 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const commentText = (await screen.findByText(/Agree with/)).closest('p');
     expect(commentText?.textContent).toContain('@Ivan Labrie');
     expect(commentText?.textContent).not.toContain('https://www.binance.com/');
+  });
+
+  it('seeds AnomalyRadarView immediately with startup btcDerivatives while background refresh is pending', async () => {
+    const user = userEvent.setup();
+    let callCount = 0;
+    const pendingRefresh: { resolve?: (v: DerivativesOverview) => void } = {};
+    const baseBridge = createMockBridge();
+    const seededOverview = await baseBridge.getDerivativesOverview('BTCUSDT', '5m');
+
+    const bridge = createMockBridge({
+      getDerivativesOverview: vi.fn().mockImplementation(() => {
+        callCount += 1;
+        if (callCount <= 2) {
+          return Promise.resolve(seededOverview);
+        }
+        return new Promise<DerivativesOverview>((resolve) => {
+          pendingRefresh.resolve = resolve;
+        });
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await waitFor(() => {
+      expect(callCount).toBeGreaterThanOrEqual(2);
+    });
+
+    await user.click(screen.getByRole('button', { name: '数据与异动' }));
+
+    // Even before the tab's own refresh resolves, BTC OI KPI must already show $5.12B (not '--')
+    const firstKpi = document.querySelector('.ar-kpi-card b');
+    expect(firstKpi?.textContent?.trim()).toBe('$5.12B');
+
+    pendingRefresh.resolve?.(seededOverview);
+    await waitFor(() => {
+      expect(callCount).toBeGreaterThanOrEqual(3);
+    });
   });
 });

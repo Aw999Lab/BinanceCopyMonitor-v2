@@ -38,6 +38,8 @@ pub(crate) fn ensure_rustls_provider() {
 pub enum BinanceNetError {
     #[error("rate limited: {0}")]
     RateLimited(String),
+    #[error("ip banned: {0}")]
+    IpBanned(String),
     #[error("region or firewall blocked: HTTP {0}")]
     RegionBlocked(u16),
     #[error("binance business busy: {0}")]
@@ -438,5 +440,68 @@ mod tests {
             .expect("transient 90801003 should retry and succeed");
         assert_eq!(res["data"]["ok"], true);
         assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn test_http_418_ip_ban_does_not_amplify_retries_and_skips_cooldown_endpoint() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener_418 = TcpListener::bind("127.0.0.1:0").await.expect("bind 418");
+        let addr_418 = listener_418.local_addr().expect("addr 418");
+        let hits_418 = Arc::new(AtomicUsize::new(0));
+        let hits_418_clone = hits_418.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener_418.accept().await {
+                let h = hits_418_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 418 I'm a teapot\r\nRetry-After: 30\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 1) All endpoints returning 418 must NOT trigger THROTTLE_RETRY_BACKOFF_MS 4x amplification,
+        //    and a second immediate call during Retry-After cooldown must fail fast with 0 extra hits.
+        let solo_pool = EndpointPool::new(
+            vec![format!("http://{addr_418}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+        )
+        .expect("solo pool");
+
+        let err1 = solo_pool
+            .get_json("/futures/data/openInterestHist?symbol=BTCUSDT")
+            .await
+            .expect_err("all 418 endpoints must fail");
+        assert!(
+            err1.to_string().contains("418"),
+            "error should report 418: {err1}"
+        );
+        assert_eq!(
+            hits_418.load(Ordering::SeqCst),
+            1,
+            "HTTP 418 IP ban must hit endpoint only once without 3x retry amplification"
+        );
+
+        let err2 = solo_pool
+            .get_json("/futures/data/openInterestHist?symbol=BTCUSDT")
+            .await
+            .expect_err("cooldown call must fail fast");
+        assert!(
+            err2.to_string().contains("418"),
+            "cooldown error should explain 418 ban: {err2}"
+        );
+        assert_eq!(
+            hits_418.load(Ordering::SeqCst),
+            1,
+            "Endpoint in 418 cooldown must not be hammered again immediately"
+        );
     }
 }

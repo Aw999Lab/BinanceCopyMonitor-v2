@@ -22,6 +22,7 @@ interface AnomalyRadarProps {
   onRefreshRules: (next: PriceAlertRule[]) => void;
   onRefreshConfig: (next: AnomalyRuleConfig) => void;
   onOverviewLoaded?: (ov: DerivativesOverview) => void;
+  initialBtcOverview?: DerivativesOverview | null;
 }
 
 type ElfFilter = 'ALL' | 'MOVE' | 'WHALE_VOL' | 'DERIV' | 'TARGET';
@@ -177,6 +178,7 @@ export function AnomalyRadarView({
   onRefreshRules,
   onRefreshConfig,
   onOverviewLoaded,
+  initialBtcOverview,
 }: AnomalyRadarProps) {
   const [symbol, setSymbol] = useState('BTCUSDT');
   const [customSymbol, setCustomSymbol] = useState('');
@@ -184,7 +186,9 @@ export function AnomalyRadarView({
   const [subTab, setSubTab] = useState<'dashboard' | 'rules'>('dashboard');
   const [elfFilter, setElfFilter] = useState<ElfFilter>('ALL');
 
-  const [overview, setOverview] = useState<DerivativesOverview | null>(null);
+  const [overview, setOverview] = useState<DerivativesOverview | null>(
+    () => initialBtcOverview ?? null,
+  );
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const reqSeqRef = useRef(0);
@@ -229,6 +233,12 @@ export function AnomalyRadarView({
       }
     }
   };
+
+  useEffect(() => {
+    if (!overview && initialBtcOverview && symbol === 'BTCUSDT' && period === '5m') {
+      setOverview(initialBtcOverview);
+    }
+  }, [overview, initialBtcOverview, symbol, period]);
 
   useEffect(() => {
     void fetchOverview(symbol, period);
