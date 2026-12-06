@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import type {
   AppSettings,
+  AppUpdateInfo,
+  AppUpdateProgress,
   BcmBridge,
   ChannelKind,
   EndpointHealth,
@@ -9,13 +11,26 @@ import type {
   VoicePhoneProvider,
 } from '../../bridge/types';
 
+export type DrawerTabKind = 'notify' | 'network' | 'api' | 'update';
+
 interface DrawerProps {
   open: boolean;
-  initialTab?: 'notify' | 'network' | 'api';
+  initialTab?: DrawerTabKind;
   onClose: () => void;
   settings: AppSettings;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   bridge: BcmBridge;
+  updateInfo?: AppUpdateInfo | null;
+  checkingUpdate?: boolean;
+  installingUpdate?: boolean;
+  updateProgress?: AppUpdateProgress | null;
+  updateError?: string | null;
+  onCheckUpdate?: () => Promise<void>;
+  onInstallUpdate?: () => Promise<void>;
+}
+
+function formatBytesMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function NotificationAndNetDrawer({
@@ -25,8 +40,15 @@ export function NotificationAndNetDrawer({
   settings,
   onSaveSettings,
   bridge,
+  updateInfo = null,
+  checkingUpdate = false,
+  installingUpdate = false,
+  updateProgress = null,
+  updateError = null,
+  onCheckUpdate,
+  onInstallUpdate,
 }: DrawerProps) {
-  const [activeTab, setActiveTab] = useState<'notify' | 'network' | 'api'>(initialTab);
+  const [activeTab, setActiveTab] = useState<DrawerTabKind>(initialTab);
   const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(null);
 
   const [pushplusInput, setPushplusInput] = useState('');
@@ -41,10 +63,15 @@ export function NotificationAndNetDrawer({
   const [customProxyUrl, setCustomProxyUrl] = useState(
     settings.proxy_mode.kind === 'custom_proxy' ? settings.proxy_mode.url : 'http://127.0.0.1:7890',
   );
+  const [cooldownText, setCooldownText] = useState(String(settings.phone_cooldown_secs));
 
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [endpoints, setEndpoints] = useState<EndpointHealth[]>([]);
   const [probing, setProbing] = useState(false);
+
+  useEffect(() => {
+    setCooldownText(String(settings.phone_cooldown_secs));
+  }, [settings.phone_cooldown_secs]);
 
   useEffect(() => {
     if (!open) return;
@@ -219,7 +246,7 @@ export function NotificationAndNetDrawer({
           </button>
         </div>
 
-        <div className="bn-line-tabs">
+        <div className="bn-line-tabs" style={{ gap: 14, overflowX: 'auto' }}>
           <button
             type="button"
             className={`bn-line-tab ${activeTab === 'notify' ? 'active' : ''}`}
@@ -240,6 +267,13 @@ export function NotificationAndNetDrawer({
             onClick={() => setActiveTab('api')}
           >
             只读 API 对照
+          </button>
+          <button
+            type="button"
+            className={`bn-line-tab ${activeTab === 'update' ? 'active' : ''}`}
+            onClick={() => setActiveTab('update')}
+          >
+            版本更新
           </button>
           <button
             type="button"
@@ -320,16 +354,27 @@ export function NotificationAndNetDrawer({
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span style={{ color: 'var(--color-SecondaryText)' }}>同标的防轰炸冷却秒数</span>
                 <input
-                  type="number"
-                  min={60}
-                  step={30}
-                  value={settings.phone_cooldown_secs}
-                  onChange={(e) =>
-                    void onSaveSettings({
-                      ...settings,
-                      phone_cooldown_secs: Math.max(60, Number(e.target.value) || 300),
-                    })
-                  }
+                  type="text"
+                  inputMode="numeric"
+                  aria-label="同标的防轰炸冷却秒数"
+                  value={cooldownText}
+                  onChange={(e) => setCooldownText(e.target.value)}
+                  onBlur={() => {
+                    const parsed = Number(cooldownText.trim());
+                    const nextSecs =
+                      Number.isFinite(parsed) && cooldownText.trim() !== ''
+                        ? Math.max(60, Math.round(parsed))
+                        : 300;
+                    setCooldownText(String(nextSecs));
+                    if (nextSecs !== settings.phone_cooldown_secs) {
+                      void applySettingsSafely({ ...settings, phone_cooldown_secs: nextSecs });
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.currentTarget.blur();
+                    }
+                  }}
                   className="num"
                   style={{
                     width: 96,
@@ -743,6 +788,170 @@ export function NotificationAndNetDrawer({
                 >
                   清除个人 API 密钥
                 </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'update' && (
+          <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div
+              className="num"
+              style={{
+                background: 'var(--color-CardBg)',
+                border: '1px solid var(--color-Line)',
+                borderRadius: 10,
+                padding: 16,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 12,
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <div style={{ fontWeight: 700, fontSize: 14 }}>应用内安全签名在线更新</div>
+                <span
+                  style={{
+                    background: 'rgba(46, 189, 133, 0.14)',
+                    color: 'var(--color-Buy)',
+                    padding: '2px 8px',
+                    borderRadius: 4,
+                    fontSize: 11,
+                    fontWeight: 600,
+                  }}
+                >
+                  当前版本 v{updateInfo?.current_version ?? '0.1.0'}
+                </span>
+              </div>
+
+              <div
+                style={{
+                  background: 'var(--color-Input)',
+                  border: '1px solid var(--color-LineSubtle)',
+                  borderRadius: 8,
+                  padding: '10px 12px',
+                  fontSize: 12,
+                  lineHeight: 1.6,
+                  color: 'var(--color-SecondaryText)',
+                }}
+              >
+                <div style={{ color: 'var(--color-Buy)', fontWeight: 600, marginBottom: 2 }}>
+                  升级仅替换程序本体，本地配置与数据库完整保留
+                </div>
+                所有语音电话/飞书密钥（DPAPI 加密）、VIP 跟单列表、异动阈值与点位闹钟均独立存于本机应用数据目录，在线升级或覆盖安装都不会丢失。
+              </div>
+
+              {updateInfo?.update_available && updateInfo.latest_version ? (
+                <div
+                  style={{
+                    background: 'var(--color-Input)',
+                    border: '1px solid var(--color-PrimaryYellow)',
+                    borderRadius: 8,
+                    padding: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ fontWeight: 700, color: 'var(--color-PrimaryYellow)', fontSize: 13 }}>
+                    发现新版本 v{updateInfo.latest_version}
+                  </div>
+                  {updateInfo.release_notes && (
+                    <div
+                      style={{
+                        color: 'var(--color-SecondaryText)',
+                        fontSize: 12,
+                        whiteSpace: 'pre-wrap',
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      {updateInfo.release_notes}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div style={{ color: 'var(--color-TertiaryText)', fontSize: 12, lineHeight: 1.5 }}>
+                  {updateInfo && !updateInfo.supported
+                    ? '当前运行在浏览器预览或移动端环境，支持直接从 GitHub Releases 下载安装包/APK 覆盖升级，本地配置同样完整保留。'
+                    : checkingUpdate
+                      ? '正在校验 GitHub Releases 最新签名清单...'
+                      : '当前已是最新版本（支持开机自动检查与上方“检查更新”手动触发，会复用你配置的自定义代理）。'}
+                </div>
+              )}
+
+              {installingUpdate && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                    <span style={{ color: 'var(--color-SecondaryText)' }}>正在下载并校验更新包签名...</span>
+                    <span style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
+                      {updateProgress?.percent != null ? `${updateProgress.percent}%` : '准备中'}
+                      {updateProgress?.total_bytes
+                        ? ` · ${formatBytesMb(updateProgress.downloaded_bytes)} / ${formatBytesMb(updateProgress.total_bytes)}`
+                        : ''}
+                    </span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={updateProgress?.percent ?? 0}
+                    style={{
+                      height: 8,
+                      borderRadius: 4,
+                      background: 'var(--color-Input)',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${updateProgress?.percent ?? 12}%`,
+                        height: '100%',
+                        background: 'var(--color-BtnBg)',
+                        transition: 'width 150ms linear',
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {updateError && (
+                <div
+                  style={{
+                    background: 'rgba(246, 70, 93, 0.12)',
+                    border: '1px solid var(--color-Sell)',
+                    borderRadius: 8,
+                    padding: '8px 12px',
+                    color: 'var(--color-Sell)',
+                    fontSize: 12,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  <div>{updateError}</div>
+                  <div style={{ color: 'var(--color-TertiaryText)', marginTop: 4 }}>
+                    兜底方案：若网络无法直连 GitHub，可在“免梯网络”配置自定义代理后重试，或直接前往 GitHub Releases 页面下载安装包覆盖安装。
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  disabled={checkingUpdate || installingUpdate}
+                  onClick={() => void onCheckUpdate?.()}
+                >
+                  {checkingUpdate ? '检查中...' : '检查更新'}
+                </button>
+                {updateInfo?.update_available && (
+                  <button
+                    type="button"
+                    className="bn-btn-yellow"
+                    style={{ flex: 1, minWidth: 160 }}
+                    disabled={installingUpdate}
+                    onClick={() => void onInstallUpdate?.()}
+                  >
+                    {installingUpdate ? '正在下载并安装...' : '立即在线更新并重启'}
+                  </button>
+                )}
               </div>
             </div>
           </div>

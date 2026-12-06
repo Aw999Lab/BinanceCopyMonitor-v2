@@ -541,6 +541,17 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       ],
       computed_at_ms: 1796539101000,
     }),
+    checkAppUpdate: vi.fn().mockResolvedValue({
+      supported: true,
+      update_available: false,
+      current_version: '0.4.5',
+      latest_version: null,
+      release_notes: null,
+      published_at: null,
+      release_url: 'https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest',
+    }),
+    installAppUpdate: vi.fn().mockResolvedValue(false),
+    onAppUpdateProgress: vi.fn().mockResolvedValue(() => {}),
     ...overrides,
   };
 }
@@ -1344,5 +1355,90 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     } finally {
       window.matchMedia = origMatchMedia;
     }
+  });
+
+  it('allows direct clearing and multi-digit/decimal typing in AnomalyRadar and drawer numeric inputs', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    await user.click(screen.getByRole('button', { name: '数据与异动' }));
+    await user.click(await screen.findByRole('button', { name: /电话预警与异动阈值/ }));
+
+    const rapidMove1mInput = screen.getByLabelText('1m 急涨急跌幅度 (%)');
+    await user.clear(rapidMove1mInput);
+    expect(rapidMove1mInput).toHaveValue('');
+    await user.type(rapidMove1mInput, '0.8');
+
+    const whaleInput = screen.getByLabelText('主力大单成交额门槛 (USDT)');
+    await user.clear(whaleInput);
+    expect(whaleInput).toHaveValue('');
+    await user.type(whaleInput, '250000');
+
+    await user.click(screen.getByRole('button', { name: '保存短线精灵阈值配置' }));
+    await waitFor(() => {
+      expect(bridge.saveAnomalyRuleConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          rapid_move_1m_pct: 0.8,
+          whale_trade_usdt: 250000,
+        }),
+      );
+    });
+
+    await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
+    const cooldownInput = screen.getByLabelText('同标的防轰炸冷却秒数');
+    await user.clear(cooldownInput);
+    expect(cooldownInput).toHaveValue('');
+    await user.type(cooldownInput, '180');
+    await user.tab();
+
+    await waitFor(() => {
+      expect(bridge.saveSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          phone_cooldown_secs: 180,
+        }),
+      );
+    });
+  });
+
+  it('shows update badge when newer version exists, preserves config note, and installs with progress', async () => {
+    const user = userEvent.setup();
+    let progressCb: ((p: { downloaded_bytes: number; total_bytes: number | null; percent: number | null }) => void) | null = null;
+    const bridge = createMockBridge({
+      checkAppUpdate: vi.fn().mockResolvedValue({
+        supported: true,
+        update_available: true,
+        current_version: '0.4.5',
+        latest_version: '0.4.6',
+        release_notes: '新增合约流动性深度叠图',
+        published_at: '2026-12-06T17:00:00Z',
+        release_url: 'https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/tag/v0.4.6',
+      }),
+      onAppUpdateProgress: vi.fn().mockImplementation(async (cb) => {
+        progressCb = cb;
+        return () => {};
+      }),
+      installAppUpdate: vi.fn().mockImplementation(() => new Promise(() => {})),
+    });
+
+    render(<App bridge={bridge} />);
+
+    const updateBadge = await screen.findByRole('button', { name: '更新 v0.4.6' });
+    await user.click(updateBadge);
+
+    expect(await screen.findByText('升级仅替换程序本体，本地配置与数据库完整保留')).toBeInTheDocument();
+    expect(screen.getByText('发现新版本 v0.4.6')).toBeInTheDocument();
+    expect(screen.getByText('新增合约流动性深度叠图')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '立即在线更新并重启' }));
+    expect(bridge.installAppUpdate).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      progressCb?.({ downloaded_bytes: 5_242_880, total_bytes: 10_485_760, percent: 50 });
+    });
+
+    const bar = await screen.findByRole('progressbar');
+    expect(bar).toHaveAttribute('aria-valuenow', '50');
+    expect(screen.getByText(/50% · 5\.0 MB \/ 10\.0 MB/)).toBeInTheDocument();
   });
 });

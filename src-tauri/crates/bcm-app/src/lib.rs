@@ -97,13 +97,15 @@ fn setup_desktop_alert_overlay(app: &tauri::App) {
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.unminimize();
-            let _ = win.show();
-            let _ = win.set_focus();
-        }
-    }));
+    let builder = builder
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_updater::Builder::new().build());
 
     let app = builder
         .on_window_event(|window, event| {
@@ -271,6 +273,8 @@ pub fn run() {
             commands::list_cached_square_posts,
             commands::get_personal_account_snapshot,
             commands::compare_personal_with_trader,
+            commands::check_app_update,
+            commands::install_app_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Binance Copy Monitor Tauri application");

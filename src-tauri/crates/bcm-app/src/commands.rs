@@ -107,6 +107,31 @@ pub struct FuturesKlineUpdate {
     pub bar: KlineBar,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AppUpdateInfo {
+    pub supported: bool,
+    pub update_available: bool,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub release_notes: Option<String>,
+    pub published_at: Option<String>,
+    pub release_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AppUpdateProgress {
+    #[ts(type = "number")]
+    pub downloaded_bytes: u64,
+    #[ts(type = "number | null")]
+    pub total_bytes: Option<u64>,
+    pub percent: Option<u8>,
+}
+
+const GITHUB_RELEASES_LATEST_URL: &str =
+    "https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest";
+
 pub struct AppCoreState {
     pub storage: Arc<Storage>,
     pub endpoint_pool: RwLock<Arc<EndpointPool>>,
@@ -1326,6 +1351,154 @@ pub async fn compare_personal_with_trader(
         copy_ratio,
         now_ms,
     ))
+}
+
+#[cfg(desktop)]
+fn build_desktop_updater(
+    app: &AppHandle,
+    state: &AppCoreState,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let proxy_mode = state
+        .get_settings_sync()
+        .map(|s| s.proxy_mode)
+        .unwrap_or_default();
+    let mut builder = app.updater_builder();
+    if let ProxyMode::CustomProxy { url } = proxy_mode {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            let parsed = tauri::Url::parse(trimmed)
+                .map_err(|e| format!("在线更新代理地址无效 ({trimmed}): {e}"))?;
+            builder = builder.proxy(parsed);
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| format!("初始化在线更新器失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn check_app_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<AppUpdateInfo, String> {
+    let current_version = app.package_info().version.to_string();
+    #[cfg(not(desktop))]
+    {
+        let _ = state;
+        return Ok(AppUpdateInfo {
+            supported: false,
+            update_available: false,
+            current_version,
+            latest_version: None,
+            release_notes: None,
+            published_at: None,
+            release_url: GITHUB_RELEASES_LATEST_URL.to_string(),
+        });
+    }
+
+    #[cfg(desktop)]
+    {
+        let updater = build_desktop_updater(&app, &state)?;
+        let update = updater
+            .check()
+            .await
+            .map_err(|e| format!("检查版本更新失败: {e}"))?;
+        if let Some(u) = update {
+            let release_url = format!(
+                "https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/tag/v{}",
+                u.version.trim_start_matches('v')
+            );
+            Ok(AppUpdateInfo {
+                supported: true,
+                update_available: true,
+                current_version,
+                latest_version: Some(u.version),
+                release_notes: u.body,
+                published_at: u.date.map(|d| d.to_string()),
+                release_url,
+            })
+        } else {
+            Ok(AppUpdateInfo {
+                supported: true,
+                update_available: false,
+                current_version,
+                latest_version: None,
+                release_notes: None,
+                published_at: None,
+                release_url: GITHUB_RELEASES_LATEST_URL.to_string(),
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn install_app_update(
+    app: AppHandle,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<bool, String> {
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, state);
+        return Err("移动端请前往 GitHub Releases 下载最新 APK 覆盖安装（本地配置将完整保留）".into());
+    }
+
+    #[cfg(desktop)]
+    {
+        let updater = build_desktop_updater(&app, &state)?;
+        let Some(update) = updater
+            .check()
+            .await
+            .map_err(|e| format!("检查版本更新失败: {e}"))?
+        else {
+            return Ok(false);
+        };
+
+        let app_for_progress = app.clone();
+        let downloaded = Arc::new(AtomicU64::new(0));
+        let last_emitted_pct = Arc::new(AtomicI64::new(-1));
+        let shutdown = state.shutdown.clone();
+
+        update
+            .download_and_install(
+                move |chunk_len, content_len| {
+                    let done = downloaded.fetch_add(chunk_len as u64, Ordering::Relaxed)
+                        + chunk_len as u64;
+                    let pct = content_len
+                        .filter(|&total| total > 0)
+                        .map(|total| ((done.saturating_mul(100)) / total).min(100) as u8);
+                    let pct_i64 = pct.map(i64::from).unwrap_or(-2);
+                    let prev = last_emitted_pct.load(Ordering::Relaxed);
+                    if prev != pct_i64 || pct_i64 < 0 {
+                        last_emitted_pct.store(pct_i64, Ordering::Relaxed);
+                        let _ = app_for_progress.emit(
+                            "app-update-progress",
+                            AppUpdateProgress {
+                                downloaded_bytes: done,
+                                total_bytes: content_len,
+                                percent: pct,
+                            },
+                        );
+                    }
+                },
+                move || {
+                    shutdown.cancel();
+                },
+            )
+            .await
+            .map_err(|e| format!("下载并安装更新失败: {e}"))?;
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            app.restart()
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            Ok(true)
+        }
+    }
 }
 
 #[cfg(test)]

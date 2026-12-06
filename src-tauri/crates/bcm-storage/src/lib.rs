@@ -1177,4 +1177,73 @@ mod tests {
             .expect("no resurrect"));
         assert!(!secret_storage_backend_name().is_empty());
     }
+
+    #[test]
+    fn test_reopen_existing_db_preserves_settings_secrets_traders_and_rules_across_upgrades() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join(".bcm_v2.master.key");
+        let db_path = dir.path().join("bcm_v2.sqlite3");
+
+        {
+            let cipher =
+                Arc::new(LocalKeyAeadCipher::from_or_create_key_file(&key_path).expect("key1"));
+            let store = Storage::open(&db_path, cipher).expect("open initial store");
+            let settings = AppSettings {
+                voice_phone_enabled: true,
+                phone_cooldown_secs: 420,
+                feishu_enabled: true,
+                ..AppSettings::default()
+            };
+            store.save_settings(&settings).expect("save settings");
+            store
+                .set_secret("pushplus_token", "pp_upgrade_survive_8888")
+                .expect("save secret");
+            store
+                .upsert_watched_trader(&WatchedTraderRecord {
+                    portfolio_id: "trader-upgrade-1".into(),
+                    nickname: "SteadyAlpha".into(),
+                    avatar_url: None,
+                    tier: WatchTier::VipSubSecond,
+                    alerts_enabled: true,
+                    phone_call_enabled: true,
+                    added_at_ms: 123_456,
+                })
+                .expect("save watched trader");
+            store
+                .upsert_price_alert_rule(&PriceAlertRule {
+                    id: "rule-upgrade-1".into(),
+                    symbol: "BTCUSDT".into(),
+                    condition: bcm_anomaly::PriceCondition::CrossAbove,
+                    target_price: 120_000.0,
+                    note: "突破均线提醒".into(),
+                    one_shot: false,
+                    phone_call_enabled: true,
+                    enabled: true,
+                    triggered_at_ms: None,
+                    created_at_ms: 123_456,
+                })
+                .expect("save price alert rule");
+        }
+
+        // Simulate app restart after an in-app online update opening the same %APPDATA% DB
+        let cipher_reopened =
+            Arc::new(LocalKeyAeadCipher::from_or_create_key_file(&key_path).expect("key2"));
+        let reopened = Storage::open(&db_path, cipher_reopened).expect("reopen upgraded store");
+        let loaded_settings = reopened.load_settings().expect("load settings");
+        assert!(loaded_settings.voice_phone_enabled);
+        assert_eq!(loaded_settings.phone_cooldown_secs, 420);
+        assert!(loaded_settings.feishu_enabled);
+        assert_eq!(
+            reopened.get_secret("pushplus_token").expect("load secret"),
+            Some("pp_upgrade_survive_8888".to_string())
+        );
+        let traders = reopened.list_watched_traders().expect("list traders");
+        assert_eq!(traders.len(), 1);
+        assert_eq!(traders[0].portfolio_id, "trader-upgrade-1");
+        assert_eq!(traders[0].tier, WatchTier::VipSubSecond);
+        let rules = reopened.list_price_alert_rules().expect("list rules");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, "rule-upgrade-1");
+        assert_eq!(rules[0].target_price, 120_000.0);
+    }
 }
