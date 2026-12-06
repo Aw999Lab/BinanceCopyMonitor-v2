@@ -128,12 +128,22 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   );
 
   useEffect(() => {
+    if (isOverlayWindow || typeof document === 'undefined') return;
+    document.body.setAttribute('data-section', section);
+  }, [isOverlayWindow, section]);
+
+  useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mql = window.matchMedia('(max-width: 767px)');
     const onChange = (ev: MediaQueryListEvent) => setIsMobile(ev.matches);
     mql.addEventListener?.('change', onChange);
     return () => mql.removeEventListener?.('change', onChange);
   }, []);
+
+  useEffect(() => {
+    if (isOverlayWindow || typeof document === 'undefined') return;
+    document.body.setAttribute('data-section', section);
+  }, [isOverlayWindow, section]);
 
   useEffect(() => {
     let mounted = true;
@@ -486,49 +496,51 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         </div>
       </header>
 
-      <div className="ticker-tape num">
-        {TAPE_SYMBOLS.map((sym) => {
-          const item = tickMap[sym];
-          if (!item) {
+      {section === 'futures' && (
+        <div className="ticker-tape num">
+          {TAPE_SYMBOLS.map((sym) => {
+            const item = tickMap[sym];
+            if (!item) {
+              return (
+                <button
+                  key={sym}
+                  type="button"
+                  className={`ticker-tape-btn ${activeSymbol === sym ? 'active' : ''}`}
+                  style={{ color: 'var(--color-TertiaryText)' }}
+                  onClick={() => {
+                    setActiveSymbol(sym);
+                    setSection('futures');
+                  }}
+                >
+                  {sym} --
+                </button>
+              );
+            }
+            const pct = calcChangePct(item);
+            const up = pct >= 0;
             return (
               <button
                 key={sym}
                 type="button"
                 className={`ticker-tape-btn ${activeSymbol === sym ? 'active' : ''}`}
-                style={{ color: 'var(--color-TertiaryText)' }}
                 onClick={() => {
                   setActiveSymbol(sym);
                   setSection('futures');
                 }}
               >
-                {sym} --
+                <b style={{ color: 'var(--color-SecondaryText)', marginRight: 4 }}>{sym}</b>
+                <span style={{ color: up ? 'var(--color-Buy)' : 'var(--color-Sell)', marginRight: 4 }}>
+                  {formatPrice(item.last_price)}
+                </span>
+                <span style={{ color: up ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                  {up ? '+' : ''}
+                  {pct.toFixed(2)}%
+                </span>
               </button>
             );
-          }
-          const pct = calcChangePct(item);
-          const up = pct >= 0;
-          return (
-            <button
-              key={sym}
-              type="button"
-              className={`ticker-tape-btn ${activeSymbol === sym ? 'active' : ''}`}
-              onClick={() => {
-                setActiveSymbol(sym);
-                setSection('futures');
-              }}
-            >
-              <b style={{ color: 'var(--color-SecondaryText)', marginRight: 4 }}>{sym}</b>
-              <span style={{ color: up ? 'var(--color-Buy)' : 'var(--color-Sell)', marginRight: 4 }}>
-                {formatPrice(item.last_price)}
-              </span>
-              <span style={{ color: up ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                {up ? '+' : ''}
-                {pct.toFixed(2)}%
-              </span>
-            </button>
-          );
-        })}
-      </div>
+          })}
+        </div>
+      )}
 
       {section === 'futures' && (
         <FuturesWorkspaceView
@@ -614,32 +626,34 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       )}
 
       {!isMobile ? (
-        <footer className="bn-footer num">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-            {allEndpointsUnhealthy ? (
-              <span style={{ color: 'var(--color-Sell)' }}>● 网络连接异常 (点击右上角诊断节点)</span>
-            ) : (
-              <span style={{ color: 'var(--color-Buy)' }}>
-                ● 系统连接稳定
-                {bestHealthyEndpoint && bestHealthyEndpoint.latency_ms !== null
-                  ? ` (${bestHealthyEndpoint.via_proxy ? '代理连通' : '免梯直连'} ${bestHealthyEndpoint.latency_ms}ms)`
-                  : ''}
+        section === 'futures' && (
+          <footer className="bn-footer num">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+              {allEndpointsUnhealthy ? (
+                <span style={{ color: 'var(--color-Sell)' }}>● 网络连接异常 (点击右上角诊断节点)</span>
+              ) : (
+                <span style={{ color: 'var(--color-Buy)' }}>
+                  ● 系统连接稳定
+                  {bestHealthyEndpoint && bestHealthyEndpoint.latency_ms !== null
+                    ? ` (${bestHealthyEndpoint.via_proxy ? '代理连通' : '免梯直连'} ${bestHealthyEndpoint.latency_ms}ms)`
+                    : ''}
+                </span>
+              )}
+              <span>
+                BTCUSDT{' '}
+                <span style={{ color: btcTick ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
+                  {btcTick ? formatPrice(btcTick.last_price) : '--'}
+                </span>
               </span>
-            )}
-            <span>
-              BTCUSDT{' '}
-              <span style={{ color: btcTick ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
-                {btcTick ? formatPrice(btcTick.last_price) : '--'}
+            </div>
+            <div style={{ display: 'flex', gap: 16 }}>
+              <span>
+                语音电话直呼: {settings.voice_phone_enabled ? '已开启' : '待启用'}
               </span>
-            </span>
-          </div>
-          <div style={{ display: 'flex', gap: 16 }}>
-            <span>
-              语音电话直呼: {settings.voice_phone_enabled ? '已开启' : '待启用'}
-            </span>
-            <span>冷却锁: {settings.phone_cooldown_secs}s</span>
-          </div>
-        </footer>
+              <span>冷却锁: {settings.phone_cooldown_secs}s</span>
+            </div>
+          </footer>
+        )
       ) : (
         <nav className="m-tabbar" aria-label="手机端底部导航">
           <button
