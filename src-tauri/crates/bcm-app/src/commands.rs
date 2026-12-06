@@ -14,7 +14,7 @@ use bcm_binance::{
 use bcm_core::{
     compare_personal_vs_trader, redact_secret, AlertCategory, AlertEvent, AlertSeverity,
     AppSettings, EndpointHealth, KlineBar, PersonalAccountSnapshot, PositionComparisonReport,
-    ProxyMode, SymbolTradeSpec, TickerTick, TraderComparisonInput,
+    ProxyMode, PublicTradeTick, SymbolTradeSpec, TickerTick, TraderComparisonInput,
 };
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
 use bcm_storage::{
@@ -24,9 +24,9 @@ use bcm_storage::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 #[cfg(desktop)]
 use tauri::PhysicalPosition;
@@ -122,6 +122,7 @@ pub struct AppCoreState {
     pub futures_ws_cancel: Mutex<Option<CancellationToken>>,
     pub futures_app_handle: Mutex<Option<AppHandle>>,
     pub active_futures_sub: Mutex<(String, String)>,
+    pub last_ws_mini_ticker_ms: Arc<AtomicI64>,
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
     pub overlay_gen: Arc<OverlayGeneration>,
     pub shutdown: CancellationToken,
@@ -185,6 +186,7 @@ impl AppCoreState {
             futures_ws_cancel: Mutex::new(None),
             futures_app_handle: Mutex::new(None),
             active_futures_sub: Mutex::new(("BTCUSDT".to_string(), "15m".to_string())),
+            last_ws_mini_ticker_ms: Arc::new(AtomicI64::new(0)),
             ws_worker_cancel: Mutex::new(None),
             overlay_gen: Arc::new(OverlayGeneration::default()),
             shutdown: CancellationToken::new(),
@@ -308,7 +310,9 @@ impl AppCoreState {
             child_cancel.clone(),
         ));
 
+        let ticker_tx = self.ticker_tx.clone();
         tauri::async_runtime::spawn(async move {
+            let mut last_tick_forward = Instant::now() - Duration::from_secs(1);
             loop {
                 tokio::select! {
                     _ = child_cancel.cancelled() => break,
@@ -318,6 +322,25 @@ impl AppCoreState {
                         };
                         match ev {
                             FuturesWsEvent::Kline { symbol, interval, bar } => {
+                                let now_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(0);
+                                if last_tick_forward.elapsed() >= Duration::from_millis(200)
+                                    && bar.close.is_finite()
+                                    && bar.close > 0.0
+                                {
+                                    last_tick_forward = Instant::now();
+                                    let _ = ticker_tx.send(vec![TickerTick {
+                                        symbol: symbol.clone(),
+                                        last_price: bar.close,
+                                        open_price: 0.0,
+                                        high_price: bar.close,
+                                        low_price: bar.close,
+                                        quote_volume: 0.0,
+                                        event_time_ms: now_ms,
+                                    }]);
+                                }
                                 let _ = app.emit(
                                     "futures-kline-update",
                                     FuturesKlineUpdate { symbol, interval, bar },
@@ -327,7 +350,17 @@ impl AppCoreState {
                                 let _ = app.emit("futures-depth-update", ob);
                             }
                             FuturesWsEvent::Trade(tr) => {
-                                let _ = app.emit("futures-trade-tick", tr);
+                                let now_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(tr.timestamp_ms);
+                                if last_tick_forward.elapsed() >= Duration::from_millis(200) {
+                                    if let Some(tick) = trade_tick_to_ticker_update(&tr, now_ms) {
+                                        last_tick_forward = Instant::now();
+                                        let _ = ticker_tx.send(vec![tick]);
+                                    }
+                                }
+                                let _ = app.emit("futures-trade-tick", &tr);
                             }
                         }
                     }
@@ -362,12 +395,36 @@ impl AppCoreState {
             .iter()
             .map(|u| (*u).to_string())
             .collect();
+        let (ws_only_tx, mut ws_only_rx) = broadcast::channel::<Vec<TickerTick>>(32);
         std::mem::drop(spawn_mini_ticker_stream_with_proxy(
             ws_urls,
             proxy_mode.clone(),
-            self.ticker_tx.clone(),
+            ws_only_tx,
             child_cancel.clone(),
         ));
+        let ticker_tx_fwd = self.ticker_tx.clone();
+        let last_ws_ms = self.last_ws_mini_ticker_ms.clone();
+        let fwd_cancel = child_cancel.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = fwd_cancel.cancelled() => break,
+                    res = ws_only_rx.recv() => match res {
+                        Ok(batch) if !batch.is_empty() => {
+                            let now_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
+                            last_ws_ms.store(now_ms, Ordering::Relaxed);
+                            let _ = ticker_tx_fwd.send(batch);
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        });
 
         let anomaly_urls: Vec<String> = DEFAULT_ANOMALY_WS_URLS
             .iter()
@@ -704,6 +761,85 @@ pub async fn list_alerts(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<StoredAlertRecord>, String> {
     state.list_alerts_sync(limit)
+}
+
+pub fn trade_tick_to_ticker_update(tr: &PublicTradeTick, now_ms: i64) -> Option<TickerTick> {
+    if !tr.price.is_finite() || tr.price <= 0.0 || tr.symbol.trim().is_empty() {
+        return None;
+    }
+    let ts = if tr.timestamp_ms > 0 {
+        tr.timestamp_ms.max(now_ms)
+    } else {
+        now_ms
+    };
+    Some(TickerTick {
+        symbol: tr.symbol.trim().to_ascii_uppercase(),
+        last_price: tr.price,
+        open_price: 0.0,
+        high_price: tr.price,
+        low_price: tr.price,
+        quote_volume: 0.0,
+        event_time_ms: ts,
+    })
+}
+
+pub fn merge_ticker_into_map(map: &mut HashMap<String, TickerTick>, tick: TickerTick) {
+    if !tick.last_price.is_finite() || tick.last_price <= 0.0 || tick.symbol.trim().is_empty() {
+        return;
+    }
+    let sym = tick.symbol.trim().to_ascii_uppercase();
+    match map.get_mut(&sym) {
+        Some(existing) => {
+            if tick.event_time_ms > 0
+                && existing.event_time_ms > tick.event_time_ms
+                && existing.last_price > 0.0
+            {
+                // Older REST snapshot arrived after a newer WS trade tick: backfill 24h metadata only.
+                if existing.open_price <= 0.0 && tick.open_price > 0.0 {
+                    existing.open_price = tick.open_price;
+                    existing.quote_volume = tick.quote_volume;
+                    existing.high_price = tick.high_price.max(existing.last_price);
+                    existing.low_price = if tick.low_price > 0.0 {
+                        tick.low_price.min(existing.last_price)
+                    } else {
+                        existing.last_price
+                    };
+                }
+                return;
+            }
+            if tick.open_price <= 0.0 {
+                // Trade-derived update: keep 24h open/volume while rolling live price & 24h bounds.
+                existing.last_price = tick.last_price;
+                existing.high_price = if existing.high_price > 0.0 {
+                    existing.high_price.max(tick.last_price)
+                } else {
+                    tick.last_price
+                };
+                existing.low_price = if existing.low_price > 0.0 {
+                    existing.low_price.min(tick.last_price)
+                } else {
+                    tick.last_price
+                };
+                if tick.event_time_ms > existing.event_time_ms {
+                    existing.event_time_ms = tick.event_time_ms;
+                }
+            } else {
+                *existing = TickerTick {
+                    symbol: sym,
+                    ..tick
+                };
+            }
+        }
+        None => {
+            map.insert(
+                sym.clone(),
+                TickerTick {
+                    symbol: sym,
+                    ..tick
+                },
+            );
+        }
+    }
 }
 
 #[tauri::command]
@@ -1406,5 +1542,54 @@ mod tests {
         state.shutdown.cancel();
         drop(state);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_merge_ticker_preserves_24hr_stats_on_trade_tick_and_ignores_stale_rest() {
+        let mut map = HashMap::new();
+        // 1) Initial 24hr REST snapshot populates open/high/low/quote_volume
+        merge_ticker_into_map(
+            &mut map,
+            TickerTick {
+                symbol: "BTCUSDT".into(),
+                last_price: 44800.0,
+                open_price: 44000.0,
+                high_price: 45100.0,
+                low_price: 43500.0,
+                quote_volume: 1_500_000_000.0,
+                event_time_ms: 1_796_554_000_000,
+            },
+        );
+        // 2) Live trade tick arrives later and updates last_price while preserving 24h open_price
+        let trade = PublicTradeTick {
+            id: 42,
+            symbol: "BTCUSDT".into(),
+            price: 45200.0,
+            qty: 0.5,
+            is_buyer_maker: false,
+            timestamp_ms: 1_796_554_005_000,
+        };
+        let tick_upd = trade_tick_to_ticker_update(&trade, 1_796_554_005_000).expect("trade tick");
+        merge_ticker_into_map(&mut map, tick_upd);
+        let after_trade = map.get("BTCUSDT").expect("btc");
+        assert!((after_trade.last_price - 45200.0).abs() < 1e-6);
+        assert!((after_trade.open_price - 44000.0).abs() < 1e-6);
+        assert!((after_trade.high_price - 45200.0).abs() < 1e-6);
+        assert!((after_trade.quote_volume - 1_500_000_000.0).abs() < 1e-6);
+
+        // 3) Stale REST snapshot (older event_time_ms) must NOT overwrite newer trade last_price
+        merge_ticker_into_map(
+            &mut map,
+            TickerTick {
+                symbol: "BTCUSDT".into(),
+                last_price: 44750.0,
+                open_price: 44000.0,
+                high_price: 45100.0,
+                low_price: 43500.0,
+                quote_volume: 1_500_000_000.0,
+                event_time_ms: 1_796_554_001_000,
+            },
+        );
+        assert!((map.get("BTCUSDT").unwrap().last_price - 45200.0).abs() < 1e-6);
     }
 }
