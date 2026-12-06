@@ -48,6 +48,13 @@ Read this file before changing code. Format each entry as **Rule → Why → Evi
 - **Evidence**: Issue `#15` 同时存在 `.worktrees/fix-launch-reactor`（`fix/launch-no-reactor`）与 `.worktrees/issue-15`（`fix/issue-15`）两个并发 worktree 修改 `commands.rs`。
 - **Seen**: `1×` (2026-12-06)
 
+### 6. Close-to-tray desktop apps must enforce single-instance focus, and smoke checks must detect concurrent harness interference
+
+- **Rule**: Register `tauri_plugin_single_instance` on desktop so a second launch unminimizes/shows/focuses the existing `main` window and exits cleanly (`0`), and verify `-CheckSecondInstance` via `./scripts/smoke-launch.ps1`. Any automated smoke script sharing a WebView2 profile or process name must classify concurrent dogfood/foreign runs as `BLOCKED` (exit `2`) rather than reporting false `PASS` or `FAIL`.
+- **Why**: Closing a close-to-tray window leaves the primary process holding `%LOCALAPPDATA%\com.bcm.terminal\EBWebView` and WebView2 resources; double-clicking the desktop shortcut a second time without single-instance handling hits `HRESULT(0x800700AA)` and silently exits (`101`), looking identical to "won't open". Conversely, concurrent dogfood harnesses running `-ForceRestart` kill sibling `binance-copy-monitor` processes (`ExitCode=-1`) and contaminate test runs unless explicitly blocked and retried.
+- **Evidence**: `Issue #25` caught WebView2 `0x800700AA` on second launch (`b6d5b7d`) plus concurrent `.worktrees/dogfood-harness` `-ForceRestart` (`ExitCode=-1`) interference during verification (`2026-12-06`).
+- **Seen**: `1×` (2026-12-06)
+
 ---
 
 ## Done Right (Patterns to Keep)
