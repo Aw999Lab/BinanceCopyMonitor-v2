@@ -1,0 +1,156 @@
+param(
+    [string]$Tag = "",
+    [string]$Exe = "",
+    [int]$Port = 9333,
+    [int]$SmokeSeconds = 30,
+    [switch]$SkipInstall,
+    [switch]$SkipFileIssues,
+    [switch]$ForceRestart
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$RunsRoot = Join-Path $RepoRoot "dogfood-runs"
+$RunId = Get-Date -Format "yyyyMMdd-HHmmss"
+$RunDir = Join-Path $RunsRoot $RunId
+New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
+
+$targetTag = if ($Tag) { $Tag } else { "unknown" }
+$exePath = $Exe
+
+if (-not $SkipInstall -and [string]::IsNullOrWhiteSpace($exePath)) {
+    Write-Host "==> [1/4] Checking latest GitHub Release installation..." -ForegroundColor Cyan
+    $installArgs = @("-NoProfile", "-File", (Join-Path $PSScriptRoot "install-latest.ps1"), "-Json")
+    if ($Tag) {
+        $installArgs += @("-Tag", $Tag)
+    }
+    $installOut = & pwsh @installArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "install-latest.ps1 failed: $installOut"
+    }
+    $installInfo = ($installOut | Select-Object -Last 1) | ConvertFrom-Json
+    $targetTag = [string]$installInfo.tag
+    $exePath = [string]$installInfo.exe_path
+} elseif ([string]::IsNullOrWhiteSpace($exePath)) {
+    $stateFile = Join-Path $RunsRoot "installed.json"
+    if (Test-Path $stateFile) {
+        $st = Get-Content $stateFile -Raw | ConvertFrom-Json
+        if (-not $Tag -and $st.tag) { $targetTag = [string]$st.tag }
+        if ($st.exe_path -and (Test-Path $st.exe_path)) { $exePath = [string]$st.exe_path }
+    }
+    if ([string]::IsNullOrWhiteSpace($exePath)) {
+        $fallback = Join-Path $env:LOCALAPPDATA "Binance\binance-copy-monitor.exe"
+        if (Test-Path $fallback) { $exePath = $fallback }
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($exePath) -or -not (Test-Path $exePath)) {
+    throw "Target executable not found: '$exePath'"
+}
+
+Write-Host "==> [2/4] Running launch smoke against $exePath ($targetTag)..." -ForegroundColor Cyan
+$smokeScript = Join-Path $PSScriptRoot "launch-smoke.ps1"
+$smokeArgs = @(
+    "-NoProfile", "-File", "`"$smokeScript`"",
+    "-Exe", "`"$exePath`"",
+    "-Seconds", $SmokeSeconds,
+    "-Port", $Port
+)
+if ($ForceRestart) {
+    $smokeArgs += "-ForceRestart"
+}
+
+$smokeOut = Join-Path $RunDir "smoke.stdout.log"
+$smokeErr = Join-Path $RunDir "smoke.stderr.log"
+$pwshExe = (Get-Command pwsh -ErrorAction SilentlyContinue)
+$pwshPath = if ($pwshExe) { $pwshExe.Source } else { (Get-Command powershell).Source }
+$sp = Start-Process -FilePath $pwshPath -ArgumentList $smokeArgs `
+    -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr -NoNewWindow -PassThru
+$sp.WaitForExit()
+$smokeExit = $sp.ExitCode
+$smokeOutText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -ErrorAction SilentlyContinue } else { "" }
+$smokeErrText = if (Test-Path $smokeErr) { Get-Content $smokeErr -Raw -ErrorAction SilentlyContinue } else { "" }
+$smokeOutput = ($smokeOutText + "`n" + $smokeErrText).Trim()
+
+$reportPath = Join-Path $RunDir "report.json"
+$summaryPath = Join-Path $RunDir "summary.md"
+
+if ($smokeExit -ne 0) {
+    Write-Warning "Launch smoke failed for $targetTag!"
+    $failReport = [ordered]@{
+        runId = $RunId
+        version = $targetTag
+        exePath = $exePath
+        startedAt = (Get-Date).ToUniversalTime().ToString("o")
+        finishedAt = (Get-Date).ToUniversalTime().ToString("o")
+        status = "failed"
+        launchFailure = $smokeOutput.Trim()
+        consoleErrors = @()
+        pageErrors = @()
+        scenarios = @()
+    }
+    $failReport | ConvertTo-Json -Depth 6 | Set-Content -Path $reportPath -Encoding UTF8
+    @(
+        "# Dogfood Run ``$RunId``",
+        "",
+        "- **Version**: ``$targetTag``",
+        "- **Status**: **FAILED (Launch Smoke)**",
+        "- **Exe**: ``$exePath``",
+        "",
+        "``````text",
+        $smokeOutput.Trim(),
+        "``````"
+    ) -join "`n" | Set-Content -Path $summaryPath -Encoding UTF8
+
+    if (-not $SkipFileIssues) {
+        Write-Host "==> [4/4] Filing/updating GitHub Issue for launch failure..." -ForegroundColor Yellow
+        & node (Join-Path $PSScriptRoot "file-issues.mjs") --report $reportPath
+    }
+    exit 1
+}
+
+Write-Host "==> [3/4] Running full UI scenarios over CDP (port $Port)..." -ForegroundColor Cyan
+Push-Location $RepoRoot
+try {
+    & node (Join-Path $PSScriptRoot "run-scenarios.mjs") --port $Port --out $RunDir --version $targetTag
+    $scExit = $LASTEXITCODE
+} finally {
+    Pop-Location
+}
+
+$aliveProc = Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $aliveProc -and (Test-Path $reportPath)) {
+    Write-Warning "App process binance-copy-monitor is no longer running after scenarios!"
+    $repObj = Get-Content $reportPath -Raw | ConvertFrom-Json
+    $repObj.status = "failed"
+    $aliveEntry = [PSCustomObject]@{
+        name = "app-alive-after-scenarios"
+        file = "runtime"
+        status = "failed"
+        durationMs = 0
+        error = "App process exited during/after scenarios"
+        screenshot = $null
+        consoleErrors = @()
+    }
+    $repObj.scenarios = @($repObj.scenarios) + @($aliveEntry)
+    $repObj | ConvertTo-Json -Depth 10 | Set-Content -Path $reportPath -Encoding UTF8
+    if (Test-Path $summaryPath) {
+        Add-Content -Path $summaryPath -Value "| app-alive-after-scenarios | failed | 0ms | **App process exited during/after scenarios** |" -Encoding UTF8
+    }
+    $scExit = 1
+}
+
+if (-not $SkipFileIssues -and (Test-Path $reportPath)) {
+    $rep = Get-Content $reportPath -Raw | ConvertFrom-Json
+    if ($rep.status -ne "passed") {
+        Write-Host "==> [4/4] Filing/updating GitHub Issues for failed scenarios..." -ForegroundColor Yellow
+        & node (Join-Path $PSScriptRoot "file-issues.mjs") --report $reportPath
+    } else {
+        Write-Host "==> [4/4] All scenarios passed; no issues to file." -ForegroundColor Green
+    }
+}
+
+Write-Host "==> Dogfood report: $summaryPath" -ForegroundColor Cyan
+if ($scExit -ne 0) { exit $scExit }
+exit 0

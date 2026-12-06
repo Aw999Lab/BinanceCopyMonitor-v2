@@ -1,0 +1,80 @@
+export const name = 'copy-trading';
+
+export async function run(page, ctx) {
+  await page.getByRole('button', { name: '跟单交易', exact: true }).click();
+  await page.locator('.ct-container').waitFor({ state: 'visible', timeout: 10000 });
+
+  // Ensure we're on the public lobby tab
+  await page.getByRole('button', { name: '全部公域项目' }).click();
+  await page.locator('.ct-card').first().waitFor({ state: 'visible', timeout: 15000 });
+
+  // Pick a trader that is NOT already watched by the user so we can clean up safely
+  const targetNickname = await page.evaluate(() => {
+    const cards = Array.from(document.querySelectorAll('.ct-card'));
+    for (const card of cards) {
+      if (!card.textContent?.includes('● 监控中')) {
+        const nick = card.querySelector('div[style*="font-size: 15px"]')?.textContent?.trim();
+        if (nick) return nick;
+      }
+    }
+    return null;
+  });
+
+  if (!targetNickname) {
+    throw new Error('Could not find an unwatched public trader card in Copy Trading lobby');
+  }
+
+  let addedWatch = false;
+  try {
+    await page.locator('.ct-card', { hasText: targetNickname }).first().click();
+    // Wait for LeadTraderDetailView to load
+    await page.getByText('项目表现').waitFor({ state: 'visible', timeout: 20000 });
+
+    // Use StandardSilent ("观察池") so phone_call_enabled is false (zero risk of accidental phone alert)
+    const watchBtn = page.getByRole('button', { name: '观察池', exact: true });
+    await watchBtn.waitFor({ state: 'visible', timeout: 5000 });
+    await watchBtn.click();
+    addedWatch = true;
+
+    await page.getByRole('button', { name: '取消监控', exact: true }).waitFor({ state: 'visible', timeout: 8000 });
+
+    // Verify timeline/positions tabs in detail view
+    const timelineBtn = page.locator('.ct-container button', { hasText: /操作时间线|时间线/ }).first();
+    if (await timelineBtn.isVisible().catch(() => false)) {
+      await timelineBtn.click();
+    }
+
+    await ctx.screenshot('02-copy-trading-detail');
+
+    // Return to lobby and confirm trader appears in "我的监控"
+    await page.getByRole('button', { name: '← 项目的列表' }).click();
+    await page.getByRole('button', { name: /我的监控/ }).click();
+    await page.locator('.ct-container table tbody tr', { hasText: targetNickname }).first().waitFor({
+      state: 'visible',
+      timeout: 8000,
+    });
+    await ctx.screenshot('02-copy-trading-watched');
+  } finally {
+    if (addedWatch) {
+      // Strictly clean up the temporary watched trader without touching user's existing list
+      const removeBtn = page.getByRole('button', { name: '取消监控', exact: true });
+      if (!(await removeBtn.isVisible().catch(() => false))) {
+        const watchedRowLink = page.locator('.ct-container table tbody tr', { hasText: targetNickname }).first();
+        if (await watchedRowLink.isVisible().catch(() => false)) {
+          await watchedRowLink.getByRole('button', { name: '穿透详情与时间线' }).click();
+          await removeBtn.waitFor({ state: 'visible', timeout: 10000 });
+        }
+      }
+      if (await removeBtn.isVisible().catch(() => false)) {
+        await removeBtn.click();
+        await page.getByRole('button', { name: '观察池', exact: true }).waitFor({ state: 'visible', timeout: 8000 });
+      }
+      const backBtn = page.getByRole('button', { name: '← 项目的列表' });
+      if (await backBtn.isVisible().catch(() => false)) {
+        await backBtn.click();
+      }
+    }
+  }
+
+  return { testedTrader: targetNickname, cleanedUp: true };
+}

@@ -1,0 +1,169 @@
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$Exe,
+    [int]$Seconds = 30,
+    [int]$Port = 9333,
+    [switch]$CdpBestEffort,
+    [switch]$StopAfterSmoke,
+    [switch]$ForceRestart
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$ExePath = (Resolve-Path $Exe).Path
+$ExeName = [System.IO.Path]::GetFileName($ExePath)
+
+function Test-CdpListening {
+    param([int]$CdpPort)
+    try {
+        $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$CdpPort/json/list" -TimeoutSec 2
+        return ($null -ne $resp)
+    } catch {
+        return $false
+    }
+}
+
+function Get-RecentCrashEvents {
+    param([string]$TargetExeName, [datetime]$Since)
+    $events = @()
+    try {
+        $raw = Get-WinEvent -FilterHashtable @{
+            LogName = 'Application'
+            StartTime = $Since
+        } -ErrorAction SilentlyContinue | Where-Object {
+            ($_.ProviderName -in @('Application Error', 'Windows Error Reporting', '.NET Runtime')) -and
+            ($_.Message -match [regex]::Escape($TargetExeName) -or $_.Message -match 'binance-copy-monitor')
+        } | Select-Object -First 5
+        foreach ($ev in $raw) {
+            $events += "[$($ev.TimeCreated.ToString('o'))] $($ev.ProviderName) (Id=$($ev.Id)): $($ev.Message -replace '\s+', ' ')"
+        }
+    } catch {
+        # Ignore event log permission restrictions
+    }
+    return $events
+}
+
+if (-not $ForceRestart -and -not $StopAfterSmoke) {
+    $existing = Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($existing -and (Test-CdpListening -CdpPort $Port)) {
+        Write-Host "==> Reusing running CDP-enabled instance (PID=$($existing.Id), port=$Port)..." -ForegroundColor Cyan
+        $checkOut = & node (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 10000 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host $checkOut -ForegroundColor Green
+            exit 0
+        }
+        Write-Warning "Existing instance CDP check failed: $checkOut"
+    }
+}
+
+if ($ForceRestart) {
+    Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 600
+}
+
+$logDir = Join-Path $RepoRoot "dogfood-runs\tmp"
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+$stdoutFile = Join-Path $logDir "smoke-$stamp.stdout.log"
+$stderrFile = Join-Path $logDir "smoke-$stamp.stderr.log"
+
+$prevWebViewArgs = $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+$prevWebViewData = $env:WEBVIEW2_USER_DATA_FOLDER
+$dogfoodWebViewDir = Join-Path $RepoRoot "dogfood-runs\webview2-$Port"
+New-Item -ItemType Directory -Force -Path $dogfoodWebViewDir | Out-Null
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port"
+$env:WEBVIEW2_USER_DATA_FOLDER = $dogfoodWebViewDir
+$launchStart = Get-Date
+
+$proc = $null
+try {
+    Write-Host "==> Launching $ExePath with CDP port $Port (observing ${Seconds}s)..." -ForegroundColor Cyan
+    $proc = Start-Process -FilePath $ExePath `
+        -RedirectStandardOutput $stdoutFile `
+        -RedirectStandardError $stderrFile `
+        -PassThru
+} finally {
+    if ($null -eq $prevWebViewArgs) {
+        Remove-Item Env:\WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
+    } else {
+        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $prevWebViewArgs
+    }
+    if ($null -eq $prevWebViewData) {
+        Remove-Item Env:\WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
+    } else {
+        $env:WEBVIEW2_USER_DATA_FOLDER = $prevWebViewData
+    }
+}
+
+$cdpVerified = $false
+$cdpOutput = ""
+$failedReason = $null
+
+for ($elapsed = 1; $elapsed -le $Seconds; $elapsed++) {
+    Start-Sleep -Seconds 1
+    $proc.Refresh()
+    if ($proc.HasExited) {
+        $failedReason = "Process exited prematurely at ${elapsed}s with exit code $($proc.ExitCode)"
+        break
+    }
+
+    if (Test-Path $stderrFile) {
+        $liveStderr = Get-Content $stderrFile -Raw -ErrorAction SilentlyContinue
+        if ($liveStderr -match "panicked at|there is no reactor running|fatal runtime error") {
+            $failedReason = "Detected panic in stderr while running at ${elapsed}s"
+            break
+        }
+    }
+
+    if (-not $cdpVerified -and $elapsed -ge 4 -and (Test-CdpListening -CdpPort $Port)) {
+        $checkOut = & node (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 8000 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            $cdpVerified = $true
+            $cdpOutput = ($checkOut -join "`n")
+            Write-Host "==> CDP DOM check passed at ${elapsed}s: $cdpOutput" -ForegroundColor Green
+        }
+    }
+}
+
+if (-not $failedReason -and -not $cdpVerified) {
+    if (Test-CdpListening -CdpPort $Port) {
+        $checkOut = & node (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 8000 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            $cdpVerified = $true
+            $cdpOutput = ($checkOut -join "`n")
+            Write-Host "==> CDP DOM check passed: $cdpOutput" -ForegroundColor Green
+        } else {
+            $cdpOutput = ($checkOut -join "`n")
+        }
+    }
+    if (-not $cdpVerified) {
+        if ($CdpBestEffort) {
+            Write-Warning "CDP endpoint 127.0.0.1:$Port did not respond in CdpBestEffort mode, but process PID=$($proc.Id) survived ${Seconds}s."
+        } else {
+            $failedReason = "CDP endpoint 127.0.0.1:$Port unreachable or #root empty after ${Seconds}s. Details: $cdpOutput"
+        }
+    }
+}
+
+if ($StopAfterSmoke -and $proc -and (-not $proc.HasExited)) {
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+}
+
+if ($failedReason) {
+    $stderrText = if (Test-Path $stderrFile) { (Get-Content $stderrFile -Raw -ErrorAction SilentlyContinue) } else { "" }
+    $stdoutText = if (Test-Path $stdoutFile) { (Get-Content $stdoutFile -Raw -ErrorAction SilentlyContinue) } else { "" }
+    $winEvents = Get-RecentCrashEvents -TargetExeName $ExeName -Since $launchStart.AddMinutes(-2)
+
+    Write-Error (@(
+        "LAUNCH SMOKE FAILED: $failedReason",
+        "Exe: $ExePath",
+        "Stderr: $(if ($stderrText) { $stderrText.Trim() } else { '<empty>' })",
+        "Stdout: $(if ($stdoutText) { $stdoutText.Trim() } else { '<empty>' })",
+        "Windows Event Logs: $(if ($winEvents.Count -gt 0) { $winEvents -join ' | ' } else { '<none>' })"
+    ) -join "`n")
+    exit 1
+}
+
+Write-Host "==> LAUNCH SMOKE PASSED (PID=$($proc.Id), survived=${Seconds}s, cdpVerified=$cdpVerified)" -ForegroundColor Green
+exit 0

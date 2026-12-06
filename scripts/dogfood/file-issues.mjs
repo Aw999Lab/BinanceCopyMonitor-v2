@@ -1,0 +1,213 @@
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+
+const REPO = 'Aw999Lab/BinanceCopyMonitor-v2';
+
+function parseArgs(argv) {
+  let reportPath = '';
+  let dryRun = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--report' && argv[i + 1]) reportPath = argv[i + 1];
+    if (argv[i] === '--dry-run') dryRun = true;
+  }
+  if (!reportPath) {
+    throw new Error('--report <path/to/report.json> is required');
+  }
+  return { reportPath, dryRun };
+}
+
+function gh(args) {
+  return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function normalizeError(err) {
+  const lines = String(err || 'unknown error').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const panicLine = lines.find((l) => /panicked at/i.test(l));
+  const smokeLine = lines.find((l) => /LAUNCH SMOKE FAILED:/i.test(l));
+  const picked = panicLine || smokeLine || lines[0] || 'unknown error';
+  return picked
+    .replace(/^.*LAUNCH SMOKE FAILED:\s*/i, '')
+    .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, '<ts>')
+    .replace(/\bPID=\d+\b/gi, 'PID=<n>')
+    .replace(/\b\d+ms\b/g, '<n>ms')
+    .trim()
+    .slice(0, 160);
+}
+
+function computeSignature(scenario, assertion, version) {
+  return crypto
+    .createHash('sha1')
+    .update(`${scenario}:${assertion}:${version}`)
+    .digest('hex')
+    .slice(0, 12);
+}
+
+function findMatchingIssue(sig, scenario, version) {
+  // 1. Check exact signature in open dogfood issues
+  const bySigRaw = gh([
+    'issue', 'list',
+    '--repo', REPO,
+    '--state', 'open',
+    '--label', 'dogfood',
+    '--search', `dogfood-sig:${sig}`,
+    '--json', 'number,title,comments',
+  ]);
+  const bySig = JSON.parse(bySigRaw || '[]');
+  if (bySig.length > 0) {
+    return bySig[0];
+  }
+
+  // 2. For launch-smoke failures, check existing bug (open or closed) matching the exact release version (e.g. #15 for v0.4.0)
+  if (scenario === 'launch-smoke' && version && version !== 'unknown') {
+    const bugsRaw = gh([
+      'issue', 'list',
+      '--repo', REPO,
+      '--state', 'all',
+      '--label', 'bug',
+      '--limit', '30',
+      '--json', 'number,state,title,body,comments',
+    ]);
+    const bugs = JSON.parse(bugsRaw || '[]');
+    const matched = bugs.find(
+      (it) =>
+        (it.title?.includes(version) || it.body?.includes(version)) &&
+        /打不开|启动|panic|crash|launch/i.test(`${it.title} ${it.body}`),
+    );
+    if (matched) {
+      return matched;
+    }
+  }
+
+  return null;
+}
+
+const { reportPath, dryRun } = parseArgs(process.argv.slice(2));
+const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+const version = report.version || 'unknown';
+
+const failures = [];
+if (report.launchFailure) {
+  failures.push({
+    name: 'launch-smoke',
+    error: report.launchFailure,
+    screenshot: null,
+    consoleErrors: [],
+  });
+}
+for (const sc of report.scenarios || []) {
+  if (sc.status === 'failed') {
+    failures.push({
+      name: sc.name,
+      error: sc.error || 'Scenario failed',
+      screenshot: sc.screenshot || null,
+      consoleErrors: sc.consoleErrors || [],
+    });
+  }
+}
+
+if (failures.length === 0) {
+  console.log(JSON.stringify({ ok: true, filed: 0, commented: 0 }));
+  process.exit(0);
+}
+
+const actions = [];
+
+for (const fail of failures) {
+  const norm = normalizeError(fail.error);
+  const sig = computeSignature(fail.name, norm, version);
+  const existing = findMatchingIssue(sig, fail.name, version);
+
+  const consoleSnippet = (fail.consoleErrors || [])
+    .slice(0, 8)
+    .map((c) => `- [${c.at}] ${c.text}`)
+    .join('\n');
+
+  if (existing) {
+    if (existing.state === 'CLOSED') {
+      actions.push({
+        action: 'skipped-already-fixed',
+        issueNumber: existing.number,
+        sig,
+        reason: `Issue #${existing.number} already closed for ${version}`,
+      });
+      continue;
+    }
+    const prevRecurrence = (existing.comments || []).filter((c) =>
+      String(c.body || '').includes('再次出现'),
+    ).length;
+    const count = prevRecurrence + 2;
+    const commentBody = [
+      `### 持续试用复现：再次出现 ${count}×`,
+      ``,
+      `- **Signature**: \`dogfood-sig:${sig}\``,
+      `- **Run ID**: \`${report.runId}\``,
+      `- **Version**: \`${version}\``,
+      `- **Scenario**: \`${fail.name}\``,
+      fail.screenshot ? `- **Screenshot**: \`${fail.screenshot}\`` : null,
+      ``,
+      `#### 错误摘要`,
+      '```text',
+      String(fail.error).slice(0, 2000),
+      '```',
+      consoleSnippet ? `\n#### Console Errors\n${consoleSnippet}` : null,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    if (dryRun) {
+      actions.push({ action: 'would-comment', issueNumber: existing.number, sig, count });
+    } else {
+      const commentUrl = gh([
+        'issue', 'comment', String(existing.number),
+        '--repo', REPO,
+        '--body', commentBody,
+      ]);
+      actions.push({ action: 'commented', issueNumber: existing.number, sig, count, url: commentUrl });
+    }
+  } else {
+    const shortTitleErr = norm.slice(0, 64);
+    const title = `[Dogfood] ${fail.name} 失败 (${version}): ${shortTitleErr}`;
+    const labels = fail.name === 'launch-smoke'
+      ? 'agent-found,dogfood,bug,P0'
+      : 'agent-found,dogfood,bug';
+    const body = [
+      `<!-- dogfood-sig:${sig} -->`,
+      `### 持续试用自动发现异常`,
+      ``,
+      `- **Signature**: \`dogfood-sig:${sig}\``,
+      `- **Run ID**: \`${report.runId}\``,
+      `- **Version**: \`${version}\``,
+      `- **Scenario**: \`${fail.name}\``,
+      fail.screenshot ? `- **Screenshot**: \`${fail.screenshot}\`` : null,
+      ``,
+      `#### 失败详情`,
+      '```text',
+      String(fail.error).slice(0, 2500),
+      '```',
+      consoleSnippet ? `\n#### Console Errors\n${consoleSnippet}` : null,
+      ``,
+      `#### 复现命令`,
+      '```powershell',
+      `pwsh -NoProfile -File scripts/dogfood/run.ps1 -Tag ${version} -SkipInstall -SkipFileIssues`,
+      '```',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    if (dryRun) {
+      actions.push({ action: 'would-create', title, sig, labels });
+    } else {
+      const issueUrl = gh([
+        'issue', 'create',
+        '--repo', REPO,
+        '--title', title,
+        '--label', labels,
+        '--body', body,
+      ]);
+      actions.push({ action: 'created', sig, url: issueUrl });
+    }
+  }
+}
+
+console.log(JSON.stringify({ ok: true, actions }, null, 2));

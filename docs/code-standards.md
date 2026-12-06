@@ -17,7 +17,7 @@ Every change, PR review, and release in `BinanceCopyMonitor-v2` is checked again
 
 ---
 
-## 2. Six Mandatory Acceptance Checks (Before Merge or Release)
+## 2. Seven Mandatory Acceptance Checks (Before Merge or Release)
 
 1. **Red Check (Regression Test Must Actually Fail)**
    - Write the test first (or stash the fix and run the new test). It must fail with a real behavioral `FAIL` assertion — a compile error or skipped test does not count. Restore the fix and confirm `PASS`.
@@ -31,3 +31,5 @@ Every change, PR review, and release in `BinanceCopyMonitor-v2` is checked again
    - Never push a `v*` release tag until the exact target commit on `main` has completed `.github/workflows/ci.yml` with status `success` (`gh run list --branch main`). A run cancelled by a newer push does not count.
 6. **Atomic SHA Merge & Issue Closure**
    - When merging PRs via `gh pr merge`, pass `--match-head-commit <reviewed-sha>`. After `.github/workflows/release.yml` finishes publishing the GitHub Release assets, comment on the corresponding GitHub Issue with the root cause, version tag, and direct Release download URL.
+7. **Candidate Dogfooding & Soak Gate**
+   - Before cutting any `v*` release tag, install the `npm run tauri:build` NSIS installer locally, pass a full `scripts/dogfood/run.ps1` scenario sweep, and verify the running app survives at least `30 minutes` without crashing. P0 hotfixes require at least passing launch smoke (`launch-smoke.ps1`) plus one full scenario sweep (`run.ps1`).
