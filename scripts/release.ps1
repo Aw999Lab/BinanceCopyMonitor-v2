@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^v\d+\.\d+\.\d+$')]
     [string]$Tag
@@ -31,13 +31,27 @@ try {
         throw "Refusing to cut release tag '$Tag': HEAD ($headSha) is already tagged with: $($existingTagsOnHead -join ', ')."
     }
 
-    Write-Host "==> Pre-flight check: ensure desktop release exe passed ./scripts/smoke-launch.ps1 -CheckSecondInstance (if local release binary exists)..." -ForegroundColor Cyan
+    Write-Host "==> Pre-flight check: ensure desktop release exe passed ./scripts/smoke-launch.ps1 -CheckSecondInstance (if fresh local release binary exists)..." -ForegroundColor Cyan
+    $headTime = [datetime]::Parse((git log -1 --format=%cI HEAD).Trim())
     $localCandidates = @(
         (Join-Path $RepoRoot "src-tauri\target\x86_64-pc-windows-msvc\release\binance-copy-monitor.exe"),
         (Join-Path $RepoRoot "src-tauri\target\release\binance-copy-monitor.exe")
     )
     foreach ($candidate in $localCandidates) {
         if (Test-Path -LiteralPath $candidate) {
+            if ((Get-Item -LiteralPath $candidate).LastWriteTime -lt $headTime) {
+                Write-Host "SKIP: stale local binary $candidate (older than HEAD); CI release.yml launch smoke covers the shipped artifact." -ForegroundColor Yellow
+                continue
+            }
+            if (Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue) {
+                Write-Host "User client is running; verifying fresh local binary via isolated 试用分身 sandbox smoke..." -ForegroundColor Cyan
+                $global:LASTEXITCODE = 0
+                & (Join-Path $PSScriptRoot "dogfood\launch-smoke.ps1") -Sandbox -Exe $candidate -Seconds 20 -StopAfterSmoke
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Refusing to cut release tag '$Tag': sandbox launch smoke failed (exit=$LASTEXITCODE) on $candidate."
+                }
+                break
+            }
             $smokeDeadline = (Get-Date).AddMinutes(20)
             while ($true) {
                 $global:LASTEXITCODE = 0
