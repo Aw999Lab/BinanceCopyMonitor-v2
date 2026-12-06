@@ -86,6 +86,10 @@ body {
   overflow-x: hidden;
 }
 
+body[data-section]:not([data-section='futures']) {
+  background: var(--color-BasicBg);
+}
+
 .num {
   font-variant-numeric: tabular-nums;
 }
@@ -901,7 +905,7 @@ table.bn-tbl td {
 .sq-shell {
   max-width: 1220px;
   margin: 0 auto;
-  padding: 0 12px 56px;
+  padding: 0 12px;
 }
 
 .sq-grid {
@@ -912,7 +916,7 @@ table.bn-tbl td {
   background: var(--color-BasicBg);
   border-left: 1px solid var(--color-LineSubtle);
   border-right: 1px solid var(--color-LineSubtle);
-  min-height: calc(100vh - 96px);
+  min-height: calc(100vh - 64px);
 }
 
 .sq-left {

@@ -1202,4 +1202,37 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     expect((await screen.findAllByText('96,555.5')).length).toBeGreaterThan(0);
   });
+
+  it('hides global ticker-tape and futures footer and sets body data-section on non-futures tabs (#42)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    await waitFor(() => {
+      expect(document.body.getAttribute('data-section')).toBe('futures');
+    });
+    expect(document.querySelector('.ticker-tape')).toBeInTheDocument();
+    expect(document.querySelector('.bn-footer')).toBeInTheDocument();
+
+    for (const [label, expectedSection] of [
+      ['跟单交易', 'copy'],
+      ['广场', 'square'],
+      ['数据与异动', 'data'],
+      ['学院', 'academy'],
+    ] as const) {
+      await user.click(screen.getByRole('button', { name: label }));
+      await waitFor(() => {
+        expect(document.body.getAttribute('data-section')).toBe(expectedSection);
+      });
+      expect(document.querySelector('.ticker-tape')).not.toBeInTheDocument();
+      expect(document.querySelector('.bn-footer')).not.toBeInTheDocument();
+    }
+
+    await user.click(screen.getByRole('button', { name: '合约' }));
+    await waitFor(() => {
+      expect(document.body.getAttribute('data-section')).toBe('futures');
+    });
+    expect(document.querySelector('.ticker-tape')).toBeInTheDocument();
+    expect(document.querySelector('.bn-footer')).toBeInTheDocument();
+  });
 });
