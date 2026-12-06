@@ -25,7 +25,7 @@ if ($activeWv) {
 }
 
 $activeHarness = Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match "dogfood\\(launch-smoke|run)\.ps1" }
+    Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match "dogfood[\\/](launch-smoke|run|ensure-sandbox)\.ps1" }
 if ($activeHarness) {
     Write-Host ("BLOCKED: Active dogfood harness script detected (PID={0}). Wait for quiet window and retry." -f ($activeHarness.ProcessId -join ",")) -ForegroundColor Yellow
     exit 2
@@ -45,7 +45,7 @@ $proc2 = $null
 function Test-Interference {
     param([datetime]$Since, [int[]]$OwnedIds)
     $harness = Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match "dogfood\\(launch-smoke|run)\.ps1" }
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match "dogfood[\\/](launch-smoke|run|ensure-sandbox)\.ps1" }
     if ($harness) { return $true }
 
     $foreignApp = Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue |

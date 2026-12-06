@@ -16,50 +16,52 @@ function parseArgs(argv) {
   return args;
 }
 
-const args = parseArgs(process.argv.slice(2));
-const scenariosDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'scenarios');
-const screenshotsDir = path.join(args.outDir, 'screenshots');
-fs.mkdirSync(screenshotsDir, { recursive: true });
+export function isBrowserConnectionLost(err, browser) {
+  if (browser && typeof browser.isConnected === 'function' && !browser.isConnected()) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /Target page, context or browser has been closed|Browser has been closed/i.test(msg);
+}
 
-const scenarioFiles = fs
-  .readdirSync(scenariosDir)
-  .filter((f) => f.endsWith('.mjs'))
-  .sort();
+export async function executeScenarios({
+  browser,
+  page,
+  scenariosDir,
+  scenarios = null,
+  screenshotsDir,
+  version = 'unknown',
+  runId = 'unknown',
+  currentConsoleErrors = [],
+  currentPageErrors = [],
+  reportConsoleErrors = currentConsoleErrors,
+  reportPageErrors = currentPageErrors,
+}) {
+  const scenarioEntries = scenarios
+    ? scenarios
+    : fs
+        .readdirSync(scenariosDir)
+        .filter((f) => f.endsWith('.mjs'))
+        .sort()
+        .map((file) => ({ file, path: path.join(scenariosDir, file) }));
 
-const report = {
-  runId: path.basename(args.outDir),
-  version: args.version,
-  startedAt: new Date().toISOString(),
-  finishedAt: null,
-  status: 'passed',
-  consoleErrors: [],
-  pageErrors: [],
-  scenarios: [],
-};
+  const report = {
+    runId,
+    version,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    status: 'passed',
+    consoleErrors: reportConsoleErrors,
+    pageErrors: reportPageErrors,
+    scenarios: [],
+  };
 
-let browser;
-try {
-  const conn = await connectMainPage(args.port, 15000);
-  browser = conn.browser;
-  const page = conn.page;
-
-  const currentConsoleErrors = [];
-  const currentPageErrors = [];
-  page.on('console', (msg) => {
-    if (msg.type() === 'error') {
-      const entry = { at: new Date().toISOString(), text: msg.text() };
-      report.consoleErrors.push(entry);
-      currentConsoleErrors.push(entry);
+  for (const entry of scenarioEntries) {
+    if (browser && typeof browser.isConnected === 'function' && !browser.isConnected()) {
+      break;
     }
-  });
-  page.on('pageerror', (err) => {
-    const entry = { at: new Date().toISOString(), text: String(err) };
-    report.pageErrors.push(entry);
-    currentPageErrors.push(entry);
-  });
-
-  for (const file of scenarioFiles) {
-    const mod = await import(pathToFileURL(path.join(scenariosDir, file)).href);
+    const mod = entry.run ? entry : await import(pathToFileURL(entry.path).href);
+    const file = entry.file || `${mod.name || 'scenario'}.mjs`;
     const scenarioName = mod.name || file.replace(/\.mjs$/, '');
     const t0 = Date.now();
     const cErrStart = currentConsoleErrors.length;
@@ -105,44 +107,94 @@ try {
         screenshot: fs.existsSync(failShot) ? failShot : null,
         consoleErrors: currentConsoleErrors.slice(cErrStart),
       });
+      if (isBrowserConnectionLost(err, browser)) {
+        break;
+      }
       // Dismiss any leftover modal/drawer so one scenario failure doesn't block subsequent scenarios
       await page.keyboard.press('Escape').catch(() => {});
     }
   }
-} finally {
-  if (browser) {
-    await browser.close().catch(() => {});
+
+  report.finishedAt = new Date().toISOString();
+  return report;
+}
+
+export async function runCli(argv = process.argv.slice(2)) {
+  const args = parseArgs(argv);
+  const scenariosDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'scenarios');
+  const screenshotsDir = path.join(args.outDir, 'screenshots');
+  fs.mkdirSync(screenshotsDir, { recursive: true });
+
+  const consoleErrors = [];
+  const pageErrors = [];
+  let browser;
+  let report;
+
+  try {
+    const conn = await connectMainPage(args.port, 15000);
+    browser = conn.browser;
+    const page = conn.page;
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        consoleErrors.push({ at: new Date().toISOString(), text: msg.text() });
+      }
+    });
+    page.on('pageerror', (err) => {
+      pageErrors.push({ at: new Date().toISOString(), text: String(err) });
+    });
+
+    report = await executeScenarios({
+      browser,
+      page,
+      scenariosDir,
+      screenshotsDir,
+      version: args.version,
+      runId: path.basename(args.outDir),
+      currentConsoleErrors: consoleErrors,
+      currentPageErrors: pageErrors,
+    });
+  } finally {
+    if (browser) {
+      await browser.close().catch(() => {});
+    }
+  }
+
+  const reportPath = path.join(args.outDir, 'report.json');
+  fs.writeFileSync(reportPath, JSON.stringify(report, null, 2), 'utf8');
+
+  const lines = [
+    `# Dogfood Run \`${report.runId}\``,
+    ``,
+    `- **Version**: \`${report.version}\``,
+    `- **Status**: **${report.status.toUpperCase()}**`,
+    `- **Started**: ${report.startedAt}`,
+    `- **Finished**: ${report.finishedAt}`,
+    `- **Console Errors**: ${report.consoleErrors.length}`,
+    `- **Page Errors**: ${report.pageErrors.length}`,
+    ``,
+    `| Scenario | Status | Duration | Details / Error |`,
+    `| --- | --- | --- | --- |`,
+  ];
+
+  for (const s of report.scenarios) {
+    const info = s.status === 'passed'
+      ? (s.details ? JSON.stringify(s.details) : 'ok')
+      : `**${s.error}**${s.screenshot ? ` (screenshot: \`${s.screenshot}\`)` : ''}`;
+    lines.push(`| ${s.name} | ${s.status} | ${s.durationMs}ms | ${info.replace(/\|/g, '\\|')} |`);
+  }
+
+  fs.writeFileSync(path.join(args.outDir, 'summary.md'), lines.join('\n') + '\n', 'utf8');
+  console.log(JSON.stringify({ status: report.status, reportPath, scenarioCount: report.scenarios.length }));
+  if (report.status !== 'passed') {
+    process.exitCode = 1;
   }
 }
 
-report.finishedAt = new Date().toISOString();
+const isMain =
+  Boolean(process.argv[1]) &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 
-const reportPath = path.join(args.outDir, 'report.json');
-fs.writeFileSync(reportPath, JSON.stringify(report, null, 2), 'utf8');
-
-const lines = [
-  `# Dogfood Run \`${report.runId}\``,
-  ``,
-  `- **Version**: \`${report.version}\``,
-  `- **Status**: **${report.status.toUpperCase()}**`,
-  `- **Started**: ${report.startedAt}`,
-  `- **Finished**: ${report.finishedAt}`,
-  `- **Console Errors**: ${report.consoleErrors.length}`,
-  `- **Page Errors**: ${report.pageErrors.length}`,
-  ``,
-  `| Scenario | Status | Duration | Details / Error |`,
-  `| --- | --- | --- | --- |`,
-];
-
-for (const s of report.scenarios) {
-  const info = s.status === 'passed'
-    ? (s.details ? JSON.stringify(s.details) : 'ok')
-    : `**${s.error}**${s.screenshot ? ` (screenshot: \`${s.screenshot}\`)` : ''}`;
-  lines.push(`| ${s.name} | ${s.status} | ${s.durationMs}ms | ${info.replace(/\|/g, '\\|')} |`);
-}
-
-fs.writeFileSync(path.join(args.outDir, 'summary.md'), lines.join('\n') + '\n', 'utf8');
-console.log(JSON.stringify({ status: report.status, reportPath, scenarioCount: report.scenarios.length }));
-if (report.status !== 'passed') {
-  process.exitCode = 1;
+if (isMain) {
+  await runCli();
 }

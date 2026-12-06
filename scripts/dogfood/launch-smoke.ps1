@@ -69,8 +69,9 @@ function Get-RecentCrashEvents {
 }
 
 if ($Sandbox -and -not $ForceRestart -and -not $StopAfterSmoke) {
+    $existingInst = Get-SandboxInstance -RepoRoot $RepoRoot
     $existing = Get-SandboxProcess -RepoRoot $RepoRoot
-    if ($existing -and (Test-CdpListening -CdpPort $Port)) {
+    if ($existing -and (Test-SandboxInstanceMatches -Instance $existingInst -ExePath $ExePath -Port $Port) -and (Test-CdpListening -CdpPort $Port)) {
         Write-Host "==> Reusing running CDP-enabled sandbox instance (PID=$($existing.Id), port=$Port)..." -ForegroundColor Cyan
         $checkOut = & $nodePath (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 10000 2>&1
         if ($LASTEXITCODE -eq 0) {
@@ -78,6 +79,9 @@ if ($Sandbox -and -not $ForceRestart -and -not $StopAfterSmoke) {
             exit 0
         }
         Write-Warning "Existing sandbox instance CDP check failed: $checkOut"
+    } elseif ($existing) {
+        Write-Host "==> Stopping mismatched/stale sandbox instance (PID=$($existing.Id)) before launching $ExePath on port $Port..." -ForegroundColor Yellow
+        Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port
     }
 }
 
@@ -114,7 +118,7 @@ try {
         -RedirectStandardOutput $stdoutFile `
         -RedirectStandardError $stderrFile `
         -PassThru
-    if ($Sandbox -and $proc) {
+    if ($Sandbox -and -not $StopAfterSmoke -and $proc) {
         Write-SandboxInstance -RepoRoot $RepoRoot -ProcessId $proc.Id -Port $Port -ExePath $ExePath
     }
 } finally {

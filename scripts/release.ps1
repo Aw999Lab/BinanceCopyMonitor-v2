@@ -45,10 +45,21 @@ try {
             }
             if (Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue) {
                 Write-Host "User client is running; verifying fresh local binary via isolated 试用分身 sandbox smoke..." -ForegroundColor Cyan
-                $global:LASTEXITCODE = 0
-                & (Join-Path $PSScriptRoot "dogfood\launch-smoke.ps1") -Sandbox -Exe $candidate -Seconds 20 -StopAfterSmoke
-                if ($LASTEXITCODE -ne 0) {
-                    throw "Refusing to cut release tag '$Tag': sandbox launch smoke failed (exit=$LASTEXITCODE) on $candidate."
+                $smokeDeadline = (Get-Date).AddMinutes(20)
+                while ($true) {
+                    $global:LASTEXITCODE = 0
+                    & (Join-Path $PSScriptRoot "dogfood\launch-smoke.ps1") -Sandbox -Exe $candidate -Seconds 20 -StopAfterSmoke -Port 9334
+                    $smokeExit = $LASTEXITCODE
+                    if ($smokeExit -eq 0) { break }
+                    if ($smokeExit -eq 2) {
+                        if ((Get-Date) -ge $smokeDeadline) {
+                            throw "Refusing to cut release tag '$Tag': sandbox launch smoke stayed BLOCKED for 20 minutes on $candidate."
+                        }
+                        Write-Host "Pre-flight sandbox launch-smoke BLOCKED by concurrent dogfood harness; waiting 20s to retry..." -ForegroundColor Yellow
+                        Start-Sleep -Seconds 20
+                        continue
+                    }
+                    throw "Refusing to cut release tag '$Tag': sandbox launch smoke failed (exit=$smokeExit) on $candidate."
                 }
                 break
             }
