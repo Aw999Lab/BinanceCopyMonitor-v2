@@ -13,8 +13,8 @@ if ($RepoRoot -match '[\\/]\.worktrees[\\/]') {
 }
 
 $RunScript = Join-Path $MainRepoRoot "scripts\dogfood\run.ps1"
-$PwshCmd = (Get-Command pwsh -ErrorAction SilentlyContinue)
-$PwshPath = if ($PwshCmd) { $PwshCmd.Source } else { (Get-Command powershell).Source }
+. (Join-Path $PSScriptRoot "lib\concurrency.ps1")
+$PwshPath = Resolve-SystemPwsh
 
 $ActionArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$RunScript`""
 

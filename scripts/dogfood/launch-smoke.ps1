@@ -5,7 +5,8 @@ param(
     [int]$Port = 9333,
     [switch]$CdpBestEffort,
     [switch]$StopAfterSmoke,
-    [switch]$ForceRestart
+    [switch]$ForceRestart,
+    [switch]$SkipIfUserRunning
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,6 +20,16 @@ $activePeer = Get-ConcurrentDogfoodProcess
 if ($activePeer.Count -gt 0) {
     Write-Host ("BLOCKED: Concurrent dogfood/smoke process detected (PID={0})." -f (($activePeer | ForEach-Object { $_.ProcessId }) -join ",")) -ForegroundColor Yellow
     exit 2
+}
+
+$nodePath = Resolve-SystemNode
+
+if ($SkipIfUserRunning -and -not $ForceRestart) {
+    $running = Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($running) {
+        Write-Host "SKIPPED: User client is running (PID=$($running.Id)); leaving it untouched." -ForegroundColor Yellow
+        exit 0
+    }
 }
 
 function Test-CdpListening {
@@ -55,7 +66,7 @@ if (-not $ForceRestart -and -not $StopAfterSmoke) {
     $existing = Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($existing -and (Test-CdpListening -CdpPort $Port)) {
         Write-Host "==> Reusing running CDP-enabled instance (PID=$($existing.Id), port=$Port)..." -ForegroundColor Cyan
-        $checkOut = & node (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 10000 2>&1
+        $checkOut = & $nodePath (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 10000 2>&1
         if ($LASTEXITCODE -eq 0) {
             Write-Host $checkOut -ForegroundColor Green
             exit 0
@@ -124,7 +135,7 @@ for ($elapsed = 1; $elapsed -le $Seconds; $elapsed++) {
     }
 
     if (-not $cdpVerified -and $elapsed -ge 4 -and (Test-CdpListening -CdpPort $Port)) {
-        $checkOut = & node (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 8000 2>&1
+        $checkOut = & $nodePath (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 8000 2>&1
         if ($LASTEXITCODE -eq 0) {
             $cdpVerified = $true
             $cdpOutput = ($checkOut -join "`n")
@@ -135,7 +146,7 @@ for ($elapsed = 1; $elapsed -le $Seconds; $elapsed++) {
 
 if (-not $failedReason -and -not $cdpVerified) {
     if (Test-CdpListening -CdpPort $Port) {
-        $checkOut = & node (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 8000 2>&1
+        $checkOut = & $nodePath (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 8000 2>&1
         if ($LASTEXITCODE -eq 0) {
             $cdpVerified = $true
             $cdpOutput = ($checkOut -join "`n")
