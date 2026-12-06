@@ -28,6 +28,13 @@ function stripAnsi(text) {
   return String(text || '').replace(/\u001b\[[0-9;]*m/g, '');
 }
 
+export function isHarnessEnvError(err) {
+  const text = stripAnsi(err || '');
+  return /ERR_MODULE_NOT_FOUND|Cannot find package ['"]playwright-core['"]|Cannot find module ['"]playwright-core['"]/i.test(
+    text,
+  );
+}
+
 export function normalizeError(err) {
   const lines = stripAnsi(err || 'unknown error')
     .split(/\r?\n/)
@@ -128,6 +135,14 @@ if (failures.length === 0) {
 const actions = [];
 
 for (const fail of failures) {
+  if (isHarnessEnvError(fail.error)) {
+    actions.push({
+      action: 'skipped-harness-env-error',
+      scenario: fail.name,
+      reason: 'Local dogfood harness Node dependency error (not an application bug)',
+    });
+    continue;
+  }
   const norm = normalizeError(fail.error);
   const sig = computeSignature(fail.name, norm, version);
   const existing = findMatchingIssue(sig, fail.name, version);

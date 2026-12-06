@@ -24,6 +24,10 @@ if ($activePeer.Count -gt 0) {
 }
 
 $nodePath = Resolve-SystemNode
+if (-not (Ensure-DogfoodNodeDeps -RepoRoot $RepoRoot -NodePath $nodePath)) {
+    Write-Host "BLOCKED: Dogfood harness dependency 'playwright-core' is missing and could not be restored. Skipping launch-smoke without filing a product bug." -ForegroundColor Yellow
+    exit 2
+}
 
 if ($SkipIfUserRunning -and -not $ForceRestart) {
     if ($Sandbox) {
@@ -131,6 +135,29 @@ try {
     }
 }
 
+function Invoke-CdpHealthCheck {
+    param(
+        [string]$NodeExe,
+        [int]$CdpPort,
+        [int]$TimeoutMs,
+        $AppProc
+    )
+    $out = & $NodeExe (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $CdpPort --timeout $TimeoutMs 2>&1
+    $exitCode = $LASTEXITCODE
+    $text = ($out -join "`n")
+    if ($exitCode -ne 0 -and (Test-NodeModuleMissingError -OutputText $text)) {
+        if ($AppProc -and (-not $AppProc.HasExited)) {
+            Stop-Process -Id $AppProc.Id -Force -ErrorAction SilentlyContinue
+        }
+        Write-Host "BLOCKED: Dogfood harness Node dependency error during CDP check: $text" -ForegroundColor Yellow
+        exit 2
+    }
+    return [pscustomobject]@{
+        Ok = ($exitCode -eq 0)
+        Output = $text
+    }
+}
+
 $cdpVerified = $false
 $cdpOutput = ""
 $failedReason = $null
@@ -152,10 +179,10 @@ for ($elapsed = 1; $elapsed -le $Seconds; $elapsed++) {
     }
 
     if (-not $cdpVerified -and $elapsed -ge 4 -and (Test-CdpListening -CdpPort $Port)) {
-        $checkOut = & $nodePath (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 8000 2>&1
-        if ($LASTEXITCODE -eq 0) {
+        $res = Invoke-CdpHealthCheck -NodeExe $nodePath -CdpPort $Port -TimeoutMs 8000 -AppProc $proc
+        if ($res.Ok) {
             $cdpVerified = $true
-            $cdpOutput = ($checkOut -join "`n")
+            $cdpOutput = $res.Output
             Write-Host "==> CDP DOM check passed at ${elapsed}s: $cdpOutput" -ForegroundColor Green
         }
     }
@@ -163,13 +190,11 @@ for ($elapsed = 1; $elapsed -le $Seconds; $elapsed++) {
 
 if (-not $failedReason -and -not $cdpVerified) {
     if (Test-CdpListening -CdpPort $Port) {
-        $checkOut = & $nodePath (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 8000 2>&1
-        if ($LASTEXITCODE -eq 0) {
+        $res = Invoke-CdpHealthCheck -NodeExe $nodePath -CdpPort $Port -TimeoutMs 8000 -AppProc $proc
+        $cdpOutput = $res.Output
+        if ($res.Ok) {
             $cdpVerified = $true
-            $cdpOutput = ($checkOut -join "`n")
             Write-Host "==> CDP DOM check passed: $cdpOutput" -ForegroundColor Green
-        } else {
-            $cdpOutput = ($checkOut -join "`n")
         }
     }
     if (-not $cdpVerified) {

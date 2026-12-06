@@ -50,6 +50,10 @@ try {
 
     $pwshPath = Resolve-SystemPwsh
     $nodePath = Resolve-SystemNode
+    if (-not (Ensure-DogfoodNodeDeps -RepoRoot $RepoRoot -NodePath $nodePath)) {
+        Write-Host "BLOCKED: Dogfood harness dependency 'playwright-core' is missing and could not be restored. Skipping dogfood run." -ForegroundColor Yellow
+        exit 2
+    }
     $existingSandbox = Get-SandboxProcess -RepoRoot $RepoRoot
     $startedFresh = ($null -eq $existingSandbox)
 
