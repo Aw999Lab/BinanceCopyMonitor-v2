@@ -17,6 +17,29 @@ pub const DEFAULT_BAPI_ENDPOINTS: &[&str] = &[
     "https://www.binance.info",
 ];
 
+enum ClientPassFailure {
+    Auth(BinanceNetError),
+    Endpoints {
+        errors: Vec<String>,
+        any_non_transport: bool,
+        any_throttle: bool,
+    },
+}
+
+struct RequestSpec<'a> {
+    path_and_query: &'a str,
+    post_body: Option<&'a serde_json::Value>,
+    extra_headers: Option<&'a [(&'a str, &'a str)]>,
+}
+
+struct ClientTarget<'a> {
+    client: &'a reqwest::Client,
+    via_proxy: bool,
+    skip_loopback: bool,
+}
+
+const THROTTLE_RETRY_BACKOFF_MS: &[u64] = &[300, 650];
+
 #[derive(Debug)]
 pub struct EndpointPool {
     primary_client: reqwest::Client,
@@ -132,6 +155,45 @@ impl EndpointPool {
             prefer_fallback_proxy: AtomicBool::new(false),
             state: RwLock::new(initial_state),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_fallback_proxy_for_test(
+        endpoints: Vec<String>,
+        fallback_proxy_url: &str,
+        prefer_fallback: bool,
+        timeout: Duration,
+    ) -> Result<Self, BinanceNetError> {
+        let primary_client = build_client(timeout, &ProxyMode::DirectFirstAuto, true)?;
+        let fallback_client = build_client(
+            timeout,
+            &ProxyMode::CustomProxy {
+                url: fallback_proxy_url.to_string(),
+            },
+            false,
+        )?;
+        let initial_state = endpoints
+            .into_iter()
+            .map(|url| EndpointHealth {
+                base_url: url.trim_end_matches('/').to_string(),
+                latency_ms: None,
+                healthy: true,
+                via_proxy: false,
+                last_error: None,
+            })
+            .collect();
+        Ok(Self {
+            primary_client,
+            primary_uses_proxy: false,
+            fallback_proxy_client: Some(fallback_client),
+            prefer_fallback_proxy: AtomicBool::new(prefer_fallback),
+            state: RwLock::new(initial_state),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefers_fallback_proxy(&self) -> bool {
+        self.prefer_fallback_proxy.load(Ordering::Relaxed)
     }
 
     async fn fetch_checked(
@@ -314,6 +376,94 @@ impl EndpointPool {
             .await
     }
 
+    async fn try_client_pass(
+        &self,
+        target: &ClientTarget<'_>,
+        urls: &[String],
+        req: &RequestSpec<'_>,
+    ) -> Result<serde_json::Value, ClientPassFailure> {
+        let mut errors = Vec::new();
+        let mut any_non_transport = false;
+        let mut any_throttle = false;
+
+        for base_url in urls {
+            if target.skip_loopback && base_url.starts_with("http://127.0.0.1") {
+                continue;
+            }
+            match Self::fetch_checked_with_headers(
+                target.client,
+                base_url,
+                req.path_and_query,
+                req.post_body,
+                req.extra_headers,
+            )
+            .await
+            {
+                Ok((json, latency_ms)) => {
+                    self.record_outcome(base_url, Some(latency_ms), true, target.via_proxy, None)
+                        .await;
+                    return Ok(json);
+                }
+                Err(e @ BinanceNetError::AuthOrPermission(_)) => {
+                    return Err(ClientPassFailure::Auth(e));
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if !matches!(err, BinanceNetError::Transport(_)) {
+                        any_non_transport = true;
+                    }
+                    if matches!(
+                        err,
+                        BinanceNetError::BusinessBusy(_) | BinanceNetError::RateLimited(_)
+                    ) {
+                        any_throttle = true;
+                    }
+                    self.record_outcome(base_url, None, false, target.via_proxy, Some(msg.clone()))
+                        .await;
+                    errors.push(format!("{base_url} -> {msg}"));
+                }
+            }
+        }
+
+        Err(ClientPassFailure::Endpoints {
+            errors,
+            any_non_transport,
+            any_throttle,
+        })
+    }
+
+    async fn try_client_with_throttle_retries(
+        &self,
+        target: &ClientTarget<'_>,
+        urls: &[String],
+        req: &RequestSpec<'_>,
+    ) -> Result<serde_json::Value, ClientPassFailure> {
+        let mut attempt = 0usize;
+        loop {
+            match self.try_client_pass(target, urls, req).await {
+                Ok(json) => return Ok(json),
+                Err(ClientPassFailure::Auth(e)) => return Err(ClientPassFailure::Auth(e)),
+                Err(ClientPassFailure::Endpoints {
+                    errors,
+                    any_non_transport,
+                    any_throttle,
+                }) => {
+                    if any_throttle && attempt < THROTTLE_RETRY_BACKOFF_MS.len() {
+                        let delay_ms = THROTTLE_RETRY_BACKOFF_MS[attempt];
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(ClientPassFailure::Endpoints {
+                        errors,
+                        any_non_transport,
+                        any_throttle,
+                    });
+                }
+            }
+        }
+    }
+
     async fn request_json_with_headers(
         &self,
         path_and_query: &str,
@@ -324,101 +474,93 @@ impl EndpointPool {
             let guard = self.state.read().await;
             guard.iter().map(|e| e.base_url.clone()).collect()
         };
+        let req = RequestSpec {
+            path_and_query,
+            post_body,
+            extra_headers,
+        };
 
-        let mut errors = Vec::new();
+        let mut tried_fallback_proxy = false;
 
         if self.prefer_fallback_proxy.load(Ordering::Relaxed) {
             if let Some(sys_client) = &self.fallback_proxy_client {
-                for base_url in &urls {
-                    if base_url.starts_with("http://127.0.0.1") {
-                        continue;
-                    }
-                    match Self::fetch_checked_with_headers(
-                        sys_client,
-                        base_url,
-                        path_and_query,
-                        post_body,
-                        extra_headers,
-                    )
+                tried_fallback_proxy = true;
+                let proxy_target = ClientTarget {
+                    client: sys_client,
+                    via_proxy: true,
+                    skip_loopback: true,
+                };
+                match self
+                    .try_client_with_throttle_retries(&proxy_target, &urls, &req)
                     .await
-                    {
-                        Ok((json, latency_ms)) => {
-                            self.record_outcome(base_url, Some(latency_ms), true, true, None)
-                                .await;
-                            return Ok(json);
+                {
+                    Ok(json) => return Ok(json),
+                    Err(ClientPassFailure::Auth(e)) => return Err(e),
+                    Err(ClientPassFailure::Endpoints {
+                        errors,
+                        any_non_transport,
+                        ..
+                    }) => {
+                        // Proxy reached the upstream server (e.g. HTTP 200 code 11012005 / 429 / 451);
+                        // keep proxy preference and surface the real upstream error instead of masking it with direct GFW resets.
+                        if any_non_transport {
+                            return Err(BinanceNetError::AllEndpointsFailed(errors.join("; ")));
                         }
-                        Err(e @ BinanceNetError::AuthOrPermission(_)) => return Err(e),
-                        Err(_) => {}
+                        self.prefer_fallback_proxy.store(false, Ordering::Relaxed);
                     }
                 }
-                self.prefer_fallback_proxy.store(false, Ordering::Relaxed);
             }
         }
 
-        for base_url in &urls {
-            match Self::fetch_checked_with_headers(
-                &self.primary_client,
-                base_url,
-                path_and_query,
-                post_body,
-                extra_headers,
-            )
+        let primary_target = ClientTarget {
+            client: &self.primary_client,
+            via_proxy: self.primary_uses_proxy,
+            skip_loopback: false,
+        };
+        let primary_errors = match self
+            .try_client_with_throttle_retries(&primary_target, &urls, &req)
             .await
-            {
-                Ok((json, latency_ms)) => {
-                    self.record_outcome(
-                        base_url,
-                        Some(latency_ms),
-                        true,
-                        self.primary_uses_proxy,
-                        None,
-                    )
-                    .await;
-                    return Ok(json);
-                }
-                Err(e @ BinanceNetError::AuthOrPermission(_)) => return Err(e),
-                Err(err) => {
-                    let msg = err.to_string();
-                    self.record_outcome(
-                        base_url,
-                        None,
-                        false,
-                        self.primary_uses_proxy,
-                        Some(msg.clone()),
-                    )
-                    .await;
-                    errors.push(format!("{base_url} -> {msg}"));
-                }
-            }
-        }
+        {
+            Ok(json) => return Ok(json),
+            Err(ClientPassFailure::Auth(e)) => return Err(e),
+            Err(ClientPassFailure::Endpoints { errors, .. }) => errors,
+        };
 
-        if let Some(sys_client) = &self.fallback_proxy_client {
-            for base_url in &urls {
-                if base_url.starts_with("http://127.0.0.1") {
-                    continue;
-                }
-                match Self::fetch_checked_with_headers(
-                    sys_client,
-                    base_url,
-                    path_and_query,
-                    post_body,
-                    extra_headers,
-                )
-                .await
+        if !tried_fallback_proxy {
+            if let Some(sys_client) = &self.fallback_proxy_client {
+                let proxy_target = ClientTarget {
+                    client: sys_client,
+                    via_proxy: true,
+                    skip_loopback: true,
+                };
+                match self
+                    .try_client_with_throttle_retries(&proxy_target, &urls, &req)
+                    .await
                 {
-                    Ok((json, latency_ms)) => {
+                    Ok(json) => {
                         self.prefer_fallback_proxy.store(true, Ordering::Relaxed);
-                        self.record_outcome(base_url, Some(latency_ms), true, true, None)
-                            .await;
                         return Ok(json);
                     }
-                    Err(e @ BinanceNetError::AuthOrPermission(_)) => return Err(e),
-                    Err(_) => {}
+                    Err(ClientPassFailure::Auth(e)) => return Err(e),
+                    Err(ClientPassFailure::Endpoints {
+                        errors: sys_errors,
+                        any_non_transport,
+                        ..
+                    }) => {
+                        if any_non_transport {
+                            self.prefer_fallback_proxy.store(true, Ordering::Relaxed);
+                            return Err(BinanceNetError::AllEndpointsFailed(
+                                sys_errors.join("; "),
+                            ));
+                        }
+                    }
                 }
             }
         }
 
-        Err(BinanceNetError::AllEndpointsFailed(errors.join("; ")))
+        Err(BinanceNetError::AllEndpointsFailed(
+            primary_errors.join("; "),
+        ))
     }
 
     async fn record_outcome(

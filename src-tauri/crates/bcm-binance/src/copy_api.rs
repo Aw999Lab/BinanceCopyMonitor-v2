@@ -332,7 +332,11 @@ impl CopyTradeClient {
                 break;
             }
             match oldest_ts {
-                Some(ts) if ts > start_ms => cursor_end = ts - 1,
+                Some(ts) if ts > start_ms => {
+                    cursor_end = ts - 1;
+                    // Brief spacing reduces Binance 11012005 anti-burst rejections across consecutive pages.
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                }
                 _ => break,
             }
         }
@@ -1095,5 +1099,52 @@ mod tests {
         assert_eq!(fast.time_range, "90D");
         assert_eq!(fast.roi_curve.len(), 2);
         assert_eq!(fast.positions.len(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live Binance copy-trading endpoints; run manually for real surface verification"]
+    async fn test_live_binance_copy_trader_snapshot_3_rounds() {
+        let urls: Vec<String> = crate::DEFAULT_BAPI_ENDPOINTS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let pool = Arc::new(
+            EndpointPool::new(
+                urls,
+                ProxyMode::DirectFirstAuto,
+                std::time::Duration::from_secs(6),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool.clone());
+        let page = client
+            .query_lobby(&LobbyQuery {
+                page_number: 1,
+                page_size: 3,
+                time_range: "30D".into(),
+                data_type: "PNL".into(),
+                nickname: "".into(),
+                hide_full: false,
+            })
+            .await
+            .expect("live query_lobby");
+        assert!(!page.items.is_empty(), "lobby must return lead traders");
+
+        let pid = &page.items[0].portfolio_id;
+        for round in 1..=3 {
+            let t0 = std::time::Instant::now();
+            let snap = client
+                .fetch_trader_snapshot(pid, "30D", &HashMap::new())
+                .await
+                .unwrap_or_else(|e| panic!("round {round} failed for {pid}: {e}"));
+            assert!(!snap.nickname.is_empty());
+            println!(
+                "round {round} ok ({}, {}ms, positions={}, timeline={})",
+                snap.nickname,
+                t0.elapsed().as_millis(),
+                snap.positions.len(),
+                snap.timeline.len()
+            );
+        }
     }
 }

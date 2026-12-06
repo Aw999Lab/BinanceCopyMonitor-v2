@@ -282,4 +282,107 @@ mod tests {
             "Demoted unhealthy endpoint must not be hit first on subsequent requests"
         );
     }
+
+    #[tokio::test]
+    async fn test_business_busy_11012005_retries_transient_burst_and_succeeds() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let c = attempts_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    let body = if n <= 2 {
+                        r#"{"code":"11012005","message":"The system is currently busy. Please try again later.","success":false}"#
+                    } else {
+                        r#"{"code":"000000","data":{"ok":true},"success":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let pool = EndpointPool::new(
+            vec![base],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+
+        let res = pool
+            .post_json(
+                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/order-history",
+                &serde_json::json!({}),
+            )
+            .await
+            .expect("transient 11012005 should succeed after brief retry");
+        assert_eq!(res["data"]["ok"], true);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_proxy_http_response_11012005_preserves_proxy_preference_and_error() {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"code":"11012005","message":"The system is currently busy. Please try again later.","success":false}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = EndpointPool::new_with_fallback_proxy_for_test(
+            vec![
+                "http://nonexistent-mirror-a.invalid".to_string(),
+                "http://nonexistent-mirror-b.invalid".to_string(),
+            ],
+            &format!("http://{proxy_addr}"),
+            true,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+
+        let err = pool
+            .get_json("/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/detail")
+            .await
+            .expect_err("persistent 11012005 should return error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("11012005"),
+            "Expected real 11012005 error from proxy, got masked error: {msg}"
+        );
+        assert!(
+            pool.prefers_fallback_proxy(),
+            "Receiving HTTP 200 (11012005) over proxy must NOT clear prefer_fallback_proxy"
+        );
+        let health = pool.snapshot_health().await;
+        assert!(
+            health.iter().all(|h| h.via_proxy),
+            "Proxy response must NOT be overwritten with direct transport health: {health:?}"
+        );
+    }
 }
