@@ -2,12 +2,14 @@ pub mod copy_api;
 pub mod derivatives_api;
 pub mod endpoints;
 pub mod futures_api;
+pub mod personal_api;
 pub mod square_api;
 pub mod ws_ticker;
 
 pub use copy_api::*;
 pub use derivatives_api::*;
 pub use futures_api::*;
+pub use personal_api::*;
 pub use square_api::*;
 
 pub use endpoints::{EndpointPool, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS};
@@ -45,6 +47,8 @@ pub enum BinanceNetError {
     Transport(String),
     #[error("invalid response payload: {0}")]
     InvalidPayload(String),
+    #[error("binance api auth or permission error: {0}")]
+    AuthOrPermission(String),
 }
 
 #[cfg(test)]

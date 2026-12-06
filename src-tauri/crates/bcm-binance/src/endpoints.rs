@@ -140,27 +140,70 @@ impl EndpointPool {
         path_and_query: &str,
         post_body: Option<&serde_json::Value>,
     ) -> Result<(serde_json::Value, u64), BinanceNetError> {
+        Self::fetch_checked_with_headers(client, base_url, path_and_query, post_body, None).await
+    }
+
+    async fn fetch_checked_with_headers(
+        client: &reqwest::Client,
+        base_url: &str,
+        path_and_query: &str,
+        post_body: Option<&serde_json::Value>,
+        extra_headers: Option<&[(&str, &str)]>,
+    ) -> Result<(serde_json::Value, u64), BinanceNetError> {
         let sep = if path_and_query.starts_with('/') { "" } else { "/" };
         let url = format!("{}{}{}", base_url.trim_end_matches('/'), sep, path_and_query);
         let started = Instant::now();
 
-        let req = match post_body {
+        let mut req = match post_body {
             Some(body) => client.post(&url).json(body),
             None => client.get(&url),
         };
+        if let Some(headers) = extra_headers {
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+        }
 
         let resp = req
             .send()
             .await
-            .map_err(|e| BinanceNetError::Transport(e.to_string()))?;
+            .map_err(|e| BinanceNetError::Transport(e.without_url().to_string()))?;
 
         let status = resp.status();
         let code_u16 = status.as_u16();
         if code_u16 == 429 || code_u16 == 418 {
             return Err(BinanceNetError::RateLimited(format!("HTTP {code_u16}")));
         }
-        if code_u16 == 403 || code_u16 == 451 {
+        if code_u16 == 451 {
             return Err(BinanceNetError::RegionBlocked(code_u16));
+        }
+        if code_u16 == 400 || code_u16 == 401 || code_u16 == 403 {
+            let text = resp.text().await.unwrap_or_default();
+            if let Ok(err_json) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(api_code) = err_json.get("code").and_then(|v| v.as_i64()) {
+                    let msg = err_json
+                        .get("msg")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("API error");
+                    if matches!(api_code, -2014 | -2015 | -1022 | -1021 | -1002)
+                        || code_u16 == 401
+                    {
+                        return Err(BinanceNetError::AuthOrPermission(format!(
+                            "code {api_code}: {msg}"
+                        )));
+                    }
+                    return Err(BinanceNetError::InvalidPayload(format!(
+                        "HTTP {code_u16} (code {api_code}): {msg}"
+                    )));
+                }
+            }
+            if code_u16 == 401 {
+                return Err(BinanceNetError::AuthOrPermission("HTTP 401 Unauthorized".into()));
+            }
+            if code_u16 == 403 {
+                return Err(BinanceNetError::RegionBlocked(code_u16));
+            }
+            return Err(BinanceNetError::Transport(format!("HTTP {code_u16}")));
         }
         if !status.is_success() {
             return Err(BinanceNetError::Transport(format!("HTTP {code_u16}")));
@@ -169,7 +212,7 @@ impl EndpointPool {
         let text = resp
             .text()
             .await
-            .map_err(|e| BinanceNetError::Transport(e.to_string()))?;
+            .map_err(|e| BinanceNetError::Transport(e.without_url().to_string()))?;
         let json: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| BinanceNetError::InvalidPayload(format!("invalid JSON: {e}")))?;
 
@@ -249,7 +292,17 @@ impl EndpointPool {
     }
 
     pub async fn get_json(&self, path_and_query: &str) -> Result<serde_json::Value, BinanceNetError> {
-        self.request_json(path_and_query, None).await
+        self.request_json_with_headers(path_and_query, None, None)
+            .await
+    }
+
+    pub async fn get_json_with_headers(
+        &self,
+        path_and_query: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<serde_json::Value, BinanceNetError> {
+        self.request_json_with_headers(path_and_query, None, Some(extra_headers))
+            .await
     }
 
     pub async fn post_json(
@@ -257,13 +310,15 @@ impl EndpointPool {
         path_and_query: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, BinanceNetError> {
-        self.request_json(path_and_query, Some(body)).await
+        self.request_json_with_headers(path_and_query, Some(body), None)
+            .await
     }
 
-    async fn request_json(
+    async fn request_json_with_headers(
         &self,
         path_and_query: &str,
         post_body: Option<&serde_json::Value>,
+        extra_headers: Option<&[(&str, &str)]>,
     ) -> Result<serde_json::Value, BinanceNetError> {
         let urls: Vec<String> = {
             let guard = self.state.read().await;
@@ -278,12 +333,22 @@ impl EndpointPool {
                     if base_url.starts_with("http://127.0.0.1") {
                         continue;
                     }
-                    if let Ok((json, latency_ms)) =
-                        Self::fetch_checked(sys_client, base_url, path_and_query, post_body).await
+                    match Self::fetch_checked_with_headers(
+                        sys_client,
+                        base_url,
+                        path_and_query,
+                        post_body,
+                        extra_headers,
+                    )
+                    .await
                     {
-                        self.record_outcome(base_url, Some(latency_ms), true, true, None)
-                            .await;
-                        return Ok(json);
+                        Ok((json, latency_ms)) => {
+                            self.record_outcome(base_url, Some(latency_ms), true, true, None)
+                                .await;
+                            return Ok(json);
+                        }
+                        Err(e @ BinanceNetError::AuthOrPermission(_)) => return Err(e),
+                        Err(_) => {}
                     }
                 }
                 self.prefer_fallback_proxy.store(false, Ordering::Relaxed);
@@ -291,8 +356,14 @@ impl EndpointPool {
         }
 
         for base_url in &urls {
-            match Self::fetch_checked(&self.primary_client, base_url, path_and_query, post_body)
-                .await
+            match Self::fetch_checked_with_headers(
+                &self.primary_client,
+                base_url,
+                path_and_query,
+                post_body,
+                extra_headers,
+            )
+            .await
             {
                 Ok((json, latency_ms)) => {
                     self.record_outcome(
@@ -305,6 +376,7 @@ impl EndpointPool {
                     .await;
                     return Ok(json);
                 }
+                Err(e @ BinanceNetError::AuthOrPermission(_)) => return Err(e),
                 Err(err) => {
                     let msg = err.to_string();
                     self.record_outcome(
@@ -325,13 +397,23 @@ impl EndpointPool {
                 if base_url.starts_with("http://127.0.0.1") {
                     continue;
                 }
-                if let Ok((json, latency_ms)) =
-                    Self::fetch_checked(sys_client, base_url, path_and_query, post_body).await
+                match Self::fetch_checked_with_headers(
+                    sys_client,
+                    base_url,
+                    path_and_query,
+                    post_body,
+                    extra_headers,
+                )
+                .await
                 {
-                    self.prefer_fallback_proxy.store(true, Ordering::Relaxed);
-                    self.record_outcome(base_url, Some(latency_ms), true, true, None)
-                        .await;
-                    return Ok(json);
+                    Ok((json, latency_ms)) => {
+                        self.prefer_fallback_proxy.store(true, Ordering::Relaxed);
+                        self.record_outcome(base_url, Some(latency_ms), true, true, None)
+                            .await;
+                        return Ok(json);
+                    }
+                    Err(e @ BinanceNetError::AuthOrPermission(_)) => return Err(e),
+                    Err(_) => {}
                 }
             }
         }

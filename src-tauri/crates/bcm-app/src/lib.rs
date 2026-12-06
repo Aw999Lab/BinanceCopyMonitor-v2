@@ -220,6 +220,8 @@ pub fn run() {
             commands::list_square_bookmarks,
             commands::toggle_square_bookmark,
             commands::list_cached_square_posts,
+            commands::get_personal_account_snapshot,
+            commands::compare_personal_with_trader,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Binance Copy Monitor Tauri application");

@@ -23,6 +23,7 @@ import {
   SettingsHexIcon,
   ThemeMoonIcon,
 } from './design-system/icons';
+import { AcademyView } from './features/academy/AcademyView';
 import { AnomalyRadarView } from './features/anomaly-radar/AnomalyRadarView';
 import { CopyTradingView } from './features/copy-trading/CopyTradingView';
 import { FuturesWorkspaceView } from './features/futures/FuturesWorkspaceView';
@@ -58,6 +59,7 @@ const INITIAL_SETTINGS: AppSettings = {
   wxpusher_enabled: false,
   voice_phone_provider: 'PushPlusVoice',
   voice_phone_enabled: false,
+  personal_readonly_api_enabled: false,
 };
 
 const TAPE_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT', 'XRPUSDT', 'SUIUSDT'];
@@ -98,6 +100,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const settingsRef = useRef<AppSettings>(INITIAL_SETTINGS);
   const [section, setSection] = useState<NavSection>('futures');
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<'notify' | 'network' | 'api'>('notify');
   const [tickMap, setTickMap] = useState<Record<string, TickerTick>>({});
   const [activeToast, setActiveToast] = useState<AlertEvent | null>(null);
   const [alertHistory, setAlertHistory] = useState<StoredAlertRecord[]>([]);
@@ -110,7 +113,9 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const [priceRules, setPriceRules] = useState<PriceAlertRule[]>([]);
   const [anomalyConfig, setAnomalyConfig] = useState<AnomalyRuleConfig>(DEFAULT_ANOMALY_CONFIG);
   const [btcDerivatives, setBtcDerivatives] = useState<DerivativesOverview | null>(null);
-  const [bottomTab, setBottomTab] = useState<'alerts' | 'watched_positions'>('alerts');
+  const [bottomTab, setBottomTab] = useState<'alerts' | 'watched_positions' | 'personal_compare'>(
+    'alerts',
+  );
   const [activeSymbol, setActiveSymbol] = useState<string>('BTCUSDT');
   const [watchedSquareCreators, setWatchedSquareCreators] = useState<WatchedSquareCreatorRecord[]>([]);
   const [squareBookmarks, setSquareBookmarks] = useState<SquarePost[]>([]);
@@ -360,6 +365,11 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     setAlertHistory(rows);
   };
 
+  const openDrawer = (tab: 'notify' | 'network' | 'api' = 'notify') => {
+    setDrawerTab(tab);
+    setDrawerOpen(true);
+  };
+
   const bestHealthyEndpoint = useMemo(() => {
     const healthy = endpoints.filter((e) => e.healthy);
     if (healthy.length === 0) return null;
@@ -453,14 +463,14 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
             className="bn-tiny-btn"
             onClick={() => void handleTriggerDemo()}
           >
-            模拟信号弹窗
+            {isMobile ? '模拟信号' : '模拟信号弹窗'}
           </button>
           <button
             type="button"
             className="util-icon"
             aria-label="通知与语音电话配置"
             title="通知与语音电话配置"
-            onClick={() => setDrawerOpen(true)}
+            onClick={() => openDrawer('notify')}
           >
             <SettingsHexIcon />
           </button>
@@ -538,7 +548,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           bottomTab={bottomTab}
           onChangeBottomTab={setBottomTab}
           onNavigateData={() => setSection('data')}
-          onOpenDrawer={() => setDrawerOpen(true)}
+          onOpenDrawer={(tab) => openDrawer(tab ?? 'notify')}
         />
       )}
 
@@ -600,23 +610,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       )}
 
       {section === 'academy' && (
-        <main style={{ maxWidth: 1200, margin: '24px auto', padding: '0 16px 64px' }}>
-          <div
-            style={{
-              background: 'var(--color-BasicBg)',
-              border: '1px solid var(--color-Line)',
-              borderRadius: 16,
-              padding: 24,
-            }}
-          >
-            <h2 style={{ fontSize: 20, fontWeight: 700 }}>
-              币安交易学院 · 12 课仓位风控实战演练 (M6 实装模块)
-            </h2>
-            <p style={{ color: 'var(--color-SecondaryText)', marginTop: 8 }}>
-              当前 M1–M5 已完成免梯多域名网络、跟单隐藏穿透与操作时间线、短线精灵 × CoinGlass 衍生品筹码墙、U本位合约多周期叠图看盘台及 1:1 币安广场只读终端。
-            </p>
-          </div>
-        </main>
+        <AcademyView onNavigateTarget={(target) => setSection(target)} />
       )}
 
       {!isMobile ? (
@@ -651,6 +645,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           <button
             type="button"
             className={`m-tab ${section === 'data' ? 'active' : ''}`}
+            aria-current={section === 'data' ? 'page' : undefined}
             onClick={() => setSection('data')}
           >
             <MobileTabIcon kind="data" />
@@ -659,6 +654,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           <button
             type="button"
             className={`m-tab ${section === 'copy' ? 'active' : ''}`}
+            aria-current={section === 'copy' ? 'page' : undefined}
             onClick={() => setSection('copy')}
           >
             <MobileTabIcon kind="copy" />
@@ -667,6 +663,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           <button
             type="button"
             className={`m-tab ${section === 'futures' ? 'active' : ''}`}
+            aria-current={section === 'futures' ? 'page' : undefined}
             onClick={() => setSection('futures')}
           >
             <MobileTabIcon kind="futures" />
@@ -675,6 +672,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           <button
             type="button"
             className={`m-tab ${section === 'square' ? 'active' : ''}`}
+            aria-current={section === 'square' ? 'page' : undefined}
             onClick={() => setSection('square')}
           >
             <MobileTabIcon kind="square" />
@@ -683,6 +681,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           <button
             type="button"
             className={`m-tab ${section === 'academy' ? 'active' : ''}`}
+            aria-current={section === 'academy' ? 'page' : undefined}
             onClick={() => setSection('academy')}
           >
             <MobileTabIcon kind="academy" />
@@ -697,6 +696,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
 
       <NotificationAndNetDrawer
         open={drawerOpen}
+        initialTab={drawerTab}
         onClose={() => setDrawerOpen(false)}
         settings={settings}
         onSaveSettings={handleSaveSettings}

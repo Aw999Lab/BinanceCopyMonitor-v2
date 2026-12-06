@@ -6,19 +6,20 @@ use bcm_binance::{
     build_futures_market_ws_urls, normalize_kline_interval, spawn_anomaly_ws_stream,
     spawn_futures_market_ws_stream, spawn_mini_ticker_stream_with_proxy, validate_futures_symbol,
     AnomalyWsEvent, CopyTradeClient, DerivativesClient, EndpointPool, FuturesMarketClient,
-    FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery, SquareClient,
-    SquareCommentsPage, SquareFeedPage, SquareFeedQuery, SquarePost, TraderFullSnapshot,
-    DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
+    FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery, PersonalAccountClient,
+    SquareClient, SquareCommentsPage, SquareFeedPage, SquareFeedQuery, SquarePost,
+    TraderFullSnapshot, DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
     DEFAULT_FSTREAM_WS_URLS,
 };
 use bcm_core::{
-    redact_secret, AlertCategory, AlertEvent, AlertSeverity, AppSettings, EndpointHealth,
-    KlineBar, ProxyMode, SymbolTradeSpec, TickerTick,
+    compare_personal_vs_trader, redact_secret, AlertCategory, AlertEvent, AlertSeverity,
+    AppSettings, EndpointHealth, KlineBar, PersonalAccountSnapshot, PositionComparisonReport,
+    ProxyMode, SymbolTradeSpec, TickerTick, TraderComparisonInput,
 };
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
 use bcm_storage::{
-    platform_cipher_for_db, platform_cipher_in_memory, Storage, StoredAlertRecord,
-    WatchedSquareCreatorRecord, WatchedTraderRecord,
+    platform_cipher_for_db, platform_cipher_in_memory, secret_storage_backend_name, Storage,
+    StoredAlertRecord, WatchedSquareCreatorRecord, WatchedTraderRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -43,6 +44,8 @@ const ALLOWED_SECRET_KEYS: &[&str] = &[
     "wxpusher_uid",
     "miaotixing_id",
     "coinglass_api_key",
+    "binance_readonly_api_key",
+    "binance_readonly_api_secret",
 ];
 
 #[derive(Debug, Default)]
@@ -70,6 +73,10 @@ pub struct SecretStatus {
     pub has_miaotixing_id: bool,
     #[serde(default)]
     pub has_coinglass_api_key: bool,
+    #[serde(default)]
+    pub has_binance_readonly_api_key: bool,
+    #[serde(default)]
+    pub has_binance_readonly_api_secret: bool,
     pub feishu_webhook_masked: String,
     pub pushplus_token_masked: String,
     pub wxpusher_app_token_masked: String,
@@ -77,6 +84,12 @@ pub struct SecretStatus {
     pub miaotixing_id_masked: String,
     #[serde(default)]
     pub coinglass_api_key_masked: String,
+    #[serde(default)]
+    pub binance_readonly_api_key_masked: String,
+    #[serde(default)]
+    pub binance_readonly_api_secret_masked: String,
+    #[serde(default)]
+    pub secret_storage_backend: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -200,6 +213,33 @@ impl AppCoreState {
     pub async fn futures_client(&self) -> FuturesMarketClient {
         let pool = self.endpoint_pool.read().await.clone();
         FuturesMarketClient::with_shared_cache(pool, self.futures_specs_cache.clone())
+    }
+
+    pub async fn personal_client(&self) -> PersonalAccountClient {
+        let pool = self.endpoint_pool.read().await.clone();
+        PersonalAccountClient::new(pool)
+    }
+
+    pub fn load_personal_api_credentials_sync(&self) -> Result<(String, String), String> {
+        let settings = self.get_settings_sync()?;
+        if !settings.personal_readonly_api_enabled {
+            return Err("个人只读 API 仓位对照默认关闭，请在设置抽屉中主动开启后再查询".into());
+        }
+        let key = self
+            .storage
+            .get_secret("binance_readonly_api_key")
+            .map_err(|e| e.to_string())?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "尚未配置加密存储的 Binance 只读 API Key".to_string())?;
+        let secret = self
+            .storage
+            .get_secret("binance_readonly_api_secret")
+            .map_err(|e| e.to_string())?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "尚未配置加密存储的 Binance 只读 API Secret".to_string())?;
+        Ok((key, secret))
     }
 
     pub fn set_futures_app_handle(&self, app: AppHandle) {
@@ -426,6 +466,17 @@ impl AppCoreState {
             .get_secret("coinglass_api_key")
             .map_err(|e| e.to_string())?;
         let (has_coinglass_api_key, coinglass_api_key_masked) = mask_opt(&cg_raw);
+        let bn_key_raw = self
+            .storage
+            .get_secret("binance_readonly_api_key")
+            .map_err(|e| e.to_string())?;
+        let (has_binance_readonly_api_key, binance_readonly_api_key_masked) = mask_opt(&bn_key_raw);
+        let bn_sec_raw = self
+            .storage
+            .get_secret("binance_readonly_api_secret")
+            .map_err(|e| e.to_string())?;
+        let (has_binance_readonly_api_secret, binance_readonly_api_secret_masked) =
+            mask_opt(&bn_sec_raw);
 
         Ok(SecretStatus {
             has_feishu_webhook,
@@ -434,12 +485,17 @@ impl AppCoreState {
             has_wxpusher_uid,
             has_miaotixing_id,
             has_coinglass_api_key,
+            has_binance_readonly_api_key,
+            has_binance_readonly_api_secret,
             feishu_webhook_masked,
             pushplus_token_masked,
             wxpusher_app_token_masked,
             wxpusher_uid_masked,
             miaotixing_id_masked,
             coinglass_api_key_masked,
+            binance_readonly_api_key_masked,
+            binance_readonly_api_secret_masked,
+            secret_storage_backend: secret_storage_backend_name().to_string(),
         })
     }
 
@@ -1064,6 +1120,74 @@ pub async fn list_cached_square_posts(
         .collect())
 }
 
+#[tauri::command]
+pub async fn get_personal_account_snapshot(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<PersonalAccountSnapshot, String> {
+    let (api_key, api_secret) = state.load_personal_api_credentials_sync()?;
+    let client = state.personal_client().await;
+    client
+        .fetch_personal_account(&api_key, &api_secret)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn compare_personal_with_trader(
+    portfolio_id: String,
+    copy_ratio: f64,
+    time_range: Option<String>,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<PositionComparisonReport, String> {
+    let (api_key, api_secret) = state.load_personal_api_credentials_sync()?;
+    let pid = portfolio_id.trim().to_string();
+    if pid.is_empty() {
+        return Err("请选择要对照的带单员".into());
+    }
+    let range = time_range.unwrap_or_else(|| "30D".to_string());
+    let marks = state.snapshot_mark_prices().await;
+    let personal_client = state.personal_client().await;
+    let copy_client = state.copy_client().await;
+
+    let (personal_res, trader_res) = tokio::join!(
+        personal_client.fetch_personal_account(&api_key, &api_secret),
+        copy_client.fetch_trader_snapshot(&pid, &range, &marks)
+    );
+    let personal = personal_res.map_err(|e| e.to_string())?;
+    let trader_snap = match trader_res {
+        Ok(sn) => {
+            if let Ok(raw) = serde_json::to_string(&sn) {
+                let _ = state.storage.save_trader_snapshot_json(&pid, &raw);
+            }
+            sn
+        }
+        Err(live_err) => state
+            .storage
+            .load_trader_snapshot_json(&pid)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<TraderFullSnapshot>(&raw).ok())
+            .ok_or_else(|| live_err.to_string())?,
+    };
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Ok(compare_personal_vs_trader(
+        &personal,
+        &TraderComparisonInput {
+            portfolio_id: &trader_snap.portfolio_id,
+            nickname: &trader_snap.nickname,
+            margin_balance_usdt: trader_snap.margin_balance_usdt,
+            effective_leverage: trader_snap.leverage_summary.effective_leverage,
+            positions: &trader_snap.positions,
+        },
+        copy_ratio,
+        now_ms,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,5 +1343,48 @@ mod tests {
             .expect("valid futures sub");
         let sub = state.active_futures_sub.lock().unwrap();
         assert_eq!(*sub, ("ETHUSDT".to_string(), "4h".to_string()));
+    }
+
+    #[test]
+    fn test_personal_api_disabled_by_default_and_secret_status_masks_readonly_keys() {
+        let state = AppCoreState::new_in_memory().expect("in-memory state");
+        let settings = state.get_settings_sync().expect("settings");
+        assert!(
+            !settings.personal_readonly_api_enabled,
+            "personal read-only API must default to OFF"
+        );
+
+        state
+            .save_secret_sync("binance_readonly_api_key", "bn_ro_key_1234567890abcd")
+            .expect("save api key");
+        state
+            .save_secret_sync("binance_readonly_api_secret", "bn_ro_sec_0987654321zyxw")
+            .expect("save api secret");
+
+        let status = state.get_secret_status_sync().expect("secret status");
+        assert!(status.has_binance_readonly_api_key);
+        assert!(status.has_binance_readonly_api_secret);
+        assert_eq!(status.binance_readonly_api_key_masked, "bn_r****abcd");
+        assert_eq!(status.binance_readonly_api_secret_masked, "bn_r****zyxw");
+        assert!(!status.secret_storage_backend.is_empty());
+
+        // While disabled, loading personal API credentials MUST be rejected
+        let disabled_err = state
+            .load_personal_api_credentials_sync()
+            .expect_err("disabled personal API must refuse credential loading");
+        assert!(disabled_err.contains("默认关闭"));
+
+        // Enabling allows loading encrypted credentials
+        state
+            .save_settings_sync(AppSettings {
+                personal_readonly_api_enabled: true,
+                ..settings
+            })
+            .expect("enable personal api");
+        let (k, s) = state
+            .load_personal_api_credentials_sync()
+            .expect("enabled personal API loads decrypted keys");
+        assert_eq!(k, "bn_ro_key_1234567890abcd");
+        assert_eq!(s, "bn_ro_sec_0987654321zyxw");
     }
 }
