@@ -27,6 +27,13 @@ Read this file before changing code. Format each entry as **Rule → Why → Evi
 - **Evidence**: Caught during root-cause audit of standalone Windows launch and fixed in `4b5f655` (`reqwest` `system-proxy` + `socks` + Win32 `RegGetValueW` fallback in `ws_ticker.rs`).
 - **Seen**: `1×` (2026-12-05)
 
+### 3. Never run two concurrent agent sessions in the same Git working tree — always isolate into `.worktrees/<branch>`
+
+- **Rule**: Every concurrent agent session (including scheduled background maintainer loops and interactive sessions) must create and work inside its own isolated `git worktree` (`.worktrees/<task-slug>`) branched from `origin/main`, open a PR, and merge via `gh pr merge --match-head-commit <sha>`.
+- **Why**: When a scheduled background loop woke up on the root checkout while an interactive session was editing the same checkout, both sessions touched shared manifests (`Cargo.toml`, `lib.rs`, `commands.rs`), risking cross-session file contamination.
+- **Evidence**: Caught live at `2026-12-05 21:48` when `BCM GitHub Issues & Release Loop` woke on Issue `#2` while Issue `#5` was in progress; immediately isolated `#5` into `.worktrees/feat-multi-platform` without losing work.
+- **Seen**: `1×` (2026-12-05)
+
 ---
 
 ## Done Right (Patterns to Keep)

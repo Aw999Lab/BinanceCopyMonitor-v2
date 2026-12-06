@@ -13,14 +13,19 @@ use bcm_core::{
     ProxyMode, TickerTick,
 };
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
-use bcm_storage::{DpapiCipher, Storage, StoredAlertRecord, WatchedTraderRecord};
+use bcm_storage::{
+    platform_cipher_for_db, platform_cipher_in_memory, Storage, StoredAlertRecord,
+    WatchedTraderRecord,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(desktop)]
+use tauri::PhysicalPosition;
 use tokio::sync::{broadcast, mpsc, RwLock};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
@@ -96,15 +101,14 @@ pub struct AppCoreState {
 
 impl AppCoreState {
     pub fn open_at(db_path: &Path) -> Result<Self, String> {
-        let storage =
-            Arc::new(Storage::open(db_path, Arc::new(DpapiCipher)).map_err(|e| e.to_string())?);
+        let cipher = platform_cipher_for_db(db_path).map_err(|e| e.to_string())?;
+        let storage = Arc::new(Storage::open(db_path, cipher).map_err(|e| e.to_string())?);
         Self::from_storage(storage)
     }
 
     pub fn new_in_memory() -> Result<Self, String> {
-        let storage = Arc::new(
-            Storage::open_in_memory(Arc::new(DpapiCipher)).map_err(|e| e.to_string())?,
-        );
+        let cipher = platform_cipher_in_memory().map_err(|e| e.to_string())?;
+        let storage = Arc::new(Storage::open_in_memory(cipher).map_err(|e| e.to_string())?);
         Self::from_storage(storage)
     }
 
@@ -418,6 +422,10 @@ pub fn present_alert_on_host(
         return;
     }
 
+    #[cfg(not(desktop))]
+    let _ = state;
+
+    #[cfg(desktop)]
     if let Some(overlay) = app.get_webview_window("alert-overlay") {
         if let Ok(Some(monitor)) = overlay.primary_monitor() {
             let size = monitor.size();
@@ -540,6 +548,9 @@ pub async fn dismiss_alert_overlay(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
     let _ = state.overlay_gen.bump();
+    #[cfg(not(desktop))]
+    let _ = app;
+    #[cfg(desktop)]
     if let Some(overlay) = app.get_webview_window("alert-overlay") {
         let _ = overlay.hide();
     }

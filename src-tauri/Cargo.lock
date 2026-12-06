@@ -213,6 +213,7 @@ version = "0.1.0"
 dependencies = [
  "bcm-anomaly",
  "bcm-core",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

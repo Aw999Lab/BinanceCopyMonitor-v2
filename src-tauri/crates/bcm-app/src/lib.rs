@@ -5,7 +5,9 @@ pub mod copy_poller;
 use commands::AppCoreState;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent};
+#[cfg(desktop)]
+use tauri::WindowEvent;
 use tokio::sync::broadcast::error::RecvError;
 
 const PRIORITY_SYMBOLS: &[&str] = &[
@@ -68,10 +70,34 @@ fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::Cancellation
     let _ = builder.build(app);
 }
 
+#[cfg(desktop)]
+fn setup_desktop_alert_overlay(app: &tauri::App) {
+    if app.get_webview_window("alert-overlay").is_some() {
+        return;
+    }
+    let _ = tauri::WebviewWindowBuilder::new(
+        app,
+        "alert-overlay",
+        tauri::WebviewUrl::App("index.html#alert-overlay".into()),
+    )
+    .title("Binance Signal")
+    .inner_size(380.0, 116.0)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .resizable(false)
+    .focused(false)
+    .build();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .on_window_event(|window, event| {
+            #[cfg(not(desktop))]
+            let _ = (window, event);
+            #[cfg(desktop)]
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if should_hide_on_window_close(window.label()) {
                     api.prevent_close();
@@ -93,7 +119,10 @@ pub fn run() {
             app.manage(state.clone());
 
             #[cfg(desktop)]
-            setup_desktop_tray(app, state.shutdown.clone());
+            {
+                setup_desktop_tray(app, state.shutdown.clone());
+                setup_desktop_alert_overlay(app);
+            }
 
             let initial_proxy = state
                 .get_settings_sync()
