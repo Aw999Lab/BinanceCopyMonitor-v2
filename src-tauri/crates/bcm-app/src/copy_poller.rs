@@ -100,6 +100,7 @@ pub fn is_trader_poll_due(tier: WatchTier, last_polled_ms: Option<i64>, now_ms: 
 
 pub fn next_poll_anchor_after_error(now_ms: i64, err: &BinanceNetError) -> i64 {
     match err {
+        BinanceNetError::IpBanned(_) => now_ms.saturating_add(30_000),
         BinanceNetError::BusinessBusy(_)
         | BinanceNetError::RateLimited(_)
         | BinanceNetError::AllEndpointsFailed(_) => now_ms.saturating_add(5_000),

@@ -2,6 +2,7 @@ use crate::{ensure_rustls_provider, BinanceNetError};
 use bcm_core::{EndpointHealth, ProxyMode};
 use futures_util::future::join_all;
 use reqwest::header::{HeaderMap, HeaderValue};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -39,6 +40,9 @@ struct ClientTarget<'a> {
 }
 
 const THROTTLE_RETRY_BACKOFF_MS: &[u64] = &[600, 1500, 3000];
+const DEFAULT_IP_BAN_COOLDOWN_SECS: u64 = 60;
+const MIN_IP_BAN_COOLDOWN_SECS: u64 = 5;
+const MAX_IP_BAN_COOLDOWN_SECS: u64 = 300;
 
 #[derive(Debug)]
 pub struct EndpointPool {
@@ -47,6 +51,7 @@ pub struct EndpointPool {
     fallback_proxy_client: Option<reqwest::Client>,
     prefer_fallback_proxy: AtomicBool,
     state: RwLock<Vec<EndpointHealth>>,
+    cooldowns: RwLock<HashMap<(String, bool), Instant>>,
 }
 
 fn default_headers() -> HeaderMap {
@@ -154,6 +159,7 @@ impl EndpointPool {
             fallback_proxy_client,
             prefer_fallback_proxy: AtomicBool::new(false),
             state: RwLock::new(initial_state),
+            cooldowns: RwLock::new(HashMap::new()),
         })
     }
 
@@ -188,7 +194,17 @@ impl EndpointPool {
             fallback_proxy_client: Some(fallback_client),
             prefer_fallback_proxy: AtomicBool::new(prefer_fallback),
             state: RwLock::new(initial_state),
+            cooldowns: RwLock::new(HashMap::new()),
         })
+    }
+
+    fn parse_retry_after_secs(headers: &HeaderMap) -> u64 {
+        headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|secs| secs.clamp(MIN_IP_BAN_COOLDOWN_SECS, MAX_IP_BAN_COOLDOWN_SECS))
+            .unwrap_or(DEFAULT_IP_BAN_COOLDOWN_SECS)
     }
 
     #[cfg(test)]
@@ -233,7 +249,13 @@ impl EndpointPool {
 
         let status = resp.status();
         let code_u16 = status.as_u16();
-        if code_u16 == 429 || code_u16 == 418 {
+        if code_u16 == 418 {
+            let cooldown_secs = Self::parse_retry_after_secs(resp.headers());
+            return Err(BinanceNetError::IpBanned(format!(
+                "HTTP 418 (cooldown {cooldown_secs}s)"
+            )));
+        }
+        if code_u16 == 429 {
             return Err(BinanceNetError::RateLimited(format!("HTTP {code_u16}")));
         }
         if code_u16 == 451 {
@@ -295,6 +317,36 @@ impl EndpointPool {
         Ok((json, latency_ms))
     }
 
+    async fn active_cooldown_until(&self, base_url: &str, via_proxy: bool) -> Option<Instant> {
+        let now = Instant::now();
+        let guard = self.cooldowns.read().await;
+        guard
+            .get(&(base_url.to_string(), via_proxy))
+            .copied()
+            .filter(|until| *until > now)
+    }
+
+    async fn set_cooldown_from_error(&self, base_url: &str, via_proxy: bool, err: &BinanceNetError) {
+        if let BinanceNetError::IpBanned(msg) = err {
+            let secs = msg
+                .split("cooldown ")
+                .nth(1)
+                .and_then(|s| s.strip_suffix('s').or_else(|| s.split('s').next()))
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(DEFAULT_IP_BAN_COOLDOWN_SECS);
+            let mut guard = self.cooldowns.write().await;
+            guard.insert(
+                (base_url.to_string(), via_proxy),
+                Instant::now() + Duration::from_secs(secs),
+            );
+        }
+    }
+
+    async fn clear_cooldown(&self, base_url: &str, via_proxy: bool) {
+        let mut guard = self.cooldowns.write().await;
+        guard.remove(&(base_url.to_string(), via_proxy));
+    }
+
     pub async fn probe_all(&self, health_path: &str) -> Vec<EndpointHealth> {
         let urls: Vec<String> = {
             let guard = self.state.read().await;
@@ -308,42 +360,62 @@ impl EndpointPool {
             let path = health_path.to_string();
             async move {
                 match Self::fetch_checked(&client, &base_url, &path, None).await {
-                    Ok((_, latency_ms)) => EndpointHealth {
-                        base_url,
-                        latency_ms: Some(latency_ms),
-                        healthy: true,
-                        via_proxy: primary_proxy,
-                        last_error: None,
-                    },
+                    Ok((_, latency_ms)) => (
+                        EndpointHealth {
+                            base_url,
+                            latency_ms: Some(latency_ms),
+                            healthy: true,
+                            via_proxy: primary_proxy,
+                            last_error: None,
+                        },
+                        None,
+                    ),
                     Err(primary_err) => {
                         if let Some(sys_client) = fallback {
                             if !base_url.starts_with("http://127.0.0.1") {
                                 if let Ok((_, latency_ms)) =
                                     Self::fetch_checked(&sys_client, &base_url, &path, None).await
                                 {
-                                    return EndpointHealth {
-                                        base_url,
-                                        latency_ms: Some(latency_ms),
-                                        healthy: true,
-                                        via_proxy: true,
-                                        last_error: None,
-                                    };
+                                    return (
+                                        EndpointHealth {
+                                            base_url,
+                                            latency_ms: Some(latency_ms),
+                                            healthy: true,
+                                            via_proxy: true,
+                                            last_error: None,
+                                        },
+                                        None,
+                                    );
                                 }
                             }
                         }
-                        EndpointHealth {
-                            base_url,
-                            latency_ms: None,
-                            healthy: false,
-                            via_proxy: primary_proxy,
-                            last_error: Some(primary_err.to_string()),
-                        }
+                        let msg = primary_err.to_string();
+                        (
+                            EndpointHealth {
+                                base_url,
+                                latency_ms: None,
+                                healthy: false,
+                                via_proxy: primary_proxy,
+                                last_error: Some(msg),
+                            },
+                            Some(primary_err),
+                        )
                     }
                 }
             }
         });
 
-        let mut results = join_all(futures).await;
+        let probed = join_all(futures).await;
+        let mut results = Vec::with_capacity(probed.len());
+        for (health, err_opt) in probed {
+            if health.healthy {
+                self.clear_cooldown(&health.base_url, health.via_proxy).await;
+            } else if let Some(err) = err_opt {
+                self.set_cooldown_from_error(&health.base_url, health.via_proxy, &err)
+                    .await;
+            }
+            results.push(health);
+        }
         sort_health_entries(&mut results);
 
         let any_direct_healthy = results.iter().any(|r| r.healthy && !r.via_proxy);
@@ -395,6 +467,17 @@ impl EndpointPool {
             if target.skip_loopback && base_url.starts_with("http://127.0.0.1") {
                 continue;
             }
+            if let Some(until) = self.active_cooldown_until(base_url, target.via_proxy).await {
+                let rem_secs = until
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .max(1);
+                any_non_transport = true;
+                errors.push(format!(
+                    "{base_url} -> ip banned: HTTP 418 (cooldown {rem_secs}s remaining)"
+                ));
+                continue;
+            }
             match Self::fetch_checked_with_headers(
                 target.client,
                 base_url,
@@ -405,6 +488,7 @@ impl EndpointPool {
             .await
             {
                 Ok((json, latency_ms)) => {
+                    self.clear_cooldown(base_url, target.via_proxy).await;
                     self.record_outcome(base_url, Some(latency_ms), true, target.via_proxy, None)
                         .await;
                     return Ok(json);
@@ -423,6 +507,8 @@ impl EndpointPool {
                     ) {
                         any_throttle = true;
                     }
+                    self.set_cooldown_from_error(base_url, target.via_proxy, &err)
+                        .await;
                     self.record_outcome(base_url, None, false, target.via_proxy, Some(msg.clone()))
                         .await;
                     errors.push(format!("{base_url} -> {msg}"));

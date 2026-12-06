@@ -5,11 +5,11 @@ use bcm_anomaly::{
 use bcm_binance::{
     build_futures_market_ws_urls, normalize_kline_interval, spawn_anomaly_ws_stream,
     spawn_futures_market_ws_stream, spawn_mini_ticker_stream_with_proxy, validate_futures_symbol,
-    AnomalyWsEvent, CopyTradeClient, DerivativesClient, EndpointPool, FuturesMarketClient,
-    FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery, PersonalAccountClient,
-    SquareClient, SquareCommentsPage, SquareFeedPage, SquareFeedQuery, SquarePost,
-    TraderFullSnapshot, DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
-    DEFAULT_FSTREAM_WS_URLS,
+    AnomalyWsEvent, BinanceNetError, CopyTradeClient, DerivativesClient, EndpointPool,
+    FuturesMarketClient, FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery,
+    PersonalAccountClient, SquareClient, SquareCommentsPage, SquareFeedPage, SquareFeedQuery,
+    SquarePost, TraderFullSnapshot, DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS,
+    DEFAULT_FAPI_ENDPOINTS, DEFAULT_FSTREAM_WS_URLS,
 };
 use bcm_core::{
     compare_personal_vs_trader, redact_secret, AlertCategory, AlertEvent, AlertSeverity,
@@ -139,6 +139,8 @@ pub struct AppUpdateProgress {
 const GITHUB_RELEASES_LATEST_URL: &str =
     "https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest";
 
+type InflightLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+
 pub struct AppCoreState {
     pub storage: Arc<Storage>,
     pub endpoint_pool: RwLock<Arc<EndpointPool>>,
@@ -149,6 +151,8 @@ pub struct AppCoreState {
     pub anomaly_ws_tx: mpsc::Sender<AnomalyWsEvent>,
     pub anomaly_ws_rx: Mutex<Option<mpsc::Receiver<AnomalyWsEvent>>>,
     pub funding_cache: RwLock<Vec<FundingRateRankItem>>,
+    pub derivatives_cache: RwLock<HashMap<(String, String), DerivativesOverview>>,
+    pub derivatives_inflight: tokio::sync::Mutex<InflightLockMap>,
     pub recent_liquidations: RwLock<VecDeque<LiquidationOrderTick>>,
     pub futures_specs_cache: Arc<RwLock<HashMap<String, SymbolTradeSpec>>>,
     pub futures_ws_cancel: Mutex<Option<CancellationToken>>,
@@ -215,6 +219,8 @@ impl AppCoreState {
             anomaly_ws_tx,
             anomaly_ws_rx: Mutex::new(Some(anomaly_ws_rx)),
             funding_cache: RwLock::new(Vec::new()),
+            derivatives_cache: RwLock::new(HashMap::new()),
+            derivatives_inflight: tokio::sync::Mutex::new(HashMap::new()),
             recent_liquidations: RwLock::new(VecDeque::new()),
             futures_specs_cache: Arc::new(RwLock::new(HashMap::new())),
             futures_ws_cancel: Mutex::new(None),
@@ -273,6 +279,89 @@ impl AppCoreState {
             .map(|s| s.proxy_mode)
             .unwrap_or_default();
         DerivativesClient::with_proxy(pool, &proxy)
+    }
+
+    pub const DERIVATIVES_CACHE_TTL_MS: i64 = 25_000;
+
+    fn normalize_derivatives_cache_key(symbol: &str, period: &str) -> (String, String) {
+        let sym = symbol.trim().to_ascii_uppercase();
+        let per = match period.trim() {
+            "15m" => "15m",
+            "1h" => "1h",
+            "4h" => "4h",
+            _ => "5m",
+        }
+        .to_string();
+        (sym, per)
+    }
+
+    pub async fn get_or_fetch_derivatives_overview_with_client(
+        &self,
+        client: &DerivativesClient,
+        symbol: &str,
+        period: &str,
+        max_age_ms: i64,
+    ) -> Result<DerivativesOverview, BinanceNetError> {
+        let key = Self::normalize_derivatives_cache_key(symbol, period);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if max_age_ms > 0 {
+            let guard = self.derivatives_cache.read().await;
+            if let Some(cached) = guard.get(&key) {
+                if now_ms.saturating_sub(cached.fetched_at_ms) <= max_age_ms {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let key_lock = {
+            let mut inflight = self.derivatives_inflight.lock().await;
+            inflight
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _permit = key_lock.lock().await;
+
+        if max_age_ms > 0 {
+            let now_after = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let guard = self.derivatives_cache.read().await;
+            if let Some(cached) = guard.get(&key) {
+                if now_after.saturating_sub(cached.fetched_at_ms) <= max_age_ms {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let mut rates = self.funding_cache.read().await.clone();
+        if rates.is_empty() {
+            if let Ok(fresh) = client.fetch_perpetual_funding_rates().await {
+                let mut w = self.funding_cache.write().await;
+                *w = fresh.clone();
+                rates = fresh;
+            }
+        }
+        let liqs: Vec<LiquidationOrderTick> = self
+            .recent_liquidations
+            .read()
+            .await
+            .iter()
+            .cloned()
+            .collect();
+        let cg_key = self.storage.get_secret("coinglass_api_key").ok().flatten();
+        let ov = client
+            .fetch_derivatives_overview(&key.0, &key.1, &rates, &liqs, cg_key.as_deref())
+            .await?;
+        {
+            let mut w = self.derivatives_cache.write().await;
+            w.insert(key, ov.clone());
+        }
+        Ok(ov)
     }
 
     pub async fn futures_client(&self) -> FuturesMarketClient {
@@ -1052,24 +1141,13 @@ pub async fn get_derivatives_overview(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<DerivativesOverview, String> {
     let client = state.derivatives_client().await;
-    let mut rates = state.funding_cache.read().await.clone();
-    if rates.is_empty() {
-        if let Ok(fresh) = client.fetch_perpetual_funding_rates().await {
-            let mut w = state.funding_cache.write().await;
-            *w = fresh.clone();
-            rates = fresh;
-        }
-    }
-    let liqs: Vec<LiquidationOrderTick> = state
-        .recent_liquidations
-        .read()
-        .await
-        .iter()
-        .cloned()
-        .collect();
-    let cg_key = state.storage.get_secret("coinglass_api_key").ok().flatten();
-    client
-        .fetch_derivatives_overview(&symbol, &period, &rates, &liqs, cg_key.as_deref())
+    state
+        .get_or_fetch_derivatives_overview_with_client(
+            &client,
+            &symbol,
+            &period,
+            AppCoreState::DERIVATIVES_CACHE_TTL_MS,
+        )
         .await
         .map_err(|e| e.to_string())
 }
@@ -1909,5 +1987,112 @@ mod tests {
             test_res.message
         );
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_derivatives_overview_cache_coalesces_concurrent_bursts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let oi_hits = Arc::new(AtomicUsize::new(0));
+        let oi_hits_clone = oi_hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let hits = oi_hits_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let fut_next = now_ms + 3_600_000;
+                    let body = if first.contains("/fapi/v1/premiumIndex?symbol=BTCUSDT") {
+                        format!(
+                            r#"{{"symbol":"BTCUSDT","markPrice":"45100.0","indexPrice":"45110.0","lastFundingRate":"0.0001","nextFundingTime":{fut_next}}}"#
+                        )
+                    } else if first.contains("/fapi/v1/premiumIndex") {
+                        format!(
+                            r#"[{{"symbol":"BTCUSDT","markPrice":"45100.0","indexPrice":"45110.0","lastFundingRate":"0.0001","nextFundingTime":{fut_next}}}]"#
+                        )
+                    } else if first.contains("/futures/data/openInterestHist") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        r#"[{"symbol":"BTCUSDT","sumOpenInterest":"110000.0","sumOpenInterestValue":"4950000000.0","timestamp":1796453100000},{"symbol":"BTCUSDT","sumOpenInterest":"113700.0","sumOpenInterestValue":"5127870000.0","timestamp":1796453400000}]"#.to_string()
+                    } else if first.contains("/futures/data/topLongShortPositionRatio") {
+                        r#"[{"symbol":"BTCUSDT","longAccount":"0.60","shortAccount":"0.40","longShortRatio":"1.50","timestamp":1796453400000}]"#.to_string()
+                    } else if first.contains("/futures/data/takerlongshortRatio") {
+                        r#"[{"buySellRatio":"1.10","buyVol":"550.0","sellVol":"500.0","timestamp":1796453400000}]"#.to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = DerivativesClient::new(pool);
+        let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
+
+        let (r1, r2, r3) = tokio::join!(
+            state.get_or_fetch_derivatives_overview_with_client(
+                &client,
+                "BTCUSDT",
+                "5m",
+                AppCoreState::DERIVATIVES_CACHE_TTL_MS,
+            ),
+            state.get_or_fetch_derivatives_overview_with_client(
+                &client,
+                "btcusdt",
+                "5m",
+                AppCoreState::DERIVATIVES_CACHE_TTL_MS,
+            ),
+            state.get_or_fetch_derivatives_overview_with_client(
+                &client,
+                "BTCUSDT",
+                "5m",
+                AppCoreState::DERIVATIVES_CACHE_TTL_MS,
+            ),
+        );
+        let ov1 = r1.expect("ov1");
+        let ov2 = r2.expect("ov2");
+        let ov3 = r3.expect("ov3");
+        let ov4 = state
+            .get_or_fetch_derivatives_overview_with_client(
+                &client,
+                "BTCUSDT",
+                "5m",
+                AppCoreState::DERIVATIVES_CACHE_TTL_MS,
+            )
+            .await
+            .expect("ov4 cached");
+
+        assert_eq!(ov1.symbol, "BTCUSDT");
+        assert!((ov2.current_oi_usdt - ov1.current_oi_usdt).abs() < 1.0);
+        assert!((ov3.current_oi_usdt - ov1.current_oi_usdt).abs() < 1.0);
+        assert!((ov4.current_oi_usdt - ov1.current_oi_usdt).abs() < 1.0);
+        assert_eq!(
+            oi_hits.load(Ordering::SeqCst),
+            1,
+            "Concurrent startup callers + cache hit must issue only 1 upstream OI request"
+        );
     }
 }
