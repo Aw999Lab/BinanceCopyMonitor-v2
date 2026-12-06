@@ -595,6 +595,36 @@ table.bn-tbl td {
   .ar-container {
     padding: 14px 12px calc(76px + env(safe-area-inset-bottom));
   }
+  .ct-container.ct-lobby {
+    padding-left: 0;
+    padding-right: 0;
+  }
+  .ct-hero,
+  .ct-tabs-bar,
+  .ct-filter-row,
+  .ct-section-title,
+  .ct-table-wrap,
+  .ct-empty-msg {
+    padding-left: 15px;
+    padding-right: 15px;
+  }
+  .ct-hero {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .ct-hero-title {
+    font-size: 24px;
+    line-height: 32px;
+  }
+  .ct-cards-grid {
+    gap: 10px;
+  }
+  .ct-card {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+    padding: 16px 15px;
+  }
   .bn-footer {
     display: none;
   }
@@ -681,9 +711,64 @@ table.bn-tbl td {
 
 /* ==================== M2: 1:1 Copy-Trading Lobby & Lead Detail ==================== */
 .ct-container {
-  max-width: 1200px;
+  max-width: 1248px;
   margin: 0 auto;
-  padding: 24px 16px 56px;
+  padding: 24px 24px 56px;
+  min-height: calc(100vh - 64px);
+}
+
+.ct-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 396px;
+  gap: 24px;
+  align-items: center;
+  padding: 8px 0 18px;
+}
+
+.ct-hero-title {
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 40px;
+  color: var(--color-PrimaryText);
+}
+
+.ct-hero-sub {
+  color: var(--color-SecondaryText);
+  font-size: 13px;
+  line-height: 20px;
+  margin-top: 8px;
+}
+
+.ct-hero-card {
+  background: var(--color-CardBg);
+  border: 1px solid var(--color-Line);
+  border-radius: 12px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ct-section-title {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 24px;
+  color: var(--color-PrimaryText);
+  margin: 18px 0 12px;
+}
+
+.ct-card-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: auto;
+}
+
+@media (max-width: 960px) {
+  .ct-hero {
+    grid-template-columns: 1fr;
+    gap: 14px;
+  }
 }
 
 .ct-filter-row {

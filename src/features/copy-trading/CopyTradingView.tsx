@@ -185,31 +185,214 @@ export function CopyTradingView({
     }
   }
 
+  const handleToggleCardWatch = async (card: LobbyTraderCard, isWatched: boolean) => {
+    const nextList = isWatched
+      ? await bridge.removeWatchedTrader(card.portfolio_id)
+      : await bridge.upsertWatchedTrader({
+          portfolio_id: card.portfolio_id,
+          nickname: card.nickname,
+          avatar_url: card.avatar_url,
+          tier: 'StandardSilent',
+          alerts_enabled: true,
+          phone_call_enabled: false,
+          added_at_ms: Date.now(),
+        });
+    onRefreshWatched(nextList);
+  };
+
+  const renderTraderCard = (card: LobbyTraderCard) => {
+    const isWatched = watched.some((w) => w.portfolio_id === card.portfolio_id);
+    return (
+      <div
+        key={card.portfolio_id}
+        className="ct-card"
+        onClick={() => void openTraderDetail(card.portfolio_id)}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+            <div
+              style={{
+                width: 44,
+                height: 44,
+                borderRadius: '50%',
+                background: '#29313D',
+                border: '1.5px solid #D89F00',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontWeight: 700,
+                color: 'var(--color-BtnBg)',
+                overflow: 'hidden',
+              }}
+            >
+              {card.avatar_url ? (
+                <img
+                  src={card.avatar_url}
+                  alt={card.nickname}
+                  style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                />
+              ) : (
+                card.nickname.slice(0, 1)
+              )}
+            </div>
+            <div>
+              <div style={{ fontSize: 15, fontWeight: 700 }}>{card.nickname}</div>
+              <div
+                style={{
+                  color: 'var(--color-TertiaryText)',
+                  fontSize: 11,
+                  marginTop: 2,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 4,
+                }}
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5s-3 1.34-3 3 1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5z" />
+                </svg>
+                <span>
+                  {card.current_copy_count}/{card.max_copy_count}
+                </span>
+                {isWatched && (
+                  <span style={{ color: 'var(--color-PrimaryYellow)', marginLeft: 4 }}>
+                    ● 监控中
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {card.tags.length > 0 && (
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+            {card.tags.map((t) => (
+              <span key={t} className="micro-badge">
+                {t}
+              </span>
+            ))}
+          </div>
+        )}
+
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div>
+            <div style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+              收益率 ({timeRange})
+            </div>
+            <div
+              style={{
+                fontSize: 20,
+                fontWeight: 700,
+                color: card.roi >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                lineHeight: '24px',
+              }}
+            >
+              {card.roi >= 0 ? '+' : ''}
+              {card.roi.toFixed(2)}%
+            </div>
+            <div style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
+              PnL {card.pnl >= 0 ? '+' : ''}
+              {card.pnl.toLocaleString('en-US', { maximumFractionDigits: 0 })} U
+            </div>
+          </div>
+          <MiniDualSparkline points={card.sparkline} />
+        </div>
+
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(3, 1fr)',
+            gap: 6,
+            paddingTop: 10,
+            borderTop: '1px solid var(--color-LineSubtle)',
+            fontSize: 11,
+          }}
+        >
+          <div>
+            <div style={{ color: 'var(--color-TertiaryText)' }}>AUM</div>
+            <b>{(card.aum / 10000).toFixed(1)}万U</b>
+          </div>
+          <div>
+            <div style={{ color: 'var(--color-TertiaryText)' }}>最大回撤</div>
+            <b>{card.mdd.toFixed(1)}%</b>
+          </div>
+          <div style={{ textAlign: 'right' }}>
+            <div style={{ color: 'var(--color-TertiaryText)' }}>夏普</div>
+            <b>{card.sharp_ratio !== null ? card.sharp_ratio.toFixed(2) : '--'}</b>
+          </div>
+        </div>
+
+        <div className="ct-card-actions" onClick={(e) => e.stopPropagation()}>
+          <button
+            type="button"
+            className="bn-btn-gray"
+            style={{ height: 34, fontWeight: 600 }}
+            onClick={() => void handleToggleCardWatch(card, isWatched)}
+          >
+            {isWatched ? '已监控' : '加入监控'}
+          </button>
+          <button
+            type="button"
+            className="bn-btn-yellow"
+            style={{ height: 34 }}
+            onClick={() => void openTraderDetail(card.portfolio_id)}
+          >
+            穿透详情
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const hasSecondaryGroup = cards.length > 4 && !searchInput.trim() && (dataType === 'PNL' || dataType === 'ROI');
+  const primaryTitle = dataType === 'ROI' ? '高收益' : '高盈亏';
+  const secondaryTitle = dataType === 'ROI' ? '高盈亏' : '高收益';
+  const primaryCards = hasSecondaryGroup ? cards.slice(0, 4) : cards;
+  const secondaryCards = hasSecondaryGroup
+    ? [...cards.slice(4)].sort((a, b) => (dataType === 'ROI' ? b.pnl - a.pnl : b.roi - a.roi))
+    : [];
+
   return (
-    <div className="ct-container">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: 12 }}>
+    <div className="ct-container ct-lobby">
+      <div className="ct-hero">
         <div>
-          <div style={{ fontSize: 28, fontWeight: 700, lineHeight: '36px' }}>合约跟单交易</div>
-          <div style={{ color: 'var(--color-SecondaryText)', fontSize: 13, marginTop: 6 }}>
+          <div className="ct-hero-title">合约跟单交易</div>
+          <div className="ct-hero-sub">
             公开仓位直读 + 隐藏仓位通过 60 天成交与历史平仓记录自动回放穿透 · 三层真实杠杆透视
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-          <span style={{ color: 'var(--color-TertiaryText)' }}>常用直达:</span>
-          {PRESET_TRADERS.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              className="bn-tiny-btn"
-              onClick={() => void openTraderDetail(p.id)}
-            >
-              {`直达: ${p.label}`}
-            </button>
-          ))}
+
+        <div className="ct-hero-card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+            <div>
+              <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--color-PrimaryText)' }}>
+                热门带单员直达穿透
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginTop: 3 }}>
+                一键查看真实有效杠杆与 60 天操作时间线
+              </div>
+            </div>
+            <svg width="36" height="36" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+              <rect x="2" y="2" width="32" height="32" rx="8" fill="#29313D" />
+              <path d="M9 23L15 17L19 20L27 12" stroke="#FCD535" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M22 12H27V17" stroke="#2EBD85" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </div>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+            {PRESET_TRADERS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => void openTraderDetail(p.id)}
+              >
+                {`直达: ${p.label}`}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
-      <div className="bn-line-tabs" style={{ padding: 0, marginTop: 18 }}>
+      <div className="bn-line-tabs ct-tabs-bar" style={{ paddingLeft: 0, paddingRight: 0 }}>
         <button
           type="button"
           className={`bn-line-tab ${lobbyTab === 'all' ? 'active' : ''}`}
@@ -290,142 +473,37 @@ export function CopyTradingView({
           </div>
 
           {lobbyError && (
-            <div style={{ color: 'var(--color-Sell)', marginBottom: 14 }}>
+            <div className="ct-empty-msg" style={{ color: 'var(--color-Sell)', marginBottom: 14 }}>
               大厅加载异常：{lobbyError}
             </div>
           )}
 
-          <div className="ct-cards-grid num">
-            {cards.map((card) => {
-              const isWatched = watched.some((w) => w.portfolio_id === card.portfolio_id);
-              return (
-                <div
-                  key={card.portfolio_id}
-                  className="ct-card"
-                  onClick={() => void openTraderDetail(card.portfolio_id)}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                    <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-                      <div
-                        style={{
-                          width: 44,
-                          height: 44,
-                          borderRadius: '50%',
-                          background: '#29313D',
-                          border: '1.5px solid #D89F00',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          fontWeight: 700,
-                          color: 'var(--color-BtnBg)',
-                          overflow: 'hidden',
-                        }}
-                      >
-                        {card.avatar_url ? (
-                          <img
-                            src={card.avatar_url}
-                            alt={card.nickname}
-                            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                          />
-                        ) : (
-                          card.nickname.slice(0, 1)
-                        )}
-                      </div>
-                      <div>
-                        <div style={{ fontSize: 15, fontWeight: 700 }}>{card.nickname}</div>
-                        <div
-                          style={{
-                            color: 'var(--color-TertiaryText)',
-                            fontSize: 11,
-                            marginTop: 2,
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 4,
-                          }}
-                        >
-                          <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                            <path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5s-3 1.34-3 3 1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5z" />
-                          </svg>
-                          <span>
-                            {card.current_copy_count}/{card.max_copy_count}
-                          </span>
-                          {isWatched && (
-                            <span style={{ color: 'var(--color-PrimaryYellow)', marginLeft: 4 }}>
-                              ● 监控中
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+          {primaryCards.length > 0 && (
+            <section aria-label={primaryTitle}>
+              <h2 className="ct-section-title">{primaryTitle}</h2>
+              <div className="ct-cards-grid num">
+                {primaryCards.map(renderTraderCard)}
+              </div>
+            </section>
+          )}
 
-                  {card.tags.length > 0 && (
-                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                      {card.tags.map((t) => (
-                        <span key={t} className="micro-badge">
-                          {t}
-                        </span>
-                      ))}
-                    </div>
-                  )}
+          {secondaryCards.length > 0 && (
+            <section aria-label={secondaryTitle}>
+              <h2 className="ct-section-title">{secondaryTitle}</h2>
+              <div className="ct-cards-grid num">
+                {secondaryCards.map(renderTraderCard)}
+              </div>
+            </section>
+          )}
 
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <div>
-                      <div style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                        收益率 ({timeRange})
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 20,
-                          fontWeight: 700,
-                          color: card.roi >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                          lineHeight: '24px',
-                        }}
-                      >
-                        {card.roi >= 0 ? '+' : ''}
-                        {card.roi.toFixed(2)}%
-                      </div>
-                      <div style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
-                        PnL {card.pnl >= 0 ? '+' : ''}
-                        {card.pnl.toLocaleString('en-US', { maximumFractionDigits: 0 })} U
-                      </div>
-                    </div>
-                    <MiniDualSparkline points={card.sparkline} />
-                  </div>
-
-                  <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(3, 1fr)',
-                      gap: 6,
-                      paddingTop: 10,
-                      borderTop: '1px solid var(--color-LineSubtle)',
-                      fontSize: 11,
-                    }}
-                  >
-                    <div>
-                      <div style={{ color: 'var(--color-TertiaryText)' }}>AUM</div>
-                      <b>{(card.aum / 10000).toFixed(1)}万U</b>
-                    </div>
-                    <div>
-                      <div style={{ color: 'var(--color-TertiaryText)' }}>最大回撤</div>
-                      <b>{card.mdd.toFixed(1)}%</b>
-                    </div>
-                    <div style={{ textAlign: 'right' }}>
-                      <div style={{ color: 'var(--color-TertiaryText)' }}>夏普</div>
-                      <b>{card.sharp_ratio !== null ? card.sharp_ratio.toFixed(2) : '--'}</b>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-            {!loadingLobby && cards.length === 0 && !lobbyError && (
-              <div style={{ color: 'var(--color-TertiaryText)' }}>未查询到符合筛选条件的带单项目</div>
-            )}
-          </div>
+          {!loadingLobby && cards.length === 0 && !lobbyError && (
+            <div className="ct-empty-msg" style={{ color: 'var(--color-TertiaryText)' }}>
+              未查询到符合筛选条件的带单项目
+            </div>
+          )}
         </>
       ) : (
-        <div style={{ marginTop: 16 }}>
+        <div className="ct-table-wrap" style={{ marginTop: 16 }}>
           <table className="bn-tbl num">
             <thead>
               <tr>

@@ -1235,4 +1235,56 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(document.querySelector('.ticker-tape')).toBeInTheDocument();
     expect(document.querySelector('.bn-footer')).toBeInTheDocument();
   });
+
+  it('renders copy-trading hero banner, grouped section titles, and card bottom action buttons (#43)', async () => {
+    const user = userEvent.setup();
+    const baseBridge = createMockBridge();
+    const basePage = await baseBridge.queryCopyLobby({
+      page_number: 1,
+      page_size: 20,
+      time_range: '30D',
+      data_type: 'PNL',
+      nickname: '',
+      hide_full: false,
+    });
+    const baseCard = basePage.items[0];
+    const extraCards = ['AlphaOne', 'BetaTwo', 'GammaThree', 'DeltaFour', 'EpsilonFive'].map(
+      (nick, idx) => ({
+        ...baseCard,
+        portfolio_id: `900000000000000000${idx}`,
+        nickname: nick,
+        pnl: 500_000 - idx * 50_000,
+        roi: 80 + idx * 40,
+      }),
+    );
+
+    const bridge = createMockBridge({
+      queryCopyLobby: vi.fn().mockResolvedValue({
+        total: extraCards.length,
+        items: extraCards,
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '跟单交易' }));
+
+    expect(await screen.findByText('热门带单员直达穿透')).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '高盈亏' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '高收益' })).toBeInTheDocument();
+
+    const detailBtns = screen.getAllByRole('button', { name: '穿透详情' });
+    const watchBtns = screen.getAllByRole('button', { name: '加入监控' });
+    expect(detailBtns.length).toBe(5);
+    expect(watchBtns.length).toBe(5);
+
+    await user.click(watchBtns[0]);
+    expect(bridge.upsertWatchedTrader).toHaveBeenCalledWith(
+      expect.objectContaining({
+        portfolio_id: '9000000000000000000',
+        nickname: 'AlphaOne',
+        tier: 'StandardSilent',
+        phone_call_enabled: false,
+      }),
+    );
+  });
 });
