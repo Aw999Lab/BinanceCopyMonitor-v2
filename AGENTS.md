@@ -23,6 +23,7 @@ Before changing code, read [LESSONS.md](LESSONS.md): what recent merged work got
 1. **1:1 Binance Native Visual System**: Strictly use `#181A20` dark / `#FFFFFF` light palette, `BinanceNova` typography, and crisp `<svg>` icons. Never introduce rough emojis or re-add stripped bloat (Spot, Earn, C2C, NFT, login ads, or Square write/comment inputs).
 2. **Native Client Only**: Deliver standalone Windows `.exe` / NSIS Setup installer and Android `.apk` via Tauri 2. Never convert the app into a hosted web service.
 3. **GitHub Issue → Release Loop**: Every user-reported problem or feature request must be tracked in GitHub Issues (`gh issue`), closed with verified commits, and delivered to the user via a green-CI GitHub Release (`gh release`).
+4. **Public Privacy Redline**: Never post absolute local paths, OS usernames, hostnames, PIDs, IPs, tokens or screenshots containing personal data to GitHub (issues, PRs, comments, release notes, commits); use `%LOCALAPPDATA%`-style placeholders.
 
 ## 6. Continuous Dogfooding & Autonomous Development Policy
 
