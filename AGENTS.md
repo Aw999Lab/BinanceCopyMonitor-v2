@@ -23,3 +23,10 @@ Before changing code, read [LESSONS.md](LESSONS.md): what recent merged work got
 1. **1:1 Binance Native Visual System**: Strictly use `#181A20` dark / `#FFFFFF` light palette, `BinanceNova` typography, and crisp `<svg>` icons. Never introduce rough emojis or re-add stripped bloat (Spot, Earn, C2C, NFT, login ads, or Square write/comment inputs).
 2. **Native Client Only**: Deliver standalone Windows `.exe` / NSIS Setup installer and Android `.apk` via Tauri 2. Never convert the app into a hosted web service.
 3. **GitHub Issue → Release Loop**: Every user-reported problem or feature request must be tracked in GitHub Issues (`gh issue`), closed with verified commits, and delivered to the user via a green-CI GitHub Release (`gh release`).
+
+## 6. Continuous Dogfooding & Autonomous Development Policy
+
+1. **Issue Claim Lock (`in-progress`)**: Before creating `.worktrees/<task-slug>`, verify the target Issue does not already carry the `in-progress` label. Claim it first with `gh issue edit <N> --add-label in-progress --add-assignee @me` and post a comment noting your session ID and branch name. Never open a second worktree on an already-claimed Issue.
+2. **Autonomous Fix & Trim Scope**: Agents may autonomously open Issues and ship fixes for bugs, data accuracy discrepancies, performance regressions, UI friction, small usability improvements discovered while dogfooding, and pruning unused/redundant features. Every autonomous Issue must include concrete dogfooding evidence (`dogfood-runs/<id>` Run ID, screenshot path, or crash log).
+3. **Large Feature Proposals (`proposal` Lazy Consensus)**: New top-level tabs or milestone-sized features must be opened as an Issue with the `proposal` label. If the user does not close it or label it `wontfix` within 24 hours, the agent may proceed with implementation. Section 5 product decisions remain non-negotiable.
+4. **Weekly Digest (Informational Only)**: Every Sunday, the autonomous maintainer loop files a weekly health digest Issue summarizing fixes shipped, open `proposal`s, and candidates for feature removal — purely to keep the user informed without blocking releases.

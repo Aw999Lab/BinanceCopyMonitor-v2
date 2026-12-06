@@ -1,0 +1,122 @@
+param(
+    [string]$Repo = "Aw999Lab/BinanceCopyMonitor-v2",
+    [string]$Tag = "",
+    [switch]$Force,
+    [switch]$Json
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$RunsDir = Join-Path $RepoRoot "dogfood-runs"
+$TmpDir = Join-Path $RunsDir "tmp"
+$StateFile = Join-Path $RunsDir "installed.json"
+New-Item -ItemType Directory -Force -Path $RunsDir, $TmpDir | Out-Null
+
+$tauriConfPath = Join-Path $RepoRoot "src-tauri\crates\bcm-app\tauri.conf.json"
+$productName = "Binance"
+if (Test-Path $tauriConfPath) {
+    $tauriConf = Get-Content $tauriConfPath -Raw | ConvertFrom-Json
+    if ($tauriConf.productName) {
+        $productName = [string]$tauriConf.productName
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($Tag)) {
+    $relJson = gh release view --repo $Repo --json tagName | ConvertFrom-Json
+    $targetTag = [string]$relJson.tagName
+} else {
+    $targetTag = $Tag.Trim()
+}
+
+if ([string]::IsNullOrWhiteSpace($targetTag)) {
+    throw "Failed to resolve target release tag for $Repo"
+}
+
+function Resolve-InstalledExe {
+    param([string]$Product)
+    $candidates = @(
+        @(
+            (Join-Path $env:LOCALAPPDATA "$Product\binance-copy-monitor.exe"),
+            (Join-Path $env:ProgramFiles "$Product\binance-copy-monitor.exe"),
+            (Join-Path ${env:ProgramFiles(x86)} "$Product\binance-copy-monitor.exe")
+        ) | Where-Object { $_ -and (Test-Path $_ -PathType Leaf) }
+    )
+    if ($candidates.Count -gt 0) {
+        return [string]$candidates[0]
+    }
+    return $null
+}
+
+if (-not $Force -and (Test-Path $StateFile)) {
+    try {
+        $prev = Get-Content $StateFile -Raw | ConvertFrom-Json
+        if ($prev.tag -eq $targetTag -and $prev.exe_path -and (Test-Path $prev.exe_path -PathType Leaf)) {
+            $result = [ordered]@{
+                tag = $targetTag
+                exe_path = $prev.exe_path
+                skipped = $true
+                installed_at = $prev.installed_at
+            }
+            if ($Json) {
+                $result | ConvertTo-Json -Compress
+            } else {
+                Write-Output $prev.exe_path
+            }
+            exit 0
+        }
+    } catch {
+        # Re-install if state file is corrupted
+    }
+}
+
+$dlDir = Join-Path $TmpDir $targetTag
+if (Test-Path $dlDir) {
+    Remove-Item -Recurse -Force $dlDir
+}
+New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+
+Write-Host "==> Downloading $targetTag Windows amd64 NSIS setup..." -ForegroundColor Cyan
+gh release download $targetTag --repo $Repo --pattern "*windows-amd64-setup.exe" --dir $dlDir
+if ($LASTEXITCODE -ne 0) {
+    throw "gh release download failed for $targetTag"
+}
+
+$setup = Get-ChildItem $dlDir -Filter "*windows-amd64-setup.exe" | Select-Object -First 1
+if (-not $setup) {
+    throw "No *windows-amd64-setup.exe found in $dlDir"
+}
+
+Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 600
+
+Write-Host "==> Installing $($setup.Name) silently (/S)..." -ForegroundColor Cyan
+$proc = Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait -PassThru
+if ($proc.ExitCode -ne 0) {
+    throw "NSIS silent install failed with exit code $($proc.ExitCode)"
+}
+
+$exePath = Resolve-InstalledExe -Product $productName
+if (-not $exePath) {
+    throw "Installed binary binance-copy-monitor.exe not found under LOCALAPPDATA or ProgramFiles for product '$productName'"
+}
+
+$state = [ordered]@{
+    tag = $targetTag
+    exe_path = $exePath
+    setup_file = $setup.Name
+    installed_at = (Get-Date).ToUniversalTime().ToString("o")
+}
+$state | ConvertTo-Json | Set-Content -Path $StateFile -Encoding UTF8
+
+$out = [ordered]@{
+    tag = $targetTag
+    exe_path = $exePath
+    skipped = $false
+    installed_at = $state.installed_at
+}
+if ($Json) {
+    $out | ConvertTo-Json -Compress
+} else {
+    Write-Output $exePath
+}
