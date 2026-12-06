@@ -29,6 +29,58 @@ type ElfFilter = 'ALL' | 'MOVE' | 'WHALE_VOL' | 'DERIV' | 'TARGET';
 const QUICK_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT'] as const;
 const PERIODS = ['5m', '15m', '1h', '4h'] as const;
 
+type AnomalyNumericFieldKey =
+  | 'rapid_move_1m_pct'
+  | 'rapid_move_5m_pct'
+  | 'whale_trade_usdt'
+  | 'cascade_liq_60s_usdt'
+  | 'extreme_funding_pct'
+  | 'oi_surge_5m_pct'
+  | 'volume_surge_mult'
+  | 'symbol_cooldown_secs';
+
+const ANOMALY_NUMERIC_FIELDS: ReadonlyArray<{
+  key: AnomalyNumericFieldKey;
+  label: string;
+  min: number;
+  fallback: number;
+  isInteger?: boolean;
+}> = [
+  { key: 'rapid_move_1m_pct', label: '1m 急涨急跌幅度 (%)', min: 0.1, fallback: 2.2 },
+  { key: 'rapid_move_5m_pct', label: '5m 急涨急跌幅度 (%)', min: 0.2, fallback: 4.0 },
+  { key: 'whale_trade_usdt', label: '主力大单成交额门槛 (USDT)', min: 1000, fallback: 500000, isInteger: true },
+  { key: 'cascade_liq_60s_usdt', label: '60s 连环爆仓门槛 (USDT)', min: 1000, fallback: 500000, isInteger: true },
+  { key: 'extreme_funding_pct', label: '极端资金费率阈值 (%)', min: 0.01, fallback: 0.1 },
+  { key: 'oi_surge_5m_pct', label: '5m OI 持仓突增阈值 (%)', min: 0.2, fallback: 3.0 },
+  { key: 'volume_surge_mult', label: '1m 放量激增倍数 (x)', min: 1.2, fallback: 3.5 },
+  { key: 'symbol_cooldown_secs', label: '同币种防骚扰冷却秒数 (s)', min: 30, fallback: 300, isInteger: true },
+];
+
+function configToTextDraft(cfg: AnomalyRuleConfig): Record<AnomalyNumericFieldKey, string> {
+  return {
+    rapid_move_1m_pct: String(cfg.rapid_move_1m_pct),
+    rapid_move_5m_pct: String(cfg.rapid_move_5m_pct),
+    whale_trade_usdt: String(cfg.whale_trade_usdt),
+    cascade_liq_60s_usdt: String(cfg.cascade_liq_60s_usdt),
+    extreme_funding_pct: String(cfg.extreme_funding_pct),
+    oi_surge_5m_pct: String(cfg.oi_surge_5m_pct),
+    volume_surge_mult: String(cfg.volume_surge_mult),
+    symbol_cooldown_secs: String(cfg.symbol_cooldown_secs),
+  };
+}
+
+function parseAnomalyNumericField(
+  raw: string,
+  field: { min: number; fallback: number; isInteger?: boolean },
+): number {
+  const num = Number(raw.replace(/,/g, '').trim());
+  if (!Number.isFinite(num) || raw.trim() === '') {
+    return field.fallback;
+  }
+  const normalized = field.isInteger ? Math.round(num) : num;
+  return Math.max(field.min, normalized);
+}
+
 function formatCompactUsd(val: number): string {
   const abs = Math.abs(val);
   if (abs >= 1_000_000_000) return `$${(val / 1_000_000_000).toFixed(2)}B`;
@@ -148,9 +200,13 @@ export function AnomalyRadarView({
 
   // Editable AnomalyRuleConfig draft
   const [cfgDraft, setCfgDraft] = useState<AnomalyRuleConfig>(ruleConfig);
+  const [cfgText, setCfgText] = useState<Record<AnomalyNumericFieldKey, string>>(() =>
+    configToTextDraft(ruleConfig),
+  );
 
   useEffect(() => {
     setCfgDraft(ruleConfig);
+    setCfgText(configToTextDraft(ruleConfig));
   }, [ruleConfig]);
 
   const fetchOverview = async (sym: string, per: string) => {
@@ -259,9 +315,23 @@ export function AnomalyRadarView({
     }
   };
 
+  const handleCommitConfigField = (key: AnomalyNumericFieldKey) => {
+    const field = ANOMALY_NUMERIC_FIELDS.find((f) => f.key === key);
+    if (!field) return;
+    const val = parseAnomalyNumericField(cfgText[key], field);
+    setCfgDraft((prev) => ({ ...prev, [key]: val }));
+    setCfgText((prev) => ({ ...prev, [key]: String(val) }));
+  };
+
   const handleSaveConfig = async () => {
+    const normalizedCfg: AnomalyRuleConfig = { ...cfgDraft };
+    for (const field of ANOMALY_NUMERIC_FIELDS) {
+      normalizedCfg[field.key] = parseAnomalyNumericField(cfgText[field.key], field);
+    }
+    setCfgDraft(normalizedCfg);
+    setCfgText(configToTextDraft(normalizedCfg));
     try {
-      const saved = await bridge.saveAnomalyRuleConfig(cfgDraft);
+      const saved = await bridge.saveAnomalyRuleConfig(normalizedCfg);
       onRefreshConfig(saved);
       setRuleStatusMsg('短线精灵异动阈值与防骚扰冷却参数已生效并持久化');
     } catch (err) {
@@ -1087,137 +1157,32 @@ export function AnomalyRadarView({
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <div>
-                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>1m 急涨急跌幅度 (%)</div>
-                <div className="bn-field" style={{ height: 34 }}>
-                  <input
-                    type="number"
-                    step="0.1"
-                    value={cfgDraft.rapid_move_1m_pct}
-                    onChange={(e) =>
-                      setCfgDraft({
-                        ...cfgDraft,
-                        rapid_move_1m_pct: Math.max(0.1, Number(e.target.value) || 2.2),
-                      })
-                    }
-                  />
-                </div>
-              </div>
-              <div>
-                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>5m 急涨急跌幅度 (%)</div>
-                <div className="bn-field" style={{ height: 34 }}>
-                  <input
-                    type="number"
-                    step="0.2"
-                    value={cfgDraft.rapid_move_5m_pct}
-                    onChange={(e) =>
-                      setCfgDraft({
-                        ...cfgDraft,
-                        rapid_move_5m_pct: Math.max(0.2, Number(e.target.value) || 4.0),
-                      })
-                    }
-                  />
-                </div>
-              </div>
-
-              <div>
-                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>主力大单成交额门槛 (USDT)</div>
-                <div className="bn-field" style={{ height: 34 }}>
-                  <input
-                    type="number"
-                    step="50000"
-                    value={cfgDraft.whale_trade_usdt}
-                    onChange={(e) =>
-                      setCfgDraft({
-                        ...cfgDraft,
-                        whale_trade_usdt: Math.max(1000, Number(e.target.value) || 500000),
-                      })
-                    }
-                  />
-                </div>
-              </div>
-              <div>
-                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>60s 连环爆仓门槛 (USDT)</div>
-                <div className="bn-field" style={{ height: 34 }}>
-                  <input
-                    type="number"
-                    step="50000"
-                    value={cfgDraft.cascade_liq_60s_usdt}
-                    onChange={(e) =>
-                      setCfgDraft({
-                        ...cfgDraft,
-                        cascade_liq_60s_usdt: Math.max(1000, Number(e.target.value) || 500000),
-                      })
-                    }
-                  />
-                </div>
-              </div>
-
-              <div>
-                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>极端资金费率阈值 (%)</div>
-                <div className="bn-field" style={{ height: 34 }}>
-                  <input
-                    type="number"
-                    step="0.02"
-                    value={cfgDraft.extreme_funding_pct}
-                    onChange={(e) =>
-                      setCfgDraft({
-                        ...cfgDraft,
-                        extreme_funding_pct: Math.max(0.01, Number(e.target.value) || 0.1),
-                      })
-                    }
-                  />
-                </div>
-              </div>
-              <div>
-                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>5m OI 持仓突增阈值 (%)</div>
-                <div className="bn-field" style={{ height: 34 }}>
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={cfgDraft.oi_surge_5m_pct}
-                    onChange={(e) =>
-                      setCfgDraft({
-                        ...cfgDraft,
-                        oi_surge_5m_pct: Math.max(0.2, Number(e.target.value) || 3.0),
-                      })
-                    }
-                  />
-                </div>
-              </div>
-
-              <div>
-                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>1m 放量激增倍数 (x)</div>
-                <div className="bn-field" style={{ height: 34 }}>
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={cfgDraft.volume_surge_mult}
-                    onChange={(e) =>
-                      setCfgDraft({
-                        ...cfgDraft,
-                        volume_surge_mult: Math.max(1.2, Number(e.target.value) || 3.5),
-                      })
-                    }
-                  />
-                </div>
-              </div>
-              <div>
-                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>同币种防骚扰冷却秒数 (s)</div>
-                <div className="bn-field" style={{ height: 34 }}>
-                  <input
-                    type="number"
-                    step="30"
-                    value={cfgDraft.symbol_cooldown_secs}
-                    onChange={(e) =>
-                      setCfgDraft({
-                        ...cfgDraft,
-                        symbol_cooldown_secs: Math.max(30, Number(e.target.value) || 300),
-                      })
-                    }
-                  />
-                </div>
-              </div>
+              {ANOMALY_NUMERIC_FIELDS.map((field) => {
+                const inputId = `anomaly-cfg-${field.key}`;
+                return (
+                  <div key={field.key}>
+                    <label
+                      htmlFor={inputId}
+                      style={{ display: 'block', color: 'var(--color-TertiaryText)', marginBottom: 4 }}
+                    >
+                      {field.label}
+                    </label>
+                    <div className="bn-field" style={{ height: 34 }}>
+                      <input
+                        id={inputId}
+                        type="text"
+                        inputMode={field.isInteger ? 'numeric' : 'decimal'}
+                        aria-label={field.label}
+                        value={cfgText[field.key]}
+                        onChange={(e) =>
+                          setCfgText((prev) => ({ ...prev, [field.key]: e.target.value }))
+                        }
+                        onBlur={() => handleCommitConfigField(field.key)}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

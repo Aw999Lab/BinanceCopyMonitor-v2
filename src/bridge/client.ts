@@ -18,6 +18,8 @@ import type {
   AlertEvent,
   AnomalyRuleConfig,
   AppSettings,
+  AppUpdateInfo,
+  AppUpdateProgress,
   BcmBridge,
   ChannelKind,
   DerivativesOverview,
@@ -504,5 +506,37 @@ export const defaultBridge: BcmBridge = {
       });
     }
     throw new Error('个人只读 API 仓位对照仅在桌面/Android 客户端加密沙盒内运行');
+  },
+
+  async checkAppUpdate() {
+    if (isTauriRuntime()) {
+      return invoke<AppUpdateInfo>('check_app_update');
+    }
+    return {
+      supported: false,
+      update_available: false,
+      current_version: '0.1.0',
+      latest_version: null,
+      release_notes: null,
+      published_at: null,
+      release_url: 'https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest',
+    };
+  },
+
+  async installAppUpdate() {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('install_app_update');
+    }
+    return false;
+  },
+
+  async onAppUpdateProgress(cb: (progress: AppUpdateProgress) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<AppUpdateProgress>('app-update-progress', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
   },
 };

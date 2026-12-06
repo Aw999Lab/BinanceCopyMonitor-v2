@@ -49,15 +49,21 @@ jobs:
 
       - name: Build Windows Tauri Release & NSIS Installer
         shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           $rawRef = if ("${{ github.ref_name }}".StartsWith("v")) { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
           $ver = $rawRef.TrimStart('v')
-          $cfg = "{`"version`":`"$ver`"}"
+          $cfg = "{`"version`":`"$ver`",`"bundle`":{`"createUpdaterArtifacts`":true}}"
           npx tauri build --target ${{ matrix.target }} --bundles nsis -c $cfg
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
           Copy-Item "src-tauri/target/${{ matrix.target }}/release/binance-copy-monitor.exe" "dist-release/BinanceCopyMonitor-v2-windows-${{ matrix.arch }}.exe"
           $setup = Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe" | Select-Object -First 1
           Copy-Item $setup.FullName "dist-release/BinanceCopyMonitor-v2-windows-${{ matrix.arch }}-setup.exe"
+          $sig = Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe.sig" | Select-Object -First 1
+          if ($null -eq $sig) { throw "Missing NSIS updater signature (.exe.sig)" }
+          Copy-Item $sig.FullName "dist-release/BinanceCopyMonitor-v2-windows-${{ matrix.arch }}-setup.exe.sig"
 
       - name: Run Windows amd64 Launch Smoke Gate
         if: matrix.arch == 'amd64'
@@ -107,15 +113,23 @@ jobs:
       - run: npm ci
 
       - name: Build macOS DMG & App Archive
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           RAW_REF="${{ github.ref_name }}"
           if [[ "$RAW_REF" != v* ]]; then RAW_REF="${{ inputs.tag }}"; fi
           VER="${RAW_REF#v}"
-          npx tauri build --target "${{ matrix.target }}" --bundles dmg,app -c "{\"version\":\"$VER\"}"
+          npx tauri build --target "${{ matrix.target }}" --bundles dmg,app -c "{\"version\":\"$VER\",\"bundle\":{\"createUpdaterArtifacts\":true}}"
           mkdir -p dist-release
           DMG_FILE=$(ls src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg | head -n 1)
           cp "$DMG_FILE" "dist-release/BinanceCopyMonitor-v2-darwin-${{ matrix.arch }}.dmg"
+          TAR_FILE=$(ls src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz | head -n 1)
+          SIG_FILE=$(ls src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig | head -n 1)
+          test -f "$TAR_FILE" && test -f "$SIG_FILE"
+          cp "$TAR_FILE" "dist-release/BinanceCopyMonitor-v2-darwin-${{ matrix.arch }}.app.tar.gz"
+          cp "$SIG_FILE" "dist-release/BinanceCopyMonitor-v2-darwin-${{ matrix.arch }}.app.tar.gz.sig"
           (
             cd "src-tauri/target/${{ matrix.target }}/release/bundle/macos"
             codesign --force --deep --sign - *.app || true
@@ -273,11 +287,24 @@ jobs:
     needs: [build-windows, build-macos, build-linux, build-android]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Generate Updater Manifest (latest.json)
+        run: |
+          set -euo pipefail
+          RAW_REF="${{ github.ref_name }}"
+          if [[ "$RAW_REF" != v* ]]; then RAW_REF="${{ inputs.tag }}"; fi
+          node scripts/generate-updater-manifest.mjs --dir release-assets --tag "$RAW_REF" --out release-assets/latest.json
 
       - name: Generate SHA256SUMS
         run: |
@@ -300,3 +327,4 @@ jobs:
           files: |
             release-assets/BinanceCopyMonitor-v2-*
             release-assets/SHA256SUMS
+            release-assets/latest.json

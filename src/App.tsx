@@ -4,6 +4,8 @@ import type {
   AlertEvent,
   AnomalyRuleConfig,
   AppSettings,
+  AppUpdateInfo,
+  AppUpdateProgress,
   BcmBridge,
   DerivativesOverview,
   ElfAnomalyItem,
@@ -27,7 +29,10 @@ import { AcademyView } from './features/academy/AcademyView';
 import { AnomalyRadarView } from './features/anomaly-radar/AnomalyRadarView';
 import { CopyTradingView } from './features/copy-trading/CopyTradingView';
 import { FuturesWorkspaceView } from './features/futures/FuturesWorkspaceView';
-import { NotificationAndNetDrawer } from './features/settings/NotificationAndNetDrawer';
+import {
+  type DrawerTabKind,
+  NotificationAndNetDrawer,
+} from './features/settings/NotificationAndNetDrawer';
 import { SquareView } from './features/square/SquareView';
 import { SignalToast } from './windows/alert-overlay/SignalToast';
 
@@ -100,7 +105,12 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const settingsRef = useRef<AppSettings>(INITIAL_SETTINGS);
   const [section, setSection] = useState<NavSection>('futures');
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<'notify' | 'network' | 'api'>('notify');
+  const [drawerTab, setDrawerTab] = useState<DrawerTabKind>('notify');
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const [tickMap, setTickMap] = useState<Record<string, TickerTick>>({});
   const [activeToast, setActiveToast] = useState<AlertEvent | null>(null);
   const [alertHistory, setAlertHistory] = useState<StoredAlertRecord[]>([]);
@@ -155,6 +165,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     let unlistenLiq: (() => void) | undefined;
     let unlistenDeriv: (() => void) | undefined;
     let unlistenSquarePost: (() => void) | undefined;
+    let unlistenUpdateProgress: (() => void) | undefined;
 
     if (isOverlayWindow) {
       void bridge.getSettings().then((s) => {
@@ -339,6 +350,23 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       unlistenSquarePost = fn;
     });
 
+    void bridge.onAppUpdateProgress((progress) => {
+      if (!mounted) return;
+      setUpdateProgress(progress);
+    }).then((fn) => {
+      unlistenUpdateProgress = fn;
+    });
+
+    void bridge
+      .checkAppUpdate()
+      .then((info) => {
+        if (!mounted) return;
+        setUpdateInfo(info);
+      })
+      .catch(() => {
+        // Silent background update checks never disrupt trading startup.
+      });
+
     return () => {
       mounted = false;
       unlistenTicks?.();
@@ -349,6 +377,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       unlistenLiq?.();
       unlistenDeriv?.();
       unlistenSquarePost?.();
+      unlistenUpdateProgress?.();
     };
   }, [bridge, isOverlayWindow]);
 
@@ -375,9 +404,34 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     setAlertHistory(rows);
   };
 
-  const openDrawer = (tab: 'notify' | 'network' | 'api' = 'notify') => {
+  const openDrawer = (tab: DrawerTabKind = 'notify') => {
     setDrawerTab(tab);
     setDrawerOpen(true);
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const info = await bridge.checkAppUpdate();
+      setUpdateInfo(info);
+    } catch (err) {
+      setUpdateError(String(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setInstallingUpdate(true);
+    setUpdateError(null);
+    setUpdateProgress({ downloaded_bytes: 0, total_bytes: null, percent: 0 });
+    try {
+      await bridge.installAppUpdate();
+    } catch (err) {
+      setUpdateError(String(err));
+      setInstallingUpdate(false);
+    }
   };
 
   const bestHealthyEndpoint = useMemo(() => {
@@ -468,6 +522,16 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         </div>
 
         <div className="bn-h-right">
+          {updateInfo?.update_available && updateInfo.latest_version && (
+            <button
+              type="button"
+              className="bn-btn-yellow num"
+              style={{ height: 24, padding: '0 10px', fontSize: 12, borderRadius: 4 }}
+              onClick={() => openDrawer('update')}
+            >
+              更新 v{updateInfo.latest_version}
+            </button>
+          )}
           <button
             type="button"
             className="bn-tiny-btn"
@@ -715,6 +779,13 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         settings={settings}
         onSaveSettings={handleSaveSettings}
         bridge={bridge}
+        updateInfo={updateInfo}
+        checkingUpdate={checkingUpdate}
+        installingUpdate={installingUpdate}
+        updateProgress={updateProgress}
+        updateError={updateError}
+        onCheckUpdate={handleCheckUpdate}
+        onInstallUpdate={handleInstallUpdate}
       />
     </div>
   );

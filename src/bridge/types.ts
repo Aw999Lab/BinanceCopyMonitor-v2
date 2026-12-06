@@ -10,6 +10,8 @@ import type { OiSeriesPoint } from '../../src-tauri/crates/bcm-anomaly/bindings/
 import type { PriceAlertRule } from '../../src-tauri/crates/bcm-anomaly/bindings/PriceAlertRule';
 import type { PriceCondition } from '../../src-tauri/crates/bcm-anomaly/bindings/PriceCondition';
 import type { TakerVolumePoint } from '../../src-tauri/crates/bcm-anomaly/bindings/TakerVolumePoint';
+import type { AppUpdateInfo } from '../../src-tauri/crates/bcm-app/bindings/AppUpdateInfo';
+import type { AppUpdateProgress } from '../../src-tauri/crates/bcm-app/bindings/AppUpdateProgress';
 import type { FuturesKlineUpdate } from '../../src-tauri/crates/bcm-app/bindings/FuturesKlineUpdate';
 import type { SecretStatus } from '../../src-tauri/crates/bcm-app/bindings/SecretStatus';
 import type { TestChannelResult } from '../../src-tauri/crates/bcm-app/bindings/TestChannelResult';
@@ -72,6 +74,8 @@ export type {
   AnomalyKind,
   AnomalyRuleConfig,
   AppSettings,
+  AppUpdateInfo,
+  AppUpdateProgress,
   ChannelKind,
   CoinPreferenceItem,
   CopySizingInput,
@@ -201,4 +205,8 @@ export interface BcmBridge {
     copyRatio: number,
     timeRange?: string,
   ): Promise<PositionComparisonReport>;
+
+  checkAppUpdate(): Promise<AppUpdateInfo>;
+  installAppUpdate(): Promise<boolean>;
+  onAppUpdateProgress(cb: (progress: AppUpdateProgress) => void): Promise<() => void>;
 }
