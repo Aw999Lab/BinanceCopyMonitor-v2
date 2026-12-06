@@ -38,7 +38,7 @@ struct ClientTarget<'a> {
     skip_loopback: bool,
 }
 
-const THROTTLE_RETRY_BACKOFF_MS: &[u64] = &[300, 650];
+const THROTTLE_RETRY_BACKOFF_MS: &[u64] = &[600, 1500, 3000];
 
 #[derive(Debug)]
 pub struct EndpointPool {
@@ -278,12 +278,17 @@ impl EndpointPool {
         let json: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| BinanceNetError::InvalidPayload(format!("invalid JSON: {e}")))?;
 
-        if json.get("code").and_then(|v| v.as_str()) == Some("11012005") {
+        if let Some(code) = json.get("code").and_then(|v| v.as_str()) {
             let msg = json
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("system busy");
-            return Err(BinanceNetError::BusinessBusy(format!("11012005: {msg}")));
+            if code == "11012005" {
+                return Err(BinanceNetError::BusinessBusy(format!("11012005: {msg}")));
+            }
+            if code == "90801003" {
+                return Err(BinanceNetError::RateLimited(format!("90801003: {msg}")));
+            }
         }
 
         let latency_ms = started.elapsed().as_millis() as u64;

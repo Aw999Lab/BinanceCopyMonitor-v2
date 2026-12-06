@@ -386,4 +386,57 @@ mod tests {
             "Proxy response must NOT be overwritten with direct transport health: {health:?}"
         );
     }
+
+    #[tokio::test]
+    async fn test_rate_limited_90801003_retries_transient_burst_and_succeeds() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let c = attempts_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Return 90801003 for the first 3 attempts to verify 3-retry recovery window.
+                    let body = if n <= 3 {
+                        r#"{"code":"90801003","message":"Too many requests. Please use WebSocket for updates.","success":false}"#
+                    } else {
+                        r#"{"code":"000000","data":{"ok":true},"success":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let pool = EndpointPool::new(
+            vec![base],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+
+        let res = pool
+            .post_json(
+                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/order-history",
+                &serde_json::json!({}),
+            )
+            .await
+            .expect("transient 90801003 should retry and succeed");
+        assert_eq!(res["data"]["ok"], true);
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    }
 }
