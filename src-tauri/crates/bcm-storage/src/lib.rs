@@ -1,7 +1,8 @@
 pub mod dpapi;
 
 pub use dpapi::{
-    platform_cipher_for_db, platform_cipher_in_memory, DpapiCipher, LocalKeyAeadCipher,
+    platform_cipher_for_db, platform_cipher_in_memory, secret_storage_backend_name, DpapiCipher,
+    LocalKeyAeadCipher,
 };
 
 use bcm_anomaly::{AnomalyRuleConfig, ElfAnomalyItem, PriceAlertRule};
@@ -824,6 +825,7 @@ mod tests {
             wxpusher_enabled: false,
             voice_phone_provider: VoicePhoneProvider::Miaotixing,
             voice_phone_enabled: true,
+            personal_readonly_api_enabled: false,
         };
         store.save_settings(&custom).expect("save settings");
         drop(store);
@@ -1173,5 +1175,6 @@ mod tests {
         assert!(!store
             .update_watched_square_creator_seen("WEc4e46eVUwRtGZD1djJbw", "p9", 999)
             .expect("no resurrect"));
+        assert!(!secret_storage_backend_name().is_empty());
     }
 }

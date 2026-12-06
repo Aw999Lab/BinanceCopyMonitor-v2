@@ -29,6 +29,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       wxpusher_enabled: false,
       voice_phone_provider: 'PushPlusVoice',
       voice_phone_enabled: true,
+      personal_readonly_api_enabled: false,
     }),
     saveSettings: vi.fn().mockResolvedValue(undefined),
     saveSecret: vi.fn().mockResolvedValue(undefined),
@@ -39,12 +40,17 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       has_wxpusher_uid: false,
       has_miaotixing_id: false,
       has_coinglass_api_key: false,
+      has_binance_readonly_api_key: false,
+      has_binance_readonly_api_secret: false,
       feishu_webhook_masked: '<empty>',
       pushplus_token_masked: 'pp_l****9999',
       wxpusher_app_token_masked: '<empty>',
       wxpusher_uid_masked: '<empty>',
       miaotixing_id_masked: '<empty>',
       coinglass_api_key_masked: '<empty>',
+      binance_readonly_api_key_masked: '<empty>',
+      binance_readonly_api_secret_masked: '<empty>',
+      secret_storage_backend: 'Windows DPAPI (CryptProtectData)',
     }),
     testChannel: vi.fn().mockResolvedValue({
       ok: true,
@@ -466,6 +472,75 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
     toggleSquareBookmark: vi.fn().mockImplementation(async (post) => [post]),
     listCachedSquarePosts: vi.fn().mockResolvedValue([]),
     onSquareNewPost: vi.fn().mockResolvedValue(() => {}),
+    getPersonalAccountSnapshot: vi.fn().mockResolvedValue({
+      wallet_balance_usdt: 10000,
+      margin_balance_usdt: 10250,
+      available_balance_usdt: 8200,
+      unrealized_pnl_usdt: 250,
+      total_notional_usdt: 15000,
+      effective_leverage: 1.46,
+      positions: [
+        {
+          symbol: 'BTCUSDT',
+          side: 'Long',
+          qty: 0.15,
+          entry_price: 94200,
+          mark_price: 96420.5,
+          notional_usdt: 14463.08,
+          unrealized_pnl: 333.08,
+          leverage: 20,
+          liquidation_price: 88000,
+          isolated: false,
+        },
+      ],
+      fetched_at_ms: 1796539100000,
+    }),
+    comparePersonalWithTrader: vi.fn().mockResolvedValue({
+      trader_portfolio_id: '5108371059752839168',
+      trader_nickname: '鎏渊',
+      copy_ratio: 0.5,
+      personal_margin_balance_usdt: 10250,
+      trader_margin_balance_usdt: 1148538.02,
+      personal_effective_leverage: 1.46,
+      trader_effective_leverage: 4.74,
+      matched_count: 1,
+      warning_count: 1,
+      rows: [
+        {
+          symbol: 'ETHUSDT',
+          side: 'Short',
+          status: 'DirectionConflict',
+          trader_qty: 0,
+          trader_notional_usdt: 0,
+          trader_weight_pct: 0,
+          trader_entry_price: null,
+          personal_qty: 1.5,
+          personal_notional_usdt: 5430,
+          personal_weight_pct: 52.9,
+          personal_entry_price: 3620,
+          weight_diff_pct: 52.9,
+          entry_slippage_pct: null,
+          summary: '与带单员当前方向相反，请立即核对是否漏平或手动逆向开单',
+        },
+        {
+          symbol: 'BTCUSDT',
+          side: 'Long',
+          status: 'Matched',
+          trader_qty: 14.0,
+          trader_notional_usdt: 1349887,
+          trader_weight_pct: 117.5,
+          trader_entry_price: 93800,
+          personal_qty: 0.15,
+          personal_notional_usdt: 14463.08,
+          personal_weight_pct: 141.1,
+          personal_entry_price: 94200,
+          weight_diff_pct: 2.1,
+          entry_slippage_pct: 0.43,
+          summary: '仓位占比与带单员等比目标基本对齐',
+        },
+      ],
+      computed_at_ms: 1796539101000,
+    }),
     ...overrides,
   };
 }
@@ -811,6 +886,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
         wxpusher_enabled: false,
         voice_phone_provider: 'PushPlusVoice',
         voice_phone_enabled: false,
+        personal_readonly_api_enabled: false,
       }),
       listPriceAlertRules: vi
         .fn()
@@ -982,5 +1058,121 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('SOLUSDT', '15m');
       expect(bridge.subscribeFuturesMarket).toHaveBeenCalledWith('SOLUSDT', '15m');
     });
+  });
+
+  it('renders offline 12-lesson Trading Academy, tracks completion, answers quiz, and jumps to practice tab', async () => {
+    window.localStorage?.removeItem('bcm_academy_completed_v1');
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: '学院' }));
+    expect(await screen.findByText('币安合约跟单实战交易学院')).toBeInTheDocument();
+    expect(screen.getByText(/已完成 0 \/ 12 课/)).toBeInTheDocument();
+
+    // Verify all 12 lessons are rendered in syllabus
+    const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
+    expect(syllabus.querySelectorAll('button').length).toBe(12);
+
+    // Filter by 杠杆三口径 (4 lessons)
+    await user.click(screen.getByRole('button', { name: '杠杆三口径' }));
+    expect(syllabus.querySelectorAll('button').length).toBe(4);
+
+    // Open lesson 5, answer quiz option B, mark completed
+    await user.click(screen.getByText(/杠杆第一口径/));
+    await user.click(screen.getByRole('button', { name: /B\. 3x/ }));
+    expect(await screen.findByText(/回答正确：/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '标记本课已学完' }));
+    expect(screen.getByText(/已完成 1 \/ 12 课/)).toBeInTheDocument();
+
+    // Jump to practice target
+    await user.click(screen.getByRole('button', { name: '去跟单详情看真实有效杠杆' }));
+    expect(await screen.findByText('合约跟单交易')).toBeInTheDocument();
+  });
+
+  it('keeps personal read-only API OFF by default, saves encrypted keys in drawer, and renders live position deviation comparison', async () => {
+    const user = userEvent.setup();
+    const baseBridge = createMockBridge();
+    const baseSnap = await baseBridge.getTraderSnapshot('5108371059752839168', '30D');
+    const bridge = createMockBridge({
+      listWatchedTraders: vi.fn().mockResolvedValue([
+        {
+          portfolio_id: '5108371059752839168',
+          nickname: '鎏渊',
+          avatar_url: null,
+          tier: 'VipSubSecond',
+          alerts_enabled: true,
+          phone_call_enabled: true,
+          added_at_ms: 1000,
+        },
+      ]),
+      getCachedTraderSnapshots: vi.fn().mockResolvedValue([baseSnap]),
+    });
+
+    render(<App bridge={bridge} />);
+
+    // 1) Default OFF state in 个人仓位对照 bottom tab
+    await user.click(await screen.findByRole('button', { name: /个人仓位对照 \(未启用\)/ }));
+    expect(await screen.findByText('个人只读 API 仓位对照默认关闭')).toBeInTheDocument();
+
+    // 2) Open drawer straight to 只读 API 对照 tab, enable toggle & save encrypted keys
+    await user.click(screen.getByRole('button', { name: '配置只读个人 API' }));
+    const dialog = await screen.findByRole('dialog', { name: '通知与网络配置抽屉' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+
+    await user.click(screen.getByLabelText('启用个人只读 API 仓位对照'));
+    expect(bridge.saveSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ personal_readonly_api_enabled: true }),
+    );
+
+    await user.type(screen.getByPlaceholderText(/输入仅含读取权限的 Binance API Key/), 'bn_ro_key_123456');
+    await user.type(screen.getByPlaceholderText(/输入 Binance API Secret/), 'bn_ro_secret_987654');
+    await user.click(screen.getByRole('button', { name: '保存只读 API 密钥' }));
+    expect(bridge.saveSecret).toHaveBeenCalledWith('binance_readonly_api_key', 'bn_ro_key_123456');
+    expect(bridge.saveSecret).toHaveBeenCalledWith('binance_readonly_api_secret', 'bn_ro_secret_987654');
+
+    // Close drawer with Escape key
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // 3) Live comparison report auto-runs and displays DirectionConflict + Matched rows
+    await waitFor(() => {
+      expect(bridge.comparePersonalWithTrader).toHaveBeenCalledWith('5108371059752839168', 0.5, '30D');
+    });
+    expect(await screen.findByText('方向相反')).toBeInTheDocument();
+    expect(screen.getByText('已对齐')).toBeInTheDocument();
+    expect(screen.getByText('+0.43%')).toBeInTheDocument();
+  });
+
+  it('supports Android mobile portrait tab switching with aria-current and bottom-sheet drawer dismissal', async () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(max-width: 767px)',
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    try {
+      const user = userEvent.setup();
+      const bridge = createMockBridge();
+      render(<App bridge={bridge} />);
+      const nav = await screen.findByRole('navigation', { name: '手机端底部导航' });
+      const futuresTab = screen.getByRole('button', { name: '合约' });
+      expect(futuresTab).toHaveAttribute('aria-current', 'page');
+
+      const academyTab = screen.getByRole('button', { name: '学院' });
+      await user.click(academyTab);
+      expect(academyTab).toHaveAttribute('aria-current', 'page');
+      expect(nav).toBeInTheDocument();
+      expect(await screen.findByText('币安合约跟单实战交易学院')).toBeInTheDocument();
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
   });
 });

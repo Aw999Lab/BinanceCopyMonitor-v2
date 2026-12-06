@@ -1,0 +1,377 @@
+use crate::futures_api::{parse_f64_val, parse_i64_val};
+use crate::{BinanceNetError, EndpointPool};
+use bcm_core::{PersonalAccountSnapshot, PersonalPosition, PositionSideLabel};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Computes lowercase hex HMAC-SHA256 signature for Binance signed REST queries.
+pub fn sign_hmac_sha256_hex(secret: &str, payload: &str) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    let tag = ring::hmac::sign(&key, payload.as_bytes());
+    let mut hex = String::with_capacity(tag.as_ref().len() * 2);
+    for b in tag.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Strictly read-only client for optional user-supplied Binance Futures API keys.
+/// Only `GET /fapi/v2/account` and `GET /fapi/v2/positionRisk` are ever invoked.
+#[derive(Debug, Clone)]
+pub struct PersonalAccountClient {
+    pool: Arc<EndpointPool>,
+}
+
+impl PersonalAccountClient {
+    pub fn new(pool: Arc<EndpointPool>) -> Self {
+        Self { pool }
+    }
+
+    async fn get_signed(&self, path: &str, api_key: &str, api_secret: &str) -> Result<Value, BinanceNetError> {
+        let key = api_key.trim();
+        let secret = api_secret.trim();
+        if key.is_empty() || secret.is_empty() {
+            return Err(BinanceNetError::AuthOrPermission(
+                "请先配置只读 Binance API Key 与 Secret".into(),
+            ));
+        }
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let query = format!("recvWindow=5000&timestamp={now_ms}");
+        let sig = sign_hmac_sha256_hex(secret, &query);
+        let path_and_query = format!("{path}?{query}&signature={sig}");
+        let headers = [("X-MBX-APIKEY", key)];
+        self.pool
+            .get_json_with_headers(&path_and_query, &headers)
+            .await
+    }
+
+    pub async fn fetch_personal_account(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+    ) -> Result<PersonalAccountSnapshot, BinanceNetError> {
+        let (acc_res, risk_res) = tokio::join!(
+            self.get_signed("/fapi/v2/account", api_key, api_secret),
+            self.get_signed("/fapi/v2/positionRisk", api_key, api_secret),
+        );
+        let acc = acc_res?;
+
+        let mut risk_map: HashMap<(String, PositionSideLabel), (Option<f64>, Option<f64>)> =
+            HashMap::new();
+        if let Ok(risk_json) = risk_res {
+            if let Some(items) = risk_json.as_array() {
+                for row in items {
+                    let Some(sym) = row
+                        .get("symbol")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_ascii_uppercase())
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let amt = parse_f64_val(row.get("positionAmt")).unwrap_or(0.0);
+                    if amt.abs() <= 1e-12 {
+                        continue;
+                    }
+                    let pside = row
+                        .get("positionSide")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("BOTH")
+                        .trim()
+                        .to_ascii_uppercase();
+                    let side = match pside.as_str() {
+                        "LONG" => PositionSideLabel::Long,
+                        "SHORT" => PositionSideLabel::Short,
+                        _ => {
+                            if amt >= 0.0 {
+                                PositionSideLabel::Long
+                            } else {
+                                PositionSideLabel::Short
+                            }
+                        }
+                    };
+                    let mark = parse_f64_val(row.get("markPrice")).filter(|&v| v > 0.0);
+                    let liq = parse_f64_val(row.get("liquidationPrice")).filter(|&v| v > 0.0);
+                    risk_map.insert((sym, side), (mark, liq));
+                }
+            }
+        }
+
+        let wallet_balance_usdt = parse_f64_val(acc.get("totalWalletBalance")).unwrap_or(0.0);
+        let margin_balance_usdt = parse_f64_val(acc.get("totalMarginBalance"))
+            .filter(|&v| v > 0.0)
+            .unwrap_or(wallet_balance_usdt);
+        let available_balance_usdt = parse_f64_val(acc.get("availableBalance")).unwrap_or(0.0);
+        let unrealized_pnl_usdt = parse_f64_val(acc.get("totalUnrealizedProfit"))
+            .or_else(|| parse_f64_val(acc.get("totalUnrealizedPnl")))
+            .unwrap_or(0.0);
+
+        let mut positions = Vec::new();
+        if let Some(raw_positions) = acc.get("positions").and_then(|v| v.as_array()) {
+            for row in raw_positions {
+                let Some(sym) = row
+                    .get("symbol")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let amt = parse_f64_val(row.get("positionAmt")).unwrap_or(0.0);
+                if amt.abs() <= 1e-12 {
+                    continue;
+                }
+                let pside = row
+                    .get("positionSide")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("BOTH")
+                    .trim()
+                    .to_ascii_uppercase();
+                let side = match pside.as_str() {
+                    "LONG" => PositionSideLabel::Long,
+                    "SHORT" => PositionSideLabel::Short,
+                    _ => {
+                        if amt >= 0.0 {
+                            PositionSideLabel::Long
+                        } else {
+                            PositionSideLabel::Short
+                        }
+                    }
+                };
+                let qty = amt.abs();
+                let entry_price = parse_f64_val(row.get("entryPrice")).unwrap_or(0.0);
+                let unrealized_pnl = parse_f64_val(row.get("unrealizedProfit"))
+                    .or_else(|| parse_f64_val(row.get("unRealizedProfit")))
+                    .unwrap_or(0.0);
+                let leverage = parse_i64_val(row.get("leverage"))
+                    .unwrap_or(1)
+                    .clamp(1, 200) as u32;
+                let isolated = row
+                    .get("isolated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let (risk_mark, liq_price) = risk_map
+                    .get(&(sym.clone(), side))
+                    .copied()
+                    .unwrap_or((None, None));
+                let mark_price = risk_mark.unwrap_or_else(|| {
+                    if qty > 1e-12 && entry_price > 0.0 {
+                        let derived = match side {
+                            PositionSideLabel::Long => entry_price + unrealized_pnl / qty,
+                            PositionSideLabel::Short => entry_price - unrealized_pnl / qty,
+                        };
+                        if derived.is_finite() && derived > 0.0 {
+                            derived
+                        } else {
+                            entry_price
+                        }
+                    } else {
+                        entry_price
+                    }
+                });
+                let notional_usdt = qty * mark_price;
+
+                positions.push(PersonalPosition {
+                    symbol: sym,
+                    side,
+                    qty,
+                    entry_price,
+                    mark_price,
+                    notional_usdt,
+                    unrealized_pnl,
+                    leverage,
+                    liquidation_price: liq_price,
+                    isolated,
+                });
+            }
+        }
+
+        let total_notional_usdt: f64 = positions.iter().map(|p| p.notional_usdt).sum();
+        let effective_leverage = if margin_balance_usdt > 0.0 {
+            Some(total_notional_usdt / margin_balance_usdt)
+        } else {
+            None
+        };
+        let fetched_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        Ok(PersonalAccountSnapshot {
+            wallet_balance_usdt,
+            margin_balance_usdt,
+            available_balance_usdt,
+            unrealized_pnl_usdt,
+            total_notional_usdt,
+            effective_leverage,
+            positions,
+            fetched_at_ms,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcm_core::ProxyMode;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_sign_hmac_sha256_matches_binance_official_vector() {
+        let secret = "NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j";
+        let payload = "symbol=LTCBTC&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=0.1&recvWindow=5000&timestamp=1499827319559";
+        let sig = sign_hmac_sha256_hex(secret, payload);
+        assert_eq!(
+            sig,
+            "c8db56825ae71d6d79447849e617115f4a920fa2acdcab2b053c4b2838bd6b71"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_personal_account_signs_get_only_and_parses_positions() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seen = seen_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    seen.lock().unwrap().push(req.clone());
+
+                    let (status, body) = if req.contains("GET /fapi/v2/account?") {
+                        (
+                            "200 OK",
+                            r#"{
+                                "totalWalletBalance": "10000.00",
+                                "totalUnrealizedProfit": "350.00",
+                                "totalMarginBalance": "10350.00",
+                                "availableBalance": "8200.00",
+                                "positions": [
+                                    {"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"0.25","entryPrice":"95000.0","unrealizedProfit":"350.0","leverage":"20","isolated":false},
+                                    {"symbol":"ETHUSDT","positionSide":"SHORT","positionAmt":"-2.0","entryPrice":"3600.0","unrealizedProfit":"0.0","leverage":"10","isolated":true},
+                                    {"symbol":"SOLUSDT","positionSide":"BOTH","positionAmt":"0","entryPrice":"0.0","unrealizedProfit":"0.0","leverage":"5","isolated":false}
+                                ]
+                            }"#,
+                        )
+                    } else if req.contains("GET /fapi/v2/positionRisk?") {
+                        (
+                            "200 OK",
+                            r#"[
+                                {"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"0.25","markPrice":"96400.0","liquidationPrice":"88500.0"},
+                                {"symbol":"ETHUSDT","positionSide":"SHORT","positionAmt":"-2.0","markPrice":"3600.0","liquidationPrice":"3950.0"}
+                            ]"#,
+                        )
+                    } else {
+                        ("404 Not Found", r#"{"code":-1,"msg":"unexpected route"}"#)
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = PersonalAccountClient::new(pool);
+        let snap = client
+            .fetch_personal_account("my_readonly_key", "my_readonly_secret")
+            .await
+            .expect("fetch personal account");
+
+        assert!((snap.wallet_balance_usdt - 10_000.0).abs() < 1e-6);
+        assert!((snap.margin_balance_usdt - 10_350.0).abs() < 1e-6);
+        assert_eq!(snap.positions.len(), 2);
+
+        let btc = snap
+            .positions
+            .iter()
+            .find(|p| p.symbol == "BTCUSDT")
+            .expect("BTC pos");
+        assert_eq!(btc.side, PositionSideLabel::Long);
+        assert!((btc.qty - 0.25).abs() < 1e-6);
+        assert!((btc.mark_price - 96_400.0).abs() < 1e-6);
+        assert_eq!(btc.liquidation_price, Some(88_500.0));
+
+        let eth = snap
+            .positions
+            .iter()
+            .find(|p| p.symbol == "ETHUSDT")
+            .expect("ETH pos");
+        assert_eq!(eth.side, PositionSideLabel::Short);
+        assert!((eth.qty - 2.0).abs() < 1e-6);
+        assert!(eth.isolated);
+
+        let reqs = seen_requests.lock().unwrap();
+        assert!(reqs.iter().all(|r| r.starts_with("GET /fapi/v2/")));
+        assert!(reqs
+            .iter()
+            .all(|r| r.to_ascii_lowercase().contains("x-mbx-apikey: my_readonly_key")));
+        assert!(reqs.iter().all(|r| r.contains("&signature=")));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_personal_account_returns_auth_error_without_demoting_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"code":-2015,"msg":"Invalid API-key, IP, or permissions for action."}"#;
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = PersonalAccountClient::new(pool.clone());
+        let err = client
+            .fetch_personal_account("bad_key", "bad_secret")
+            .await
+            .expect_err("must reject -2015");
+        assert!(matches!(err, BinanceNetError::AuthOrPermission(_)));
+        assert!(err.to_string().contains("-2015"));
+        // Endpoint health must NOT be marked unhealthy due to user's bad API key
+        assert!(pool.snapshot_health().await[0].healthy);
+    }
+}

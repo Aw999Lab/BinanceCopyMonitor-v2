@@ -16,6 +16,8 @@ import type {
   LobbyPage,
   LobbyQuery,
   OrderBookSnapshot,
+  PersonalAccountSnapshot,
+  PositionComparisonReport,
   PriceAlertRule,
   PublicTradeTick,
   SecretKey,
@@ -47,6 +49,7 @@ const FALLBACK_SETTINGS: AppSettings = {
   wxpusher_enabled: false,
   voice_phone_provider: 'PushPlusVoice',
   voice_phone_enabled: false,
+  personal_readonly_api_enabled: false,
 };
 
 const BROWSER_PREVIEW_TICKS: TickerTick[] = [
@@ -113,12 +116,17 @@ export const defaultBridge: BcmBridge = {
       has_wxpusher_uid: false,
       has_miaotixing_id: false,
       has_coinglass_api_key: false,
+      has_binance_readonly_api_key: false,
+      has_binance_readonly_api_secret: false,
       feishu_webhook_masked: '<empty>',
       pushplus_token_masked: '<empty>',
       wxpusher_app_token_masked: '<empty>',
       wxpusher_uid_masked: '<empty>',
       miaotixing_id_masked: '<empty>',
       coinglass_api_key_masked: '<empty>',
+      binance_readonly_api_key_masked: '<empty>',
+      binance_readonly_api_secret_masked: '<empty>',
+      secret_storage_backend: 'Browser Preview',
     };
   },
 
@@ -565,5 +573,23 @@ export const defaultBridge: BcmBridge = {
       return unlisten;
     }
     return () => {};
+  },
+
+  async getPersonalAccountSnapshot() {
+    if (isTauriRuntime()) {
+      return invoke<PersonalAccountSnapshot>('get_personal_account_snapshot');
+    }
+    throw new Error('个人只读 API 仓位对照仅在桌面/Android 客户端加密沙盒内运行');
+  },
+
+  async comparePersonalWithTrader(portfolioId: string, copyRatio: number, timeRange = '30D') {
+    if (isTauriRuntime()) {
+      return invoke<PositionComparisonReport>('compare_personal_with_trader', {
+        portfolioId,
+        copyRatio,
+        timeRange,
+      });
+    }
+    throw new Error('个人只读 API 仓位对照仅在桌面/Android 客户端加密沙盒内运行');
   },
 };

@@ -1,0 +1,514 @@
+use crate::{PositionSideLabel, TraderPosition};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use ts_rs::TS;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PersonalPosition {
+    pub symbol: String,
+    pub side: PositionSideLabel,
+    pub qty: f64,
+    pub entry_price: f64,
+    pub mark_price: f64,
+    pub notional_usdt: f64,
+    pub unrealized_pnl: f64,
+    pub leverage: u32,
+    pub liquidation_price: Option<f64>,
+    pub isolated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PersonalAccountSnapshot {
+    pub wallet_balance_usdt: f64,
+    pub margin_balance_usdt: f64,
+    pub available_balance_usdt: f64,
+    pub unrealized_pnl_usdt: f64,
+    pub total_notional_usdt: f64,
+    pub effective_leverage: Option<f64>,
+    pub positions: Vec<PersonalPosition>,
+    #[ts(type = "number")]
+    pub fetched_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub enum DeviationStatus {
+    Matched,
+    UnderAllocated,
+    OverAllocated,
+    MissingCopy,
+    ExtraPersonal,
+    DirectionConflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PositionDeviationRow {
+    pub symbol: String,
+    pub side: PositionSideLabel,
+    pub status: DeviationStatus,
+    pub trader_qty: f64,
+    pub trader_notional_usdt: f64,
+    pub trader_weight_pct: f64,
+    pub trader_entry_price: Option<f64>,
+    pub personal_qty: f64,
+    pub personal_notional_usdt: f64,
+    pub personal_weight_pct: f64,
+    pub personal_entry_price: Option<f64>,
+    pub weight_diff_pct: f64,
+    pub entry_slippage_pct: Option<f64>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PositionComparisonReport {
+    pub trader_portfolio_id: String,
+    pub trader_nickname: String,
+    pub copy_ratio: f64,
+    pub personal_margin_balance_usdt: f64,
+    pub trader_margin_balance_usdt: f64,
+    pub personal_effective_leverage: Option<f64>,
+    pub trader_effective_leverage: Option<f64>,
+    #[ts(type = "number")]
+    pub matched_count: usize,
+    #[ts(type = "number")]
+    pub warning_count: usize,
+    pub rows: Vec<PositionDeviationRow>,
+    #[ts(type = "number")]
+    pub computed_at_ms: i64,
+}
+
+pub struct TraderComparisonInput<'a> {
+    pub portfolio_id: &'a str,
+    pub nickname: &'a str,
+    pub margin_balance_usdt: f64,
+    pub effective_leverage: Option<f64>,
+    pub positions: &'a [TraderPosition],
+}
+
+#[derive(Default, Clone, Copy)]
+struct AggLeg {
+    qty: f64,
+    notional_usdt: f64,
+    entry_weighted_sum: f64,
+}
+
+impl AggLeg {
+    fn add(&mut self, qty: f64, entry_price: f64, notional: f64) {
+        if !qty.is_finite() || qty <= 0.0 {
+            return;
+        }
+        self.qty += qty;
+        if notional.is_finite() && notional > 0.0 {
+            self.notional_usdt += notional;
+        }
+        if entry_price.is_finite() && entry_price > 0.0 {
+            self.entry_weighted_sum += qty * entry_price;
+        }
+    }
+
+    fn avg_entry(&self) -> Option<f64> {
+        if self.qty > 1e-12 && self.entry_weighted_sum > 0.0 {
+            Some(self.entry_weighted_sum / self.qty)
+        } else {
+            None
+        }
+    }
+}
+
+fn opposite(side: PositionSideLabel) -> PositionSideLabel {
+    match side {
+        PositionSideLabel::Long => PositionSideLabel::Short,
+        PositionSideLabel::Short => PositionSideLabel::Long,
+    }
+}
+
+fn status_rank(status: DeviationStatus) -> u8 {
+    match status {
+        DeviationStatus::DirectionConflict => 0,
+        DeviationStatus::MissingCopy => 1,
+        DeviationStatus::ExtraPersonal => 2,
+        DeviationStatus::OverAllocated => 3,
+        DeviationStatus::UnderAllocated => 4,
+        DeviationStatus::Matched => 5,
+    }
+}
+
+pub fn compare_personal_vs_trader(
+    personal: &PersonalAccountSnapshot,
+    trader: &TraderComparisonInput<'_>,
+    copy_ratio: f64,
+    computed_at_ms: i64,
+) -> PositionComparisonReport {
+    let ratio = if copy_ratio.is_finite() && copy_ratio > 0.0 {
+        copy_ratio
+    } else {
+        1.0
+    };
+
+    let mut trader_map: BTreeMap<(String, PositionSideLabel), AggLeg> = BTreeMap::new();
+    let mut trader_symbols_sides: BTreeSet<(String, PositionSideLabel)> = BTreeSet::new();
+    for pos in trader.positions {
+        let sym = pos.symbol.trim().to_ascii_uppercase();
+        if sym.is_empty() || !pos.qty.is_finite() || pos.qty.abs() <= 1e-12 {
+            continue;
+        }
+        let ref_px = if pos.mark_price.is_finite() && pos.mark_price > 0.0 {
+            pos.mark_price
+        } else if pos.entry_price.is_finite() && pos.entry_price > 0.0 {
+            pos.entry_price
+        } else {
+            0.0
+        };
+        let qty = pos.qty.abs();
+        let notional = qty * ref_px;
+        trader_map
+            .entry((sym.clone(), pos.side))
+            .or_default()
+            .add(qty, pos.entry_price, notional);
+        trader_symbols_sides.insert((sym, pos.side));
+    }
+
+    let mut personal_map: BTreeMap<(String, PositionSideLabel), AggLeg> = BTreeMap::new();
+    let mut personal_symbols_sides: BTreeSet<(String, PositionSideLabel)> = BTreeSet::new();
+    for pos in &personal.positions {
+        let sym = pos.symbol.trim().to_ascii_uppercase();
+        if sym.is_empty() || !pos.qty.is_finite() || pos.qty.abs() <= 1e-12 {
+            continue;
+        }
+        let qty = pos.qty.abs();
+        let ref_px = if pos.mark_price.is_finite() && pos.mark_price > 0.0 {
+            pos.mark_price
+        } else if pos.entry_price.is_finite() && pos.entry_price > 0.0 {
+            pos.entry_price
+        } else {
+            0.0
+        };
+        let notional = if pos.notional_usdt.is_finite() && pos.notional_usdt > 0.0 {
+            pos.notional_usdt
+        } else {
+            qty * ref_px
+        };
+        personal_map
+            .entry((sym.clone(), pos.side))
+            .or_default()
+            .add(qty, pos.entry_price, notional);
+        personal_symbols_sides.insert((sym, pos.side));
+    }
+
+    let mut all_keys: BTreeSet<(String, PositionSideLabel)> = BTreeSet::new();
+    all_keys.extend(trader_map.keys().cloned());
+    all_keys.extend(personal_map.keys().cloned());
+
+    let trader_margin = if trader.margin_balance_usdt.is_finite() && trader.margin_balance_usdt > 0.0 {
+        trader.margin_balance_usdt
+    } else {
+        0.0
+    };
+    let personal_margin =
+        if personal.margin_balance_usdt.is_finite() && personal.margin_balance_usdt > 0.0 {
+            personal.margin_balance_usdt
+        } else {
+            0.0
+        };
+
+    let mut rows = Vec::with_capacity(all_keys.len());
+    for (sym, side) in all_keys {
+        let t_leg = trader_map.get(&(sym.clone(), side)).copied().unwrap_or_default();
+        let p_leg = personal_map.get(&(sym.clone(), side)).copied().unwrap_or_default();
+
+        let has_trader = t_leg.qty > 1e-12;
+        let has_personal = p_leg.qty > 1e-12;
+
+        let trader_weight_pct = if trader_margin > 0.0 {
+            (t_leg.notional_usdt / trader_margin) * 100.0
+        } else {
+            0.0
+        };
+        let personal_weight_pct = if personal_margin > 0.0 {
+            (p_leg.notional_usdt / personal_margin) * 100.0
+        } else {
+            0.0
+        };
+        let target_weight_pct = trader_weight_pct * ratio;
+        let weight_diff_pct = personal_weight_pct - target_weight_pct;
+
+        let trader_entry = t_leg.avg_entry();
+        let personal_entry = p_leg.avg_entry();
+        let entry_slippage_pct = match (personal_entry, trader_entry) {
+            (Some(pe), Some(te)) if te > 0.0 => Some(((pe - te) / te) * 100.0),
+            _ => None,
+        };
+
+        let opp = opposite(side);
+        let has_personal_opp = personal_symbols_sides.contains(&(sym.clone(), opp));
+        let has_trader_opp = trader_symbols_sides.contains(&(sym.clone(), opp));
+
+        let (status, summary) = match (has_trader, has_personal) {
+            (true, true) => {
+                let rel_diff = if target_weight_pct > 1e-6 {
+                    weight_diff_pct.abs() / target_weight_pct
+                } else {
+                    1.0
+                };
+                if weight_diff_pct.abs() <= 3.0 || rel_diff <= 0.15 {
+                    (
+                        DeviationStatus::Matched,
+                        "仓位占比与带单员等比目标基本对齐".to_string(),
+                    )
+                } else if weight_diff_pct < 0.0 {
+                    (
+                        DeviationStatus::UnderAllocated,
+                        format!(
+                            "当前占比偏低 ({:.1}% vs 目标 {:.1}%)，存在少跟或提前减仓偏差",
+                            personal_weight_pct, target_weight_pct
+                        ),
+                    )
+                } else {
+                    (
+                        DeviationStatus::OverAllocated,
+                        format!(
+                            "当前占比偏高 ({:.1}% vs 目标 {:.1}%)，注意超配放大回撤风险",
+                            personal_weight_pct, target_weight_pct
+                        ),
+                    )
+                }
+            }
+            (true, false) => {
+                if has_personal_opp {
+                    (
+                        DeviationStatus::MissingCopy,
+                        "带单员持有该方向但我方未跟，且我方持有反向仓位".to_string(),
+                    )
+                } else {
+                    (
+                        DeviationStatus::MissingCopy,
+                        "带单员持有该仓位，我方当前未持有（漏跟缺口）".to_string(),
+                    )
+                }
+            }
+            (false, true) => {
+                if has_trader_opp {
+                    (
+                        DeviationStatus::DirectionConflict,
+                        "与带单员当前方向相反，请立即核对是否漏平或手动逆向开单".to_string(),
+                    )
+                } else {
+                    (
+                        DeviationStatus::ExtraPersonal,
+                        "带单员未持有或已清仓，我方仍保留仓位（防漏平提醒）".to_string(),
+                    )
+                }
+            }
+            (false, false) => continue,
+        };
+
+        rows.push(PositionDeviationRow {
+            symbol: sym,
+            side,
+            status,
+            trader_qty: t_leg.qty,
+            trader_notional_usdt: t_leg.notional_usdt,
+            trader_weight_pct,
+            trader_entry_price: trader_entry,
+            personal_qty: p_leg.qty,
+            personal_notional_usdt: p_leg.notional_usdt,
+            personal_weight_pct,
+            personal_entry_price: personal_entry,
+            weight_diff_pct,
+            entry_slippage_pct,
+            summary,
+        });
+    }
+
+    rows.sort_by(|a, b| {
+        status_rank(a.status)
+            .cmp(&status_rank(b.status))
+            .then_with(|| {
+                let na = a.trader_notional_usdt.max(a.personal_notional_usdt);
+                let nb = b.trader_notional_usdt.max(b.personal_notional_usdt);
+                nb.partial_cmp(&na).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+
+    let matched_count = rows
+        .iter()
+        .filter(|r| r.status == DeviationStatus::Matched)
+        .count();
+    let warning_count = rows.len().saturating_sub(matched_count);
+
+    PositionComparisonReport {
+        trader_portfolio_id: trader.portfolio_id.to_string(),
+        trader_nickname: trader.nickname.to_string(),
+        copy_ratio: ratio,
+        personal_margin_balance_usdt: personal.margin_balance_usdt,
+        trader_margin_balance_usdt: trader.margin_balance_usdt,
+        personal_effective_leverage: personal.effective_leverage,
+        trader_effective_leverage: trader.effective_leverage,
+        matched_count,
+        warning_count,
+        rows,
+        computed_at_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compare_personal_vs_trader_detects_matched_under_missing_and_conflict() {
+        let personal = PersonalAccountSnapshot {
+            wallet_balance_usdt: 10_000.0,
+            margin_balance_usdt: 10_000.0,
+            available_balance_usdt: 7_500.0,
+            unrealized_pnl_usdt: 120.0,
+            total_notional_usdt: 37_000.0,
+            effective_leverage: Some(3.7),
+            positions: vec![
+                // BTCUSDT Long: 10,000 / 10,000 = 100% weight -> matches trader 100% * 1.0
+                PersonalPosition {
+                    symbol: "BTCUSDT".into(),
+                    side: PositionSideLabel::Long,
+                    qty: 0.1,
+                    entry_price: 96_500.0,
+                    mark_price: 100_000.0,
+                    notional_usdt: 10_000.0,
+                    unrealized_pnl: 350.0,
+                    leverage: 20,
+                    liquidation_price: Some(91_000.0),
+                    isolated: false,
+                },
+                // ETHUSDT Long: 10,000 / 10,000 = 100% vs trader 200% * 1.0 -> UnderAllocated
+                PersonalPosition {
+                    symbol: "ETHUSDT".into(),
+                    side: PositionSideLabel::Long,
+                    qty: 2.5,
+                    entry_price: 4_000.0,
+                    mark_price: 4_000.0,
+                    notional_usdt: 10_000.0,
+                    unrealized_pnl: 0.0,
+                    leverage: 20,
+                    liquidation_price: None,
+                    isolated: false,
+                },
+                // DOGEUSDT Long: trader is Short -> DirectionConflict
+                PersonalPosition {
+                    symbol: "DOGEUSDT".into(),
+                    side: PositionSideLabel::Long,
+                    qty: 50_000.0,
+                    entry_price: 0.34,
+                    mark_price: 0.34,
+                    notional_usdt: 17_000.0,
+                    unrealized_pnl: 0.0,
+                    leverage: 10,
+                    liquidation_price: None,
+                    isolated: false,
+                },
+            ],
+            fetched_at_ms: 1_796_500_000_000,
+        };
+
+        let trader_positions = vec![
+            TraderPosition {
+                symbol: "BTCUSDT".into(),
+                side: PositionSideLabel::Long,
+                qty: 1.0,
+                entry_price: 95_000.0,
+                mark_price: 100_000.0,
+                unrealized_pnl: 5_000.0,
+                roe_pct: 50.0,
+                leverage: Some(20),
+                leverage_inferred: false,
+                is_hidden_penetrated: false,
+            },
+            TraderPosition {
+                symbol: "ETHUSDT".into(),
+                side: PositionSideLabel::Long,
+                qty: 50.0,
+                entry_price: 3_900.0,
+                mark_price: 4_000.0,
+                unrealized_pnl: 5_000.0,
+                roe_pct: 25.0,
+                leverage: Some(20),
+                leverage_inferred: false,
+                is_hidden_penetrated: true,
+            },
+            TraderPosition {
+                symbol: "SOLUSDT".into(),
+                side: PositionSideLabel::Long,
+                qty: 250.0,
+                entry_price: 200.0,
+                mark_price: 200.0,
+                unrealized_pnl: 0.0,
+                roe_pct: 0.0,
+                leverage: Some(10),
+                leverage_inferred: true,
+                is_hidden_penetrated: true,
+            },
+            TraderPosition {
+                symbol: "DOGEUSDT".into(),
+                side: PositionSideLabel::Short,
+                qty: 200_000.0,
+                entry_price: 0.35,
+                mark_price: 0.34,
+                unrealized_pnl: 2_000.0,
+                roe_pct: 20.0,
+                leverage: Some(10),
+                leverage_inferred: false,
+                is_hidden_penetrated: false,
+            },
+        ];
+
+        let report = compare_personal_vs_trader(
+            &personal,
+            &TraderComparisonInput {
+                portfolio_id: "5108371059752839168",
+                nickname: "鎏渊",
+                margin_balance_usdt: 100_000.0,
+                effective_leverage: Some(4.18),
+                positions: &trader_positions,
+            },
+            1.0,
+            1_796_500_001_000,
+        );
+
+        assert_eq!(report.matched_count, 1);
+        assert_eq!(report.warning_count, 4);
+        assert_eq!(report.rows.len(), 5);
+
+        // First row must be DirectionConflict (highest priority)
+        assert_eq!(report.rows[0].symbol, "DOGEUSDT");
+        assert_eq!(report.rows[0].side, PositionSideLabel::Long);
+        assert_eq!(report.rows[0].status, DeviationStatus::DirectionConflict);
+
+        let btc = report
+            .rows
+            .iter()
+            .find(|r| r.symbol == "BTCUSDT")
+            .expect("BTC row");
+        assert_eq!(btc.status, DeviationStatus::Matched);
+        assert!((btc.weight_diff_pct - 0.0).abs() < 1e-6);
+        let slip = btc.entry_slippage_pct.expect("slippage");
+        assert!((slip - ((96_500.0 - 95_000.0) / 95_000.0 * 100.0)).abs() < 1e-4);
+
+        let eth = report
+            .rows
+            .iter()
+            .find(|r| r.symbol == "ETHUSDT")
+            .expect("ETH row");
+        assert_eq!(eth.status, DeviationStatus::UnderAllocated);
+        assert!((eth.weight_diff_pct - (-100.0)).abs() < 1e-6);
+
+        let sol = report
+            .rows
+            .iter()
+            .find(|r| r.symbol == "SOLUSDT")
+            .expect("SOL row");
+        assert_eq!(sol.status, DeviationStatus::MissingCopy);
+    }
+}

@@ -11,6 +11,7 @@ import type {
 
 interface DrawerProps {
   open: boolean;
+  initialTab?: 'notify' | 'network' | 'api';
   onClose: () => void;
   settings: AppSettings;
   onSaveSettings: (next: AppSettings) => Promise<void>;
@@ -19,12 +20,13 @@ interface DrawerProps {
 
 export function NotificationAndNetDrawer({
   open,
+  initialTab = 'notify',
   onClose,
   settings,
   onSaveSettings,
   bridge,
 }: DrawerProps) {
-  const [activeTab, setActiveTab] = useState<'notify' | 'network'>('notify');
+  const [activeTab, setActiveTab] = useState<'notify' | 'network' | 'api'>(initialTab);
   const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(null);
 
   const [pushplusInput, setPushplusInput] = useState('');
@@ -33,6 +35,9 @@ export function NotificationAndNetDrawer({
   const [wxAppTokenInput, setWxAppTokenInput] = useState('');
   const [wxUidInput, setWxUidInput] = useState('');
   const [coinglassKeyInput, setCoinglassKeyInput] = useState('');
+  const [bnReadOnlyKeyInput, setBnReadOnlyKeyInput] = useState('');
+  const [bnReadOnlySecretInput, setBnReadOnlySecretInput] = useState('');
+  const [testingPersonalApi, setTestingPersonalApi] = useState(false);
   const [customProxyUrl, setCustomProxyUrl] = useState(
     settings.proxy_mode.kind === 'custom_proxy' ? settings.proxy_mode.url : 'http://127.0.0.1:7890',
   );
@@ -43,27 +48,38 @@ export function NotificationAndNetDrawer({
 
   useEffect(() => {
     if (!open) return;
+    setActiveTab(initialTab);
+  }, [open, initialTab]);
+
+  useEffect(() => {
+    if (!open) return;
     let cancelled = false;
     void bridge.getSecretStatus().then((st) => {
       if (!cancelled) setSecretStatus(st);
     });
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
     return () => {
       cancelled = true;
+      window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, bridge]);
+  }, [open, bridge, onClose]);
 
   if (!open) return null;
 
-  const refreshSecrets = async () => {
+  const refreshSecrets = async (): Promise<SecretStatus> => {
     const st = await bridge.getSecretStatus();
     setSecretStatus(st);
+    return st;
   };
 
   const handleSavePushPlus = async () => {
     await bridge.saveSecret('pushplus_token', pushplusInput);
     setPushplusInput('');
-    await refreshSecrets();
-    setFeedbackMsg('PushPlus 密钥已通过本机 DPAPI 加密保存');
+    const st = await refreshSecrets();
+    setFeedbackMsg(`PushPlus 密钥已通过 ${st.secret_storage_backend || '系统加密存储'} 保存`);
   };
 
   const handleSaveFeishu = async () => {
@@ -96,8 +112,49 @@ export function NotificationAndNetDrawer({
   const handleSaveCoinGlass = async () => {
     await bridge.saveSecret('coinglass_api_key', coinglassKeyInput);
     setCoinglassKeyInput('');
+    const st = await refreshSecrets();
+    setFeedbackMsg(`CoinGlass Open API Key 已通过 ${st.secret_storage_backend || '系统加密存储'} 保存`);
+  };
+
+  const handleSavePersonalReadOnlyApi = async () => {
+    if (!bnReadOnlyKeyInput.trim() && !bnReadOnlySecretInput.trim()) {
+      setFeedbackMsg('请输入只读 Binance API Key 或 Secret 后再保存');
+      return;
+    }
+    if (bnReadOnlyKeyInput.trim()) {
+      await bridge.saveSecret('binance_readonly_api_key', bnReadOnlyKeyInput);
+      setBnReadOnlyKeyInput('');
+    }
+    if (bnReadOnlySecretInput.trim()) {
+      await bridge.saveSecret('binance_readonly_api_secret', bnReadOnlySecretInput);
+      setBnReadOnlySecretInput('');
+    }
+    const st = await refreshSecrets();
+    setFeedbackMsg(
+      `个人只读 Binance API 密钥已通过 ${st.secret_storage_backend || '系统加密存储'} 加密保存`,
+    );
+  };
+
+  const handleClearPersonalReadOnlyApi = async () => {
+    await bridge.saveSecret('binance_readonly_api_key', '');
+    await bridge.saveSecret('binance_readonly_api_secret', '');
+    await applySettingsSafely({ ...settings, personal_readonly_api_enabled: false });
     await refreshSecrets();
-    setFeedbackMsg('CoinGlass Open API Key 已通过 DPAPI 加密保存');
+    setFeedbackMsg('已清除个人只读 API 密钥并关闭仓位对照开关');
+  };
+
+  const handleTestPersonalReadOnlyApi = async () => {
+    setTestingPersonalApi(true);
+    try {
+      const snap = await bridge.getPersonalAccountSnapshot();
+      setFeedbackMsg(
+        `只读连接成功：账户保证金余额 $${snap.margin_balance_usdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}，当前活跃仓位 ${snap.positions.length} 个`,
+      );
+    } catch (err) {
+      setFeedbackMsg(`只读 API 连接检查失败：${String(err)}`);
+    } finally {
+      setTestingPersonalApi(false);
+    }
   };
 
   const handleTestChannel = async (kind: ChannelKind) => {
@@ -140,9 +197,12 @@ export function NotificationAndNetDrawer({
     <div className="bn-drawer-backdrop" onClick={onClose}>
       <aside
         className="bn-drawer"
+        role="dialog"
+        aria-modal="true"
         aria-label="通知与网络配置抽屉"
         onClick={(e) => e.stopPropagation()}
       >
+        <div className="bn-drawer-handle" aria-hidden="true" />
         <div
           style={{
             height: 54,
@@ -165,19 +225,26 @@ export function NotificationAndNetDrawer({
             className={`bn-line-tab ${activeTab === 'notify' ? 'active' : ''}`}
             onClick={() => setActiveTab('notify')}
           >
-            通知与电话直呼
+            通知与电话
           </button>
           <button
             type="button"
             className={`bn-line-tab ${activeTab === 'network' ? 'active' : ''}`}
             onClick={() => setActiveTab('network')}
           >
-            免梯多域名网络
+            免梯网络
+          </button>
+          <button
+            type="button"
+            className={`bn-line-tab ${activeTab === 'api' ? 'active' : ''}`}
+            onClick={() => setActiveTab('api')}
+          >
+            只读 API 对照
           </button>
           <button
             type="button"
             className="bn-tiny-btn"
-            style={{ marginLeft: 'auto' }}
+            style={{ marginLeft: 'auto', flexShrink: 0 }}
             onClick={() => {
               setActiveTab('network');
               void handleProbe();
@@ -203,7 +270,7 @@ export function NotificationAndNetDrawer({
           </div>
         )}
 
-        {activeTab === 'notify' ? (
+        {activeTab === 'notify' && (
           <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div
               style={{
@@ -463,7 +530,9 @@ export function NotificationAndNetDrawer({
               </div>
             </div>
           </div>
-        ) : (
+        )}
+
+        {activeTab === 'network' && (
           <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div
               style={{
@@ -563,12 +632,118 @@ export function NotificationAndNetDrawer({
                   {endpoints.length === 0 && (
                     <tr>
                       <td colSpan={3} style={{ color: 'var(--color-TertiaryText)' }}>
-                        点击上方“网络测速诊断”并发测量全部主备节点延迟
+                        点击上方“测速”并发测量全部主备节点延迟
                       </td>
                     </tr>
                   )}
                 </tbody>
               </table>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'api' && (
+          <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div
+              style={{
+                background: 'var(--color-CardBg)',
+                borderRadius: 8,
+                padding: 14,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <div style={{ fontWeight: 700, fontSize: 13 }}>
+                可选个人只读 Binance API 持仓对照（默认关闭）
+              </div>
+              <div
+                style={{
+                  fontSize: 12,
+                  color: 'var(--color-SecondaryText)',
+                  lineHeight: '18px',
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'var(--color-BasicBg)',
+                  border: '1px solid var(--color-Line)',
+                }}
+              >
+                安全声明：仅在用户主动启用时调用只读 GET 查询接口（账户余额与持仓风险），程序内无任何下单或划转指令。当前系统加密后端：
+                <b style={{ color: 'var(--color-PrimaryYellow)' }}>
+                  {' '}
+                  {secretStatus?.secret_storage_backend || '本机密钥保护'}
+                </b>
+              </div>
+
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>启用个人只读 API 仓位对照</span>
+                <input
+                  type="checkbox"
+                  aria-label="启用个人只读 API 仓位对照"
+                  checked={settings.personal_readonly_api_enabled}
+                  onChange={(e) =>
+                    void applySettingsSafely({
+                      ...settings,
+                      personal_readonly_api_enabled: e.target.checked,
+                    })
+                  }
+                  style={{ accentColor: '#FCD535' }}
+                />
+              </label>
+
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
+                  Binance 只读 API Key（当前：{secretStatus?.binance_readonly_api_key_masked ?? '<empty>'}）
+                </div>
+                <div className="bn-field" style={{ height: 34 }}>
+                  <input
+                    type="password"
+                    placeholder="输入仅含读取权限的 Binance API Key"
+                    value={bnReadOnlyKeyInput}
+                    onChange={(e) => setBnReadOnlyKeyInput(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
+                  Binance 只读 API Secret（当前：{secretStatus?.binance_readonly_api_secret_masked ?? '<empty>'}）
+                </div>
+                <div className="bn-field" style={{ height: 34 }}>
+                  <input
+                    type="password"
+                    placeholder="输入 Binance API Secret（本机加密存储，永不明文落盘）"
+                    value={bnReadOnlySecretInput}
+                    onChange={(e) => setBnReadOnlySecretInput(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+                <button
+                  type="button"
+                  className="bn-btn-yellow"
+                  style={{ flex: 1, minWidth: 140 }}
+                  onClick={() => void handleSavePersonalReadOnlyApi()}
+                >
+                  保存只读 API 密钥
+                </button>
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  disabled={!settings.personal_readonly_api_enabled || testingPersonalApi}
+                  onClick={() => void handleTestPersonalReadOnlyApi()}
+                >
+                  {testingPersonalApi ? '连接中...' : '测试只读连接'}
+                </button>
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  onClick={() => void handleClearPersonalReadOnlyApi()}
+                >
+                  清除个人 API 密钥
+                </button>
+              </div>
             </div>
           </div>
         )}

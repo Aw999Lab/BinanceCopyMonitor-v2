@@ -35,11 +35,16 @@ import type { AlertSeverity } from '../../src-tauri/crates/bcm-core/bindings/Ale
 import type { AppSettings } from '../../src-tauri/crates/bcm-core/bindings/AppSettings';
 import type { CopySizingInput } from '../../src-tauri/crates/bcm-core/bindings/CopySizingInput';
 import type { CopySizingResult } from '../../src-tauri/crates/bcm-core/bindings/CopySizingResult';
+import type { DeviationStatus } from '../../src-tauri/crates/bcm-core/bindings/DeviationStatus';
 import type { EndpointHealth } from '../../src-tauri/crates/bcm-core/bindings/EndpointHealth';
 import type { KlineBar } from '../../src-tauri/crates/bcm-core/bindings/KlineBar';
 import type { OrderBookLevel } from '../../src-tauri/crates/bcm-core/bindings/OrderBookLevel';
 import type { OrderBookSnapshot } from '../../src-tauri/crates/bcm-core/bindings/OrderBookSnapshot';
+import type { PersonalAccountSnapshot } from '../../src-tauri/crates/bcm-core/bindings/PersonalAccountSnapshot';
+import type { PersonalPosition } from '../../src-tauri/crates/bcm-core/bindings/PersonalPosition';
 import type { PortfolioStatus } from '../../src-tauri/crates/bcm-core/bindings/PortfolioStatus';
+import type { PositionComparisonReport } from '../../src-tauri/crates/bcm-core/bindings/PositionComparisonReport';
+import type { PositionDeviationRow } from '../../src-tauri/crates/bcm-core/bindings/PositionDeviationRow';
 import type { PositionSideLabel } from '../../src-tauri/crates/bcm-core/bindings/PositionSideLabel';
 import type { ProxyMode } from '../../src-tauri/crates/bcm-core/bindings/ProxyMode';
 import type { PublicTradeTick } from '../../src-tauri/crates/bcm-core/bindings/PublicTradeTick';
@@ -72,6 +77,7 @@ export type {
   CopySizingInput,
   CopySizingResult,
   DerivativesOverview,
+  DeviationStatus,
   DispatchOutcome,
   ElfAnomalyItem,
   EndpointHealth,
@@ -88,7 +94,11 @@ export type {
   OiSeriesPoint,
   OrderBookLevel,
   OrderBookSnapshot,
+  PersonalAccountSnapshot,
+  PersonalPosition,
   PortfolioStatus,
+  PositionComparisonReport,
+  PositionDeviationRow,
   PositionSideLabel,
   PriceAlertRule,
   PriceCondition,
@@ -130,7 +140,9 @@ export type SecretKey =
   | 'wxpusher_app_token'
   | 'wxpusher_uid'
   | 'miaotixing_id'
-  | 'coinglass_api_key';
+  | 'coinglass_api_key'
+  | 'binance_readonly_api_key'
+  | 'binance_readonly_api_secret';
 
 export interface BcmBridge {
   getSettings(): Promise<AppSettings>;
@@ -182,4 +194,11 @@ export interface BcmBridge {
   toggleSquareBookmark(post: SquarePost): Promise<SquarePost[]>;
   listCachedSquarePosts(limit: number): Promise<SquarePost[]>;
   onSquareNewPost(cb: (post: SquarePost) => void): Promise<() => void>;
+
+  getPersonalAccountSnapshot(): Promise<PersonalAccountSnapshot>;
+  comparePersonalWithTrader(
+    portfolioId: string,
+    copyRatio: number,
+    timeRange?: string,
+  ): Promise<PositionComparisonReport>;
 }

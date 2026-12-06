@@ -1,7 +1,9 @@
 pub mod copy;
 pub mod futures;
+pub mod personal;
 pub use copy::*;
 pub use futures::*;
+pub use personal::*;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -112,6 +114,7 @@ pub struct AppSettings {
     pub wxpusher_enabled: bool,
     pub voice_phone_provider: VoicePhoneProvider,
     pub voice_phone_enabled: bool,
+    pub personal_readonly_api_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -127,6 +130,7 @@ impl Default for AppSettings {
             wxpusher_enabled: false,
             voice_phone_provider: VoicePhoneProvider::PushPlusVoice,
             voice_phone_enabled: false,
+            personal_readonly_api_enabled: false,
         }
     }
 }
@@ -192,5 +196,6 @@ mod tests {
             serde_json::from_str(partial).expect("partial AppSettings JSON must deserialize");
         assert_eq!(parsed.theme, ThemeMode::Light);
         assert_eq!(parsed.phone_cooldown_secs, 300);
+        assert!(!parsed.personal_readonly_api_enabled);
     }
 }

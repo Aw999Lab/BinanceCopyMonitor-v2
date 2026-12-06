@@ -3,4 +3,4 @@ import type { ProxyMode } from "./ProxyMode";
 import type { ThemeMode } from "./ThemeMode";
 import type { VoicePhoneProvider } from "./VoicePhoneProvider";
 
-export type AppSettings = { theme: ThemeMode, proxy_mode: ProxyMode, phone_cooldown_secs: number, tts_enabled: boolean, popup_enabled: boolean, feishu_enabled: boolean, wechat_pushplus_enabled: boolean, wxpusher_enabled: boolean, voice_phone_provider: VoicePhoneProvider, voice_phone_enabled: boolean, };
+export type AppSettings = { theme: ThemeMode, proxy_mode: ProxyMode, phone_cooldown_secs: number, tts_enabled: boolean, popup_enabled: boolean, feishu_enabled: boolean, wechat_pushplus_enabled: boolean, wxpusher_enabled: boolean, voice_phone_provider: VoicePhoneProvider, voice_phone_enabled: boolean, personal_readonly_api_enabled: boolean, };

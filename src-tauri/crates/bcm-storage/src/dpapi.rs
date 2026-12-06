@@ -139,7 +139,9 @@ impl LocalKeyAeadCipher {
         let mut key_bytes = [0u8; 32];
         rng.fill(&mut key_bytes)
             .map_err(|_| StorageError::SecretEncryptFailed)?;
-        Self::from_key_bytes(&key_bytes)
+        let res = Self::from_key_bytes(&key_bytes);
+        key_bytes.fill(0);
+        res
     }
 
     pub fn from_or_create_key_file(key_path: &std::path::Path) -> Result<Self, StorageError> {
@@ -147,11 +149,20 @@ impl LocalKeyAeadCipher {
         use std::io::Write;
 
         if key_path.exists() {
-            let raw = std::fs::read(key_path).map_err(|_| StorageError::SecretDecryptFailed)?;
-            let arr: [u8; 32] = raw
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+            }
+            let mut raw = std::fs::read(key_path).map_err(|_| StorageError::SecretDecryptFailed)?;
+            let mut arr: [u8; 32] = raw
+                .as_slice()
                 .try_into()
                 .map_err(|_| StorageError::SecretDecryptFailed)?;
-            return Self::from_key_bytes(&arr);
+            raw.fill(0);
+            let res = Self::from_key_bytes(&arr);
+            arr.fill(0);
+            return res;
         }
 
         if let Some(parent) = key_path.parent() {
@@ -173,14 +184,22 @@ impl LocalKeyAeadCipher {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts
-            .open(key_path)
-            .map_err(|_| StorageError::SecretEncryptFailed)?;
-        file.write_all(&key_bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|_| StorageError::SecretEncryptFailed)?;
+        let write_result = (|| -> Result<(), StorageError> {
+            let mut file = opts
+                .open(key_path)
+                .map_err(|_| StorageError::SecretEncryptFailed)?;
+            file.write_all(&key_bytes)
+                .and_then(|_| file.sync_all())
+                .map_err(|_| StorageError::SecretEncryptFailed)
+        })();
+        if let Err(err) = write_result {
+            key_bytes.fill(0);
+            return Err(err);
+        }
 
-        Self::from_key_bytes(&key_bytes)
+        let res = Self::from_key_bytes(&key_bytes);
+        key_bytes.fill(0);
+        res
     }
 }
 
@@ -255,5 +274,20 @@ pub fn platform_cipher_in_memory() -> Result<std::sync::Arc<dyn SecretCipher>, S
     #[cfg(not(windows))]
     {
         Ok(std::sync::Arc::new(LocalKeyAeadCipher::ephemeral()?))
+    }
+}
+
+pub fn secret_storage_backend_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "Windows DPAPI (CryptProtectData)"
+    }
+    #[cfg(target_os = "android")]
+    {
+        "Android App Sandbox Keystore (ChaCha20-Poly1305)"
+    }
+    #[cfg(all(not(windows), not(target_os = "android")))]
+    {
+        "OS 0600 KeyFile (ChaCha20-Poly1305)"
     }
 }
