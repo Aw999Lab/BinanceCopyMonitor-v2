@@ -14,17 +14,10 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $RunsRoot = Join-Path $RepoRoot "dogfood-runs"
 New-Item -ItemType Directory -Force -Path $RunsRoot | Out-Null
 
-$mySelf = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue
-$ancestorIds = @($PID)
-if ($mySelf -and $mySelf.ParentProcessId) { $ancestorIds += [int]$mySelf.ParentProcessId }
-
-$activePeer = Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
-    Where-Object {
-        ($ancestorIds -notcontains [int]$_.ProcessId) -and
-        ($_.CommandLine -match "dogfood[\\/](run|launch-smoke)\.ps1|scripts[\\/]smoke-launch\.ps1")
-    }
-if ($activePeer) {
-    Write-Host ("BLOCKED: Concurrent dogfood/smoke process detected (PID={0}). Skipping overlapping run." -f ($activePeer.ProcessId -join ",")) -ForegroundColor Yellow
+. (Join-Path $PSScriptRoot "lib\concurrency.ps1")
+$activePeer = Get-ConcurrentDogfoodProcess
+if ($activePeer.Count -gt 0) {
+    Write-Host ("BLOCKED: Concurrent dogfood/smoke process detected (PID={0}). Skipping overlapping run." -f (($activePeer | ForEach-Object { $_.ProcessId }) -join ",")) -ForegroundColor Yellow
     exit 2
 }
 
@@ -111,6 +104,7 @@ $summaryPath = Join-Path $RunDir "summary.md"
 
 if ($smokeExit -eq 2) {
     Write-Host "BLOCKED: Launch smoke reported concurrent interference; skipping scenario run." -ForegroundColor Yellow
+    Remove-Item -LiteralPath $RunDir -Recurse -Force -ErrorAction SilentlyContinue
     exit 2
 }
 
