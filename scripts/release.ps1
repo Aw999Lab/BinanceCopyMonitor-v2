@@ -31,6 +31,21 @@ try {
         throw "Refusing to cut release tag '$Tag': HEAD ($headSha) is already tagged with: $($existingTagsOnHead -join ', ')."
     }
 
+    Write-Host "==> Pre-flight check: ensure desktop release exe passed ./scripts/smoke-launch.ps1 (if local release binary exists, running smoke launch now)..." -ForegroundColor Cyan
+    $localCandidates = @(
+        (Join-Path $RepoRoot "src-tauri\target\x86_64-pc-windows-msvc\release\binance-copy-monitor.exe"),
+        (Join-Path $RepoRoot "src-tauri\target\release\binance-copy-monitor.exe")
+    )
+    foreach ($candidate in $localCandidates) {
+        if (Test-Path -LiteralPath $candidate) {
+            & (Join-Path $PSScriptRoot "smoke-launch.ps1") -Exe $candidate -Seconds 15
+            if ($LASTEXITCODE -ne 0) {
+                throw "Refusing to cut release tag '$Tag': smoke-launch failed on $candidate."
+            }
+            break
+        }
+    }
+
     Write-Host "==> Verifying green CI Quality Gates on origin/main ($headSha)..." -ForegroundColor Cyan
     $ciRun = gh run list --repo Aw999Lab/BinanceCopyMonitor-v2 --workflow "ci.yml" --commit $headSha --limit 1 --json status,conclusion,url | ConvertFrom-Json
     if (-not $ciRun -or $ciRun.Count -eq 0) {

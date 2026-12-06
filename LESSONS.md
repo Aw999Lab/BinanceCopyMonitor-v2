@@ -34,6 +34,13 @@ Read this file before changing code. Format each entry as **Rule → Why → Evi
 - **Evidence**: Caught live at `2026-12-05 21:48` when `BCM GitHub Issues & Release Loop` woke on Issue `#2` while Issue `#5` was in progress; immediately isolated `#5` into `.worktrees/feat-multi-platform` without losing work.
 - **Seen**: `1×` (2026-12-05)
 
+### 4. Tauri `setup()` has no Tokio reactor context — bare `tokio::spawn` panics; always smoke-launch the release exe before tagging
+
+- **Rule**: Any sync helper called from Tauri `.setup()` or sync handlers that reaches `tokio::spawn` must enter `tauri::async_runtime::handle().inner().enter()` (or use `tauri::async_runtime::spawn`), and every release touching startup or packaging must pass `./scripts/smoke-launch.ps1 -Exe <release-exe> -Seconds 15` before tagging.
+- **Why**: `.setup(|app| ...)` runs on the synchronous main thread before an async reactor is entered; calling crate helpers that call `tokio::spawn` panics with `there is no reactor running` (exit code `101`), while `cargo test` inside `#[tokio::test]` and `cargo clippy` pass silently because CI never launches the packaged binary.
+- **Evidence**: `v0.4.0` shipped with `restart_ws_stream` / `restart_futures_ws_stream` calling `spawn_mini_ticker_stream_with_proxy` / `spawn_anomaly_ws_stream` / `spawn_futures_market_ws_stream` directly in `setup()`, crashing immediately on user launch (`Issue #15`, `"我刚刚安装了好像怎么打不开你看看"`).
+- **Seen**: `1×` (2026-12-06)
+
 ---
 
 ## Done Right (Patterns to Keep)
