@@ -269,6 +269,8 @@ impl AppCoreState {
     }
 
     pub fn restart_futures_ws_stream(&self, proxy_mode: ProxyMode) {
+        let rt = tauri::async_runtime::handle();
+        let _rt_guard = rt.inner().enter();
         let (symbol, interval) = {
             self.active_futures_sub
                 .lock()
@@ -343,6 +345,8 @@ impl AppCoreState {
     }
 
     pub fn restart_ws_stream(&self, proxy_mode: ProxyMode) {
+        let rt = tauri::async_runtime::handle();
+        let _rt_guard = rt.inner().enter();
         let child_cancel = self.shutdown.child_token();
         {
             let mut guard = self
@@ -1386,5 +1390,21 @@ mod tests {
             .expect("enabled personal API loads decrypted keys");
         assert_eq!(k, "bn_ro_key_1234567890abcd");
         assert_eq!(s, "bn_ro_sec_0987654321zyxw");
+    }
+
+    #[test]
+    fn test_restart_ws_stream_without_tokio_reactor_succeeds() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bcm_ws_reactor_test_{}.sqlite3",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = AppCoreState::open_at(&tmp).expect("open disk state");
+        state.restart_ws_stream(ProxyMode::default());
+        state.shutdown.cancel();
+        drop(state);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

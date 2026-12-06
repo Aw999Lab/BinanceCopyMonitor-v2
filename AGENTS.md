@@ -8,7 +8,7 @@ Before changing any subsystem, read [docs/subsystems/README.md](docs/subsystems/
 
 ## 2. Code & Release Standards
 
-Write, review, merge, and release strictly against [docs/code-standards.md](docs/code-standards.md). Every fix or feature must pass all acceptance checks before merging or tagging.
+Write, review, merge, and release strictly against [docs/code-standards.md](docs/code-standards.md). Every fix or feature must pass all acceptance checks before merging or tagging. Before cutting any release affecting startup, setup, packaging, or runtimes, run `./scripts/smoke-launch.ps1 -Exe <release-exe> -Seconds 15` (pre-flight in `./scripts/release.ps1`) to confirm the standalone release executable stays running without panicking.
 
 ## 3. Community PRs & Harm Gate
 
