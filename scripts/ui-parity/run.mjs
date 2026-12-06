@@ -1,0 +1,538 @@
+import { execSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+import {
+  bandDiff,
+  columnDiff,
+  deriveBands,
+  deriveColumns,
+  deriveMainBand,
+  isChallenge,
+  matchBlocks,
+  rgbToHex,
+} from './layout.mjs';
+import { BRAND_TOKENS, PAGES, VIEWPORTS } from './pages.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+function parseArgs(argv) {
+  const opts = {
+    pages: PAGES.map((p) => p.id),
+    viewport: 'all',
+    outDir: '',
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--pages' && argv[i + 1]) {
+      opts.pages = argv[i + 1].split(',').map((s) => s.trim()).filter(Boolean);
+    }
+    if (argv[i] === '--viewport' && argv[i + 1]) {
+      opts.viewport = argv[i + 1].trim();
+    }
+    if (argv[i] === '--out' && argv[i + 1]) {
+      opts.outDir = argv[i + 1].trim();
+    }
+  }
+  if (!opts.outDir) {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    opts.outDir = path.join(REPO_ROOT, 'ui-parity-runs', stamp);
+  } else if (!path.isAbsolute(opts.outDir)) {
+    opts.outDir = path.resolve(REPO_ROOT, opts.outDir);
+  }
+  return opts;
+}
+
+function waitForHttp200(url, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const poll = () => {
+      const req = http.get(url, (res) => {
+        res.resume();
+        if (res.statusCode && res.statusCode < 400) {
+          resolve();
+        } else if (Date.now() < deadline) {
+          setTimeout(poll, 300);
+        } else {
+          reject(new Error(`Preview HTTP status ${res.statusCode}`));
+        }
+      });
+      req.on('error', (err) => {
+        if (Date.now() < deadline) {
+          setTimeout(poll, 300);
+        } else {
+          reject(err);
+        }
+      });
+    };
+    poll();
+  });
+}
+
+function startPreviewServer() {
+  const distIndex = path.join(REPO_ROOT, 'dist', 'index.html');
+  if (!fs.existsSync(distIndex)) {
+    execSync('npm run build', { cwd: REPO_ROOT, stdio: 'inherit' });
+  }
+  const cmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+  const child = spawn(cmd, ['vite', 'preview', '--port', '4173', '--strictPort', '--host', '127.0.0.1'], {
+    cwd: REPO_ROOT,
+    stdio: 'ignore',
+    shell: process.platform === 'win32',
+  });
+  return child;
+}
+
+function stopChild(child) {
+  if (!child || child.killed) return;
+  try {
+    if (process.platform === 'win32' && child.pid) {
+      execSync(`taskkill /PID ${child.pid} /T /F`, { stdio: 'ignore' });
+    } else {
+      child.kill('SIGTERM');
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+async function extractPageProbe(page, tokens) {
+  const raw = await page.evaluate((brandTokens) => {
+    const vw = window.innerWidth || 1;
+    const vh = window.innerHeight || 1;
+    const vpArea = vw * vh;
+
+    const visibleRect = (el) => {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) {
+        return null;
+      }
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      const x1 = Math.max(0, r.left);
+      const y1 = Math.max(0, r.top);
+      const x2 = Math.min(vw, r.right);
+      const y2 = Math.min(vh, r.bottom);
+      const w = x2 - x1;
+      const h = y2 - y1;
+      if (w <= 0 || h <= 0) return null;
+      return { x: x1, y: y1, w, h, cs };
+    };
+
+    const candidates = [];
+    for (const el of document.querySelectorAll('body, body *')) {
+      if (el === document.body) continue;
+      const info = visibleRect(el);
+      if (!info) continue;
+      const area = info.w * info.h;
+      const isLargePanel = area / vpArea >= 0.015;
+      const isWideBar = info.w / vw >= 0.6 && info.h >= 20;
+      if (!isLargePanel && !isWideBar) continue;
+      // Skip full-viewport or full-width main layout containers that only wrap multi-column children
+      if (info.w / vw > 0.88 && info.h / vh > 0.55 && el.children.length > 0) continue;
+
+      const xn = info.x / vw;
+      const yn = info.y / vh;
+      const wn = info.w / vw;
+      const hn = info.h / vh;
+      const bottom = yn + hn;
+
+      let role = 'panel';
+      if (yn < 0.1 && wn > 0.8 && hn < 0.12) {
+        role = 'topbar';
+      } else if (bottom > 0.95 && wn > 0.8 && hn < 0.15) {
+        role = 'bottombar';
+      } else if (hn > 0.5 && wn < 0.3) {
+        role = 'sidebar';
+      }
+
+      candidates.push({
+        x: xn,
+        y: yn,
+        w: wn,
+        h: hn,
+        area: area / vpArea,
+        bg: info.cs.backgroundColor,
+        role,
+        tag: el.tagName.toLowerCase(),
+      });
+    }
+
+    candidates.sort((a, b) => b.area - a.area);
+    const kept = [];
+    for (const cand of candidates) {
+      const covered = kept.some((k) => {
+        const ix1 = Math.max(k.x, cand.x);
+        const iy1 = Math.max(k.y, cand.y);
+        const ix2 = Math.min(k.x + k.w, cand.x + cand.w);
+        const iy2 = Math.min(k.y + k.h, cand.y + cand.h);
+        const ia = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+        const candArea = cand.w * cand.h;
+        return candArea > 0 && ia / candArea > 0.9;
+      });
+      if (!covered) {
+        kept.push(cand);
+        if (kept.length >= 40) break;
+      }
+    }
+
+    const bodyStyle = getComputedStyle(document.body);
+    const headerEl = document.querySelector('header') || Array.from(document.querySelectorAll('div, nav')).find((el) => {
+      const r = el.getBoundingClientRect();
+      return r.top >= 0 && r.top <= 16 && r.width >= vw * 0.8 && r.height >= 24 && r.height <= 110;
+    });
+
+    const rgbToHexNorm = (s) => {
+      const m = String(s || '').match(/^rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)/i);
+      if (!m) return String(s || '').toUpperCase();
+      return '#' + [m[1], m[2], m[3]].map((n) => Number(n).toString(16).padStart(2, '0').toUpperCase()).join('');
+    };
+
+    const tokenCounts = Object.fromEntries(brandTokens.map((t) => [t, 0]));
+    const fontHist = {};
+    for (const el of document.querySelectorAll('body *')) {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      const hexFg = rgbToHexNorm(cs.color);
+      const hexBg = rgbToHexNorm(cs.backgroundColor);
+      if (tokenCounts[hexFg] !== undefined) tokenCounts[hexFg] += 1;
+      if (tokenCounts[hexBg] !== undefined) tokenCounts[hexBg] += 1;
+      if (el.childElementCount === 0 && el.textContent && el.textContent.trim().length > 0) {
+        const fsPx = cs.fontSize || 'unknown';
+        fontHist[fsPx] = (fontHist[fsPx] || 0) + 1;
+      }
+    }
+
+    const topFontSizes = Object.entries(fontHist)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([size, count]) => ({ size, count }));
+
+    return {
+      vw,
+      vh,
+      blocks: kept.map((b) => ({
+        x: Math.round(b.x * 1000) / 1000,
+        y: Math.round(b.y * 1000) / 1000,
+        w: Math.round(b.w * 1000) / 1000,
+        h: Math.round(b.h * 1000) / 1000,
+        bg: b.bg,
+        role: b.role,
+      })),
+      body: {
+        background: bodyStyle.backgroundColor,
+        color: bodyStyle.color,
+        fontFamily: bodyStyle.fontFamily,
+      },
+      headerHeightPx: headerEl ? Math.round(headerEl.getBoundingClientRect().height) : null,
+      tokenCounts,
+      topFontSizes,
+    };
+  }, tokens);
+
+  return {
+    ...raw,
+    blocks: raw.blocks.map((b) => ({ ...b, bg: rgbToHex(b.bg) })),
+    body: {
+      background: rgbToHex(raw.body.background),
+      color: rgbToHex(raw.body.color),
+      fontFamily: raw.body.fontFamily,
+      hasBinanceNova: /BinanceNova/i.test(raw.body.fontFamily || ''),
+    },
+  };
+}
+
+function buildWireframeHtml(blocks, vw, vh, title) {
+  const roleColor = {
+    topbar: '#FCD535',
+    bottombar: '#3861FB',
+    sidebar: '#A855F7',
+    panel: '#2EBD85',
+  };
+  const divs = blocks
+    .map((b) => {
+      const left = Math.round(b.x * vw);
+      const top = Math.round(b.y * vh);
+      const width = Math.max(2, Math.round(b.w * vw));
+      const height = Math.max(2, Math.round(b.h * vh));
+      const color = roleColor[b.role] || '#EAECEF';
+      return `<div style="position:fixed;left:${left}px;top:${top}px;width:${width}px;height:${height}px;border:2px solid ${color};background:${color}1a;box-sizing:border-box;color:#EAECEF;font:600 11px/1.2 monospace;padding:2px 4px;overflow:hidden;">${b.role} ${width}×${height}</div>`;
+    })
+    .join('\n');
+  return `<!doctype html><html><body style="margin:0;width:${vw}px;height:${vh}px;background:#0B0E11;overflow:hidden;position:relative;">
+    ${divs}
+    <div style="position:fixed;right:8px;bottom:6px;background:#181A20CC;color:#EAECEF;font:600 12px monospace;padding:3px 8px;border:1px solid #333B47;border-radius:4px;">${title}</div>
+  </body></html>`;
+}
+
+function toDataUrlPng(filePath) {
+  const b64 = fs.readFileSync(filePath).toString('base64');
+  return `data:image/png;base64,${b64}`;
+}
+
+async function renderCompareGrid(browser, outPath, title, vp, files) {
+  const quadW = vp.width >= 1000 ? 720 : 390;
+  const quadH = Math.round((quadW / vp.width) * vp.height);
+  const pageW = quadW * 2 + 36;
+  const pageH = quadH * 2 + 120;
+
+  const ctx = await browser.newContext({ viewport: { width: pageW, height: pageH } });
+  try {
+    const page = await ctx.newPage();
+    const cells = [
+      { label: 'Official Screenshot', file: files.officialShot },
+      { label: 'Ours Screenshot', file: files.oursShot },
+      { label: 'Official Wireframe', file: files.officialWire },
+      { label: 'Ours Wireframe', file: files.oursWire },
+    ];
+    const html = `<!doctype html><html><body style="margin:0;padding:12px;background:#0B0E11;color:#EAECEF;font-family:Arial,sans-serif;">
+      <div style="font-size:16px;font-weight:700;margin-bottom:10px;">${title}</div>
+      <div style="display:grid;grid-template-columns:${quadW}px ${quadW}px;gap:12px;">
+        ${cells
+          .map(
+            (c) => `<div style="border:1px solid #333B47;border-radius:6px;overflow:hidden;background:#181A20;">
+              <div style="padding:5px 8px;font-size:12px;font-weight:600;background:#202630;border-bottom:1px solid #333B47;">${c.label}</div>
+              ${c.file ? `<img src="${toDataUrlPng(c.file)}" style="display:block;width:${quadW}px;height:${quadH}px;object-fit:contain;background:#0B0E11;" />` : `<div style="width:${quadW}px;height:${quadH}px;display:flex;align-items:center;justify-content:center;color:#F6465D;font-size:14px;">BLOCKED / N/A</div>`}
+            </div>`,
+          )
+          .join('')}
+      </div>
+    </body></html>`;
+    await page.setContent(html, { waitUntil: 'load' });
+    await page.screenshot({ path: outPath, fullPage: true });
+  } finally {
+    await ctx.close();
+  }
+}
+
+async function run() {
+  const opts = parseArgs(process.argv.slice(2));
+  fs.mkdirSync(opts.outDir, { recursive: true });
+
+  const selectedPages = PAGES.filter((p) => opts.pages.includes(p.id));
+  const selectedViewports = VIEWPORTS.filter(
+    (v) => opts.viewport === 'all' || v.name === opts.viewport,
+  );
+  if (selectedPages.length === 0 || selectedViewports.length === 0) {
+    throw new Error('No matching pages or viewports selected.');
+  }
+
+  const previewProc = startPreviewServer();
+  let browser;
+  try {
+    await waitForHttp200('http://127.0.0.1:4173/');
+    browser = await chromium.launch({ channel: 'msedge', headless: true });
+
+    const results = [];
+    let oursRenderedCount = 0;
+
+    for (const pg of selectedPages) {
+      for (const vp of selectedViewports) {
+        const officialShotName = `official-${pg.id}-${vp.name}.png`;
+        const oursShotName = `ours-${pg.id}-${vp.name}.png`;
+        const officialWireName = `wire-official-${pg.id}-${vp.name}.png`;
+        const oursWireName = `wire-ours-${pg.id}-${vp.name}.png`;
+        const compareName = `compare-${pg.id}-${vp.name}.png`;
+
+        const officialShotPath = path.join(opts.outDir, officialShotName);
+        const oursShotPath = path.join(opts.outDir, oursShotName);
+        const officialWirePath = path.join(opts.outDir, officialWireName);
+        const oursWirePath = path.join(opts.outDir, oursWireName);
+        const comparePath = path.join(opts.outDir, compareName);
+
+        // 1. Official logged-out capture
+        let officialStatus = 'OK';
+        let officialProbe = null;
+        const offCtx = await browser.newContext({
+          viewport: { width: vp.width, height: vp.height },
+          locale: 'zh-CN',
+        });
+        try {
+          const offPage = await offCtx.newPage();
+          await offPage.goto(pg.officialUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+          await offPage.waitForSelector('canvas, [class*="orderbook"], [class*="card"], article', { timeout: 10000 }).catch(() => {});
+          await offPage.waitForTimeout(5000);
+          for (const btnText of ['接受', 'Accept', '同意']) {
+            const btn = offPage.getByRole('button', { name: btnText, exact: true }).first();
+            if (await btn.isVisible().catch(() => false)) {
+              await btn.click().catch(() => {});
+              await offPage.waitForTimeout(500);
+              break;
+            }
+          }
+          const challengeCheck = await offPage.evaluate(() => `${document.title}\n${(document.body?.innerText || '').slice(0, 1500)}`);
+          if (isChallenge(challengeCheck)) {
+            officialStatus = 'BLOCKED';
+          } else {
+            await offPage.screenshot({ path: officialShotPath, fullPage: false });
+            officialProbe = await extractPageProbe(offPage, BRAND_TOKENS);
+            const wireCtx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+            try {
+              const wp = await wireCtx.newPage();
+              await wp.setContent(buildWireframeHtml(officialProbe.blocks, vp.width, vp.height, `Official ${pg.id} ${vp.name}`));
+              await wp.screenshot({ path: officialWirePath });
+            } finally {
+              await wireCtx.close();
+            }
+          }
+        } catch (err) {
+          officialStatus = 'BLOCKED';
+        } finally {
+          await offCtx.close();
+        }
+
+        // 2. Ours vite-preview capture
+        const ourCtx = await browser.newContext({
+          viewport: { width: vp.width, height: vp.height },
+          locale: 'zh-CN',
+        });
+        let oursProbe = null;
+        try {
+          const ourPage = await ourCtx.newPage();
+          await ourPage.goto('http://127.0.0.1:4173/', { waitUntil: 'domcontentloaded', timeout: 15000 });
+          await ourPage.waitForFunction(
+            () => {
+              const r = document.getElementById('root');
+              return Boolean(r && r.innerText && r.innerText.trim().length > 0);
+            },
+            { timeout: 10000 },
+          );
+          const tabLabel = pg.oursTabs[vp.name] || pg.oursTabs.desktop;
+          const tabBtn = ourPage.getByRole('button', { name: tabLabel, exact: true }).first();
+          await tabBtn.click({ timeout: 5000 });
+          await ourPage.waitForTimeout(2000);
+          await ourPage.screenshot({ path: oursShotPath, fullPage: false });
+          oursProbe = await extractPageProbe(ourPage, BRAND_TOKENS);
+          oursRenderedCount += 1;
+          const wireCtx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+          try {
+            const wp = await wireCtx.newPage();
+            await wp.setContent(buildWireframeHtml(oursProbe.blocks, vp.width, vp.height, `Ours ${pg.id} ${vp.name}`));
+            await wp.screenshot({ path: oursWirePath });
+          } finally {
+            await wireCtx.close();
+          }
+        } finally {
+          await ourCtx.close();
+        }
+
+        await renderCompareGrid(
+          browser,
+          comparePath,
+          `${pg.label} (${pg.id} · ${vp.name} ${vp.width}x${vp.height})`,
+          vp,
+          {
+            officialShot: officialStatus === 'OK' && fs.existsSync(officialShotPath) ? officialShotPath : null,
+            oursShot: fs.existsSync(oursShotPath) ? oursShotPath : null,
+            officialWire: officialStatus === 'OK' && fs.existsSync(officialWirePath) ? officialWirePath : null,
+            oursWire: fs.existsSync(oursWirePath) ? oursWirePath : null,
+          },
+        );
+
+        let comparison = null;
+        if (officialStatus === 'OK' && officialProbe && oursProbe) {
+          const blockMatch = matchBlocks(officialProbe.blocks, oursProbe.blocks);
+          const offCols = deriveColumns(officialProbe.blocks, deriveMainBand(officialProbe.blocks), vp.width);
+          const ourCols = deriveColumns(oursProbe.blocks, deriveMainBand(oursProbe.blocks), vp.width);
+          const cols = columnDiff(offCols, ourCols, vp.width);
+          const bands = bandDiff(
+            deriveBands(officialProbe.blocks, vp.height),
+            deriveBands(oursProbe.blocks, vp.height),
+          );
+          comparison = {
+            layoutScore: blockMatch.layoutScore,
+            columns: cols,
+            bands,
+            missingInOurs: blockMatch.missingInOurs.slice(0, 8),
+            extraInOurs: blockMatch.extraInOurs.slice(0, 8),
+            tokens: {
+              bodyBg: { official: officialProbe.body.background, ours: oursProbe.body.background, match: officialProbe.body.background === oursProbe.body.background },
+              bodyColor: { official: officialProbe.body.color, ours: oursProbe.body.color, match: officialProbe.body.color === oursProbe.body.color },
+              binanceNova: { official: officialProbe.body.hasBinanceNova, ours: oursProbe.body.hasBinanceNova, match: officialProbe.body.hasBinanceNova === oursProbe.body.hasBinanceNova },
+              headerHeightPx: {
+                official: officialProbe.headerHeightPx,
+                ours: oursProbe.headerHeightPx,
+                deltaPx: officialProbe.headerHeightPx !== null && oursProbe.headerHeightPx !== null ? oursProbe.headerHeightPx - officialProbe.headerHeightPx : null,
+              },
+            },
+          };
+        }
+
+        results.push({
+          page: pg.id,
+          label: pg.label,
+          viewport: vp.name,
+          size: `${vp.width}x${vp.height}`,
+          officialStatus,
+          images: {
+            compare: compareName,
+            officialShot: officialStatus === 'OK' ? officialShotName : null,
+            oursShot: oursShotName,
+            officialWire: officialStatus === 'OK' ? officialWireName : null,
+            oursWire: oursWireName,
+          },
+          comparison,
+        });
+      }
+    }
+
+    if (oursRenderedCount === 0) {
+      throw new Error('Our app rendered blank across all requested views under vite preview.');
+    }
+
+    const report = {
+      generatedAt: new Date().toISOString(),
+      results,
+    };
+    fs.writeFileSync(path.join(opts.outDir, 'report.json'), JSON.stringify(report, null, 2), 'utf8');
+
+    const md = ['# UI Overall Layout Parity Report', '', `Generated: ${report.generatedAt}`, ''];
+    for (const r of results) {
+      md.push(`## ${r.label} (\`${r.page}\` · \`${r.viewport}\` ${r.size})`);
+      md.push(`- Compare Image: \`${r.images.compare}\``);
+      if (r.officialStatus !== 'OK' || !r.comparison) {
+        md.push(`- Status: **${r.officialStatus}** (official page unavailable/challenge-gated without login)`);
+        md.push('');
+        continue;
+      }
+      const c = r.comparison;
+      md.push(`- **layoutScore**: **${c.layoutScore}%**`);
+      md.push(`- **Columns**: official=${c.columns.officialCount}, ours=${c.columns.oursCount}${c.columns.countMismatch ? ' (MISMATCH)' : ''}`);
+      md.push('');
+      md.push('| Probe / Region | Official | Ours | Δ / Match |');
+      md.push('| --- | --- | --- | --- |');
+      for (const col of c.columns.rows) {
+        md.push(`| Column ${col.column} | ${col.official} | ${col.ours} | ${col.deltaPx === null ? 'missing/extra' : `${col.deltaPx >= 0 ? '+' : ''}${col.deltaPx}px`} (${col.mismatch ? 'MISMATCH' : 'OK'}) |`);
+      }
+      for (const b of c.bands) {
+        md.push(`| Band ${b.name} | ${b.officialPx ?? 'none'}px | ${b.oursPx ?? 'none'}px | ${b.deltaPx === null ? 'missing/extra' : `${b.deltaPx >= 0 ? '+' : ''}${b.deltaPx}px`} (${b.mismatch ? 'MISMATCH' : 'OK'}) |`);
+      }
+      md.push(`| Body BG | ${c.tokens.bodyBg.official} | ${c.tokens.bodyBg.ours} | ${c.tokens.bodyBg.match ? 'OK' : 'MISMATCH'} |`);
+      md.push(`| Body Text | ${c.tokens.bodyColor.official} | ${c.tokens.bodyColor.ours} | ${c.tokens.bodyColor.match ? 'OK' : 'MISMATCH'} |`);
+      md.push(`| Font BinanceNova | ${c.tokens.binanceNova.official} | ${c.tokens.binanceNova.ours} | ${c.tokens.binanceNova.match ? 'OK' : 'MISMATCH'} |`);
+      md.push('');
+      if (c.missingInOurs.length > 0) {
+        md.push(`- Missing in ours (${c.missingInOurs.length}): ${c.missingInOurs.map((m) => `${m.role}@(${m.x},${m.y})[${m.w}x${m.h}]`).join(', ')}`);
+      }
+      if (c.extraInOurs.length > 0) {
+        md.push(`- Extra in ours (${c.extraInOurs.length}): ${c.extraInOurs.map((m) => `${m.role}@(${m.x},${m.y})[${m.w}x${m.h}]`).join(', ')}`);
+      }
+      md.push('');
+    }
+    fs.writeFileSync(path.join(opts.outDir, 'report.md'), md.join('\n'), 'utf8');
+    console.log(JSON.stringify({ ok: true, count: results.length, outDir: path.relative(REPO_ROOT, opts.outDir) }, null, 2));
+  } finally {
+    if (browser) {
+      await browser.close().catch(() => {});
+    }
+    stopChild(previewProc);
+  }
+}
+
+run().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
