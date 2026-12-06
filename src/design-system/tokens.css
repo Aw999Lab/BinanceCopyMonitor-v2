@@ -843,12 +843,14 @@ table.bn-tbl td {
 
 /* ==================== M4: Futures K-Line & OrderBook ==================== */
 .chart-tf-bar {
-  height: 32px;
-  padding: 0 12px;
+  min-height: 32px;
+  padding: 4px 12px;
   border-bottom: 1px solid var(--color-LineSubtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
   color: var(--color-TertiaryText);
 }
 

@@ -953,8 +953,8 @@ export function FuturesWorkspaceView({
           {/* 34px Chart Tabs + Overlay Switches */}
           <div
             style={{
-              height: 34,
-              padding: '0 12px',
+              minHeight: 34,
+              padding: '5px 12px',
               borderBottom: '1px solid var(--color-LineSubtle)',
               display: 'flex',
               alignItems: 'center',
