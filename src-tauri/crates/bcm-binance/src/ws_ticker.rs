@@ -257,10 +257,9 @@ fn parse_http_proxy_host_port(proxy_url: &str) -> Option<(String, u16)> {
 fn parse_ws_target_host_port(ws_url: &str) -> Option<(String, u16)> {
     let (default_port, rest) = if let Some(r) = ws_url.strip_prefix("wss://") {
         (443u16, r)
-    } else if let Some(r) = ws_url.strip_prefix("ws://") {
-        (80u16, r)
     } else {
-        return None;
+        let r = ws_url.strip_prefix("ws://")?;
+        (80u16, r)
     };
     let authority = rest.split('/').next()?;
     if let Some((h, p)) = authority.rsplit_once(':') {
