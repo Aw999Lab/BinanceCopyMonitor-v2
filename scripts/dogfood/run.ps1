@@ -5,7 +5,9 @@ param(
     [int]$SmokeSeconds = 30,
     [switch]$SkipInstall,
     [switch]$SkipFileIssues,
-    [switch]$ForceRestart
+    [switch]$ForceRestart,
+    [switch]$SkipIfUserRunning,
+    [switch]$StopAfterRun
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,7 +39,20 @@ if (Test-Path -LiteralPath $lockFile) {
 }
 
 Set-Content -LiteralPath $lockFile -Value "$PID" -Encoding ASCII
+$startedFresh = $false
 try {
+if ($SkipIfUserRunning -and -not $ForceRestart) {
+    $userProc = Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($userProc) {
+        Write-Host "SKIPPED: User client is running (PID=$($userProc.Id)); leaving it untouched." -ForegroundColor Yellow
+        exit 0
+    }
+}
+
+$pwshPath = Resolve-SystemPwsh
+$nodePath = Resolve-SystemNode
+$startedFresh = -not (Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue)
+
 $RunId = Get-Date -Format "yyyyMMdd-HHmmss"
 $RunDir = Join-Path $RunsRoot $RunId
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
@@ -51,7 +66,7 @@ if (-not $SkipInstall -and [string]::IsNullOrWhiteSpace($exePath)) {
     if ($Tag) {
         $installArgs += @("-Tag", $Tag)
     }
-    $installOut = & pwsh @installArgs
+    $installOut = & $pwshPath @installArgs
     if ($LASTEXITCODE -ne 0) {
         throw "install-latest.ps1 failed: $installOut"
     }
@@ -86,11 +101,12 @@ $smokeArgs = @(
 if ($ForceRestart) {
     $smokeArgs += "-ForceRestart"
 }
+if ($SkipIfUserRunning) {
+    $smokeArgs += "-SkipIfUserRunning"
+}
 
 $smokeOut = Join-Path $RunDir "smoke.stdout.log"
 $smokeErr = Join-Path $RunDir "smoke.stderr.log"
-$pwshExe = (Get-Command pwsh -ErrorAction SilentlyContinue)
-$pwshPath = if ($pwshExe) { $pwshExe.Source } else { (Get-Command powershell).Source }
 $sp = Start-Process -FilePath $pwshPath -ArgumentList $smokeArgs `
     -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr -NoNewWindow -PassThru
 $sp.WaitForExit()
@@ -137,7 +153,7 @@ if ($smokeExit -ne 0) {
 
     if (-not $SkipFileIssues) {
         Write-Host "==> [4/4] Filing/updating GitHub Issue for launch failure..." -ForegroundColor Yellow
-        & node (Join-Path $PSScriptRoot "file-issues.mjs") --report $reportPath
+        & $nodePath (Join-Path $PSScriptRoot "file-issues.mjs") --report $reportPath
     }
     exit 1
 }
@@ -145,7 +161,7 @@ if ($smokeExit -ne 0) {
 Write-Host "==> [3/4] Running full UI scenarios over CDP (port $Port)..." -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
-    & node (Join-Path $PSScriptRoot "run-scenarios.mjs") --port $Port --out $RunDir --version $targetTag
+    & $nodePath (Join-Path $PSScriptRoot "run-scenarios.mjs") --port $Port --out $RunDir --version $targetTag
     $scExit = $LASTEXITCODE
 } finally {
     Pop-Location
@@ -177,7 +193,7 @@ if (-not $SkipFileIssues -and (Test-Path $reportPath)) {
     $rep = Get-Content $reportPath -Raw | ConvertFrom-Json
     if ($rep.status -ne "passed") {
         Write-Host "==> [4/4] Filing/updating GitHub Issues for failed scenarios..." -ForegroundColor Yellow
-        & node (Join-Path $PSScriptRoot "file-issues.mjs") --report $reportPath
+        & $nodePath (Join-Path $PSScriptRoot "file-issues.mjs") --report $reportPath
     } else {
         Write-Host "==> [4/4] All scenarios passed; no issues to file." -ForegroundColor Green
     }
@@ -187,6 +203,12 @@ Write-Host "==> Dogfood report: $summaryPath" -ForegroundColor Cyan
 if ($scExit -ne 0) { exit $scExit }
 exit 0
 } finally {
+    if ($StopAfterRun -and $startedFresh) {
+        Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match ("dogfood-runs[\\/]webview2-{0}" -f $Port) } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
     if (Test-Path -LiteralPath $lockFile) {
         $owner = (Get-Content -LiteralPath $lockFile -Raw -ErrorAction SilentlyContinue)
         if ($owner -and $owner.Trim() -eq "$PID") {
