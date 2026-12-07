@@ -171,23 +171,12 @@ fn emit_and_dispatch_nonblocking(
 }
 
 pub fn rate_limit_backoff_duration(err: &BinanceNetError) -> Duration {
-    match err {
-        BinanceNetError::IpBanned(_) => Duration::from_secs(90),
-        BinanceNetError::RateLimited(_) => Duration::from_secs(45),
-        BinanceNetError::AllEndpointsFailed(msg) => {
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("418") || lower.contains("ip banned") {
-                Duration::from_secs(90)
-            } else if lower.contains("429")
-                || lower.contains("rate limited")
-                || lower.contains("90801003")
-            {
-                Duration::from_secs(45)
-            } else {
-                Duration::ZERO
-            }
-        }
-        _ => Duration::ZERO,
+    if err.is_ip_banned() {
+        Duration::from_secs(90)
+    } else if err.is_rate_limited() {
+        Duration::from_secs(45)
+    } else {
+        Duration::ZERO
     }
 }
 

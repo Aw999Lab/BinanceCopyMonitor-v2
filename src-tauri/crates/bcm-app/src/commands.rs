@@ -719,8 +719,9 @@ impl AppCoreState {
     }
 
     pub async fn snapshot_all_endpoint_health(&self) -> Vec<EndpointHealth> {
-        let fapi = self.endpoint_pool.read().await.snapshot_health().await;
-        let bapi = self.bapi_pool.read().await.snapshot_health().await;
+        let fapi_pool = self.endpoint_pool.read().await.clone();
+        let bapi_pool = self.bapi_pool.read().await.clone();
+        let (fapi, bapi) = tokio::join!(fapi_pool.snapshot_health(), bapi_pool.snapshot_health());
         Self::merge_endpoint_health(fapi, bapi)
     }
 

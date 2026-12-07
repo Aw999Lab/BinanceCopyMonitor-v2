@@ -1,4 +1,4 @@
-<!-- reviewed-through: 55b83aa (2026-12-06) -->
+<!-- reviewed-through: d1e866f (2026-12-07) -->
 # Lessons from Merged Work
 
 `BinanceCopyMonitor-v2`'s code is written, reviewed, merged, and released by agents. Each night (and after any user-reported regression), recent commits and issues are audited for three failure modes:
@@ -81,6 +81,27 @@ Read this file before changing code. Format each entry as **Rule → Why → Evi
 - **Rule**: 涉及后台定时任务的去留或接管提问时，每个选项必须明确说明改变后的**运行频率、覆盖范围以及是否打扰用户客户端**；严禁仅因脚本路径恰好解析到某工具目录（如 `pwsh`/`node` 路径）就推断该任务属于外部工具并提议删除或合并降频。
 - **Why**: 选项未说明「并入夜间循环」会把每 15 分钟全天候试用降频为每日凌晨 3 点一次且客户端开着即跳过，导致用户误选后持续试用中断约 5.5 小时；彻底消除打扰的正解是应用原生沙箱分身（`BCM_PROFILE=dogfood`）。
 - **Evidence**: `2026-12-06 04:39`，`BCM Dogfood` 计划任务被误判为 Codex 任务并经 `ask_question` 删除（空窗至 `11:09`）。
+- **Seen**: `1×` (2026-12-06)
+
+### 11. 发行与试用脚本改动必须隔离临时冒烟端口/状态、断连即止并共享并发判定与单测
+
+- **Rule**: 任何修改 `scripts/release.ps1`、`scripts/smoke-launch.ps1`、`scripts/dogfood/*.ps1` 或 `run-scenarios.mjs` 的提交，必须：(1) 将 `-StopAfterSmoke` 临时冒烟隔离到非默认端口（如 `-Port 9334`）且不覆写 `sandbox-instance.json`；(2) 复用已有沙箱前必须核对 `exe_path` 与 `port` 完全匹配；(3) CDP 浏览器连接断开后立即中止剩余场景，禁止继续跑出级联误报；(4) 并发进程匹配与退出码处理须共享 `concurrency.ps1` 并附带 `*.test.mjs` 回归单测（`smoke-launch.ps1` 结尾须显式 `exit 0`）。
+- **Why**: 脚手架细节缺少单测与状态隔离，导致同一天连续出现 5 次返工与级联误报：只查直接父进程导致嵌套 `pwsh` 自锁、漏写 `exit 0` 导致 `release.ps1` 死等残留 `LASTEXITCODE=2` 20 分钟、`release.ps1` 在默认 `9333` 端口启动 20 秒临时冒烟而被 `run.ps1` 误复用后中途退出并级联报出 `#72`–`#76`。
+- **Evidence**: `8bb1670` (`#39`) → `2acb452` (`#47`) → `aeb4b12` (`#48` / Issue `#46`) → `c99d4be` (`#59`) → `7638700` (`#64` / Issue `#60`) → `d1e866f` (`#77` / Issues `#72`–`#76`)。
+- **Seen**: `1×` (2026-12-06)
+
+### 12. 币安限流/封禁语义与退避策略必须在所有调用面（EndpointPool + 所有轮询器）统一
+
+- **Rule**: `BinanceNetError` 的限流（`429` / `90801003` / `11012005`）与 IP 封禁（`418`）判断必须集中在 `BinanceNetError` 辅助方法中（同时覆盖直出变体与 `EndpointPool` 聚合后的 `AllEndpointsFailed(msg)`）；新增冷却/错峰逻辑时必须同步核对 `copy_poller`、`anomaly_worker` 与所有启动预拉取路径，避免一边退避、另一边继续高并发撞墙或误把 `418` 当瞬时重试放大 4 倍流量。
+- **Why**: `EndpointPool::request_json_with_headers` 在多镜像失败时总是返回 `AllEndpointsFailed(errors.join("; "))`；先修 `11012005` 却遗漏 `90801003` 与 5 路并发 `tokio::join!`，继而又在把 `418` 拆为 `IpBanned` 后仍只给 `anomaly_worker` 写了 `AllEndpointsFailed` 的 `418` 字符串解析，导致兄弟路径 `copy_poller` 在 `418` 期间仅退避 5s 而非 30s。
+- **Evidence**: `c96db4e` (`#27`) → `09fac04` (`#66`) → `4110220` (`#70`) 连续三次返工，且夜间审计发现 `copy_poller::next_poll_anchor_after_error` 漏掉 `AllEndpointsFailed` 中的 `418` 判定。
+- **Seen**: `1×` (2026-12-06)
+
+### 13. 桌面端 `#[cfg(desktop)]` 门控改动必须同步核对非桌面/Android 构建分支的 import 与变量绑定
+
+- **Rule**: 凡在 `bcm-app` 中新增或调整 `#[cfg(desktop)]`、`#[cfg(not(desktop))]`、`#[cfg(mobile)]` 门控代码时，必须检查所有跨分支的 `use` 导入和局部变量绑定（如 `Manager`、`is_sandbox`）是否仅在单一分支被读取，确保 `aarch64-linux-android` 等非桌面目标零编译 warning。
+- **Why**: 本地 `cargo clippy --workspace --all-targets -- -D warnings` 与三端桌面 CI（Windows/Linux/macOS）均在 `#[cfg(desktop)]` 生效下执行，无法暴露仅在 Android 目标下出现的 `unused import` / `unused variable` 警告，直到 `release.yml` 打 APK 时才显现。
+- **Evidence**: `20b26e0` / `4b09816` 遗留桌面端专用 `Manager` 导入与 `is_sandbox` 绑定，在 `v0.4.6` Android APK 构建暴露 2 条 warning（Issue `#62`，于 `477fef9` / PR `#69` 修复）。
 - **Seen**: `1×` (2026-12-06)
 
 ---

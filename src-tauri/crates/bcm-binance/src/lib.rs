@@ -54,6 +54,37 @@ pub enum BinanceNetError {
     AuthOrPermission(String),
 }
 
+impl BinanceNetError {
+    /// Returns `true` when this error represents a Binance HTTP 418 IP-ban / cooldown,
+    /// including aggregated `AllEndpointsFailed` messages from `EndpointPool`.
+    pub fn is_ip_banned(&self) -> bool {
+        match self {
+            Self::IpBanned(_) => true,
+            Self::AllEndpointsFailed(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("418") || lower.contains("ip banned")
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when this error represents rate limiting (`429` / `90801003`) or
+    /// transient Binance business busyness (`11012005`), including aggregated messages.
+    pub fn is_rate_limited(&self) -> bool {
+        match self {
+            Self::RateLimited(_) | Self::BusinessBusy(_) => true,
+            Self::AllEndpointsFailed(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("429")
+                    || lower.contains("rate limited")
+                    || lower.contains("90801003")
+                    || lower.contains("11012005")
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

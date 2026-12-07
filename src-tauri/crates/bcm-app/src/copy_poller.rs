@@ -99,12 +99,12 @@ pub fn is_trader_poll_due(tier: WatchTier, last_polled_ms: Option<i64>, now_ms: 
 }
 
 pub fn next_poll_anchor_after_error(now_ms: i64, err: &BinanceNetError) -> i64 {
-    match err {
-        BinanceNetError::IpBanned(_) => now_ms.saturating_add(30_000),
-        BinanceNetError::BusinessBusy(_)
-        | BinanceNetError::RateLimited(_)
-        | BinanceNetError::AllEndpointsFailed(_) => now_ms.saturating_add(5_000),
-        _ => now_ms,
+    if err.is_ip_banned() {
+        now_ms.saturating_add(30_000)
+    } else if err.is_rate_limited() || matches!(err, BinanceNetError::AllEndpointsFailed(_)) {
+        now_ms.saturating_add(5_000)
+    } else {
+        now_ms
     }
 }
 
@@ -272,6 +272,23 @@ mod tests {
             WatchTier::VipSubSecond,
             Some(busy_anchor),
             16_500
+        ));
+
+        let ban_anchor = next_poll_anchor_after_error(
+            10_000,
+            &BinanceNetError::AllEndpointsFailed(
+                "https://www.binance.com -> ip banned: HTTP 418 (cooldown 60s remaining)".into(),
+            ),
+        );
+        assert!(!is_trader_poll_due(
+            WatchTier::VipSubSecond,
+            Some(ban_anchor),
+            35_000
+        ));
+        assert!(is_trader_poll_due(
+            WatchTier::VipSubSecond,
+            Some(ban_anchor),
+            41_500
         ));
     }
 
