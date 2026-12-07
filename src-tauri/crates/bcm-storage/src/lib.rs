@@ -193,6 +193,32 @@ impl Storage {
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
 
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        if user_version < 1 {
+            let existing_json: Option<String> = conn
+                .query_row("SELECT json FROM kv_settings WHERE id = 1", [], |r| r.get(0))
+                .optional()
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            if let Some(raw) = existing_json {
+                if let Ok(mut legacy_settings) = serde_json::from_str::<AppSettings>(&raw) {
+                    if legacy_settings.popup_enabled {
+                        legacy_settings.popup_enabled = false;
+                        let migrated = serde_json::to_string(&legacy_settings)
+                            .map_err(|e| StorageError::Json(e.to_string()))?;
+                        conn.execute(
+                            "UPDATE kv_settings SET json = ?1 WHERE id = 1",
+                            params![migrated],
+                        )
+                        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+                    }
+                }
+            }
+            conn.execute_batch("PRAGMA user_version = 1;")
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        }
+
         Ok(Self {
             conn: Mutex::new(conn),
             cipher,
@@ -1245,5 +1271,57 @@ mod tests {
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].id, "rule-upgrade-1");
         assert_eq!(rules[0].target_price, 120_000.0);
+    }
+
+    #[test]
+    fn test_legacy_db_migrates_popup_enabled_default_off_once_then_preserves_opt_in() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy_popup.sqlite3");
+
+        // Simulate pre-v0.4.7 database at user_version = 0 with legacy popup_enabled = true
+        {
+            let conn = Connection::open(&db_path).expect("raw open");
+            conn.execute_batch(
+                "
+                CREATE TABLE kv_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    json TEXT NOT NULL
+                );
+                ",
+            )
+            .expect("create legacy table");
+            let legacy_json = serde_json::to_string(&AppSettings {
+                popup_enabled: true,
+                tts_enabled: true,
+                ..AppSettings::default()
+            })
+            .expect("serialize");
+            conn.execute("INSERT INTO kv_settings (id, json) VALUES (1, ?1)", params![legacy_json])
+                .expect("insert legacy settings");
+        }
+
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher.clone()).expect("open migrated store");
+        let loaded = store.load_settings().expect("load migrated settings");
+        assert!(
+            !loaded.popup_enabled,
+            "One-time migration must reset legacy popup_enabled=true to false"
+        );
+
+        // Manually enabling popups afterwards must persist across future restarts
+        store
+            .save_settings(&AppSettings {
+                popup_enabled: true,
+                ..loaded
+            })
+            .expect("save user opt-in");
+        drop(store);
+
+        let reopened = Storage::open(&db_path, cipher).expect("reopen after opt-in");
+        let loaded_after = reopened.load_settings().expect("load opt-in");
+        assert!(
+            loaded_after.popup_enabled,
+            "Manual popup_enabled=true must persist once user_version >= 1"
+        );
     }
 }

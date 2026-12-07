@@ -458,7 +458,7 @@ export function NotificationAndNetDrawer({
             >
               <div style={{ fontWeight: 700, fontSize: 13 }}>2. 飞书卡片 / WxPusher / 置顶语音念单</div>
               <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span>独立置顶无边框信号卡</span>
+                <span>开启桌面信号弹窗（默认关闭，仅右下角单处弹出）</span>
                 <input
                   type="checkbox"
                   checked={settings.popup_enabled}

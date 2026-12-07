@@ -59,7 +59,7 @@ const INITIAL_SETTINGS: AppSettings = {
   proxy_mode: { kind: 'direct_first_auto' },
   phone_cooldown_secs: 300,
   tts_enabled: true,
-  popup_enabled: true,
+  popup_enabled: false,
   feishu_enabled: false,
   wechat_pushplus_enabled: false,
   wxpusher_enabled: false,
@@ -111,6 +111,12 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const [runtimeProfile, setRuntimeProfile] = useState<RuntimeProfileInfo>({
     profile: null,
     sandbox: false,
+    has_alert_overlay: false,
+  });
+  const runtimeProfileRef = useRef<RuntimeProfileInfo>({
+    profile: null,
+    sandbox: false,
+    has_alert_overlay: false,
   });
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -264,7 +270,9 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
 
     void bridge.onAlertEvent((ev) => {
       if (!mounted) return;
-      setActiveToast(ev);
+      if (settingsRef.current.popup_enabled && !runtimeProfileRef.current.has_alert_overlay) {
+        setActiveToast(ev);
+      }
       if (settingsRef.current.tts_enabled) {
         speakAlertIfAvailable(ev);
       }
@@ -277,7 +285,11 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
 
     void bridge.onAlertToastSilentUpdate((ev) => {
       if (!mounted) return;
-      setActiveToast((prev) => (prev ? ev : null));
+      setActiveToast((prev) =>
+        prev && settingsRef.current.popup_enabled && !runtimeProfileRef.current.has_alert_overlay
+          ? ev
+          : null,
+      );
       void bridge.listAlerts(10).then((rows) => {
         if (mounted) setAlertHistory(rows);
       });
@@ -366,6 +378,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       .getRuntimeProfile()
       .then((prof) => {
         if (!mounted) return;
+        runtimeProfileRef.current = prof;
         setRuntimeProfile(prof);
         if (!prof.sandbox) {
           void bridge
@@ -407,6 +420,19 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   }, [bridge, isOverlayWindow]);
 
   const btcTick: TickerTick | undefined = tickMap['BTCUSDT'];
+
+  useEffect(() => {
+    if (isOverlayWindow) return;
+    if (!settings.popup_enabled || runtimeProfile.has_alert_overlay) {
+      if (activeToast) setActiveToast(null);
+      return;
+    }
+    if (!activeToast) return;
+    const timer = window.setTimeout(() => {
+      setActiveToast(null);
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [activeToast, isOverlayWindow, runtimeProfile.has_alert_overlay, settings.popup_enabled]);
 
   const handleSaveSettings = async (next: AppSettings) => {
     await bridge.saveSettings(next);
@@ -803,7 +829,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         </nav>
       )}
 
-      {activeToast && settings.popup_enabled && (
+      {activeToast && settings.popup_enabled && !runtimeProfile.has_alert_overlay && (
         <SignalToast event={activeToast} onDismiss={() => setActiveToast(null)} />
       )}
 

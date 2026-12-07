@@ -152,6 +152,10 @@ fn should_route_to_host_alert(item: &ElfAnomalyItem) -> bool {
         )
 }
 
+fn should_wake_host_popup(item: &ElfAnomalyItem) -> bool {
+    item.phone_triggered || matches!(item.kind, AnomalyKind::PriceTargetHit)
+}
+
 fn emit_and_dispatch_nonblocking(
     app: &AppHandle,
     state: &Arc<AppCoreState>,
@@ -160,7 +164,7 @@ fn emit_and_dispatch_nonblocking(
     for em in emissions {
         let _ = app.emit("elf-anomaly-event", &em.item);
         if should_route_to_host_alert(&em.item) {
-            present_alert_on_host(app, state, &em.alert, true);
+            present_alert_on_host(app, state, &em.alert, should_wake_host_popup(&em.item));
             let state_bg = state.clone();
             let alert_bg = em.alert.clone();
             tauri::async_runtime::spawn(async move {
@@ -478,5 +482,38 @@ mod tests {
             rate_limit_backoff_duration(&BinanceNetError::Transport("timeout".into())),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn test_routine_anomalies_do_not_wake_host_popup() {
+        let make_item = |kind: AnomalyKind, phone_triggered: bool| ElfAnomalyItem {
+            id: "a1".into(),
+            kind,
+            symbol: "BTCUSDT".into(),
+            is_bullish: true,
+            headline: "h".into(),
+            detail: "d".into(),
+            price: 90_000.0,
+            delta_pct: Some(2.5),
+            notional_usdt: Some(200_000.0),
+            phone_triggered,
+            timestamp_ms: 1_000,
+        };
+
+        let rapid_routine = make_item(AnomalyKind::RapidPump, false);
+        assert!(should_route_to_host_alert(&rapid_routine));
+        assert!(!should_wake_host_popup(&rapid_routine));
+
+        let dump_routine = make_item(AnomalyKind::RapidDump, false);
+        assert!(!should_wake_host_popup(&dump_routine));
+
+        let liq_routine = make_item(AnomalyKind::LargeLiquidation, false);
+        assert!(!should_wake_host_popup(&liq_routine));
+
+        let rapid_phone = make_item(AnomalyKind::RapidPump, true);
+        assert!(should_wake_host_popup(&rapid_phone));
+
+        let price_hit = make_item(AnomalyKind::PriceTargetHit, false);
+        assert!(should_wake_host_popup(&price_hit));
     }
 }

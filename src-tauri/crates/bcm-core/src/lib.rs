@@ -124,7 +124,7 @@ impl Default for AppSettings {
             proxy_mode: ProxyMode::DirectFirstAuto,
             phone_cooldown_secs: 300,
             tts_enabled: true,
-            popup_enabled: true,
+            popup_enabled: false,
             feishu_enabled: false,
             wechat_pushplus_enabled: false,
             wxpusher_enabled: false,
@@ -186,7 +186,7 @@ mod tests {
         assert_eq!(s.theme, ThemeMode::Dark);
         assert_eq!(s.proxy_mode, ProxyMode::DirectFirstAuto);
         assert_eq!(s.phone_cooldown_secs, 300);
-        assert!(s.popup_enabled);
+        assert!(!s.popup_enabled);
     }
 
     #[test]
