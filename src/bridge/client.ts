@@ -60,7 +60,7 @@ const FALLBACK_SETTINGS: AppSettings = {
   proxy_mode: { kind: 'direct_first_auto' },
   phone_cooldown_secs: 300,
   tts_enabled: true,
-  popup_enabled: true,
+  popup_enabled: false,
   feishu_enabled: false,
   wechat_pushplus_enabled: false,
   wxpusher_enabled: false,
@@ -545,6 +545,6 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<RuntimeProfileInfo>('get_runtime_profile');
     }
-    return { profile: null, sandbox: false };
+    return { profile: null, sandbox: false, has_alert_overlay: false };
   },
 };

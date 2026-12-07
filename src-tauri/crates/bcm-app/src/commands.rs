@@ -112,6 +112,7 @@ pub struct FuturesKlineUpdate {
 pub struct RuntimeProfileInfo {
     pub profile: Option<String>,
     pub sandbox: bool,
+    pub has_alert_overlay: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -161,6 +162,7 @@ pub struct AppCoreState {
     pub last_ws_mini_ticker_ms: Arc<AtomicI64>,
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
     pub overlay_gen: Arc<OverlayGeneration>,
+    pub last_popup_at_ms: Mutex<i64>,
     pub shutdown: CancellationToken,
     pub sandbox: AtomicBool,
     pub runtime_profile: Mutex<Option<String>>,
@@ -229,6 +231,7 @@ impl AppCoreState {
             last_ws_mini_ticker_ms: Arc::new(AtomicI64::new(0)),
             ws_worker_cancel: Mutex::new(None),
             overlay_gen: Arc::new(OverlayGeneration::default()),
+            last_popup_at_ms: Mutex::new(0),
             shutdown: CancellationToken::new(),
             sandbox: AtomicBool::new(false),
             runtime_profile: Mutex::new(None),
@@ -252,10 +255,37 @@ impl AppCoreState {
             .lock()
             .map(|g| g.clone())
             .unwrap_or(None);
+        let sandbox = self.is_sandbox();
         RuntimeProfileInfo {
-            sandbox: self.is_sandbox(),
+            sandbox,
             profile,
+            has_alert_overlay: cfg!(desktop) && !sandbox,
         }
+    }
+
+    pub fn should_wake_popup(&self, ev: &AlertEvent, now_ms: i64) -> bool {
+        let popup_enabled = self
+            .get_settings_sync()
+            .map(|s| s.popup_enabled)
+            .unwrap_or(false);
+        if !popup_enabled {
+            return false;
+        }
+        let mut guard = self
+            .last_popup_at_ms
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if matches!(ev.category, AlertCategory::SystemTest)
+            || matches!(ev.severity, AlertSeverity::CriticalPhone)
+        {
+            *guard = now_ms;
+            return true;
+        }
+        if *guard > 0 && now_ms.saturating_sub(*guard) < 15_000 {
+            return false;
+        }
+        *guard = now_ms;
+        true
     }
 
     pub fn set_notify_bus_for_test(&mut self, notify_bus: Arc<NotificationBus>) {
@@ -830,11 +860,11 @@ pub fn present_alert_on_host(
 
     let _ = app.emit("alert-event", ev);
 
-    let popup_enabled = state
-        .get_settings_sync()
-        .map(|s| s.popup_enabled)
-        .unwrap_or(true);
-    if !popup_enabled {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    if !state.should_wake_popup(ev, now_ms) {
         return;
     }
 
@@ -878,8 +908,10 @@ pub async fn get_settings(state: State<'_, Arc<AppCoreState>>) -> Result<AppSett
 #[tauri::command]
 pub async fn save_settings(
     settings: AppSettings,
+    app: AppHandle,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
+    let popup_enabled = settings.popup_enabled;
     if let Some((new_fapi, new_bapi)) = state.apply_and_save_settings(settings).await? {
         tauri::async_runtime::spawn(async move {
             let _ = tokio::join!(
@@ -887,6 +919,15 @@ pub async fn save_settings(
                 new_bapi.probe_all(BAPI_HEALTH_PATH)
             );
         });
+    }
+    if !popup_enabled {
+        let _ = state.overlay_gen.bump();
+        #[cfg(not(desktop))]
+        let _ = app;
+        #[cfg(desktop)]
+        if let Some(overlay) = app.get_webview_window("alert-overlay") {
+            let _ = overlay.hide();
+        }
     }
     Ok(())
 }
@@ -2095,5 +2136,52 @@ mod tests {
             1,
             "Concurrent startup callers + cache hit must issue only 1 upstream OI request"
         );
+    }
+
+    #[test]
+    fn test_should_wake_popup_respects_opt_in_and_15s_cooldown() {
+        let state = AppCoreState::new_in_memory().expect("state");
+
+        // Runtime profile reflects has_alert_overlay in desktop vs sandbox mode
+        let normal_info = state.get_runtime_profile_info();
+        assert_eq!(normal_info.has_alert_overlay, cfg!(desktop));
+        state.set_runtime_profile(Some("dogfood".into()));
+        assert!(!state.get_runtime_profile_info().has_alert_overlay);
+        state.set_runtime_profile(None);
+
+        let make_ev = |category: AlertCategory, severity: AlertSeverity| AlertEvent {
+            id: "ev-1".into(),
+            category,
+            severity,
+            cooldown_key: "k".into(),
+            title: "t".into(),
+            summary: "s".into(),
+            symbol: Some("BTCUSDT".into()),
+            timestamp_ms: 100_000,
+        };
+
+        let trader_ev = make_ev(AlertCategory::TraderAction, AlertSeverity::Important);
+        let critical_ev = make_ev(AlertCategory::MarketAnomaly, AlertSeverity::CriticalPhone);
+        let test_ev = make_ev(AlertCategory::SystemTest, AlertSeverity::CriticalPhone);
+
+        // Default OFF: nothing wakes popup
+        assert!(!state.should_wake_popup(&trader_ev, 100_000));
+        assert!(!state.should_wake_popup(&critical_ev, 100_000));
+        assert!(!state.should_wake_popup(&test_ev, 100_000));
+
+        // Manually opt in
+        let mut s = state.get_settings_sync().expect("settings");
+        s.popup_enabled = true;
+        state.save_settings_sync(s).expect("save opt-in");
+
+        // First non-critical event fires, second within 15s is throttled
+        assert!(state.should_wake_popup(&trader_ev, 100_000));
+        assert!(!state.should_wake_popup(&trader_ev, 110_000));
+        // CriticalPhone and SystemTest bypass 15s host cooldown
+        assert!(state.should_wake_popup(&critical_ev, 110_500));
+        assert!(state.should_wake_popup(&test_ev, 111_000));
+        // Still within 15s of last popup -> routine event throttled; >= 15s later fires again
+        assert!(!state.should_wake_popup(&trader_ev, 120_000));
+        assert!(state.should_wake_popup(&trader_ev, 126_000));
     }
 }

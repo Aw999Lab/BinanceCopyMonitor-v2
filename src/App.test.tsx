@@ -23,7 +23,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       proxy_mode: { kind: 'direct_first_auto' },
       phone_cooldown_secs: 300,
       tts_enabled: true,
-      popup_enabled: true,
+      popup_enabled: false,
       feishu_enabled: false,
       wechat_pushplus_enabled: true,
       wxpusher_enabled: false,
@@ -552,7 +552,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
     }),
     installAppUpdate: vi.fn().mockResolvedValue(false),
     onAppUpdateProgress: vi.fn().mockResolvedValue(() => {}),
-    getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false }),
+    getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: false }),
     ...overrides,
   };
 }
@@ -821,7 +821,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       });
     });
     await waitFor(() => {
-      expect(screen.getAllByText(/加仓做多 \+2\.0000/).length).toBeGreaterThanOrEqual(2);
+      expect(screen.getAllByText(/加仓做多 \+2\.0000/).length).toBeGreaterThanOrEqual(1);
     });
 
     // 3) Open Lead Detail, switch to 90D (888.88% ROI + house-money nominal_leverage = null -> 纯浮盈 (∞))
@@ -1445,7 +1445,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
   it('shows 试用分身 micro-badge and skips update check and update badge in sandbox profile', async () => {
     const bridge = createMockBridge({
-      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: 'dogfood', sandbox: true }),
+      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: 'dogfood', sandbox: true, has_alert_overlay: false }),
       checkAppUpdate: vi.fn().mockResolvedValue({
         supported: true,
         update_available: true,
@@ -1627,5 +1627,135 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await waitFor(() => {
       expect(callCount).toBeGreaterThanOrEqual(3);
     });
+  });
+
+  it('disables SignalToast popup by default while still refreshing alert history on incoming alert-event', async () => {
+    const user = userEvent.setup();
+    const hooks: { emitAlert?: Parameters<BcmBridge['onAlertEvent']>[0] } = {};
+    const bridge = createMockBridge({
+      onAlertEvent: vi.fn().mockImplementation(async (cb) => {
+        hooks.emitAlert = cb;
+        return () => {};
+      }),
+      listAlerts: vi
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockResolvedValue([
+          {
+            event: {
+              id: 'default-off-1',
+              category: 'TraderAction',
+              severity: 'Important',
+              cooldown_key: 'trader:def:BTCUSDT',
+              title: '[鎏渊] BTCUSDT 默认不弹窗验证',
+              summary: '仅更新历史日志，不弹出悬浮窗',
+              symbol: 'BTCUSDT',
+              timestamp_ms: 1796426100000,
+            },
+            delivered_channels: [],
+          },
+        ]),
+    });
+
+    render(<App bridge={bridge} />);
+    await waitFor(() => expect(bridge.getSettings).toHaveBeenCalled());
+
+    await act(async () => {
+      hooks.emitAlert?.({
+        id: 'default-off-1',
+        category: 'TraderAction',
+        severity: 'Important',
+        cooldown_key: 'trader:def:BTCUSDT',
+        title: '[鎏渊] BTCUSDT 默认不弹窗验证',
+        summary: '仅更新历史日志，不弹出悬浮窗',
+        symbol: 'BTCUSDT',
+        timestamp_ms: 1796426100000,
+      });
+    });
+
+    expect(await screen.findByText(/默认不弹窗验证/)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
+    const popupToggle = await screen.findByLabelText(/开启桌面信号弹窗/);
+    expect(popupToggle).not.toBeChecked();
+  });
+
+  it('renders single bottom-right SignalToast when manually enabled in fallback mode and suppresses duplicate in desktop overlay mode', async () => {
+    const user = userEvent.setup();
+    const fallbackHooks: { emitAlert?: Parameters<BcmBridge['onAlertEvent']>[0] } = {};
+    const fallbackBridge = createMockBridge({
+      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: false }),
+      onAlertEvent: vi.fn().mockImplementation(async (cb) => {
+        fallbackHooks.emitAlert = cb;
+        return () => {};
+      }),
+    });
+
+    const { unmount } = render(<App bridge={fallbackBridge} />);
+    await user.click(await screen.findByRole('button', { name: '通知与语音电话配置' }));
+    const popupToggle = await screen.findByLabelText(/开启桌面信号弹窗/);
+    await user.click(popupToggle);
+    await waitFor(() => {
+      expect(fallbackBridge.saveSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ popup_enabled: true }),
+      );
+    });
+
+    await act(async () => {
+      fallbackHooks.emitAlert?.({
+        id: 'opt-in-1',
+        category: 'SystemTest',
+        severity: 'CriticalPhone',
+        cooldown_key: 'demo',
+        title: '手动开启单位置弹窗测试',
+        summary: '仅右下角出现',
+        symbol: 'BTCUSDT',
+        timestamp_ms: 1796426200000,
+      });
+    });
+
+    const toast = await screen.findByRole('alert');
+    expect(toast).toHaveStyle({ bottom: '24px', right: '16px' });
+    unmount();
+
+    // Desktop mode (has_alert_overlay: true) must NOT render a second in-app toast
+    const desktopHooks: { emitAlert?: Parameters<BcmBridge['onAlertEvent']>[0] } = {};
+    const desktopBridge = createMockBridge({
+      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: true }),
+      getSettings: vi.fn().mockResolvedValue({
+        theme: 'Dark',
+        proxy_mode: { kind: 'direct_first_auto' },
+        phone_cooldown_secs: 300,
+        tts_enabled: true,
+        popup_enabled: true,
+        feishu_enabled: false,
+        wechat_pushplus_enabled: false,
+        wxpusher_enabled: false,
+        voice_phone_provider: 'PushPlusVoice',
+        voice_phone_enabled: false,
+        personal_readonly_api_enabled: false,
+      }),
+      onAlertEvent: vi.fn().mockImplementation(async (cb) => {
+        desktopHooks.emitAlert = cb;
+        return () => {};
+      }),
+    });
+
+    render(<App bridge={desktopBridge} />);
+    await waitFor(() => expect(desktopBridge.getRuntimeProfile).toHaveBeenCalled());
+    await act(async () => {
+      desktopHooks.emitAlert?.({
+        id: 'desktop-no-dup-1',
+        category: 'SystemTest',
+        severity: 'CriticalPhone',
+        cooldown_key: 'demo',
+        title: '桌面端仅走独立浮窗',
+        summary: '主窗不再重复弹窗',
+        symbol: 'BTCUSDT',
+        timestamp_ms: 1796426300000,
+      });
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });

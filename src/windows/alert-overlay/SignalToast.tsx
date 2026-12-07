@@ -24,8 +24,7 @@ export function SignalToast({ event, onDismiss, standalone = false }: SignalToas
       role="alert"
       style={{
         position: standalone ? 'relative' : 'fixed',
-        top: standalone ? 0 : 76,
-        right: standalone ? 0 : 16,
+        ...(standalone ? { top: 0, right: 0 } : { bottom: 24, right: 16 }),
         width: standalone ? '100%' : 368,
         height: standalone ? '100vh' : undefined,
         background: 'var(--color-CardBg)',
