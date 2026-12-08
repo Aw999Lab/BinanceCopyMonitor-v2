@@ -398,88 +398,91 @@ export const CopyTradingView = memo(function CopyTradingView({
           </div>
         </div>
 
-        {localizedTags.length > 0 && (
-          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-            {localizedTags.map((tag) => (
-              <span
-                key={tag.label}
-                className="micro-badge"
-                title={tag.title}
-                style={
-                  traderTagColor(tag.tone)
-                    ? { color: traderTagColor(tag.tone) }
-                    : undefined
-                }
-              >
-                {tag.label}
-              </span>
-            ))}
-          </div>
-        )}
-
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div>
-            <div style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-              收益率 ({cardTimeRange})
-            </div>
-            <div
-              style={{
-                fontSize: 20,
-                fontWeight: 700,
-                color: card.roi >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                lineHeight: '24px',
-              }}
-            >
-              {roiText}
-            </div>
-            <div style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
-              PnL {pnlText}
-            </div>
-          </div>
-          <MiniDualSparkline points={card.sparkline} />
-        </div>
-
         <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(3, 1fr)',
-            gap: 6,
-            paddingTop: 10,
-            borderTop: '1px solid var(--color-LineSubtle)',
-            fontSize: 11,
-          }}
+          className="ct-card-tags"
+          aria-hidden={localizedTags.length === 0 || undefined}
         >
-          <div>
-            <div style={{ color: 'var(--color-TertiaryText)' }}>AUM</div>
-            <b>{aumText}</b>
-          </div>
-          <div>
-            <div style={{ color: 'var(--color-TertiaryText)' }}>最大回撤</div>
-            <b>{mddText}</b>
-          </div>
-          <div style={{ textAlign: 'right' }}>
-            <div style={{ color: 'var(--color-TertiaryText)' }}>夏普</div>
-            <b>{card.sharp_ratio !== null ? card.sharp_ratio.toFixed(2) : '--'}</b>
-          </div>
+          {localizedTags.map((tag) => (
+            <span
+              key={tag.label}
+              className="micro-badge"
+              title={tag.title}
+              style={
+                traderTagColor(tag.tone)
+                  ? { color: traderTagColor(tag.tone) }
+                  : undefined
+              }
+            >
+              {tag.label}
+            </span>
+          ))}
         </div>
 
-        <div className="ct-card-actions" onClick={(e) => e.stopPropagation()}>
-          <button
-            type="button"
-            className="bn-btn-gray"
-            style={{ height: 34, fontWeight: 600 }}
-            onClick={() => void handleToggleCardWatch(card, isWatched)}
+        <div className="ct-card-bottom">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div>
+              <div style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                收益率 ({cardTimeRange})
+              </div>
+              <div
+                style={{
+                  fontSize: 20,
+                  fontWeight: 700,
+                  color: card.roi >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                  lineHeight: '24px',
+                }}
+              >
+                {roiText}
+              </div>
+              <div style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
+                PnL {pnlText}
+              </div>
+            </div>
+            <MiniDualSparkline points={card.sparkline} />
+          </div>
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(3, 1fr)',
+              gap: 6,
+              paddingTop: 10,
+              borderTop: '1px solid var(--color-LineSubtle)',
+              fontSize: 11,
+            }}
           >
-            {isWatched ? '已监控' : '加入监控'}
-          </button>
-          <button
-            type="button"
-            className="bn-btn-yellow"
-            style={{ height: 34 }}
-            onClick={() => void openTraderDetail(card.portfolio_id)}
-          >
-            穿透详情
-          </button>
+            <div>
+              <div style={{ color: 'var(--color-TertiaryText)' }}>AUM</div>
+              <b>{aumText}</b>
+            </div>
+            <div>
+              <div style={{ color: 'var(--color-TertiaryText)' }}>最大回撤</div>
+              <b>{mddText}</b>
+            </div>
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ color: 'var(--color-TertiaryText)' }}>夏普</div>
+              <b>{card.sharp_ratio !== null ? card.sharp_ratio.toFixed(2) : '--'}</b>
+            </div>
+          </div>
+
+          <div className="ct-card-actions" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="bn-btn-gray"
+              style={{ height: 34, fontWeight: 600 }}
+              onClick={() => void handleToggleCardWatch(card, isWatched)}
+            >
+              {isWatched ? '已监控' : '加入监控'}
+            </button>
+            <button
+              type="button"
+              className="bn-btn-yellow"
+              style={{ height: 34 }}
+              onClick={() => void openTraderDetail(card.portfolio_id)}
+            >
+              穿透详情
+            </button>
+          </div>
         </div>
       </div>
     );

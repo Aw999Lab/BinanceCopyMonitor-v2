@@ -173,4 +173,41 @@ describe('Copy-Trading detail back label & localized trader tags (#103)', () => 
       expect(screen.getByText('热门带单员直达穿透')).toBeInTheDocument();
     });
   }, 15000);
+
+  it('renders a consistent .ct-card-tags slot and .ct-card-bottom group on both tagged and untagged lobby cards (#189)', async () => {
+    const taggedCard = { ...makeMockCard(['Tradfi', 'API_KEY_TRADE']), portfolio_id: '5108371059752839168', nickname: '带标签带单员' };
+    const untaggedCard = { ...makeMockCard([]), portfolio_id: '5108371059752839169', nickname: '无标签带单员' };
+    const bridge = {
+      queryCopyLobby: vi.fn().mockResolvedValue({
+        total: 2,
+        items: [taggedCard, untaggedCard],
+      }),
+      getTraderSnapshot: vi.fn().mockResolvedValue(makeMockSnapshot([])),
+      upsertWatchedTrader: vi.fn().mockResolvedValue([]),
+      removeWatchedTrader: vi.fn().mockResolvedValue([]),
+    } as unknown as BcmBridge;
+
+    render(<CopyTradingHarness bridge={bridge} />);
+    expect(await screen.findByText('带标签带单员')).toBeInTheDocument();
+    expect(screen.getByText('无标签带单员')).toBeInTheDocument();
+
+    const cards = Array.from(document.querySelectorAll('.ct-cards-grid .ct-card'));
+    expect(cards).toHaveLength(2);
+
+    const [firstTags, secondTags] = cards.map((c) => c.querySelector('.ct-card-tags'));
+    expect(firstTags).not.toBeNull();
+    expect(secondTags).not.toBeNull();
+    expect(firstTags?.querySelectorAll('.micro-badge').length).toBe(2);
+    expect(firstTags).not.toHaveAttribute('aria-hidden');
+    expect(secondTags?.querySelectorAll('.micro-badge').length).toBe(0);
+    expect(secondTags).toHaveAttribute('aria-hidden', 'true');
+
+    for (const card of cards) {
+      const bottom = card.querySelector('.ct-card-bottom');
+      expect(bottom).not.toBeNull();
+      expect(bottom?.textContent).toContain('收益率 (30D)');
+      expect(bottom?.textContent).toContain('AUM');
+      expect(bottom?.querySelector('.ct-card-actions')).not.toBeNull();
+    }
+  });
 });
