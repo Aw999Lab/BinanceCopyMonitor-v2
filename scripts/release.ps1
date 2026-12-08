@@ -1,4 +1,4 @@
-﻿param(
+param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^v\d+\.\d+\.\d+$')]
     [string]$Tag
@@ -84,7 +84,7 @@ try {
     }
 
     Write-Host "==> Verifying green CI Quality Gates on origin/main ($headSha)..." -ForegroundColor Cyan
-    $ciRun = gh run list --repo Aw999Lab/BinanceCopyMonitor-v2 --workflow "ci.yml" --commit $headSha --limit 1 --json status,conclusion,url | ConvertFrom-Json
+    $ciRun = gh run list --repo Aw999Lab/bcm-terminal --workflow "ci.yml" --commit $headSha --limit 1 --json status,conclusion,url | ConvertFrom-Json
     if (-not $ciRun -or $ciRun.Count -eq 0) {
         throw "Refusing to cut release tag '$Tag': no completed CI Quality Gates run found for commit $headSha."
     }

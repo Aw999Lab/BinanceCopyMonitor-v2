@@ -41,7 +41,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJGQzkyNUFGMDBGRURBNzYKUldSMjJ2NEFyeVhKTDBwT3h4NmIxZEc5cHluVVkvSDFnTzVDQVEvbnBubkJ5ZDZaWndXQWJ2SUYK",
       "endpoints": [
-        "https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest/download/latest.json"
+        "https://github.com/Aw999Lab/bcm-terminal/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"

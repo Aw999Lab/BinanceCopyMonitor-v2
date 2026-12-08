@@ -11,8 +11,8 @@
 
 <br>
 
-[![Latest Release](https://img.shields.io/github/v/release/Aw999Lab/BinanceCopyMonitor-v2?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=F0B90B&labelColor=181A20)](https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest)
-[![CI Quality Gates](https://img.shields.io/github/actions/workflow/status/Aw999Lab/BinanceCopyMonitor-v2/ci.yml?label=CI%20%E8%B4%A8%E9%87%8F%E9%97%A8%E7%A6%81&labelColor=181A20)](https://github.com/Aw999Lab/BinanceCopyMonitor-v2/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/Aw999Lab/bcm-terminal?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=F0B90B&labelColor=181A20)](https://github.com/Aw999Lab/bcm-terminal/releases/latest)
+[![CI Quality Gates](https://img.shields.io/github/actions/workflow/status/Aw999Lab/bcm-terminal/ci.yml?label=CI%20%E8%B4%A8%E9%87%8F%E9%97%A8%E7%A6%81&labelColor=181A20)](https://github.com/Aw999Lab/bcm-terminal/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/%E5%BC%80%E6%BA%90%E5%8D%8F%E8%AE%AE-MIT-181A20)](./LICENSE)<br>
 ![Windows](https://img.shields.io/badge/Windows-amd64%20%7C%20arm64-0078D4?logo=windows&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%7C%20Intel-111111?logo=apple&logoColor=white)
@@ -21,7 +21,7 @@
 
 <br>
 
-**[立即下载安装包](https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest)** &nbsp;·&nbsp; **[核心亮点](#核心亮点)** &nbsp;·&nbsp; **[高清界面预览](#高清界面预览)** &nbsp;·&nbsp; **[全平台下载](#全平台下载)** &nbsp;·&nbsp; **[架构设计](#架构设计)** &nbsp;·&nbsp; **[中文问题反馈](https://github.com/Aw999Lab/BinanceCopyMonitor-v2/issues/new/choose)**
+**[立即下载安装包](https://github.com/Aw999Lab/bcm-terminal/releases/latest)** &nbsp;·&nbsp; **[核心亮点](#核心亮点)** &nbsp;·&nbsp; **[高清界面预览](#高清界面预览)** &nbsp;·&nbsp; **[全平台下载](#全平台下载)** &nbsp;·&nbsp; **[架构设计](#架构设计)** &nbsp;·&nbsp; **[中文问题反馈](https://github.com/Aw999Lab/bcm-terminal/issues/new/choose)**
 
 <br>
 
@@ -119,7 +119,7 @@
 
 ## 全平台下载
 
-前往 **[GitHub Releases](https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest)** 下载对应系统安装包（每次发版均通过 Windows / macOS / Linux 三端 CI 质量门禁并附带 `SHA256SUMS` 校验文件）：
+前往 **[GitHub Releases](https://github.com/Aw999Lab/bcm-terminal/releases/latest)** 下载对应系统安装包（每次发版均通过 Windows / macOS / Linux 三端 CI 质量门禁并附带 `SHA256SUMS` 校验文件）：
 
 | 操作系统 | 架构 | 推荐产物 |
 | --- | --- | --- |
@@ -174,7 +174,7 @@ npm run tauri:build
 
 ## 参与贡献与反馈
 
-欢迎使用 **[中文 Issue 表单](https://github.com/Aw999Lab/BinanceCopyMonitor-v2/issues/new/choose)** 提交 Bug 报告或功能建议。为保持社区交流清晰一致，本仓库所有 Issue、PR 与 Release 说明统一使用**简体中文**。外部 PR 审查与安全规范详见 [docs/contributors.md](./docs/contributors.md)。
+欢迎使用 **[中文 Issue 表单](https://github.com/Aw999Lab/bcm-terminal/issues/new/choose)** 提交 Bug 报告或功能建议。为保持社区交流清晰一致，本仓库所有 Issue、PR 与 Release 说明统一使用**简体中文**。外部 PR 审查与安全规范详见 [docs/contributors.md](./docs/contributors.md)。
 
 ## 免责声明
 

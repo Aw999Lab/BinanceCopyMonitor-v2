@@ -533,7 +533,7 @@ export const defaultBridge: BcmBridge = {
       latest_version: null,
       release_notes: null,
       published_at: null,
-      release_url: 'https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest',
+      release_url: 'https://github.com/Aw999Lab/bcm-terminal/releases/latest',
     };
   },
 

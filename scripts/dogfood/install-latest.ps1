@@ -1,5 +1,5 @@
 param(
-    [string]$Repo = "Aw999Lab/BinanceCopyMonitor-v2",
+    [string]$Repo = "Aw999Lab/bcm-terminal",
     [string]$Tag = "",
     [switch]$Portable,
     [switch]$Installer,

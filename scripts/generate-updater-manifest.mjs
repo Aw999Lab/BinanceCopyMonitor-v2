@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const DEFAULT_REPO = 'Aw999Lab/BinanceCopyMonitor-v2';
+export const DEFAULT_REPO = 'Aw999Lab/bcm-terminal';
 
 export const PLATFORM_TARGETS = [
   { platform: 'windows-x86_64', asset: 'BinanceCopyMonitor-v2-windows-amd64-setup.exe' },

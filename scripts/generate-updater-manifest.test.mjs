@@ -35,11 +35,11 @@ describe('generate-updater-manifest', () => {
       expect(manifest.pub_date).toBe('2026-12-06T16:45:00.000Z');
       expect(manifest.platforms['windows-x86_64']).toEqual({
         signature: 'sig-win-x64',
-        url: 'https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/download/v0.4.5/BinanceCopyMonitor-v2-windows-amd64-setup.exe',
+        url: 'https://github.com/Aw999Lab/bcm-terminal/releases/download/v0.4.5/BinanceCopyMonitor-v2-windows-amd64-setup.exe',
       });
       expect(manifest.platforms['darwin-aarch64']).toEqual({
         signature: 'sig-mac-arm64',
-        url: 'https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/download/v0.4.5/BinanceCopyMonitor-v2-darwin-arm64.app.tar.gz',
+        url: 'https://github.com/Aw999Lab/bcm-terminal/releases/download/v0.4.5/BinanceCopyMonitor-v2-darwin-arm64.app.tar.gz',
       });
       expect(manifest.platforms['windows-aarch64']).toBeUndefined();
     } finally {

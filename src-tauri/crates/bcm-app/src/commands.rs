@@ -175,7 +175,7 @@ pub struct AppUpdateProgress {
 }
 
 const GITHUB_RELEASES_LATEST_URL: &str =
-    "https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest";
+    "https://github.com/Aw999Lab/bcm-terminal/releases/latest";
 
 type InflightLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 type SquareFeedCacheKey = (u8, u32, u32, Option<String>);
@@ -1787,7 +1787,7 @@ pub async fn check_app_update(
             .map_err(|e| format!("检查版本更新失败: {e}"))?;
         if let Some(u) = update {
             let release_url = format!(
-                "https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/tag/v{}",
+                "https://github.com/Aw999Lab/bcm-terminal/releases/tag/v{}",
                 u.version.trim_start_matches('v')
             );
             Ok(AppUpdateInfo {

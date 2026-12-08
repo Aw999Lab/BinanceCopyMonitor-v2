@@ -5,7 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { redact } from './lib/redact.mjs';
 
-const REPO = 'Aw999Lab/BinanceCopyMonitor-v2';
+const REPO = 'Aw999Lab/bcm-terminal';
 
 const SCENARIO_ZH_LABELS = {
   'launch-smoke': '启动冒烟',

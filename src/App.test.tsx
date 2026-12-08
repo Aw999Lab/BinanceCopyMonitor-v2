@@ -554,7 +554,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       latest_version: null,
       release_notes: null,
       published_at: null,
-      release_url: 'https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest',
+      release_url: 'https://github.com/Aw999Lab/bcm-terminal/releases/latest',
     }),
     installAppUpdate: vi.fn().mockResolvedValue(false),
     onAppUpdateProgress: vi.fn().mockResolvedValue(() => {}),
@@ -1719,7 +1719,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
         latest_version: '0.4.6',
         release_notes: '新增合约流动性深度叠图',
         published_at: '2026-12-06T17:00:00Z',
-        release_url: 'https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/tag/v0.4.6',
+        release_url: 'https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.4.6',
       }),
       onAppUpdateProgress: vi.fn().mockImplementation(async (cb) => {
         progressCb = cb;
@@ -1759,7 +1759,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
         latest_version: '0.4.6',
         release_notes: 'should stay hidden',
         published_at: null,
-        release_url: 'https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest',
+        release_url: 'https://github.com/Aw999Lab/bcm-terminal/releases/latest',
       }),
     });
 
