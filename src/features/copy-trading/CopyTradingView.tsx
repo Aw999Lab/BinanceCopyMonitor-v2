@@ -10,7 +10,7 @@ import type {
 import { Avatar } from '../../design-system/Avatar';
 import { HelpTip } from '../../design-system/HelpTip';
 import { LeadTraderDetailView } from './LeadTraderDetailView';
-import { formatTraderTags } from './traderDisplay';
+import { formatTraderTagEntries, traderTagColor } from './traderDisplay';
 
 interface CopyTradingProps {
   bridge: BcmBridge;
@@ -273,7 +273,7 @@ export function CopyTradingView({
 
   const renderTraderCard = (card: LobbyTraderCard) => {
     const isWatched = watched.some((w) => w.portfolio_id === card.portfolio_id);
-    const displayTags = formatTraderTags(card.tags);
+    const localizedTags = formatTraderTagEntries(card.tags);
     return (
       <div
         key={card.portfolio_id}
@@ -311,11 +311,20 @@ export function CopyTradingView({
           </div>
         </div>
 
-        {displayTags.length > 0 && (
+        {localizedTags.length > 0 && (
           <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-            {displayTags.map((t) => (
-              <span key={t} className="micro-badge">
-                {t}
+            {localizedTags.map((tag) => (
+              <span
+                key={tag.label}
+                className="micro-badge"
+                title={tag.title}
+                style={
+                  traderTagColor(tag.tone)
+                    ? { color: traderTagColor(tag.tone) }
+                    : undefined
+                }
+              >
+                {tag.label}
               </span>
             ))}
           </div>

@@ -11,7 +11,8 @@ import {
   formatOrderDirection,
   formatPositionSide,
   formatPositionStatus,
-  formatTraderTags,
+  formatTraderTagEntries,
+  traderTagColor,
 } from './traderDisplay';
 
 interface LeadDetailProps {
@@ -140,6 +141,8 @@ export function LeadTraderDetailView({
     snapshot.coin_preferences.reduce((acc, c) => acc + c.ratio_pct, 0) || 100;
   let cumulativeDash = 0;
 
+  const localizedTags = formatTraderTagEntries(snapshot.tags);
+
   return (
     <div className="ct-container">
       <button
@@ -154,7 +157,7 @@ export function LeadTraderDetailView({
           marginBottom: 14,
         }}
       >
-        ← 项目的列表
+        ← 返回带单列表
       </button>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 16 }}>
@@ -185,9 +188,18 @@ export function LeadTraderDetailView({
               <span className="micro-badge" style={{ color: 'var(--color-PrimaryYellow)' }}>
                 {snapshot.position_show ? '公开实盘' : '隐藏穿透'}
               </span>
-              {formatTraderTags(snapshot.tags).map((t) => (
-                <span key={t} className="micro-badge">
-                  {t}
+              {localizedTags.map((tag) => (
+                <span
+                  key={tag.label}
+                  className="micro-badge"
+                  title={tag.title}
+                  style={
+                    traderTagColor(tag.tone)
+                      ? { color: traderTagColor(tag.tone) }
+                      : undefined
+                  }
+                >
+                  {tag.label}
                 </span>
               ))}
             </div>
