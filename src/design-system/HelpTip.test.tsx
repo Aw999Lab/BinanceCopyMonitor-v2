@@ -1,0 +1,104 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it } from 'vitest';
+import { HelpTip } from './HelpTip';
+import './tokens.css';
+
+describe('HelpTip (#195)', () => {
+  it('sets pointer-events: none on .bn-help-tip-pop so open tooltips never intercept clicks on nearby ? buttons', async () => {
+    const user = userEvent.setup();
+    render(
+      <div>
+        <HelpTip label="术语甲" text="甲的详细说明" />
+        <HelpTip label="术语乙" text="乙的详细说明" />
+      </div>,
+    );
+
+    const btnA = screen.getByRole('button', { name: '解释：术语甲' });
+    await user.click(btnA);
+
+    const pop = screen.getByRole('tooltip');
+    expect(getComputedStyle(pop).pointerEvents).toBe('none');
+  });
+
+  it('switches directly from one pinned HelpTip to another on click, hover, and synthetic/keyboard click without leaving two tooltips open', async () => {
+    const user = userEvent.setup();
+    render(
+      <div>
+        <HelpTip label="语音电话防骚扰锁" text="防骚扰说明" />
+        <HelpTip label="CoinGlass 8档清算磁吸带" text="清算磁吸带说明" />
+        <HelpTip label="纯算仓辅助" text="算仓说明" />
+      </div>,
+    );
+
+    const btnA = screen.getByRole('button', { name: '解释：语音电话防骚扰锁' });
+    const btnB = screen.getByRole('button', { name: '解释：CoinGlass 8档清算磁吸带' });
+    const btnC = screen.getByRole('button', { name: '解释：纯算仓辅助' });
+
+    // 1. Pin A by click
+    await user.click(btnA);
+    expect(screen.getAllByRole('tooltip')).toHaveLength(1);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('语音电话防骚扰锁');
+    expect(btnA).toHaveAttribute('aria-expanded', 'true');
+
+    // 2. Hovering B while A is pinned must not render two tooltips simultaneously
+    await user.hover(btnB);
+    expect(screen.getAllByRole('tooltip')).toHaveLength(1);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('语音电话防骚扰锁');
+
+    // 3. Clicking B directly closes A and opens B
+    await user.click(btnB);
+    expect(screen.getAllByRole('tooltip')).toHaveLength(1);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('CoinGlass 8档清算磁吸带');
+    expect(btnA).toHaveAttribute('aria-expanded', 'false');
+    expect(btnB).toHaveAttribute('aria-expanded', 'true');
+
+    // 4. Activating C without mousedown (keyboard Enter / synthetic click) still closes B and opens C
+    fireEvent.click(btnC);
+    expect(screen.getAllByRole('tooltip')).toHaveLength(1);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('纯算仓辅助');
+    expect(btnB).toHaveAttribute('aria-expanded', 'false');
+    expect(btnC).toHaveAttribute('aria-expanded', 'true');
+
+    // 5. Clicking C again closes it
+    await user.click(btnC);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  });
+
+  it('closes on Escape (pinned or hovered), outside click, and cleans up shared state when unmounted', async () => {
+    const user = userEvent.setup();
+    const { unmount } = render(
+      <div>
+        <div data-testid="outside-blank">空白区</div>
+        <HelpTip label="临时术语" text="临时说明" />
+      </div>,
+    );
+
+    const btn = screen.getByRole('button', { name: '解释：临时术语' });
+    await user.hover(btn);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('临时术语');
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    // Pinned state closes on Escape
+    await user.click(btn);
+    expect(screen.getByRole('tooltip')).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    // Pinned state closes on outside blank-area click
+    await user.click(btn);
+    expect(screen.getByRole('tooltip')).toBeInTheDocument();
+    await user.click(screen.getByTestId('outside-blank'));
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    await user.click(btn);
+    expect(screen.getByRole('tooltip')).toBeInTheDocument();
+    unmount();
+
+    // Freshly mounted HelpTip starts clean
+    render(<HelpTip label="新术语" text="新说明" />);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  });
+});

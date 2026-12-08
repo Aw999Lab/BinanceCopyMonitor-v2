@@ -1,18 +1,39 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 
 interface HelpTipProps {
   label: string;
   text: string;
 }
 
+type TipState = {
+  pinnedId: string | null;
+  hoverId: string | null;
+};
+
+type TipListener = (state: TipState) => void;
+
+let sharedTipState: TipState = { pinnedId: null, hoverId: null };
+const tipListeners = new Set<TipListener>();
+
+function updateSharedTipState(next: TipState) {
+  if (sharedTipState.pinnedId === next.pinnedId && sharedTipState.hoverId === next.hoverId) {
+    return;
+  }
+  sharedTipState = next;
+  for (const listener of tipListeners) {
+    listener(sharedTipState);
+  }
+}
+
 /** Compact inline `?` button that reveals a concise Binance-styled plain-language explanation. */
 export function HelpTip({ label, text }: HelpTipProps) {
-  const [pinned, setPinned] = useState(false);
-  const [hovered, setHovered] = useState(false);
+  const id = useId();
+  const [tipState, setTipState] = useState<TipState>(sharedTipState);
   const [coords, setCoords] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const btnRef = useRef<HTMLButtonElement | null>(null);
-  const popRef = useRef<HTMLDivElement | null>(null);
 
+  const pinned = tipState.pinnedId === id;
+  const hovered = tipState.pinnedId === null && tipState.hoverId === id;
   const open = pinned || hovered;
 
   const updatePosition = () => {
@@ -29,26 +50,44 @@ export function HelpTip({ label, text }: HelpTipProps) {
   };
 
   useEffect(() => {
-    if (!pinned) return;
+    const listener: TipListener = (next) => setTipState(next);
+    tipListeners.add(listener);
+    setTipState(sharedTipState);
+    return () => {
+      tipListeners.delete(listener);
+      if (sharedTipState.pinnedId === id || sharedTipState.hoverId === id) {
+        updateSharedTipState({
+          pinnedId: sharedTipState.pinnedId === id ? null : sharedTipState.pinnedId,
+          hoverId: sharedTipState.hoverId === id ? null : sharedTipState.hoverId,
+        });
+      }
+    };
+  }, [id]);
+
+  useEffect(() => {
+    if (!open) return;
     const onDocDown = (ev: MouseEvent) => {
+      if (!pinned) return;
       const target = ev.target as Node | null;
-      if (btnRef.current?.contains(target) || popRef.current?.contains(target)) return;
-      setPinned(false);
-      setHovered(false);
+      if (btnRef.current?.contains(target)) return;
+      updateSharedTipState({ pinnedId: null, hoverId: null });
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
-        setPinned(false);
-        setHovered(false);
+        updateSharedTipState({ pinnedId: null, hoverId: null });
       }
     };
-    document.addEventListener('mousedown', onDocDown);
+    if (pinned) {
+      document.addEventListener('mousedown', onDocDown);
+    }
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      document.removeEventListener('mousedown', onDocDown);
+      if (pinned) {
+        document.removeEventListener('mousedown', onDocDown);
+      }
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [pinned]);
+  }, [open, pinned]);
 
   return (
     <span className="bn-help-tip-wrap">
@@ -60,24 +99,33 @@ export function HelpTip({ label, text }: HelpTipProps) {
         aria-expanded={open}
         title={text}
         onMouseEnter={() => {
+          if (sharedTipState.pinnedId !== null) return;
           updatePosition();
-          setHovered(true);
+          updateSharedTipState({ pinnedId: null, hoverId: id });
         }}
-        onMouseLeave={() => setHovered(false)}
+        onMouseLeave={() => {
+          if (sharedTipState.hoverId === id) {
+            updateSharedTipState({ ...sharedTipState, hoverId: null });
+          }
+        }}
         onFocus={() => {
+          if (sharedTipState.pinnedId !== null) return;
           updatePosition();
-          setHovered(true);
+          updateSharedTipState({ pinnedId: null, hoverId: id });
         }}
-        onBlur={() => setHovered(false)}
+        onBlur={() => {
+          if (sharedTipState.hoverId === id) {
+            updateSharedTipState({ ...sharedTipState, hoverId: null });
+          }
+        }}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (pinned) {
-            setPinned(false);
-            setHovered(false);
+          if (sharedTipState.pinnedId === id) {
+            updateSharedTipState({ pinnedId: null, hoverId: null });
           } else {
             updatePosition();
-            setPinned(true);
+            updateSharedTipState({ pinnedId: id, hoverId: null });
           }
         }}
       >
@@ -85,14 +133,9 @@ export function HelpTip({ label, text }: HelpTipProps) {
       </button>
       {open && (
         <div
-          ref={popRef}
           role="tooltip"
           className="bn-help-tip-pop"
           style={{ top: coords.top, left: coords.left }}
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          }}
         >
           <div className="bn-help-tip-title">{label}</div>
           <div>{text}</div>
