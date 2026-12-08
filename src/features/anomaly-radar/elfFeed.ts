@@ -9,8 +9,31 @@ export function sortElfAnomaliesDesc(items: readonly ElfAnomalyItem[]): ElfAnoma
 }
 
 /**
+ * Collapse repeated `ExtremeFunding` items for the same symbol down to the newest entry
+ * while preserving order and all distinct-symbol or non-funding events.
+ */
+export function dedupeExtremeFundingBySymbol(
+  items: readonly ElfAnomalyItem[],
+): ElfAnomalyItem[] {
+  const seenFundingSymbols = new Set<string>();
+  const out: ElfAnomalyItem[] = [];
+  for (const item of items) {
+    if (item.kind === 'ExtremeFunding') {
+      const symKey = item.symbol.trim().toUpperCase();
+      if (seenFundingSymbols.has(symKey)) {
+        continue;
+      }
+      seenFundingSymbols.add(symKey);
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+/**
  * Merge one or more incoming anomaly items into an existing list while deduplicating
- * by `id`, maintaining descending timestamp order, and bounding total length.
+ * by `id` and collapsing repeated `ExtremeFunding` per symbol, maintaining descending
+ * timestamp order and bounding total length.
  */
 export function mergeElfAnomalies(
   prev: readonly ElfAnomalyItem[],
@@ -31,7 +54,7 @@ export function mergeElfAnomalies(
       combined.push(item);
     }
   }
-  return sortElfAnomaliesDesc(combined).slice(0, limit);
+  return dedupeExtremeFundingBySymbol(sortElfAnomaliesDesc(combined)).slice(0, limit);
 }
 
 /**

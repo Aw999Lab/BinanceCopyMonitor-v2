@@ -11,7 +11,11 @@ import type {
   PriceAlertRule,
   PriceCondition,
 } from '../../bridge/types';
-import { isElfItemBullish, sortElfAnomaliesDesc } from './elfFeed';
+import {
+  dedupeExtremeFundingBySymbol,
+  isElfItemBullish,
+  sortElfAnomaliesDesc,
+} from './elfFeed';
 import {
   computeAnnualizedFundingPct,
   sanitizeFundingIntervalHours,
@@ -310,7 +314,10 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   }, [bridge, symbol, period]);
 
   const filteredElf = useMemo(
-    () => sortElfAnomaliesDesc(elfItems.filter((item) => matchesFilter(item.kind, elfFilter))),
+    () =>
+      dedupeExtremeFundingBySymbol(
+        sortElfAnomaliesDesc(elfItems.filter((item) => matchesFilter(item.kind, elfFilter))),
+      ),
     [elfItems, elfFilter],
   );
 

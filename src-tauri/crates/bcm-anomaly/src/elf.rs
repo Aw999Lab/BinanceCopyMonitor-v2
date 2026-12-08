@@ -133,9 +133,20 @@ struct SymbolWindow {
 const STAGE_EXTREME_MIN_BREAKOUT_RATIO: f64 = 0.0001;
 const MAX_ELF_WINDOWS: usize = 128;
 const MAX_ELF_COOLDOWNS: usize = 2048;
+const MAX_FUNDING_STATES: usize = 1024;
 const ELF_WINDOW_IDLE_EVICT_MS: i64 = 3_600_000;
 const ELF_LIQ_CASCADE_WINDOW_MS: i64 = 60_000;
 const ELF_PRUNE_INTERVAL_MS: i64 = 60_000;
+const EXTREME_FUNDING_SIGNIFICANT_DELTA_PCT: f64 = 0.05;
+const EXTREME_FUNDING_HYSTERESIS_RATIO: f64 = 0.8;
+pub const EXTREME_FUNDING_RECHECK_MS: i64 = 4 * 3_600_000;
+
+#[derive(Debug, Clone, Copy)]
+struct FundingAlertState {
+    last_funding_pct: f64,
+    last_emitted_ms: i64,
+    last_seen_ms: i64,
+}
 
 fn is_full_24h_ticker(tick: &TickerTick) -> bool {
     tick.open_price.is_finite()
@@ -152,6 +163,7 @@ pub struct ShortTermElfEngine {
     windows: HashMap<String, SymbolWindow>,
     liq_cascades: HashMap<(String, bool), VecDeque<(i64, f64)>>,
     cooldowns: HashMap<String, i64>,
+    funding_states: HashMap<String, FundingAlertState>,
     last_prune_ms: i64,
     seq: u64,
 }
@@ -194,6 +206,40 @@ impl ShortTermElfEngine {
 
     pub fn cooldowns_len(&self) -> usize {
         self.cooldowns.len()
+    }
+
+    pub fn funding_states_len(&self) -> usize {
+        self.funding_states.len()
+    }
+
+    /// Seed persisted ExtremeFunding baseline so process restarts do not re-emit static funding alerts.
+    pub fn seed_funding_state(
+        &mut self,
+        symbol: &str,
+        funding_pct: f64,
+        emitted_ms: i64,
+        now_ms: i64,
+    ) {
+        let sym = symbol.trim().to_ascii_uppercase();
+        if sym.is_empty() || !funding_pct.is_finite() || emitted_ms <= 0 {
+            return;
+        }
+        if let Some(existing) = self.funding_states.get(&sym) {
+            if existing.last_emitted_ms >= emitted_ms {
+                return;
+            }
+        }
+        let seen_ms = now_ms.max(emitted_ms);
+        self.funding_states.insert(
+            sym.clone(),
+            FundingAlertState {
+                last_funding_pct: funding_pct,
+                last_emitted_ms: emitted_ms,
+                last_seen_ms: seen_ms,
+            },
+        );
+        self.cooldowns
+            .insert(format!("elf:{sym}:funding"), emitted_ms);
     }
 
     pub fn prune_stale(&mut self, now_ms: i64, max_cooldown_ms: i64) {
@@ -253,6 +299,21 @@ impl ShortTermElfEngine {
                 break;
             }
         }
+
+        self.funding_states
+            .retain(|_, st| now_ms.saturating_sub(st.last_seen_ms) <= ELF_WINDOW_IDLE_EVICT_MS);
+        while self.funding_states.len() > MAX_FUNDING_STATES {
+            if let Some(oldest_sym) = self
+                .funding_states
+                .iter()
+                .min_by_key(|(_, st)| st.last_seen_ms)
+                .map(|(k, _)| k.clone())
+            {
+                self.funding_states.remove(&oldest_sym);
+            } else {
+                break;
+            }
+        }
     }
 
     fn maybe_prune(&mut self, now_ms: i64, config: &AnomalyRuleConfig) {
@@ -263,11 +324,13 @@ impl ShortTermElfEngine {
         let over_soft_cap = now_ms != self.last_prune_ms
             && (self.cooldowns.len() > 512
                 || self.liq_cascades.len() > 256
-                || self.windows.len() > MAX_ELF_WINDOWS);
+                || self.windows.len() > MAX_ELF_WINDOWS
+                || self.funding_states.len() > MAX_FUNDING_STATES);
         if need_periodic
             || over_soft_cap
             || self.cooldowns.len() > MAX_ELF_COOLDOWNS
             || self.windows.len() > MAX_ELF_WINDOWS
+            || self.funding_states.len() > MAX_FUNDING_STATES
         {
             let cd_ms = (config.symbol_cooldown_secs.max(5) as i64) * 1_000;
             self.prune_stale(now_ms, cd_ms);
@@ -923,33 +986,68 @@ impl ShortTermElfEngine {
         let cd_ms = (config.symbol_cooldown_secs.max(5) as i64) * 1_000;
         let mut out = Vec::new();
 
-        if funding_pct.is_finite() && funding_pct.abs() >= config.extreme_funding_pct {
-            let key = format!("elf:{sym}:funding");
-            if self.try_claim_cooldown(&key, now_ms, cd_ms) {
-                let interval_h =
-                    crate::coinglass::sanitize_funding_interval_hours(funding_interval_hours);
-                let annualized_pct =
-                    crate::coinglass::compute_annualized_funding_pct(funding_pct, interval_h);
-                let is_neg = funding_pct < 0.0;
-                let note = if is_neg {
-                    "负费率极值 · 空头拥挤谨防轧空"
-                } else {
-                    "正费率极值 · 多头拥挤谨防洗盘"
+        if funding_pct.is_finite() {
+            let threshold = config.extreme_funding_pct.max(0.01);
+            if funding_pct.abs() >= threshold {
+                let key = format!("elf:{sym}:funding");
+                let should_emit = match self.funding_states.get_mut(&sym) {
+                    None => self.try_claim_cooldown(&key, now_ms, cd_ms),
+                    Some(prev) => {
+                        prev.last_seen_ms = now_ms;
+                        let sign_flipped =
+                            (funding_pct < 0.0) != (prev.last_funding_pct < 0.0);
+                        let elapsed = now_ms.saturating_sub(prev.last_emitted_ms);
+                        let delta_abs = (funding_pct - prev.last_funding_pct).abs();
+                        let escalated = delta_abs >= EXTREME_FUNDING_SIGNIFICANT_DELTA_PCT
+                            && funding_pct.abs() > prev.last_funding_pct.abs();
+                        let cycle_refresh = elapsed >= EXTREME_FUNDING_RECHECK_MS;
+                        if sign_flipped {
+                            self.cooldowns.insert(key.clone(), now_ms);
+                            true
+                        } else {
+                            (escalated || cycle_refresh)
+                                && self.try_claim_cooldown(&key, now_ms, cd_ms)
+                        }
+                    }
                 };
-                out.push(self.build_emission(
-                    AnomalyKind::ExtremeFunding,
-                    &sym,
-                    is_neg,
-                    format!("[极端费率] {sym} ({interval_h}h) 资金费率 {:+.4}%", funding_pct),
-                    format!("{note} · 年化 {annualized_pct:+.1}% · 标记价 {mark_price:.4}"),
-                    mark_price,
-                    Some(funding_pct),
-                    None,
-                    config.phone_on_oi_funding,
-                    key,
-                    now_ms,
-                    None,
-                ));
+                if should_emit {
+                    self.funding_states.insert(
+                        sym.clone(),
+                        FundingAlertState {
+                            last_funding_pct: funding_pct,
+                            last_emitted_ms: now_ms,
+                            last_seen_ms: now_ms,
+                        },
+                    );
+                    let interval_h =
+                        crate::coinglass::sanitize_funding_interval_hours(funding_interval_hours);
+                    let annualized_pct =
+                        crate::coinglass::compute_annualized_funding_pct(funding_pct, interval_h);
+                    let is_neg = funding_pct < 0.0;
+                    let note = if is_neg {
+                        "负费率极值 · 空头拥挤谨防轧空"
+                    } else {
+                        "正费率极值 · 多头拥挤谨防洗盘"
+                    };
+                    out.push(self.build_emission(
+                        AnomalyKind::ExtremeFunding,
+                        &sym,
+                        is_neg,
+                        format!("[极端费率] {sym} ({interval_h}h) 资金费率 {:+.4}%", funding_pct),
+                        format!("{note} · 年化 {annualized_pct:+.1}% · 标记价 {mark_price:.4}"),
+                        mark_price,
+                        Some(funding_pct),
+                        None,
+                        config.phone_on_oi_funding,
+                        key,
+                        now_ms,
+                        None,
+                    ));
+                }
+            } else if funding_pct.abs() < threshold * EXTREME_FUNDING_HYSTERESIS_RATIO {
+                self.funding_states.remove(&sym);
+            } else if let Some(prev) = self.funding_states.get_mut(&sym) {
+                prev.last_seen_ms = now_ms;
             }
         }
 
@@ -1649,5 +1747,56 @@ mod tests {
             "detail must display 4h annualized yield -438.0%: {}",
             out[0].item.detail
         );
+    }
+
+    #[test]
+    fn test_extreme_funding_suppresses_static_repeat_and_triggers_on_state_change() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default(); // extreme_funding_pct = 0.10, symbol_cooldown_secs = 300
+
+        // 1) Initial entry emits once
+        let first = engine.ingest_funding_and_oi("NATGASUSDT", 3.415, -0.5000, 4, 0.0, 0.0, 10_000, &cfg);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].item.kind, AnomalyKind::ExtremeFunding);
+
+        // 2) Same or jittered rate after cooldown (350s and 700s later) must NOT re-emit static noise
+        let repeat_same =
+            engine.ingest_funding_and_oi("NATGASUSDT", 3.416, -0.5000, 4, 0.0, 0.0, 360_000, &cfg);
+        assert!(
+            repeat_same.is_empty(),
+            "Static extreme funding must not re-emit every cooldown interval"
+        );
+        let repeat_jitter =
+            engine.ingest_funding_and_oi("NATGASUSDT", 3.417, -0.5040, 4, 0.0, 0.0, 720_000, &cfg);
+        assert!(
+            repeat_jitter.is_empty(),
+            "Minor funding jitter must not re-emit"
+        );
+
+        // 3) Significant escalation (>= 0.05% worse) after cooldown DOES re-emit
+        let escalated =
+            engine.ingest_funding_and_oi("NATGASUSDT", 3.420, -0.5600, 4, 0.0, 0.0, 1_080_000, &cfg);
+        assert_eq!(escalated.len(), 1, "Significant escalation must emit");
+
+        // 4) Shallow dip inside hysteresis band (0.08%..0.10%) and return must NOT re-emit
+        let _ = engine.ingest_funding_and_oi("VANAUSDT", 0.60, -0.1050, 4, 0.0, 0.0, 10_000, &cfg);
+        let _ = engine.ingest_funding_and_oi("VANAUSDT", 0.60, -0.0950, 4, 0.0, 0.0, 360_000, &cfg);
+        let osc_back =
+            engine.ingest_funding_and_oi("VANAUSDT", 0.60, -0.1040, 4, 0.0, 0.0, 720_000, &cfg);
+        assert!(
+            osc_back.is_empty(),
+            "Oscillation within hysteresis band must not re-emit"
+        );
+
+        // 5) Full exit (< 0.08%) followed by re-entry after cooldown DOES re-emit
+        let _ = engine.ingest_funding_and_oi("VANAUSDT", 0.60, -0.0400, 4, 0.0, 0.0, 1_080_000, &cfg);
+        let reenter =
+            engine.ingest_funding_and_oi("VANAUSDT", 0.60, -0.1200, 4, 0.0, 0.0, 1_440_000, &cfg);
+        assert_eq!(reenter.len(), 1, "Re-entry after full exit must emit");
+
+        // 6) Sign flip (+ <-> -) DOES re-emit
+        let flipped =
+            engine.ingest_funding_and_oi("VANAUSDT", 0.61, 0.1300, 4, 0.0, 0.0, 1_500_000, &cfg);
+        assert_eq!(flipped.len(), 1, "Funding sign flip must emit");
     }
 }
