@@ -24,6 +24,9 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
   const fillRectCalls: RecordedRectCall[] = [];
   const roundRectCalls: RecordedRectCall[] = [];
   let currentFillStyle = '#000000';
+  let lastClearTextIdx = 0;
+  let lastClearFillIdx = 0;
+  let lastClearRoundIdx = 0;
 
   const ctx = {
     get fillStyle() {
@@ -36,6 +39,11 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
     lineWidth: 1,
     font: '11px Arial',
     textBaseline: 'alphabetic',
+    clearRect() {
+      lastClearTextIdx = textCalls.length;
+      lastClearFillIdx = fillRectCalls.length;
+      lastClearRoundIdx = roundRectCalls.length;
+    },
     fillRect(x: number, y: number, w: number, h: number) {
       fillRectCalls.push({ x, y, w, h, fillStyle: currentFillStyle });
     },
@@ -61,7 +69,15 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
     },
   };
 
-  return { ctx, textCalls, fillRectCalls, roundRectCalls };
+  return {
+    ctx,
+    textCalls,
+    fillRectCalls,
+    roundRectCalls,
+    getLatestFrameTextCalls: () => textCalls.slice(lastClearTextIdx),
+    getLatestFrameFillRectCalls: () => fillRectCalls.slice(lastClearFillIdx),
+    getLatestFrameRoundRectCalls: () => roundRectCalls.slice(lastClearRoundIdx),
+  };
 }
 
 describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', () => {
@@ -422,6 +438,209 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
       );
       expect(lightPill).toBeDefined();
       expect(recorder.ctx.strokeRect).toHaveBeenCalled();
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  });
+
+  it('hides right-axis grid tick labels that collide with the live price badge (#202)', async () => {
+    const recorder = createRecordingCanvas2dContext();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (recorder.ctx as unknown as CanvasRenderingContext2D) : null,
+      );
+
+    try {
+      const bridge = defaultBridge;
+      const [settings, initialTicks, derivatives, market] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('BTCUSDT', '15m'),
+        bridge.getFuturesMarketSnapshot('BTCUSDT', '15m'),
+      ]);
+      const visible = market.klines.slice(-80);
+      const minRaw = Math.min(...visible.map((b) => b.low));
+      const maxRaw = Math.max(...visible.map((b) => b.high));
+      const midPrice = Number(((minRaw + maxRaw) / 2).toFixed(1));
+      const tickMap = {
+        ...Object.fromEntries(initialTicks.map((t) => [t.symbol, t])),
+        BTCUSDT: {
+          ...initialTicks.find((t) => t.symbol === 'BTCUSDT')!,
+          last_price: midPrice,
+        },
+      };
+
+      render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{}}
+          benchmarkTraderId={null}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          getCachedDerivatives={() => ({ overview: derivatives, updatedAtMs: Date.now() })}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        const badge = recorder.getLatestFrameFillRectCalls().find(
+          (r) =>
+            r.x === 690 &&
+            r.w === 68 &&
+            r.h === 18 &&
+            (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D'),
+        );
+        expect(badge).toBeDefined();
+      });
+
+      const badge = recorder.getLatestFrameFillRectCalls().find(
+        (r) =>
+          r.x === 690 &&
+          r.w === 68 &&
+          r.h === 18 &&
+          (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D'),
+      )!;
+      const axisTicks = recorder.getLatestFrameTextCalls().filter(
+        (c) => c.x === 694 && c.fillStyle === '#707A8A',
+      );
+      // 4 non-colliding grid ticks remain visible, while the colliding middle tick is hidden
+      expect(axisTicks.length).toBe(4);
+      for (const tick of axisTicks) {
+        const tickTop = tick.y - 10;
+        const tickBot = tick.y + 1;
+        const badgeCenterY = badge.y + badge.h / 2;
+        const tickCenterY = tick.y - 4;
+        expect(Math.abs(tickCenterY - badgeCenterY)).toBeGreaterThanOrEqual(14);
+        expect(tickBot < badge.y || tickTop > badge.y + badge.h).toBe(true);
+      }
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  });
+
+  it('hides right-axis grid tick labels that collide with trader entry/liq axis badges (#202)', async () => {
+    const recorder = createRecordingCanvas2dContext();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (recorder.ctx as unknown as CanvasRenderingContext2D) : null,
+      );
+
+    try {
+      const bridge = defaultBridge;
+      const [settings, initialTicks, derivatives, market, baseSnap] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('BTCUSDT', '15m'),
+        bridge.getFuturesMarketSnapshot('BTCUSDT', '15m'),
+        bridge.getTraderSnapshot('5108371059752839168', '30D'),
+      ]);
+      const visible = market.klines.slice(-80);
+      const minRaw = Math.min(...visible.map((b) => b.low));
+      const maxRaw = Math.max(...visible.map((b) => b.high));
+      const span = Math.max(maxRaw - minRaw, maxRaw * 0.002, 1e-6);
+      const minP = minRaw - span * 0.08;
+      const maxP = maxRaw + span * 0.08;
+      // Place trader entry directly on the 1/4 grid tick and live price well away at the 3/4 tick
+      const quarterTickPrice = Number((maxP - ((maxP - minP) / 4) * 1).toFixed(1));
+      const threeQuarterPrice = Number((maxP - ((maxP - minP) / 4) * 3).toFixed(1));
+      const tickMap = {
+        ...Object.fromEntries(initialTicks.map((t) => [t.symbol, t])),
+        BTCUSDT: {
+          ...initialTicks.find((t) => t.symbol === 'BTCUSDT')!,
+          last_price: threeQuarterPrice,
+        },
+      };
+      const snap = {
+        ...baseSnap,
+        portfolio_id: 'axis-collision-202',
+        nickname: '鎏渊',
+        positions: [
+          {
+            symbol: 'BTCUSDT',
+            side: 'Long' as const,
+            qty: 0.5,
+            entry_price: quarterTickPrice,
+            mark_price: threeQuarterPrice,
+            unrealized_pnl: 0,
+            roe_pct: 0,
+            leverage: 2,
+            leverage_inferred: true,
+            is_hidden_penetrated: false,
+          },
+        ],
+      };
+
+      render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{ 'axis-collision-202': snap }}
+          benchmarkTraderId="axis-collision-202"
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          getCachedDerivatives={() => ({ overview: derivatives, updatedAtMs: Date.now() })}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        const traderTag = [
+          ...recorder.getLatestFrameRoundRectCalls(),
+          ...recorder.getLatestFrameFillRectCalls(),
+        ].find((r) => r.x === 690 && r.w === 68 && r.h === 15);
+        const liveBadge = recorder.getLatestFrameFillRectCalls().find(
+          (r) =>
+            r.x === 690 &&
+            r.w === 68 &&
+            r.h === 18 &&
+            (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D'),
+        );
+        expect(traderTag).toBeDefined();
+        expect(liveBadge).toBeDefined();
+      });
+
+      const rightAxisBadges = [
+        ...recorder.getLatestFrameRoundRectCalls(),
+        ...recorder.getLatestFrameFillRectCalls(),
+      ].filter((r) => r.x === 690 && r.w === 68 && (r.h === 18 || r.h === 15));
+      const axisTicks = recorder.getLatestFrameTextCalls().filter(
+        (c) => c.x === 694 && c.fillStyle === '#707A8A',
+      );
+      // Both the 1/4 tick (trader entry badge) and 3/4 tick (live price badge) must be hidden
+      expect(axisTicks.length).toBeLessThanOrEqual(3);
+      expect(axisTicks.length).toBeGreaterThanOrEqual(2);
+      for (const tick of axisTicks) {
+        const tickTop = tick.y - 10;
+        const tickBot = tick.y + 1;
+        for (const badge of rightAxisBadges) {
+          expect(tickBot < badge.y || tickTop > badge.y + badge.h).toBe(true);
+        }
+      }
     } finally {
       getContextSpy.mockRestore();
     }
