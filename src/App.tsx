@@ -454,7 +454,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       bridge.getEndpointHealth(),
       bridge.listWatchedTraders(),
       bridge.getCachedTraderSnapshots(),
-      bridge.listElfAnomalies(60),
+      bridge.listElfAnomalies(120),
       bridge.listPriceAlertRules(),
       bridge.getAnomalyRuleConfig(),
       bridge.listWatchedSquareCreators(),

@@ -208,4 +208,45 @@ describe('elfFeed helpers', () => {
       ),
     ).toBe(true);
   });
+
+  it('deduplicates repeated ExtremeFunding cards per symbol keeping only the newest while preserving distinct symbols and live events', () => {
+    const natOld = mkElf({
+      id: 'nat-1',
+      kind: 'ExtremeFunding',
+      symbol: 'NATGASUSDT',
+      is_bullish: true,
+      headline: '[极端费率] NATGASUSDT (4h) 资金费率 -0.5000%',
+      delta_pct: -0.5,
+      timestamp_ms: 1_000,
+    });
+    const natNew = mkElf({
+      id: 'nat-2',
+      kind: 'ExtremeFunding',
+      symbol: 'NATGASUSDT',
+      is_bullish: true,
+      headline: '[极端费率] NATGASUSDT (4h) 资金费率 -0.5000%',
+      delta_pct: -0.5,
+      timestamp_ms: 3_000,
+    });
+    const crml = mkElf({
+      id: 'crml-1',
+      kind: 'ExtremeFunding',
+      symbol: 'CRMLUSDT',
+      is_bullish: false,
+      headline: '[极端费率] CRMLUSDT (8h) 资金费率 +0.1147%',
+      delta_pct: 0.1147,
+      timestamp_ms: 2_500,
+    });
+    const solBreak = mkElf({
+      id: 'sol-1',
+      kind: 'IntegerBreakout',
+      symbol: 'SOLUSDT',
+      is_bullish: false,
+      headline: '[短线精灵] SOLUSDT 向下失守整数关口 60',
+      timestamp_ms: 2_000,
+    });
+
+    const merged = mergeElfAnomalies([natOld, solBreak], [natNew, crml], 120);
+    expect(merged.map((x) => x.id)).toEqual(['nat-2', 'crml-1', 'sol-1']);
+  });
 });

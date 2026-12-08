@@ -55,6 +55,29 @@ impl AnomalyRuntimeCoordinator {
         }
     }
 
+    /// Hydrate recent ExtremeFunding state from SQLite once on worker startup so restarts
+    /// do not immediately re-push identical extreme funding alerts.
+    pub fn seed_from_storage(&mut self, storage: &Storage, now_ms: i64) {
+        let Ok(items) = storage.list_elf_anomalies(200) else {
+            return;
+        };
+        for item in items {
+            if item.kind != AnomalyKind::ExtremeFunding {
+                continue;
+            }
+            if item.timestamp_ms <= 0
+                || item.timestamp_ms > now_ms
+                || now_ms.saturating_sub(item.timestamp_ms) >= bcm_anomaly::EXTREME_FUNDING_RECHECK_MS
+            {
+                continue;
+            }
+            if let Some(funding_pct) = item.delta_pct {
+                self.engine
+                    .seed_funding_state(&item.symbol, funding_pct, item.timestamp_ms, now_ms);
+            }
+        }
+    }
+
     pub fn process_ticks(
         &mut self,
         storage: &Storage,
@@ -386,6 +409,11 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
     // Sub-millisecond non-blocking stream coordinator task
     tauri::async_runtime::spawn(async move {
         let mut coord = AnomalyRuntimeCoordinator::new();
+        let startup_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        coord.seed_from_storage(&state.storage, startup_ms);
 
         loop {
             tokio::select! {
@@ -810,6 +838,41 @@ mod tests {
         assert!(
             repeat.iter().all(|e| e.item.kind != AnomalyKind::PriceTargetHit),
             "Triggered one-shot rule must stay disabled in cache without re-reading SQLite"
+        );
+    }
+
+    #[test]
+    fn test_anomaly_coordinator_seeds_funding_state_from_storage_across_restarts() {
+        let storage = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("storage");
+        let mut first_coord = AnomalyRuntimeCoordinator::new();
+
+        let emitted = first_coord.process_funding_and_oi(
+            &storage,
+            "NATGASUSDT",
+            3.415,
+            -0.5000,
+            4,
+            0.0,
+            0.0,
+            1_000_000,
+        );
+        assert_eq!(emitted.len(), 1);
+
+        let mut restarted_coord = AnomalyRuntimeCoordinator::new();
+        restarted_coord.seed_from_storage(&storage, 1_045_000);
+        let duplicate = restarted_coord.process_funding_and_oi(
+            &storage,
+            "NATGASUSDT",
+            3.415,
+            -0.5000,
+            4,
+            0.0,
+            0.0,
+            1_045_000,
+        );
+        assert!(
+            duplicate.is_empty(),
+            "Restarted coordinator seeded from storage must not re-emit identical ExtremeFunding"
         );
     }
 }
