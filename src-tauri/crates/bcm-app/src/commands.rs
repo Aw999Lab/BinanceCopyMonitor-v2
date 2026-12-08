@@ -21,6 +21,10 @@ use bcm_storage::{
     platform_cipher_for_db, platform_cipher_in_memory, secret_storage_backend_name, Storage,
     StoredAlertRecord, WatchedSquareCreatorRecord, WatchedTraderRecord,
 };
+use bcm_strategy::{
+    run_backtest, BacktestReport, ExecutionMode, PaperPortfolio, RiskGuard, StrategyConfig,
+    StrategyPreset, TestnetExecutor,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -46,6 +50,9 @@ const ALLOWED_SECRET_KEYS: &[&str] = &[
     "coinglass_api_key",
     "binance_readonly_api_key",
     "binance_readonly_api_secret",
+    "binance_testnet_api_key",
+    "binance_testnet_api_secret",
+    "ai_filter_api_key",
 ];
 
 #[derive(Debug, Default)]
@@ -77,6 +84,12 @@ pub struct SecretStatus {
     pub has_binance_readonly_api_key: bool,
     #[serde(default)]
     pub has_binance_readonly_api_secret: bool,
+    #[serde(default)]
+    pub has_binance_testnet_api_key: bool,
+    #[serde(default)]
+    pub has_binance_testnet_api_secret: bool,
+    #[serde(default)]
+    pub has_ai_filter_api_key: bool,
     pub feishu_webhook_masked: String,
     pub pushplus_token_masked: String,
     pub wxpusher_app_token_masked: String,
@@ -89,7 +102,31 @@ pub struct SecretStatus {
     #[serde(default)]
     pub binance_readonly_api_secret_masked: String,
     #[serde(default)]
+    pub binance_testnet_api_key_masked: String,
+    #[serde(default)]
+    pub binance_testnet_api_secret_masked: String,
+    #[serde(default)]
+    pub ai_filter_api_key_masked: String,
+    #[serde(default)]
     pub secret_storage_backend: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StrategyLogEntry {
+    #[ts(type = "number")]
+    pub timestamp_ms: i64,
+    pub level: String,
+    pub symbol: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StrategyDashboardState {
+    pub config: StrategyConfig,
+    pub portfolio: PaperPortfolio,
+    pub logs: Vec<StrategyLogEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -166,6 +203,9 @@ pub struct AppCoreState {
     pub shutdown: CancellationToken,
     pub sandbox: AtomicBool,
     pub runtime_profile: Mutex<Option<String>>,
+    pub strategy_config: RwLock<StrategyConfig>,
+    pub paper_portfolio: RwLock<PaperPortfolio>,
+    pub strategy_logs: RwLock<VecDeque<StrategyLogEntry>>,
 }
 
 impl AppCoreState {
@@ -211,6 +251,26 @@ impl AppCoreState {
         let (ticker_tx, _) = broadcast::channel(32);
         let (anomaly_ws_tx, anomaly_ws_rx) = mpsc::channel(256);
 
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let (hydrated_cfg, hydrated_portfolio) = match storage.load_strategy_state() {
+            Ok(Some((cfg_raw, port_raw))) => {
+                let c = serde_json::from_str::<StrategyConfig>(&cfg_raw)
+                    .map(RiskGuard::sanitize_config)
+                    .unwrap_or_default();
+                let p = serde_json::from_str::<PaperPortfolio>(&port_raw)
+                    .unwrap_or_else(|_| PaperPortfolio::new(c.risk.initial_capital_usdt, now_ms));
+                (c, p)
+            }
+            _ => {
+                let c = StrategyConfig::default();
+                let p = PaperPortfolio::new(c.risk.initial_capital_usdt, now_ms);
+                (c, p)
+            }
+        };
+
         Ok(Self {
             storage,
             endpoint_pool: RwLock::new(Arc::new(pool)),
@@ -235,6 +295,9 @@ impl AppCoreState {
             shutdown: CancellationToken::new(),
             sandbox: AtomicBool::new(false),
             runtime_profile: Mutex::new(None),
+            strategy_config: RwLock::new(hydrated_cfg),
+            paper_portfolio: RwLock::new(hydrated_portfolio),
+            strategy_logs: RwLock::new(VecDeque::new()),
         })
     }
 
@@ -720,6 +783,22 @@ impl AppCoreState {
             .map_err(|e| e.to_string())?;
         let (has_binance_readonly_api_secret, binance_readonly_api_secret_masked) =
             mask_opt(&bn_sec_raw);
+        let tn_key_raw = self
+            .storage
+            .get_secret("binance_testnet_api_key")
+            .map_err(|e| e.to_string())?;
+        let (has_binance_testnet_api_key, binance_testnet_api_key_masked) = mask_opt(&tn_key_raw);
+        let tn_sec_raw = self
+            .storage
+            .get_secret("binance_testnet_api_secret")
+            .map_err(|e| e.to_string())?;
+        let (has_binance_testnet_api_secret, binance_testnet_api_secret_masked) =
+            mask_opt(&tn_sec_raw);
+        let ai_key_raw = self
+            .storage
+            .get_secret("ai_filter_api_key")
+            .map_err(|e| e.to_string())?;
+        let (has_ai_filter_api_key, ai_filter_api_key_masked) = mask_opt(&ai_key_raw);
 
         Ok(SecretStatus {
             has_feishu_webhook,
@@ -730,6 +809,9 @@ impl AppCoreState {
             has_coinglass_api_key,
             has_binance_readonly_api_key,
             has_binance_readonly_api_secret,
+            has_binance_testnet_api_key,
+            has_binance_testnet_api_secret,
+            has_ai_filter_api_key,
             feishu_webhook_masked,
             pushplus_token_masked,
             wxpusher_app_token_masked,
@@ -738,6 +820,9 @@ impl AppCoreState {
             coinglass_api_key_masked,
             binance_readonly_api_key_masked,
             binance_readonly_api_secret_masked,
+            binance_testnet_api_key_masked,
+            binance_testnet_api_secret_masked,
+            ai_filter_api_key_masked,
             secret_storage_backend: secret_storage_backend_name().to_string(),
         })
     }
@@ -1680,6 +1765,257 @@ pub async fn install_app_update(
     }
 }
 
+impl AppCoreState {
+    pub async fn append_strategy_log(&self, level: &str, symbol: &str, message: String) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut logs = self.strategy_logs.write().await;
+        logs.push_front(StrategyLogEntry {
+            timestamp_ms: now_ms,
+            level: level.to_string(),
+            symbol: symbol.to_string(),
+            message,
+        });
+        while logs.len() > 80 {
+            logs.pop_back();
+        }
+    }
+
+    pub async fn persist_strategy_state(&self) -> Result<(), String> {
+        let cfg = self.strategy_config.read().await.clone();
+        let port = self.paper_portfolio.read().await.clone();
+        let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+        let port_json = serde_json::to_string(&port).map_err(|e| e.to_string())?;
+        self.storage
+            .save_strategy_state(&cfg_json, &port_json)
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn get_strategy_dashboard_state(&self) -> StrategyDashboardState {
+        StrategyDashboardState {
+            config: self.strategy_config.read().await.clone(),
+            portfolio: self.paper_portfolio.read().await.clone(),
+            logs: self.strategy_logs.read().await.iter().cloned().collect(),
+        }
+    }
+
+    pub async fn save_strategy_config_sync(
+        &self,
+        config: StrategyConfig,
+    ) -> Result<StrategyDashboardState, String> {
+        let clean = RiskGuard::sanitize_config(config);
+        if clean.auto_enabled && self.paper_portfolio.read().await.kill_switch_triggered {
+            return Err("Kill Switch 已激活，请先点击「重置模拟盘 / 解除熔断」后再启动".into());
+        }
+        {
+            let mut guard = self.strategy_config.write().await;
+            *guard = clean.clone();
+        }
+        self.append_strategy_log(
+            "INFO",
+            "SYSTEM",
+            format!(
+                "已更新自动策略配置: 模式={:?}, 预设={}, 托管={}",
+                clean.mode,
+                clean.preset.label_zh(),
+                if clean.auto_enabled { "开启" } else { "关闭" }
+            ),
+        )
+        .await;
+        self.persist_strategy_state().await?;
+        Ok(self.get_strategy_dashboard_state().await)
+    }
+
+    pub async fn reset_paper_portfolio_sync(
+        &self,
+        initial_capital_usdt: f64,
+    ) -> Result<StrategyDashboardState, String> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        {
+            let mut cfg = self.strategy_config.write().await;
+            cfg.risk.initial_capital_usdt = initial_capital_usdt.max(10.0);
+            *cfg = RiskGuard::sanitize_config(cfg.clone());
+        }
+        let cap = self.strategy_config.read().await.risk.initial_capital_usdt;
+        {
+            let mut paper = self.paper_portfolio.write().await;
+            *paper = PaperPortfolio::new(cap, now_ms);
+        }
+        self.append_strategy_log(
+            "INFO",
+            "SYSTEM",
+            format!("已重置模拟盘账户至 {cap:.2} USDT 并解除 Kill Switch 熔断"),
+        )
+        .await;
+        self.persist_strategy_state().await?;
+        Ok(self.get_strategy_dashboard_state().await)
+    }
+
+    pub async fn trigger_strategy_kill_switch_sync(&self) -> Result<StrategyDashboardState, String> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let cfg = {
+            let mut guard = self.strategy_config.write().await;
+            guard.auto_enabled = false;
+            guard.clone()
+        };
+        let closed_paper = {
+            let mut paper = self.paper_portfolio.write().await;
+            paper.emergency_close_all("用户触发紧急一键全平 (Kill Switch)", now_ms)
+        };
+        self.append_strategy_log(
+            "WARN",
+            "SYSTEM",
+            format!("触发紧急 Kill Switch：已停止自动托管并平掉 {closed_paper} 个模拟持仓"),
+        )
+        .await;
+
+        if cfg.mode == ExecutionMode::BinanceTestnet && !self.is_sandbox() {
+            let k = self
+                .storage
+                .get_secret("binance_testnet_api_key")
+                .map_err(|e| e.to_string())?;
+            let s = self
+                .storage
+                .get_secret("binance_testnet_api_secret")
+                .map_err(|e| e.to_string())?;
+            if let (Some(key), Some(sec)) = (k, s) {
+                let exec = TestnetExecutor::new(None)?;
+                match exec.emergency_close_all(&key, &sec, &cfg.symbols).await {
+                    Ok(actions) => {
+                        for act in actions {
+                            self.append_strategy_log("WARN", "TESTNET", act).await;
+                        }
+                    }
+                    Err(err) => {
+                        self.append_strategy_log(
+                            "ERROR",
+                            "TESTNET",
+                            format!("Testnet Kill Switch 清仓报错: {err}"),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        self.persist_strategy_state().await?;
+        Ok(self.get_strategy_dashboard_state().await)
+    }
+}
+
+#[tauri::command]
+pub async fn get_strategy_state(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<StrategyDashboardState, String> {
+    Ok(state.get_strategy_dashboard_state().await)
+}
+
+#[tauri::command]
+pub async fn save_strategy_config(
+    config: StrategyConfig,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<StrategyDashboardState, String> {
+    state.save_strategy_config_sync(config).await
+}
+
+#[tauri::command]
+pub async fn run_strategy_backtest(
+    symbol: String,
+    interval: String,
+    preset: StrategyPreset,
+    limit: Option<usize>,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<BacktestReport, String> {
+    let sym = validate_futures_symbol(&symbol).map_err(|e| e.to_string())?;
+    let int = normalize_kline_interval(&interval).map_err(|e| e.to_string())?;
+    let lim = limit.unwrap_or(240).clamp(80, 500);
+    let client = state.futures_client().await;
+    let bars = client
+        .fetch_klines(&sym, int, lim)
+        .await
+        .map_err(|e| format!("拉取 {sym} {int} 历史K线失败: {e}"))?;
+    let risk = state.strategy_config.read().await.risk.clone();
+    Ok(run_backtest(&sym, int, preset, &bars, &risk))
+}
+
+#[tauri::command]
+pub async fn compare_strategy_presets(
+    symbol: String,
+    interval: String,
+    limit: Option<usize>,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<BacktestReport>, String> {
+    let sym = validate_futures_symbol(&symbol).map_err(|e| e.to_string())?;
+    let int = normalize_kline_interval(&interval).map_err(|e| e.to_string())?;
+    let lim = limit.unwrap_or(240).clamp(80, 500);
+    let client = state.futures_client().await;
+    let bars = client
+        .fetch_klines(&sym, int, lim)
+        .await
+        .map_err(|e| format!("拉取 {sym} {int} 历史K线失败: {e}"))?;
+    let risk = state.strategy_config.read().await.risk.clone();
+    let reports = StrategyPreset::all()
+        .iter()
+        .map(|&preset| run_backtest(&sym, int, preset, &bars, &risk))
+        .collect();
+    Ok(reports)
+}
+
+#[tauri::command]
+pub async fn reset_paper_portfolio(
+    initial_capital_usdt: f64,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<StrategyDashboardState, String> {
+    state.reset_paper_portfolio_sync(initial_capital_usdt).await
+}
+
+#[tauri::command]
+pub async fn trigger_strategy_kill_switch(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<StrategyDashboardState, String> {
+    state.trigger_strategy_kill_switch_sync().await
+}
+
+#[tauri::command]
+pub async fn test_testnet_connection(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<TestChannelResult, String> {
+    if state.is_sandbox() {
+        return Ok(TestChannelResult {
+            ok: false,
+            message: "试用分身已屏蔽 Testnet 外发请求".into(),
+        });
+    }
+    let key = state
+        .storage
+        .get_secret("binance_testnet_api_key")
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let sec = state
+        .storage
+        .get_secret("binance_testnet_api_secret")
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let exec = TestnetExecutor::new(None)?;
+    match exec.fetch_usdt_balance(&key, &sec).await {
+        Ok(bal) => Ok(TestChannelResult {
+            ok: true,
+            message: format!("Binance Futures Testnet 连通正常，可用测试保证金 {bal:.2} USDT"),
+        }),
+        Err(err) => Ok(TestChannelResult {
+            ok: false,
+            message: format!("Testnet 连通失败: {err}"),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2183,5 +2519,53 @@ mod tests {
         // Still within 15s of last popup -> routine event throttled; >= 15s later fires again
         assert!(!state.should_wake_popup(&trader_ev, 120_000));
         assert!(state.should_wake_popup(&trader_ev, 126_000));
+    }
+
+    #[tokio::test]
+    async fn test_strategy_config_sanitize_kill_switch_and_reset() {
+        let state = AppCoreState::new_in_memory().expect("state");
+        let dirty = StrategyConfig {
+            auto_enabled: true,
+            preset: StrategyPreset::RegimeAdaptive,
+            symbols: vec![" btc usdt ".into(), "MUUSDT".into()],
+            interval: "1h".into(),
+            risk: bcm_strategy::StrategyRiskConfig {
+                risk_per_trade_pct: 50.0,
+                max_leverage: 100,
+                daily_max_drawdown_pct: 80.0,
+                max_open_positions: 20,
+                initial_capital_usdt: 2_000.0,
+            },
+            ..Default::default()
+        };
+        let saved = state
+            .save_strategy_config_sync(dirty)
+            .await
+            .expect("save strategy config");
+        assert!(saved.config.auto_enabled);
+        assert_eq!(saved.config.risk.max_leverage, 20);
+        assert!((saved.config.risk.risk_per_trade_pct - 5.0).abs() < 1e-6);
+
+        // Trigger Kill Switch disables automation and blocks restart until reset
+        let killed = state
+            .trigger_strategy_kill_switch_sync()
+            .await
+            .expect("kill switch");
+        assert!(!killed.config.auto_enabled);
+        assert!(killed.portfolio.kill_switch_triggered);
+        assert!(state
+            .save_strategy_config_sync(StrategyConfig {
+                auto_enabled: true,
+                ..Default::default()
+            })
+            .await
+            .is_err());
+
+        let reset = state
+            .reset_paper_portfolio_sync(3_000.0)
+            .await
+            .expect("reset");
+        assert!(!reset.portfolio.kill_switch_triggered);
+        assert!((reset.portfolio.equity_usdt - 3_000.0).abs() < 1e-6);
     }
 }

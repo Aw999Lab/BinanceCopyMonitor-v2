@@ -1,0 +1,334 @@
+use bcm_core::{
+    estimate_position_liquidation_price, quantize_to_step, PositionSideLabel, SymbolTradeSpec,
+    TraderPosition,
+};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub enum StrategyPreset {
+    RegimeAdaptive,
+    TrendBreakout,
+    MeanReversion,
+    CompoundRollingExp,
+}
+
+impl StrategyPreset {
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::RegimeAdaptive => "AI 市场状态自适应 (推荐)",
+            Self::TrendBreakout => "趋势突破跟踪 (低回撤)",
+            Self::MeanReversion => "均值回归反打 (高胜率)",
+            Self::CompoundRollingExp => "小资金浮盈滚仓实验 (高风险)",
+        }
+    }
+
+    pub fn is_high_risk(&self) -> bool {
+        matches!(self, Self::CompoundRollingExp)
+    }
+
+    pub fn all() -> [StrategyPreset; 4] {
+        [
+            StrategyPreset::RegimeAdaptive,
+            StrategyPreset::TrendBreakout,
+            StrategyPreset::MeanReversion,
+            StrategyPreset::CompoundRollingExp,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub enum ExecutionMode {
+    Paper,
+    BinanceTestnet,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StrategyRiskConfig {
+    pub risk_per_trade_pct: f64,
+    pub max_leverage: u32,
+    pub daily_max_drawdown_pct: f64,
+    pub max_open_positions: u32,
+    pub initial_capital_usdt: f64,
+}
+
+impl Default for StrategyRiskConfig {
+    fn default() -> Self {
+        Self {
+            risk_per_trade_pct: 1.0,
+            max_leverage: 5,
+            daily_max_drawdown_pct: 3.0,
+            max_open_positions: 2,
+            initial_capital_usdt: 1_000.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AiFilterConfig {
+    pub enabled: bool,
+    pub endpoint_url: String,
+    pub model: String,
+    #[ts(type = "number")]
+    pub timeout_secs: u64,
+}
+
+impl Default for AiFilterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint_url: "https://api.openai.com/v1/chat/completions".into(),
+            model: "gpt-4o-mini".into(),
+            timeout_secs: 6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StrategyConfig {
+    pub auto_enabled: bool,
+    pub mode: ExecutionMode,
+    pub preset: StrategyPreset,
+    pub symbols: Vec<String>,
+    pub interval: String,
+    pub risk: StrategyRiskConfig,
+    pub ai_filter: AiFilterConfig,
+}
+
+impl Default for StrategyConfig {
+    fn default() -> Self {
+        Self {
+            auto_enabled: false,
+            mode: ExecutionMode::Paper,
+            preset: StrategyPreset::RegimeAdaptive,
+            symbols: vec![
+                "BTCUSDT".into(),
+                "ETHUSDT".into(),
+                "MUUSDT".into(),
+                "SNDKUSDT".into(),
+                "CLUSDT".into(),
+            ],
+            interval: "15m".into(),
+            risk: StrategyRiskConfig::default(),
+            ai_filter: AiFilterConfig::default(),
+        }
+    }
+}
+
+/// Inputs for risk-budgeted order sizing.
+pub struct OrderSizingInput<'a> {
+    pub equity_usdt: f64,
+    pub available_margin_usdt: f64,
+    pub entry_price: f64,
+    pub stop_price: f64,
+    pub side: PositionSideLabel,
+    pub risk: &'a StrategyRiskConfig,
+    pub spec: &'a SymbolTradeSpec,
+    pub risk_multiplier: f64,
+}
+
+/// Hard-enforces risk boundaries so no strategy preset or AI verdict can bypass account limits.
+pub struct RiskGuard;
+
+impl RiskGuard {
+    pub fn sanitize_config(mut cfg: StrategyConfig) -> StrategyConfig {
+        cfg.risk.risk_per_trade_pct = if cfg.risk.risk_per_trade_pct.is_finite() {
+            cfg.risk.risk_per_trade_pct.clamp(0.25, 5.0)
+        } else {
+            1.0
+        };
+        cfg.risk.max_leverage = cfg.risk.max_leverage.clamp(1, 20);
+        cfg.risk.daily_max_drawdown_pct = if cfg.risk.daily_max_drawdown_pct.is_finite() {
+            cfg.risk.daily_max_drawdown_pct.clamp(1.0, 25.0)
+        } else {
+            3.0
+        };
+        cfg.risk.max_open_positions = cfg.risk.max_open_positions.clamp(1, 5);
+        cfg.risk.initial_capital_usdt = if cfg.risk.initial_capital_usdt.is_finite() {
+            cfg.risk.initial_capital_usdt.max(10.0)
+        } else {
+            1_000.0
+        };
+
+        let mut cleaned_syms: Vec<String> = cfg
+            .symbols
+            .into_iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty() && s.len() <= 24 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+            .collect();
+        cleaned_syms.dedup();
+        if cleaned_syms.is_empty() {
+            cleaned_syms.push("BTCUSDT".into());
+        }
+        cfg.symbols = cleaned_syms.into_iter().take(10).collect();
+
+        cfg.interval = match cfg.interval.trim() {
+            "5m" | "15m" | "1h" | "4h" => cfg.interval.trim().to_string(),
+            _ => "15m".to_string(),
+        };
+        cfg.ai_filter.timeout_secs = cfg.ai_filter.timeout_secs.clamp(2, 15);
+        if cfg.ai_filter.endpoint_url.trim().is_empty() {
+            cfg.ai_filter.endpoint_url = AiFilterConfig::default().endpoint_url;
+        }
+        if cfg.ai_filter.model.trim().is_empty() {
+            cfg.ai_filter.model = AiFilterConfig::default().model;
+        }
+        cfg
+    }
+
+    pub fn check_daily_breaker(
+        equity_usdt: f64,
+        daily_anchor_equity_usdt: f64,
+        risk: &StrategyRiskConfig,
+    ) -> Option<String> {
+        if daily_anchor_equity_usdt <= 0.0 || !equity_usdt.is_finite() {
+            return None;
+        }
+        let dd_pct = ((daily_anchor_equity_usdt - equity_usdt) / daily_anchor_equity_usdt) * 100.0;
+        if dd_pct >= risk.daily_max_drawdown_pct {
+            Some(format!(
+                "触发日内最大回撤熔断 (-{dd_pct:.2}% >= 阈值 -{:.2}%)",
+                risk.daily_max_drawdown_pct
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub fn validate_stop_loss(
+        side: PositionSideLabel,
+        entry_price: f64,
+        stop_price: f64,
+    ) -> Result<(), String> {
+        if !entry_price.is_finite() || entry_price <= 0.0 || !stop_price.is_finite() || stop_price <= 0.0 {
+            return Err("开仓必须附带有效入场价与止损价".into());
+        }
+        match side {
+            PositionSideLabel::Long if stop_price >= entry_price => {
+                Err("做多止损价必须严格低于入场价".into())
+            }
+            PositionSideLabel::Short if stop_price <= entry_price => {
+                Err("做空止损价必须严格高于入场价".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn compute_order_qty(input: &OrderSizingInput<'_>) -> Result<(f64, f64), String> {
+        Self::validate_stop_loss(input.side, input.entry_price, input.stop_price)?;
+        if !input.equity_usdt.is_finite()
+            || input.equity_usdt <= 0.0
+            || !input.available_margin_usdt.is_finite()
+        {
+            return Err("账户可用保证金不足".into());
+        }
+        let stop_dist_pct =
+            ((input.entry_price - input.stop_price).abs() / input.entry_price).max(0.002);
+        let mult = input.risk_multiplier.clamp(0.1, 1.0);
+        let max_loss_usdt = input.equity_usdt * (input.risk.risk_per_trade_pct / 100.0) * mult;
+        let risk_notional = max_loss_usdt / stop_dist_pct;
+        let leverage_cap_notional =
+            input.available_margin_usdt.max(0.0) * (input.risk.max_leverage as f64) * 0.92;
+        let target_notional = risk_notional.min(leverage_cap_notional);
+        if target_notional < input.spec.min_notional {
+            return Err(format!(
+                "计算仓位名义价值 ({target_notional:.2}U) 低于 {} 最小门槛 ({:.2}U)",
+                input.spec.symbol, input.spec.min_notional
+            ));
+        }
+        let qty = quantize_to_step(
+            target_notional / input.entry_price,
+            input.spec.step_size,
+            input.spec.quantity_precision,
+        );
+        let actual_notional = qty * input.entry_price;
+        if qty < input.spec.min_qty || actual_notional < input.spec.min_notional {
+            return Err(format!(
+                "取整后下单量 ({qty}) 低于 {} 最小限制",
+                input.spec.symbol
+            ));
+        }
+        let margin_used = actual_notional / (input.risk.max_leverage as f64);
+        Ok((qty, margin_used))
+    }
+
+    pub fn estimate_liq_price(
+        symbol: &str,
+        side: PositionSideLabel,
+        qty: f64,
+        entry_price: f64,
+        leverage: u32,
+    ) -> Option<f64> {
+        let pos = TraderPosition {
+            symbol: symbol.into(),
+            side,
+            qty,
+            entry_price,
+            mark_price: entry_price,
+            unrealized_pnl: 0.0,
+            roe_pct: 0.0,
+            leverage: Some(leverage),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        };
+        estimate_position_liquidation_price(&pos, Some(leverage as f64))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcm_core::default_symbol_trade_spec;
+
+    #[test]
+    fn test_risk_guard_clamps_bounds_and_rejects_missing_stop_loss() {
+        let dirty = StrategyConfig {
+            symbols: vec![" btc usdt ".into(), "bad!".into(), "ETHUSDT".into()],
+            interval: "99m".into(),
+            risk: StrategyRiskConfig {
+                risk_per_trade_pct: 99.0,
+                max_leverage: 125,
+                daily_max_drawdown_pct: 90.0,
+                max_open_positions: 99,
+                initial_capital_usdt: 1.0,
+            },
+            ..Default::default()
+        };
+        let clean = RiskGuard::sanitize_config(dirty);
+        assert!((clean.risk.risk_per_trade_pct - 5.0).abs() < 1e-6);
+        assert_eq!(clean.risk.max_leverage, 20);
+        assert!((clean.risk.daily_max_drawdown_pct - 25.0).abs() < 1e-6);
+        assert_eq!(clean.risk.max_open_positions, 5);
+        assert!((clean.risk.initial_capital_usdt - 10.0).abs() < 1e-6);
+        assert_eq!(clean.symbols, vec!["ETHUSDT".to_string()]);
+        assert_eq!(clean.interval, "15m");
+
+        // Wrong stop direction is hard rejected
+        assert!(RiskGuard::validate_stop_loss(PositionSideLabel::Long, 100.0, 101.0).is_err());
+        assert!(RiskGuard::validate_stop_loss(PositionSideLabel::Short, 100.0, 99.0).is_err());
+
+        // Risk-based sizing stays within max loss and leverage margin
+        let spec = default_symbol_trade_spec("ETHUSDT");
+        let risk_cfg = StrategyRiskConfig::default();
+        let (qty, margin) = RiskGuard::compute_order_qty(&OrderSizingInput {
+            equity_usdt: 1_000.0,
+            available_margin_usdt: 1_000.0,
+            entry_price: 2_000.0,
+            stop_price: 1_960.0,
+            side: PositionSideLabel::Long,
+            risk: &risk_cfg,
+            spec: &spec,
+            risk_multiplier: 1.0,
+        })
+        .expect("qty");
+        // 1% of 1000 = 10U risk, 2% SL -> 500U notional -> 0.25 ETH, 5x -> 100U margin
+        assert!((qty - 0.25).abs() < 1e-6);
+        assert!((margin - 100.0).abs() < 1e-3);
+        assert!(RiskGuard::check_daily_breaker(965.0, 1_000.0, &StrategyRiskConfig::default()).is_some());
+    }
+}

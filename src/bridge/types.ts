@@ -15,7 +15,20 @@ import type { AppUpdateProgress } from '../../src-tauri/crates/bcm-app/bindings/
 import type { FuturesKlineUpdate } from '../../src-tauri/crates/bcm-app/bindings/FuturesKlineUpdate';
 import type { RuntimeProfileInfo } from '../../src-tauri/crates/bcm-app/bindings/RuntimeProfileInfo';
 import type { SecretStatus } from '../../src-tauri/crates/bcm-app/bindings/SecretStatus';
+import type { StrategyDashboardState } from '../../src-tauri/crates/bcm-app/bindings/StrategyDashboardState';
+import type { StrategyLogEntry } from '../../src-tauri/crates/bcm-app/bindings/StrategyLogEntry';
 import type { TestChannelResult } from '../../src-tauri/crates/bcm-app/bindings/TestChannelResult';
+import type { AiFilterConfig } from '../../src-tauri/crates/bcm-strategy/bindings/AiFilterConfig';
+import type { AutoPosition } from '../../src-tauri/crates/bcm-strategy/bindings/AutoPosition';
+import type { BacktestReport } from '../../src-tauri/crates/bcm-strategy/bindings/BacktestReport';
+import type { EquityPoint } from '../../src-tauri/crates/bcm-strategy/bindings/EquityPoint';
+import type { ExecutionMode } from '../../src-tauri/crates/bcm-strategy/bindings/ExecutionMode';
+import type { MarketRegime } from '../../src-tauri/crates/bcm-strategy/bindings/MarketRegime';
+import type { PaperPortfolio } from '../../src-tauri/crates/bcm-strategy/bindings/PaperPortfolio';
+import type { SimulatedTrade } from '../../src-tauri/crates/bcm-strategy/bindings/SimulatedTrade';
+import type { StrategyConfig } from '../../src-tauri/crates/bcm-strategy/bindings/StrategyConfig';
+import type { StrategyPreset } from '../../src-tauri/crates/bcm-strategy/bindings/StrategyPreset';
+import type { StrategyRiskConfig } from '../../src-tauri/crates/bcm-strategy/bindings/StrategyRiskConfig';
 import type { CoinPreferenceItem } from '../../src-tauri/crates/bcm-binance/bindings/CoinPreferenceItem';
 import type { FuturesMarketSnapshot } from '../../src-tauri/crates/bcm-binance/bindings/FuturesMarketSnapshot';
 import type { LobbyPage } from '../../src-tauri/crates/bcm-binance/bindings/LobbyPage';
@@ -69,6 +82,7 @@ import type { WatchedSquareCreatorRecord } from '../../src-tauri/crates/bcm-stor
 import type { WatchedTraderRecord } from '../../src-tauri/crates/bcm-storage/bindings/WatchedTraderRecord';
 
 export type {
+  AiFilterConfig,
   AlertCategory,
   AlertEvent,
   AlertSeverity,
@@ -77,6 +91,8 @@ export type {
   AppSettings,
   AppUpdateInfo,
   AppUpdateProgress,
+  AutoPosition,
+  BacktestReport,
   ChannelKind,
   CoinPreferenceItem,
   CopySizingInput,
@@ -86,6 +102,8 @@ export type {
   DispatchOutcome,
   ElfAnomalyItem,
   EndpointHealth,
+  EquityPoint,
+  ExecutionMode,
   FundingRateRankItem,
   FuturesKlineUpdate,
   FuturesMarketSnapshot,
@@ -96,9 +114,11 @@ export type {
   LobbyQuery,
   LobbyTraderCard,
   LongShortRatioPoint,
+  MarketRegime,
   OiSeriesPoint,
   OrderBookLevel,
   OrderBookSnapshot,
+  PaperPortfolio,
   PersonalAccountSnapshot,
   PersonalPosition,
   PortfolioStatus,
@@ -113,6 +133,7 @@ export type {
   RawPositionHistory,
   RuntimeProfileInfo,
   SecretStatus,
+  SimulatedTrade,
   SparklinePoint,
   SquareCoinTag,
   SquareComment,
@@ -124,6 +145,11 @@ export type {
   SquarePost,
   SquareQuotedPost,
   StoredAlertRecord,
+  StrategyConfig,
+  StrategyDashboardState,
+  StrategyLogEntry,
+  StrategyPreset,
+  StrategyRiskConfig,
   SymbolTradeSpec,
   TakerVolumePoint,
   TestChannelResult,
@@ -148,7 +174,10 @@ export type SecretKey =
   | 'miaotixing_id'
   | 'coinglass_api_key'
   | 'binance_readonly_api_key'
-  | 'binance_readonly_api_secret';
+  | 'binance_readonly_api_secret'
+  | 'binance_testnet_api_key'
+  | 'binance_testnet_api_secret'
+  | 'ai_filter_api_key';
 
 export interface BcmBridge {
   getSettings(): Promise<AppSettings>;
@@ -212,4 +241,22 @@ export interface BcmBridge {
   installAppUpdate(): Promise<boolean>;
   onAppUpdateProgress(cb: (progress: AppUpdateProgress) => void): Promise<() => void>;
   getRuntimeProfile(): Promise<RuntimeProfileInfo>;
+
+  getStrategyState(): Promise<StrategyDashboardState>;
+  saveStrategyConfig(config: StrategyConfig): Promise<StrategyDashboardState>;
+  runStrategyBacktest(
+    symbol: string,
+    interval: string,
+    preset: StrategyPreset,
+    limit?: number,
+  ): Promise<BacktestReport>;
+  compareStrategyPresets(
+    symbol: string,
+    interval: string,
+    limit?: number,
+  ): Promise<BacktestReport[]>;
+  resetPaperPortfolio(initialCapitalUsdt: number): Promise<StrategyDashboardState>;
+  triggerStrategyKillSwitch(): Promise<StrategyDashboardState>;
+  testTestnetConnection(): Promise<TestChannelResult>;
+  onStrategyStateUpdated(cb: (state: StrategyDashboardState) => void): Promise<() => void>;
 }

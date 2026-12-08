@@ -42,6 +42,9 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       has_coinglass_api_key: false,
       has_binance_readonly_api_key: false,
       has_binance_readonly_api_secret: false,
+      has_binance_testnet_api_key: false,
+      has_binance_testnet_api_secret: false,
+      has_ai_filter_api_key: false,
       feishu_webhook_masked: '<empty>',
       pushplus_token_masked: 'pp_l****9999',
       wxpusher_app_token_masked: '<empty>',
@@ -50,6 +53,9 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       coinglass_api_key_masked: '<empty>',
       binance_readonly_api_key_masked: '<empty>',
       binance_readonly_api_secret_masked: '<empty>',
+      binance_testnet_api_key_masked: '<empty>',
+      binance_testnet_api_secret_masked: '<empty>',
+      ai_filter_api_key_masked: '<empty>',
       secret_storage_backend: 'Windows DPAPI (CryptProtectData)',
     }),
     testChannel: vi.fn().mockResolvedValue({
@@ -553,6 +559,232 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
     installAppUpdate: vi.fn().mockResolvedValue(false),
     onAppUpdateProgress: vi.fn().mockResolvedValue(() => {}),
     getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: false }),
+    getStrategyState: vi.fn().mockResolvedValue({
+      config: {
+        auto_enabled: false,
+        mode: 'Paper',
+        preset: 'RegimeAdaptive',
+        symbols: ['BTCUSDT', 'ETHUSDT', 'MUUSDT', 'SNDKUSDT', 'CLUSDT'],
+        interval: '15m',
+        risk: {
+          risk_per_trade_pct: 1.0,
+          max_leverage: 5,
+          daily_max_drawdown_pct: 3.0,
+          max_open_positions: 2,
+          initial_capital_usdt: 1000,
+        },
+        ai_filter: {
+          enabled: false,
+          endpoint_url: 'https://api.openai.com/v1/chat/completions',
+          model: 'gpt-4o-mini',
+          timeout_secs: 6,
+        },
+      },
+      portfolio: {
+        initial_capital_usdt: 1000,
+        available_margin_usdt: 1000,
+        equity_usdt: 1000,
+        daily_anchor_equity_usdt: 1000,
+        last_day_bucket: 0,
+        circuit_breaker_reason: null,
+        kill_switch_triggered: false,
+        open_positions: [],
+        closed_trades: [],
+        last_regime: 'Ranging',
+      },
+      logs: [],
+    }),
+    saveStrategyConfig: vi.fn().mockImplementation(async (config) => ({
+      config,
+      portfolio: {
+        initial_capital_usdt: config.risk.initial_capital_usdt,
+        available_margin_usdt: config.risk.initial_capital_usdt,
+        equity_usdt: config.risk.initial_capital_usdt,
+        daily_anchor_equity_usdt: config.risk.initial_capital_usdt,
+        last_day_bucket: 0,
+        circuit_breaker_reason: null,
+        kill_switch_triggered: false,
+        open_positions: [],
+        closed_trades: [],
+        last_regime: 'Trending',
+      },
+      logs: [{ timestamp_ms: 1796540000000, level: 'INFO', symbol: 'SYSTEM', message: '策略配置已更新' }],
+    })),
+    runStrategyBacktest: vi.fn().mockResolvedValue({
+      symbol: 'BTCUSDT',
+      interval: '15m',
+      preset: 'RegimeAdaptive',
+      preset_label: 'AI 市场状态自适应 (推荐)',
+      high_risk: false,
+      bar_count: 240,
+      initial_capital_usdt: 1000,
+      final_equity_usdt: 1125,
+      total_return_pct: 12.5,
+      max_drawdown_pct: 3.8,
+      win_rate_pct: 58.0,
+      profit_factor: 2.2,
+      sharpe_ratio: 2.1,
+      total_trades: 12,
+      liquidation_count: 0,
+      equity_curve: [
+        { timestamp_ms: 1, equity_usdt: 1000, drawdown_pct: 0 },
+        { timestamp_ms: 2, equity_usdt: 1125, drawdown_pct: 1.5 },
+      ],
+      trades: [],
+    }),
+    compareStrategyPresets: vi.fn().mockResolvedValue([
+      {
+        symbol: 'BTCUSDT',
+        interval: '15m',
+        preset: 'RegimeAdaptive',
+        preset_label: 'AI 市场状态自适应 (推荐)',
+        high_risk: false,
+        bar_count: 240,
+        initial_capital_usdt: 1000,
+        final_equity_usdt: 1148,
+        total_return_pct: 14.8,
+        max_drawdown_pct: 4.1,
+        win_rate_pct: 56.2,
+        profit_factor: 2.15,
+        sharpe_ratio: 2.04,
+        total_trades: 16,
+        liquidation_count: 0,
+        equity_curve: [{ timestamp_ms: 1, equity_usdt: 1000, drawdown_pct: 0 }, { timestamp_ms: 2, equity_usdt: 1148, drawdown_pct: 1.0 }],
+        trades: [],
+      },
+      {
+        symbol: 'BTCUSDT',
+        interval: '15m',
+        preset: 'TrendBreakout',
+        preset_label: '趋势突破跟踪 (低回撤)',
+        high_risk: false,
+        bar_count: 240,
+        initial_capital_usdt: 1000,
+        final_equity_usdt: 1112,
+        total_return_pct: 11.2,
+        max_drawdown_pct: 3.5,
+        win_rate_pct: 45.0,
+        profit_factor: 2.4,
+        sharpe_ratio: 1.9,
+        total_trades: 10,
+        liquidation_count: 0,
+        equity_curve: [{ timestamp_ms: 1, equity_usdt: 1000, drawdown_pct: 0 }],
+        trades: [],
+      },
+      {
+        symbol: 'BTCUSDT',
+        interval: '15m',
+        preset: 'MeanReversion',
+        preset_label: '均值回归反打 (高胜率)',
+        high_risk: false,
+        bar_count: 240,
+        initial_capital_usdt: 1000,
+        final_equity_usdt: 1086,
+        total_return_pct: 8.6,
+        max_drawdown_pct: 3.1,
+        win_rate_pct: 66.7,
+        profit_factor: 1.85,
+        sharpe_ratio: 1.65,
+        total_trades: 18,
+        liquidation_count: 0,
+        equity_curve: [{ timestamp_ms: 1, equity_usdt: 1000, drawdown_pct: 0 }],
+        trades: [],
+      },
+      {
+        symbol: 'BTCUSDT',
+        interval: '15m',
+        preset: 'CompoundRollingExp',
+        preset_label: '小资金浮盈滚仓实验 (高风险)',
+        high_risk: true,
+        bar_count: 240,
+        initial_capital_usdt: 1000,
+        final_equity_usdt: 616,
+        total_return_pct: -38.4,
+        max_drawdown_pct: 49.5,
+        win_rate_pct: 28.0,
+        profit_factor: 0.62,
+        sharpe_ratio: -0.9,
+        total_trades: 14,
+        liquidation_count: 1,
+        equity_curve: [{ timestamp_ms: 1, equity_usdt: 1000, drawdown_pct: 0 }],
+        trades: [],
+      },
+    ]),
+    resetPaperPortfolio: vi.fn().mockImplementation(async (cap) => ({
+      config: {
+        auto_enabled: false,
+        mode: 'Paper',
+        preset: 'RegimeAdaptive',
+        symbols: ['BTCUSDT'],
+        interval: '15m',
+        risk: {
+          risk_per_trade_pct: 1.0,
+          max_leverage: 5,
+          daily_max_drawdown_pct: 3.0,
+          max_open_positions: 2,
+          initial_capital_usdt: cap,
+        },
+        ai_filter: {
+          enabled: false,
+          endpoint_url: 'https://api.openai.com/v1/chat/completions',
+          model: 'gpt-4o-mini',
+          timeout_secs: 6,
+        },
+      },
+      portfolio: {
+        initial_capital_usdt: cap,
+        available_margin_usdt: cap,
+        equity_usdt: cap,
+        daily_anchor_equity_usdt: cap,
+        last_day_bucket: 0,
+        circuit_breaker_reason: null,
+        kill_switch_triggered: false,
+        open_positions: [],
+        closed_trades: [],
+        last_regime: 'Ranging',
+      },
+      logs: [],
+    })),
+    triggerStrategyKillSwitch: vi.fn().mockResolvedValue({
+      config: {
+        auto_enabled: false,
+        mode: 'Paper',
+        preset: 'RegimeAdaptive',
+        symbols: ['BTCUSDT'],
+        interval: '15m',
+        risk: {
+          risk_per_trade_pct: 1.0,
+          max_leverage: 5,
+          daily_max_drawdown_pct: 3.0,
+          max_open_positions: 2,
+          initial_capital_usdt: 1000,
+        },
+        ai_filter: {
+          enabled: false,
+          endpoint_url: 'https://api.openai.com/v1/chat/completions',
+          model: 'gpt-4o-mini',
+          timeout_secs: 6,
+        },
+      },
+      portfolio: {
+        initial_capital_usdt: 1000,
+        available_margin_usdt: 1000,
+        equity_usdt: 1000,
+        daily_anchor_equity_usdt: 1000,
+        last_day_bucket: 0,
+        circuit_breaker_reason: null,
+        kill_switch_triggered: true,
+        open_positions: [],
+        closed_trades: [],
+        last_regime: 'Ranging',
+      },
+      logs: [{ timestamp_ms: 1796540001000, level: 'WARN', symbol: 'SYSTEM', message: '触发紧急 Kill Switch' }],
+    }),
+    testTestnetConnection: vi.fn().mockResolvedValue({
+      ok: true,
+      message: 'Binance Futures Testnet 连通正常，可用测试保证金 4800.00 USDT',
+    }),
+    onStrategyStateUpdated: vi.fn().mockResolvedValue(() => {}),
     ...overrides,
   };
 }
@@ -1757,5 +1989,45 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       });
     });
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('runs 4-strategy comparison backtest, toggles paper auto-trading, tests Testnet API, and triggers Kill Switch', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: 'AI 策略' }));
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+
+    // 1) Run 4-preset backtest comparison
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
+    expect(bridge.compareStrategyPresets).toHaveBeenCalledWith('BTCUSDT', '15m', 240);
+    expect(await screen.findByText('高爆仓风险')).toBeInTheDocument();
+    expect(screen.getByText('+14.80%')).toBeInTheDocument();
+    expect(screen.getByText('-38.40%')).toBeInTheDocument();
+
+    // 2) Enable Paper auto-execution & trigger emergency Kill Switch
+    await user.click(screen.getByRole('button', { name: '开启自动托管' }));
+    await waitFor(() => {
+      expect(bridge.saveStrategyConfig).toHaveBeenCalledWith(
+        expect.objectContaining({ auto_enabled: true, mode: 'Paper' }),
+      );
+    });
+    await user.click(screen.getByRole('button', { name: '紧急一键全平 (Kill Switch)' }));
+    expect(bridge.triggerStrategyKillSwitch).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText('已熔断 (Kill Switch)')).toBeInTheDocument();
+
+    // 3) Expand Testnet API & AI Filter drawer and save + test Testnet connectivity
+    await user.click(screen.getByRole('button', { name: '配置 Testnet API 与 AI 过滤' }));
+    await user.type(screen.getByPlaceholderText('输入 Testnet API Key（仅测试网）'), 'tn_key_test_1234');
+    await user.type(screen.getByPlaceholderText('输入 Testnet API Secret'), 'tn_sec_test_5678');
+    await user.click(screen.getByRole('button', { name: '保存加密密钥' }));
+    await waitFor(() => {
+      expect(bridge.saveSecret).toHaveBeenCalledWith('binance_testnet_api_key', 'tn_key_test_1234');
+      expect(bridge.saveSecret).toHaveBeenCalledWith('binance_testnet_api_secret', 'tn_sec_test_5678');
+    });
+
+    await user.click(screen.getByRole('button', { name: '测试 Testnet 连通与余额' }));
+    expect(await screen.findByText(/可用测试保证金 4800\.00 USDT/)).toBeInTheDocument();
   });
 });

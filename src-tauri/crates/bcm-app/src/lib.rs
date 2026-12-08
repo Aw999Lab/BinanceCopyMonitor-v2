@@ -2,6 +2,7 @@ pub mod anomaly_worker;
 pub mod commands;
 pub mod copy_poller;
 pub mod square_poller;
+pub mod strategy_worker;
 
 use commands::{merge_ticker_into_map, AppCoreState};
 use std::path::{Path, PathBuf};
@@ -231,6 +232,7 @@ pub fn run() {
             copy_poller::spawn_copy_monitor_poller(app.handle().clone(), state.clone());
             anomaly_worker::spawn_anomaly_monitor(app.handle().clone(), state.clone());
             square_poller::spawn_square_monitor_poller(app.handle().clone(), state.clone());
+            strategy_worker::spawn_strategy_worker(app.handle().clone(), state.clone());
 
             let mut rx = state.ticker_tx.subscribe();
             let app_handle = app.handle().clone();
@@ -322,6 +324,13 @@ pub fn run() {
             commands::check_app_update,
             commands::install_app_update,
             commands::get_runtime_profile,
+            commands::get_strategy_state,
+            commands::save_strategy_config,
+            commands::run_strategy_backtest,
+            commands::compare_strategy_presets,
+            commands::reset_paper_portfolio,
+            commands::trigger_strategy_kill_switch,
+            commands::test_testnet_connection,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Binance Copy Monitor Tauri application");
