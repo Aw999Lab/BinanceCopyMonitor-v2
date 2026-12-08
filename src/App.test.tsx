@@ -4372,4 +4372,102 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect((screen.getAllByText('97,000.0')).length).toBeGreaterThan(0);
     expect(screen.getByText('+0.0250%')).toBeInTheDocument();
   });
+
+  it('formats Square comment timestamps in Simplified Chinese instead of raw English "1 hrs ago" (#181)', async () => {
+    const user = userEvent.setup();
+    const nowMs = Date.now();
+    const bridge = createMockBridge({
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [
+          {
+            id: '396746889179367',
+            card_type: 'BUZZ_SHORT',
+            is_long_article: false,
+            title: null,
+            body: '想学功夫修炼仙术',
+            author_id: 'author-181',
+            username: 'xian_trader',
+            author_name: '仙术交易员',
+            author_avatar: null,
+            author_verified: true,
+            author_verification_type: 1,
+            published_at_sec: Math.floor((nowMs - 3_600_000) / 1000),
+            images: [],
+            coin_tags: [],
+            hashtags: [],
+            futures_share: null,
+            quote_post: null,
+            like_count: 10,
+            comment_count: 2,
+            quote_count: 0,
+            share_count: 0,
+            view_count: 500,
+            web_link: null,
+          },
+        ],
+        has_more: false,
+        fetched_at_ms: nowMs,
+      }),
+      getSquareComments: vi.fn().mockResolvedValue({
+        post_id: '396746889179367',
+        comments: [
+          {
+            comment_id: 'c-181-1',
+            post_id: '396746889179367',
+            square_uid: 'U181_1',
+            nickname: '双子1',
+            username: 'shuangzi1',
+            avatar_url: null,
+            verified_type: 0,
+            comment: '支持一下',
+            like_count: 1,
+            reply_count: 0,
+            is_author: false,
+            is_pinned: false,
+            is_ai_reply: false,
+            comment_time_label: '1 hrs ago',
+            comment_timestamp_ms: nowMs - 3_600_000,
+            parent_comment_id: null,
+            parent_display_name: null,
+          },
+          {
+            comment_id: 'c-181-2',
+            post_id: '396746889179367',
+            square_uid: 'U181_2',
+            nickname: '阿俊ou',
+            username: 'ajunou',
+            avatar_url: null,
+            verified_type: 0,
+            comment: '同感',
+            like_count: 0,
+            reply_count: 0,
+            is_author: false,
+            is_pinned: false,
+            is_ai_reply: false,
+            comment_time_label: '29 mins ago',
+            comment_timestamp_ms: 0,
+            parent_comment_id: null,
+            parent_display_name: null,
+          },
+        ],
+        has_more: false,
+        page_index: 1,
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '广场' }));
+
+    const card = (await screen.findByText(/想学功夫修炼仙术/)).closest('article');
+    expect(card).toBeTruthy();
+    await user.click(card!);
+
+    const commentsSection = await screen.findByLabelText('公开评论与回复区');
+    await screen.findByText('双子1');
+
+    expect(commentsSection.textContent).toContain('1小时前');
+    expect(commentsSection.textContent).toContain('29分钟前');
+    expect(commentsSection.textContent).not.toContain('1 hrs ago');
+    expect(commentsSection.textContent).not.toContain('29 mins ago');
+  }, 15000);
 });

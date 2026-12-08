@@ -15,6 +15,7 @@ import {
   truncateSquareSegments,
   type SquareTextSegment,
 } from './formatSquareText';
+import { formatSquareCommentTime, formatSquareTime } from './formatSquareTime';
 import {
   aggregateHotCoinTags,
   dedupePostCoinTags,
@@ -82,17 +83,6 @@ function formatCompactCount(n: number): string {
   if (n >= 100_000) return `${(n / 10_000).toFixed(1)}万`;
   if (n >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
   return n.toLocaleString('en-US');
-}
-
-function formatPostTime(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return '--';
-  const normalizedSec = sec > 1_000_000_000_000 ? Math.floor(sec / 1000) : sec;
-  const diffSec = Math.max(0, Math.floor(Date.now() / 1000) - normalizedSec);
-  if (diffSec < 60) return `${Math.max(1, diffSec)}秒前`;
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`;
-  if (diffSec < 86_400) return `${Math.floor(diffSec / 3600)}小时前`;
-  const d = new Date(normalizedSec * 1000);
-  return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
 function matchesCreatorRecord(post: SquarePost, creator: WatchedSquareCreatorRecord): boolean {
@@ -936,7 +926,7 @@ export const SquareView = memo(function SquareView({
                       </div>
                       <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }} className="num">
                         {detailPost.username ? `@${detailPost.username} · ` : ''}
-                        {formatPostTime(detailPost.published_at_sec)}
+                        {formatSquareTime(detailPost.published_at_sec)}
                       </div>
                     </div>
                   </div>
@@ -1057,7 +1047,7 @@ export const SquareView = memo(function SquareView({
                           </span>
                         )}
                         <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }} className="num">
-                          · {cmt.comment_time_label}
+                          · {formatSquareCommentTime(cmt.comment_timestamp_ms, cmt.comment_time_label)}
                         </span>
                       </div>
                       {cmt.parent_display_name && (
@@ -1225,7 +1215,7 @@ export const SquareView = memo(function SquareView({
                           </div>
                           <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }} className="num">
                             {post.username ? `@${post.username} · ` : ''}
-                            {formatPostTime(post.published_at_sec)}
+                            {formatSquareTime(post.published_at_sec)}
                           </div>
                         </div>
                       </div>
@@ -1399,7 +1389,7 @@ export const SquareView = memo(function SquareView({
                           </div>
                           <div style={{ fontSize: 10, color: 'var(--color-TertiaryText)' }}>
                             {creator.last_seen_post_ts
-                              ? `最近捕获 ${formatPostTime(creator.last_seen_post_ts)}`
+                              ? `最近捕获 ${formatSquareTime(creator.last_seen_post_ts)}`
                               : '等待首次基线校准'}
                           </div>
                         </div>
