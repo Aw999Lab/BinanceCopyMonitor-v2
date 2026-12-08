@@ -3307,4 +3307,23 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText(/启动预热写入 SQLite 的广场快讯 \$BTCUSDT/)).toBeInTheDocument();
     expect(document.querySelectorAll('.sq-post-card').length).toBe(1);
   });
+
+  it('displays validation error feedback when saving insecure remote Feishu webhook URL is rejected', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge({
+      saveSecret: vi
+        .fn()
+        .mockRejectedValue(new Error('feishu_webhook_url 非本地回环地址仅允许使用 https:// 协议')),
+    });
+    render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    const feishuInput = screen.getByPlaceholderText('飞书 Webhook 地址');
+    await user.type(feishuInput, 'http://open.feishu.cn/open-apis/bot/v2/hook/abc');
+    await user.click(screen.getByRole('button', { name: '保存飞书' }));
+
+    expect(
+      await screen.findByText(/保存飞书 Webhook 失败：.*https:\/\//),
+    ).toBeInTheDocument();
+  }, 15000);
 });

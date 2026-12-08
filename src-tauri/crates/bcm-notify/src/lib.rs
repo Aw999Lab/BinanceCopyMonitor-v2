@@ -537,4 +537,61 @@ mod tests {
             .expect_err("200 JSON without code field must fail");
         assert!(matches!(missing_code_err, NotifyError::HttpFailed(_)));
     }
+
+    #[tokio::test]
+    async fn test_feishu_webhook_validation_and_http_error_strips_secret_url() {
+        // Non-loopback plaintext http:// and malformed URLs must be rejected
+        assert!(validate_channel_credentials(
+            ChannelKind::FeishuWebhook,
+            &ChannelSecrets {
+                feishu_webhook_url: Some("http://open.feishu.cn/open-apis/bot/v2/hook/sec123".into()),
+                ..ChannelSecrets::default()
+            }
+        )
+        .is_err());
+        assert!(validate_channel_credentials(
+            ChannelKind::FeishuWebhook,
+            &ChannelSecrets {
+                feishu_webhook_url: Some("ftp://127.0.0.1/hook".into()),
+                ..ChannelSecrets::default()
+            }
+        )
+        .is_err());
+        assert!(validate_channel_credentials(
+            ChannelKind::FeishuWebhook,
+            &ChannelSecrets {
+                feishu_webhook_url: Some("https://open.feishu.cn/open-apis/bot/v2/hook/sec123".into()),
+                ..ChannelSecrets::default()
+            }
+        )
+        .is_ok());
+
+        // Broken HTTP transport must NOT leak the full webhook URL or secret token
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+
+        let bus = NotificationBus::new_with_endpoints_no_proxy(NotifyEndpointOverrides::default());
+        let err = bus
+            .send_test(
+                ChannelKind::FeishuWebhook,
+                &ChannelSecrets {
+                    feishu_webhook_url: Some(format!(
+                        "http://{addr}/open-apis/bot/v2/hook/feishu_secret_tok_999"
+                    )),
+                    ..ChannelSecrets::default()
+                },
+            )
+            .await
+            .expect_err("dropped socket must return HttpFailed");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("feishu_secret_tok_999") && !msg.contains("/open-apis/bot/v2/hook"),
+            "notification error must strip secret webhook URL, got: {msg}"
+        );
+    }
 }

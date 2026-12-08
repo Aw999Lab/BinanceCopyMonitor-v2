@@ -145,6 +145,23 @@ pub fn sanitize_initial_capital(capital_usdt: f64) -> f64 {
     }
 }
 
+/// Validates an AI filter endpoint URL, enforcing `https://` for non-loopback hosts.
+pub fn validate_ai_endpoint_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("AI 接口地址不能为空".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("AI 接口地址格式无效: {e}"))?;
+    bcm_core::validate_https_or_loopback_parts(
+        parsed.scheme(),
+        parsed.host_str(),
+        !parsed.username().is_empty() || parsed.password().is_some(),
+        "AI 接口地址",
+    )?;
+    Ok(trimmed.to_string())
+}
+
 /// Hard-enforces risk boundaries so no strategy preset or AI verdict can bypass account limits.
 pub struct RiskGuard;
 
@@ -181,9 +198,15 @@ impl RiskGuard {
             _ => "15m".to_string(),
         };
         cfg.ai_filter.timeout_secs = cfg.ai_filter.timeout_secs.clamp(2, 15);
-        if cfg.ai_filter.endpoint_url.trim().is_empty() {
-            cfg.ai_filter.endpoint_url = AiFilterConfig::default().endpoint_url;
-        }
+        let trimmed_endpoint = cfg.ai_filter.endpoint_url.trim();
+        cfg.ai_filter.endpoint_url = if trimmed_endpoint.is_empty() {
+            AiFilterConfig::default().endpoint_url
+        } else {
+            match validate_ai_endpoint_url(trimmed_endpoint) {
+                Ok(valid) => valid,
+                Err(_) => AiFilterConfig::default().endpoint_url,
+            }
+        };
         if cfg.ai_filter.model.trim().is_empty() {
             cfg.ai_filter.model = AiFilterConfig::default().model;
         }
@@ -419,5 +442,45 @@ mod tests {
             risk_multiplier: f64::NAN,
         });
         assert!(nan_mult_res.is_err(), "NaN risk_multiplier must be rejected");
+    }
+
+    #[test]
+    fn test_risk_guard_sanitizes_invalid_and_non_https_ai_endpoint_url() {
+        let default_url = AiFilterConfig::default().endpoint_url;
+        for bad in [
+            "http://remote.openai-proxy.com/v1/chat/completions",
+            "ftp://127.0.0.1:8080/v1/chat/completions",
+            "not-a-valid-url",
+            "http://localhost.evil.com/v1/chat/completions",
+        ] {
+            let clean = RiskGuard::sanitize_config(StrategyConfig {
+                ai_filter: AiFilterConfig {
+                    enabled: true,
+                    endpoint_url: bad.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            assert_eq!(
+                clean.ai_filter.endpoint_url, default_url,
+                "invalid/insecure endpoint '{bad}' must not survive sanitize_config"
+            );
+        }
+
+        for ok in [
+            "https://custom-llm.example.com/v1/chat/completions",
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "http://localhost:11434/v1/chat/completions",
+        ] {
+            let clean = RiskGuard::sanitize_config(StrategyConfig {
+                ai_filter: AiFilterConfig {
+                    enabled: true,
+                    endpoint_url: ok.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            assert_eq!(clean.ai_filter.endpoint_url, ok);
+        }
     }
 }

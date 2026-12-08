@@ -149,6 +149,43 @@ pub fn redact_secret(raw: &str) -> String {
     format!("{prefix}****{suffix}")
 }
 
+/// Returns true only for `localhost`, `127.0.0.0/8`, or `::1` loopback hosts.
+pub fn is_loopback_host(host: &str) -> bool {
+    let normalized = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if normalized.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    normalized
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Enforces `https://` for remote custom endpoints while allowing `http://` only on loopback hosts.
+pub fn validate_https_or_loopback_parts(
+    scheme: &str,
+    host: Option<&str>,
+    has_userinfo: bool,
+    field_label: &str,
+) -> Result<(), String> {
+    if has_userinfo {
+        return Err(format!("{field_label} 不允许在 URL 中包含用户名或密码"));
+    }
+    let Some(host_str) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(format!("{field_label} 缺少有效主机名"));
+    };
+    match scheme.to_ascii_lowercase().as_str() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(host_str) => Ok(()),
+        "http" => Err(format!(
+            "{field_label} 非本地回环地址仅允许使用 https:// 协议"
+        )),
+        _ => Err(format!(
+            "{field_label} 仅支持 https://（或本地回环 http://）协议"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +234,20 @@ mod tests {
         assert_eq!(parsed.theme, ThemeMode::Light);
         assert_eq!(parsed.phone_cooldown_secs, 300);
         assert!(!parsed.personal_readonly_api_enabled);
+    }
+
+    #[test]
+    fn test_validate_https_or_loopback_parts_enforces_https_for_remote_hosts() {
+        assert!(validate_https_or_loopback_parts("https", Some("open.feishu.cn"), false, "url").is_ok());
+        assert!(validate_https_or_loopback_parts("http", Some("localhost"), false, "url").is_ok());
+        assert!(validate_https_or_loopback_parts("http", Some("127.0.0.1"), false, "url").is_ok());
+        assert!(validate_https_or_loopback_parts("http", Some("[::1]"), false, "url").is_ok());
+
+        assert!(validate_https_or_loopback_parts("http", Some("open.feishu.cn"), false, "url").is_err());
+        assert!(validate_https_or_loopback_parts("http", Some("localhost.evil.com"), false, "url").is_err());
+        assert!(validate_https_or_loopback_parts("http", Some("169.254.169.254"), false, "url").is_err());
+        assert!(validate_https_or_loopback_parts("ftp", Some("127.0.0.1"), false, "url").is_err());
+        assert!(validate_https_or_loopback_parts("https", None, false, "url").is_err());
+        assert!(validate_https_or_loopback_parts("https", Some("open.feishu.cn"), true, "url").is_err());
     }
 }

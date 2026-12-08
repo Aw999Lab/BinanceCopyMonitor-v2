@@ -1316,6 +1316,10 @@ impl AppCoreState {
         if trimmed.is_empty() {
             self.storage.delete_secret(key).map_err(|e| e.to_string())
         } else {
+            if key == "feishu_webhook" {
+                bcm_notify::channels::validate_feishu_webhook_url(trimmed)
+                    .map_err(|e| e.to_string())?;
+            }
             self.storage
                 .set_secret(key, trimmed)
                 .map_err(|e| e.to_string())
@@ -2405,6 +2409,9 @@ impl AppCoreState {
         &self,
         config: StrategyConfig,
     ) -> Result<StrategyDashboardState, String> {
+        if !config.ai_filter.endpoint_url.trim().is_empty() {
+            bcm_strategy::validate_ai_endpoint_url(&config.ai_filter.endpoint_url)?;
+        }
         let clean = RiskGuard::sanitize_config(config);
         if clean.auto_enabled && self.paper_portfolio.read().await.kill_switch_triggered {
             return Err("Kill Switch 已激活，请先点击「重置模拟盘 / 解除熔断」后再启动".into());
@@ -3760,6 +3767,60 @@ mod tests {
                 .items[0]
                 .nickname,
             "默认榜-3"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_save_secret_and_strategy_config_reject_insecure_remote_urls() {
+        let state = AppCoreState::new_in_memory().expect("in-memory state");
+
+        assert!(
+            state
+                .save_secret_sync("feishu_webhook", "http://open.feishu.cn/open-apis/bot/v2/hook/abc")
+                .is_err(),
+            "remote http:// feishu_webhook must be rejected"
+        );
+        assert!(
+            state
+                .save_secret_sync("feishu_webhook", "not-a-url")
+                .is_err(),
+            "malformed feishu_webhook must be rejected"
+        );
+        assert!(
+            state
+                .save_secret_sync("feishu_webhook", "https://open.feishu.cn/open-apis/bot/v2/hook/abc")
+                .is_ok(),
+            "https:// feishu_webhook must succeed"
+        );
+        assert!(
+            state.save_secret_sync("feishu_webhook", "").is_ok(),
+            "clearing feishu_webhook with empty string must succeed"
+        );
+
+        let bad_strategy = StrategyConfig {
+            ai_filter: bcm_strategy::AiFilterConfig {
+                enabled: true,
+                endpoint_url: "http://remote-ai.example.com/v1/chat/completions".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            state.save_strategy_config_sync(bad_strategy).await.is_err(),
+            "remote http:// ai_filter.endpoint_url must be rejected by save_strategy_config_sync"
+        );
+
+        let local_strategy = StrategyConfig {
+            ai_filter: bcm_strategy::AiFilterConfig {
+                enabled: true,
+                endpoint_url: "http://127.0.0.1:11434/v1/chat/completions".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(
+            state.save_strategy_config_sync(local_strategy).await.is_ok(),
+            "loopback http:// ai_filter.endpoint_url must be allowed"
         );
     }
 }

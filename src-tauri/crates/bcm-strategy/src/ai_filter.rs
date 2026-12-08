@@ -50,6 +50,18 @@ pub async fn evaluate_with_ai(
         };
     };
 
+    let endpoint_url = match crate::risk::validate_ai_endpoint_url(&cfg.endpoint_url) {
+        Ok(u) => u,
+        Err(err) => {
+            return AiVerdict {
+                decision: AiDecision::Allow,
+                confidence: 0.0,
+                reason: format!("AI 接口地址未通过 HTTPS 安全校验，已拦截请求并降级放行: {err}"),
+                used_fallback: true,
+            };
+        }
+    };
+
     let client = match Client::builder()
         .timeout(Duration::from_secs(cfg.timeout_secs.clamp(2, 15)))
         .build()
@@ -87,7 +99,7 @@ pub async fn evaluate_with_ai(
     });
 
     let resp = match client
-        .post(cfg.endpoint_url.trim())
+        .post(&endpoint_url)
         .bearer_auth(key)
         .json(&payload)
         .send()
@@ -98,7 +110,10 @@ pub async fn evaluate_with_ai(
             return AiVerdict {
                 decision: AiDecision::Allow,
                 confidence: 0.0,
-                reason: format!("AI 接口超时或网络失败，降级按风控放行: {e}"),
+                reason: format!(
+                    "AI 接口超时或网络失败，降级按风控放行: {}",
+                    e.without_url()
+                ),
                 used_fallback: true,
             }
         }
@@ -225,5 +240,69 @@ mod tests {
         let fallback = evaluate_with_ai(&cfg, None, "BTCUSDT", StrategyPreset::RegimeAdaptive, &sig, 100.0).await;
         assert_eq!(fallback.decision, AiDecision::Allow);
         assert!(fallback.used_fallback);
+    }
+
+    #[tokio::test]
+    async fn test_ai_filter_strips_url_on_http_error_and_blocks_insecure_remote_endpoint() {
+        let sig = StrategySignal {
+            action: SignalAction::OpenLong,
+            stop_price: Some(95.0),
+            take_profit_price: Some(110.0),
+            regime: MarketRegime::Trending,
+            reason: "breakout".into(),
+        };
+
+        // 1. Non-loopback plaintext HTTP endpoint must be blocked before sending bearer token
+        let remote_http_cfg = AiFilterConfig {
+            enabled: true,
+            endpoint_url: "http://remote-llm.example.com/v1/chat/completions?token=leak".into(),
+            model: "test-model".into(),
+            timeout_secs: 2,
+        };
+        let blocked = evaluate_with_ai(
+            &remote_http_cfg,
+            Some("sk-live-secret"),
+            "BTCUSDT",
+            StrategyPreset::RegimeAdaptive,
+            &sig,
+            100.0,
+        )
+        .await;
+        assert!(blocked.used_fallback);
+        assert!(
+            blocked.reason.contains("HTTPS") || blocked.reason.contains("安全校验"),
+            "expected insecure remote URL to be rejected by validation, got: {}",
+            blocked.reason
+        );
+
+        // 2. Transport failure on valid loopback endpoint must strip query/URL
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+        let local_cfg = AiFilterConfig {
+            enabled: true,
+            endpoint_url: format!("http://{addr}/v1/chat/completions?api_key=ai_secret_query_777"),
+            model: "test-model".into(),
+            timeout_secs: 2,
+        };
+        let failed = evaluate_with_ai(
+            &local_cfg,
+            Some("sk-test"),
+            "BTCUSDT",
+            StrategyPreset::RegimeAdaptive,
+            &sig,
+            100.0,
+        )
+        .await;
+        assert!(failed.used_fallback);
+        assert!(
+            !failed.reason.contains("ai_secret_query_777") && !failed.reason.contains(&addr.to_string()),
+            "AI filter error must strip URL & query params, got: {}",
+            failed.reason
+        );
     }
 }

@@ -14,6 +14,30 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+fn map_reqwest_err(e: reqwest::Error) -> NotifyError {
+    NotifyError::HttpFailed(e.without_url().to_string())
+}
+
+/// Validates a Feishu webhook URL, requiring `https://` for non-loopback hosts.
+pub fn validate_feishu_webhook_url(raw: &str) -> Result<String, NotifyError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(NotifyError::InvalidConfig(
+            "feishu_webhook_url must not be empty".into(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| NotifyError::InvalidConfig(format!("feishu_webhook_url 格式无效: {e}")))?;
+    bcm_core::validate_https_or_loopback_parts(
+        parsed.scheme(),
+        parsed.host_str(),
+        !parsed.username().is_empty() || parsed.password().is_some(),
+        "feishu_webhook_url",
+    )
+    .map_err(NotifyError::InvalidConfig)?;
+    Ok(trimmed.to_string())
+}
+
 pub fn validate_channel_credentials(
     kind: ChannelKind,
     secrets: &ChannelSecrets,
@@ -21,11 +45,7 @@ pub fn validate_channel_credentials(
     match kind {
         ChannelKind::FeishuWebhook => {
             let url = require_non_blank(secrets.feishu_webhook_url.as_ref(), "feishu_webhook_url")?;
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                return Err(NotifyError::InvalidConfig(
-                    "feishu_webhook_url must start with http:// or https://".into(),
-                ));
-            }
+            validate_feishu_webhook_url(url)?;
             Ok(())
         }
         ChannelKind::WechatPushPlus | ChannelKind::VoicePhonePushPlus => {
@@ -88,7 +108,7 @@ pub async fn send_channel_payload(
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| NotifyError::HttpFailed(e.to_string()))?;
+                .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code", "StatusCode"], &[0]).await
         }
         ChannelKind::WechatPushPlus => {
@@ -105,7 +125,7 @@ pub async fn send_channel_payload(
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| NotifyError::HttpFailed(e.to_string()))?;
+                .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code"], &[200]).await
         }
         ChannelKind::WechatWxPusher => {
@@ -123,7 +143,7 @@ pub async fn send_channel_payload(
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| NotifyError::HttpFailed(e.to_string()))?;
+                .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code"], &[1000]).await
         }
         ChannelKind::VoicePhonePushPlus => {
@@ -145,7 +165,7 @@ pub async fn send_channel_payload(
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| NotifyError::HttpFailed(e.to_string()))?;
+                .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code"], &[200]).await
         }
         ChannelKind::VoicePhoneMiaotixing => {
@@ -156,7 +176,7 @@ pub async fn send_channel_payload(
                 .form(&[("id", id), ("text", spoken.as_str()), ("type", "json")])
                 .send()
                 .await
-                .map_err(|e| NotifyError::HttpFailed(e.to_string()))?;
+                .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code"], &[0, 200]).await
         }
     }
@@ -182,7 +202,7 @@ async fn verify_provider_response(
     let text = resp
         .text()
         .await
-        .map_err(|e| NotifyError::HttpFailed(e.to_string()))?;
+        .map_err(map_reqwest_err)?;
     if text.trim().is_empty() {
         return Err(NotifyError::HttpFailed(
             "empty response body from notification provider".into(),
