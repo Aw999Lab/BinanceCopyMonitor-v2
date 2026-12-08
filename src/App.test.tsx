@@ -1077,6 +1077,67 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText(/\+888\.88%/)).toBeInTheDocument();
   });
 
+  it('ignores stale out-of-order trader-snapshot-updated events so 操作时间线 & 最新操作记录 counts do not drop on tab switch', async () => {
+    const user = userEvent.setup();
+    const hooks: {
+      emitSnapshot?: (snap: Awaited<ReturnType<BcmBridge['getTraderSnapshot']>>) => void;
+    } = {};
+
+    const baseBridge = createMockBridge();
+    const baseSnap = await baseBridge.getTraderSnapshot('5108371059752839168', '30D');
+    const fullOrders = Array.from({ length: 300 }, (_, i) => ({
+      symbol: 'BTCUSDT',
+      side: i % 2 === 0 ? 'BUY' : 'SELL',
+      position_side: 'LONG',
+      executed_qty: 1,
+      avg_price: 90000 + i,
+      total_pnl: 0,
+      order_time_ms: 1796400000000 - i * 600000,
+      order_update_time_ms: 1796400000000 - i * 600000,
+    }));
+    const fullTimeline = Array.from({ length: 146 }, (_, i) => ({
+      ...baseSnap.timeline[0],
+      id: `tl-${i}`,
+      start_time_ms: 1796400000000 - i * 600000,
+      end_time_ms: 1796400000000 - i * 600000,
+    }));
+    const freshSnap = {
+      ...baseSnap,
+      timeline: fullTimeline,
+      recent_orders: fullOrders,
+      fetched_at_ms: 2_000_000_000_000,
+    };
+
+    const bridge = createMockBridge({
+      getTraderSnapshot: vi.fn().mockResolvedValue(freshSnap),
+      onTraderSnapshotUpdated: vi.fn().mockImplementation((cb) => {
+        hooks.emitSnapshot = cb;
+        return Promise.resolve(() => {});
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '跟单交易' }));
+    await user.click(await screen.findByText('鎏渊'));
+
+    expect(await screen.findByRole('button', { name: /操作时间线 \(146\)/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /最新操作记录 \(300\)/ })).toBeInTheDocument();
+
+    // Simulate a stale out-of-order background snapshot arriving with older fetched_at_ms & truncated arrays
+    await act(async () => {
+      hooks.emitSnapshot?.({
+        ...freshSnap,
+        timeline: fullTimeline.slice(0, 55),
+        recent_orders: fullOrders.slice(0, 100),
+        fetched_at_ms: 1_999_999_990_000,
+      });
+    });
+
+    await user.click(screen.getByRole('button', { name: /操作时间线/ }));
+    expect(screen.getByRole('button', { name: /操作时间线 \(146\)/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /最新操作记录 \(300\)/ })).toBeInTheDocument();
+  }, 15_000);
+
   it('renders 1:1 数据与异动 (CoinGlass derivatives + 短线精灵), creates custom price phone alert rule, saves anomaly thresholds, and syncs live 市场异动 in 合约 tab', async () => {
     const user = userEvent.setup();
     const bridge = createMockBridge();
