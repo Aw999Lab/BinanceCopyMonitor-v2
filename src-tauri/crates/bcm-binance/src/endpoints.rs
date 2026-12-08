@@ -38,9 +38,11 @@ struct ClientTarget<'a> {
     via_proxy: bool,
     skip_loopback: bool,
     record_failures: bool,
+    abort_if_proxy_preferred: bool,
 }
 
 const THROTTLE_RETRY_BACKOFF_MS: &[u64] = &[750, 1600, 3200];
+const PROBE_MAX_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_IP_BAN_COOLDOWN_SECS: u64 = 60;
 const MIN_IP_BAN_COOLDOWN_SECS: u64 = 5;
 const MAX_IP_BAN_COOLDOWN_SECS: u64 = 300;
@@ -51,6 +53,7 @@ pub struct EndpointPool {
     primary_uses_proxy: bool,
     fallback_proxy_client: Option<reqwest::Client>,
     prefer_fallback_proxy: AtomicBool,
+    request_timeout: Duration,
     state: RwLock<Vec<EndpointHealth>>,
     cooldowns: RwLock<HashMap<(String, bool), Instant>>,
     rate_limit_until: RwLock<Option<Instant>>,
@@ -162,6 +165,7 @@ impl EndpointPool {
             primary_uses_proxy,
             fallback_proxy_client,
             prefer_fallback_proxy: AtomicBool::new(false),
+            request_timeout: timeout,
             state: RwLock::new(initial_state),
             cooldowns: RwLock::new(HashMap::new()),
             rate_limit_until: RwLock::new(None),
@@ -198,6 +202,7 @@ impl EndpointPool {
             primary_uses_proxy: false,
             fallback_proxy_client: Some(fallback_client),
             prefer_fallback_proxy: AtomicBool::new(prefer_fallback),
+            request_timeout: timeout,
             state: RwLock::new(initial_state),
             cooldowns: RwLock::new(HashMap::new()),
             rate_limit_until: RwLock::new(None),
@@ -218,13 +223,9 @@ impl EndpointPool {
         self.prefer_fallback_proxy.load(Ordering::Relaxed)
     }
 
-    async fn fetch_checked(
-        client: &reqwest::Client,
-        base_url: &str,
-        path_and_query: &str,
-        post_body: Option<&serde_json::Value>,
-    ) -> Result<(serde_json::Value, u64), BinanceNetError> {
-        Self::fetch_checked_with_headers(client, base_url, path_and_query, post_body, None).await
+    #[cfg(test)]
+    pub(crate) fn set_prefer_fallback_proxy_for_test(&self, val: bool) {
+        self.prefer_fallback_proxy.store(val, Ordering::Relaxed);
     }
 
     async fn fetch_checked_with_headers(
@@ -234,6 +235,25 @@ impl EndpointPool {
         post_body: Option<&serde_json::Value>,
         extra_headers: Option<&[(&str, &str)]>,
     ) -> Result<(serde_json::Value, u64), BinanceNetError> {
+        Self::fetch_checked_with_options(
+            client,
+            base_url,
+            path_and_query,
+            post_body,
+            extra_headers,
+            None,
+        )
+        .await
+    }
+
+    async fn fetch_checked_with_options(
+        client: &reqwest::Client,
+        base_url: &str,
+        path_and_query: &str,
+        post_body: Option<&serde_json::Value>,
+        extra_headers: Option<&[(&str, &str)]>,
+        timeout_override: Option<Duration>,
+    ) -> Result<(serde_json::Value, u64), BinanceNetError> {
         let sep = if path_and_query.starts_with('/') { "" } else { "/" };
         let url = format!("{}{}{}", base_url.trim_end_matches('/'), sep, path_and_query);
         let started = Instant::now();
@@ -242,6 +262,9 @@ impl EndpointPool {
             Some(body) => client.post(&url).json(body),
             None => client.get(&url),
         };
+        if let Some(timeout) = timeout_override {
+            req = req.timeout(timeout);
+        }
         if let Some(headers) = extra_headers {
             for (k, v) in headers {
                 req = req.header(*k, *v);
@@ -379,12 +402,22 @@ impl EndpointPool {
         };
 
         let primary_proxy = self.primary_uses_proxy;
+        let probe_timeout = self.request_timeout.min(PROBE_MAX_TIMEOUT);
         let futures = urls.into_iter().map(|base_url| {
             let client = self.primary_client.clone();
             let fallback = self.fallback_proxy_client.clone();
             let path = health_path.to_string();
             async move {
-                match Self::fetch_checked(&client, &base_url, &path, None).await {
+                match Self::fetch_checked_with_options(
+                    &client,
+                    &base_url,
+                    &path,
+                    None,
+                    None,
+                    Some(probe_timeout),
+                )
+                .await
+                {
                     Ok((_, latency_ms)) => (
                         EndpointHealth {
                             base_url,
@@ -398,8 +431,15 @@ impl EndpointPool {
                     Err(primary_err) => {
                         if let Some(sys_client) = fallback {
                             if !base_url.starts_with("http://127.0.0.1") {
-                                if let Ok((_, latency_ms)) =
-                                    Self::fetch_checked(&sys_client, &base_url, &path, None).await
+                                if let Ok((_, latency_ms)) = Self::fetch_checked_with_options(
+                                    &sys_client,
+                                    &base_url,
+                                    &path,
+                                    None,
+                                    None,
+                                    Some(probe_timeout),
+                                )
+                                .await
                                 {
                                     return (
                                         EndpointHealth {
@@ -489,6 +529,9 @@ impl EndpointPool {
         let mut any_throttle = false;
 
         for base_url in urls {
+            if target.abort_if_proxy_preferred && self.prefer_fallback_proxy.load(Ordering::Relaxed) {
+                break;
+            }
             if target.skip_loopback && base_url.starts_with("http://127.0.0.1") {
                 continue;
             }
@@ -581,7 +624,11 @@ impl EndpointPool {
                     any_non_transport,
                     any_throttle,
                 }) => {
-                    if any_throttle && attempt < THROTTLE_RETRY_BACKOFF_MS.len() {
+                    if any_throttle
+                        && attempt < THROTTLE_RETRY_BACKOFF_MS.len()
+                        && !(target.abort_if_proxy_preferred
+                            && self.prefer_fallback_proxy.load(Ordering::Relaxed))
+                    {
                         let delay_ms = THROTTLE_RETRY_BACKOFF_MS[attempt];
                         attempt += 1;
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -624,6 +671,7 @@ impl EndpointPool {
                     via_proxy: true,
                     skip_loopback: true,
                     record_failures: true,
+                    abort_if_proxy_preferred: false,
                 };
                 match self
                     .try_client_with_throttle_retries(&proxy_target, &urls, &req)
@@ -652,6 +700,9 @@ impl EndpointPool {
             via_proxy: self.primary_uses_proxy,
             skip_loopback: false,
             record_failures: preferred_proxy_transport_errors.is_none(),
+            abort_if_proxy_preferred: !tried_fallback_proxy
+                && !self.primary_uses_proxy
+                && self.fallback_proxy_client.is_some(),
         };
         let primary_errors = match self
             .try_client_with_throttle_retries(&primary_target, &urls, &req)
@@ -667,6 +718,7 @@ impl EndpointPool {
             Err(ClientPassFailure::Endpoints { errors, .. }) => errors,
         };
 
+        let mut fallback_transport_errors: Option<Vec<String>> = None;
         if !tried_fallback_proxy {
             if let Some(sys_client) = &self.fallback_proxy_client {
                 let proxy_target = ClientTarget {
@@ -674,6 +726,7 @@ impl EndpointPool {
                     via_proxy: true,
                     skip_loopback: true,
                     record_failures: true,
+                    abort_if_proxy_preferred: false,
                 };
                 match self
                     .try_client_with_throttle_retries(&proxy_target, &urls, &req)
@@ -695,6 +748,7 @@ impl EndpointPool {
                                 sys_errors.join("; "),
                             ));
                         }
+                        fallback_transport_errors = Some(sys_errors);
                     }
                 }
             }
@@ -706,9 +760,11 @@ impl EndpointPool {
             ));
         }
 
-        Err(BinanceNetError::AllEndpointsFailed(
-            primary_errors.join("; "),
-        ))
+        let mut all_errors = primary_errors;
+        if let Some(sys_errors) = fallback_transport_errors {
+            all_errors.extend(sys_errors);
+        }
+        Err(BinanceNetError::AllEndpointsFailed(all_errors.join("; ")))
     }
 
     async fn record_outcome(

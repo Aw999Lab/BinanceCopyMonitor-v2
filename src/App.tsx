@@ -51,6 +51,18 @@ import { parseFuturesSymbolInput } from './utils/symbolInput';
 
 type NavSection = 'futures' | 'copy' | 'data' | 'square' | 'academy' | 'strategy';
 
+function mergeSquarePosts(
+  primary: SquarePost[],
+  secondary: SquarePost[],
+  limit = 60,
+): SquarePost[] {
+  const merged = new Map<string, SquarePost>();
+  for (const p of [...primary, ...secondary]) {
+    if (!merged.has(p.id)) merged.set(p.id, p);
+  }
+  return Array.from(merged.values()).slice(0, limit);
+}
+
 const DEFAULT_ANOMALY_CONFIG: AnomalyRuleConfig = {
   rapid_move_1m_pct: 2.2,
   rapid_move_5m_pct: 4.0,
@@ -227,6 +239,21 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   }, []);
 
   useEffect(() => {
+    if (isOverlayWindow || section !== 'square') return;
+    let active = true;
+    void bridge
+      .listCachedSquarePosts(60)
+      .then((rows) => {
+        if (!active || rows.length === 0) return;
+        setCachedSquarePosts((prev) => mergeSquarePosts(rows, prev, 60));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [bridge, isOverlayWindow, section]);
+
+  useEffect(() => {
     let mounted = true;
     let unlistenTicks: (() => void) | undefined;
     let unlistenAlerts: (() => void) | undefined;
@@ -309,7 +336,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       if (btcOv) setBtcDerivatives(btcOv);
       setWatchedSquareCreators(sqCreators);
       setSquareBookmarks(sqBookmarks);
-      setCachedSquarePosts(sqCached);
+      setCachedSquarePosts((prev) => mergeSquarePosts(prev, sqCached, 60));
       if (watched.length > 0) {
         setBenchmarkTraderId((prev) => prev ?? watched[0].portfolio_id);
       }
@@ -809,13 +836,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           onRefreshWatchedCreators={setWatchedSquareCreators}
           onRefreshBookmarks={setSquareBookmarks}
           onCachePosts={(posts) =>
-            setCachedSquarePosts((prev) => {
-              const merged = new Map<string, SquarePost>();
-              for (const p of [...posts, ...prev]) {
-                if (!merged.has(p.id)) merged.set(p.id, p);
-              }
-              return Array.from(merged.values()).slice(0, 60);
-            })
+            setCachedSquarePosts((prev) => mergeSquarePosts(posts, prev, 60))
           }
           onJumpToFuturesChart={(sym) => {
             setActiveSymbol(parseFuturesSymbolInput(sym) ?? 'BTCUSDT');

@@ -197,27 +197,33 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let pool = state_probe.endpoint_pool.read().await.clone();
                 let bapi = state_probe.bapi_pool.read().await.clone();
-                let _ = tokio::join!(
-                    pool.probe_all("/fapi/v1/time"),
-                    bapi.probe_all("/bapi/futures/v1/public/future/common/get-funding-info")
-                );
-                let client = state_probe.futures_client().await;
-                let warm_square_query = SquareFeedQuery {
-                    tab: SquareFeedTab::Discover,
-                    page_index: 1,
-                    page_size: 12,
-                    coin: None,
+                let state_fapi = state_probe.clone();
+                let fapi_warm = async move {
+                    let _ = pool.probe_all("/fapi/v1/time").await;
+                    let client = state_fapi.futures_client().await;
+                    if let Ok(ticks) = client.fetch_24hr_tickers().await {
+                        let _ = state_fapi.ticker_tx.send(ticks);
+                    }
                 };
-                let (ticks_res, _) = tokio::join!(
-                    client.fetch_24hr_tickers(),
-                    state_probe.get_or_fetch_square_feed(
-                        &warm_square_query,
-                        AppCoreState::SQUARE_FEED_CACHE_TTL_MS,
-                    )
-                );
-                if let Ok(ticks) = ticks_res {
-                    let _ = state_probe.ticker_tx.send(ticks);
-                }
+                let state_bapi = state_probe.clone();
+                let bapi_warm = async move {
+                    let _ = bapi
+                        .probe_all("/bapi/futures/v1/public/future/common/get-funding-info")
+                        .await;
+                    let warm_square_query = SquareFeedQuery {
+                        tab: SquareFeedTab::Discover,
+                        page_index: 1,
+                        page_size: 12,
+                        coin: None,
+                    };
+                    let _ = state_bapi
+                        .get_or_fetch_square_feed(
+                            &warm_square_query,
+                            AppCoreState::SQUARE_FEED_CACHE_TTL_MS,
+                        )
+                        .await;
+                };
+                tokio::join!(fapi_warm, bapi_warm);
             });
 
             let state_rest_ticker = state.clone();

@@ -497,7 +497,7 @@ impl AppCoreState {
     }
 
     pub const DERIVATIVES_CACHE_TTL_MS: i64 = 25_000;
-    pub const SQUARE_FEED_CACHE_TTL_MS: i64 = 25_000;
+    pub const SQUARE_FEED_CACHE_TTL_MS: i64 = 45_000;
 
     fn normalize_square_feed_key(query: &SquareFeedQuery) -> SquareFeedCacheKey {
         let tab_code = match query.tab {

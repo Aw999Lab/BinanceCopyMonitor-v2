@@ -716,4 +716,227 @@ mod tests {
             "HTTP 200 90801003 IP rate-limit must NOT immediately hammer sibling mirror B in the same pass"
         );
     }
+
+    #[tokio::test]
+    async fn test_probe_all_caps_stalled_direct_probe_timeout_and_switches_to_fallback_proxy() {
+        let stalled_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stalled");
+        let stalled_port = stalled_listener.local_addr().expect("stalled addr").port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = stalled_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"code":"000000","data":[],"success":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 10s request timeout (matching BAPI_POOL_TIMEOUT_SECS); probe_all must cap direct hang well below 10s.
+        let pool = EndpointPool::new_with_fallback_proxy_for_test(
+            vec![format!("http://localhost:{stalled_port}")],
+            &format!("http://{proxy_addr}"),
+            false,
+            Duration::from_secs(10),
+        )
+        .expect("pool");
+
+        let report = tokio::time::timeout(
+            Duration::from_secs(6),
+            pool.probe_all("/bapi/futures/v1/public/future/common/get-funding-info"),
+        )
+        .await
+        .expect("probe_all must cap stalled direct probe timeout below 6s and recover via proxy");
+        assert_eq!(report.len(), 1);
+        assert!(report[0].healthy);
+        assert!(report[0].via_proxy);
+        assert!(pool.prefers_fallback_proxy());
+    }
+
+    #[tokio::test]
+    async fn test_direct_pass_aborts_remaining_mirrors_when_proxy_preference_flips_mid_flight() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let mirror_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+        let port_a = mirror_a.local_addr().expect("addr a").port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = mirror_a.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mirror_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+        let port_b = mirror_b.local_addr().expect("addr b").port();
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let hits_b_c = hits_b.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = mirror_b.accept().await {
+                let h = hits_b_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"code":"000000","data":{"contents":[]},"success":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"code":"000000","data":{"contents":[{"id":"via-proxy"}]},"success":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new_with_fallback_proxy_for_test(
+                vec![
+                    format!("http://localhost:{port_a}"),
+                    format!("http://localhost:{port_b}"),
+                ],
+                &format!("http://{proxy_addr}"),
+                false,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+
+        let pool_flip = pool.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            pool_flip.set_prefer_fallback_proxy_for_test(true);
+        });
+
+        let res = pool
+            .post_json(
+                "/bapi/composite/v2/friendly/pgc/feed/community/list",
+                &serde_json::json!({"pageIndex": 1, "pageSize": 12}),
+            )
+            .await
+            .expect("should fall back to proxy and succeed");
+        assert_eq!(res["data"]["contents"][0]["id"], "via-proxy");
+        assert_eq!(
+            hits_b.load(Ordering::SeqCst),
+            0,
+            "Once prefer_fallback_proxy flips true mid-flight, direct pass must abort remaining direct mirrors and switch to proxy"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_aborted_direct_pass_preserves_proxy_transport_error_context() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let mirror_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+        let port_a = mirror_a.local_addr().expect("addr a").port();
+        let hits_a = Arc::new(AtomicUsize::new(0));
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new_with_fallback_proxy_for_test(
+                vec![format!("http://localhost:{port_a}")],
+                &format!("http://{proxy_addr}"),
+                false,
+                Duration::from_secs(1),
+            )
+            .expect("pool"),
+        );
+
+        let pool_flip = pool.clone();
+        let hits_a_c = hits_a.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = mirror_a.accept().await {
+                let pf = pool_flip.clone();
+                let ha = hits_a_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    ha.fetch_add(1, Ordering::SeqCst);
+                    pf.set_prefer_fallback_proxy_for_test(true);
+                    let body = r#"{"code":"90801003","message":"Too many requests","success":false}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let err = pool
+            .post_json(
+                "/bapi/composite/v2/friendly/pgc/feed/community/list",
+                &serde_json::json!({"pageIndex": 1, "pageSize": 12}),
+            )
+            .await
+            .expect_err("both direct and proxy fail");
+        let elapsed = started.elapsed();
+        let msg = err.to_string();
+        assert_eq!(
+            hits_a.load(Ordering::SeqCst),
+            1,
+            "Must skip direct throttle retry once prefer_fallback_proxy flipped true"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "Must not stack 750ms direct retry delay on top of 600ms rate-limit gate (elapsed={elapsed:?})"
+        );
+        assert!(
+            msg.contains("90801003") && msg.contains("network transport error"),
+            "AllEndpointsFailed must preserve both direct and proxy error context: {msg}"
+        );
+    }
 }
