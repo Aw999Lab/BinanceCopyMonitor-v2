@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import type {
   AppSettings,
   AppUpdateInfo,
@@ -220,6 +221,14 @@ export function NotificationAndNetDrawer({
       ? 'VoicePhoneMiaotixing'
       : 'VoicePhonePushPlus';
 
+  const voiceSecretConfigured =
+    settings.voice_phone_provider === 'Miaotixing'
+      ? Boolean(secretStatus?.has_miaotixing_id)
+      : Boolean(secretStatus?.has_pushplus_token);
+  const voiceReady = settings.voice_phone_enabled && voiceSecretConfigured;
+  const pushplusConfigured = Boolean(secretStatus?.has_pushplus_token);
+  const feishuConfigured = Boolean(secretStatus?.has_feishu_webhook);
+
   return (
     <div className="bn-drawer-backdrop" onClick={onClose}>
       <aside
@@ -391,7 +400,7 @@ export function NotificationAndNetDrawer({
 
               <div style={{ marginTop: 4 }}>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
-                  PushPlus Token（微信推送 + 语音电话共用 · 当前：{secretStatus?.pushplus_token_masked ?? '<empty>'}）
+                  PushPlus Token（微信推送 + 语音电话共用 · 当前：{formatSecretStatusLabel(secretStatus?.pushplus_token_masked)}）
                 </div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <div className="bn-field" style={{ flex: 1, height: 34 }}>
@@ -410,7 +419,7 @@ export function NotificationAndNetDrawer({
 
               <div>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
-                  喵提醒双保险 ID（当前：{secretStatus?.miaotixing_id_masked ?? '<empty>'}）
+                  喵提醒双保险 ID（当前：{formatSecretStatusLabel(secretStatus?.miaotixing_id_masked)}）
                 </div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <div className="bn-field" style={{ flex: 1, height: 34 }}>
@@ -430,8 +439,14 @@ export function NotificationAndNetDrawer({
               <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
                 <button
                   type="button"
-                  className="bn-btn-yellow"
-                  style={{ flex: 1 }}
+                  className={voiceReady ? 'bn-btn-yellow' : 'bn-btn-gray'}
+                  disabled={!voiceSecretConfigured}
+                  title={!voiceSecretConfigured ? '请先在上方保存语音通道密钥' : undefined}
+                  style={{
+                    flex: 1,
+                    opacity: voiceSecretConfigured ? 1 : 0.55,
+                    cursor: voiceSecretConfigured ? 'pointer' : 'not-allowed',
+                  }}
                   onClick={() => void handleTestChannel(activeVoiceKind)}
                 >
                   拨打测试电话
@@ -439,11 +454,24 @@ export function NotificationAndNetDrawer({
                 <button
                   type="button"
                   className="bn-btn-gray"
+                  disabled={!pushplusConfigured}
+                  title={!pushplusConfigured ? '请先在上方保存 PushPlus Token' : undefined}
+                  style={{
+                    opacity: pushplusConfigured ? 1 : 0.55,
+                    cursor: pushplusConfigured ? 'pointer' : 'not-allowed',
+                  }}
                   onClick={() => void handleTestChannel('WechatPushPlus')}
                 >
                   发送微信测试
                 </button>
               </div>
+              {!voiceReady && (
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                  {!voiceSecretConfigured
+                    ? `前置提示：请先在上方保存 ${settings.voice_phone_provider === 'Miaotixing' ? '喵提醒双保险 ID' : 'PushPlus Token'}，开启开关后即可拨打测试电话。`
+                    : '前置提示：密钥已保存，开启上方「启用紧急语音电话呼叫」开关后即可真实拨号。'}
+                </div>
+              )}
             </div>
 
             <div
@@ -491,7 +519,7 @@ export function NotificationAndNetDrawer({
                 />
               </label>
               <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span>飞书机器人富文本卡片（当前：{secretStatus?.feishu_webhook_masked ?? '<empty>'}）</span>
+                <span>飞书机器人富文本卡片（当前：{formatSecretStatusLabel(secretStatus?.feishu_webhook_masked)}）</span>
                 <input
                   type="checkbox"
                   checked={settings.feishu_enabled}
@@ -517,6 +545,12 @@ export function NotificationAndNetDrawer({
                 <button
                   type="button"
                   className="bn-btn-gray"
+                  disabled={!feishuConfigured}
+                  title={!feishuConfigured ? '请先保存飞书 Webhook 地址' : undefined}
+                  style={{
+                    opacity: feishuConfigured ? 1 : 0.55,
+                    cursor: feishuConfigured ? 'pointer' : 'not-allowed',
+                  }}
                   onClick={() => void handleTestChannel('FeishuWebhook')}
                 >
                   测飞书
@@ -524,7 +558,7 @@ export function NotificationAndNetDrawer({
               </div>
 
               <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span>WxPusher 微信通道（UID：{secretStatus?.wxpusher_uid_masked ?? '<empty>'}）</span>
+                <span>WxPusher 微信通道（UID：{formatSecretStatusLabel(secretStatus?.wxpusher_uid_masked)}）</span>
                 <input
                   type="checkbox"
                   checked={settings.wxpusher_enabled}
@@ -557,7 +591,7 @@ export function NotificationAndNetDrawer({
 
               <div style={{ marginTop: 4 }}>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
-                  可选 CoinGlass Open API Key（爆仓增强 · 当前：{secretStatus?.coinglass_api_key_masked ?? '<empty>'}）
+                  可选 CoinGlass Open API Key（爆仓增强 · 当前：{formatSecretStatusLabel(secretStatus?.coinglass_api_key_masked)}）
                 </div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <div className="bn-field" style={{ flex: 1, height: 32 }}>
@@ -738,7 +772,7 @@ export function NotificationAndNetDrawer({
 
               <div>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
-                  Binance 只读 API Key（当前：{secretStatus?.binance_readonly_api_key_masked ?? '<empty>'}）
+                  Binance 只读 API Key（当前：{formatSecretStatusLabel(secretStatus?.binance_readonly_api_key_masked)}）
                 </div>
                 <div className="bn-field" style={{ height: 34 }}>
                   <input
@@ -752,7 +786,7 @@ export function NotificationAndNetDrawer({
 
               <div>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
-                  Binance 只读 API Secret（当前：{secretStatus?.binance_readonly_api_secret_masked ?? '<empty>'}）
+                  Binance 只读 API Secret（当前：{formatSecretStatusLabel(secretStatus?.binance_readonly_api_secret_masked)}）
                 </div>
                 <div className="bn-field" style={{ height: 34 }}>
                   <input

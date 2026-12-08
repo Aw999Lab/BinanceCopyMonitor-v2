@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import type {
   BacktestReport,
   BcmBridge,
@@ -656,7 +657,7 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
             <div style={{ marginTop: 6, padding: 12, borderRadius: 6, background: 'var(--color-Bg)', border: '1px solid var(--color-Line)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 12, fontSize: 12 }}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div style={{ fontWeight: 700 }}>
-                  Binance Futures Testnet API（加密存储：{secretStatus?.binance_testnet_api_key_masked ?? '<empty>'}）
+                  Binance Futures Testnet API（加密存储：{formatSecretStatusLabel(secretStatus?.binance_testnet_api_key_masked)}）
                 </div>
                 <input
                   type="password"
@@ -727,7 +728,7 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                   />
                   <input
                     type="password"
-                    placeholder={`AI Key (${secretStatus?.ai_filter_api_key_masked ?? '<empty>'})`}
+                    placeholder={`AI Key (${formatSecretStatusLabel(secretStatus?.ai_filter_api_key_masked)})`}
                     value={aiKeyInput}
                     onChange={(e) => setAiKeyInput(e.target.value)}
                     style={{ flex: 1, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
