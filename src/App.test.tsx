@@ -2550,4 +2550,38 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText('买入 (做多)')).toBeInTheDocument();
     expect(screen.queryByText('BUY (LONG)')).not.toBeInTheDocument();
   });
+
+  it('keeps clear spacing for phone-cooldown HelpTip and unclipped search inputs on Futures, Radar, and Academy (#100)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    // 1. Futures: 语音电话防骚扰锁 label & HelpTip have >= 6px gap and search input keeps full placeholder
+    const phoneLabel = await screen.findByText('语音电话防骚扰锁');
+    const statKey = phoneLabel.closest('.sym-stat-k') as HTMLElement | null;
+    expect(statKey).toBeTruthy();
+    expect(statKey?.style.gap).toBe('6px');
+    expect(statKey?.querySelector('button[aria-label="解释：语音电话防骚扰锁"]')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('搜合约 SUIUSDT')).toBeInTheDocument();
+
+    // 2. Anomaly Radar: search field width >= 144px so "合约如 XRPUSDT" is not truncated
+    await user.click(screen.getByRole('button', { name: '数据与异动' }));
+    const radarInput = await screen.findByPlaceholderText('合约如 XRPUSDT');
+    const radarField = radarInput.closest('.bn-field') as HTMLElement | null;
+    expect(radarField).toBeTruthy();
+    expect(parseFloat(radarField?.style.width || '0')).toBeGreaterThanOrEqual(144);
+
+    // 3. Academy: search field uses .ac-search-field and non-truncated placeholder
+    await user.click(screen.getByRole('button', { name: '学院' }));
+    const academyInput = await screen.findByLabelText('离线搜索交易学院课程');
+    expect(academyInput.closest('.bn-field')).toHaveClass('ac-search-field');
+    expect(academyInput).toHaveAttribute('placeholder', '搜索课程关键词（如 强平 / 马丁 / OI）');
+
+    // 4. Copy-Trading sibling: desktop search field widened to >= 280px
+    await user.click(screen.getByRole('button', { name: '跟单交易' }));
+    const ctSearchInput = await screen.findByPlaceholderText('搜索交易员昵称或粘贴 Portfolio ID');
+    const ctField = ctSearchInput.closest('.ct-search-field') as HTMLElement | null;
+    expect(ctField).toBeTruthy();
+    expect(parseFloat(ctField?.style.width || '0')).toBeGreaterThanOrEqual(280);
+  });
 });
