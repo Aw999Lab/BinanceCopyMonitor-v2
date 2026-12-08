@@ -128,10 +128,28 @@ export const CopyTradingView = memo(function CopyTradingView({
     !hideFull &&
     debouncedNickname === '';
 
+  useEffect(() => {
+    if (cachedLobby) return;
+    let active = true;
+    void bridge
+      .getCachedCopyLobby?.()
+      ?.then((page) => {
+        if (active && page && page.items.length > 0) {
+          onCacheLobbyRef.current?.(page);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [bridge, cachedLobby]);
+
   const loadLobby = useCallback(
     async (force = false) => {
       const reqSeq = ++lobbyReqSeqRef.current;
-      setHasLiveLobbyResult(false);
+      if (!force) {
+        setHasLiveLobbyResult(false);
+      }
       setLoadingLobby(true);
       setLobbyError(null);
       try {
@@ -159,6 +177,7 @@ export const CopyTradingView = memo(function CopyTradingView({
         }
       } catch (err) {
         if (reqSeq !== lobbyReqSeqRef.current) return;
+        setHasLiveLobbyResult(false);
         setLobbyState({
           items: [],
           timeRange,
@@ -470,7 +489,6 @@ export const CopyTradingView = memo(function CopyTradingView({
     : !hasLiveLobbyResult && isDefaultLobbyQuery && cachedLobby && cachedLobby.items.length > 0
       ? cachedLobby.items
       : [];
-  const showingCachedFallback = !hasLiveLobbyResult && displayedItems.length > 0;
   const displayTimeRange = hasLiveLobbyResult ? lobbyState.timeRange : timeRange;
   const displayDataType = hasLiveLobbyResult ? lobbyState.dataType : dataType;
   const displaySearchQuery = hasLiveLobbyResult ? lobbyState.searchQuery : debouncedNickname;
@@ -642,7 +660,7 @@ export const CopyTradingView = memo(function CopyTradingView({
             </div>
           )}
 
-          {loadingLobby && showingCachedFallback && (
+          {loadingLobby && displayedItems.length > 0 && (
             <div
               className="ct-empty-msg"
               style={{ color: 'var(--color-SecondaryText)', marginBottom: 12, fontSize: 12 }}

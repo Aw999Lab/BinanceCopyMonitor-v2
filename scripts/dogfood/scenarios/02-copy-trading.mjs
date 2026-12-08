@@ -22,6 +22,41 @@ export async function ensureCopyLobbyReady(page) {
   await lobbyTabBtn.click();
 }
 
+export async function waitForCopyLobbySettled(page) {
+  await page.waitForFunction(
+    () => {
+      const ct = document.querySelector('.ct-container');
+      if (!ct) return false;
+      const text = ct.textContent || '';
+      if (text.includes('大厅加载异常：')) return true;
+      const refreshBtn = ct.querySelector('.ct-refresh-btn');
+      const stillLoading =
+        Boolean(ct.querySelector('.ct-loading-banner')) ||
+        text.includes('正在加载带单员榜单...') ||
+        text.includes('正在同步最新公域带单榜单...') ||
+        Boolean(
+          refreshBtn &&
+            (refreshBtn.hasAttribute('disabled') || refreshBtn.textContent?.includes('刷新中...')),
+        );
+      if (stillLoading) return false;
+      return Boolean(ct.querySelector('.ct-card')) || text.includes('未查询到符合筛选条件的带单项目');
+    },
+    null,
+    { timeout: 20000 },
+  );
+
+  const lobbyText = await page.locator('.ct-container').innerText().catch(() => '');
+  if (lobbyText.includes('大厅加载异常：')) {
+    throw new Error(`Copy Trading lobby failed to load: ${lobbyText.slice(0, 300)}`);
+  }
+
+  const cardCount = await page.locator('.ct-card').count();
+  if (cardCount === 0) {
+    throw new Error('Copy Trading lobby rendered 0 trader cards');
+  }
+  await page.locator('.ct-card').first().waitFor({ state: 'visible', timeout: 5000 });
+}
+
 export async function run(page, ctx) {
   await page.bringToFront().catch(() => {});
   const copyNavBtn = page.getByRole('button', { name: '跟单交易', exact: true });
@@ -31,7 +66,7 @@ export async function run(page, ctx) {
 
   // Ensure we're on the public lobby tab (recovering if a prior failure left detail view open)
   await ensureCopyLobbyReady(page);
-  await page.locator('.ct-card').first().waitFor({ state: 'visible', timeout: 15000 });
+  await waitForCopyLobbySettled(page);
 
   // Pick a trader that is NOT already watched by the user so we can clean up safely
   const targetNickname = await page.evaluate(() => {

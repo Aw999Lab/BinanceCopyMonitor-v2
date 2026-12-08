@@ -3,7 +3,6 @@ use bcm_core::{EndpointHealth, ProxyMode};
 use futures_util::future::join_all;
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
@@ -52,7 +51,7 @@ pub struct EndpointPool {
     primary_client: reqwest::Client,
     primary_uses_proxy: bool,
     fallback_proxy_client: Option<reqwest::Client>,
-    prefer_fallback_proxy: AtomicBool,
+    prefer_proxy_tx: tokio::sync::watch::Sender<bool>,
     request_timeout: Duration,
     #[cfg(test)]
     skip_loopback_fallback: bool,
@@ -176,11 +175,12 @@ impl EndpointPool {
             })
             .collect();
 
+        let (prefer_proxy_tx, _) = tokio::sync::watch::channel(false);
         Ok(Self {
             primary_client,
             primary_uses_proxy,
             fallback_proxy_client,
-            prefer_fallback_proxy: AtomicBool::new(false),
+            prefer_proxy_tx,
             request_timeout: timeout,
             #[cfg(test)]
             skip_loopback_fallback: true,
@@ -215,11 +215,12 @@ impl EndpointPool {
                 last_error: None,
             })
             .collect();
+        let (prefer_proxy_tx, _) = tokio::sync::watch::channel(prefer_fallback);
         Ok(Self {
             primary_client,
             primary_uses_proxy: false,
             fallback_proxy_client: Some(fallback_client),
-            prefer_fallback_proxy: AtomicBool::new(prefer_fallback),
+            prefer_proxy_tx,
             request_timeout: timeout,
             #[cfg(test)]
             skip_loopback_fallback: true,
@@ -243,14 +244,27 @@ impl EndpointPool {
             .unwrap_or(DEFAULT_IP_BAN_COOLDOWN_SECS)
     }
 
+    fn prefer_fallback_proxy(&self) -> bool {
+        *self.prefer_proxy_tx.borrow()
+    }
+
+    fn set_prefer_fallback_proxy(&self, val: bool) {
+        let _ = self.prefer_proxy_tx.send_replace(val);
+    }
+
+    async fn wait_for_proxy_preferred(&self) {
+        let mut rx = self.prefer_proxy_tx.subscribe();
+        let _ = rx.wait_for(|&preferred| preferred).await;
+    }
+
     #[cfg(test)]
     pub(crate) fn prefers_fallback_proxy(&self) -> bool {
-        self.prefer_fallback_proxy.load(Ordering::Relaxed)
+        self.prefer_fallback_proxy()
     }
 
     #[cfg(test)]
     pub(crate) fn set_prefer_fallback_proxy_for_test(&self, val: bool) {
-        self.prefer_fallback_proxy.store(val, Ordering::Relaxed);
+        self.set_prefer_fallback_proxy(val);
     }
 
     async fn fetch_checked_with_timeout(
@@ -543,9 +557,8 @@ impl EndpointPool {
 
         let any_direct_healthy = results.iter().any(|r| r.healthy && !r.via_proxy);
         let any_proxy_healthy = results.iter().any(|r| r.healthy && r.via_proxy);
-        self.prefer_fallback_proxy.store(
+        self.set_prefer_fallback_proxy(
             !self.primary_uses_proxy && !any_direct_healthy && any_proxy_healthy,
-            Ordering::Relaxed,
         );
 
         let mut guard = self.state.write().await;
@@ -587,7 +600,7 @@ impl EndpointPool {
         let mut any_throttle = false;
 
         for base_url in urls {
-            if target.abort_if_proxy_preferred && self.prefer_fallback_proxy.load(Ordering::Relaxed) {
+            if target.abort_if_proxy_preferred && self.prefer_fallback_proxy() {
                 break;
             }
             if target.skip_loopback && base_url.starts_with("http://127.0.0.1") {
@@ -604,15 +617,36 @@ impl EndpointPool {
                 ));
                 continue;
             }
-            match Self::fetch_checked_with_headers(
-                target.client,
-                base_url,
-                req.path_and_query,
-                req.post_body,
-                req.extra_headers,
-            )
-            .await
-            {
+            let fetch_res = if target.abort_if_proxy_preferred {
+                tokio::select! {
+                    _ = async {
+                        self.wait_for_proxy_preferred().await;
+                        // Allow an already-responding socket (e.g. concurrent 90801003/451) a brief
+                        // window to flush its status before cancelling a stalled direct request.
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    } => {
+                        errors.push(format!("{base_url} -> aborted direct pass after proxy became preferred"));
+                        break;
+                    }
+                    res = Self::fetch_checked_with_headers(
+                        target.client,
+                        base_url,
+                        req.path_and_query,
+                        req.post_body,
+                        req.extra_headers,
+                    ) => res,
+                }
+            } else {
+                Self::fetch_checked_with_headers(
+                    target.client,
+                    base_url,
+                    req.path_and_query,
+                    req.post_body,
+                    req.extra_headers,
+                )
+                .await
+            };
+            match fetch_res {
                 Ok((json, latency_ms)) => {
                     self.clear_cooldown(base_url, target.via_proxy).await;
                     self.record_outcome(base_url, Some(latency_ms), true, target.via_proxy, None)
@@ -672,7 +706,21 @@ impl EndpointPool {
         let mut attempt = 0usize;
         loop {
             if attempt == 0 {
-                self.wait_rate_limit_gate().await;
+                if target.abort_if_proxy_preferred {
+                    tokio::select! {
+                        biased;
+                        _ = self.wait_for_proxy_preferred() => {
+                            return Err(ClientPassFailure::Endpoints {
+                                errors: vec!["aborted direct pass after proxy became preferred".into()],
+                                any_non_transport: false,
+                                any_throttle: false,
+                            });
+                        }
+                        _ = self.wait_rate_limit_gate() => {}
+                    }
+                } else {
+                    self.wait_rate_limit_gate().await;
+                }
             }
             match self.try_client_pass(target, urls, req).await {
                 Ok(json) => return Ok(json),
@@ -684,12 +732,26 @@ impl EndpointPool {
                 }) => {
                     if any_throttle
                         && attempt < THROTTLE_RETRY_BACKOFF_MS.len()
-                        && !(target.abort_if_proxy_preferred
-                            && self.prefer_fallback_proxy.load(Ordering::Relaxed))
+                        && !(target.abort_if_proxy_preferred && self.prefer_fallback_proxy())
                     {
                         let delay_ms = THROTTLE_RETRY_BACKOFF_MS[attempt];
                         attempt += 1;
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        if target.abort_if_proxy_preferred {
+                            let aborted = tokio::select! {
+                                biased;
+                                _ = self.wait_for_proxy_preferred() => true,
+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => false,
+                            };
+                            if aborted {
+                                return Err(ClientPassFailure::Endpoints {
+                                    errors,
+                                    any_non_transport,
+                                    any_throttle,
+                                });
+                            }
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
                         continue;
                     }
                     return Err(ClientPassFailure::Endpoints {
@@ -721,7 +783,7 @@ impl EndpointPool {
         let mut tried_fallback_proxy = false;
         let mut preferred_proxy_transport_errors: Option<Vec<String>> = None;
 
-        if self.prefer_fallback_proxy.load(Ordering::Relaxed) {
+        if self.prefer_fallback_proxy() {
             if let Some(sys_client) = &self.fallback_proxy_client {
                 tried_fallback_proxy = true;
                 let proxy_target = ClientTarget {
@@ -768,7 +830,7 @@ impl EndpointPool {
         {
             Ok(json) => {
                 if preferred_proxy_transport_errors.is_some() {
-                    self.prefer_fallback_proxy.store(false, Ordering::Relaxed);
+                    self.set_prefer_fallback_proxy(false);
                 }
                 return Ok(json);
             }
@@ -791,7 +853,7 @@ impl EndpointPool {
                     .await
                 {
                     Ok(json) => {
-                        self.prefer_fallback_proxy.store(true, Ordering::Relaxed);
+                        self.set_prefer_fallback_proxy(true);
                         return Ok(json);
                     }
                     Err(ClientPassFailure::Auth(e)) => return Err(e),
@@ -801,7 +863,7 @@ impl EndpointPool {
                         ..
                     }) => {
                         if any_non_transport {
-                            self.prefer_fallback_proxy.store(true, Ordering::Relaxed);
+                            self.set_prefer_fallback_proxy(true);
                             return Err(BinanceNetError::AllEndpointsFailed(
                                 sys_errors.join("; "),
                             ));

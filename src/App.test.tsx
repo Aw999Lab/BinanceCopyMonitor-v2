@@ -2446,6 +2446,69 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.queryByText('鎏渊')).not.toBeInTheDocument();
   }, 15000);
 
+  it('keeps non-default lobby cards visible during manual refresh and lazily hydrates SQLite fallback (#140)', async () => {
+    const user = userEvent.setup();
+    let resolve7dRefresh!: (v: Awaited<ReturnType<BcmBridge['queryCopyLobby']>>) => void;
+    const pending7dRefresh = new Promise<Awaited<ReturnType<BcmBridge['queryCopyLobby']>>>((res) => {
+      resolve7dRefresh = res;
+    });
+    const card7d = {
+      portfolio_id: '5075281354358777856',
+      nickname: '熬鹰资本',
+      avatar_url: null,
+      current_copy_count: 300,
+      max_copy_count: 500,
+      roi: 88.2,
+      pnl: 150000,
+      aum: 900000,
+      mdd: 9.5,
+      win_rate: 64.0,
+      sharp_ratio: 1.9,
+      tags: [],
+      sparkline: [],
+    };
+    const defaultCachedCard = {
+      ...card7d,
+      portfolio_id: '5108371059752839168',
+      nickname: '鎏渊',
+    };
+
+    const bridge = createMockBridge({
+      // Initial t=0 startup read returns null, simulating prewarm finishing later before CopyTradingView mounts
+      getCachedCopyLobby: vi
+        .fn()
+        .mockResolvedValueOnce(null)
+        .mockResolvedValue({ total: 1, items: [defaultCachedCard] }),
+      queryCopyLobby: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('transient rate limit'))
+        .mockResolvedValueOnce({ total: 1, items: [card7d] })
+        .mockReturnValueOnce(pending7dRefresh),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '跟单交易' }));
+
+    // Even though t=0 getCachedCopyLobby was null, lazy hydration surfaces SQLite fallback when live query fails
+    expect(await screen.findByText(/大厅加载异常：.*transient rate limit/)).toBeInTheDocument();
+    expect(await screen.findByText('鎏渊')).toBeInTheDocument();
+
+    // Switch to 7D -> loads card7d
+    await user.selectOptions(screen.getByDisplayValue('30天'), '7D');
+    expect(await screen.findByText('熬鹰资本')).toBeInTheDocument();
+
+    // Manual refresh on non-default 7D must keep existing cards visible instead of flashing blank/skeleton
+    await user.click(screen.getByRole('button', { name: '刷新榜单' }));
+    expect(screen.getByText('正在同步最新公域带单榜单...')).toBeInTheDocument();
+    expect(screen.getByText('熬鹰资本')).toBeInTheDocument();
+    expect(document.querySelectorAll('.ct-card').length).toBe(1);
+
+    await act(async () => {
+      resolve7dRefresh({ total: 1, items: [card7d] });
+    });
+    expect(screen.queryByText('正在同步最新公域带单榜单...')).not.toBeInTheDocument();
+  }, 15000);
+
   it('guides zero-config newcomers with empty-state CTAs, honest unlinked copy-sizer state, jargon HelpTips, localized 未配置 labels, and weakened unconfigured channel tests (#84)', async () => {
     const user = userEvent.setup();
     const zeroBridge = createMockBridge({

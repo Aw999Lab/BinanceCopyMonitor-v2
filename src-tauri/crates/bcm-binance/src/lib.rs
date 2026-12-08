@@ -1044,4 +1044,71 @@ mod tests {
             "AllEndpointsFailed must preserve both direct and proxy error context: {msg}"
         );
     }
+
+    #[tokio::test]
+    async fn test_stalled_direct_request_aborts_immediately_when_proxy_preferred_flips_true() {
+        use std::sync::Arc;
+
+        let mirror_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+        let port_a = mirror_a.local_addr().expect("addr a").port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = mirror_a.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    // Simulate GFW TLS/response blackhole holding the socket open for 10s
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"code":"000000","data":{"total":1,"list":[{"leadPortfolioId":"5108371059752839168","nickname":"proxy-ok"}]},"success":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new_with_fallback_proxy_for_test(
+                vec![format!("http://localhost:{port_a}")],
+                &format!("http://{proxy_addr}"),
+                false,
+                Duration::from_secs(10),
+            )
+            .expect("pool"),
+        );
+
+        let pool_flip = pool.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            pool_flip.set_prefer_fallback_proxy_for_test(true);
+        });
+
+        let started = std::time::Instant::now();
+        let res = pool
+            .post_json(
+                "/bapi/futures/v1/friendly/future/copy-trade/home-page/query-list",
+                &serde_json::json!({"pageNumber": 1, "pageSize": 20}),
+            )
+            .await
+            .expect("stalled direct request must abort when proxy becomes preferred and succeed via proxy");
+        let elapsed = started.elapsed();
+
+        assert_eq!(res["data"]["list"][0]["nickname"], "proxy-ok");
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "Stalled direct request must abort immediately instead of waiting full 10s timeout (elapsed={elapsed:?})"
+        );
+    }
 }
