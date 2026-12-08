@@ -1,8 +1,10 @@
 use crate::endpoints::SystemProxyDetector;
 use crate::{ensure_rustls_provider, BinanceNetError, EndpointPool};
 use bcm_anomaly::{
-    estimate_liquidation_bands, rank_funding_extremes, DerivativesOverview, FundingRateRankItem,
+    compute_annualized_funding_pct, estimate_liquidation_bands, rank_funding_extremes,
+    sanitize_funding_interval_hours, DerivativesOverview, FundingRateRankItem,
     LiquidationOrderTick, LongShortRatioPoint, OiSeriesPoint, TakerVolumePoint,
+    DEFAULT_FUNDING_INTERVAL_HOURS,
 };
 use bcm_core::ProxyMode;
 use serde_json::Value;
@@ -10,6 +12,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
+
+const FUNDING_INFO_CACHE_TTL_MS: i64 = 10 * 60 * 1000;
+pub type FundingInfoCache = Arc<RwLock<Option<(i64, HashMap<String, u32>)>>>;
 
 fn parse_f64(v: Option<&Value>) -> f64 {
     match v {
@@ -103,6 +108,7 @@ pub struct DerivativesHttpPool {
     detector: SystemProxyDetector,
     cg_client: reqwest::Client,
     cg_cache: CoinGlassCache,
+    funding_info_cache: FundingInfoCache,
 }
 
 impl DerivativesHttpPool {
@@ -123,6 +129,7 @@ impl DerivativesHttpPool {
             detector,
             cg_client,
             cg_cache: new_cg_cache(),
+            funding_info_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -157,7 +164,12 @@ impl DerivativesHttpPool {
         proxy_mode: &ProxyMode,
     ) -> DerivativesClient {
         self.update_proxy(proxy_mode);
-        DerivativesClient::with_shared(pool, self.cg_client.clone(), self.cg_cache.clone())
+        DerivativesClient::with_shared(
+            pool,
+            self.cg_client.clone(),
+            self.cg_cache.clone(),
+            self.funding_info_cache.clone(),
+        )
     }
 
     pub fn matches_proxy(&self, proxy_mode: &ProxyMode) -> bool {
@@ -176,7 +188,12 @@ impl DerivativesHttpPool {
     }
 
     pub fn build_client(&self, pool: Arc<EndpointPool>) -> DerivativesClient {
-        DerivativesClient::with_shared(pool, self.cg_client.clone(), self.cg_cache.clone())
+        DerivativesClient::with_shared(
+            pool,
+            self.cg_client.clone(),
+            self.cg_cache.clone(),
+            self.funding_info_cache.clone(),
+        )
     }
 
     pub fn cg_cache(&self) -> &CoinGlassCache {
@@ -215,6 +232,7 @@ pub struct DerivativesClient {
     pool: Arc<EndpointPool>,
     cg_client: reqwest::Client,
     cg_cache: CoinGlassCache,
+    funding_info_cache: FundingInfoCache,
 }
 
 impl DerivativesClient {
@@ -223,18 +241,25 @@ impl DerivativesClient {
     }
 
     pub fn with_proxy(pool: Arc<EndpointPool>, proxy_mode: &ProxyMode) -> Self {
-        Self::with_shared(pool, build_cg_http_client(proxy_mode), new_cg_cache())
+        Self::with_shared(
+            pool,
+            build_cg_http_client(proxy_mode),
+            new_cg_cache(),
+            Arc::new(RwLock::new(None)),
+        )
     }
 
     pub fn with_shared(
         pool: Arc<EndpointPool>,
         cg_client: reqwest::Client,
         cg_cache: CoinGlassCache,
+        funding_info_cache: FundingInfoCache,
     ) -> Self {
         Self {
             pool,
             cg_client,
             cg_cache,
+            funding_info_cache,
         }
     }
 
@@ -246,6 +271,93 @@ impl DerivativesClient {
         &self.cg_cache
     }
 
+    async fn try_get_or_fetch_funding_intervals(&self, now_ms: i64) -> Option<HashMap<String, u32>> {
+        let stale_fallback = {
+            let guard = self.funding_info_cache.read().await;
+            if let Some((cached_at, map)) = guard.as_ref() {
+                if !map.is_empty() && now_ms.saturating_sub(*cached_at) <= FUNDING_INFO_CACHE_TTL_MS {
+                    return Some(map.clone());
+                }
+                (!map.is_empty()).then(|| map.clone())
+            } else {
+                None
+            }
+        };
+
+        let Ok(root) = self.pool.get_json("/fapi/v1/fundingInfo").await else {
+            return stale_fallback;
+        };
+        let Some(arr) = root.as_array() else {
+            return stale_fallback;
+        };
+
+        let mut fresh = HashMap::with_capacity(arr.len());
+        for row in arr {
+            let Some(sym) = row
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let hours = row
+                .get("fundingIntervalHours")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                })
+                .and_then(|h| u32::try_from(h).ok())
+                .map(sanitize_funding_interval_hours)
+                .unwrap_or(DEFAULT_FUNDING_INTERVAL_HOURS);
+            fresh.insert(sym, hours);
+        }
+
+        if !fresh.is_empty() {
+            let mut w = self.funding_info_cache.write().await;
+            *w = Some((now_ms, fresh.clone()));
+            Some(fresh)
+        } else {
+            stale_fallback
+        }
+    }
+
+    async fn get_or_fetch_funding_intervals(&self, now_ms: i64) -> HashMap<String, u32> {
+        self.try_get_or_fetch_funding_intervals(now_ms)
+            .await
+            .unwrap_or_default()
+    }
+
+    pub async fn get_symbol_funding_interval_hours(&self, symbol: &str, now_ms: i64) -> u32 {
+        let sym = symbol.trim().to_ascii_uppercase();
+        let intervals = self.get_or_fetch_funding_intervals(now_ms).await;
+        intervals
+            .get(&sym)
+            .copied()
+            .map(sanitize_funding_interval_hours)
+            .unwrap_or(DEFAULT_FUNDING_INTERVAL_HOURS)
+    }
+
+    async fn resolve_overview_funding_interval_hours(
+        &self,
+        sym: &str,
+        funding_snapshot: &[FundingRateRankItem],
+        now_ms: i64,
+    ) -> u32 {
+        if let Some(map) = self.try_get_or_fetch_funding_intervals(now_ms).await {
+            return map
+                .get(sym)
+                .copied()
+                .map(sanitize_funding_interval_hours)
+                .unwrap_or(DEFAULT_FUNDING_INTERVAL_HOURS);
+        }
+        funding_snapshot
+            .iter()
+            .find(|r| r.symbol.eq_ignore_ascii_case(sym))
+            .map(|r| sanitize_funding_interval_hours(r.funding_interval_hours))
+            .unwrap_or(DEFAULT_FUNDING_INTERVAL_HOURS)
+    }
+
     pub async fn fetch_perpetual_funding_rates(
         &self,
     ) -> Result<Vec<FundingRateRankItem>, BinanceNetError> {
@@ -253,7 +365,11 @@ impl DerivativesClient {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let root = self.pool.get_json("/fapi/v1/premiumIndex").await?;
+        let (root_res, intervals) = tokio::join!(
+            self.pool.get_json("/fapi/v1/premiumIndex"),
+            self.get_or_fetch_funding_intervals(now_ms)
+        );
+        let root = root_res?;
         let Some(arr) = root.as_array() else {
             return Err(BinanceNetError::InvalidPayload(
                 "expected array from /fapi/v1/premiumIndex".into(),
@@ -278,16 +394,24 @@ impl DerivativesClient {
             if mark_price <= 0.0 {
                 continue;
             }
+            let sym_upper = sym.to_ascii_uppercase();
+            let funding_interval_hours = intervals
+                .get(&sym_upper)
+                .copied()
+                .map(sanitize_funding_interval_hours)
+                .unwrap_or(DEFAULT_FUNDING_INTERVAL_HOURS);
             let rate_raw = parse_f64(row.get("lastFundingRate"));
             let funding_rate_pct = rate_raw * 100.0;
-            let annualized_pct = funding_rate_pct * 3.0 * 365.0;
+            let annualized_pct =
+                compute_annualized_funding_pct(funding_rate_pct, funding_interval_hours);
 
             items.push(FundingRateRankItem {
-                symbol: sym.to_string(),
+                symbol: sym_upper,
                 mark_price,
                 index_price,
                 funding_rate_pct,
                 annualized_pct,
+                funding_interval_hours,
                 next_funding_time_ms,
             });
         }
@@ -382,13 +506,16 @@ impl DerivativesClient {
             }
         };
 
-        let (prem_res, oi_res, oi_5m_opt, ls_res, tk_res, cg_liq_opt) = tokio::join!(
+        let interval_fut = self.resolve_overview_funding_interval_hours(&sym, funding_snapshot, now_ms);
+
+        let (prem_res, oi_res, oi_5m_opt, ls_res, tk_res, cg_liq_opt, funding_interval_hours) = tokio::join!(
             self.pool.get_json(&prem_path),
             self.pool.get_json(&oi_path),
             oi_5m_fut,
             self.pool.get_json(&ls_path),
             self.pool.get_json(&tk_path),
             cg_fut,
+            interval_fut,
         );
 
         let prem = prem_res?;
@@ -396,6 +523,8 @@ impl DerivativesClient {
         let mark_price = parse_f64(prem.get("markPrice"));
         let index_price = parse_f64(prem.get("indexPrice"));
         let funding_rate_pct = parse_f64(prem.get("lastFundingRate")) * 100.0;
+        let annualized_pct =
+            compute_annualized_funding_pct(funding_rate_pct, funding_interval_hours);
         let next_funding_time_ms = parse_i64(prem.get("nextFundingTime"));
 
         let oi_series = parse_oi_series_json(&oi_root);
@@ -522,6 +651,8 @@ impl DerivativesClient {
             mark_price,
             index_price,
             funding_rate_pct,
+            funding_interval_hours,
+            annualized_pct,
             next_funding_time_ms,
             current_oi_usdt,
             oi_change_5m_pct,
@@ -551,11 +682,13 @@ impl DerivativesClient {
 mod tests {
     use super::*;
     use bcm_core::ProxyMode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    async fn spawn_derivatives_router() -> (String, String) {
+    async fn spawn_derivatives_router() -> (String, String, Arc<AtomicUsize>) {
+        let funding_info_hits = Arc::new(AtomicUsize::new(0));
         let l451 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr451 = l451.local_addr().unwrap();
         tokio::spawn(async move {
@@ -572,8 +705,10 @@ mod tests {
 
         let lok = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addrok = lok.local_addr().unwrap();
+        let hits_clone = funding_info_hits.clone();
         tokio::spawn(async move {
             while let Ok((mut s, _)) = lok.accept().await {
+                let hits_req = hits_clone.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = s.read(&mut buf).await.unwrap_or(0);
@@ -584,13 +719,20 @@ mod tests {
                         .map(|d| d.as_millis() as i64)
                         .unwrap_or(0);
                     let fut_next = now_ms + 3_600_000;
-                    let body = if first.contains("/fapi/v1/premiumIndex?symbol=BTCUSDT") {
+                    let body = if first.contains("/fapi/v1/fundingInfo") {
+                        hits_req.fetch_add(1, Ordering::SeqCst);
+                        r#"[{"symbol":"AGTUSDT","fundingIntervalHours":4},{"symbol":"NMRUSDT","fundingIntervalHours":4},{"symbol":"ACEUSDT","fundingIntervalHours":1},{"symbol":"BTCUSDT","fundingIntervalHours":8}]"#.to_string()
+                    } else if first.contains("/fapi/v1/premiumIndex?symbol=NMRUSDT") {
+                        format!(
+                            r#"{{"symbol":"NMRUSDT","markPrice":"12.50","indexPrice":"12.55","lastFundingRate":"-0.014638","nextFundingTime":{fut_next}}}"#
+                        )
+                    } else if first.contains("/fapi/v1/premiumIndex?symbol=BTCUSDT") {
                         format!(
                             r#"{{"symbol":"BTCUSDT","markPrice":"45100.0","indexPrice":"45110.0","lastFundingRate":"-0.0001805","nextFundingTime":{fut_next}}}"#
                         )
                     } else if first.contains("/fapi/v1/premiumIndex") {
                         format!(
-                            r#"[{{"symbol":"BTCUSDT","markPrice":"45100.0","indexPrice":"45110.0","lastFundingRate":"-0.0001805","nextFundingTime":{fut_next}}},{{"symbol":"ETHUSDT_270326","markPrice":"2600.0","indexPrice":"2500.0","lastFundingRate":"0.0","nextFundingTime":0}},{{"symbol":"DEADUSDT","markPrice":"1.0","indexPrice":"1.0","lastFundingRate":"0.025","nextFundingTime":1700000000000}},{{"symbol":"AGTUSDT","markPrice":"0.023","indexPrice":"0.0229","lastFundingRate":"0.0015","nextFundingTime":{fut_next}}}]"#
+                            r#"[{{"symbol":"BTCUSDT","markPrice":"45100.0","indexPrice":"45110.0","lastFundingRate":"-0.0001805","nextFundingTime":{fut_next}}},{{"symbol":"ETHUSDT_270326","markPrice":"2600.0","indexPrice":"2500.0","lastFundingRate":"0.0","nextFundingTime":0}},{{"symbol":"DEADUSDT","markPrice":"1.0","indexPrice":"1.0","lastFundingRate":"0.025","nextFundingTime":1700000000000}},{{"symbol":"AGTUSDT","markPrice":"0.023","indexPrice":"0.0229","lastFundingRate":"0.0015","nextFundingTime":{fut_next}}},{{"symbol":"NMRUSDT","markPrice":"12.50","indexPrice":"12.55","lastFundingRate":"-0.014638","nextFundingTime":{fut_next}}},{{"symbol":"ACEUSDT","markPrice":"0.52","indexPrice":"0.52","lastFundingRate":"-0.000455","nextFundingTime":{fut_next}}},{{"symbol":"ALT8HUSDT","markPrice":"1.20","indexPrice":"1.20","lastFundingRate":"-0.0010","nextFundingTime":{fut_next}}}]"#
                         )
                     } else if first.contains("/futures/data/openInterestHist?symbol=BTCUSDT&period=4h") {
                         r#"[{"symbol":"BTCUSDT","sumOpenInterest":"90000.0","sumOpenInterestValue":"4000000000.0","timestamp":1796400000000},{"symbol":"BTCUSDT","sumOpenInterest":"113700.0","sumOpenInterestValue":"5127870000.0","timestamp":1796414400000}]"#.to_string()
@@ -612,12 +754,12 @@ mod tests {
             }
         });
 
-        (format!("http://{addr451}"), format!("http://{addrok}"))
+        (format!("http://{addr451}"), format!("http://{addrok}"), funding_info_hits)
     }
 
     #[tokio::test]
     async fn test_derivatives_client_fails_over_451_and_filters_delivery_contracts() {
-        let (u451, uok) = spawn_derivatives_router().await;
+        let (u451, uok, funding_info_hits) = spawn_derivatives_router().await;
         let pool = Arc::new(
             EndpointPool::new(vec![u451, uok], ProxyMode::DirectFirstAuto, Duration::from_secs(2))
                 .unwrap(),
@@ -630,16 +772,38 @@ mod tests {
             .expect("failover 451 and parse funding");
         assert_eq!(
             rates.len(),
-            2,
+            5,
             "Delivery ETHUSDT_270326 and delisted past-funding DEADUSDT must both be excluded"
         );
         assert!(rates.iter().all(|r| !r.symbol.contains('_') && r.symbol != "DEADUSDT"));
+
+        // Verify 1h, 4h, 8h (explicit and omitted default) settlement intervals & annualized rates
+        let ace = rates.iter().find(|r| r.symbol == "ACEUSDT").expect("ACEUSDT");
+        assert_eq!(ace.funding_interval_hours, 1);
+        assert!(
+            (ace.annualized_pct - (-0.0455 * 24.0 * 365.0)).abs() < 0.05,
+            "1h contract annualized_pct must be 24*365 multiplier, got {}",
+            ace.annualized_pct
+        );
+
+        let nmr = rates.iter().find(|r| r.symbol == "NMRUSDT").expect("NMRUSDT");
+        assert_eq!(nmr.funding_interval_hours, 4);
+        assert!(
+            (nmr.annualized_pct - (-1.4638 * 6.0 * 365.0)).abs() < 0.05,
+            "4h contract annualized_pct must be 6*365 multiplier, got {}",
+            nmr.annualized_pct
+        );
+
+        let alt8h = rates.iter().find(|r| r.symbol == "ALT8HUSDT").expect("ALT8HUSDT");
+        assert_eq!(alt8h.funding_interval_hours, 8, "Missing symbol in fundingInfo must default to 8h");
+        assert!((alt8h.annualized_pct - (-0.10 * 3.0 * 365.0)).abs() < 0.05);
 
         // Requesting period="4h" MUST still report true 5m OI delta (~3.59%), NOT 4h delta (+28.2%)!
         let ov_4h = client
             .fetch_derivatives_overview("BTCUSDT", "4h", &rates, &[], None)
             .await
             .expect("4h overview");
+        assert_eq!(ov_4h.funding_interval_hours, 8);
         assert!(
             (ov_4h.oi_change_5m_pct - 3.59).abs() < 0.1,
             "4h period view must still report genuine 5m OI delta, got {}",
@@ -664,5 +828,87 @@ mod tests {
         assert!((overview.top_trader_long_pct - 68.17).abs() < 0.05);
         assert_eq!(overview.liquidation_bands.len(), 8);
         assert_eq!(overview.funding_top_positive[0].symbol, "AGTUSDT");
+        assert_eq!(overview.funding_top_positive[0].funding_interval_hours, 4);
+        // Negative leaderboard must sort by annualized: NMRUSDT (-3205.7%, 4h) -> ACEUSDT (-398.6%, 1h) -> ALT8HUSDT (-109.5%, 8h)
+        assert_eq!(
+            overview
+                .funding_top_negative
+                .iter()
+                .map(|i| i.symbol.as_str())
+                .collect::<Vec<_>>(),
+            vec!["NMRUSDT", "ACEUSDT", "ALT8HUSDT", "BTCUSDT"]
+        );
+
+        // Even with empty funding_snapshot, overview for NMRUSDT resolves 4h interval from cached /fapi/v1/fundingInfo
+        let nmr_ov = client
+            .fetch_derivatives_overview("NMRUSDT", "5m", &[], &[], None)
+            .await
+            .expect("nmr overview");
+        assert_eq!(nmr_ov.funding_interval_hours, 4);
+        assert!((nmr_ov.annualized_pct - (-3205.722)).abs() < 0.1);
+
+        // Even if funding_snapshot carried a degraded 8h fallback, warm/live fundingInfo wins
+        let degraded_snapshot = vec![FundingRateRankItem {
+            symbol: "NMRUSDT".into(),
+            mark_price: 12.50,
+            index_price: 12.55,
+            funding_rate_pct: -1.4638,
+            annualized_pct: -1602.9,
+            funding_interval_hours: 8,
+            next_funding_time_ms: 1_796_457_600_000,
+        }];
+        let nmr_healed = client
+            .fetch_derivatives_overview("NMRUSDT", "5m", &degraded_snapshot, &[], None)
+            .await
+            .expect("nmr overview healed from fundingInfo");
+        assert_eq!(nmr_healed.funding_interval_hours, 4);
+        assert!((nmr_healed.annualized_pct - (-3205.722)).abs() < 0.1);
+
+        // Second call must reuse cached fundingInfo (hit count stays 1)
+        let _ = client.fetch_perpetual_funding_rates().await.expect("cached fundingInfo");
+        assert_eq!(funding_info_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live Binance endpoints; run manually for real surface verification"]
+    async fn test_live_binance_funding_info_intervals_and_annualized_ranking() {
+        use crate::DEFAULT_FAPI_ENDPOINTS;
+        let urls: Vec<String> = DEFAULT_FAPI_ENDPOINTS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let pool = Arc::new(
+            EndpointPool::new(urls, ProxyMode::DirectFirstAuto, Duration::from_secs(6)).unwrap(),
+        );
+        let client = DerivativesClient::new(pool);
+        let rates = client
+            .fetch_perpetual_funding_rates()
+            .await
+            .expect("live funding rates");
+        assert!(!rates.is_empty());
+        let non_8h_count = rates.iter().filter(|r| r.funding_interval_hours != 8).count();
+        assert!(
+            non_8h_count > 0,
+            "Expected live perpetuals to contain 1h/4h non-8h contracts"
+        );
+        let (pos, neg) = rank_funding_extremes(&rates, 5);
+        assert!(!pos.is_empty() && !neg.is_empty());
+        for w in pos.windows(2) {
+            assert!(w[0].annualized_pct >= w[1].annualized_pct);
+        }
+        for w in neg.windows(2) {
+            assert!(w[0].annualized_pct <= w[1].annualized_pct);
+        }
+        println!(
+            "LIVE_VERIFY funding: total={} non_8h={} top_pos={:?}({}h, {:.1}%) top_neg={:?}({}h, {:.1}%)",
+            rates.len(),
+            non_8h_count,
+            pos[0].symbol,
+            pos[0].funding_interval_hours,
+            pos[0].annualized_pct,
+            neg[0].symbol,
+            neg[0].funding_interval_hours,
+            neg[0].annualized_pct
+        );
     }
 }

@@ -17,7 +17,7 @@ export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
       tick_size: 0.1,
       step_size: 0.001,
       min_qty: 0.001,
-      min_notional: 100,
+      min_notional: 50,
       price_precision: 1,
       quantity_precision: 3,
     };
@@ -35,7 +35,13 @@ export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
       quantity_precision: 3,
     };
   }
-  if (sym === 'SOLUSDT' || sym === 'BNBUSDT') {
+  if (
+    sym === 'SOLUSDT' ||
+    sym === 'BNBUSDT' ||
+    sym === 'CLUSDT' ||
+    sym === 'MUUSDT' ||
+    sym === 'SNDKUSDT'
+  ) {
     return {
       symbol: sym,
       base_asset: baseAsset,
@@ -48,16 +54,42 @@ export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
       quantity_precision: 2,
     };
   }
-  if (sym === 'DOGEUSDT' || sym === 'XRPUSDT' || sym === 'SUIUSDT') {
+  if (sym === 'DOGEUSDT') {
+    return {
+      symbol: sym,
+      base_asset: baseAsset,
+      quote_asset: quoteAsset,
+      tick_size: 0.00001,
+      step_size: 1,
+      min_qty: 1,
+      min_notional: 5,
+      price_precision: 5,
+      quantity_precision: 0,
+    };
+  }
+  if (sym === 'XRPUSDT' || sym === 'SUIUSDT') {
     return {
       symbol: sym,
       base_asset: baseAsset,
       quote_asset: quoteAsset,
       tick_size: 0.0001,
+      step_size: 0.1,
+      min_qty: 0.1,
+      min_notional: 5,
+      price_precision: 4,
+      quantity_precision: 1,
+    };
+  }
+  if (sym === '1000PEPEUSDT') {
+    return {
+      symbol: sym,
+      base_asset: baseAsset,
+      quote_asset: quoteAsset,
+      tick_size: 0.0000001,
       step_size: 1,
       min_qty: 1,
       min_notional: 5,
-      price_precision: 4,
+      price_precision: 7,
       quantity_precision: 0,
     };
   }

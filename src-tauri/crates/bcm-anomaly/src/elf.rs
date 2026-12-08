@@ -913,6 +913,7 @@ impl ShortTermElfEngine {
         symbol: &str,
         mark_price: f64,
         funding_pct: f64,
+        funding_interval_hours: u32,
         oi_change_5m_pct: f64,
         current_oi_usdt: f64,
         now_ms: i64,
@@ -925,6 +926,10 @@ impl ShortTermElfEngine {
         if funding_pct.is_finite() && funding_pct.abs() >= config.extreme_funding_pct {
             let key = format!("elf:{sym}:funding");
             if self.try_claim_cooldown(&key, now_ms, cd_ms) {
+                let interval_h =
+                    crate::coinglass::sanitize_funding_interval_hours(funding_interval_hours);
+                let annualized_pct =
+                    crate::coinglass::compute_annualized_funding_pct(funding_pct, interval_h);
                 let is_neg = funding_pct < 0.0;
                 let note = if is_neg {
                     "负费率极值 · 空头拥挤谨防轧空"
@@ -935,8 +940,8 @@ impl ShortTermElfEngine {
                     AnomalyKind::ExtremeFunding,
                     &sym,
                     is_neg,
-                    format!("[极端费率] {sym} 资金费率 {:+.4}%", funding_pct),
-                    format!("{note} · 标记价 {mark_price:.4}"),
+                    format!("[极端费率] {sym} ({interval_h}h) 资金费率 {:+.4}%", funding_pct),
+                    format!("{note} · 年化 {annualized_pct:+.1}% · 标记价 {mark_price:.4}"),
                     mark_price,
                     Some(funding_pct),
                     None,
@@ -1530,6 +1535,7 @@ mod tests {
             "DAMDUSDT",
             10.0987,
             0.2301,
+            8,
             0.0,
             0.0,
             10_000,
@@ -1548,6 +1554,7 @@ mod tests {
             "SOMIUSDT",
             0.1521,
             -0.3022,
+            8,
             0.0,
             0.0,
             10_000,
@@ -1588,7 +1595,7 @@ mod tests {
                 },
                 &cfg,
             );
-            let _ = engine.ingest_funding_and_oi(&sym, 100.0, 0.25, 0.0, 0.0, t0, &cfg);
+            let _ = engine.ingest_funding_and_oi(&sym, 100.0, 0.25, 8, 0.0, 0.0, t0, &cfg);
         }
 
         assert!(
@@ -1621,6 +1628,26 @@ mod tests {
             engine.windows_len(),
             1,
             "idle symbol windows (>1h) must be evicted leaving only active BTCUSDT"
+        );
+    }
+
+    #[test]
+    fn test_ingest_funding_and_oi_displays_interval_and_true_annualized() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        // -0.2000% on 4h cycle -> 6 settlements/day * 365 = -438.0% annualized (NOT -219.0%)
+        let out = engine.ingest_funding_and_oi("NMRUSDT", 12.5, -0.20, 4, 0.0, 0.0, 10_000, &cfg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].item.kind, AnomalyKind::ExtremeFunding);
+        assert!(
+            out[0].item.headline.contains("(4h)"),
+            "headline must display settlement interval: {}",
+            out[0].item.headline
+        );
+        assert!(
+            out[0].item.detail.contains("-438.0%"),
+            "detail must display 4h annualized yield -438.0%: {}",
+            out[0].item.detail
         );
     }
 }

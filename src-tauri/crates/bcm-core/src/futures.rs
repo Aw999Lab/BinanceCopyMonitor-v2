@@ -107,7 +107,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             tick_size: 0.1,
             step_size: 0.001,
             min_qty: 0.001,
-            min_notional: 100.0,
+            min_notional: 50.0,
             price_precision: 1,
             quantity_precision: 3,
         },
@@ -122,7 +122,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             price_precision: 2,
             quantity_precision: 3,
         },
-        "SOLUSDT" | "BNBUSDT" => SymbolTradeSpec {
+        "SOLUSDT" | "BNBUSDT" | "CLUSDT" | "MUUSDT" | "SNDKUSDT" => SymbolTradeSpec {
             symbol: sym,
             base_asset,
             quote_asset,
@@ -133,15 +133,37 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             price_precision: 2,
             quantity_precision: 2,
         },
-        "DOGEUSDT" | "XRPUSDT" | "SUIUSDT" => SymbolTradeSpec {
+        "DOGEUSDT" => SymbolTradeSpec {
+            symbol: sym,
+            base_asset,
+            quote_asset,
+            tick_size: 0.00001,
+            step_size: 1.0,
+            min_qty: 1.0,
+            min_notional: 5.0,
+            price_precision: 5,
+            quantity_precision: 0,
+        },
+        "XRPUSDT" | "SUIUSDT" => SymbolTradeSpec {
             symbol: sym,
             base_asset,
             quote_asset,
             tick_size: 0.0001,
+            step_size: 0.1,
+            min_qty: 0.1,
+            min_notional: 5.0,
+            price_precision: 4,
+            quantity_precision: 1,
+        },
+        "1000PEPEUSDT" => SymbolTradeSpec {
+            symbol: sym,
+            base_asset,
+            quote_asset,
+            tick_size: 0.0000001,
             step_size: 1.0,
             min_qty: 1.0,
             min_notional: 5.0,
-            price_precision: 4,
+            price_precision: 7,
             quantity_precision: 0,
         },
         _ => SymbolTradeSpec {
@@ -299,7 +321,7 @@ mod tests {
         assert!(!res.below_min_notional);
         assert!(res.warning.is_none());
 
-        // Tiny capital -> below BTCUSDT min_notional (100 USDT) must warn without bumping leverage
+        // Tiny capital -> below BTCUSDT min_notional (50 USDT) must warn without bumping leverage
         let tiny = calculate_copy_sizing(
             &CopySizingInput {
                 user_capital_usdt: 20.0,
@@ -314,6 +336,44 @@ mod tests {
         );
         assert!(tiny.below_min_notional);
         assert!(tiny.warning.as_deref().unwrap_or("").contains("最小下单"));
+    }
+
+    #[test]
+    fn test_default_symbol_trade_spec_matches_live_exchange_info() {
+        let btc = default_symbol_trade_spec("BTCUSDT");
+        assert_eq!(btc.min_notional, 50.0);
+        assert_eq!(btc.tick_size, 0.1);
+        assert_eq!(btc.step_size, 0.001);
+
+        let doge = default_symbol_trade_spec("DOGEUSDT");
+        assert!((doge.tick_size - 0.00001).abs() < 1e-12);
+        assert_eq!(doge.price_precision, 5);
+        assert_eq!(doge.step_size, 1.0);
+        assert_eq!(doge.quantity_precision, 0);
+
+        for sym in ["XRPUSDT", "SUIUSDT"] {
+            let s = default_symbol_trade_spec(sym);
+            assert!((s.tick_size - 0.0001).abs() < 1e-12);
+            assert_eq!(s.price_precision, 4);
+            assert!((s.step_size - 0.1).abs() < 1e-12);
+            assert!((s.min_qty - 0.1).abs() < 1e-12);
+            assert_eq!(s.quantity_precision, 1);
+        }
+
+        for sym in ["CLUSDT", "MUUSDT", "SNDKUSDT"] {
+            let s = default_symbol_trade_spec(sym);
+            assert!((s.tick_size - 0.01).abs() < 1e-12);
+            assert_eq!(s.price_precision, 2);
+            assert!((s.step_size - 0.01).abs() < 1e-12);
+            assert!((s.min_qty - 0.01).abs() < 1e-12);
+            assert_eq!(s.quantity_precision, 2);
+        }
+
+        let pepe = default_symbol_trade_spec("1000PEPEUSDT");
+        assert!((pepe.tick_size - 0.0000001).abs() < 1e-12);
+        assert_eq!(pepe.price_precision, 7);
+        assert_eq!(pepe.step_size, 1.0);
+        assert_eq!(pepe.quantity_precision, 0);
     }
 
     #[test]
