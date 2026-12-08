@@ -127,6 +127,12 @@ impl TestnetExecutor {
                 "安全拦截：TestnetExecutor 拒绝连接非测试网域名 ({host})，实盘资金已被硬隔离"
             ));
         }
+        bcm_core::validate_https_or_loopback_parts(
+            parsed.scheme(),
+            parsed.host_str(),
+            !parsed.username().is_empty() || parsed.password().is_some(),
+            "Testnet URL",
+        )?;
 
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
@@ -172,13 +178,13 @@ impl TestnetExecutor {
             .header("X-MBX-APIKEY", key)
             .send()
             .await
-            .map_err(|e| format!("Testnet 请求失败: {e}"))?;
+            .map_err(|e| format!("Testnet 请求失败: {}", e.without_url()))?;
 
         let status = resp.status();
         let body: Value = resp
             .json()
             .await
-            .map_err(|e| format!("Testnet 返回体解析失败 ({status}): {e}"))?;
+            .map_err(|e| format!("Testnet 返回体解析失败 ({status}): {}", e.without_url()))?;
         if !status.is_success() {
             let msg = body
                 .get("msg")
@@ -1245,5 +1251,31 @@ mod tests {
 
         let recorded = requests.lock().unwrap();
         assert!(recorded.iter().any(|l| l.contains("POST /fapi/v1/order") && l.contains("quantity=0.080") && l.contains("reduceOnly=true")));
+    }
+
+    #[tokio::test]
+    async fn test_testnet_http_error_strips_signed_query_and_requires_https_remote() {
+        assert!(
+            TestnetExecutor::new(Some("http://testnet.binancefuture.com")).is_err(),
+            "remote testnet URL must enforce https://"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("mock exec");
+        let err = exec
+            .fetch_usdt_balance("tn_key_abc", "tn_secret_xyz")
+            .await
+            .expect_err("dropped socket must return transport error");
+        assert!(
+            !err.contains("signature=") && !err.contains("timestamp=") && !err.contains(&addr.to_string()),
+            "Testnet error must strip signed URL and signature query, got: {err}"
+        );
     }
 }

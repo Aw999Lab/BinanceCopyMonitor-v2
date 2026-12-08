@@ -10,8 +10,8 @@ pub use ai_filter::{evaluate_with_ai, AiDecision, AiVerdict};
 pub use backtest::{run_backtest, BacktestReport, EquityPoint, SimulatedTrade};
 pub use paper::{AutoPosition, PaperPortfolio};
 pub use risk::{
-    AiFilterConfig, ExecutionMode, OrderSizingInput, RiskGuard, StrategyConfig, StrategyPreset,
-    StrategyRiskConfig,
+    validate_ai_endpoint_url, AiFilterConfig, ExecutionMode, OrderSizingInput, RiskGuard,
+    StrategyConfig, StrategyPreset, StrategyRiskConfig,
 };
 pub use strategies::{evaluate_signal_at, MarketRegime, SignalAction, StrategySignal};
 pub use testnet::{

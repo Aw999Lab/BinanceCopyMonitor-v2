@@ -116,10 +116,14 @@ export function NotificationAndNetDrawer({
   };
 
   const handleSaveFeishu = async () => {
-    await bridge.saveSecret('feishu_webhook', feishuInput);
-    setFeishuInput('');
-    await refreshSecrets();
-    setFeedbackMsg('飞书机器人 Webhook 已加密保存');
+    try {
+      await bridge.saveSecret('feishu_webhook', feishuInput);
+      setFeishuInput('');
+      await refreshSecrets();
+      setFeedbackMsg('飞书机器人 Webhook 已加密保存');
+    } catch (err) {
+      setFeedbackMsg(`保存飞书 Webhook 失败：${String(err)}`);
+    }
   };
 
   const handleSaveMiaotixing = async () => {
