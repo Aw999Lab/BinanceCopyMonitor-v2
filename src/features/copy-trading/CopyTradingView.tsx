@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   BcmBridge,
+  LobbyPage,
   LobbyTraderCard,
   SparklinePoint,
   TraderFullSnapshot,
@@ -17,6 +18,8 @@ interface CopyTradingProps {
   bridge: BcmBridge;
   watched: WatchedTraderRecord[];
   cachedSnapshots: Record<string, TraderFullSnapshot>;
+  cachedLobby?: LobbyPage | null;
+  onCacheLobby?: (page: LobbyPage) => void;
   onRefreshWatched: (list: WatchedTraderRecord[]) => void;
   onCacheSnapshot: (snap: TraderFullSnapshot) => void;
   onSelectTraderForFutures: (portfolioId: string) => void;
@@ -66,6 +69,8 @@ export function CopyTradingView({
   bridge,
   watched,
   cachedSnapshots,
+  cachedLobby = null,
+  onCacheLobby,
   onRefreshWatched,
   onCacheSnapshot,
   onSelectTraderForFutures,
@@ -88,6 +93,7 @@ export function CopyTradingView({
     dataType: 'PNL',
     searchQuery: '',
   });
+  const [hasLiveLobbyResult, setHasLiveLobbyResult] = useState(false);
   const [loadingLobby, setLoadingLobby] = useState(false);
   const [lobbyError, setLobbyError] = useState<string | null>(null);
 
@@ -98,6 +104,8 @@ export function CopyTradingView({
 
   const lobbyReqSeqRef = useRef(0);
   const detailReqSeqRef = useRef(0);
+  const onCacheLobbyRef = useRef(onCacheLobby);
+  onCacheLobbyRef.current = onCacheLobby;
 
   const trimmedSearch = searchInput.trim().slice(0, 64);
   const isDirectPortfolioId = /^\d{15,}$/.test(trimmedSearch);
@@ -114,50 +122,72 @@ export function CopyTradingView({
     return () => window.clearTimeout(timer);
   }, [effectiveSearchInput]);
 
-  useEffect(() => {
-    let cancelled = false;
-    const reqSeq = ++lobbyReqSeqRef.current;
-    setLoadingLobby(true);
-    setLobbyError(null);
-    void bridge
-      .queryCopyLobby({
-        page_number: 1,
-        page_size: 20,
-        time_range: timeRange,
-        data_type: dataType,
-        nickname: debouncedNickname,
-        hide_full: hideFull,
-      })
-      .then((page) => {
-        if (!cancelled && reqSeq === lobbyReqSeqRef.current) {
-          setLobbyState({
-            items: page.items,
-            timeRange,
-            dataType,
-            searchQuery: debouncedNickname,
-          });
+  const isDefaultLobbyQuery =
+    timeRange === '30D' &&
+    dataType === 'PNL' &&
+    !hideFull &&
+    debouncedNickname === '';
+
+  const loadLobby = useCallback(
+    async (force = false) => {
+      const reqSeq = ++lobbyReqSeqRef.current;
+      setHasLiveLobbyResult(false);
+      setLoadingLobby(true);
+      setLobbyError(null);
+      try {
+        const query = {
+          page_number: 1,
+          page_size: 20,
+          time_range: timeRange,
+          data_type: dataType,
+          nickname: debouncedNickname,
+          hide_full: hideFull,
+        };
+        const page = force
+          ? await bridge.queryCopyLobby(query, true)
+          : await bridge.queryCopyLobby(query);
+        if (reqSeq !== lobbyReqSeqRef.current) return;
+        setLobbyState({
+          items: page.items,
+          timeRange,
+          dataType,
+          searchQuery: debouncedNickname,
+        });
+        setHasLiveLobbyResult(true);
+        if (isDefaultLobbyQuery && page.items.length > 0) {
+          onCacheLobbyRef.current?.(page);
         }
-      })
-      .catch((err) => {
-        if (!cancelled && reqSeq === lobbyReqSeqRef.current) {
-          setLobbyState({
-            items: [],
-            timeRange,
-            dataType,
-            searchQuery: debouncedNickname,
-          });
-          setLobbyError(String(err));
-        }
-      })
-      .finally(() => {
-        if (!cancelled && reqSeq === lobbyReqSeqRef.current) {
+      } catch (err) {
+        if (reqSeq !== lobbyReqSeqRef.current) return;
+        setLobbyState({
+          items: [],
+          timeRange,
+          dataType,
+          searchQuery: debouncedNickname,
+        });
+        setLobbyError(String(err));
+      } finally {
+        if (reqSeq === lobbyReqSeqRef.current) {
           setLoadingLobby(false);
         }
-      });
+      }
+    },
+    [bridge, timeRange, dataType, hideFull, debouncedNickname, isDefaultLobbyQuery],
+  );
+
+  useEffect(() => {
+    setLobbyState({
+      items: [],
+      timeRange,
+      dataType,
+      searchQuery: debouncedNickname,
+    });
+    setHasLiveLobbyResult(false);
+    void loadLobby(false);
     return () => {
-      cancelled = true;
+      lobbyReqSeqRef.current += 1;
     };
-  }, [bridge, timeRange, dataType, hideFull, debouncedNickname]);
+  }, [loadLobby, timeRange, dataType, debouncedNickname]);
 
   const handleBackToLobby = () => {
     // Invalidate any in-flight detail fetch so stale responses cannot mutate lobby/next detail state.
@@ -435,12 +465,21 @@ export function CopyTradingView({
     );
   };
 
+  const displayedItems = hasLiveLobbyResult
+    ? lobbyState.items
+    : !hasLiveLobbyResult && isDefaultLobbyQuery && cachedLobby && cachedLobby.items.length > 0
+      ? cachedLobby.items
+      : [];
+  const showingCachedFallback = !hasLiveLobbyResult && displayedItems.length > 0;
+  const displayTimeRange = hasLiveLobbyResult ? lobbyState.timeRange : timeRange;
+  const displayDataType = hasLiveLobbyResult ? lobbyState.dataType : dataType;
+  const displaySearchQuery = hasLiveLobbyResult ? lobbyState.searchQuery : debouncedNickname;
   const sectionTitle = getLobbySectionTitle(
-    lobbyState.dataType,
-    lobbyState.timeRange,
-    lobbyState.searchQuery,
+    displayDataType,
+    displayTimeRange,
+    displaySearchQuery,
   );
-  const sortedCards = sortLobbyCards(lobbyState.items, lobbyState.dataType);
+  const sortedCards = sortLobbyCards(displayedItems, displayDataType);
 
   return (
     <div className="ct-container ct-lobby">
@@ -540,7 +579,7 @@ export function CopyTradingView({
               </label>
             </div>
 
-            <div className="ct-search-wrap" style={{ display: 'flex', gap: 8 }}>
+            <div className="ct-search-wrap" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
               <div
                 className="bn-field ct-search-field"
                 style={{ width: 286, height: 38, background: 'var(--color-BasicBg)', borderColor: 'var(--color-Line)' }}
@@ -567,18 +606,71 @@ export function CopyTradingView({
                   直达穿透
                 </button>
               )}
+              <button
+                type="button"
+                className="bn-tiny-btn ct-refresh-btn"
+                disabled={loadingLobby}
+                onClick={() => void loadLobby(true)}
+              >
+                {loadingLobby ? '刷新中...' : '刷新榜单'}
+              </button>
             </div>
           </div>
 
           {lobbyError && (
-            <div className="ct-empty-msg" style={{ color: 'var(--color-Sell)', marginBottom: 14 }}>
-              大厅加载异常：{lobbyError}
+            <div
+              className="ct-empty-msg ct-error-banner"
+              role="alert"
+              style={{
+                color: 'var(--color-Sell)',
+                marginBottom: 14,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span>大厅加载异常：{lobbyError}</span>
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => void loadLobby(true)}
+              >
+                重新加载
+              </button>
             </div>
           )}
 
-          {loadingLobby && (
-            <div className="ct-empty-msg" style={{ color: 'var(--color-SecondaryText)', marginBottom: 12 }}>
-              正在加载带单员榜单...
+          {loadingLobby && showingCachedFallback && (
+            <div
+              className="ct-empty-msg"
+              style={{ color: 'var(--color-SecondaryText)', marginBottom: 12, fontSize: 12 }}
+            >
+              正在同步最新公域带单榜单...
+            </div>
+          )}
+
+          {loadingLobby && displayedItems.length === 0 && (
+            <div aria-busy="true" aria-live="polite">
+              <div className="ct-loading-banner">
+                正在加载公域带单项目，请稍候...
+              </div>
+              <div className="ct-cards-grid">
+                {[0, 1, 2, 3].map((idx) => (
+                  <div key={idx} className="ct-skeleton-card">
+                    <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                      <div className="ct-skeleton-line" style={{ width: 44, height: 44, borderRadius: '50%' }} />
+                      <div style={{ flex: 1, display: 'grid', gap: 6 }}>
+                        <div className="ct-skeleton-line" style={{ width: '58%', height: 14 }} />
+                        <div className="ct-skeleton-line" style={{ width: '36%', height: 10 }} />
+                      </div>
+                    </div>
+                    <div className="ct-skeleton-line" style={{ width: '48%', height: 22 }} />
+                    <div className="ct-skeleton-line" style={{ width: '100%', height: 34 }} />
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -586,7 +678,7 @@ export function CopyTradingView({
             <section aria-label={sectionTitle}>
               <h2 className="ct-section-title">{sectionTitle}</h2>
               <div className="ct-cards-grid num">
-                {sortedCards.map((card) => renderTraderCard(card, lobbyState.timeRange))}
+                {sortedCards.map((card) => renderTraderCard(card, displayTimeRange))}
               </div>
             </section>
           )}

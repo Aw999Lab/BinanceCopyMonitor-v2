@@ -149,6 +149,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
         },
       ],
     }),
+    getCachedCopyLobby: vi.fn().mockResolvedValue(null),
     getTraderSnapshot: vi.fn().mockResolvedValue({
       portfolio_id: '5108371059752839168',
       nickname: '鎏渊',
@@ -2264,6 +2265,114 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText(/拉取广场动态失败：.*News failed/)).toBeInTheDocument();
     expect(screen.queryByText(/最新广场快讯 \$ETH/)).not.toBeInTheDocument();
   });
+
+  it('shows copy-trading loading feedback instead of blank void while pending and supports retry/refresh (#105)', async () => {
+    const user = userEvent.setup();
+    let resolveLobby!: (v: Awaited<ReturnType<BcmBridge['queryCopyLobby']>>) => void;
+    let rejectLobby!: (e: Error) => void;
+    const pendingLobby = new Promise<Awaited<ReturnType<BcmBridge['queryCopyLobby']>>>((res) => {
+      resolveLobby = res;
+    });
+    const failingLobby = new Promise<Awaited<ReturnType<BcmBridge['queryCopyLobby']>>>((_, rej) => {
+      rejectLobby = rej;
+    });
+
+    const bridge = createMockBridge({
+      queryCopyLobby: vi
+        .fn()
+        .mockReturnValueOnce(pendingLobby)
+        .mockReturnValueOnce(failingLobby)
+        .mockResolvedValueOnce({
+          total: 1,
+          items: [
+            {
+              portfolio_id: '5108371059752839168',
+              nickname: '鎏渊',
+              avatar_url: null,
+              current_copy_count: 599,
+              max_copy_count: 600,
+              roi: 210.5,
+              pnl: 320000,
+              aum: 1500000,
+              mdd: 11.2,
+              win_rate: 71.0,
+              sharp_ratio: 2.3,
+              tags: ['Tradfi'],
+              sparkline: [
+                { timestamp_ms: 1796000000000, value: 10 },
+                { timestamp_ms: 1796086400000, value: 30 },
+              ],
+            },
+          ],
+        }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '跟单交易' }));
+
+    // Pending state with no cache must show explicit loading UI (never blank screen, and never fake .ct-card)
+    expect(await screen.findByText(/正在加载公域带单项目/)).toBeInTheDocument();
+    expect(document.querySelectorAll('.ct-card').length).toBe(0);
+
+    // Resolve first load and verify refresh button triggers force=true
+    await act(async () => {
+      resolveLobby({
+        total: 1,
+        items: [
+          {
+            portfolio_id: '5108371059752839168',
+            nickname: '鎏渊',
+            avatar_url: null,
+            current_copy_count: 599,
+            max_copy_count: 600,
+            roi: 210.5,
+            pnl: 320000,
+            aum: 1500000,
+            mdd: 11.2,
+            win_rate: 71.0,
+            sharp_ratio: 2.3,
+            tags: ['Tradfi'],
+            sparkline: [],
+          },
+        ],
+      });
+    });
+    expect(await screen.findByText('鎏渊')).toBeInTheDocument();
+
+    // Force refresh fails -> error banner renders with retry button
+    await user.click(screen.getByRole('button', { name: '刷新榜单' }));
+    await act(async () => {
+      rejectLobby(new Error('All endpoints failed'));
+    });
+    expect(await screen.findByText(/大厅加载异常：.*All endpoints failed/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '重新加载' }));
+    await waitFor(() => {
+      expect(bridge.queryCopyLobby).toHaveBeenLastCalledWith(
+        expect.objectContaining({ time_range: '30D', data_type: 'PNL' }),
+        true,
+      );
+    });
+    expect(await screen.findByText('鎏渊')).toBeInTheDocument();
+
+    // Switching away and back to Copy-Trading keeps cached default lobby visible while live refresh rejects
+    await user.click(screen.getByRole('button', { name: '合约' }));
+    vi.mocked(bridge.queryCopyLobby).mockRejectedValueOnce(new Error('Lobby offline'));
+    await user.click(screen.getByRole('button', { name: '跟单交易' }));
+    expect(await screen.findByText(/大厅加载异常：.*Lobby offline/)).toBeInTheDocument();
+    expect(screen.getByText('鎏渊')).toBeInTheDocument();
+
+    // Switching to non-default filter (7D) must NOT leak cached 30D-PNL cards when rejected
+    vi.mocked(bridge.queryCopyLobby).mockRejectedValueOnce(new Error('7D failed'));
+    await user.selectOptions(screen.getByDisplayValue('30天'), '7D');
+    expect(await screen.findByText(/大厅加载异常：.*7D failed/)).toBeInTheDocument();
+    expect(screen.queryByText('鎏渊')).not.toBeInTheDocument();
+
+    // Switching back to default 30D when live endpoint legitimately returns empty items must NOT mask empty result with stale cache
+    vi.mocked(bridge.queryCopyLobby).mockResolvedValueOnce({ total: 0, items: [] });
+    await user.selectOptions(screen.getByDisplayValue('7天'), '30D');
+    expect(await screen.findByText('未查询到符合筛选条件的带单项目')).toBeInTheDocument();
+    expect(screen.queryByText('鎏渊')).not.toBeInTheDocument();
+  }, 15000);
 
   it('guides zero-config newcomers with empty-state CTAs, honest unlinked copy-sizer state, jargon HelpTips, localized 未配置 labels, and weakened unconfigured channel tests (#84)', async () => {
     const user = userEvent.setup();

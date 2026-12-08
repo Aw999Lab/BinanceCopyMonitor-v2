@@ -4,7 +4,7 @@ pub mod copy_poller;
 pub mod square_poller;
 pub mod strategy_worker;
 
-use bcm_binance::{SquareFeedQuery, SquareFeedTab};
+use bcm_binance::{LobbyQuery, SquareFeedQuery, SquareFeedTab};
 use commands::{merge_ticker_into_map, AppCoreState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -208,11 +208,23 @@ pub fn run() {
                     page_size: 12,
                     coin: None,
                 };
-                let (ticks_res, _) = tokio::join!(
+                let warm_copy_lobby_query = LobbyQuery {
+                    page_number: 1,
+                    page_size: 20,
+                    time_range: "30D".into(),
+                    data_type: "PNL".into(),
+                    nickname: String::new(),
+                    hide_full: false,
+                };
+                let (ticks_res, _, _) = tokio::join!(
                     client.fetch_24hr_tickers(),
                     state_probe.get_or_fetch_square_feed(
                         &warm_square_query,
                         AppCoreState::SQUARE_FEED_CACHE_TTL_MS,
+                    ),
+                    state_probe.get_or_fetch_copy_lobby(
+                        &warm_copy_lobby_query,
+                        AppCoreState::COPY_LOBBY_CACHE_TTL_MS,
                     )
                 );
                 if let Ok(ticks) = ticks_res {
@@ -311,6 +323,7 @@ pub fn run() {
             commands::trigger_demo_alert,
             commands::dismiss_alert_overlay,
             commands::query_copy_lobby,
+            commands::get_cached_copy_lobby,
             commands::get_trader_snapshot,
             commands::get_cached_trader_snapshots,
             commands::list_watched_traders,

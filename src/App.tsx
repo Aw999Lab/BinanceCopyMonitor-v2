@@ -11,6 +11,7 @@ import type {
   ElfAnomalyItem,
   EndpointHealth,
   LiquidationOrderTick,
+  LobbyPage,
   PriceAlertRule,
   RuntimeProfileInfo,
   SquarePost,
@@ -185,6 +186,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const [endpoints, setEndpoints] = useState<EndpointHealth[]>([]);
   const [watchedTraders, setWatchedTraders] = useState<WatchedTraderRecord[]>([]);
   const [traderSnapshots, setTraderSnapshots] = useState<Record<string, TraderFullSnapshot>>({});
+  const [cachedCopyLobby, setCachedCopyLobby] = useState<LobbyPage | null>(null);
   const [benchmarkTraderId, setBenchmarkTraderId] = useState<string | null>(null);
   const [elfAnomalies, setElfAnomalies] = useState<ElfAnomalyItem[]>([]);
   const [liveLiqs, setLiveLiqs] = useState<LiquidationOrderTick[]>([]);
@@ -331,7 +333,8 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       bridge.listWatchedSquareCreators(),
       bridge.listSquareBookmarks(),
       bridge.listCachedSquarePosts(60),
-    ]).then(([initial, rows, eps, watched, snaps, elfs, pRules, aCfg, sqCreators, sqBookmarks, sqCached]) => {
+      bridge.getCachedCopyLobby().catch(() => null),
+    ]).then(([initial, rows, eps, watched, snaps, elfs, pRules, aCfg, sqCreators, sqBookmarks, sqCached, cachedLobby]) => {
       if (!mounted) return;
       const nextTicks: Record<string, TickerTick> = {};
       for (const t of initial) {
@@ -352,6 +355,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       setWatchedSquareCreators(sqCreators);
       setSquareBookmarks(sqBookmarks);
       setCachedSquarePosts(sqCached);
+      if (cachedLobby) setCachedCopyLobby(cachedLobby);
       if (watched.length > 0) {
         setBenchmarkTraderId((prev) => prev ?? watched[0].portfolio_id);
       }
@@ -844,6 +848,8 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           bridge={bridge}
           watched={watchedTraders}
           cachedSnapshots={traderSnapshots}
+          cachedLobby={cachedCopyLobby}
+          onCacheLobby={setCachedCopyLobby}
           onRefreshWatched={(next) => {
             setWatchedTraders(next);
             if (next.length > 0 && !benchmarkTraderId) {
