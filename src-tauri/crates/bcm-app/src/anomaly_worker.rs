@@ -1,12 +1,11 @@
 use crate::commands::{present_alert_on_host, AppCoreState};
 use bcm_anomaly::{
-    AnomalyEmission, AnomalyKind, DerivativesOverview, ElfAnomalyItem, FundingRateRankItem,
-    ShortTermElfEngine,
+    AnomalyEmission, AnomalyKind, AnomalyRuleConfig, DerivativesOverview, ElfAnomalyItem,
+    FundingRateRankItem, PriceAlertRule, ShortTermElfEngine,
 };
 use bcm_binance::{AnomalyWsEvent, BinanceNetError};
 use bcm_core::TickerTick;
 use bcm_storage::Storage;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
@@ -30,14 +29,23 @@ pub struct AnomalyRuntimeCoordinator {
     engine: ShortTermElfEngine,
 }
 
-fn sanitize_phone_flag(storage: &Storage, em: &mut AnomalyEmission) {
-    let voice_enabled = storage
-        .load_settings()
-        .map(|s| s.voice_phone_enabled)
-        .unwrap_or(false);
+fn sanitize_phone_flag(voice_enabled: bool, em: &mut AnomalyEmission) {
     if !voice_enabled {
         em.item.phone_triggered = false;
     }
+}
+
+fn is_watched_symbol(raw_symbol: &str, rules: &[PriceAlertRule]) -> bool {
+    let trimmed = raw_symbol.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    PRIORITY_ANOMALY_SYMBOLS
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(trimmed))
+        || rules
+            .iter()
+            .any(|r| r.enabled && r.symbol.trim().eq_ignore_ascii_case(trimmed))
 }
 
 impl AnomalyRuntimeCoordinator {
@@ -54,28 +62,60 @@ impl AnomalyRuntimeCoordinator {
     ) -> Vec<AnomalyEmission> {
         let cfg = storage.get_anomaly_config().unwrap_or_default();
         let mut rules = storage.list_price_alert_rules().unwrap_or_default();
+        let voice_enabled = storage
+            .load_settings()
+            .map(|s| s.voice_phone_enabled)
+            .unwrap_or(false);
+        let (out, triggered_updates) =
+            self.process_ticks_with_cfg(storage, &cfg, &mut rules, voice_enabled, batch);
 
-        let mut watch_syms: HashSet<String> = PRIORITY_ANOMALY_SYMBOLS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        for r in &rules {
-            if r.enabled {
-                watch_syms.insert(r.symbol.trim().to_ascii_uppercase());
-            }
+        // UPDATE-only writeback so concurrently deleted rules are never resurrected
+        for (rid, disable, ts) in triggered_updates {
+            let _ = storage.mark_price_alert_rule_triggered(&rid, disable, ts);
         }
 
+        out
+    }
+
+    pub fn process_ticks_with_state(
+        &mut self,
+        state: &AppCoreState,
+        batch: &[TickerTick],
+    ) -> Vec<AnomalyEmission> {
+        let cfg = state.get_anomaly_config_cached();
+        let mut rules = state.list_price_alert_rules_cached();
+        let voice_enabled = state
+            .get_settings_sync()
+            .map(|s| s.voice_phone_enabled)
+            .unwrap_or(false);
+        let (out, triggered_updates) =
+            self.process_ticks_with_cfg(&state.storage, &cfg, &mut rules, voice_enabled, batch);
+
+        if !triggered_updates.is_empty() {
+            let _ = state.mark_price_alert_rules_triggered_sync(&triggered_updates);
+        }
+
+        out
+    }
+
+    fn process_ticks_with_cfg(
+        &mut self,
+        storage: &Storage,
+        cfg: &AnomalyRuleConfig,
+        rules: &mut [PriceAlertRule],
+        voice_enabled: bool,
+        batch: &[TickerTick],
+    ) -> (Vec<AnomalyEmission>, Vec<(String, bool, i64)>) {
         let mut out = Vec::new();
         let mut triggered_updates: Vec<(String, bool, i64)> = Vec::new();
 
         for tick in batch {
-            let sym_up = tick.symbol.trim().to_ascii_uppercase();
-            if !watch_syms.contains(&sym_up) {
+            if !is_watched_symbol(&tick.symbol, rules) {
                 continue;
             }
-            let emissions = self.engine.ingest_ticker(tick, &cfg, &mut rules);
+            let emissions = self.engine.ingest_ticker(tick, cfg, rules);
             for mut em in emissions {
-                sanitize_phone_flag(storage, &mut em);
+                sanitize_phone_flag(voice_enabled, &mut em);
                 let _ = storage.append_elf_anomaly(&em.item);
                 if let Some(ref rid) = em.triggered_rule_id {
                     let is_oneshot = rules
@@ -89,12 +129,7 @@ impl AnomalyRuntimeCoordinator {
             }
         }
 
-        // UPDATE-only writeback so concurrently deleted rules are never resurrected
-        for (rid, disable, ts) in triggered_updates {
-            let _ = storage.mark_price_alert_rule_triggered(&rid, disable, ts);
-        }
-
-        out
+        (out, triggered_updates)
     }
 
     pub fn process_ws_event(
@@ -103,11 +138,38 @@ impl AnomalyRuntimeCoordinator {
         ev: &AnomalyWsEvent,
     ) -> Option<AnomalyEmission> {
         let cfg = storage.get_anomaly_config().unwrap_or_default();
+        let voice_enabled = storage
+            .load_settings()
+            .map(|s| s.voice_phone_enabled)
+            .unwrap_or(false);
+        self.process_ws_event_with_cfg(storage, &cfg, voice_enabled, ev)
+    }
+
+    pub fn process_ws_event_with_state(
+        &mut self,
+        state: &AppCoreState,
+        ev: &AnomalyWsEvent,
+    ) -> Option<AnomalyEmission> {
+        let cfg = state.get_anomaly_config_cached();
+        let voice_enabled = state
+            .get_settings_sync()
+            .map(|s| s.voice_phone_enabled)
+            .unwrap_or(false);
+        self.process_ws_event_with_cfg(&state.storage, &cfg, voice_enabled, ev)
+    }
+
+    fn process_ws_event_with_cfg(
+        &mut self,
+        storage: &Storage,
+        cfg: &AnomalyRuleConfig,
+        voice_enabled: bool,
+        ev: &AnomalyWsEvent,
+    ) -> Option<AnomalyEmission> {
         let mut em = match ev {
-            AnomalyWsEvent::Liquidation(liq) => self.engine.ingest_liquidation(liq, &cfg),
-            AnomalyWsEvent::WhaleAggTrade(tr) => self.engine.ingest_agg_trade(tr, &cfg),
+            AnomalyWsEvent::Liquidation(liq) => self.engine.ingest_liquidation(liq, cfg),
+            AnomalyWsEvent::WhaleAggTrade(tr) => self.engine.ingest_agg_trade(tr, cfg),
         }?;
-        sanitize_phone_flag(storage, &mut em);
+        sanitize_phone_flag(voice_enabled, &mut em);
         let _ = storage.append_elf_anomaly(&em.item);
         Some(em)
     }
@@ -124,6 +186,36 @@ impl AnomalyRuntimeCoordinator {
         now_ms: i64,
     ) -> Vec<AnomalyEmission> {
         let cfg = storage.get_anomaly_config().unwrap_or_default();
+        let voice_enabled = storage
+            .load_settings()
+            .map(|s| s.voice_phone_enabled)
+            .unwrap_or(false);
+        self.process_funding_and_oi_with_cfg(
+            storage,
+            &cfg,
+            voice_enabled,
+            symbol,
+            mark_price,
+            funding_pct,
+            oi_change_5m_pct,
+            current_oi_usdt,
+            now_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_funding_and_oi_with_cfg(
+        &mut self,
+        storage: &Storage,
+        cfg: &AnomalyRuleConfig,
+        voice_enabled: bool,
+        symbol: &str,
+        mark_price: f64,
+        funding_pct: f64,
+        oi_change_5m_pct: f64,
+        current_oi_usdt: f64,
+        now_ms: i64,
+    ) -> Vec<AnomalyEmission> {
         let mut emissions = self.engine.ingest_funding_and_oi(
             symbol,
             mark_price,
@@ -131,10 +223,10 @@ impl AnomalyRuntimeCoordinator {
             oi_change_5m_pct,
             current_oi_usdt,
             now_ms,
-            &cfg,
+            cfg,
         );
         for em in &mut emissions {
-            sanitize_phone_flag(storage, em);
+            sanitize_phone_flag(voice_enabled, em);
             let _ = storage.append_elf_anomaly(&em.item);
         }
         emissions
@@ -297,7 +389,7 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                 tick_msg = tick_rx.recv() => {
                     match tick_msg {
                         Ok(batch) => {
-                            let emissions = coord.process_ticks(&state.storage, &batch);
+                            let emissions = coord.process_ticks_with_state(&state, &batch);
                             if !emissions.is_empty() {
                                 emit_and_dispatch_nonblocking(&app, &state, emissions);
                             }
@@ -317,16 +409,23 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                         }
                         let _ = app.emit("liquidation-tick", liq);
                     }
-                    if let Some(em) = coord.process_ws_event(&state.storage, &ws_ev) {
+                    if let Some(em) = coord.process_ws_event_with_state(&state, &ws_ev) {
                         emit_and_dispatch_nonblocking(&app, &state, vec![em]);
                     }
                 }
                 Some(batch) = deriv_rx.recv() => {
-                    // Scan all active perpetuals for ExtremeFunding (including altcoins)
+                    // Load cached config & voice setting once per 45s batch instead of 300+ SQLite reads
+                    let cfg = state.get_anomaly_config_cached();
+                    let voice_enabled = state
+                        .get_settings_sync()
+                        .map(|s| s.voice_phone_enabled)
+                        .unwrap_or(false);
                     let mut all_emissions = Vec::new();
                     for r in &batch.rates {
-                        let ems = coord.process_funding_and_oi(
+                        let ems = coord.process_funding_and_oi_with_cfg(
                             &state.storage,
+                            &cfg,
+                            voice_enabled,
                             &r.symbol,
                             r.mark_price,
                             r.funding_rate_pct,
@@ -337,8 +436,10 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                         all_emissions.extend(ems);
                     }
                     for ov in batch.overviews {
-                        let ems = coord.process_funding_and_oi(
+                        let ems = coord.process_funding_and_oi_with_cfg(
                             &state.storage,
+                            &cfg,
+                            voice_enabled,
                             &ov.symbol,
                             ov.mark_price,
                             ov.funding_rate_pct,
@@ -585,5 +686,123 @@ mod tests {
                 "Mid-range trade ticks must not trigger StageExtreme"
             );
         }
+    }
+
+    #[test]
+    fn test_anomaly_coordinator_with_state_avoids_sqlite_reads_and_syncs_rule_updates() {
+        let state = AppCoreState::new_in_memory().expect("state");
+        let mut settings = state.get_settings_sync().expect("settings");
+        settings.voice_phone_enabled = true;
+        state.save_settings_sync(settings).expect("save settings");
+
+        let mut cfg = state.get_anomaly_config_cached();
+        cfg.extreme_funding_pct = 0.05;
+        state.save_anomaly_config_sync(&cfg).expect("save cfg");
+
+        state
+            .upsert_price_alert_rule_sync(&PriceAlertRule {
+                id: "rule-state-1".into(),
+                symbol: "SOLUSDT".into(),
+                condition: PriceCondition::CrossAbove,
+                target_price: 250.0,
+                note: "SOL突破".into(),
+                phone_call_enabled: true,
+                one_shot: true,
+                enabled: true,
+                triggered_at_ms: None,
+                created_at_ms: 1_000,
+            })
+            .expect("upsert rule");
+
+        let mut coord = AnomalyRuntimeCoordinator::new();
+        let reads_before = state.storage.read_ops_count();
+
+        // 50 tick batches + 10 WS events + 300-symbol funding scan must perform ZERO SQLite reads
+        for i in 0..50_i64 {
+            let tick = TickerTick {
+                symbol: "SOLUSDT".into(),
+                last_price: 200.0 + (i as f64) * 0.01,
+                open_price: 198.0,
+                high_price: 205.0,
+                low_price: 195.0,
+                quote_volume: 1e8,
+                event_time_ms: 10_000 + i * 1_000,
+            };
+            let _ = coord.process_ticks_with_state(&state, &[tick]);
+        }
+
+        let _ = coord.process_ws_event_with_state(
+            &state,
+            &AnomalyWsEvent::WhaleAggTrade(bcm_anomaly::AggTradeSample {
+                symbol: "BTCUSDT".into(),
+                price: 50_000.0,
+                qty: 0.1,
+                is_buyer_maker: false,
+                timestamp_ms: 60_000,
+            }),
+        );
+
+        let loaded_cfg = state.get_anomaly_config_cached();
+        let voice_enabled = state
+            .get_settings_sync()
+            .map(|s| s.voice_phone_enabled)
+            .unwrap_or(false);
+        for i in 0..300 {
+            let sym = format!("COIN{i}USDT");
+            let _ = coord.process_funding_and_oi_with_cfg(
+                &state.storage,
+                &loaded_cfg,
+                voice_enabled,
+                &sym,
+                10.0,
+                0.01, // below 0.05 threshold -> no DB write either
+                0.0,
+                0.0,
+                70_000,
+            );
+        }
+
+        assert_eq!(
+            state.storage.read_ops_count(),
+            reads_before,
+            "Hot-path tick, WS, and 300-symbol funding loops must perform 0 SQLite reads"
+        );
+
+        // Triggering one-shot rule must update both SQLite and cached rules so subsequent ticks don't re-fire
+        let hit = coord.process_ticks_with_state(
+            &state,
+            &[TickerTick {
+                symbol: "SOLUSDT".into(),
+                last_price: 255.0,
+                open_price: 198.0,
+                high_price: 256.0,
+                low_price: 195.0,
+                quote_volume: 1.2e8,
+                event_time_ms: 80_000,
+            }],
+        );
+        let price_hit = hit
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::PriceTargetHit)
+            .expect("PriceTargetHit must fire");
+        assert!(price_hit.item.phone_triggered);
+        assert!(!state.list_price_alert_rules_cached()[0].enabled);
+
+        let repeat = coord.process_ticks_with_state(
+            &state,
+            &[TickerTick {
+                symbol: "SOLUSDT".into(),
+                last_price: 256.0,
+                open_price: 198.0,
+                high_price: 256.0,
+                low_price: 195.0,
+                quote_volume: 1.2e8,
+                event_time_ms: 81_000,
+            }],
+        );
+        assert!(
+            repeat.iter().all(|e| e.item.kind != AnomalyKind::PriceTargetHit),
+            "Triggered one-shot rule must stay disabled in cache without re-reading SQLite"
+        );
     }
 }

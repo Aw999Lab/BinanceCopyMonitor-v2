@@ -1,4 +1,4 @@
-use crate::commands::{present_alert_on_host, AppCoreState};
+use crate::commands::{acquire_inflight_lock, present_alert_on_host, AppCoreState};
 use bcm_binance::{
     merge_fast_orders_with_cached, BinanceNetError, TraderFullSnapshot, MAX_RETAINED_ORDERS,
 };
@@ -31,6 +31,9 @@ impl FragmentCoalescer {
             if now_ms.saturating_sub(prev_ms) < self.window_ms {
                 return false;
             }
+        }
+        if guard.len() >= 64 {
+            guard.retain(|_, &mut prev_ms| now_ms.saturating_sub(prev_ms) < self.window_ms);
         }
         guard.insert(key.to_string(), now_ms);
         true
@@ -158,17 +161,6 @@ pub(crate) fn reconcile_poller_snapshot(
     Some(curr)
 }
 
-pub(crate) fn save_trader_snapshot_if_not_stale(storage: &Storage, snap: &TraderFullSnapshot) {
-    if let Some(db) = load_cached_snapshot(storage, &snap.portfolio_id) {
-        if db.time_range == snap.time_range && db.fetched_at_ms > snap.fetched_at_ms {
-            return;
-        }
-    }
-    if let Ok(json_str) = serde_json::to_string(snap) {
-        let _ = storage.save_trader_snapshot_json(&snap.portfolio_id, &json_str);
-    }
-}
-
 fn current_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -176,28 +168,164 @@ fn current_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+pub fn compute_next_poll_delay(
+    watched: &[WatchedTraderRecord],
+    last_polled: &HashMap<String, i64>,
+    now_ms: i64,
+) -> Option<Duration> {
+    if watched.is_empty() {
+        return None;
+    }
+    let mut min_wait_ms = i64::MAX;
+    for trader in watched {
+        let Some(&prev_ms) = last_polled.get(&trader.portfolio_id) else {
+            return Some(Duration::ZERO);
+        };
+        let interval_ms = match trader.tier {
+            WatchTier::VipSubSecond => 1_000,
+            WatchTier::StandardSilent => 15_000,
+        };
+        let due_at = prev_ms.saturating_add(interval_ms);
+        let wait_ms = due_at.saturating_sub(now_ms).max(0);
+        min_wait_ms = min_wait_ms.min(wait_ms);
+        if min_wait_ms == 0 {
+            return Some(Duration::ZERO);
+        }
+    }
+    Some(Duration::from_millis(min_wait_ms.clamp(25, 60_000) as u64))
+}
+
+fn positions_structurally_equal(a: &[TraderPosition], b: &[TraderPosition]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(pa, pb)| {
+            pa.symbol == pb.symbol
+                && pa.side == pb.side
+                && pa.qty == pb.qty
+                && pa.entry_price == pb.entry_price
+                && pa.leverage == pb.leverage
+                && pa.leverage_inferred == pb.leverage_inferred
+                && pa.is_hidden_penetrated == pb.is_hidden_penetrated
+        })
+}
+
+pub fn snapshot_has_structural_changes(
+    prev: &TraderFullSnapshot,
+    curr: &TraderFullSnapshot,
+) -> bool {
+    prev.portfolio_id != curr.portfolio_id
+        || prev.nickname != curr.nickname
+        || prev.avatar_url != curr.avatar_url
+        || prev.status != curr.status
+        || prev.position_show != curr.position_show
+        || prev.time_range != curr.time_range
+        || prev.current_copy_count != curr.current_copy_count
+        || prev.max_copy_count != curr.max_copy_count
+        || prev.total_copy_count != curr.total_copy_count
+        || prev.close_lead_count != curr.close_lead_count
+        || prev.aum_usdt != curr.aum_usdt
+        || prev.copy_aum_usdt != curr.copy_aum_usdt
+        || prev.copier_pnl_usdt != curr.copier_pnl_usdt
+        || prev.profit_sharing_rate != curr.profit_sharing_rate
+        || prev.min_copy_usdt != curr.min_copy_usdt
+        || prev.roi_30d != curr.roi_30d
+        || prev.pnl_30d != curr.pnl_30d
+        || prev.mdd_30d != curr.mdd_30d
+        || prev.win_rate_30d != curr.win_rate_30d
+        || prev.sharp_ratio != curr.sharp_ratio
+        || prev.win_orders != curr.win_orders
+        || prev.total_orders != curr.total_orders
+        || prev.tags != curr.tags
+        || prev.roi_curve != curr.roi_curve
+        || prev.coin_preferences != curr.coin_preferences
+        || !positions_structurally_equal(&prev.positions, &curr.positions)
+        || prev.timeline != curr.timeline
+        || prev.recent_orders != curr.recent_orders
+        || prev.position_history != curr.position_history
+}
+
+pub fn snapshot_has_ui_changes(prev: &TraderFullSnapshot, curr: &TraderFullSnapshot) -> bool {
+    snapshot_has_structural_changes(prev, curr)
+        || prev.margin_balance_usdt != curr.margin_balance_usdt
+        || prev.positions != curr.positions
+        || prev.leverage_summary != curr.leverage_summary
+}
+
+pub(crate) async fn process_polled_snapshot(
+    state: &AppCoreState,
+    curr_snap: TraderFullSnapshot,
+    last_db_persisted_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<(TraderFullSnapshot, bool, bool)> {
+    let pid_lock =
+        acquire_inflight_lock(&state.trader_snapshot_inflight, curr_snap.portfolio_id.clone())
+            .await;
+    let _permit = pid_lock.lock().await;
+
+    let latest_mem = state.load_latest_trader_snapshot(&curr_snap.portfolio_id).await;
+    let reconciled = reconcile_poller_snapshot(curr_snap, latest_mem.as_ref())?;
+    let ui_changed = latest_mem
+        .as_ref()
+        .is_none_or(|prev| snapshot_has_ui_changes(prev, &reconciled));
+    let structural_changed = latest_mem
+        .as_ref()
+        .is_none_or(|prev| snapshot_has_structural_changes(prev, &reconciled));
+    let should_persist = structural_changed
+        || (ui_changed
+            && last_db_persisted_ms.is_none_or(|t| now_ms.saturating_sub(t) >= 30_000));
+
+    if should_persist {
+        if let Ok(json_str) = serde_json::to_string(&reconciled) {
+            let _ = state
+                .storage
+                .save_trader_snapshot_json(&reconciled.portfolio_id, &json_str);
+        }
+    }
+    state.update_latest_trader_snapshot(&reconciled).await;
+    state
+        .record_fresh_trader_snapshot(&reconciled, reconciled.fetched_at_ms)
+        .await;
+    Some((reconciled, ui_changed, should_persist))
+}
+
 pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
     tauri::async_runtime::spawn(async move {
         let mut alert_tracker = PollerAlertTracker::new(15_000);
         let mut last_polled: HashMap<String, i64> = HashMap::new();
         let mut last_full_hydration: HashMap<String, i64> = HashMap::new();
-        let mut ticker = tokio::time::interval(Duration::from_millis(500));
+        let mut last_db_persisted: HashMap<String, i64> = HashMap::new();
 
         loop {
-            tokio::select! {
-                _ = state.shutdown.cancelled() => break,
-                _ = ticker.tick() => {}
+            if state.shutdown.is_cancelled() {
+                break;
             }
 
-            let Ok(watched) = state.storage.list_watched_traders() else {
-                continue;
-            };
+            let watched = state.list_watched_traders_cached();
             let active_ids: HashSet<String> =
                 watched.iter().map(|w| w.portfolio_id.clone()).collect();
             alert_tracker.prune_unwatched(&active_ids);
             last_polled.retain(|k, _| active_ids.contains(k));
             last_full_hydration.retain(|k, _| active_ids.contains(k));
+            last_db_persisted.retain(|k, _| active_ids.contains(k));
 
+            let now_ms = current_epoch_ms();
+            match compute_next_poll_delay(&watched, &last_polled, now_ms) {
+                Some(delay) if delay.is_zero() => {}
+                Some(delay) => {
+                    tokio::select! {
+                        _ = state.shutdown.cancelled() => break,
+                        _ = state.watched_traders_notify.notified() => continue,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        _ = state.shutdown.cancelled() => break,
+                        _ = state.watched_traders_notify.notified() => continue,
+                    }
+                }
+            }
+
+            let watched = state.list_watched_traders_cached();
             if watched.is_empty() {
                 continue;
             }
@@ -217,7 +345,7 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 let poll_started = current_epoch_ms();
                 last_polled.insert(trader.portfolio_id.clone(), poll_started);
 
-                let cached_snap = load_cached_snapshot(&state.storage, &trader.portfolio_id);
+                let cached_snap = state.load_latest_trader_snapshot(&trader.portfolio_id).await;
 
                 let needs_full = cached_snap.is_none()
                     || last_full_hydration
@@ -259,17 +387,21 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                     curr_snap.nickname = trader.nickname.clone();
                 }
 
-                let latest_db = load_cached_snapshot(&state.storage, &trader.portfolio_id);
-                let Some(curr_snap) = reconcile_poller_snapshot(curr_snap, latest_db.as_ref())
+                let prev_persist_ms = last_db_persisted.get(&trader.portfolio_id).copied();
+                let Some((curr_snap, should_emit_ipc, did_persist)) =
+                    process_polled_snapshot(&state, curr_snap, prev_persist_ms, poll_started).await
                 else {
                     continue;
                 };
-                save_trader_snapshot_if_not_stale(&state.storage, &curr_snap);
-                state
-                    .record_fresh_trader_snapshot(&curr_snap, curr_snap.fetched_at_ms)
-                    .await;
-                let _ = app.emit("trader-snapshot-updated", &curr_snap);
+                if did_persist {
+                    last_db_persisted.insert(trader.portfolio_id.clone(), poll_started);
+                }
+                if should_emit_ipc {
+                    let _ = app.emit("trader-snapshot-updated", &curr_snap);
+                }
 
+                // Always evaluate alert diffs against PollerAlertTracker's own baseline even if
+                // concurrent UI detail/comparison fetches already populated latest_trader_snapshots.
                 for (ev, first_in_burst) in alert_tracker.ingest_poll(&trader, &curr_snap) {
                     present_alert_on_host(&app, &state, &ev, first_in_burst);
                     if first_in_burst {
@@ -506,5 +638,151 @@ mod tests {
         assert!((merged.roi_30d - 888.88).abs() < 1e-6);
         assert!(merged.recent_orders.len() >= 250);
         assert!(!merged.timeline.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_copy_poller_dynamic_delay_and_unchanged_snapshot_skip_db_and_ipc() {
+        use bcm_core::{PortfolioStatus, PositionSideLabel, ThreeTierLeverage};
+
+        // 1) Dynamic poll delay: empty -> None (parks on notify); standard -> up to 15s; vip -> 1s
+        assert_eq!(compute_next_poll_delay(&[], &HashMap::new(), 10_000), None);
+
+        let std_trader = WatchedTraderRecord {
+            portfolio_id: "p_std".into(),
+            nickname: "Std".into(),
+            avatar_url: None,
+            tier: WatchTier::StandardSilent,
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            added_at_ms: 1_000,
+        };
+        let vip_trader = WatchedTraderRecord {
+            portfolio_id: "p_vip".into(),
+            nickname: "Vip".into(),
+            avatar_url: None,
+            tier: WatchTier::VipSubSecond,
+            alerts_enabled: true,
+            phone_call_enabled: true,
+            added_at_ms: 2_000,
+        };
+        let mut last = HashMap::new();
+        last.insert("p_std".to_string(), 8_000);
+        assert_eq!(
+            compute_next_poll_delay(std::slice::from_ref(&std_trader), &last, 10_000),
+            Some(Duration::from_millis(13_000))
+        );
+        last.insert("p_vip".to_string(), 9_400);
+        assert_eq!(
+            compute_next_poll_delay(&[std_trader, vip_trader], &last, 10_000),
+            Some(Duration::from_millis(400))
+        );
+
+        // 2) process_polled_snapshot: avoids repeated SQLite reads & skips DB write / IPC emit when unchanged
+        let state = AppCoreState::new_in_memory().expect("state");
+        let make_snap = |ts: i64, mark: f64, qty: f64| TraderFullSnapshot {
+            portfolio_id: "p1".into(),
+            nickname: "鎏渊".into(),
+            avatar_url: None,
+            status: PortfolioStatus::Active,
+            position_show: false,
+            time_range: "30D".into(),
+            current_copy_count: 100,
+            max_copy_count: 500,
+            total_copy_count: 200,
+            close_lead_count: 0,
+            aum_usdt: 100_000.0,
+            copy_aum_usdt: 50_000.0,
+            margin_balance_usdt: 50_000.0,
+            copier_pnl_usdt: 0.0,
+            profit_sharing_rate: 10.0,
+            min_copy_usdt: 100.0,
+            roi_30d: 50.0,
+            pnl_30d: 10_000.0,
+            mdd_30d: 5.0,
+            win_rate_30d: 75.0,
+            sharp_ratio: Some(2.0),
+            win_orders: 5,
+            total_orders: 6,
+            tags: vec![],
+            roi_curve: vec![],
+            coin_preferences: vec![],
+            leverage_summary: ThreeTierLeverage {
+                static_wallet_usdt: 50_000.0,
+                dynamic_equity_usdt: 50_000.0 + (mark - 90_000.0) * qty,
+                total_notional_usdt: qty * mark,
+                total_unrealized_pnl_usdt: (mark - 90_000.0) * qty,
+                nominal_leverage: Some(1.8),
+                effective_leverage: Some(1.8),
+            },
+            positions: vec![TraderPosition {
+                symbol: "BTCUSDT".into(),
+                side: PositionSideLabel::Long,
+                qty,
+                entry_price: 90_000.0,
+                mark_price: mark,
+                unrealized_pnl: (mark - 90_000.0) * qty,
+                roe_pct: 0.0,
+                leverage: Some(20),
+                leverage_inferred: true,
+                is_hidden_penetrated: true,
+            }],
+            timeline: vec![],
+            recent_orders: vec![],
+            position_history: vec![],
+            fetched_at_ms: ts,
+        };
+
+        // Initial poll persists & emits
+        let (_s1, emit1, persist1) =
+            process_polled_snapshot(&state, make_snap(10_000, 90_000.0, 1.0), None, 10_000)
+                .await
+                .expect("initial");
+        assert!(emit1);
+        assert!(persist1);
+
+        let reads_after_first = state.storage.read_ops_count();
+        let writes_after_first = state.storage.write_ops_count();
+
+        // Identical poll 1s later (only fetched_at_ms changed): 0 DB reads, 0 DB writes, 0 IPC emits
+        let (_s2, emit2, persist2) =
+            process_polled_snapshot(&state, make_snap(11_000, 90_000.0, 1.0), Some(10_000), 11_000)
+                .await
+                .expect("unchanged");
+        assert!(!emit2, "unchanged snapshot must not emit trader-snapshot-updated");
+        assert!(!persist2, "unchanged snapshot must not write SQLite");
+        assert_eq!(state.storage.read_ops_count(), reads_after_first);
+        assert_eq!(state.storage.write_ops_count(), writes_after_first);
+
+        // Mark-price-only tick 1s later (including margin_balance_usdt & static_wallet_usdt drift):
+        // emits IPC for live PnL, throttles SQLite write (<30s)
+        let mut mark_tick_snap = make_snap(12_000, 90_100.0, 1.0);
+        mark_tick_snap.margin_balance_usdt = 50_105.0;
+        mark_tick_snap.leverage_summary.static_wallet_usdt = 50_005.0;
+        let (_s3, emit3, persist3) =
+            process_polled_snapshot(&state, mark_tick_snap, Some(10_000), 12_000)
+                .await
+                .expect("mark tick");
+        assert!(emit3);
+        assert!(!persist3, "mark-price-only drift within 30s must not write SQLite");
+        assert_eq!(state.storage.read_ops_count(), reads_after_first);
+        assert_eq!(state.storage.write_ops_count(), writes_after_first);
+
+        // Stale poll (older fetched_at_ms than latest_trader_snapshots) must be rejected
+        assert!(
+            process_polled_snapshot(&state, make_snap(11_500, 90_050.0, 1.0), Some(10_000), 12_500)
+                .await
+                .is_none(),
+            "stale poller snapshot must not overwrite newer snapshot"
+        );
+
+        // Structural position change (qty 1.0 -> 2.0): emits IPC AND persists to SQLite immediately
+        let (_s4, emit4, persist4) =
+            process_polled_snapshot(&state, make_snap(13_000, 90_100.0, 2.0), Some(10_000), 13_000)
+                .await
+                .expect("structural");
+        assert!(emit4);
+        assert!(persist4);
+        assert_eq!(state.storage.read_ops_count(), reads_after_first);
+        assert_eq!(state.storage.write_ops_count(), writes_after_first + 1);
     }
 }

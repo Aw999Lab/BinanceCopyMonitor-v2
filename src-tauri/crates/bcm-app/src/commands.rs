@@ -3,13 +3,14 @@ use bcm_anomaly::{
     LiquidationOrderTick, PriceAlertRule,
 };
 use bcm_binance::{
-    build_futures_market_ws_urls, normalize_kline_interval, spawn_anomaly_ws_stream,
-    spawn_futures_market_ws_stream, spawn_mini_ticker_stream_with_proxy, validate_futures_symbol,
-    AnomalyWsEvent, BinanceNetError, CopyTradeClient, DerivativesClient, EndpointPool,
-    FuturesMarketClient, FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery,
-    PersonalAccountClient, SquareClient, SquareCommentsPage, SquareFeedPage, SquareFeedQuery,
-    SquareFeedTab, SquarePost, TraderFullSnapshot, normalize_coin_filter, DEFAULT_ANOMALY_WS_URLS,
-    DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS, DEFAULT_FSTREAM_WS_URLS,
+    build_futures_market_ws_urls, normalize_coin_filter, normalize_kline_interval,
+    spawn_anomaly_ws_stream, spawn_futures_market_ws_stream, spawn_mini_ticker_stream_with_proxy,
+    validate_futures_symbol, AnomalyWsEvent, BinanceNetError, CopyTradeClient,
+    DerivativesClient, DerivativesHttpPool, EndpointPool, FuturesMarketClient,
+    FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery, PersonalAccountClient,
+    SquareClient, SquareCommentsPage, SquareFeedPage, SquareFeedQuery, SquareFeedTab, SquarePost,
+    TraderFullSnapshot, DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
+    DEFAULT_FSTREAM_WS_URLS,
 };
 use bcm_core::{
     compare_personal_vs_trader, redact_secret, AlertCategory, AlertEvent, AlertSeverity,
@@ -27,15 +28,15 @@ use bcm_strategy::{
     StrategyPreset, TestnetExecutor,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 #[cfg(desktop)]
 use tauri::{Manager, PhysicalPosition};
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
@@ -286,6 +287,56 @@ type TraderInflightLockMap = HashMap<String, Arc<tokio::sync::Mutex<()>>>;
 
 pub const BAPI_POOL_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_COPY_LOBBY_CACHE_KEY: &str = "default";
+const MAX_DERIVATIVES_CACHE_ENTRIES: usize = 32;
+const MAX_LATEST_TRADER_SNAPSHOTS: usize = 64;
+
+pub(crate) async fn acquire_inflight_lock<K>(
+    inflight: &tokio::sync::Mutex<HashMap<K, Arc<tokio::sync::Mutex<()>>>>,
+    key: K,
+) -> Arc<tokio::sync::Mutex<()>>
+where
+    K: Eq + std::hash::Hash,
+{
+    let mut guard = inflight.lock().await;
+    guard.retain(|k, lock| k == &key || Arc::strong_count(lock) > 1);
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn insert_latest_trader_snapshot_bounded(
+    map: &mut HashMap<String, Option<TraderFullSnapshot>>,
+    watched_traders: &[WatchedTraderRecord],
+    pid: String,
+    snap: Option<TraderFullSnapshot>,
+) {
+    if map.len() >= MAX_LATEST_TRADER_SNAPSHOTS && !map.contains_key(&pid) {
+        let watched_ids: HashSet<&str> = watched_traders
+            .iter()
+            .map(|w| w.portfolio_id.as_str())
+            .collect();
+        map.retain(|k, v| v.is_some() || watched_ids.contains(k.as_str()));
+        while map.len() >= MAX_LATEST_TRADER_SNAPSHOTS {
+            let victim = map
+                .iter()
+                .filter(|(k, _)| !watched_ids.contains(k.as_str()))
+                .min_by_key(|(_, v)| v.as_ref().map(|s| s.fetched_at_ms).unwrap_or(i64::MIN))
+                .or_else(|| {
+                    map.iter().min_by_key(|(_, v)| {
+                        v.as_ref().map(|s| s.fetched_at_ms).unwrap_or(i64::MIN)
+                    })
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(k) = victim {
+                map.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+    map.insert(pid, snap);
+}
 
 pub struct AppCoreState {
     pub storage: Arc<Storage>,
@@ -323,6 +374,13 @@ pub struct AppCoreState {
     pub strategy_logs: RwLock<VecDeque<StrategyLogEntry>>,
     pub testnet_failed_bar_guard: RwLock<HashMap<String, i64>>,
     pub save_settings_lock: tokio::sync::Mutex<()>,
+    pub settings_cache: StdRwLock<AppSettings>,
+    pub anomaly_config_cache: StdRwLock<AnomalyRuleConfig>,
+    pub price_alert_rules_cache: StdRwLock<Vec<PriceAlertRule>>,
+    pub watched_traders_cache: StdRwLock<Vec<WatchedTraderRecord>>,
+    pub watched_traders_notify: Arc<Notify>,
+    pub latest_trader_snapshots: RwLock<HashMap<String, Option<TraderFullSnapshot>>>,
+    pub derivatives_http_pool: RwLock<DerivativesHttpPool>,
 }
 
 impl AppCoreState {
@@ -361,12 +419,16 @@ impl AppCoreState {
 
     fn from_storage(storage: Arc<Storage>) -> Result<Self, String> {
         let settings = storage.load_settings().unwrap_or_default();
+        let initial_anomaly_cfg = storage.get_anomaly_config().unwrap_or_default();
+        let initial_price_rules = storage.list_price_alert_rules().unwrap_or_default();
+        let initial_watched_traders = storage.list_watched_traders().unwrap_or_default();
+        let initial_deriv_pool = DerivativesHttpPool::new(&settings.proxy_mode);
         // Preserve on-disk DB even if persisted CustomProxy URL was malformed; fall back pool safely.
         let pool = match Self::build_fapi_pool(settings.proxy_mode.clone()) {
             Ok(p) => p,
             Err(_) => Self::build_fapi_pool(ProxyMode::DirectFirstAuto)?,
         };
-        let bapi = match Self::build_bapi_pool(settings.proxy_mode) {
+        let bapi = match Self::build_bapi_pool(settings.proxy_mode.clone()) {
             Ok(p) => p,
             Err(_) => Self::build_bapi_pool(ProxyMode::DirectFirstAuto)?,
         };
@@ -431,6 +493,13 @@ impl AppCoreState {
             strategy_logs: RwLock::new(VecDeque::new()),
             testnet_failed_bar_guard: RwLock::new(HashMap::new()),
             save_settings_lock: tokio::sync::Mutex::new(()),
+            settings_cache: StdRwLock::new(settings),
+            anomaly_config_cache: StdRwLock::new(initial_anomaly_cfg),
+            price_alert_rules_cache: StdRwLock::new(initial_price_rules),
+            watched_traders_cache: StdRwLock::new(initial_watched_traders),
+            watched_traders_notify: Arc::new(Notify::new()),
+            latest_trader_snapshots: RwLock::new(HashMap::new()),
+            derivatives_http_pool: RwLock::new(initial_deriv_pool),
         })
     }
 
@@ -504,7 +573,14 @@ impl AppCoreState {
             .get_settings_sync()
             .map(|s| s.proxy_mode)
             .unwrap_or_default();
-        DerivativesClient::with_proxy(pool, &proxy)
+        {
+            let guard = self.derivatives_http_pool.read().await;
+            if guard.matches_proxy(&proxy) {
+                return guard.build_client(pool);
+            }
+        }
+        let mut w = self.derivatives_http_pool.write().await;
+        w.client_for(pool, &proxy)
     }
 
     pub const DERIVATIVES_CACHE_TTL_MS: i64 = 25_000;
@@ -571,14 +647,7 @@ impl AppCoreState {
             }
         }
 
-        let key_lock = {
-            let mut inflight = self.copy_lobby_inflight.lock().await;
-            inflight.retain(|k, lock| k == &key || Arc::strong_count(lock) > 1);
-            inflight
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
+        let key_lock = acquire_inflight_lock(&self.copy_lobby_inflight, key.clone()).await;
         let _permit = key_lock.lock().await;
 
         if max_age_ms > 0 {
@@ -680,13 +749,7 @@ impl AppCoreState {
             }
         }
 
-        let key_lock = {
-            let mut inflight = self.square_feed_inflight.lock().await;
-            inflight
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
+        let key_lock = acquire_inflight_lock(&self.square_feed_inflight, key.clone()).await;
         let _permit = key_lock.lock().await;
 
         if max_age_ms > 0 {
@@ -762,13 +825,7 @@ impl AppCoreState {
             }
         }
 
-        let key_lock = {
-            let mut inflight = self.derivatives_inflight.lock().await;
-            inflight
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
+        let key_lock = acquire_inflight_lock(&self.derivatives_inflight, key.clone()).await;
         let _permit = key_lock.lock().await;
 
         if max_age_ms > 0 {
@@ -805,6 +862,23 @@ impl AppCoreState {
             .await?;
         {
             let mut w = self.derivatives_cache.write().await;
+            if w.len() >= MAX_DERIVATIVES_CACHE_ENTRIES && !w.contains_key(&key) {
+                let cutoff = ov
+                    .fetched_at_ms
+                    .saturating_sub(Self::DERIVATIVES_CACHE_TTL_MS);
+                w.retain(|_, v| v.fetched_at_ms >= cutoff);
+                while w.len() >= MAX_DERIVATIVES_CACHE_ENTRIES {
+                    if let Some(oldest_key) = w
+                        .iter()
+                        .min_by_key(|(_, v)| v.fetched_at_ms)
+                        .map(|(k, _)| k.clone())
+                    {
+                        w.remove(&oldest_key);
+                    } else {
+                        break;
+                    }
+                }
+            }
             w.insert(key, ov.clone());
         }
         Ok(ov)
@@ -875,6 +949,53 @@ impl AppCoreState {
         w.insert(key, (positions_ts, snap.clone()));
     }
 
+    pub async fn load_latest_trader_snapshot(&self, portfolio_id: &str) -> Option<TraderFullSnapshot> {
+        let pid = portfolio_id.trim();
+        if pid.is_empty() {
+            return None;
+        }
+        {
+            let guard = self.latest_trader_snapshots.read().await;
+            if let Some(entry) = guard.get(pid) {
+                return entry.clone();
+            }
+        }
+        let from_db = crate::copy_poller::load_cached_snapshot(&self.storage, pid);
+        let watched = self.list_watched_traders_cached();
+        let mut w = self.latest_trader_snapshots.write().await;
+        if let Some(entry) = w.get(pid) {
+            return entry.clone();
+        }
+        insert_latest_trader_snapshot_bounded(&mut w, &watched, pid.to_string(), from_db.clone());
+        from_db
+    }
+
+    pub async fn update_latest_trader_snapshot(&self, snap: &TraderFullSnapshot) {
+        let watched = self.list_watched_traders_cached();
+        let mut w = self.latest_trader_snapshots.write().await;
+        insert_latest_trader_snapshot_bounded(
+            &mut w,
+            &watched,
+            snap.portfolio_id.clone(),
+            Some(snap.clone()),
+        );
+    }
+
+    pub async fn save_trader_snapshot_if_not_stale(&self, snap: &TraderFullSnapshot) {
+        let prev = self.load_latest_trader_snapshot(&snap.portfolio_id).await;
+        if let Some(ref db) = prev {
+            if db.time_range == snap.time_range && db.fetched_at_ms > snap.fetched_at_ms {
+                return;
+            }
+        }
+        if let Ok(json_str) = serde_json::to_string(snap) {
+            let _ = self
+                .storage
+                .save_trader_snapshot_json(&snap.portfolio_id, &json_str);
+        }
+        self.update_latest_trader_snapshot(snap).await;
+    }
+
     pub async fn get_or_fetch_trader_snapshot_with_client(
         &self,
         client: &CopyTradeClient,
@@ -896,27 +1017,18 @@ impl AppCoreState {
         }
 
         if max_age_ms > 0 {
-            if let Ok(Some(raw)) = self.storage.load_trader_snapshot_json(&key.0) {
-                if let Ok(persisted) = serde_json::from_str::<TraderFullSnapshot>(&raw) {
-                    if persisted.time_range == key.1
-                        && now_ms.saturating_sub(persisted.fetched_at_ms) <= max_age_ms
-                    {
-                        self.record_fresh_trader_snapshot(&persisted, persisted.fetched_at_ms)
-                            .await;
-                        return Ok(persisted);
-                    }
+            if let Some(persisted) = self.load_latest_trader_snapshot(&key.0).await {
+                if persisted.time_range == key.1
+                    && now_ms.saturating_sub(persisted.fetched_at_ms) <= max_age_ms
+                {
+                    self.record_fresh_trader_snapshot(&persisted, persisted.fetched_at_ms)
+                        .await;
+                    return Ok(persisted);
                 }
             }
         }
 
-        let pid_lock = {
-            let mut inflight = self.trader_snapshot_inflight.lock().await;
-            inflight.retain(|k, lock| k == &key.0 || Arc::strong_count(lock) > 1);
-            inflight
-                .entry(key.0.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
+        let pid_lock = acquire_inflight_lock(&self.trader_snapshot_inflight, key.0.clone()).await;
         let _permit = pid_lock.lock().await;
 
         let now_after = SystemTime::now()
@@ -957,7 +1069,7 @@ impl AppCoreState {
         };
 
         self.record_fresh_trader_snapshot(&snap, positions_ts).await;
-        crate::copy_poller::save_trader_snapshot_if_not_stale(&self.storage, &snap);
+        self.save_trader_snapshot_if_not_stale(&snap).await;
         Ok(snap)
     }
 
@@ -1242,11 +1354,10 @@ impl AppCoreState {
             .iter()
             .map(|u| (*u).to_string())
             .collect();
-        let min_whale_usdt = self
-            .storage
-            .get_anomaly_config()
-            .map(|c| (c.whale_trade_usdt * 0.5).clamp(1_000.0, 250_000.0))
-            .unwrap_or(150_000.0);
+        let min_whale_usdt = {
+            let cfg = self.get_anomaly_config_cached();
+            (cfg.whale_trade_usdt * 0.5).clamp(1_000.0, 250_000.0)
+        };
         std::mem::drop(spawn_anomaly_ws_stream(
             anomaly_urls,
             proxy_mode.clone(),
@@ -1258,13 +1369,160 @@ impl AppCoreState {
     }
 
     pub fn get_settings_sync(&self) -> Result<AppSettings, String> {
-        self.storage.load_settings().map_err(|e| e.to_string())
+        Ok(self
+            .settings_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone())
     }
 
     pub fn save_settings_sync(&self, settings: AppSettings) -> Result<(), String> {
+        let mut cache = self
+            .settings_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
         self.storage
             .save_settings(&settings)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        *cache = settings;
+        Ok(())
+    }
+
+    pub fn get_anomaly_config_cached(&self) -> AnomalyRuleConfig {
+        *self
+            .anomaly_config_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn save_anomaly_config_sync(&self, config: &AnomalyRuleConfig) -> Result<(), String> {
+        let mut cache = self
+            .anomaly_config_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        self.storage
+            .save_anomaly_config(config)
+            .map_err(|e| e.to_string())?;
+        *cache = *config;
+        Ok(())
+    }
+
+    pub fn list_price_alert_rules_cached(&self) -> Vec<PriceAlertRule> {
+        self.price_alert_rules_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn upsert_price_alert_rule_sync(
+        &self,
+        rule: &PriceAlertRule,
+    ) -> Result<Vec<PriceAlertRule>, String> {
+        let mut cache = self
+            .price_alert_rules_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        self.storage
+            .upsert_price_alert_rule(rule)
+            .map_err(|e| e.to_string())?;
+        let next = self
+            .storage
+            .list_price_alert_rules()
+            .map_err(|e| e.to_string())?;
+        *cache = next.clone();
+        Ok(next)
+    }
+
+    pub fn delete_price_alert_rule_sync(&self, id: &str) -> Result<Vec<PriceAlertRule>, String> {
+        let mut cache = self
+            .price_alert_rules_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        self.storage
+            .delete_price_alert_rule(id)
+            .map_err(|e| e.to_string())?;
+        let trimmed = id.trim();
+        cache.retain(|r| r.id.trim() != trimmed);
+        Ok(cache.clone())
+    }
+
+    pub fn mark_price_alert_rules_triggered_sync(
+        &self,
+        updates: &[(String, bool, i64)],
+    ) -> Result<(), String> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut cache = self
+            .price_alert_rules_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        for (rid, disable, ts) in updates {
+            let updated = self
+                .storage
+                .mark_price_alert_rule_triggered(rid, *disable, *ts)
+                .map_err(|e| e.to_string())?;
+            if updated {
+                let trimmed = rid.trim();
+                if let Some(rule) = cache.iter_mut().find(|r| r.id == trimmed) {
+                    if *disable {
+                        rule.enabled = false;
+                    }
+                    rule.triggered_at_ms = Some(*ts);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list_watched_traders_cached(&self) -> Vec<WatchedTraderRecord> {
+        self.watched_traders_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn upsert_watched_trader_sync(
+        &self,
+        record: &WatchedTraderRecord,
+    ) -> Result<Vec<WatchedTraderRecord>, String> {
+        let next = {
+            let mut cache = self
+                .watched_traders_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            self.storage
+                .upsert_watched_trader(record)
+                .map_err(|e| e.to_string())?;
+            let list = self
+                .storage
+                .list_watched_traders()
+                .map_err(|e| e.to_string())?;
+            *cache = list.clone();
+            list
+        };
+        self.watched_traders_notify.notify_one();
+        Ok(next)
+    }
+
+    pub fn remove_watched_trader_sync(
+        &self,
+        portfolio_id: &str,
+    ) -> Result<Vec<WatchedTraderRecord>, String> {
+        let next = {
+            let mut cache = self
+                .watched_traders_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            self.storage
+                .remove_watched_trader(portfolio_id)
+                .map_err(|e| e.to_string())?;
+            let trimmed = portfolio_id.trim();
+            cache.retain(|w| w.portfolio_id != trimmed);
+            cache.clone()
+        };
+        self.watched_traders_notify.notify_one();
+        Ok(next)
     }
 
     pub async fn apply_and_save_settings(
@@ -1278,6 +1536,7 @@ impl AppCoreState {
         if proxy_changed {
             let new_pool = Arc::new(Self::build_fapi_pool(settings.proxy_mode.clone())?);
             let new_bapi = Arc::new(Self::build_bapi_pool(settings.proxy_mode.clone())?);
+            let next_proxy = settings.proxy_mode.clone();
             self.save_settings_sync(settings.clone())?;
             {
                 let mut guard = self.endpoint_pool.write().await;
@@ -1286,6 +1545,10 @@ impl AppCoreState {
             {
                 let mut bguard = self.bapi_pool.write().await;
                 *bguard = new_bapi.clone();
+            }
+            {
+                let mut cg_guard = self.derivatives_http_pool.write().await;
+                cg_guard.update_proxy(&next_proxy);
             }
             {
                 let mut dcache = self.derivatives_cache.write().await;
@@ -1804,16 +2067,11 @@ pub async fn get_trader_snapshot(
 pub async fn get_cached_trader_snapshots(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<TraderFullSnapshot>, String> {
-    let watched = state
-        .storage
-        .list_watched_traders()
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
+    let watched = state.list_watched_traders_cached();
+    let mut out = Vec::with_capacity(watched.len());
     for w in watched {
-        if let Ok(Some(raw)) = state.storage.load_trader_snapshot_json(&w.portfolio_id) {
-            if let Ok(snap) = serde_json::from_str::<TraderFullSnapshot>(&raw) {
-                out.push(snap);
-            }
+        if let Some(snap) = state.load_latest_trader_snapshot(&w.portfolio_id).await {
+            out.push(snap);
         }
     }
     Ok(out)
@@ -1823,10 +2081,7 @@ pub async fn get_cached_trader_snapshots(
 pub async fn list_watched_traders(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedTraderRecord>, String> {
-    state
-        .storage
-        .list_watched_traders()
-        .map_err(|e| e.to_string())
+    Ok(state.list_watched_traders_cached())
 }
 
 #[tauri::command]
@@ -1834,14 +2089,7 @@ pub async fn upsert_watched_trader(
     record: WatchedTraderRecord,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedTraderRecord>, String> {
-    state
-        .storage
-        .upsert_watched_trader(&record)
-        .map_err(|e| e.to_string())?;
-    state
-        .storage
-        .list_watched_traders()
-        .map_err(|e| e.to_string())
+    state.upsert_watched_trader_sync(&record)
 }
 
 #[tauri::command]
@@ -1849,14 +2097,7 @@ pub async fn remove_watched_trader(
     portfolio_id: String,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedTraderRecord>, String> {
-    state
-        .storage
-        .remove_watched_trader(&portfolio_id)
-        .map_err(|e| e.to_string())?;
-    state
-        .storage
-        .list_watched_traders()
-        .map_err(|e| e.to_string())
+    state.remove_watched_trader_sync(&portfolio_id)
 }
 
 #[tauri::command]
@@ -1892,10 +2133,7 @@ pub async fn list_elf_anomalies(
 pub async fn get_anomaly_rule_config(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<AnomalyRuleConfig, String> {
-    state
-        .storage
-        .get_anomaly_config()
-        .map_err(|e| e.to_string())
+    Ok(state.get_anomaly_config_cached())
 }
 
 pub fn validate_anomaly_rule_config(config: &AnomalyRuleConfig) -> Result<(), String> {
@@ -1928,15 +2166,8 @@ pub async fn save_anomaly_rule_config(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<AnomalyRuleConfig, String> {
     validate_anomaly_rule_config(&config)?;
-    let prev_whale = state
-        .storage
-        .get_anomaly_config()
-        .map(|c| c.whale_trade_usdt)
-        .unwrap_or(config.whale_trade_usdt);
-    state
-        .storage
-        .save_anomaly_config(&config)
-        .map_err(|e| e.to_string())?;
+    let prev_whale = state.get_anomaly_config_cached().whale_trade_usdt;
+    state.save_anomaly_config_sync(&config)?;
     if (prev_whale - config.whale_trade_usdt).abs() > 1.0 {
         let proxy = state
             .get_settings_sync()
@@ -1951,15 +2182,12 @@ pub async fn save_anomaly_rule_config(
 pub async fn list_price_alert_rules(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<PriceAlertRule>, String> {
-    state
-        .storage
-        .list_price_alert_rules()
-        .map_err(|e| e.to_string())
+    Ok(state.list_price_alert_rules_cached())
 }
 
 #[tauri::command]
 pub async fn upsert_price_alert_rule(
-    rule: PriceAlertRule,
+    mut rule: PriceAlertRule,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<PriceAlertRule>, String> {
     let sym = rule.symbol.trim();
@@ -1970,14 +2198,9 @@ pub async fn upsert_price_alert_rule(
     {
         return Err("请输入合法的合约代码与大于 0 的预警目标价".into());
     }
-    state
-        .storage
-        .upsert_price_alert_rule(&rule)
-        .map_err(|e| e.to_string())?;
-    state
-        .storage
-        .list_price_alert_rules()
-        .map_err(|e| e.to_string())
+    rule.id = rule.id.trim().to_string();
+    rule.symbol = sym.to_ascii_uppercase();
+    state.upsert_price_alert_rule_sync(&rule)
 }
 
 #[tauri::command]
@@ -1985,14 +2208,7 @@ pub async fn delete_price_alert_rule(
     id: String,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<PriceAlertRule>, String> {
-    state
-        .storage
-        .delete_price_alert_rule(&id)
-        .map_err(|e| e.to_string())?;
-    state
-        .storage
-        .list_price_alert_rules()
-        .map_err(|e| e.to_string())
+    state.delete_price_alert_rule_sync(&id)
 }
 
 #[tauri::command]
@@ -2186,11 +2402,8 @@ pub async fn compare_personal_with_trader(
     let trader_snap = match trader_res {
         Ok(sn) => sn,
         Err(live_err) => state
-            .storage
-            .load_trader_snapshot_json(&pid)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<TraderFullSnapshot>(&raw).ok())
+            .load_latest_trader_snapshot(&pid)
+            .await
             .ok_or_else(|| live_err.to_string())?,
     };
 
@@ -3830,6 +4043,213 @@ mod tests {
         assert!(
             state.save_strategy_config_sync(local_strategy).await.is_ok(),
             "loopback http:// ai_filter.endpoint_url must be allowed"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hot_path_caches_avoid_sqlite_reads_and_invalidate_on_writes() {
+        use bcm_anomaly::PriceCondition;
+        use bcm_core::WatchTier;
+
+        let state = AppCoreState::new_in_memory().expect("in-memory state");
+        let reads_before = state.storage.read_ops_count();
+
+        for _ in 0..25 {
+            let _ = state.get_settings_sync().expect("cached settings");
+            let _ = state.get_anomaly_config_cached();
+            let _ = state.list_price_alert_rules_cached();
+            let _ = state.list_watched_traders_cached();
+        }
+        assert_eq!(
+            state.storage.read_ops_count(),
+            reads_before,
+            "Repeated reads of settings/anomaly_config/rules/watched_traders must hit memory cache with 0 SQLite reads"
+        );
+
+        // Mutations must invalidate/update the memory caches immediately
+        let mut next_settings = state.get_settings_sync().expect("settings");
+        next_settings.voice_phone_enabled = true;
+        state
+            .save_settings_sync(next_settings)
+            .expect("save settings");
+        assert!(state.get_settings_sync().unwrap().voice_phone_enabled);
+
+        let mut next_cfg = state.get_anomaly_config_cached();
+        next_cfg.rapid_move_1m_pct = 5.5;
+        state
+            .save_anomaly_config_sync(&next_cfg)
+            .expect("save anomaly cfg");
+        assert!((state.get_anomaly_config_cached().rapid_move_1m_pct - 5.5).abs() < 1e-6);
+
+        let rules_after_add = state
+            .upsert_price_alert_rule_sync(&PriceAlertRule {
+                id: "r-cache-1".into(),
+                symbol: "BTCUSDT".into(),
+                condition: PriceCondition::CrossAbove,
+                target_price: 99_000.0,
+                note: "cache test".into(),
+                phone_call_enabled: true,
+                one_shot: true,
+                enabled: true,
+                triggered_at_ms: None,
+                created_at_ms: 1_000,
+            })
+            .expect("upsert rule");
+        assert_eq!(rules_after_add.len(), 1);
+        assert_eq!(state.list_price_alert_rules_cached().len(), 1);
+        let rules_after_del = state
+            .delete_price_alert_rule_sync("r-cache-1")
+            .expect("delete rule");
+        assert!(rules_after_del.is_empty());
+        assert!(state.list_price_alert_rules_cached().is_empty());
+
+        // Rule IDs with surrounding whitespace must still be evicted from cache on delete
+        let _ = state
+            .upsert_price_alert_rule_sync(&PriceAlertRule {
+                id: "  r-cache-ws  ".into(),
+                symbol: "ETHUSDT".into(),
+                condition: PriceCondition::CrossBelow,
+                target_price: 2_000.0,
+                note: "ws".into(),
+                phone_call_enabled: false,
+                one_shot: true,
+                enabled: true,
+                triggered_at_ms: None,
+                created_at_ms: 2_000,
+            })
+            .expect("upsert ws rule");
+        let after_ws_del = state
+            .delete_price_alert_rule_sync("r-cache-ws")
+            .expect("delete ws rule");
+        assert!(after_ws_del.is_empty());
+        assert!(state.list_price_alert_rules_cached().is_empty());
+
+        let watched_after_add = state
+            .upsert_watched_trader_sync(&WatchedTraderRecord {
+                portfolio_id: "5108371059752839168".into(),
+                nickname: "鎏渊".into(),
+                avatar_url: None,
+                tier: WatchTier::VipSubSecond,
+                alerts_enabled: true,
+                phone_call_enabled: false,
+                added_at_ms: 1_000,
+            })
+            .expect("upsert trader");
+        assert_eq!(watched_after_add.len(), 1);
+        assert_eq!(state.list_watched_traders_cached().len(), 1);
+        let watched_after_del = state
+            .remove_watched_trader_sync("5108371059752839168")
+            .expect("remove trader");
+        assert!(watched_after_del.is_empty());
+        assert!(state.list_watched_traders_cached().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_derivatives_client_shares_cg_cache_and_bounds_cache_and_inflight() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let state = AppCoreState::new_in_memory().expect("state");
+
+        // Shared CoinGlass cache & HTTP client across repeated derivatives_client() calls
+        let c1 = state.derivatives_client().await;
+        let c2 = state.derivatives_client().await;
+        assert!(
+            Arc::ptr_eq(c1.cg_cache(), c2.cg_cache()),
+            "DerivativesClient instances must share AppCoreState cg_cache"
+        );
+        assert!(Arc::ptr_eq(
+            c1.cg_cache(),
+            state.derivatives_http_pool.read().await.cg_cache()
+        ));
+
+        // Mock upstream for 40 distinct symbols + 40 distinct square feed pages
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let fut_next = now_ms + 3_600_000;
+                    let body = if first.contains("/fapi/v1/premiumIndex?") {
+                        format!(
+                            r#"{{"symbol":"BTCUSDT","markPrice":"45100.0","indexPrice":"45110.0","lastFundingRate":"0.0001","nextFundingTime":{fut_next}}}"#
+                        )
+                    } else if first.contains("/fapi/v1/premiumIndex") {
+                        format!(
+                            r#"[{{"symbol":"BTCUSDT","markPrice":"45100.0","indexPrice":"45110.0","lastFundingRate":"0.0001","nextFundingTime":{fut_next}}}]"#
+                        )
+                    } else if first.contains("/futures/data/openInterestHist") {
+                        r#"[{"symbol":"BTCUSDT","sumOpenInterest":"110000.0","sumOpenInterestValue":"4950000000.0","timestamp":1796453100000},{"symbol":"BTCUSDT","sumOpenInterest":"113700.0","sumOpenInterestValue":"5127870000.0","timestamp":1796453400000}]"#.to_string()
+                    } else if first.contains("/bapi/composite/") {
+                        r#"{"code":"000000","data":{"contents":[]},"success":true}"#.to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let deriv_client = DerivativesClient::new(pool.clone());
+        let square_client = SquareClient::new(pool);
+
+        for i in 0..40 {
+            let sym = format!("SYM{i}USDT");
+            let _ = state
+                .get_or_fetch_derivatives_overview_with_client(
+                    &deriv_client,
+                    &sym,
+                    "5m",
+                    AppCoreState::DERIVATIVES_CACHE_TTL_MS,
+                )
+                .await
+                .expect("deriv fetch");
+            let _ = state
+                .get_or_fetch_square_feed_with_client(
+                    &square_client,
+                    &SquareFeedQuery {
+                        tab: SquareFeedTab::Discover,
+                        page_index: (i as u32) + 1,
+                        page_size: 12,
+                        coin: None,
+                    },
+                    AppCoreState::SQUARE_FEED_CACHE_TTL_MS,
+                )
+                .await
+                .expect("square fetch");
+        }
+
+        assert!(
+            state.derivatives_cache.read().await.len() <= MAX_DERIVATIVES_CACHE_ENTRIES,
+            "derivatives_cache must remain bounded at {MAX_DERIVATIVES_CACHE_ENTRIES}"
+        );
+        assert!(
+            state.derivatives_inflight.lock().await.len() <= 1,
+            "completed derivatives_inflight entries must be pruned"
+        );
+        assert!(
+            state.square_feed_inflight.lock().await.len() <= 1,
+            "completed square_feed_inflight entries must be pruned"
         );
     }
 }

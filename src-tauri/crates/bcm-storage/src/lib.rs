@@ -10,6 +10,7 @@ use bcm_core::{AlertEvent, AppSettings, WatchTier};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -71,6 +72,8 @@ pub struct WatchedSquareCreatorRecord {
 pub struct Storage {
     conn: Mutex<Connection>,
     cipher: Arc<dyn SecretCipher>,
+    db_read_ops: AtomicU64,
+    db_write_ops: AtomicU64,
 }
 
 impl Storage {
@@ -235,7 +238,17 @@ impl Storage {
         Ok(Self {
             conn: Mutex::new(conn),
             cipher,
+            db_read_ops: AtomicU64::new(0),
+            db_write_ops: AtomicU64::new(0),
         })
+    }
+
+    pub fn read_ops_count(&self) -> u64 {
+        self.db_read_ops.load(Ordering::Relaxed)
+    }
+
+    pub fn write_ops_count(&self) -> u64 {
+        self.db_write_ops.load(Ordering::Relaxed)
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StorageError> {
@@ -245,6 +258,7 @@ impl Storage {
     }
 
     pub fn load_settings(&self) -> Result<AppSettings, StorageError> {
+        self.db_read_ops.fetch_add(1, Ordering::Relaxed);
         let conn = self.lock_conn()?;
         let row: Option<String> = conn
             .query_row("SELECT json FROM kv_settings WHERE id = 1", [], |r| r.get(0))
@@ -257,6 +271,7 @@ impl Storage {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError> {
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let raw = serde_json::to_string(settings).map_err(|e| StorageError::Json(e.to_string()))?;
         let conn = self.lock_conn()?;
         conn.execute(
@@ -353,6 +368,8 @@ impl Storage {
         event: &AlertEvent,
         delivered_channels: &[String],
     ) -> Result<(), StorageError> {
+        const MAX_ALERT_LOGS: usize = 1000;
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let event_json =
             serde_json::to_string(event).map_err(|e| StorageError::Json(e.to_string()))?;
         let channels_json = serde_json::to_string(delivered_channels)
@@ -364,6 +381,13 @@ impl Storage {
             params![event.id, event.timestamp_ms, event_json, channels_json],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let _ = conn.execute(
+            "DELETE FROM alert_logs
+             WHERE id NOT IN (
+                SELECT id FROM alert_logs ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?1
+             )",
+            params![MAX_ALERT_LOGS as i64],
+        );
         Ok(())
     }
 
@@ -402,6 +426,7 @@ impl Storage {
     }
 
     pub fn upsert_watched_trader(&self, rec: &WatchedTraderRecord) -> Result<(), StorageError> {
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let tier_json =
             serde_json::to_string(&rec.tier).map_err(|e| StorageError::Json(e.to_string()))?;
         let conn = self.lock_conn()?;
@@ -430,6 +455,7 @@ impl Storage {
     }
 
     pub fn remove_watched_trader(&self, portfolio_id: &str) -> Result<(), StorageError> {
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let conn = self.lock_conn()?;
         conn.execute(
             "DELETE FROM watched_traders WHERE portfolio_id = ?1",
@@ -440,6 +466,7 @@ impl Storage {
     }
 
     pub fn list_watched_traders(&self) -> Result<Vec<WatchedTraderRecord>, StorageError> {
+        self.db_read_ops.fetch_add(1, Ordering::Relaxed);
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
@@ -483,6 +510,7 @@ impl Storage {
         portfolio_id: &str,
         snapshot_json: &str,
     ) -> Result<(), StorageError> {
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -504,6 +532,7 @@ impl Storage {
         &self,
         portfolio_id: &str,
     ) -> Result<Option<String>, StorageError> {
+        self.db_read_ops.fetch_add(1, Ordering::Relaxed);
         let conn = self.lock_conn()?;
         conn.query_row(
             "SELECT snapshot_json FROM trader_snapshots WHERE portfolio_id = ?1",
@@ -515,6 +544,7 @@ impl Storage {
     }
 
     pub fn get_anomaly_config(&self) -> Result<AnomalyRuleConfig, StorageError> {
+        self.db_read_ops.fetch_add(1, Ordering::Relaxed);
         let conn = self.lock_conn()?;
         let row: Option<String> = conn
             .query_row("SELECT json FROM kv_anomaly_config WHERE id = 1", [], |r| r.get(0))
@@ -527,6 +557,7 @@ impl Storage {
     }
 
     pub fn save_anomaly_config(&self, cfg: &AnomalyRuleConfig) -> Result<(), StorageError> {
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let raw = serde_json::to_string(cfg).map_err(|e| StorageError::Json(e.to_string()))?;
         let conn = self.lock_conn()?;
         conn.execute(
@@ -539,6 +570,7 @@ impl Storage {
     }
 
     pub fn upsert_price_alert_rule(&self, rule: &PriceAlertRule) -> Result<(), StorageError> {
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let raw = serde_json::to_string(rule).map_err(|e| StorageError::Json(e.to_string()))?;
         let conn = self.lock_conn()?;
         conn.execute(
@@ -552,6 +584,7 @@ impl Storage {
     }
 
     pub fn delete_price_alert_rule(&self, id: &str) -> Result<(), StorageError> {
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM price_alert_rules WHERE id = ?1", params![id.trim()])
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -564,6 +597,7 @@ impl Storage {
         disable: bool,
         triggered_at_ms: i64,
     ) -> Result<bool, StorageError> {
+        self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let conn = self.lock_conn()?;
         let existing: Option<String> = conn
             .query_row(
@@ -594,6 +628,7 @@ impl Storage {
     }
 
     pub fn list_price_alert_rules(&self) -> Result<Vec<PriceAlertRule>, StorageError> {
+        self.db_read_ops.fetch_add(1, Ordering::Relaxed);
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
@@ -1462,5 +1497,30 @@ mod tests {
             .expect("load newest")
             .expect("present");
         assert!(newest.contains(r#""total":19"#));
+    }
+
+    #[test]
+    fn test_alert_logs_rolling_trim_retains_latest_1000_entries() {
+        let store = Storage::open_in_memory(platform_cipher_in_memory().expect("cipher"))
+            .expect("in memory");
+
+        for i in 0..1050_i64 {
+            let ev = AlertEvent {
+                id: format!("ev-{i}"),
+                category: AlertCategory::MarketAnomaly,
+                severity: AlertSeverity::Important,
+                cooldown_key: format!("BTCUSDT:{i}"),
+                title: format!("Alert {i}"),
+                summary: "test".into(),
+                symbol: Some("BTCUSDT".into()),
+                timestamp_ms: 10_000 + i,
+            };
+            store.append_alert(&ev, &[]).expect("append alert");
+        }
+
+        let all = store.list_alerts(1200).expect("list alerts");
+        assert_eq!(all.len(), 1000, "alert_logs must cap at 1000 entries");
+        assert_eq!(all[0].event.id, "ev-1049");
+        assert_eq!(all[999].event.id, "ev-50");
     }
 }

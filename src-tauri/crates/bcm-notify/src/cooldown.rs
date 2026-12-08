@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct CooldownGuard {
-    slots: Mutex<HashMap<String, Instant>>,
+    slots: Mutex<HashMap<String, (Instant, Duration)>>,
 }
 
 impl CooldownGuard {
@@ -24,7 +24,7 @@ impl CooldownGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        if let Some(&last_fired) = guard.get(key) {
+        if let Some(&(last_fired, _)) = guard.get(key) {
             let elapsed = now.saturating_duration_since(last_fired);
             if elapsed < cooldown {
                 let remaining = (cooldown - elapsed).as_secs().max(1);
@@ -32,7 +32,24 @@ impl CooldownGuard {
             }
         }
 
-        guard.insert(key.to_string(), now);
+        if guard.len() >= 128 {
+            guard.retain(|_, &mut (last_fired, entry_cd)| {
+                now.saturating_duration_since(last_fired) < entry_cd
+            });
+            while guard.len() >= 256 {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, &(last_fired, _))| last_fired)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        guard.insert(key.to_string(), (now, cooldown));
         Ok(())
     }
 
@@ -42,5 +59,37 @@ impl CooldownGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.remove(key);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cooldown_guard_prunes_expired_entries() {
+        let guard = CooldownGuard::new();
+        for i in 0..140 {
+            assert!(guard
+                .try_acquire(&format!("k-{i}"), Duration::from_millis(1))
+                .is_ok());
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(guard
+            .try_acquire("fresh", Duration::from_secs(60))
+            .is_ok());
+        assert!(
+            guard.len() < 128,
+            "expired cooldown entries must be pruned, got {}",
+            guard.len()
+        );
     }
 }
