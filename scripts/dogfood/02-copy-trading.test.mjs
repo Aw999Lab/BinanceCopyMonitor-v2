@@ -12,14 +12,18 @@ function createFakeCopyTradingPage({
   startInDetail = false,
   startLobbyTab = 'all',
   detailMode = 'loaded',
+  lobbyMode = 'loaded',
+  lobbyErrorText = '大厅加载异常：All endpoints failed',
   failAfterWatch = false,
   delayedMount = false,
+  lobbySettleDelayMs = 0,
 } = {}) {
   const state = {
     view: startInDetail ? 'detail' : 'lobby',
     lobbyTab: startLobbyTab,
     enteredAllTab: false,
     detailMode,
+    lobbyMode,
     watched: false,
     timelineClicked: false,
     backClicks: 0,
@@ -31,6 +35,15 @@ function createFakeCopyTradingPage({
     setTimeout(() => {
       state.mounted = true;
     }, 15);
+  }
+  if (lobbySettleDelayMs > 0) {
+    setTimeout(() => {
+      if (state.lobbyMode === 'loading-then-loaded') {
+        state.lobbyMode = 'loaded';
+      } else if (state.lobbyMode === 'loading-then-error') {
+        state.lobbyMode = 'error';
+      }
+    }, lobbySettleDelayMs);
   }
 
   function getVisibleButtons() {
@@ -109,10 +122,25 @@ function createFakeCopyTradingPage({
   function matchBySelector(selector, options = {}) {
     if (!state.mounted) return [];
     if (selector === '.ct-container') {
-      return [{ id: 'ct-container', name: 'container', onClick: () => {} }];
+      return [
+        {
+          id: 'ct-container',
+          name: 'container',
+          onClick: () => {},
+          innerText: async () => buildLobbyText(),
+        },
+      ];
     }
     if (selector === '.ct-card') {
       if (state.view !== 'lobby' || state.lobbyTab !== 'all') return [];
+      if (
+        state.lobbyMode === 'error' ||
+        state.lobbyMode === 'empty' ||
+        state.lobbyMode === 'loading-then-loaded' ||
+        state.lobbyMode === 'loading-then-error'
+      ) {
+        return [];
+      }
       return [
         {
           id: 'card-1',
@@ -176,6 +204,43 @@ function createFakeCopyTradingPage({
     }
   }
 
+  function buildLobbyText() {
+    if (!state.mounted) return '';
+    if (state.view === 'lobby' && state.lobbyTab === 'all') {
+      if (state.lobbyMode === 'error') return lobbyErrorText;
+      if (state.lobbyMode === 'cached-plus-error') return `${lobbyErrorText}\n鎏渊`;
+      if (state.lobbyMode === 'empty') return '未查询到符合筛选条件的带单项目';
+      if (state.lobbyMode === 'loading-then-loaded' || state.lobbyMode === 'loading-then-error') {
+        return '正在加载公域带单项目，请稍候...';
+      }
+      return '鎏渊';
+    }
+    return '';
+  }
+
+  function makeFakeDomContainer() {
+    if (!state.mounted) return null;
+    const isLoading =
+      state.view === 'lobby' &&
+      state.lobbyTab === 'all' &&
+      (state.lobbyMode === 'loading-then-loaded' || state.lobbyMode === 'loading-then-error');
+    const hasCards = matchBySelector('.ct-card').length > 0;
+    return {
+      textContent: buildLobbyText(),
+      querySelector: (sel) => {
+        if (sel === '.ct-loading-banner') return isLoading ? {} : null;
+        if (sel === '.ct-refresh-btn') {
+          return {
+            hasAttribute: (attr) => attr === 'disabled' && isLoading,
+            textContent: isLoading ? '刷新中...' : '刷新榜单',
+          };
+        }
+        if (sel === '.ct-card') return hasCards ? {} : null;
+        return null;
+      },
+    };
+  }
+
   function makeLocator(resolver, desc) {
     return {
       first: () =>
@@ -198,6 +263,13 @@ function createFakeCopyTradingPage({
         }, `${desc}.or(${other._desc})`),
       _resolve: resolver,
       _desc: desc,
+      count: async () => resolver().length,
+      innerText: async () => {
+        const items = resolver();
+        assertStrict(items, desc);
+        if (items[0]?.innerText) return items[0].innerText();
+        return '';
+      },
       isVisible: async () => {
         const items = resolver();
         assertStrict(items, desc);
@@ -244,6 +316,30 @@ function createFakeCopyTradingPage({
         `getByText('${text}')`,
       ),
     locator: (selector, options) => makeLocator(() => matchBySelector(selector, options), `locator('${selector}')`),
+    waitForFunction: async (fn, arg, { timeout = 500 } = {}) => {
+      const deadline = Date.now() + timeout;
+      while (true) {
+        const prevDoc = globalThis.document;
+        globalThis.document = {
+          querySelector: (sel) => (sel === '.ct-container' ? makeFakeDomContainer() : null),
+        };
+        let ok = false;
+        try {
+          ok = Boolean(fn(arg));
+        } finally {
+          if (prevDoc === undefined) {
+            delete globalThis.document;
+          } else {
+            globalThis.document = prevDoc;
+          }
+        }
+        if (ok) return;
+        if (Date.now() >= deadline) {
+          throw new Error(`page.waitForFunction: Timeout ${timeout}ms exceeded`);
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+    },
     evaluate: vi.fn().mockImplementation(async () => {
       if (state.mounted && state.view === 'lobby' && state.lobbyTab === 'all') {
         return '鎏渊';
@@ -337,5 +433,32 @@ describe('dogfood 02-copy-trading scenario', () => {
     expect(state.view).toBe('lobby');
     expect(state.lobbyTab).toBe('all');
     expect(state.backClicks).toBe(1);
+  });
+
+  it('fails fast with backend error text when lobby renders 大厅加载异常 instead of waiting for timeout', async () => {
+    const { page, ctx } = createFakeCopyTradingPage({
+      lobbyMode: 'cached-plus-error',
+      lobbyErrorText: '大厅加载异常：All endpoints failed (451)',
+    });
+
+    await expect(runCopyTrading(page, ctx)).rejects.toThrow(/大厅加载异常：All endpoints failed/);
+  });
+
+  it('fails explicitly when lobby finishes loading with 0 cards', async () => {
+    const { page, ctx } = createFakeCopyTradingPage({
+      lobbyMode: 'empty',
+    });
+
+    await expect(runCopyTrading(page, ctx)).rejects.toThrow(/0 trader cards/);
+  });
+
+  it('waits for loading banner to settle before evaluating lobby cards', async () => {
+    const { page, ctx } = createFakeCopyTradingPage({
+      lobbyMode: 'loading-then-loaded',
+      lobbySettleDelayMs: 25,
+    });
+
+    const result = await runCopyTrading(page, ctx);
+    expect(result).toEqual({ testedTrader: '鎏渊', cleanedUp: true });
   });
 });
