@@ -2759,5 +2759,181 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.type(searchInput, '5108371059752839168');
     expect(await screen.findByRole('heading', { name: '资产规模排行（7天）' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: '搜索结果' })).not.toBeInTheDocument();
+  });
+
+  it('preserves selected Futures K-line interval, symbol, and cached market/strategy state across tab switches (#98)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+    // Select SOLUSDT and 5m interval on Futures
+    await user.click(await screen.findByRole('button', { name: /SOLUSDT/ }));
+    await user.click(screen.getByRole('button', { name: '5m' }));
+    await waitFor(() => {
+      expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('SOLUSDT', '5m');
+      expect(bridge.subscribeFuturesMarket).toHaveBeenCalledWith('SOLUSDT', '5m');
+    });
+    expect(screen.getByRole('button', { name: '5m' })).toHaveClass('active');
+
+    const snapshotCallsAfterSelect = (bridge.getFuturesMarketSnapshot as ReturnType<typeof vi.fn>).mock.calls.length;
+
+    // Switch through all main tabs just like Journey #12: 跟单交易 -> 数据与异动 -> 广场 -> AI 策略 -> 合约
+    await user.click(screen.getByRole('button', { name: '跟单交易' }));
+    expect(await screen.findByText('合约跟单交易')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '数据与异动' }));
+    expect(await screen.findByText(/50x 空单强平磁吸带/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '广场' }));
+    expect((await screen.findAllByText('首席操盘手')).length).toBeGreaterThan(0);
+
+    await user.click(screen.getByRole('button', { name: 'AI 策略' }));
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
+    expect(await screen.findByText('高爆仓风险')).toBeInTheDocument();
+
+    // Return to 合约: 5m interval and SOLUSDT must be preserved without reverting to 15m or refetching fresh cache
+    await user.click(screen.getByRole('button', { name: '合约' }));
+    expect(screen.getByRole('button', { name: '5m' })).toHaveClass('active');
+    expect(screen.getByRole('button', { name: '15m' })).not.toHaveClass('active');
+    expect(screen.getByRole('combobox', { name: '切换合约交易对' })).toHaveValue('SOLUSDT');
+    expect(
+      (bridge.getFuturesMarketSnapshot as ReturnType<typeof vi.fn>).mock.calls.slice(snapshotCallsAfterSelect),
+    ).toEqual([]);
+
+    // Switch back to AI 策略: previously computed backtest comparison remains visible immediately
+    await user.click(screen.getByRole('button', { name: 'AI 策略' }));
+    expect(screen.getByText('高爆仓风险')).toBeInTheDocument();
+  }, 15000);
+
+  it('coalesces rapid onFuturesTradeTick bursts while updating leading tick immediately and flushing trailing price (#98)', async () => {
+    let tradeListener: ((tr: { id: number; symbol: string; price: number; qty: number; is_buyer_maker: boolean; timestamp_ms: number }) => void) | null = null;
+    const bridge = createMockBridge({
+      getInitialTicks: vi.fn().mockResolvedValue([]),
+      onFuturesTradeTick: vi.fn().mockImplementation((cb) => {
+        tradeListener = cb;
+        return Promise.resolve(() => {});
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    expect((await screen.findAllByText('96,420.5')).length).toBeGreaterThan(0);
+
+    // Leading tick updates immediately
+    act(() => {
+      tradeListener?.({
+        id: 1001,
+        symbol: 'BTCUSDT',
+        price: 96500.0,
+        qty: 0.1,
+        is_buyer_maker: false,
+        timestamp_ms: 1796451806000,
+      });
+    });
+    expect((await screen.findAllByText('96,500.0')).length).toBeGreaterThan(0);
+
+    // Rapid burst within throttle window does not immediately render intermediate ticks, then flushes final price
+    act(() => {
+      for (let i = 1; i <= 10; i += 1) {
+        tradeListener?.({
+          id: 1001 + i,
+          symbol: 'BTCUSDT',
+          price: 96500.0 + i,
+          qty: 0.1,
+          is_buyer_maker: false,
+          timestamp_ms: 1796451806000 + i,
+        });
+      }
+    });
+    expect(screen.queryAllByText('96,510.0')).toHaveLength(0);
+
+    await waitFor(
+      () => {
+        expect(screen.getAllByText('96,510.0').length).toBeGreaterThan(0);
+      },
+      { timeout: 1000 },
+    );
+  });
+
+  it('prevents cross-symbol cache corruption on pending switch and protects AutoStrategyView drafts against stale mount fetches (#98)', async () => {
+    const user = userEvent.setup();
+    let resolveSolSnap!: (val: Awaited<ReturnType<BcmBridge['getFuturesMarketSnapshot']>>) => void;
+    let strategyCallIdx = 0;
+    let resolveSecondStrategy!: (val: Awaited<ReturnType<BcmBridge['getStrategyState']>>) => void;
+
+    const baseBridge = createMockBridge();
+    const bridge = createMockBridge({
+      getFuturesMarketSnapshot: vi.fn().mockImplementation((symbol: string, interval: string) => {
+        if (symbol === 'SOLUSDT') {
+          return new Promise((resolve) => {
+            resolveSolSnap = resolve;
+          });
+        }
+        return baseBridge.getFuturesMarketSnapshot(symbol, interval);
+      }),
+      getStrategyState: vi.fn().mockImplementation(() => {
+        strategyCallIdx += 1;
+        if (strategyCallIdx === 2) {
+          return new Promise((resolve) => {
+            resolveSecondStrategy = resolve;
+          });
+        }
+        return baseBridge.getStrategyState();
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await waitFor(() => {
+      expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('BTCUSDT', '15m');
+    });
+    expect(await screen.findByText('数量(BTC)')).toBeInTheDocument();
+
+    // Switch to SOLUSDT (snapshot stays in flight), then immediately switch to AI 策略
+    await user.click(screen.getByRole('button', { name: /SOLUSDT/ }));
+    await user.click(screen.getByRole('button', { name: 'AI 策略' }));
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+
+    // Return to 合约 and switch back to BTCUSDT: BTCUSDT cache must still have BTC spec/precision
+    await user.click(screen.getByRole('button', { name: '合约' }));
+    await user.click(screen.getByRole('button', { name: /BTCUSDT/ }));
+    expect(await screen.findByText('数量(BTC)')).toBeInTheDocument();
+
+    // Clean up pending SOLUSDT promise
+    await act(async () => {
+      resolveSolSnap?.({
+        symbol: 'SOLUSDT',
+        interval: '15m',
+        spec: {
+          symbol: 'SOLUSDT',
+          base_asset: 'SOL',
+          quote_asset: 'USDT',
+          tick_size: 0.01,
+          step_size: 1,
+          min_qty: 1,
+          min_notional: 5,
+          price_precision: 2,
+          quantity_precision: 0,
+        },
+        klines: [],
+        depth: { symbol: 'SOLUSDT', asks: [], bids: [], updated_at_ms: 1 },
+        recent_trades: [],
+        fetched_at_ms: 1,
+      });
+    });
+
+    // Return to AI 策略 (initialCache hydrates immediately; 2nd getStrategyState is pending)
+    await user.click(screen.getByRole('button', { name: 'AI 策略' }));
+    const presetSelect = (await screen.findByLabelText('主执行策略预设')) as HTMLSelectElement;
+    const capInput = screen.getByLabelText('重置模拟盘本金') as HTMLInputElement;
+    await user.selectOptions(presetSelect, 'TrendBreakout');
+    await user.clear(capInput);
+    await user.type(capInput, '5000');
+
+    // Stale mount getStrategyState resolves afterward and MUST NOT clobber edited preset/capital
+    const freshStrategy = await baseBridge.getStrategyState();
+    await act(async () => {
+      resolveSecondStrategy?.(freshStrategy);
+    });
+    expect(presetSelect.value).toBe('TrendBreakout');
+    expect(capInput.value).toBe('5000');
   }, 15000);
 });
