@@ -57,6 +57,7 @@ interface TraderOverlayLine {
   portfolioId: string;
   nickname: string;
   isBenchmark: boolean;
+  isTemporaryBenchmark: boolean;
   pos: TraderPosition;
   liqPrice: number | null;
   effectiveLev: number | null;
@@ -683,27 +684,81 @@ export function FuturesWorkspaceView({
       ? ((klines[klines.length - 1].close - klines[0].open) / klines[0].open) * 100
       : 0;
 
-  const traderOverlayLines = useMemo<TraderOverlayLine[]>(() => {
-    const out: TraderOverlayLine[] = [];
+  const benchTraderCandidates = useMemo(() => {
+    const out: { id: string; nickname: string; snap: TraderFullSnapshot }[] = [];
     for (const w of watchedTraders) {
       const snap = traderSnapshots[w.portfolio_id];
-      if (!snap) continue;
+      if (snap) {
+        out.push({
+          id: w.portfolio_id,
+          nickname: snap.nickname || w.nickname,
+          snap,
+        });
+      }
+    }
+    for (const [pid, snap] of Object.entries(traderSnapshots)) {
+      if (!out.some((item) => item.id === pid)) {
+        out.push({ id: pid, nickname: snap.nickname, snap });
+      }
+    }
+    return out;
+  }, [watchedTraders, traderSnapshots]);
+
+  const activeBenchSnap =
+    (benchmarkTraderId ? traderSnapshots[benchmarkTraderId] : undefined) ??
+    benchTraderCandidates[0]?.snap;
+
+  const traderOverlayLines = useMemo<TraderOverlayLine[]>(() => {
+    const out: TraderOverlayLine[] = [];
+    const seen = new Set<string>();
+    const appendForSnap = (
+      portfolioId: string,
+      nickname: string,
+      snap: TraderFullSnapshot,
+      isBenchmark: boolean,
+      isTemporaryBenchmark: boolean,
+    ) => {
       const effLev = snap.leverage_summary.effective_leverage;
       for (const pos of snap.positions) {
         if (pos.symbol.toUpperCase() === activeSymbolNorm) {
           out.push({
-            portfolioId: w.portfolio_id,
-            nickname: snap.nickname || w.nickname,
-            isBenchmark: w.portfolio_id === benchmarkTraderId,
+            portfolioId,
+            nickname,
+            isBenchmark,
+            isTemporaryBenchmark,
             pos,
             liqPrice: estimatePositionLiquidationPrice(pos, effLev),
             effectiveLev: effLev,
           });
         }
       }
+    };
+
+    for (const w of watchedTraders) {
+      seen.add(w.portfolio_id);
+      const snap = traderSnapshots[w.portfolio_id];
+      if (!snap) continue;
+      appendForSnap(
+        w.portfolio_id,
+        snap.nickname || w.nickname,
+        snap,
+        w.portfolio_id === benchmarkTraderId,
+        false,
+      );
     }
+
+    if (activeBenchSnap && !seen.has(activeBenchSnap.portfolio_id)) {
+      appendForSnap(
+        activeBenchSnap.portfolio_id,
+        activeBenchSnap.nickname,
+        activeBenchSnap,
+        true,
+        true,
+      );
+    }
+
     return out;
-  }, [watchedTraders, traderSnapshots, activeSymbolNorm, benchmarkTraderId]);
+  }, [watchedTraders, traderSnapshots, activeSymbolNorm, benchmarkTraderId, activeBenchSnap]);
 
   const allWatchedPositions = useMemo(
     () =>
@@ -1071,29 +1126,6 @@ export function FuturesWorkspaceView({
   ]);
 
   // Benchmark trader & symbol-aware proportional copy sizing
-  const benchTraderCandidates = useMemo(() => {
-    const out: { id: string; nickname: string; snap: TraderFullSnapshot }[] = [];
-    for (const w of watchedTraders) {
-      const snap = traderSnapshots[w.portfolio_id];
-      if (snap) {
-        out.push({
-          id: w.portfolio_id,
-          nickname: snap.nickname || w.nickname,
-          snap,
-        });
-      }
-    }
-    for (const [pid, snap] of Object.entries(traderSnapshots)) {
-      if (!out.some((item) => item.id === pid)) {
-        out.push({ id: pid, nickname: snap.nickname, snap });
-      }
-    }
-    return out;
-  }, [watchedTraders, traderSnapshots]);
-
-  const activeBenchSnap =
-    (benchmarkTraderId ? traderSnapshots[benchmarkTraderId] : undefined) ??
-    benchTraderCandidates[0]?.snap;
   const activeBenchSymPos = activeBenchSnap?.positions.find(
     (p) => p.symbol.toUpperCase() === activeSymbolNorm,
   );
@@ -1657,7 +1689,10 @@ export function FuturesWorkspaceView({
                           border: `1px solid ${line.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)'}`,
                         }}
                       >
-                        <b>[{line.nickname}]</b>{' '}
+                        <b>[{line.nickname}]</b>
+                        {line.isTemporaryBenchmark && (
+                          <span style={{ color: 'var(--color-PrimaryYellow)' }}> · 临时对标</span>
+                        )}{' '}
                         <span style={{ color: line.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
                           {line.pos.side === 'Long' ? '做多' : '做空'}{' '}
                           {line.pos.leverage
@@ -1675,7 +1710,9 @@ export function FuturesWorkspaceView({
                     ))
                   ) : (
                     <span style={{ color: 'var(--color-TertiaryText)' }}>
-                      已监控带单员当前暂无 {activeSymbolNorm} 持仓
+                      {activeBenchSnap
+                        ? `已监控或对标带单员当前暂无 ${activeSymbolNorm} 持仓`
+                        : `已监控带单员当前暂无 ${activeSymbolNorm} 持仓`}
                     </span>
                   )}
                 </div>
