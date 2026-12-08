@@ -3142,7 +3142,7 @@ mod tests {
                 .unwrap_or(0);
             let mut w = state.trader_snapshot_cache.write().await;
             let stale_pos_ts = now_ms - AppCoreState::TRADER_SNAPSHOT_POSITIONS_REUSE_TTL_MS - 5_000;
-            for (_, (pts, snap)) in w.iter_mut() {
+            for (pts, snap) in w.values_mut() {
                 *pts = stale_pos_ts;
                 snap.fetched_at_ms = now_ms;
             }
