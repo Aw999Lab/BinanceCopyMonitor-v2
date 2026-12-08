@@ -705,6 +705,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           onBtcDerivativesLoaded={setBtcDerivatives}
           bottomTab={bottomTab}
           onChangeBottomTab={setBottomTab}
+          onNavigateCopy={() => setSection('copy')}
           onNavigateData={() => setSection('data')}
           onOpenDrawer={(tab) => openDrawer(tab ?? 'notify')}
         />
