@@ -3326,4 +3326,45 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       await screen.findByText(/保存飞书 Webhook 失败：.*https:\/\//),
     ).toBeInTheDocument();
   }, 15000);
+
+  it('shows temporary benchmark trader overlay on Futures chart when jumping from unmonitored LeadTraderDetailView (#131)', async () => {
+    const user = userEvent.setup();
+    const baseBridge = createMockBridge();
+    const baseSnap = await baseBridge.getTraderSnapshot('5108371059752839168', '30D');
+    const unwatchedSnap = {
+      ...baseSnap,
+      nickname: '鎏渊',
+      positions: [
+        {
+          symbol: 'BTCUSDT',
+          side: 'Long' as const,
+          qty: 0.4,
+          entry_price: 96100,
+          mark_price: 96420.5,
+          unrealized_pnl: 128.2,
+          roe_pct: 7.9,
+          leverage: 24,
+          leverage_inferred: true,
+          is_hidden_penetrated: false,
+        },
+      ],
+    };
+
+    const bridge = createMockBridge({
+      listWatchedTraders: vi.fn().mockResolvedValue([]),
+      getCachedTraderSnapshots: vi.fn().mockResolvedValue([]),
+      getTraderSnapshot: vi.fn().mockResolvedValue(unwatchedSnap),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '跟单交易' }));
+    const detailBtns = await screen.findAllByRole('button', { name: '穿透详情' });
+    await user.click(detailBtns[0]);
+    const jumpBtn = await screen.findByRole('button', { name: /在合约K线叠图与算仓查看/ });
+    await user.click(jumpBtn);
+
+    expect(await screen.findByText(/临时对标/)).toBeInTheDocument();
+    expect(screen.getByText(/均价 96,100\.0/)).toBeInTheDocument();
+    expect(screen.queryByText(/当前暂无 BTCUSDT 持仓/)).not.toBeInTheDocument();
+  }, 15000);
 });

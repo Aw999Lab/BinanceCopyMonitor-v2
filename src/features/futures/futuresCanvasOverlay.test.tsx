@@ -1,4 +1,4 @@
-import { render, waitFor } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { FuturesWorkspaceView } from './FuturesWorkspaceView';
 import { defaultBridge } from '../../bridge/client';
@@ -137,6 +137,90 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
         );
         expect(hasPillBackdrop).toBe(true);
       }
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  });
+
+  it('draws entry and liquidation overlay lines for an unmonitored benchmark trader (#131)', async () => {
+    const recorder = createRecordingCanvas2dContext();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (recorder.ctx as unknown as CanvasRenderingContext2D) : null,
+      );
+
+    try {
+      const bridge = defaultBridge;
+      const [settings, initialTicks, derivatives, baseSnap] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('BTCUSDT', '5m'),
+        bridge.getTraderSnapshot('5108371059752839168', '30D'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+      const unmonitoredSnap = {
+        ...baseSnap,
+        portfolio_id: 'unmonitored-131',
+        nickname: '鎏渊',
+        margin_balance_usdt: 3600,
+        leverage_summary: {
+          ...baseSnap.leverage_summary,
+          effective_leverage: 24,
+        },
+        positions: [
+          {
+            symbol: 'BTCUSDT',
+            side: 'Long' as const,
+            qty: 0.5,
+            entry_price: 96100,
+            mark_price: 96420,
+            unrealized_pnl: 160,
+            roe_pct: 7.9,
+            leverage: 24,
+            leverage_inferred: true,
+            is_hidden_penetrated: false,
+          },
+        ],
+      };
+
+      render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{ 'unmonitored-131': unmonitoredSnap }}
+          benchmarkTraderId="unmonitored-131"
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(
+          recorder.textCalls.some(
+            (c) => c.text.includes('[鎏渊]') && c.text.includes('均价 96,100.0'),
+          ),
+        ).toBe(true);
+      });
+      expect(
+        recorder.textCalls.some(
+          (c) => c.text.includes('[鎏渊]') && c.text.includes('强平估算'),
+        ),
+      ).toBe(true);
+      expect(screen.getByText(/临时对标/)).toBeInTheDocument();
+      expect(screen.queryByText(/当前暂无 BTCUSDT 持仓/)).not.toBeInTheDocument();
     } finally {
       getContextSpy.mockRestore();
     }
