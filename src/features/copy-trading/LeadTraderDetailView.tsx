@@ -553,59 +553,61 @@ export function LeadTraderDetailView({
         </div>
 
         {bottomTab === 'positions' && (
-          <table className="bn-tbl num">
-            <thead>
-              <tr>
-                <th>合约</th>
-                <th>方向</th>
-                <th>面板杠杆</th>
-                <th>持仓数量</th>
-                <th>开仓均价</th>
-                <th>标记价格</th>
-                <th>未实现盈亏 (回报率)</th>
-              </tr>
-            </thead>
-            <tbody>
-              {snapshot.positions.map((pos) => (
-                <tr key={pos.symbol + '-' + pos.side}>
-                  <td>
-                    <b>{pos.symbol}</b> <span className="micro-badge">永续</span>
-                  </td>
-                  <td style={{ color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                    {pos.side === 'Long' ? '做多' : '做空'}
-                  </td>
-                  <td>
-                    {pos.leverage !== null
-                      ? `${pos.leverage_inferred ? '~' : ''}${pos.leverage}x`
-                      : '--'}
-                  </td>
-                  <td style={{ color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                    {pos.side === 'Long' ? '+' : '-'}
-                    {pos.qty.toFixed(3)}
-                  </td>
-                  <td>{formatUsd(pos.entry_price)}</td>
-                  <td>{formatUsd(pos.mark_price)}</td>
-                  <td
-                    style={{
-                      color: pos.unrealized_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                      fontWeight: 600,
-                    }}
-                  >
-                    {pos.unrealized_pnl >= 0 ? '+' : ''}
-                    {formatUsd(pos.unrealized_pnl)} USDT ({pos.roe_pct >= 0 ? '+' : ''}
-                    {pos.roe_pct.toFixed(1)}%)
-                  </td>
-                </tr>
-              ))}
-              {snapshot.positions.length === 0 && (
+          <div className="bn-table-scroll">
+            <table className="bn-tbl num">
+              <thead>
                 <tr>
-                  <td colSpan={7} style={{ color: 'var(--color-TertiaryText)', padding: 24 }}>
-                    当前空仓（近 60 天公开成交回放与历史仓位校准均无未平仓头寸）
-                  </td>
+                  <th>合约</th>
+                  <th>方向</th>
+                  <th>面板杠杆</th>
+                  <th>持仓数量</th>
+                  <th>开仓均价</th>
+                  <th>标记价格</th>
+                  <th>未实现盈亏 (回报率)</th>
                 </tr>
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {snapshot.positions.map((pos) => (
+                  <tr key={pos.symbol + '-' + pos.side}>
+                    <td>
+                      <b>{pos.symbol}</b> <span className="micro-badge">永续</span>
+                    </td>
+                    <td style={{ color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                      {pos.side === 'Long' ? '做多' : '做空'}
+                    </td>
+                    <td>
+                      {pos.leverage !== null
+                        ? `${pos.leverage_inferred ? '~' : ''}${pos.leverage}x`
+                        : '--'}
+                    </td>
+                    <td style={{ color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                      {pos.side === 'Long' ? '+' : '-'}
+                      {pos.qty.toFixed(3)}
+                    </td>
+                    <td>{formatUsd(pos.entry_price)}</td>
+                    <td>{formatUsd(pos.mark_price)}</td>
+                    <td
+                      style={{
+                        color: pos.unrealized_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                        fontWeight: 600,
+                      }}
+                    >
+                      {pos.unrealized_pnl >= 0 ? '+' : ''}
+                      {formatUsd(pos.unrealized_pnl)} USDT ({pos.roe_pct >= 0 ? '+' : ''}
+                      {pos.roe_pct.toFixed(1)}%)
+                    </td>
+                  </tr>
+                ))}
+                {snapshot.positions.length === 0 && (
+                  <tr>
+                    <td colSpan={7} style={{ color: 'var(--color-TertiaryText)', padding: 24 }}>
+                      当前空仓（近 60 天公开成交回放与历史仓位校准均无未平仓头寸）
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         )}
 
         {bottomTab === 'timeline' && (
@@ -667,64 +669,68 @@ export function LeadTraderDetailView({
         )}
 
         {bottomTab === 'pos_hist' && (
-          <table className="bn-tbl num">
-            <thead>
-              <tr>
-                <th>合约</th>
-                <th>方向</th>
-                <th>杠杆</th>
-                <th>开仓均价</th>
-                <th>平仓均价</th>
-                <th>平仓盈亏</th>
-                <th>状态</th>
-              </tr>
-            </thead>
-            <tbody>
-              {snapshot.position_history.map((ph, idx) => (
-                <tr key={ph.symbol + '-' + ph.opened_ms + '-' + idx}>
-                  <td><b>{ph.symbol}</b></td>
-                  <td>{ph.side}</td>
-                  <td>{ph.leverage !== null ? `${ph.leverage}x` : '--'}</td>
-                  <td>{formatUsd(ph.avg_cost)}</td>
-                  <td>{formatUsd(ph.avg_close_price)}</td>
-                  <td style={{ color: ph.closing_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                    {ph.closing_pnl >= 0 ? '+' : ''}
-                    {formatUsd(ph.closing_pnl)} USDT
-                  </td>
-                  <td><span className="micro-badge">{ph.status}</span></td>
+          <div className="bn-table-scroll">
+            <table className="bn-tbl num">
+              <thead>
+                <tr>
+                  <th>合约</th>
+                  <th>方向</th>
+                  <th>杠杆</th>
+                  <th>开仓均价</th>
+                  <th>平仓均价</th>
+                  <th>平仓盈亏</th>
+                  <th>状态</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {snapshot.position_history.map((ph, idx) => (
+                  <tr key={ph.symbol + '-' + ph.opened_ms + '-' + idx}>
+                    <td><b>{ph.symbol}</b></td>
+                    <td>{ph.side}</td>
+                    <td>{ph.leverage !== null ? `${ph.leverage}x` : '--'}</td>
+                    <td>{formatUsd(ph.avg_cost)}</td>
+                    <td>{formatUsd(ph.avg_close_price)}</td>
+                    <td style={{ color: ph.closing_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                      {ph.closing_pnl >= 0 ? '+' : ''}
+                      {formatUsd(ph.closing_pnl)} USDT
+                    </td>
+                    <td><span className="micro-badge">{ph.status}</span></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
 
         {bottomTab === 'orders' && (
-          <table className="bn-tbl num">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>合约</th>
-                <th>方向</th>
-                <th>成交数量</th>
-                <th>成交均价</th>
-                <th>实现盈亏</th>
-              </tr>
-            </thead>
-            <tbody>
-              {snapshot.recent_orders.map((ord, idx) => (
-                <tr key={ord.symbol + '-' + ord.order_update_time_ms + '-' + idx}>
-                  <td>{new Date(ord.order_update_time_ms).toLocaleString('zh-CN', { hour12: false })}</td>
-                  <td><b>{ord.symbol}</b></td>
-                  <td>{ord.side} ({ord.position_side})</td>
-                  <td>{ord.executed_qty.toFixed(4)}</td>
-                  <td>{formatUsd(ord.avg_price)}</td>
-                  <td style={{ color: ord.total_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                    {ord.total_pnl !== 0 ? `${ord.total_pnl >= 0 ? '+' : ''}${formatUsd(ord.total_pnl)}` : '--'}
-                  </td>
+          <div className="bn-table-scroll">
+            <table className="bn-tbl num">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>合约</th>
+                  <th>方向</th>
+                  <th>成交数量</th>
+                  <th>成交均价</th>
+                  <th>实现盈亏</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {snapshot.recent_orders.map((ord, idx) => (
+                  <tr key={ord.symbol + '-' + ord.order_update_time_ms + '-' + idx}>
+                    <td>{new Date(ord.order_update_time_ms).toLocaleString('zh-CN', { hour12: false })}</td>
+                    <td><b>{ord.symbol}</b></td>
+                    <td>{ord.side} ({ord.position_side})</td>
+                    <td>{ord.executed_qty.toFixed(4)}</td>
+                    <td>{formatUsd(ord.avg_price)}</td>
+                    <td style={{ color: ord.total_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                      {ord.total_pnl !== 0 ? `${ord.total_pnl >= 0 ? '+' : ''}${formatUsd(ord.total_pnl)}` : '--'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
     </div>

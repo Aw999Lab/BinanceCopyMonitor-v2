@@ -50,7 +50,7 @@ impl Default for PaperPortfolio {
 
 impl PaperPortfolio {
     pub fn new(initial_capital_usdt: f64, now_ms: i64) -> Self {
-        let cap = initial_capital_usdt.max(10.0);
+        let cap = crate::risk::sanitize_initial_capital(initial_capital_usdt);
         Self {
             initial_capital_usdt: cap,
             available_margin_usdt: cap,
@@ -65,6 +65,37 @@ impl PaperPortfolio {
         }
     }
 
+    /// Returns false if persisted portfolio state contains corrupted/out-of-bounds floats.
+    pub fn is_sane(&self) -> bool {
+        let cap_limit = crate::risk::MAX_INITIAL_CAPITAL_USDT * 100.0;
+        let scalars_ok = self.initial_capital_usdt.is_finite()
+            && self.initial_capital_usdt >= crate::risk::MIN_INITIAL_CAPITAL_USDT
+            && self.initial_capital_usdt <= crate::risk::MAX_INITIAL_CAPITAL_USDT
+            && self.available_margin_usdt.is_finite()
+            && self.available_margin_usdt >= 0.0
+            && self.available_margin_usdt <= cap_limit
+            && self.equity_usdt.is_finite()
+            && self.equity_usdt >= 0.0
+            && self.equity_usdt <= cap_limit
+            && self.daily_anchor_equity_usdt.is_finite()
+            && self.daily_anchor_equity_usdt >= 0.0
+            && self.daily_anchor_equity_usdt <= cap_limit;
+        let positions_ok = self.open_positions.iter().all(|p| {
+            p.qty.is_finite()
+                && p.qty > 0.0
+                && p.entry_price.is_finite()
+                && p.entry_price > 0.0
+                && p.mark_price.is_finite()
+                && p.mark_price > 0.0
+                && p.stop_price.is_finite()
+                && p.stop_price > 0.0
+                && p.margin_used_usdt.is_finite()
+                && p.margin_used_usdt >= 0.0
+                && p.unrealized_pnl_usdt.is_finite()
+        });
+        scalars_ok && positions_ok
+    }
+
     pub fn refresh_equity(&mut self) {
         let locked: f64 = self.open_positions.iter().map(|p| p.margin_used_usdt).sum();
         let unr: f64 = self
@@ -72,7 +103,10 @@ impl PaperPortfolio {
             .iter()
             .map(|p| p.unrealized_pnl_usdt)
             .sum();
-        self.equity_usdt = (self.available_margin_usdt + locked + unr).max(0.0);
+        let raw_equity = self.available_margin_usdt + locked + unr;
+        if raw_equity.is_finite() {
+            self.equity_usdt = raw_equity.max(0.0);
+        }
     }
 
     pub fn update_mark_price(&mut self, symbol: &str, mark_price: f64) {
@@ -284,10 +318,21 @@ impl PaperPortfolio {
             return;
         };
         let pos = self.open_positions.remove(idx);
-        let exit_px = apply_fill_slippage(raw_exit_price, pos.side == PositionSideLabel::Short);
+        let safe_raw_exit = if raw_exit_price.is_finite() && raw_exit_price > 0.0 {
+            raw_exit_price
+        } else if pos.mark_price.is_finite() && pos.mark_price > 0.0 {
+            pos.mark_price
+        } else {
+            pos.entry_price
+        };
+        let exit_px = apply_fill_slippage(safe_raw_exit, pos.side == PositionSideLabel::Short);
         let (net_pnl, fee) = compute_trade_pnl_and_fee(pos.side, pos.entry_price, exit_px, pos.qty);
-        self.available_margin_usdt =
-            (self.available_margin_usdt + pos.margin_used_usdt + net_pnl).max(0.0);
+        let safe_pnl = if net_pnl.is_finite() { net_pnl } else { 0.0 };
+        let safe_fee = if fee.is_finite() { fee } else { 0.0 };
+        if pos.margin_used_usdt.is_finite() {
+            self.available_margin_usdt =
+                (self.available_margin_usdt + pos.margin_used_usdt + safe_pnl).max(0.0);
+        }
         let trade = SimulatedTrade {
             id: format!("paper-{}", self.closed_trades.len() + 1),
             symbol: pos.symbol,
@@ -296,9 +341,9 @@ impl PaperPortfolio {
             exit_price: exit_px,
             qty: pos.qty,
             leverage: pos.leverage,
-            pnl_usdt: net_pnl,
-            pnl_pct: (net_pnl / pos.margin_used_usdt.max(1e-6)) * 100.0,
-            fee_usdt: fee,
+            pnl_usdt: safe_pnl,
+            pnl_pct: (safe_pnl / pos.margin_used_usdt.max(1e-6)) * 100.0,
+            fee_usdt: safe_fee,
             close_reason: reason.into(),
             opened_at_ms: pos.opened_at_ms,
             closed_at_ms: now_ms,
@@ -366,5 +411,56 @@ mod tests {
         assert!(paper.open_positions.is_empty());
         assert!(paper.kill_switch_triggered);
         assert_eq!(paper.closed_trades.len(), 1);
+    }
+
+    #[test]
+    fn test_paper_portfolio_new_clamps_extreme_and_nonfinite_capital() {
+        let huge = PaperPortfolio::new(1e308, 0);
+        assert!(
+            (huge.initial_capital_usdt - 10_000_000.0).abs() < 1e-6,
+            "1e308 should clamp to 10_000_000.0, got {}",
+            huge.initial_capital_usdt
+        );
+        assert!((huge.equity_usdt - 10_000_000.0).abs() < 1e-6);
+
+        let inf_p = PaperPortfolio::new(f64::INFINITY, 0);
+        assert!((inf_p.initial_capital_usdt - 1_000.0).abs() < 1e-6);
+
+        let nan_p = PaperPortfolio::new(f64::NAN, 0);
+        assert!((nan_p.initial_capital_usdt - 1_000.0).abs() < 1e-6);
+
+        let neg_p = PaperPortfolio::new(-500.0, 0);
+        assert!((neg_p.initial_capital_usdt - 10.0).abs() < 1e-6);
+        assert!(neg_p.is_sane());
+
+        // is_sane rejects corrupted persisted margin / open position values
+        let mut bad_margin = PaperPortfolio::new(1_000.0, 0);
+        bad_margin.available_margin_usdt = 1e308;
+        assert!(!bad_margin.is_sane());
+
+        let mut bad_cap = PaperPortfolio::new(1_000.0, 0);
+        bad_cap.initial_capital_usdt = 0.0;
+        assert!(!bad_cap.is_sane());
+
+        // close_symbol_position with NaN exit price never zeroes available_margin_usdt
+        let mut p = PaperPortfolio::new(1_000.0, 0);
+        p.available_margin_usdt = 800.0;
+        p.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 0.01,
+            entry_price: 50_000.0,
+            mark_price: 50_500.0,
+            stop_price: 49_000.0,
+            take_profit_price: None,
+            liquidation_price: 40_000.0,
+            leverage: 5,
+            margin_used_usdt: 200.0,
+            unrealized_pnl_usdt: 5.0,
+            pyramid_count: 0,
+            opened_at_ms: 0,
+        });
+        p.close_symbol_position("BTCUSDT", f64::NAN, "异常K线", 1);
+        assert!(p.available_margin_usdt.is_finite() && p.available_margin_usdt > 900.0);
     }
 }
