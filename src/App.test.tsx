@@ -2126,6 +2126,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     // Even before the tab's own refresh resolves, BTC OI KPI must already show $5.12B (not '--')
     const firstKpi = document.querySelector('.ar-kpi-card b');
     expect(firstKpi?.textContent?.trim()).toBe('$5.12B');
+    expect(document.querySelector('aside.ar-card.ar-elf-aside .ar-elf-list')).not.toBeNull();
 
     pendingRefresh.resolve?.(seededOverview);
     await waitFor(() => {

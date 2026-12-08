@@ -198,4 +198,36 @@ describe('Binance design-system layout tokens', () => {
       body.remove();
     }
   });
+
+  it('keeps AnomalyRadar right-hand Elf panel sticky with viewport-bounded internal scroll on desktop and resets on narrow screens (#179)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    // body must use overflow-x: clip (not hidden) so position: sticky works relative to viewport
+    expect(css).toMatch(/body\s*\{[^}]*overflow-x:\s*clip;/s);
+
+    const aside = document.createElement('aside');
+    aside.className = 'ar-card ar-elf-aside';
+    const list = document.createElement('div');
+    list.className = 'ar-elf-list num';
+    aside.append(list);
+    document.body.append(aside);
+    try {
+      const asideStyle = getComputedStyle(aside);
+      const listStyle = getComputedStyle(list);
+      expect(asideStyle.position).toBe('sticky');
+      expect(asideStyle.top).toBe('76px');
+      expect(asideStyle.maxHeight).toBe('calc(100vh - 92px)');
+      expect(listStyle.overflowY).toBe('auto');
+      expect(listStyle.minHeight).toMatch(/^0(px)?$/);
+    } finally {
+      aside.remove();
+    }
+
+    const narrowIdx = css.indexOf('@media (max-width: 1080px)');
+    expect(narrowIdx).toBeGreaterThan(-1);
+    const narrowCss = css.slice(narrowIdx);
+    expect(narrowCss).toMatch(/\.ar-elf-aside\s*\{[^}]*position:\s*static;/s);
+  });
 });

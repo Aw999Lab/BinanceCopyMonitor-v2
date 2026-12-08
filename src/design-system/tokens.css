@@ -85,7 +85,7 @@ body {
   font-size: 12px;
   line-height: 18px;
   -webkit-font-smoothing: antialiased;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 body[data-section]:not([data-section='futures']) {
@@ -1164,9 +1164,33 @@ html.bn-drawer-open body {
   align-items: start;
 }
 
+.ar-elf-aside {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  position: sticky;
+  top: 76px;
+  max-height: calc(100vh - 92px);
+}
+
+.ar-elf-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-Input) transparent;
+}
+
 @media (max-width: 1080px) {
   .ar-split-grid {
     grid-template-columns: 1fr;
+  }
+  .ar-elf-aside {
+    position: static;
+    max-height: 740px;
   }
 }
 
