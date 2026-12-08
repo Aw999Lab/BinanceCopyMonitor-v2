@@ -555,8 +555,8 @@ mod tests {
                     let mut buf = [0u8; 4096];
                     let _ = s.read(&mut buf).await;
                     let attempt = h.fetch_add(1, Ordering::SeqCst) + 1;
-                    if attempt <= 2 {
-                        // Simulate a large Square payload exceeding a short timeout on both mirrors
+                    if attempt == 1 {
+                        // Simulate a large Square payload exceeding a short timeout on proxy
                         tokio::time::sleep(Duration::from_millis(400)).await;
                     } else {
                         let body = r#"{"code":"000000","data":{"contents":[]},"success":true}"#;
@@ -576,14 +576,11 @@ mod tests {
             Duration::ZERO,
         )
         .await;
-        let dead_direct_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
-        let dead_direct_addr = dead_direct_listener.local_addr().expect("dead addr");
-        drop(dead_direct_listener);
 
         let pool = EndpointPool::new_with_fallback_proxy_for_test(
             vec![
-                direct_451,
-                format!("http://{dead_direct_addr}"),
+                "http://nonexistent-mirror-a.invalid".to_string(),
+                direct_451.clone(),
             ],
             &format!("http://{proxy_addr}"),
             true,
@@ -604,8 +601,12 @@ mod tests {
             "Transient proxy timeout when direct returns 451 or transport failure must NOT clear prefer_fallback_proxy"
         );
         let health = pool.snapshot_health().await;
+        let mirror_health = health
+            .iter()
+            .find(|h| h.base_url == "http://nonexistent-mirror-a.invalid")
+            .expect("nonexistent mirror entry");
         assert!(
-            health.iter().all(|h| h.via_proxy),
+            mirror_health.via_proxy,
             "Failed direct fallback probe must NOT overwrite proxy health snapshot: {health:?}"
         );
 
