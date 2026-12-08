@@ -2409,9 +2409,18 @@ impl AppCoreState {
         if clean.auto_enabled && self.paper_portfolio.read().await.kill_switch_triggered {
             return Err("Kill Switch 已激活，请先点击「重置模拟盘 / 解除熔断」后再启动".into());
         }
-        {
+        let interval_changed = {
             let mut guard = self.strategy_config.write().await;
+            let changed = guard.interval != clean.interval;
             *guard = clean.clone();
+            changed
+        };
+        if interval_changed {
+            self.paper_portfolio
+                .write()
+                .await
+                .last_bar_open_time_ms
+                .clear();
         }
         self.testnet_failed_bar_guard.write().await.clear();
         self.append_strategy_log(

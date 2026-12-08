@@ -1,8 +1,9 @@
 use crate::commands::AppCoreState;
-use bcm_core::{PositionSideLabel, SymbolTradeSpec};
+use bcm_binance::FuturesMarketClient;
+use bcm_core::{KlineBar, SymbolTradeSpec};
 use bcm_strategy::{
     evaluate_signal_at, evaluate_with_ai, AiDecision, AutoPosition, ExecutionMode, SignalAction,
-    TestnetExecutor, TestnetOrderError, TestnetOrderRequest,
+    StrategyConfig, TestnetExecutor, TestnetOrderError, TestnetOrderRequest,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -77,61 +78,165 @@ async fn run_strategy_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
         let Ok(bars) = futures_client.fetch_klines(sym, &cfg.interval, 120).await else {
             continue;
         };
-        if bars.len() < 55 {
-            continue;
+        let sym_changed = process_symbol_bars(
+            state,
+            &futures_client,
+            sym,
+            &bars,
+            &cfg,
+            ai_key.as_deref(),
+            tn_key.as_deref().zip(tn_sec.as_deref()),
+            None,
+            now_ms,
+        )
+        .await;
+        if sym_changed {
+            changed = true;
+            if state.paper_portfolio.read().await.kill_switch_triggered {
+                break;
+            }
         }
-        // Evaluate strictly up to the last closed candle to prevent intrabar repainting
-        let closed_bars = &bars[..bars.len() - 1];
-        let last_bar_ts = closed_bars.last().map(|b| b.open_time_ms).unwrap_or(0);
-        let latest_price = bars.last().map(|b| b.close).unwrap_or(0.0);
+    }
 
-        let (existing_pos, prev_available_margin) = {
+    if changed {
+        let _ = state.persist_strategy_state().await;
+    }
+    let snapshot = state.get_strategy_dashboard_state().await;
+    let _ = app.emit("strategy-state-updated", &snapshot);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maybe_sync_testnet(
+    state: &Arc<AppCoreState>,
+    futures_client: &FuturesMarketClient,
+    cfg: &StrategyConfig,
+    tn_creds: Option<(&str, &str)>,
+    testnet_base_url: Option<&str>,
+    sym: &str,
+    prev_pos: Option<&AutoPosition>,
+    prev_available_margin: f64,
+    last_bar_ts: i64,
+    now_ms: i64,
+) {
+    if cfg.mode != ExecutionMode::BinanceTestnet || state.is_sandbox() {
+        return;
+    }
+    let Some((k, s)) = tn_creds else {
+        return;
+    };
+    let spec = futures_client.get_or_fetch_spec(sym).await;
+    match TestnetExecutor::new(testnet_base_url) {
+        Ok(exec) => {
+            sync_paper_action_to_testnet(
+                state,
+                &exec,
+                k,
+                s,
+                sym,
+                prev_pos,
+                prev_available_margin,
+                &spec,
+                last_bar_ts,
+                now_ms,
+            )
+            .await;
+        }
+        Err(err) => {
+            state
+                .append_strategy_log(
+                    "ERROR",
+                    sym,
+                    format!("Testnet 执行器初始化失败: {err}"),
+                )
+                .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn process_symbol_bars(
+    state: &Arc<AppCoreState>,
+    futures_client: &FuturesMarketClient,
+    sym: &str,
+    bars: &[KlineBar],
+    cfg: &StrategyConfig,
+    ai_key: Option<&str>,
+    tn_creds: Option<(&str, &str)>,
+    testnet_base_url: Option<&str>,
+    now_ms: i64,
+) -> bool {
+    if bars.len() < 55 {
+        return false;
+    }
+    // Evaluate strictly up to the last closed candle to prevent intrabar repainting
+    let closed_bars = &bars[..bars.len() - 1];
+    let last_bar_ts = closed_bars.last().map(|b| b.open_time_ms).unwrap_or(0);
+    let latest_price = bars.last().map(|b| b.close).unwrap_or(0.0);
+
+    let (existing_pos, prev_available_margin, prev_day_bucket, already_processed, rt_msg_if_processed) =
+        {
             let mut paper = state.paper_portfolio.write().await;
-            paper.update_mark_price(sym, latest_price);
             let pos = paper
                 .open_positions
                 .iter()
-                .find(|p| &p.symbol == sym)
+                .find(|p| p.symbol.eq_ignore_ascii_case(sym))
                 .cloned();
-            (pos, paper.available_margin_usdt)
+            let avail = paper.available_margin_usdt;
+            let day_before = paper.last_day_bucket;
+            let processed = paper.has_processed_bar(sym, last_bar_ts);
+            let rt_msg = if processed {
+                paper.check_realtime_risk(sym, latest_price, cfg, now_ms)
+            } else {
+                None
+            };
+            (pos, avail, day_before, processed, rt_msg)
         };
 
-        // Prevent 30s retry storms on the same closed candle after a Testnet open/stop failure
-        if cfg.mode == ExecutionMode::BinanceTestnet
-            && !state.is_sandbox()
-            && should_skip_failed_testnet_bar(state, sym, last_bar_ts).await
-            && existing_pos.is_none()
-        {
-            continue;
+    if already_processed {
+        if let Some(msg) = rt_msg_if_processed {
+            state.append_strategy_log("INFO", sym, msg).await;
+            maybe_sync_testnet(
+                state,
+                futures_client,
+                cfg,
+                tn_creds,
+                testnet_base_url,
+                sym,
+                existing_pos.as_ref(),
+                prev_available_margin,
+                last_bar_ts,
+                now_ms,
+            )
+            .await;
+            return true;
         }
+        let day_rolled = state.paper_portfolio.read().await.last_day_bucket != prev_day_bucket;
+        return day_rolled;
+    }
 
-        let unrealized_r = existing_pos
-            .as_ref()
-            .map(|p| {
-                let r_dist = (p.entry_price - p.stop_price).abs().max(1e-8);
-                match p.side {
-                    PositionSideLabel::Long => (latest_price - p.entry_price) / r_dist,
-                    PositionSideLabel::Short => (p.entry_price - latest_price) / r_dist,
-                }
-            })
-            .unwrap_or(0.0);
+    // Prevent 30s retry storms on the same closed candle after a Testnet open/stop failure
+    if cfg.mode == ExecutionMode::BinanceTestnet
+        && !state.is_sandbox()
+        && should_skip_failed_testnet_bar(state, sym, last_bar_ts).await
+        && existing_pos.is_none()
+    {
+        return false;
+    }
 
+    let mut risk_mult = 1.0_f64;
+    if cfg.ai_filter.enabled && existing_pos.is_none() {
         let sig = evaluate_signal_at(
             cfg.preset,
             closed_bars,
             closed_bars.len() - 1,
-            existing_pos.as_ref().map(|p| p.side),
-            unrealized_r,
-            existing_pos.as_ref().map(|p| p.pyramid_count).unwrap_or(0),
+            None,
+            0.0,
+            0,
         );
-
-        let mut risk_mult = 1.0_f64;
-        if cfg.ai_filter.enabled
-            && matches!(sig.action, SignalAction::OpenLong | SignalAction::OpenShort)
-        {
+        if matches!(sig.action, SignalAction::OpenLong | SignalAction::OpenShort) {
             let verdict = evaluate_with_ai(
                 &cfg.ai_filter,
-                ai_key.as_deref(),
+                ai_key,
                 sym,
                 cfg.preset,
                 &sig,
@@ -141,14 +246,18 @@ async fn run_strategy_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
             match verdict.decision {
                 AiDecision::Reject => {
                     state
+                        .paper_portfolio
+                        .write()
+                        .await
+                        .mark_bar_processed(sym, last_bar_ts);
+                    state
                         .append_strategy_log(
                             "INFO",
                             sym,
                             format!("AI 过滤拦截开仓 ({}): {}", cfg.ai_filter.model, verdict.reason),
                         )
                         .await;
-                    changed = true;
-                    continue;
+                    return true;
                 }
                 AiDecision::ReduceHalf => {
                     risk_mult = 0.5;
@@ -163,59 +272,63 @@ async fn run_strategy_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
                 AiDecision::Allow => {}
             }
         }
+    }
 
-        let step_msg = {
+    let mut state_dirty = true;
+    let step_msg = {
+        let mut paper = state.paper_portfolio.write().await;
+        paper.step_bar(sym, closed_bars, cfg, risk_mult, now_ms)
+    };
+
+    if let Some(msg) = step_msg {
+        state.append_strategy_log("INFO", sym, msg).await;
+        maybe_sync_testnet(
+            state,
+            futures_client,
+            cfg,
+            tn_creds,
+            testnet_base_url,
+            sym,
+            existing_pos.as_ref(),
+            prev_available_margin,
+            last_bar_ts,
+            now_ms,
+        )
+        .await;
+    }
+
+    if !state.paper_portfolio.read().await.kill_switch_triggered {
+        let (mid_pos, mid_avail, rt_msg) = {
             let mut paper = state.paper_portfolio.write().await;
-            paper.step_bar(sym, closed_bars, &cfg, risk_mult, now_ms)
+            let pos = paper
+                .open_positions
+                .iter()
+                .find(|p| p.symbol.eq_ignore_ascii_case(sym))
+                .cloned();
+            let avail = paper.available_margin_usdt;
+            let rt_msg = paper.check_realtime_risk(sym, latest_price, cfg, now_ms);
+            (pos, avail, rt_msg)
         };
-
-        if let Some(msg) = step_msg {
-            changed = true;
-            state.append_strategy_log("INFO", sym, msg.clone()).await;
-
-            // Execute corresponding order on Binance Futures Testnet when configured & outside sandbox
-            if cfg.mode == ExecutionMode::BinanceTestnet && !state.is_sandbox() {
-                if let (Some(k), Some(s)) = (tn_key.as_deref(), tn_sec.as_deref()) {
-                    let spec = futures_client.get_or_fetch_spec(sym).await;
-                    match TestnetExecutor::new(None) {
-                        Ok(exec) => {
-                            sync_paper_action_to_testnet(
-                                state,
-                                &exec,
-                                k,
-                                s,
-                                sym,
-                                existing_pos.as_ref(),
-                                prev_available_margin,
-                                &spec,
-                                last_bar_ts,
-                                now_ms,
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            state
-                                .append_strategy_log(
-                                    "ERROR",
-                                    sym,
-                                    format!("Testnet 执行器初始化失败: {err}"),
-                                )
-                                .await;
-                        }
-                    }
-                }
-            }
-            if state.paper_portfolio.read().await.kill_switch_triggered {
-                break;
-            }
+        if let Some(msg) = rt_msg {
+            state_dirty = true;
+            state.append_strategy_log("INFO", sym, msg).await;
+            maybe_sync_testnet(
+                state,
+                futures_client,
+                cfg,
+                tn_creds,
+                testnet_base_url,
+                sym,
+                mid_pos.as_ref(),
+                mid_avail,
+                last_bar_ts,
+                now_ms,
+            )
+            .await;
         }
     }
 
-    if changed {
-        let _ = state.persist_strategy_state().await;
-    }
-    let snapshot = state.get_strategy_dashboard_state().await;
-    let _ = app.emit("strategy-state-updated", &snapshot);
+    state_dirty
 }
 
 pub(crate) async fn should_skip_failed_testnet_bar(
@@ -333,7 +446,7 @@ pub(crate) async fn sync_paper_action_to_testnet(
         paper
             .open_positions
             .iter()
-            .find(|p| p.symbol == sym)
+            .find(|p| p.symbol.eq_ignore_ascii_case(sym))
             .cloned()
     };
 
@@ -458,7 +571,7 @@ pub(crate) async fn sync_paper_action_to_testnet(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcm_core::default_symbol_trade_spec;
+    use bcm_core::{default_symbol_trade_spec, PositionSideLabel};
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -478,6 +591,8 @@ mod tests {
             unrealized_pnl_usdt: 5.0,
             pyramid_count: 0,
             opened_at_ms: 1_000,
+            entry_fee_usdt: 0.0,
+            opened_bar_open_time_ms: None,
         }
     }
 
@@ -776,5 +891,125 @@ mod tests {
             !recorded.iter().any(|l| l.contains("ETHUSDT")),
             "single-symbol close must NEVER cancel or close ETHUSDT: {recorded:?}"
         );
+    }
+
+    fn make_bar(open_time_ms: i64, open: f64, high: f64, low: f64, close: f64) -> KlineBar {
+        KlineBar {
+            open_time_ms,
+            close_time_ms: open_time_ms + 899_999,
+            open,
+            high,
+            low,
+            close,
+            volume: 1_000.0,
+            quote_volume: 100_000.0,
+            is_closed: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_worker_process_symbol_bars_prevents_same_bar_wick_loop_and_monitors_live_price() {
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        *state.paper_portfolio.write().await = bcm_strategy::PaperPortfolio::new(1_000.0, 0);
+        let fc = state.futures_client().await;
+        let mut cfg = StrategyConfig {
+            auto_enabled: true,
+            preset: bcm_strategy::StrategyPreset::TrendBreakout,
+            ..Default::default()
+        };
+        cfg.symbols = vec!["SOLUSDT".into()];
+
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        // Closed breakout bar with deep lower wick (low=105.0, close=121.0)
+        bars.push(make_bar(55 * 900_000, 114.5, 121.5, 105.0, 121.0));
+        // Forming live candle at index 56 (currently at 122.0)
+        bars.push(make_bar(56 * 900_000, 121.0, 122.2, 120.8, 122.0));
+
+        // Poll 1: opens Long on closed bar 55, updates mark_price to live 122.0
+        let c1 = process_symbol_bars(
+            &state,
+            &fc,
+            "SOLUSDT",
+            &bars,
+            &cfg,
+            None,
+            None,
+            None,
+            56 * 900_000 + 5_000,
+        )
+        .await;
+        assert!(c1);
+        {
+            let paper = state.paper_portfolio.read().await;
+            assert_eq!(paper.open_positions.len(), 1);
+            assert!((paper.open_positions[0].mark_price - 122.0).abs() < 1e-6);
+            assert!(paper.open_positions[0].stop_price > 105.0);
+        }
+
+        // Poll 2 (30s later, same closed bar 55, live price moved to 122.5): must NOT re-open or wick-stop
+        bars.last_mut().unwrap().close = 122.5;
+        let c2 = process_symbol_bars(
+            &state,
+            &fc,
+            "SOLUSDT",
+            &bars,
+            &cfg,
+            None,
+            None,
+            None,
+            56 * 900_000 + 35_000,
+        )
+        .await;
+        assert!(!c2);
+
+        // Poll 2b: simulate midnight rollover on same bar with sharp spike -> anchor stays at day-0 close (122.5),
+        // then dropping back to 122.0 does not falsely trip breaker, while a genuine drop triggers SL.
+        let midnight_ms = 86_400_000 + 5_000;
+        bars.last_mut().unwrap().close = 122.5;
+        let c_mid = process_symbol_bars(
+            &state,
+            &fc,
+            "SOLUSDT",
+            &bars,
+            &cfg,
+            None,
+            None,
+            None,
+            midnight_ms,
+        )
+        .await;
+        assert!(c_mid, "day rollover must mark state dirty for persistence");
+        {
+            let paper = state.paper_portfolio.read().await;
+            assert_eq!(paper.open_positions.len(), 1);
+            assert!(paper.closed_trades.is_empty());
+            assert!((paper.open_positions[0].mark_price - 122.5).abs() < 1e-6);
+        }
+
+        // Poll 3 (same closed bar 55, live price actually drops below stop_price): real-time SL triggers
+        let stop_px = state.paper_portfolio.read().await.open_positions[0].stop_price;
+        bars.last_mut().unwrap().close = stop_px - 0.5;
+        let c3 = process_symbol_bars(
+            &state,
+            &fc,
+            "SOLUSDT",
+            &bars,
+            &cfg,
+            None,
+            None,
+            None,
+            midnight_ms + 30_000,
+        )
+        .await;
+        assert!(c3);
+        let paper = state.paper_portfolio.read().await;
+        assert!(paper.open_positions.is_empty());
+        assert_eq!(paper.closed_trades.len(), 1);
+        assert!(paper.closed_trades[0].close_reason.contains("实时触发硬止损"));
     }
 }
