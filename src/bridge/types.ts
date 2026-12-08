@@ -13,6 +13,7 @@ import type { TakerVolumePoint } from '../../src-tauri/crates/bcm-anomaly/bindin
 import type { AppUpdateInfo } from '../../src-tauri/crates/bcm-app/bindings/AppUpdateInfo';
 import type { AppUpdateProgress } from '../../src-tauri/crates/bcm-app/bindings/AppUpdateProgress';
 import type { FuturesKlineUpdate } from '../../src-tauri/crates/bcm-app/bindings/FuturesKlineUpdate';
+import type { FuturesMarkPriceUpdate } from '../../src-tauri/crates/bcm-core/bindings/FuturesMarkPriceUpdate';
 import type { RuntimeProfileInfo } from '../../src-tauri/crates/bcm-app/bindings/RuntimeProfileInfo';
 import type { SecretStatus } from '../../src-tauri/crates/bcm-app/bindings/SecretStatus';
 import type { StrategyDashboardState } from '../../src-tauri/crates/bcm-app/bindings/StrategyDashboardState';
@@ -107,6 +108,7 @@ export type {
   FundingRateRankItem,
   FuturesKlineUpdate,
   FuturesMarketSnapshot,
+  FuturesMarkPriceUpdate,
   KlineBar,
   LiquidationClusterBand,
   LiquidationOrderTick,
@@ -221,6 +223,7 @@ export interface BcmBridge {
   onFuturesKlineUpdate(cb: (upd: FuturesKlineUpdate) => void): Promise<() => void>;
   onFuturesDepthUpdate(cb: (ob: OrderBookSnapshot) => void): Promise<() => void>;
   onFuturesTradeTick(cb: (tr: PublicTradeTick) => void): Promise<() => void>;
+  onFuturesMarkPriceUpdate(cb: (upd: FuturesMarkPriceUpdate) => void): Promise<() => void>;
 
   querySquareFeed(query: SquareFeedQuery, force?: boolean): Promise<SquareFeedPage>;
   getSquareComments(postId: string, pageIndex: number, pageSize: number): Promise<SquareCommentsPage>;

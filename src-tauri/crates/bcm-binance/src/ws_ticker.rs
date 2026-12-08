@@ -2,7 +2,7 @@ use crate::ensure_rustls_provider;
 use crate::futures_api::{parse_depth_levels, parse_f64_val, parse_i64_val};
 use bcm_anomaly::{AggTradeSample, LiquidationOrderTick};
 use bcm_core::{
-    KlineBar, OrderBookSnapshot, ProxyMode, PublicTradeTick, TickerTick,
+    FuturesMarkPriceUpdate, KlineBar, OrderBookSnapshot, ProxyMode, PublicTradeTick, TickerTick,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::pin::Pin;
@@ -47,6 +47,7 @@ pub enum FuturesWsEvent {
     },
     Depth(OrderBookSnapshot),
     Trade(PublicTradeTick),
+    MarkPrice(FuturesMarkPriceUpdate),
 }
 
 pub fn build_futures_market_ws_urls(symbol: &str, interval: &str) -> Vec<String> {
@@ -56,7 +57,7 @@ pub fn build_futures_market_ws_urls(symbol: &str, interval: &str) -> Vec<String>
         .iter()
         .map(|base| {
             format!(
-                "{base}/stream?streams={sym_lower}@kline_{int_trim}/{sym_lower}@depth20@100ms/{sym_lower}@aggTrade/{sym_lower}@trade"
+                "{base}/stream?streams={sym_lower}@kline_{int_trim}/{sym_lower}@depth20@100ms/{sym_lower}@aggTrade/{sym_lower}@trade/{sym_lower}@markPrice@1s"
             )
         })
         .collect()
@@ -170,6 +171,28 @@ pub fn parse_futures_market_ws_frame(raw: &str) -> Option<FuturesWsEvent> {
                 qty,
                 is_buyer_maker,
                 timestamp_ms,
+            }))
+        }
+        "markPriceUpdate" => {
+            let symbol = data
+                .get("s")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())?;
+            let mark_price = parse_f64_val(data.get("p")).filter(|&v| v > 0.0)?;
+            let index_price = parse_f64_val(data.get("i"))
+                .filter(|&v| v > 0.0)
+                .unwrap_or(mark_price);
+            let funding_rate_pct = parse_f64_val(data.get("r")).map(|v| v * 100.0);
+            let next_funding_time_ms = parse_i64_val(data.get("T")).unwrap_or(0);
+            let event_time_ms = parse_i64_val(data.get("E")).unwrap_or(0);
+            Some(FuturesWsEvent::MarkPrice(FuturesMarkPriceUpdate {
+                symbol,
+                mark_price,
+                index_price,
+                funding_rate_pct,
+                next_funding_time_ms,
+                event_time_ms,
             }))
         }
         _ => None,
@@ -1344,6 +1367,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_futures_market_ws_subscribes_and_parses_mark_price_stream() {
+        let urls = build_futures_market_ws_urls("BTCUSDT", "15m");
+        assert!(
+            urls.iter().all(|u| u.contains("btcusdt@markPrice@1s")),
+            "all futures WS URLs must include @markPrice@1s stream, got: {urls:?}"
+        );
+
+        let mark_raw = r#"{"stream":"btcusdt@markPrice@1s","data":{"e":"markPriceUpdate","E":1796554202000,"s":"BTCUSDT","p":"47560.53000000","i":"47558.10000000","P":"47559.00000000","r":"0.00001900","T":1796568000000}}"#;
+        match parse_futures_market_ws_frame(mark_raw).expect("markPriceUpdate frame must parse") {
+            FuturesWsEvent::MarkPrice(mp) => {
+                assert_eq!(mp.symbol, "BTCUSDT");
+                assert!((mp.mark_price - 47560.53).abs() < 1e-6);
+                assert!((mp.index_price - 47558.10).abs() < 1e-6);
+                assert!((mp.funding_rate_pct.expect("funding rate") - 0.0019).abs() < 1e-9);
+                assert_eq!(mp.next_funding_time_ms, 1796568000000);
+                assert_eq!(mp.event_time_ms, 1796554202000);
+            }
+            other => panic!("expected MarkPrice, got {other:?}"),
+        }
+
+        let delivery_mark = r#"{"stream":"btcusdt@markPrice@1s","data":{"e":"markPriceUpdate","E":1796554203000,"s":"BTCUSDT","p":"47561.00","i":"47559.00","r":"","T":0}}"#;
+        match parse_futures_market_ws_frame(delivery_mark).expect("empty funding rate markPriceUpdate") {
+            FuturesWsEvent::MarkPrice(mp) => {
+                assert!((mp.mark_price - 47561.0).abs() < 1e-6);
+                assert!(mp.funding_rate_pct.is_none());
+            }
+            other => panic!("expected MarkPrice, got {other:?}"),
+        }
+
+        let zero_mark = r#"{"stream":"btcusdt@markPrice@1s","data":{"e":"markPriceUpdate","E":1796554203000,"s":"BTCUSDT","p":"0","i":"0","r":"0.0001","T":0}}"#;
+        assert!(parse_futures_market_ws_frame(zero_mark).is_none());
+    }
+
     #[tokio::test]
     async fn test_mini_ticker_stream_rotates_away_from_silent_ws_mirror() {
         let silent_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind silent");
@@ -1887,6 +1944,51 @@ mod tests {
             "healthy quiet anomaly WS answering Ping/Pong must stay connected without rotating"
         );
 
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live Binance endpoints; run manually for real surface verification"]
+    async fn test_live_binance_futures_mark_price_ws_and_open_interest() {
+        use crate::{DerivativesClient, EndpointPool, DEFAULT_FAPI_ENDPOINTS};
+
+        let fapi_urls: Vec<String> = DEFAULT_FAPI_ENDPOINTS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let pool = Arc::new(
+            EndpointPool::new(fapi_urls, ProxyMode::DirectFirstAuto, Duration::from_secs(6))
+                .unwrap(),
+        );
+        let client = DerivativesClient::new(pool);
+        let ov = client
+            .fetch_derivatives_overview("BTCUSDT", "5m", &[], &[], None)
+            .await
+            .expect("live BTCUSDT derivatives overview");
+        println!(
+            "LIVE_VERIFY REST BTCUSDT mark_price={:.2} index={:.2} funding_pct={:.4}% oi_usdt={:.0}",
+            ov.mark_price, ov.index_price, ov.funding_rate_pct, ov.current_oi_usdt
+        );
+        assert!(ov.mark_price > 0.0);
+        assert!(ov.current_oi_usdt > 0.0);
+
+        // Verify WS combined stream connects cleanly with @markPrice@1s included
+        let urls = build_futures_market_ws_urls("BTCUSDT", "15m");
+        assert!(urls.iter().all(|u| u.contains("btcusdt@markPrice@1s")));
+        let (tx, mut rx) = mpsc::channel::<FuturesWsEvent>(64);
+        let cancel = CancellationToken::new();
+        let handle = spawn_futures_market_ws_stream(
+            urls,
+            ProxyMode::DirectFirstAuto,
+            tx,
+            cancel.clone(),
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+            .await
+            .expect("live futures WS event timeout")
+            .expect("live futures WS event");
+        println!("LIVE_VERIFY WS first event: {ev:?}");
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }

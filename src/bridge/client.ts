@@ -16,6 +16,7 @@ import type {
   EndpointHealth,
   FuturesKlineUpdate,
   FuturesMarketSnapshot,
+  FuturesMarkPriceUpdate,
   LiquidationOrderTick,
   LobbyPage,
   LobbyQuery,
@@ -455,6 +456,16 @@ export const defaultBridge: BcmBridge = {
   async onFuturesTradeTick(cb: (tr: PublicTradeTick) => void) {
     if (isTauriRuntime()) {
       const unlisten = await listen<PublicTradeTick>('futures-trade-tick', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
+  async onFuturesMarkPriceUpdate(cb: (upd: FuturesMarkPriceUpdate) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<FuturesMarkPriceUpdate>('futures-mark-price-update', (ev) => {
         cb(ev.payload);
       });
       return unlisten;

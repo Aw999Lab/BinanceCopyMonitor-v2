@@ -6,6 +6,7 @@ import type {
   DerivativesOverview,
   ElfAnomalyItem,
   FuturesMarketSnapshot,
+  FuturesMarkPriceUpdate,
   KlineBar,
   OrderBookLevel,
   OrderBookSnapshot,
@@ -33,6 +34,7 @@ import {
 import {
   computeChartPlotGeometry,
   layoutLiquidationBandOverlays,
+  reanchorLiquidationBands,
 } from './liqOverlayLayout';
 import {
   type ChartObstacleBox,
@@ -95,6 +97,8 @@ export interface FuturesViewPrefs {
 
 const MARKET_CACHE_TTL_MS = 5_000;
 const DERIVATIVES_CACHE_TTL_MS = 15_000;
+const DERIVATIVES_REFRESH_INTERVAL_MS = 15_000;
+const LIVE_MARK_STALE_MS = 5_000;
 const TRADE_TICK_COALESCE_MS = 80;
 
 interface FuturesWorkspaceProps {
@@ -392,9 +396,21 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [derivativesState, setDerivativesState] = useState<{
     symbol: string;
     data: DerivativesOverview;
-  } | null>(() =>
-    initialDeriv ? { symbol: activeSymbolNorm, data: initialDeriv } : null,
-  );
+    updatedAtLocalMs: number;
+  } | null>(() => {
+    if (!initialDeriv) return null;
+    const cachedAt = getCachedDerivatives?.(activeSymbolNorm)?.updatedAtMs;
+    return {
+      symbol: activeSymbolNorm,
+      data: initialDeriv,
+      updatedAtLocalMs: cachedAt ?? Date.now(),
+    };
+  });
+  const [liveMarkState, setLiveMarkState] = useState<{
+    symbol: string;
+    data: FuturesMarkPriceUpdate;
+    receivedAtMs: number;
+  } | null>(null);
   const [showTraderOverlay, setShowTraderOverlay] = useState(
     initialViewPrefs?.showTraderOverlay ?? true,
   );
@@ -586,42 +602,106 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   };
 
   useEffect(() => {
+    let active = true;
+    const effectSym = activeSymbolNorm;
     const seq = ++derivReqSeq.current;
     setLiveTradeTick(null);
+    setLiveMarkState(null);
     setSymbolInputError(null);
-    const cachedDeriv = getCachedDerivatives?.(activeSymbolNorm);
+
+    const cachedDeriv = getCachedDerivatives?.(effectSym);
     if (cachedDeriv) {
-      setDerivativesState({ symbol: activeSymbolNorm, data: cachedDeriv.overview });
-      if (Date.now() - cachedDeriv.updatedAtMs < DERIVATIVES_CACHE_TTL_MS) {
-        return () => {
-          derivReqSeq.current += 1;
-        };
-      }
+      setDerivativesState({
+        symbol: effectSym,
+        data: cachedDeriv.overview,
+        updatedAtLocalMs: cachedDeriv.updatedAtMs,
+      });
     } else {
       setDerivativesState(
-        activeSymbolNorm === 'BTCUSDT' && btcDerivatives
-          ? { symbol: 'BTCUSDT', data: btcDerivatives }
+        effectSym === 'BTCUSDT' && btcDerivatives
+          ? { symbol: 'BTCUSDT', data: btcDerivatives, updatedAtLocalMs: Date.now() }
           : null,
       );
     }
+
+    const fetchDerivatives = () => {
+      const reqStartedAtMs = Date.now();
+      void bridge
+        .getDerivativesOverview(effectSym, '5m')
+        .then((ov) => {
+          if (!active || seq !== derivReqSeq.current) return;
+          const now = Date.now();
+          setDerivativesState({
+            symbol: effectSym,
+            data: ov,
+            updatedAtLocalMs: reqStartedAtMs,
+          });
+          onCacheDerivatives?.(effectSym, { overview: ov, updatedAtMs: now });
+          if (effectSym === 'BTCUSDT') {
+            onBtcDerivativesLoaded(ov);
+          }
+        })
+        .catch(() => {
+          if (!active || seq !== derivReqSeq.current) return;
+          if (effectSym !== 'BTCUSDT' && !getCachedDerivatives?.(effectSym)) {
+            setDerivativesState((prev) => (prev?.symbol === effectSym ? prev : null));
+          }
+        });
+    };
+
+    if (!cachedDeriv || Date.now() - cachedDeriv.updatedAtMs >= DERIVATIVES_CACHE_TTL_MS) {
+      fetchDerivatives();
+    }
+
+    const refreshTimerId = window.setInterval(fetchDerivatives, DERIVATIVES_REFRESH_INTERVAL_MS);
+
+    let unlistenDerivUpdate: (() => void) | undefined;
     void bridge
-      .getDerivativesOverview(activeSymbolNorm, '5m')
-      .then((ov) => {
-        if (seq !== derivReqSeq.current) return;
-        setDerivativesState({ symbol: activeSymbolNorm, data: ov });
-        onCacheDerivatives?.(activeSymbolNorm, { overview: ov, updatedAtMs: Date.now() });
-        if (activeSymbolNorm === 'BTCUSDT') {
-          onBtcDerivativesLoaded(ov);
-        }
+      .onDerivativesOverviewUpdated((ov) => {
+        if (!active || seq !== derivReqSeq.current) return;
+        if (ov.symbol.toUpperCase() !== effectSym || ov.period !== '5m') return;
+        const now = Date.now();
+        setDerivativesState({
+          symbol: effectSym,
+          data: ov,
+          updatedAtLocalMs: now,
+        });
+        onCacheDerivatives?.(effectSym, { overview: ov, updatedAtMs: now });
       })
-      .catch(() => {
-        if (seq !== derivReqSeq.current) return;
-        if (activeSymbolNorm !== 'BTCUSDT' && !cachedDeriv) {
-          setDerivativesState(null);
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlistenDerivUpdate = fn;
         }
       });
+
+    let unlistenMarkPrice: (() => void) | undefined;
+    void bridge
+      .onFuturesMarkPriceUpdate((mp) => {
+        if (!active || seq !== derivReqSeq.current) return;
+        if (mp.symbol.toUpperCase() !== effectSym) return;
+        if (!Number.isFinite(mp.mark_price) || mp.mark_price <= 0) return;
+        setLiveMarkState({
+          symbol: effectSym,
+          data: mp,
+          receivedAtMs: Date.now(),
+        });
+      })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlistenMarkPrice = fn;
+        }
+      });
+
     return () => {
+      active = false;
       derivReqSeq.current += 1;
+      window.clearInterval(refreshTimerId);
+      unlistenDerivUpdate?.();
+      unlistenMarkPrice?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge, activeSymbolNorm]);
@@ -795,6 +875,23 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     };
   }, [bridge, activeSymbolNorm, interval]);
 
+  const liveMark =
+    liveMarkState && liveMarkState.symbol === activeSymbolNorm ? liveMarkState : null;
+  const derivativesUpdatedAtLocalMs =
+    derivativesState && derivativesState.symbol === activeSymbolNorm
+      ? derivativesState.updatedAtLocalMs
+      : 0;
+  const useLiveMark =
+    liveMark !== null &&
+    liveMark.data.mark_price > 0 &&
+    derivativesUpdatedAtLocalMs - liveMark.receivedAtMs <= LIVE_MARK_STALE_MS;
+  const activeMarkPrice = useLiveMark
+    ? liveMark.data.mark_price
+    : (derivatives?.mark_price ?? null);
+  const activeFundingRatePct = useLiveMark
+    ? (liveMark.data.funding_rate_pct ?? derivatives?.funding_rate_pct ?? null)
+    : (derivatives?.funding_rate_pct ?? null);
+
   const subscribedTick = useTicker(tickerStore, activeSymbolNorm);
   const activeTick = subscribedTick ?? tickMap?.[activeSymbolNorm];
   const latestBar = klines.length > 0 ? klines[klines.length - 1] : null;
@@ -803,7 +900,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const refPrice =
     activeTradeTick && (!activeTick || activeTradeTick.timestamp_ms >= activeTick.event_time_ms)
       ? activeTradeTick.price
-      : (activeTick?.last_price ?? latestBar?.close ?? derivatives?.mark_price ?? 0);
+      : (activeTick?.last_price ?? latestBar?.close ?? activeMarkPrice ?? 0);
   const priceChangePct = activeTick
     ? activeTick.open_price > 0
       ? ((activeTick.last_price - activeTick.open_price) / activeTick.open_price) * 100
@@ -903,10 +1000,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     [watchedTraders, traderSnapshots],
   );
 
-  const liquidationBands = useMemo(
-    () => derivatives?.liquidation_bands ?? [],
-    [derivatives],
-  );
+  const liquidationBands = useMemo(() => {
+    const baseBands = derivatives?.liquidation_bands ?? [];
+    if (
+      baseBands.length === 0 ||
+      !derivatives ||
+      activeMarkPrice === null ||
+      activeMarkPrice <= 0
+    ) {
+      return baseBands;
+    }
+    return reanchorLiquidationBands(baseBands, derivatives.mark_price, activeMarkPrice);
+  }, [derivatives, activeMarkPrice]);
 
   const { visibleBars, startIdx } = useMemo(() => {
     if (klines.length === 0) return { visibleBars: [] as KlineBar[], startIdx: 0 };
@@ -931,7 +1036,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const inspectedMa25 = inspectedIdx >= 0 ? ma25All[inspectedIdx] : null;
   const inspectedMa99 = inspectedIdx >= 0 ? ma99All[inspectedIdx] : null;
 
-  const scaleAnchorPrice = latestBar?.close ?? derivatives?.mark_price ?? 0;
+  const scaleAnchorPrice = latestBar?.close ?? activeMarkPrice ?? 0;
 
   useEffect(() => {
     const cvs = canvasRef.current;
@@ -1657,8 +1762,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               <div className="sym-stat">
                 <span className="sym-stat-k">标记价格</span>
                 <span className="sym-stat-v">
-                  {derivatives
-                    ? formatByPrecision(derivatives.mark_price, symbolSpec.price_precision)
+                  {activeMarkPrice !== null && activeMarkPrice > 0
+                    ? formatByPrecision(activeMarkPrice, symbolSpec.price_precision)
                     : refPrice > 0
                       ? formatByPrecision(refPrice, symbolSpec.price_precision)
                       : '--'}
@@ -1672,15 +1777,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 <span
                   className="sym-stat-v"
                   style={{
-                    color: derivatives
-                      ? derivatives.funding_rate_pct >= 0
-                        ? 'var(--color-EmphasizeText)'
-                        : 'var(--color-Buy)'
-                      : 'var(--color-PrimaryText)',
+                    color:
+                      activeFundingRatePct !== null
+                        ? activeFundingRatePct >= 0
+                          ? 'var(--color-EmphasizeText)'
+                          : 'var(--color-Buy)'
+                        : 'var(--color-PrimaryText)',
                   }}
                 >
-                  {derivatives
-                    ? `${derivatives.funding_rate_pct >= 0 ? '+' : ''}${derivatives.funding_rate_pct.toFixed(4)}%`
+                  {activeFundingRatePct !== null
+                    ? `${activeFundingRatePct >= 0 ? '+' : ''}${activeFundingRatePct.toFixed(4)}%`
                     : '--'}
                 </span>
               </div>
