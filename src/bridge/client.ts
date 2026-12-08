@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { sortLobbyCards } from '../features/copy-trading/lobbySort';
 import {
   buildDemoDerivativesOverview,
   buildDemoFuturesSnapshot,
@@ -232,11 +233,17 @@ export const defaultBridge: BcmBridge = {
     }
     const page = buildDemoLobbyPage();
     const kw = query.nickname?.trim().toLowerCase();
-    if (!kw) return page;
-    const filtered = page.items.filter(
-      (c) => c.nickname.toLowerCase().includes(kw) || c.portfolio_id.includes(kw),
-    );
-    return { total: filtered.length, items: filtered };
+    let items = page.items;
+    if (query.hide_full) {
+      items = items.filter((c) => c.current_copy_count < c.max_copy_count);
+    }
+    if (kw) {
+      items = items.filter(
+        (c) => c.nickname.toLowerCase().includes(kw) || c.portfolio_id.includes(kw),
+      );
+    }
+    items = sortLobbyCards(items, query.data_type);
+    return { total: items.length, items };
   },
 
   async getTraderSnapshot(portfolioId: string, timeRange = '30D') {
