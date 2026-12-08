@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   BcmBridge,
   LobbyTraderCard,
@@ -72,6 +72,7 @@ export function CopyTradingView({
   const [dataType, setDataType] = useState('PNL');
   const [hideFull, setHideFull] = useState(false);
   const [searchInput, setSearchInput] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
 
   const [cards, setCards] = useState<LobbyTraderCard[]>([]);
   const [loadingLobby, setLoadingLobby] = useState(false);
@@ -82,8 +83,20 @@ export function CopyTradingView({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
 
+  const lobbyReqSeqRef = useRef(0);
+  const detailReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    const normalized = searchInput.trim().slice(0, 64);
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(normalized);
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
   useEffect(() => {
     let cancelled = false;
+    const reqSeq = ++lobbyReqSeqRef.current;
     setLoadingLobby(true);
     setLobbyError(null);
     void bridge
@@ -92,34 +105,59 @@ export function CopyTradingView({
         page_size: 20,
         time_range: timeRange,
         data_type: dataType,
-        nickname: /^\d{15,}$/.test(searchInput.trim()) ? '' : searchInput.trim(),
+        nickname: /^\d{15,}$/.test(debouncedSearch) ? '' : debouncedSearch,
         hide_full: hideFull,
       })
       .then((page) => {
-        if (!cancelled) setCards(page.items);
+        if (!cancelled && reqSeq === lobbyReqSeqRef.current) {
+          setCards(page.items);
+        }
       })
       .catch((err) => {
-        if (!cancelled) setLobbyError(String(err));
+        if (!cancelled && reqSeq === lobbyReqSeqRef.current) {
+          setLobbyError(String(err));
+        }
       })
       .finally(() => {
-        if (!cancelled) setLoadingLobby(false);
+        if (!cancelled && reqSeq === lobbyReqSeqRef.current) {
+          setLoadingLobby(false);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [bridge, timeRange, dataType, hideFull, searchInput]);
+  }, [bridge, timeRange, dataType, hideFull, debouncedSearch]);
 
-  const openTraderDetail = async (portfolioId: string, range = detailRange) => {
+  const handleBackToLobby = () => {
+    // Invalidate any in-flight detail fetch so stale responses cannot mutate lobby/next detail state.
+    detailReqSeqRef.current += 1;
+    setSelectedId(null);
+    setDetailRange('30D');
+    setLoadingDetail(false);
+    setDetailError(null);
+  };
+
+  const openTraderDetail = async (portfolioId: string, range = '30D') => {
+    const seq = ++detailReqSeqRef.current;
     setSelectedId(portfolioId);
+    setDetailRange(range);
     setLoadingDetail(true);
     setDetailError(null);
     try {
       const snap = await bridge.getTraderSnapshot(portfolioId, range);
+      if (seq !== detailReqSeqRef.current) return;
       onCacheSnapshot(snap);
     } catch (err) {
+      if (seq !== detailReqSeqRef.current) return;
+      const cached = cachedSnapshots[portfolioId];
+      if (cached && cached.time_range && cached.time_range !== range) {
+        setDetailRange(cached.time_range);
+      }
       setDetailError(String(err));
     } finally {
-      setLoadingDetail(false);
+      if (seq === detailReqSeqRef.current) {
+        setLoadingDetail(false);
+      }
     }
   };
 
@@ -130,7 +168,7 @@ export function CopyTradingView({
     if (loadingDetail && !activeSnap) {
       return (
         <div className="ct-container">
-          <button type="button" className="bn-btn-gray" onClick={() => setSelectedId(null)}>
+          <button type="button" className="bn-btn-gray" onClick={handleBackToLobby}>
             ← 返回大厅
           </button>
           <div style={{ marginTop: 24, color: 'var(--color-SecondaryText)' }}>
@@ -143,7 +181,7 @@ export function CopyTradingView({
     if (detailError && !activeSnap) {
       return (
         <div className="ct-container">
-          <button type="button" className="bn-btn-gray" onClick={() => setSelectedId(null)}>
+          <button type="button" className="bn-btn-gray" onClick={handleBackToLobby}>
             ← 返回大厅
           </button>
           <div style={{ marginTop: 24, color: 'var(--color-Sell)' }}>
@@ -155,35 +193,65 @@ export function CopyTradingView({
 
     if (activeSnap) {
       return (
-        <LeadTraderDetailView
-          snapshot={activeSnap}
-          timeRange={detailRange}
-          onChangeTimeRange={(nextRange) => {
-            setDetailRange(nextRange);
-            void openTraderDetail(selectedId, nextRange);
-          }}
-          watchedRecord={watchedRec}
-          onUpsertWatch={async (tier: WatchTier, phoneEnabled: boolean) => {
-            const nextList = await bridge.upsertWatchedTrader({
-              portfolio_id: activeSnap.portfolio_id,
-              nickname: activeSnap.nickname,
-              avatar_url: activeSnap.avatar_url,
-              tier,
-              alerts_enabled: true,
-              phone_call_enabled: phoneEnabled,
-              added_at_ms: watchedRec?.added_at_ms ?? Date.now(),
-            });
-            onRefreshWatched(nextList);
-          }}
-          onRemoveWatch={async () => {
-            const nextList = await bridge.removeWatchedTrader(activeSnap.portfolio_id);
-            onRefreshWatched(nextList);
-          }}
-          onBack={() => setSelectedId(null)}
-          onJumpToFuturesChart={() => onSelectTraderForFutures(activeSnap.portfolio_id)}
-        />
+        <>
+          {detailError && (
+            <div
+              role="alert"
+              style={{
+                maxWidth: 1248,
+                margin: '12px auto 0',
+                padding: '8px 14px',
+                borderRadius: 8,
+                background: 'var(--color-DepthSellBg)',
+                border: '1px solid var(--color-Sell)',
+                color: 'var(--color-Sell)',
+                fontSize: 12,
+              }}
+            >
+              切换周期刷新失败：{detailError}
+            </div>
+          )}
+          <LeadTraderDetailView
+            snapshot={activeSnap}
+            timeRange={detailRange}
+            onChangeTimeRange={(nextRange) => {
+              void openTraderDetail(selectedId, nextRange);
+            }}
+            watchedRecord={watchedRec}
+            onUpsertWatch={async (tier: WatchTier, phoneEnabled: boolean) => {
+              const nextList = await bridge.upsertWatchedTrader({
+                portfolio_id: activeSnap.portfolio_id,
+                nickname: activeSnap.nickname,
+                avatar_url: activeSnap.avatar_url,
+                tier,
+                alerts_enabled: true,
+                phone_call_enabled: phoneEnabled,
+                added_at_ms: watchedRec?.added_at_ms ?? Date.now(),
+              });
+              onRefreshWatched(nextList);
+            }}
+            onRemoveWatch={async () => {
+              const nextList = await bridge.removeWatchedTrader(activeSnap.portfolio_id);
+              onRefreshWatched(nextList);
+            }}
+            onBack={handleBackToLobby}
+            onJumpToFuturesChart={() => onSelectTraderForFutures(activeSnap.portfolio_id)}
+          />
+        </>
       );
     }
+
+    // Keep detail container mounted if selectedId is active without a cached snapshot yet.
+    return (
+      <div className="ct-container">
+        <button type="button" className="bn-btn-gray" onClick={handleBackToLobby}>
+          ← 返回大厅
+        </button>
+        <div style={{ marginTop: 24, color: 'var(--color-SecondaryText)' }}>
+          正在穿透回放近 60 天成交与历史仓位记录...
+        </div>
+      </div>
+    );
   }
 
   const handleToggleCardWatch = async (card: LobbyTraderCard, isWatched: boolean) => {
@@ -344,7 +412,7 @@ export function CopyTradingView({
     );
   };
 
-  const hasSecondaryGroup = cards.length > 4 && !searchInput.trim() && (dataType === 'PNL' || dataType === 'ROI');
+  const hasSecondaryGroup = cards.length > 4 && !debouncedSearch && (dataType === 'PNL' || dataType === 'ROI');
   const primaryTitle = dataType === 'ROI' ? '高收益' : '高盈亏';
   const secondaryTitle = dataType === 'ROI' ? '高盈亏' : '高收益';
   const primaryCards = hasSecondaryGroup ? cards.slice(0, 4) : cards;
@@ -455,11 +523,13 @@ export function CopyTradingView({
               >
                 <input
                   placeholder="搜索交易员昵称或粘贴 Portfolio ID"
+                  maxLength={64}
                   value={searchInput}
-                  onChange={(e) => setSearchInput(e.target.value)}
+                  onChange={(e) => setSearchInput(e.target.value.slice(0, 64))}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && /^\d{15,}$/.test(searchInput.trim())) {
-                      void openTraderDetail(searchInput.trim());
+                    const trimmed = searchInput.trim();
+                    if (e.key === 'Enter' && /^\d{15,}$/.test(trimmed)) {
+                      void openTraderDetail(trimmed);
                     }
                   }}
                 />

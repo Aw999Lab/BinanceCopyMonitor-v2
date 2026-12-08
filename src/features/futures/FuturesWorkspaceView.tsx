@@ -35,6 +35,10 @@ import {
   type LiquidationOverlayLayoutResult,
 } from './liqOverlayLayout';
 import { isElfItemBullish, sortElfAnomaliesDesc } from '../anomaly-radar/elfFeed';
+import {
+  FUTURES_SYMBOL_FORMAT_ERROR,
+  parseFuturesSymbolInput,
+} from '../../utils/symbolInput';
 
 export const FUTURES_INTERVALS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
 export type FuturesInterval = (typeof FUTURES_INTERVALS)[number];
@@ -155,21 +159,50 @@ export function FuturesWorkspaceView({
   onNavigateData,
   onOpenDrawer,
 }: FuturesWorkspaceProps) {
+  const activeSymbolNorm = activeSymbol.trim().toUpperCase();
   const [interval, setInterval] = useState<FuturesInterval>('15m');
   const [customSymInput, setCustomSymInput] = useState('');
-  const [marketSnap, setMarketSnap] = useState<FuturesMarketSnapshot | null>(null);
-  const [klines, setKlines] = useState<KlineBar[]>([]);
-  const [depth, setDepth] = useState<OrderBookSnapshot | null>(null);
-  const [recentTrades, setRecentTrades] = useState<PublicTradeTick[]>([]);
+  const [symbolInputError, setSymbolInputError] = useState<string | null>(null);
+  const [marketSnapState, setMarketSnapState] = useState<{
+    symbol: string;
+    interval: FuturesInterval;
+    snap: FuturesMarketSnapshot;
+  } | null>(null);
+  const [klineState, setKlineState] = useState<{
+    symbol: string;
+    interval: FuturesInterval;
+    bars: KlineBar[];
+  }>({ symbol: activeSymbolNorm, interval: '15m', bars: [] });
+  const [depthState, setDepthState] = useState<{
+    symbol: string;
+    depth: OrderBookSnapshot;
+  } | null>(null);
+  const [tradesState, setTradesState] = useState<{
+    symbol: string;
+    trades: PublicTradeTick[];
+  }>({ symbol: activeSymbolNorm, trades: [] });
   const [liveTradeTick, setLiveTradeTick] = useState<PublicTradeTick | null>(null);
-  const [symbolSpec, setSymbolSpec] = useState<SymbolTradeSpec>(() =>
-    defaultSymbolTradeSpec(activeSymbol),
-  );
+  const [specState, setSpecState] = useState<{
+    symbol: string;
+    spec: SymbolTradeSpec;
+  }>(() => ({
+    symbol: activeSymbolNorm,
+    spec: defaultSymbolTradeSpec(activeSymbolNorm),
+  }));
   const [loadingChart, setLoadingChart] = useState(false);
-  const [chartError, setChartError] = useState<string | null>(null);
+  const [chartErrorState, setChartErrorState] = useState<{
+    symbol: string;
+    interval: FuturesInterval;
+    message: string;
+  } | null>(null);
 
-  const [derivatives, setDerivatives] = useState<DerivativesOverview | null>(
-    activeSymbol === 'BTCUSDT' ? btcDerivatives : null,
+  const [derivativesState, setDerivativesState] = useState<{
+    symbol: string;
+    data: DerivativesOverview;
+  } | null>(() =>
+    activeSymbolNorm === 'BTCUSDT' && btcDerivatives
+      ? { symbol: 'BTCUSDT', data: btcDerivatives }
+      : null,
   );
   const [showTraderOverlay, setShowTraderOverlay] = useState(true);
   const [showLiqOverlay, setShowLiqOverlay] = useState(true);
@@ -186,9 +219,36 @@ export function FuturesWorkspaceView({
   const [copyRatio, setCopyRatio] = useState<number>(0.5);
   const [capitalInput, setCapitalInput] = useState<string>('10000');
   const [stopLossPctInput, setStopLossPctInput] = useState<string>('2.0');
-  const [comparisonReport, setComparisonReport] = useState<PositionComparisonReport | null>(null);
+  const [comparisonState, setComparisonState] = useState<{
+    pid: string;
+    report: PositionComparisonReport;
+  } | null>(null);
   const [comparingPersonal, setComparingPersonal] = useState(false);
   const [compareError, setCompareError] = useState<string | null>(null);
+
+  // Scope every symbol/timeframe-bound dataset to activeSymbolNorm so stale state never flashes or bleeds across switches.
+  const marketSnap =
+    marketSnapState &&
+    marketSnapState.symbol === activeSymbolNorm &&
+    marketSnapState.interval === interval
+      ? marketSnapState.snap
+      : null;
+  const klines =
+    klineState.symbol === activeSymbolNorm && klineState.interval === interval
+      ? klineState.bars
+      : [];
+  const depth = depthState && depthState.symbol === activeSymbolNorm ? depthState.depth : null;
+  const recentTrades = tradesState.symbol === activeSymbolNorm ? tradesState.trades : [];
+  const symbolSpec =
+    specState.symbol === activeSymbolNorm ? specState.spec : defaultSymbolTradeSpec(activeSymbolNorm);
+  const derivatives =
+    derivativesState && derivativesState.symbol === activeSymbolNorm ? derivativesState.data : null;
+  const chartError =
+    chartErrorState &&
+    chartErrorState.symbol === activeSymbolNorm &&
+    chartErrorState.interval === interval
+      ? chartErrorState.message
+      : null;
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRef = useRef<{ dragging: boolean; startX: number; startOffset: number }>({
@@ -201,25 +261,27 @@ export function FuturesWorkspaceView({
   const compareReqSeq = useRef(0);
 
   const loadMarketData = async (sym: string, tf: FuturesInterval) => {
+    const symNorm = sym.trim().toUpperCase();
     const seq = ++marketReqSeq.current;
     setLoadingChart(true);
-    setChartError(null);
+    setChartErrorState(null);
     try {
       const [snap] = await Promise.all([
-        bridge.getFuturesMarketSnapshot(sym, tf),
-        bridge.subscribeFuturesMarket(sym, tf).catch(() => undefined),
+        bridge.getFuturesMarketSnapshot(symNorm, tf),
+        bridge.subscribeFuturesMarket(symNorm, tf).catch(() => undefined),
       ]);
       if (seq !== marketReqSeq.current) return;
-      setMarketSnap(snap);
-      setKlines(snap.klines);
-      setDepth(snap.depth);
-      setRecentTrades(snap.recent_trades);
-      setSymbolSpec(snap.spec);
+      setMarketSnapState({ symbol: symNorm, interval: tf, snap });
+      setKlineState({ symbol: symNorm, interval: tf, bars: snap.klines });
+      setDepthState({ symbol: symNorm, depth: snap.depth });
+      setTradesState({ symbol: symNorm, trades: snap.recent_trades });
+      setSpecState({ symbol: symNorm, spec: snap.spec });
       setPanOffset(0);
       setHoverIdx(null);
+      setHoverY(null);
     } catch (err) {
       if (seq !== marketReqSeq.current) return;
-      setChartError(String(err));
+      setChartErrorState({ symbol: symNorm, interval: tf, message: String(err) });
     } finally {
       if (seq === marketReqSeq.current) {
         setLoadingChart(false);
@@ -228,34 +290,45 @@ export function FuturesWorkspaceView({
   };
 
   useEffect(() => {
-    setLiveTradeTick(null);
-    setSymbolSpec(defaultSymbolTradeSpec(activeSymbol));
-    void loadMarketData(activeSymbol, interval);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bridge, activeSymbol, interval]);
-
-  useEffect(() => {
     const seq = ++derivReqSeq.current;
-    if (activeSymbol === 'BTCUSDT' && btcDerivatives) {
-      setDerivatives(btcDerivatives);
-    }
+    setLiveTradeTick(null);
+    setDepthState(null);
+    setTradesState({ symbol: activeSymbolNorm, trades: [] });
+    setSpecState({ symbol: activeSymbolNorm, spec: defaultSymbolTradeSpec(activeSymbolNorm) });
+    setSymbolInputError(null);
+    setDerivativesState(
+      activeSymbolNorm === 'BTCUSDT' && btcDerivatives
+        ? { symbol: 'BTCUSDT', data: btcDerivatives }
+        : null,
+    );
     void bridge
-      .getDerivativesOverview(activeSymbol, '5m')
+      .getDerivativesOverview(activeSymbolNorm, '5m')
       .then((ov) => {
         if (seq !== derivReqSeq.current) return;
-        setDerivatives(ov);
-        if (activeSymbol === 'BTCUSDT') {
+        setDerivativesState({ symbol: activeSymbolNorm, data: ov });
+        if (activeSymbolNorm === 'BTCUSDT') {
           onBtcDerivativesLoaded(ov);
         }
       })
       .catch(() => {
         if (seq !== derivReqSeq.current) return;
-        if (activeSymbol !== 'BTCUSDT') {
-          setDerivatives(null);
+        if (activeSymbolNorm !== 'BTCUSDT') {
+          setDerivativesState(null);
         }
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bridge, activeSymbol]);
+  }, [bridge, activeSymbolNorm]);
+
+  useEffect(() => {
+    setMarketSnapState(null);
+    setKlineState({ symbol: activeSymbolNorm, interval, bars: [] });
+    setPanOffset(0);
+    setHoverIdx(null);
+    setHoverY(null);
+    setChartErrorState(null);
+    void loadMarketData(activeSymbolNorm, interval);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bridge, activeSymbolNorm, interval]);
 
   useEffect(() => {
     let mounted = true;
@@ -265,58 +338,81 @@ export function FuturesWorkspaceView({
 
     void bridge
       .onFuturesKlineUpdate((upd) => {
-        if (!mounted || upd.symbol !== activeSymbol || upd.interval !== interval) return;
-        setKlines((prev) => {
-          if (prev.length === 0) return [upd.bar];
-          const last = prev[prev.length - 1];
+        if (!mounted || upd.symbol.toUpperCase() !== activeSymbolNorm || upd.interval !== interval) {
+          return;
+        }
+        setKlineState((prev) => {
+          if (prev.symbol !== activeSymbolNorm || prev.interval !== interval || prev.bars.length === 0) {
+            return { symbol: activeSymbolNorm, interval, bars: [upd.bar] };
+          }
+          const last = prev.bars[prev.bars.length - 1];
           if (upd.bar.open_time_ms === last.open_time_ms) {
-            const copy = prev.slice();
+            const copy = prev.bars.slice();
             copy[copy.length - 1] = upd.bar;
-            return copy;
+            return { ...prev, bars: copy };
           }
           if (upd.bar.open_time_ms > last.open_time_ms) {
-            return [...prev, upd.bar].slice(-200);
+            return { ...prev, bars: [...prev.bars, upd.bar].slice(-200) };
           }
           return prev;
         });
       })
       .then((fn) => {
-        unlistenKline = fn;
+        if (!mounted) {
+          fn();
+        } else {
+          unlistenKline = fn;
+        }
       });
 
     void bridge
       .onFuturesDepthUpdate((ob) => {
-        if (!mounted || ob.symbol !== activeSymbol) return;
-        setDepth(ob);
+        if (!mounted || ob.symbol.toUpperCase() !== activeSymbolNorm) return;
+        setDepthState({ symbol: activeSymbolNorm, depth: ob });
       })
       .then((fn) => {
-        unlistenDepth = fn;
+        if (!mounted) {
+          fn();
+        } else {
+          unlistenDepth = fn;
+        }
       });
 
     void bridge
       .onFuturesTradeTick((tr) => {
-        if (!mounted || tr.symbol !== activeSymbol) return;
+        if (!mounted || tr.symbol.toUpperCase() !== activeSymbolNorm) return;
         setLiveTradeTick(tr);
-        setRecentTrades((prev) => {
-          if (prev.some((p) => p.id === tr.id && p.timestamp_ms === tr.timestamp_ms)) return prev;
-          return [tr, ...prev].slice(0, 30);
+        setTradesState((prev) => {
+          if (prev.symbol !== activeSymbolNorm) {
+            return { symbol: activeSymbolNorm, trades: [tr] };
+          }
+          if (prev.trades.some((p) => p.id === tr.id && p.timestamp_ms === tr.timestamp_ms)) {
+            return prev;
+          }
+          return { symbol: activeSymbolNorm, trades: [tr, ...prev.trades].slice(0, 30) };
         });
-        setKlines((prev) => {
-          if (prev.length === 0) return prev;
-          const last = prev[prev.length - 1];
+        setKlineState((prev) => {
+          if (prev.symbol !== activeSymbolNorm || prev.interval !== interval || prev.bars.length === 0) {
+            return prev;
+          }
+          const last = prev.bars[prev.bars.length - 1];
           if (tr.timestamp_ms < last.open_time_ms) return prev;
-          const copy = prev.slice();
+          const copy = prev.bars.slice();
           copy[copy.length - 1] = {
             ...last,
             close: tr.price,
             high: Math.max(last.high, tr.price),
             low: Math.min(last.low, tr.price),
           };
-          return copy;
+          return { ...prev, bars: copy };
         });
       })
       .then((fn) => {
-        unlistenTrade = fn;
+        if (!mounted) {
+          fn();
+        } else {
+          unlistenTrade = fn;
+        }
       });
 
     return () => {
@@ -325,12 +421,12 @@ export function FuturesWorkspaceView({
       unlistenDepth?.();
       unlistenTrade?.();
     };
-  }, [bridge, activeSymbol, interval]);
+  }, [bridge, activeSymbolNorm, interval]);
 
-  const activeTick = tickMap[activeSymbol];
+  const activeTick = tickMap[activeSymbolNorm];
   const latestBar = klines.length > 0 ? klines[klines.length - 1] : null;
   const activeTradeTick =
-    liveTradeTick && liveTradeTick.symbol === activeSymbol ? liveTradeTick : null;
+    liveTradeTick && liveTradeTick.symbol.toUpperCase() === activeSymbolNorm ? liveTradeTick : null;
   const refPrice =
     activeTradeTick && (!activeTick || activeTradeTick.timestamp_ms >= activeTick.event_time_ms)
       ? activeTradeTick.price
@@ -350,7 +446,7 @@ export function FuturesWorkspaceView({
       if (!snap) continue;
       const effLev = snap.leverage_summary.effective_leverage;
       for (const pos of snap.positions) {
-        if (pos.symbol.toUpperCase() === activeSymbol) {
+        if (pos.symbol.toUpperCase() === activeSymbolNorm) {
           out.push({
             portfolioId: w.portfolio_id,
             nickname: snap.nickname || w.nickname,
@@ -363,7 +459,7 @@ export function FuturesWorkspaceView({
       }
     }
     return out;
-  }, [watchedTraders, traderSnapshots, activeSymbol, benchmarkTraderId]);
+  }, [watchedTraders, traderSnapshots, activeSymbolNorm, benchmarkTraderId]);
 
   const allWatchedPositions = useMemo(
     () =>
@@ -455,7 +551,7 @@ export function FuturesWorkspaceView({
       ctx.fillStyle = isLight ? '#707A8A' : '#929AA5';
       ctx.font = '12px Arial';
       ctx.fillText(
-        loadingChart ? `正在加载 ${activeSymbol} ${interval} K 线数据...` : '暂无 K 线数据',
+        loadingChart ? `正在加载 ${activeSymbolNorm} ${interval} K 线数据...` : '暂无 K 线数据',
         20,
         height / 2,
       );
@@ -724,7 +820,7 @@ export function FuturesWorkspaceView({
     latestBar,
     symbolSpec.price_precision,
     loadingChart,
-    activeSymbol,
+    activeSymbolNorm,
     interval,
     hoverIdx,
     hoverY,
@@ -755,7 +851,7 @@ export function FuturesWorkspaceView({
     (benchmarkTraderId ? traderSnapshots[benchmarkTraderId] : undefined) ??
     benchTraderCandidates[0]?.snap;
   const activeBenchSymPos = activeBenchSnap?.positions.find(
-    (p) => p.symbol.toUpperCase() === activeSymbol,
+    (p) => p.symbol.toUpperCase() === activeSymbolNorm,
   );
   const benchmarkEffLev = activeBenchSnap?.leverage_summary.effective_leverage ?? 0;
   const capitalNum = Math.max(0, Number(capitalInput.replace(/,/g, '')) || 0);
@@ -795,6 +891,10 @@ export function FuturesWorkspaceView({
       : null;
 
   const targetComparePid = activeBenchSnap?.portfolio_id ?? watchedTraders[0]?.portfolio_id ?? null;
+  const comparisonReport =
+    comparisonState && targetComparePid && comparisonState.pid === targetComparePid
+      ? comparisonState.report
+      : null;
 
   const runPersonalComparison = async () => {
     if (!settings.personal_readonly_api_enabled) {
@@ -815,7 +915,7 @@ export function FuturesWorkspaceView({
         activeBenchSnap?.time_range ?? '30D',
       );
       if (seq !== compareReqSeq.current) return;
-      setComparisonReport(report);
+      setComparisonState({ pid: targetComparePid, report });
     } catch (err) {
       if (seq !== compareReqSeq.current) return;
       setCompareError(String(err));
@@ -866,11 +966,16 @@ export function FuturesWorkspaceView({
 
   const handleSymbolSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = customSymInput.trim().toUpperCase();
-    if (/^[A-Z0-9]{4,20}$/.test(cleaned)) {
-      onChangeSymbol(cleaned);
-      setCustomSymInput('');
+    const trimmed = customSymInput.trim();
+    if (!trimmed) return;
+    const valid = parseFuturesSymbolInput(trimmed);
+    if (!valid) {
+      setSymbolInputError(FUTURES_SYMBOL_FORMAT_ERROR);
+      return;
     }
+    setSymbolInputError(null);
+    onChangeSymbol(valid);
+    setCustomSymInput('');
   };
 
   return (
@@ -885,12 +990,13 @@ export function FuturesWorkspaceView({
                 className="ct-select"
                 style={{ height: 30, fontSize: 15, fontWeight: 700, padding: '0 8px' }}
                 value={
-                  QUICK_FUTURES_SYMBOLS.includes(activeSymbol as (typeof QUICK_FUTURES_SYMBOLS)[number])
-                    ? activeSymbol
+                  QUICK_FUTURES_SYMBOLS.includes(activeSymbolNorm as (typeof QUICK_FUTURES_SYMBOLS)[number])
+                    ? activeSymbolNorm
                     : '__CUSTOM__'
                 }
                 onChange={(e) => {
                   if (e.target.value !== '__CUSTOM__') {
+                    setSymbolInputError(null);
                     onChangeSymbol(e.target.value);
                   }
                 }}
@@ -901,8 +1007,8 @@ export function FuturesWorkspaceView({
                   </option>
                 ))}
                 {!QUICK_FUTURES_SYMBOLS.includes(
-                  activeSymbol as (typeof QUICK_FUTURES_SYMBOLS)[number],
-                ) && <option value="__CUSTOM__">{activeSymbol}</option>}
+                  activeSymbolNorm as (typeof QUICK_FUTURES_SYMBOLS)[number],
+                ) && <option value="__CUSTOM__">{activeSymbolNorm}</option>}
               </select>
               <span className="micro-badge">永续</span>
               <form onSubmit={handleSymbolSubmit} className="sym-header-search-form">
@@ -911,7 +1017,10 @@ export function FuturesWorkspaceView({
                   placeholder="搜合约 SUIUSDT"
                   className="sym-header-search-input"
                   value={customSymInput}
-                  onChange={(e) => setCustomSymInput(e.target.value)}
+                  onChange={(e) => {
+                    setCustomSymInput(e.target.value);
+                    if (symbolInputError) setSymbolInputError(null);
+                  }}
                 />
               </form>
             </div>
@@ -1094,7 +1203,7 @@ export function FuturesWorkspaceView({
               <button
                 type="button"
                 className="bn-tiny-btn"
-                onClick={() => void loadMarketData(activeSymbol, interval)}
+                onClick={() => void loadMarketData(activeSymbolNorm, interval)}
               >
                 {loadingChart ? '同步中...' : '刷新K线'}
               </button>
@@ -1110,6 +1219,30 @@ export function FuturesWorkspaceView({
               )}
             </div>
           </div>
+
+          {symbolInputError && (
+            <div
+              role="alert"
+              style={{
+                padding: '6px 12px',
+                background: 'var(--color-DepthSellBg)',
+                color: 'var(--color-Sell)',
+                fontSize: 11,
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+              }}
+            >
+              <span>{symbolInputError}</span>
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => setSymbolInputError(null)}
+              >
+                关闭
+              </button>
+            </div>
+          )}
 
           {chartError && (
             <div
@@ -1127,7 +1260,7 @@ export function FuturesWorkspaceView({
               <button
                 type="button"
                 className="bn-tiny-btn"
-                onClick={() => void loadMarketData(activeSymbol, interval)}
+                onClick={() => void loadMarketData(activeSymbolNorm, interval)}
               >
                 重试
               </button>
@@ -1294,7 +1427,7 @@ export function FuturesWorkspaceView({
                     ))
                   ) : (
                     <span style={{ color: 'var(--color-TertiaryText)' }}>
-                      已监控带单员当前暂无 {activeSymbol} 持仓
+                      已监控带单员当前暂无 {activeSymbolNorm} 持仓
                     </span>
                   )}
                 </div>
@@ -1706,7 +1839,7 @@ export function FuturesWorkspaceView({
                             <tr
                               key={`${row.symbol}-${row.side}`}
                               style={{ cursor: 'pointer' }}
-                              onClick={() => onChangeSymbol(row.symbol)}
+                              onClick={() => onChangeSymbol(row.symbol.toUpperCase())}
                             >
                               <td>
                                 <b>{row.symbol}</b>
@@ -1798,7 +1931,7 @@ export function FuturesWorkspaceView({
           >
             <span className="bn-pill-tab active">订单簿</span>
             <span className="num" style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
-              {activeSymbol}
+              {activeSymbolNorm}
             </span>
           </div>
           <div
@@ -1951,7 +2084,7 @@ export function FuturesWorkspaceView({
 
           {askRows.length === 0 && bidRows.length === 0 && (
             <div style={{ padding: '12px', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-              等待 {activeSymbol} 实时盘口深度...
+              等待 {activeSymbolNorm} 实时盘口深度...
             </div>
           )}
         </div>
@@ -2028,7 +2161,7 @@ export function FuturesWorkspaceView({
               {elfAnomalies.length === 0 && (
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span>
-                    <b>{activeSymbol}</b> 实时异动扫描
+                    <b>{activeSymbolNorm}</b> 实时异动扫描
                   </span>
                   <span
                     style={{
@@ -2082,7 +2215,7 @@ export function FuturesWorkspaceView({
               ))}
               {recentTrades.length === 0 && (
                 <div style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                  等待 {activeSymbol} 逐笔成交流...
+                  等待 {activeSymbolNorm} 逐笔成交流...
                 </div>
               )}
             </div>
@@ -2115,7 +2248,7 @@ export function FuturesWorkspaceView({
         </div>
 
         <div style={{ fontWeight: 700, fontSize: 13 }}>
-          {activeSymbol} 等比跟单仓位计算器
+          {activeSymbolNorm} 等比跟单仓位计算器
         </div>
 
         {benchTraderCandidates.length > 0 && (
