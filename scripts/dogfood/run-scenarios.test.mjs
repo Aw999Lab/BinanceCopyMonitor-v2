@@ -66,4 +66,30 @@ describe('dogfood scenario runner disconnect handling', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('ignores *.test.mjs files when scanning scenariosDir', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-scan-scenarios-'));
+    try {
+      const scenariosDir = path.join(tmpDir, 'scenarios');
+      fs.mkdirSync(scenariosDir, { recursive: true });
+
+      fs.writeFileSync(
+        path.join(scenariosDir, '01-real.mjs'),
+        "export const name = 'real-scenario';\nexport async function run() { return { ok: true }; }\n",
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(scenariosDir, '01-real.test.mjs'),
+        "throw new Error('test file must never be imported by scenario runner');\n",
+        'utf8',
+      );
+
+      const { listScenarioFiles } = await import('./run-scenarios.mjs');
+      const entries = listScenarioFiles(scenariosDir);
+
+      expect(entries.map((e) => e.file)).toEqual(['01-real.mjs']);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

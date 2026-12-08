@@ -24,6 +24,14 @@ export function isBrowserConnectionLost(err, browser) {
   return /Target page, context or browser has been closed|Browser has been closed/i.test(msg);
 }
 
+export function listScenarioFiles(scenariosDir) {
+  return fs
+    .readdirSync(scenariosDir)
+    .filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs'))
+    .sort()
+    .map((file) => ({ file, path: path.join(scenariosDir, file) }));
+}
+
 export async function executeScenarios({
   browser,
   page,
@@ -37,13 +45,7 @@ export async function executeScenarios({
   reportConsoleErrors = currentConsoleErrors,
   reportPageErrors = currentPageErrors,
 }) {
-  const scenarioEntries = scenarios
-    ? scenarios
-    : fs
-        .readdirSync(scenariosDir)
-        .filter((f) => f.endsWith('.mjs'))
-        .sort()
-        .map((file) => ({ file, path: path.join(scenariosDir, file) }));
+  const scenarioEntries = scenarios ?? listScenarioFiles(scenariosDir);
 
   const report = {
     runId,

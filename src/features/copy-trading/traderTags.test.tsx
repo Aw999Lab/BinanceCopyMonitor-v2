@@ -143,6 +143,7 @@ describe('Copy-Trading detail back label & localized trader tags (#103)', () => 
     // Back link uses natural Simplified Chinese and never shows literal "← 项目的列表"
     const backBtn = await screen.findByRole('button', { name: '← 返回带单列表' });
     expect(backBtn).toBeInTheDocument();
+    expect(backBtn).toHaveAttribute('data-testid', 'ct-back-to-list');
     expect(screen.queryByRole('button', { name: '← 项目的列表' })).not.toBeInTheDocument();
 
     // Detail tags are mapped consistently, deduplicated across EN/CN aliases & whitespace, and preserve Chinese tags

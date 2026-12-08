@@ -147,6 +147,7 @@ export function LeadTraderDetailView({
     <div className="ct-container">
       <button
         type="button"
+        data-testid="ct-back-to-list"
         onClick={onBack}
         style={{
           background: 'none',
