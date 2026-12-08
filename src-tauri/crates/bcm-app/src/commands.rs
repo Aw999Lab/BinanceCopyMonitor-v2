@@ -272,7 +272,9 @@ impl AppCoreState {
                     .map(RiskGuard::sanitize_config)
                     .unwrap_or_default();
                 let p = serde_json::from_str::<PaperPortfolio>(&port_raw)
-                    .unwrap_or_else(|_| PaperPortfolio::new(c.risk.initial_capital_usdt, now_ms));
+                    .ok()
+                    .filter(PaperPortfolio::is_sane)
+                    .unwrap_or_else(|| PaperPortfolio::new(c.risk.initial_capital_usdt, now_ms));
                 (c, p)
             }
             _ => {
@@ -1950,12 +1952,12 @@ impl AppCoreState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        {
+        let cap = {
             let mut cfg = self.strategy_config.write().await;
-            cfg.risk.initial_capital_usdt = initial_capital_usdt.max(10.0);
+            cfg.risk.initial_capital_usdt = initial_capital_usdt;
             *cfg = RiskGuard::sanitize_config(cfg.clone());
-        }
-        let cap = self.strategy_config.read().await.risk.initial_capital_usdt;
+            cfg.risk.initial_capital_usdt
+        };
         {
             let mut paper = self.paper_portfolio.write().await;
             *paper = PaperPortfolio::new(cap, now_ms);
@@ -2825,5 +2827,35 @@ mod tests {
             .expect("p4 force refresh");
         assert_eq!(p4.posts[0].id, "sq-2");
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_reset_paper_portfolio_clamps_extreme_and_nonfinite_capital() {
+        let state = AppCoreState::new_in_memory().expect("state");
+        let huge = state
+            .reset_paper_portfolio_sync(1e308)
+            .await
+            .expect("reset huge");
+        assert!(
+            (huge.config.risk.initial_capital_usdt - 10_000_000.0).abs() < 1e-6,
+            "1e308 must clamp to 10_000_000.0, got {}",
+            huge.config.risk.initial_capital_usdt
+        );
+
+        let nan_res = state
+            .reset_paper_portfolio_sync(f64::NAN)
+            .await
+            .expect("reset nan");
+        assert!(
+            (nan_res.config.risk.initial_capital_usdt - 1_000.0).abs() < 1e-6,
+            "NaN must fallback to 1_000.0, got {}",
+            nan_res.config.risk.initial_capital_usdt
+        );
+
+        let neg_res = state
+            .reset_paper_portfolio_sync(-500.0)
+            .await
+            .expect("reset neg");
+        assert!((neg_res.config.risk.initial_capital_usdt - 10.0).abs() < 1e-6);
     }
 }

@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
@@ -2303,4 +2303,103 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(await screen.findByRole('button', { name: '配置 Testnet API 与 AI 过滤' }));
     expect(screen.queryByText(/<empty>/)).not.toBeInTheDocument();
   }, 15000);
+
+  it('validates strategy risk and capital draft inputs on clear, 0, negative, and 1e308/1e309 without corrupting state', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: 'AI 策略' }));
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+
+    const riskInput = screen.getByLabelText(/单笔最大止损风险/) as HTMLInputElement;
+    const levInput = screen.getByLabelText(/最大杠杆上限/) as HTMLInputElement;
+    const ddInput = screen.getByLabelText(/日内回撤熔断线/) as HTMLInputElement;
+    const capInput = screen.getByLabelText('重置模拟盘本金') as HTMLInputElement;
+
+    // Clearing the risk input keeps an empty draft instead of snapping to "0"
+    await user.clear(riskInput);
+    expect(riskInput.value).toBe('');
+
+    // Entering 1e309 (Infinity) and blurring shows validation error and restores valid value
+    fireEvent.change(riskInput, { target: { value: '1e309' } });
+    fireEvent.blur(riskInput);
+    expect(await screen.findByText(/单笔最大止损风险.*(无效|超出|恢复)/)).toBeInTheDocument();
+    expect(riskInput.value).toBe('1');
+
+    // Entering 1e308 into max leverage and blurring clamps/syncs to upper bound 20
+    fireEvent.change(levInput, { target: { value: '1e308' } });
+    fireEvent.blur(levInput);
+    expect(levInput.value).toBe('20');
+
+    // Submitting 0 directly on drawdown without blur intercepts saveStrategyConfig and syncs valid value
+    fireEvent.change(ddInput, { target: { value: '0' } });
+    await user.click(screen.getByRole('button', { name: '仅保存配置 / 停止托管' }));
+    expect(bridge.saveStrategyConfig).not.toHaveBeenCalled();
+    expect(ddInput.value).toBe('3');
+
+    // Submitting -500 or 0 or 1e308 on resetCapitalInput intercepts resetPaperPortfolio and syncs input back
+    fireEvent.change(capInput, { target: { value: '-500' } });
+    await user.click(screen.getByRole('button', { name: '重置模拟盘 / 解除熔断' }));
+    expect(bridge.resetPaperPortfolio).not.toHaveBeenCalled();
+    expect(capInput.value).toBe('1000');
+
+    fireEvent.change(capInput, { target: { value: '1e308' } });
+    await user.click(screen.getByRole('button', { name: '重置模拟盘 / 解除熔断' }));
+    expect(bridge.resetPaperPortfolio).not.toHaveBeenCalled();
+    expect(capInput.value).toBe('1000');
+
+    // Touch/Android WebView simulation: pointerDown + blur(relatedTarget=null) + click must still intercept invalid input
+    const saveBtn = screen.getByRole('button', { name: '仅保存配置 / 停止托管' });
+    fireEvent.change(ddInput, { target: { value: '0' } });
+    fireEvent.pointerDown(saveBtn);
+    fireEvent.blur(ddInput, { relatedTarget: null });
+    fireEvent.click(saveBtn);
+    expect(bridge.saveStrategyConfig).not.toHaveBeenCalled();
+    expect(ddInput.value).toBe('3');
+
+    const resetBtn = screen.getByRole('button', { name: '重置模拟盘 / 解除熔断' });
+    fireEvent.change(capInput, { target: { value: '-500' } });
+    fireEvent.pointerDown(resetBtn);
+    fireEvent.blur(capInput, { relatedTarget: null });
+    fireEvent.click(resetBtn);
+    expect(bridge.resetPaperPortfolio).not.toHaveBeenCalled();
+    expect(capInput.value).toBe('1000');
+
+    // Valid reset capital succeeds and syncs input
+    fireEvent.change(capInput, { target: { value: '2500' } });
+    await user.click(resetBtn);
+    await waitFor(() => {
+      expect(bridge.resetPaperPortfolio).toHaveBeenCalledWith(2500);
+    });
+    expect(capInput.value).toBe('2500');
+  }, 15000);
+
+  it('uses narrow-viewport responsive containers, bn-table-scroll wrappers, and hides raw <empty> placeholders', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    const { container } = render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: 'AI 策略' }));
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+
+    expect(container.querySelector('.as-container')).toBeTruthy();
+    expect(container.querySelector('.as-portfolio-grid')).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
+    expect(await screen.findByText('高爆仓风险')).toBeInTheDocument();
+    expect(container.querySelector('.as-backtest-split')).toBeTruthy();
+
+    // Open Testnet & AI Filter drawer and ensure <empty> is not exposed
+    await user.click(screen.getByRole('button', { name: '配置 Testnet API 与 AI 过滤' }));
+    expect(screen.queryByText(/<empty>/)).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText('AI Key (未配置)')).toBeInTheDocument();
+
+    // LeadTraderDetailView bottom tables should wrap in .bn-table-scroll
+    await user.click(screen.getByRole('button', { name: '跟单交易' }));
+    const detailBtn = (await screen.findAllByRole('button', { name: /穿透详情/ }))[0];
+    await user.click(detailBtn);
+    expect(await screen.findByText(/带单员总览/)).toBeInTheDocument();
+    expect(container.querySelector('.bn-table-scroll table.bn-tbl')).toBeTruthy();
+  });
 });

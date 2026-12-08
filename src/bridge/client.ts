@@ -572,15 +572,28 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<StrategyDashboardState>('save_strategy_config', { config });
     }
+    const clampNum = (v: number, min: number, max: number, fallback: number) =>
+      Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+    const safeConfig: StrategyConfig = {
+      ...config,
+      risk: {
+        ...config.risk,
+        risk_per_trade_pct: clampNum(config.risk.risk_per_trade_pct, 0.25, 5, 1),
+        max_leverage: Math.round(clampNum(config.risk.max_leverage, 1, 20, 5)),
+        daily_max_drawdown_pct: clampNum(config.risk.daily_max_drawdown_pct, 1, 25, 3),
+        max_open_positions: Math.round(clampNum(config.risk.max_open_positions, 1, 5, 2)),
+        initial_capital_usdt: clampNum(config.risk.initial_capital_usdt, 10, 10_000_000, 1000),
+      },
+    };
     localStrategyState = {
       ...localStrategyState,
-      config,
+      config: safeConfig,
       logs: [
         {
           timestamp_ms: Date.now(),
           level: 'INFO',
           symbol: 'SYSTEM',
-          message: `[浏览器预览] 已更新策略配置 (${config.preset})`,
+          message: `[浏览器预览] 已更新策略配置 (${safeConfig.preset})`,
         },
         ...localStrategyState.logs,
       ],
@@ -623,17 +636,24 @@ export const defaultBridge: BcmBridge = {
   },
 
   async resetPaperPortfolio(initialCapitalUsdt: number) {
+    const safeCap = Number.isFinite(initialCapitalUsdt)
+      ? Math.min(10_000_000, Math.max(10, initialCapitalUsdt))
+      : 1000;
     if (isTauriRuntime()) {
-      return invoke<StrategyDashboardState>('reset_paper_portfolio', { initialCapitalUsdt });
+      return invoke<StrategyDashboardState>('reset_paper_portfolio', { initialCapitalUsdt: safeCap });
     }
     localStrategyState = {
       ...localStrategyState,
+      config: {
+        ...localStrategyState.config,
+        risk: { ...localStrategyState.config.risk, initial_capital_usdt: safeCap },
+      },
       portfolio: {
         ...localStrategyState.portfolio,
-        initial_capital_usdt: initialCapitalUsdt,
-        available_margin_usdt: initialCapitalUsdt,
-        equity_usdt: initialCapitalUsdt,
-        daily_anchor_equity_usdt: initialCapitalUsdt,
+        initial_capital_usdt: safeCap,
+        available_margin_usdt: safeCap,
+        equity_usdt: safeCap,
+        daily_anchor_equity_usdt: safeCap,
         circuit_breaker_reason: null,
         kill_switch_triggered: false,
         open_positions: [],
