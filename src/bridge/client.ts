@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { formatChannelLabelZh } from './formatZh';
 import type {
   AlertEvent,
   AnomalyRuleConfig,
@@ -136,7 +137,7 @@ export const defaultBridge: BcmBridge = {
     }
     return {
       ok: true,
-      message: `[浏览器预览模式] 已模拟触发 ${kind}`,
+      message: `[浏览器预览模式] 已模拟触发 ${formatChannelLabelZh(kind)}`,
     };
   },
 

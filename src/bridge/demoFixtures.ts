@@ -689,7 +689,7 @@ export const DEMO_ALERT_RECORDS: StoredAlertRecord[] = [
       symbol: 'BTCUSDT',
       timestamp_ms: BASE_NOW - 1_190_000,
     },
-    delivered_channels: ['Popup', 'TTS', 'FeishuWebhook', 'VoicePhonePushPlus'],
+    delivered_channels: ['本机置顶弹窗', '语音播报', '飞书卡片', 'PushPlus 语音电话'],
   },
   {
     event: {
@@ -702,7 +702,7 @@ export const DEMO_ALERT_RECORDS: StoredAlertRecord[] = [
       symbol: 'BTCUSDT',
       timestamp_ms: BASE_NOW - 28_000,
     },
-    delivered_channels: ['Popup', 'FeishuWebhook'],
+    delivered_channels: ['本机置顶弹窗', '飞书卡片'],
   },
 ];
 

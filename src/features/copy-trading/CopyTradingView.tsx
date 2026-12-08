@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   BcmBridge,
   LobbyPage,
@@ -184,7 +185,7 @@ export const CopyTradingView = memo(function CopyTradingView({
           dataType,
           searchQuery: debouncedNickname,
         });
-        setLobbyError(String(err));
+        setLobbyError(formatUserErrorZh(err));
       } finally {
         if (reqSeq === lobbyReqSeqRef.current) {
           setLoadingLobby(false);
@@ -233,7 +234,7 @@ export const CopyTradingView = memo(function CopyTradingView({
       if (cached && cached.time_range && cached.time_range !== range) {
         setDetailRange(cached.time_range);
       }
-      setDetailError(String(err));
+      setDetailError(formatUserErrorZh(err));
     } finally {
       if (seq === detailReqSeqRef.current) {
         setLoadingDetail(false);

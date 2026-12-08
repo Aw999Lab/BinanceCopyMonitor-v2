@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { formatDeliveredChannelsZh, formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   AppSettings,
   BcmBridge,
@@ -535,7 +536,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     } catch (err) {
       if (seq !== marketReqSeq.current) return;
       if (!cached) {
-        setChartErrorState({ symbol: symNorm, interval: tf, message: String(err) });
+        setChartErrorState({ symbol: symNorm, interval: tf, message: formatUserErrorZh(err) });
       }
     } finally {
       if (seq === marketReqSeq.current) {
@@ -1374,7 +1375,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       setComparisonState({ pid: targetComparePid, report });
     } catch (err) {
       if (seq !== compareReqSeq.current) return;
-      setCompareError(String(err));
+      setCompareError(formatUserErrorZh(err));
     } finally {
       if (seq === compareReqSeq.current) {
         setComparingPersonal(false);
@@ -2042,7 +2043,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                           {item.event.title}
                         </td>
                         <td>{item.event.summary}</td>
-                        <td>{item.delivered_channels.join(', ') || '本机置顶弹窗'}</td>
+                        <td>{formatDeliveredChannelsZh(item.delivered_channels, settings.popup_enabled)}</td>
                       </tr>
                     ))}
                   </tbody>

@@ -1,5 +1,6 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { defaultBridge } from './bridge/client';
+import { formatUserErrorZh } from './bridge/formatZh';
 import type {
   AlertEvent,
   AnomalyRuleConfig,
@@ -319,7 +320,10 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
-  const [activeToast, setActiveToast] = useState<AlertEvent | null>(null);
+  const [activeToast, setActiveToast] = useState<{
+    event: AlertEvent;
+    explicitDemo: boolean;
+  } | null>(null);
   const [alertHistory, setAlertHistory] = useState<StoredAlertRecord[]>([]);
   const [endpoints, setEndpoints] = useState<EndpointHealth[]>([]);
   const [watchedTraders, setWatchedTraders] = useState<WatchedTraderRecord[]>([]);
@@ -489,8 +493,11 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     void bridge
       .onAlertEvent((ev) => {
         if (!mounted) return;
-        if (settingsRef.current.popup_enabled && !runtimeProfileRef.current.has_alert_overlay) {
-          setActiveToast(ev);
+        const isExplicitDemo = ev.category === 'SystemTest';
+        const overlayHandlesIt =
+          settingsRef.current.popup_enabled && runtimeProfileRef.current.has_alert_overlay;
+        if (!overlayHandlesIt && (settingsRef.current.popup_enabled || isExplicitDemo)) {
+          setActiveToast({ event: ev, explicitDemo: isExplicitDemo });
         }
         if (settingsRef.current.tts_enabled) {
           speakAlertIfAvailable(ev);
@@ -507,11 +514,15 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     void bridge
       .onAlertToastSilentUpdate((ev) => {
         if (!mounted) return;
-        setActiveToast((prev) =>
-          prev && settingsRef.current.popup_enabled && !runtimeProfileRef.current.has_alert_overlay
-            ? ev
-            : null,
-        );
+        setActiveToast((prev) => {
+          const overlayHandlesIt =
+            settingsRef.current.popup_enabled && runtimeProfileRef.current.has_alert_overlay;
+          if (!prev || overlayHandlesIt) return null;
+          if (!settingsRef.current.popup_enabled) {
+            return prev.explicitDemo ? prev : null;
+          }
+          return { event: ev, explicitDemo: prev.explicitDemo };
+        });
         void bridge.listAlerts(10).then((rows) => {
           if (mounted) setAlertHistory(rows);
         });
@@ -634,7 +645,8 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   }, [bridge, tickerStore]);
 
   useEffect(() => {
-    if (!settings.popup_enabled || runtimeProfile.has_alert_overlay) {
+    const overlayHandlesIt = settings.popup_enabled && runtimeProfile.has_alert_overlay;
+    if (overlayHandlesIt || (!settings.popup_enabled && !activeToast?.explicitDemo)) {
       if (activeToast) setActiveToast(null);
       return;
     }
@@ -697,9 +709,33 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   };
 
   const handleTriggerDemo = async () => {
-    await bridge.triggerDemoAlert();
-    const rows = await bridge.listAlerts(10);
-    setAlertHistory(rows);
+    try {
+      await bridge.triggerDemoAlert();
+      const rows = await bridge.listAlerts(10);
+      setAlertHistory(rows);
+      const overlayHandlesIt =
+        settingsRef.current.popup_enabled && runtimeProfileRef.current.has_alert_overlay;
+      if (!overlayHandlesIt) {
+        const demoRow = rows.find((r) => r.event.category === 'SystemTest');
+        const demoEvent: AlertEvent = demoRow?.event ?? {
+          id: `demo-${Date.now()}`,
+          category: 'SystemTest',
+          severity: 'CriticalPhone',
+          cooldown_key: 'DEMO:BTCUSDT',
+          title: 'BTCUSDT 重点信号置顶与语音联动演示',
+          summary: '带单员建仓 / 短线精灵急跌触发时将置顶弹出并按配置拨打国内直呼语音电话。',
+          symbol: 'BTCUSDT',
+          timestamp_ms: Date.now(),
+        };
+        setActiveToast((prev) =>
+          prev?.explicitDemo && prev.event.id === demoEvent.id
+            ? prev
+            : { event: demoEvent, explicitDemo: true },
+        );
+      }
+    } catch {
+      // Keep top-bar demo trigger resilient even if local storage or IPC fails transiently.
+    }
   };
 
   const openDrawer = useCallback((tab: DrawerTabKind = 'notify') => {
@@ -723,7 +759,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       const info = await bridge.checkAppUpdate();
       setUpdateInfo(info);
     } catch (err) {
-      setUpdateError(String(err));
+      setUpdateError(formatUserErrorZh(err));
     } finally {
       setCheckingUpdate(false);
     }
@@ -736,7 +772,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     try {
       await bridge.installAppUpdate();
     } catch (err) {
-      setUpdateError(String(err));
+      setUpdateError(formatUserErrorZh(err));
       setInstallingUpdate(false);
     }
   }, [bridge]);
@@ -1108,11 +1144,29 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         </nav>
       )}
 
-      {activeToast && settings.popup_enabled && !runtimeProfile.has_alert_overlay && (
-        <Suspense fallback={null}>
-          <SignalToast event={activeToast} onDismiss={handleDismissToast} />
-        </Suspense>
-      )}
+      {activeToast &&
+        !(settings.popup_enabled && runtimeProfile.has_alert_overlay) &&
+        (settings.popup_enabled || activeToast.explicitDemo) && (
+          <Suspense fallback={null}>
+            <SignalToast
+              event={activeToast.event}
+              onDismiss={handleDismissToast}
+              hint={
+                !settings.popup_enabled
+                  ? '后台自动弹窗当前默认关闭，如需实盘自动弹窗可在右上角设置中开启'
+                  : undefined
+              }
+              onOpenSettings={
+                !settings.popup_enabled
+                  ? () => {
+                      setActiveToast(null);
+                      openDrawer('notify');
+                    }
+                  : undefined
+              }
+            />
+          </Suspense>
+        )}
 
       {drawerMounted && (
         <Suspense fallback={null}>

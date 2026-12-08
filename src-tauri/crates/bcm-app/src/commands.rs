@@ -1582,7 +1582,7 @@ impl AppCoreState {
 
     pub fn save_secret_sync(&self, key: &str, value: &str) -> Result<(), String> {
         if !ALLOWED_SECRET_KEYS.contains(&key) {
-            return Err(format!("unsupported secret key: {key}"));
+            return Err(format!("不支持的密钥配置项：{key}"));
         }
         let trimmed = value.trim();
         if trimmed.is_empty() {
@@ -1738,7 +1738,7 @@ impl AppCoreState {
         let delivered_names: Vec<String> = outcome
             .delivered
             .iter()
-            .map(|c| format!("{c:?}"))
+            .map(|c| c.label_zh().to_string())
             .collect();
         self.storage
             .append_alert(event, &delivered_names)
@@ -1775,14 +1775,15 @@ impl AppCoreState {
             });
         }
         let secrets = self.load_channel_secrets_sync()?;
+        let label = kind.label_zh();
         match self.notify_bus.send_test(kind, &secrets).await {
             Ok(()) => Ok(TestChannelResult {
                 ok: true,
-                message: format!("{kind:?} 测试消息/语音电话拨号请求已成功送达"),
+                message: format!("{label} 测试消息/语音电话拨号请求已成功送达"),
             }),
             Err(err) => Ok(TestChannelResult {
                 ok: false,
-                message: format!("{kind:?} 测试未通过：{err}"),
+                message: format!("{label} 测试未通过：{err}"),
             }),
         }
     }
@@ -2437,6 +2438,27 @@ pub async fn compare_personal_with_trader(
 }
 
 #[cfg(desktop)]
+fn format_updater_error_zh(action: &str, err: &tauri_plugin_updater::Error) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        format!("{action}：连接更新服务器超时，可在「免梯网络」配置代理后重试")
+    } else if lower.contains("error sending request")
+        || lower.contains("connect")
+        || lower.contains("dns")
+        || lower.contains("network")
+    {
+        format!("{action}：无法连接到 GitHub 更新服务器，可在「免梯网络」配置代理或前往 Releases 页面下载")
+    } else if lower.contains("signature") || lower.contains("verify") {
+        format!("{action}：更新包签名校验未通过，为保障安全已中止安装，请稍后重试")
+    } else if lower.contains("release json") || lower.contains("deserialize") {
+        format!("{action}：未能获取到有效的版本更新清单，请稍后重试")
+    } else {
+        format!("{action}：{raw}")
+    }
+}
+
+#[cfg(desktop)]
 fn build_desktop_updater(
     app: &AppHandle,
     state: &AppCoreState,
@@ -2458,7 +2480,7 @@ fn build_desktop_updater(
     }
     builder
         .build()
-        .map_err(|e| format!("初始化在线更新器失败: {e}"))
+        .map_err(|e| format_updater_error_zh("初始化在线更新器失败", &e))
 }
 
 #[tauri::command]
@@ -2487,7 +2509,7 @@ pub async fn check_app_update(
         let update = updater
             .check()
             .await
-            .map_err(|e| format!("检查版本更新失败: {e}"))?;
+            .map_err(|e| format_updater_error_zh("检查版本更新失败", &e))?;
         if let Some(u) = update {
             let release_url = format!(
                 "https://github.com/Aw999Lab/bcm-terminal/releases/tag/v{}",
@@ -2533,7 +2555,7 @@ pub async fn install_app_update(
         let Some(update) = updater
             .check()
             .await
-            .map_err(|e| format!("检查版本更新失败: {e}"))?
+            .map_err(|e| format_updater_error_zh("检查版本更新失败", &e))?
         else {
             return Ok(false);
         };
@@ -2570,7 +2592,7 @@ pub async fn install_app_update(
                 },
             )
             .await
-            .map_err(|e| format!("下载并安装更新失败: {e}"))?;
+            .map_err(|e| format_updater_error_zh("下载并安装更新失败", &e))?;
 
         #[cfg(not(target_os = "windows"))]
         {
@@ -2952,7 +2974,7 @@ mod tests {
             .apply_and_save_settings(bad_settings.clone())
             .await
             .expect_err("invalid custom proxy must be rejected before persisting");
-        assert!(err.contains("proxy"));
+        assert!(err.contains("自定义代理地址"), "got: {err}");
 
         // Even if bad proxy settings were written to disk earlier, reopening MUST keep disk DB!
         state
@@ -3028,7 +3050,7 @@ mod tests {
             })
             .await
             .expect_err("non-proxy save must still validate custom proxy URL");
-        assert!(err.contains("proxy"));
+        assert!(err.contains("自定义代理地址"), "got: {err}");
     }
 
     #[test]
@@ -4263,5 +4285,56 @@ mod tests {
             state.square_feed_inflight.lock().await.len() <= 1,
             "completed square_feed_inflight entries must be pruned"
         );
+    }
+
+    #[tokio::test]
+    async fn test_channel_test_and_alert_logs_use_localized_zh_names() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let state = AppCoreState::new_in_memory().expect("in-memory state");
+        let res = state
+            .run_test_channel(ChannelKind::FeishuWebhook)
+            .await
+            .expect("test channel result");
+        assert!(!res.ok);
+        assert!(
+            res.message.contains("飞书卡片") && !res.message.contains("FeishuWebhook"),
+            "run_test_channel must display Chinese channel name, got: {}",
+            res.message
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"code":0,"msg":"success"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        state
+            .save_secret_sync("feishu_webhook", &format!("http://{addr}/hook"))
+            .expect("save feishu");
+        let mut settings = state.get_settings_sync().expect("settings");
+        settings.feishu_enabled = true;
+        state.save_settings_sync(settings).expect("save settings");
+
+        let (_ev, outcome) = state
+            .dispatch_and_record_demo_alert()
+            .await
+            .expect("dispatch demo");
+        assert_eq!(outcome.delivered, vec![ChannelKind::FeishuWebhook]);
+        let logs = state.list_alerts_sync(10).expect("list alerts");
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].delivered_channels, vec!["飞书卡片".to_string()]);
     }
 }

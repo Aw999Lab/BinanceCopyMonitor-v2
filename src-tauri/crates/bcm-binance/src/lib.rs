@@ -59,21 +59,21 @@ pub(crate) fn parse_avatar_url(val: Option<&serde_json::Value>) -> Option<String
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum BinanceNetError {
-    #[error("rate limited: {0}")]
+    #[error("币安接口请求过于频繁（{0}），系统将自动退避重试")]
     RateLimited(String),
-    #[error("ip banned: {0}")]
+    #[error("当前出口 IP 触发币安冷却封禁（{0}），请等待冷却结束或切换代理节点")]
     IpBanned(String),
-    #[error("region or firewall blocked: HTTP {0}")]
+    #[error("当前节点受地区或防火墙限制（HTTP {0}），系统将自动切换备用域名，或可在「免梯网络」开启系统/自定义代理")]
     RegionBlocked(u16),
-    #[error("binance business busy: {0}")]
+    #[error("币安服务繁忙（{0}），系统将自动重试")]
     BusinessBusy(String),
-    #[error("all endpoints failed: {0}")]
+    #[error("全部币安节点均不可用，请在「免梯网络」开启系统/自定义代理或稍后重试（详情：{0}）")]
     AllEndpointsFailed(String),
-    #[error("network transport error: {0}")]
+    #[error("网络传输异常：{0}")]
     Transport(String),
-    #[error("invalid response payload: {0}")]
+    #[error("接口返回数据异常：{0}")]
     InvalidPayload(String),
-    #[error("binance api auth or permission error: {0}")]
+    #[error("币安 API 鉴权或权限失败（{0}），请核对只读 API Key/Secret 及合约读取权限或 IP 白名单")]
     AuthOrPermission(String),
 }
 
@@ -85,7 +85,10 @@ impl BinanceNetError {
             Self::IpBanned(_) => true,
             Self::AllEndpointsFailed(msg) => {
                 let lower = msg.to_ascii_lowercase();
-                lower.contains("418") || lower.contains("ip banned")
+                lower.contains("418")
+                    || lower.contains("ip banned")
+                    || msg.contains("冷却封禁")
+                    || msg.contains("临时冷却")
             }
             _ => false,
         }
@@ -100,6 +103,8 @@ impl BinanceNetError {
                 let lower = msg.to_ascii_lowercase();
                 lower.contains("429")
                     || lower.contains("rate limited")
+                    || msg.contains("请求过于频繁")
+                    || msg.contains("服务繁忙")
                     || lower.contains("90801003")
                     || lower.contains("11012005")
             }
@@ -1040,7 +1045,7 @@ mod tests {
             "Must not stack 750ms direct retry delay on top of 600ms rate-limit gate (elapsed={elapsed:?})"
         );
         assert!(
-            msg.contains("90801003") && msg.contains("network transport error"),
+            msg.contains("90801003") && msg.contains("网络传输异常"),
             "AllEndpointsFailed must preserve both direct and proxy error context: {msg}"
         );
     }
@@ -1110,5 +1115,24 @@ mod tests {
             elapsed < Duration::from_millis(1500),
             "Stalled direct request must abort immediately instead of waiting full 10s timeout (elapsed={elapsed:?})"
         );
+    }
+
+    #[test]
+    fn test_binance_errors_are_actionable_zh_and_preserve_rate_limit_detection() {
+        let region = BinanceNetError::RegionBlocked(451).to_string();
+        assert!(region.contains("受地区或防火墙限制") && region.contains("451") && region.contains("代理"), "got: {region}");
+
+        let auth = BinanceNetError::AuthOrPermission("code -2015".into()).to_string();
+        assert!(auth.contains("只读 API Key/Secret") && auth.contains("IP 白名单"), "got: {auth}");
+
+        let proxy_err = validate_proxy_mode(&ProxyMode::CustomProxy {
+            url: "127.0.0.1:7890".into(),
+        })
+        .expect_err("missing scheme must fail")
+        .to_string();
+        assert!(proxy_err.contains("自定义代理地址") && proxy_err.contains("socks5://"), "got: {proxy_err}");
+
+        assert!(BinanceNetError::AllEndpointsFailed("HTTP 429 限流".into()).is_rate_limited());
+        assert!(BinanceNetError::AllEndpointsFailed("HTTP 418 冷却封禁".into()).is_ip_banned());
     }
 }

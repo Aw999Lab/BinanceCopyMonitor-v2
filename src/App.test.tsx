@@ -2389,7 +2389,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(screen.getByRole('button', { name: '合约' }));
     vi.mocked(bridge.querySquareFeed).mockRejectedValueOnce(new Error('All endpoints failed'));
     await user.click(screen.getByRole('button', { name: '广场' }));
-    expect(await screen.findByText(/拉取广场动态失败：.*All endpoints failed/)).toBeInTheDocument();
+    expect(await screen.findByText(/拉取广场动态失败：.*全部币安节点均不可用/)).toBeInTheDocument();
     expect(screen.getByText(/最新广场快讯 \$ETH/)).toBeInTheDocument();
 
     // Switching to News when News rejects must NOT leak stale Discover posts into News
@@ -2488,7 +2488,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await act(async () => {
       rejectLobby(new Error('All endpoints failed'));
     });
-    expect(await screen.findByText(/大厅加载异常：.*All endpoints failed/)).toBeInTheDocument();
+    expect(await screen.findByText(/大厅加载异常：.*全部币安节点均不可用/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '重新加载' }));
     await waitFor(() => {
       expect(bridge.queryCopyLobby).toHaveBeenLastCalledWith(
@@ -3716,5 +3716,115 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     await user.click(screen.getByRole('button', { name: '免梯网络' }));
     expect(screen.getByText('币安免梯子智能多域名连接策略')).toBeInTheDocument();
+  });
+
+  it('shows in-app demo SignalToast with guidance when popup_enabled is false, localizes channel names, and translates raw English errors (#145)', async () => {
+    const user = userEvent.setup();
+    let silentToastCb: Parameters<BcmBridge['onAlertToastSilentUpdate']>[0] | undefined;
+    const demoAlertRecord = {
+      event: {
+        id: 'demo-145',
+        category: 'SystemTest' as const,
+        severity: 'CriticalPhone' as const,
+        cooldown_key: 'DEMO:BTCUSDT',
+        title: 'BTCUSDT 重点信号置顶与语音联动演示',
+        summary: '带单员建仓 / 短线精灵急跌触发时将置顶弹出并按配置拨打国内直呼语音电话。',
+        symbol: 'BTCUSDT',
+        timestamp_ms: 1796426900000,
+      },
+      delivered_channels: [] as string[],
+    };
+    const bridge = createMockBridge({
+      onAlertToastSilentUpdate: vi.fn().mockImplementation(async (cb) => {
+        silentToastCb = cb;
+        return () => {};
+      }),
+      listAlerts: vi
+        .fn()
+        .mockResolvedValueOnce([
+          {
+            event: {
+              id: 'hist-enum-145',
+              category: 'TraderAction',
+              severity: 'CriticalPhone',
+              cooldown_key: 'trader:145',
+              title: '[鎏渊] BTCUSDT 历史多单信号',
+              summary: '历史记录中含英文枚举通道名',
+              symbol: 'BTCUSDT',
+              timestamp_ms: 1796426800000,
+            },
+            delivered_channels: ['FeishuWebhook', 'VoicePhonePushPlus'],
+          },
+        ])
+        .mockResolvedValue([
+          demoAlertRecord,
+          {
+            event: {
+              id: 'hist-enum-145',
+              category: 'TraderAction',
+              severity: 'CriticalPhone',
+              cooldown_key: 'trader:145',
+              title: '[鎏渊] BTCUSDT 历史多单信号',
+              summary: '历史记录中含英文枚举通道名',
+              symbol: 'BTCUSDT',
+              timestamp_ms: 1796426800000,
+            },
+            delivered_channels: ['FeishuWebhook', 'VoicePhonePushPlus'],
+          },
+        ]),
+      probeEndpoints: vi.fn().mockResolvedValue([
+        {
+          base_url: 'https://fapi.binance.com',
+          latency_ms: null,
+          healthy: false,
+          via_proxy: false,
+          last_error: 'region or firewall blocked: HTTP 451',
+        },
+      ]),
+    });
+
+    render(<App bridge={bridge} />);
+
+    // Existing alert log should localize legacy English channel enum names
+    expect(await screen.findByText('飞书卡片、PushPlus 语音电话')).toBeInTheDocument();
+    expect(screen.queryByText(/FeishuWebhook/)).not.toBeInTheDocument();
+
+    // Clicking "模拟信号弹窗" while popup_enabled is false must show in-app demo toast + hint
+    await user.click(screen.getByRole('button', { name: '模拟信号弹窗' }));
+    const toast = await screen.findByRole('alert');
+    expect(toast).toHaveTextContent('BTCUSDT 重点信号置顶与语音联动演示');
+    expect(toast).toHaveTextContent('后台自动弹窗当前默认关闭，如需实盘自动弹窗可在右上角设置中开启');
+
+    // Background silent updates must not overwrite an active explicit demo toast while popup_enabled is false
+    await act(async () => {
+      silentToastCb?.({
+        id: 'silent-bg-145',
+        category: 'TraderAction',
+        severity: 'Important',
+        cooldown_key: 'bg:145',
+        title: '后台静默聚合事件不应覆盖演示卡',
+        summary: '不应替换主动触发的演示卡片',
+        symbol: 'ETHUSDT',
+        timestamp_ms: 1796426901000,
+      });
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent('BTCUSDT 重点信号置顶与语音联动演示');
+    expect(screen.queryByText('后台静默聚合事件不应覆盖演示卡')).not.toBeInTheDocument();
+
+    // Demo row with empty delivered_channels must say "仅本地记录（弹窗已关闭）" instead of "本机置顶弹窗"
+    expect(await screen.findByText('仅本地记录（弹窗已关闭）')).toBeInTheDocument();
+    expect(screen.queryByText('本机置顶弹窗')).not.toBeInTheDocument();
+
+    // Network diagnostics must render actionable Chinese guidance instead of raw "region or firewall blocked: HTTP 451"
+    await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
+    await user.click(await screen.findByRole('button', { name: '网络测速诊断' }));
+    expect(await screen.findByText(/当前节点受地区或防火墙限制（HTTP 451）/)).toBeInTheDocument();
+    expect(screen.queryByText(/region or firewall blocked/)).not.toBeInTheDocument();
+
+    // Toggling popup_enabled on switches empty delivered_channels fallback to "本机置顶弹窗"
+    await user.click(screen.getByRole('button', { name: '通知与电话' }));
+    await user.click(await screen.findByLabelText(/开启桌面信号弹窗/));
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+    expect(await screen.findByText('本机置顶弹窗')).toBeInTheDocument();
   }, 15000);
 });

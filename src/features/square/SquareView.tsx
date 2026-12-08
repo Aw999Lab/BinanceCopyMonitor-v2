@@ -1,4 +1,5 @@
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   BcmBridge,
   SquareComment,
@@ -184,7 +185,7 @@ export const SquareView = memo(function SquareView({
         });
       } catch (err) {
         if (reqId !== feedSeqRef.current) return;
-        setFeedError(String(err));
+        setFeedError(formatUserErrorZh(err));
       } finally {
         if (reqId === feedSeqRef.current) {
           setLoadingFeed(false);
@@ -237,7 +238,7 @@ export const SquareView = memo(function SquareView({
         });
       } catch (err) {
         if (reqId !== commentSeqRef.current) return;
-        setCommentsError(String(err));
+        setCommentsError(formatUserErrorZh(err));
       } finally {
         if (reqId === commentSeqRef.current) {
           setLoadingComments(false);
