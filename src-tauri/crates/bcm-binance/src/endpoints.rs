@@ -3,6 +3,9 @@ use bcm_core::{EndpointHealth, ProxyMode};
 use futures_util::future::join_all;
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::RwLock as StdRwLock;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
@@ -23,6 +26,7 @@ enum ClientPassFailure {
         errors: Vec<String>,
         any_non_transport: bool,
         any_throttle: bool,
+        retry_after_hint: Option<Duration>,
     },
 }
 
@@ -45,19 +49,164 @@ const PROBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_IP_BAN_COOLDOWN_SECS: u64 = 60;
 const MIN_IP_BAN_COOLDOWN_SECS: u64 = 5;
 const MAX_IP_BAN_COOLDOWN_SECS: u64 = 300;
+const MIN_429_RETRY_AFTER_SECS: u64 = 1;
+const MAX_429_GATE_SECS: u64 = 60;
+const MAX_429_INLINE_RETRY_SECS: u64 = 10;
 
-#[derive(Debug)]
-pub struct EndpointPool {
+#[derive(Clone)]
+pub(crate) enum SystemProxyDetector {
+    Os,
+    #[cfg(test)]
+    StaticFallback(String),
+    #[cfg(test)]
+    Mock(Arc<dyn Fn() -> Option<String> + Send + Sync>),
+}
+
+impl std::fmt::Debug for SystemProxyDetector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Os => f.write_str("Os"),
+            #[cfg(test)]
+            Self::StaticFallback(u) => f.debug_tuple("StaticFallback").field(u).finish(),
+            #[cfg(test)]
+            Self::Mock(_) => f.write_str("Mock(<fn>)"),
+        }
+    }
+}
+
+impl SystemProxyDetector {
+    pub(crate) fn current_signature(&self) -> Option<String> {
+        match self {
+            Self::Os => current_system_proxy_signature(),
+            #[cfg(test)]
+            Self::StaticFallback(u) => Some(u.clone()),
+            #[cfg(test)]
+            Self::Mock(func) => func(),
+        }
+    }
+
+    pub(crate) fn uses_explicit_proxy_url(&self) -> bool {
+        match self {
+            Self::Os => false,
+            #[cfg(test)]
+            Self::StaticFallback(_) | Self::Mock(_) => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PoolClients {
+    proxy_mode: ProxyMode,
+    system_proxy_sig: Option<String>,
     primary_client: reqwest::Client,
     primary_uses_proxy: bool,
     fallback_proxy_client: Option<reqwest::Client>,
+}
+
+#[derive(Debug)]
+pub struct EndpointPool {
+    clients: StdRwLock<PoolClients>,
+    system_proxy_detector: SystemProxyDetector,
     prefer_proxy_tx: tokio::sync::watch::Sender<bool>,
     request_timeout: Duration,
     #[cfg(test)]
     skip_loopback_fallback: bool,
     state: RwLock<Vec<EndpointHealth>>,
-    cooldowns: RwLock<HashMap<(String, bool), Instant>>,
-    rate_limit_until: RwLock<Option<Instant>>,
+    cooldowns: StdRwLock<HashMap<(String, bool), Instant>>,
+    // Separate direct (`false`) and proxy (`true`) rate-limit gates so direct 429 never stalls proxy fallback.
+    rate_limit_until: StdRwLock<(Option<Instant>, Option<Instant>)>,
+}
+
+#[cfg(windows)]
+pub(crate) fn read_windows_registry_proxy_server() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    };
+
+    fn wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let enable_name = wide_null("ProxyEnable");
+    let mut enable_val: u32 = 0;
+    let mut enable_len = std::mem::size_of::<u32>() as u32;
+
+    // SAFETY: Valid null-terminated UTF-16 strings and properly sized stack output buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            enable_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut enable_val as *mut u32).cast(),
+            &mut enable_len,
+        )
+    };
+    if status != 0 || enable_val == 0 {
+        return None;
+    }
+
+    let server_name = wide_null("ProxyServer");
+    let mut buf = [0u16; 512];
+    let mut buf_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    // SAFETY: `buf` is 1024 bytes of valid writable memory and `buf_bytes` tracks exact byte length.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            server_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut buf_bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let u16_len = (buf_bytes as usize / 2).min(buf.len());
+    let nul_pos = buf[..u16_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(u16_len);
+    let proxy_str = String::from_utf16_lossy(&buf[..nul_pos]).trim().to_string();
+    (!proxy_str.is_empty()).then_some(proxy_str)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn read_windows_registry_proxy_server() -> Option<String> {
+    None
+}
+
+/// Returns a canonical signature of the active OS/env system proxy, or `None` when no
+/// system proxy is enabled. Changes whenever the user turns Clash/v2rayN on/off or swaps ports.
+pub fn current_system_proxy_signature() -> Option<String> {
+    let mut parts = Vec::new();
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                parts.push(format!("{key}={trimmed}"));
+            }
+        }
+    }
+    if let Some(reg) = read_windows_registry_proxy_server() {
+        parts.push(format!("winreg={reg}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("|"))
+    }
 }
 
 fn default_headers() -> HeaderMap {
@@ -155,11 +304,73 @@ fn sort_health_entries(entries: &mut [EndpointHealth]) {
     });
 }
 
+fn build_system_proxy_client(
+    timeout: Duration,
+    sys_sig: Option<&str>,
+    detector: &SystemProxyDetector,
+) -> Result<reqwest::Client, BinanceNetError> {
+    if detector.uses_explicit_proxy_url() {
+        return match sys_sig {
+            Some(url) => build_client(
+                timeout,
+                &ProxyMode::CustomProxy {
+                    url: url.to_string(),
+                },
+                false,
+            ),
+            None => build_client(timeout, &ProxyMode::DirectFirstAuto, true),
+        };
+    }
+    build_client(timeout, &ProxyMode::SystemProxy, sys_sig.is_none())
+}
+
+fn build_pool_clients(
+    proxy_mode: &ProxyMode,
+    sys_sig: Option<String>,
+    detector: &SystemProxyDetector,
+    timeout: Duration,
+) -> Result<PoolClients, BinanceNetError> {
+    let (primary_client, primary_uses_proxy, fallback_proxy_client) = match proxy_mode {
+        ProxyMode::DirectFirstAuto => {
+            let direct = build_client(timeout, proxy_mode, true)?;
+            let sys_fallback = match sys_sig.as_deref() {
+                Some(_) => build_system_proxy_client(timeout, sys_sig.as_deref(), detector).ok(),
+                None => None,
+            };
+            (direct, false, sys_fallback)
+        }
+        ProxyMode::SystemProxy => {
+            let client = build_system_proxy_client(timeout, sys_sig.as_deref(), detector)?;
+            (client, sys_sig.is_some(), None)
+        }
+        ProxyMode::CustomProxy { .. } => {
+            let client = build_client(timeout, proxy_mode, false)?;
+            (client, true, None)
+        }
+    };
+    Ok(PoolClients {
+        proxy_mode: proxy_mode.clone(),
+        system_proxy_sig: sys_sig,
+        primary_client,
+        primary_uses_proxy,
+        fallback_proxy_client,
+    })
+}
+
 impl EndpointPool {
     pub fn new(
         endpoints: Vec<String>,
         proxy_mode: ProxyMode,
         timeout: Duration,
+    ) -> Result<Self, BinanceNetError> {
+        Self::new_with_detector(endpoints, proxy_mode, timeout, SystemProxyDetector::Os)
+    }
+
+    fn new_with_detector(
+        endpoints: Vec<String>,
+        proxy_mode: ProxyMode,
+        timeout: Duration,
+        detector: SystemProxyDetector,
     ) -> Result<Self, BinanceNetError> {
         if endpoints.is_empty() {
             return Err(BinanceNetError::InvalidPayload(
@@ -167,17 +378,9 @@ impl EndpointPool {
             ));
         }
 
-        let (primary_client, primary_uses_proxy, fallback_proxy_client) = match &proxy_mode {
-            ProxyMode::DirectFirstAuto => {
-                let direct = build_client(timeout, &proxy_mode, true)?;
-                let sys_fallback = build_client(timeout, &ProxyMode::SystemProxy, false).ok();
-                (direct, false, sys_fallback)
-            }
-            ProxyMode::SystemProxy | ProxyMode::CustomProxy { .. } => {
-                let client = build_client(timeout, &proxy_mode, false)?;
-                (client, true, None)
-            }
-        };
+        let sys_sig = detector.current_signature();
+        let clients = build_pool_clients(&proxy_mode, sys_sig, &detector, timeout)?;
+        let initial_via_proxy = clients.primary_uses_proxy;
 
         let initial_state = endpoints
             .into_iter()
@@ -185,24 +388,38 @@ impl EndpointPool {
                 base_url: url.trim_end_matches('/').to_string(),
                 latency_ms: None,
                 healthy: true,
-                via_proxy: primary_uses_proxy,
+                via_proxy: initial_via_proxy,
                 last_error: None,
             })
             .collect();
 
         let (prefer_proxy_tx, _) = tokio::sync::watch::channel(false);
         Ok(Self {
-            primary_client,
-            primary_uses_proxy,
-            fallback_proxy_client,
+            clients: StdRwLock::new(clients),
+            system_proxy_detector: detector,
             prefer_proxy_tx,
             request_timeout: timeout,
             #[cfg(test)]
             skip_loopback_fallback: true,
             state: RwLock::new(initial_state),
-            cooldowns: RwLock::new(HashMap::new()),
-            rate_limit_until: RwLock::new(None),
+            cooldowns: StdRwLock::new(HashMap::new()),
+            rate_limit_until: StdRwLock::new((None, None)),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_proxy_detector_for_test(
+        endpoints: Vec<String>,
+        proxy_mode: ProxyMode,
+        timeout: Duration,
+        detector_fn: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    ) -> Result<Self, BinanceNetError> {
+        Self::new_with_detector(
+            endpoints,
+            proxy_mode,
+            timeout,
+            SystemProxyDetector::Mock(detector_fn),
+        )
     }
 
     #[cfg(test)]
@@ -212,42 +429,75 @@ impl EndpointPool {
         prefer_fallback: bool,
         timeout: Duration,
     ) -> Result<Self, BinanceNetError> {
-        let primary_client = build_client(timeout, &ProxyMode::DirectFirstAuto, true)?;
-        let fallback_client = build_client(
+        let pool = Self::new_with_detector(
+            endpoints,
+            ProxyMode::DirectFirstAuto,
             timeout,
-            &ProxyMode::CustomProxy {
-                url: fallback_proxy_url.to_string(),
-            },
-            false,
+            SystemProxyDetector::StaticFallback(fallback_proxy_url.to_string()),
         )?;
-        let initial_state = endpoints
-            .into_iter()
-            .map(|url| EndpointHealth {
-                base_url: url.trim_end_matches('/').to_string(),
-                latency_ms: None,
-                healthy: true,
-                via_proxy: false,
-                last_error: None,
-            })
-            .collect();
-        let (prefer_proxy_tx, _) = tokio::sync::watch::channel(prefer_fallback);
-        Ok(Self {
-            primary_client,
-            primary_uses_proxy: false,
-            fallback_proxy_client: Some(fallback_client),
-            prefer_proxy_tx,
-            request_timeout: timeout,
-            #[cfg(test)]
-            skip_loopback_fallback: true,
-            state: RwLock::new(initial_state),
-            cooldowns: RwLock::new(HashMap::new()),
-            rate_limit_until: RwLock::new(None),
-        })
+        pool.set_prefer_fallback_proxy(prefer_fallback);
+        Ok(pool)
     }
 
     #[cfg(test)]
     pub(crate) fn allow_loopback_fallback_for_test(&mut self) {
         self.skip_loopback_fallback = false;
+    }
+
+    fn snapshot_clients(&self) -> (reqwest::Client, bool, Option<reqwest::Client>) {
+        let guard = self.clients.read().unwrap_or_else(|p| p.into_inner());
+        (
+            guard.primary_client.clone(),
+            guard.primary_uses_proxy,
+            guard.fallback_proxy_client.clone(),
+        )
+    }
+
+    /// Rebuilds system-proxy-backed `reqwest::Client` instances when the OS/env proxy changes at
+    /// runtime (e.g., Clash / v2rayN toggled or port edited after startup).
+    pub fn refresh_system_proxy_if_changed(&self) -> bool {
+        let (proxy_mode, current_sig) = {
+            let guard = self.clients.read().unwrap_or_else(|p| p.into_inner());
+            if matches!(guard.proxy_mode, ProxyMode::CustomProxy { .. }) {
+                return false;
+            }
+            (guard.proxy_mode.clone(), guard.system_proxy_sig.clone())
+        };
+
+        let latest_sig = self.system_proxy_detector.current_signature();
+        if current_sig == latest_sig {
+            return false;
+        }
+
+        let Ok(next_clients) = build_pool_clients(
+            &proxy_mode,
+            latest_sig.clone(),
+            &self.system_proxy_detector,
+            self.request_timeout,
+        ) else {
+            return false;
+        };
+
+        {
+            let mut guard = self.clients.write().unwrap_or_else(|p| p.into_inner());
+            if matches!(guard.proxy_mode, ProxyMode::CustomProxy { .. })
+                || guard.system_proxy_sig == latest_sig
+            {
+                return false;
+            }
+            *guard = next_clients;
+        }
+        // Clear proxy-scoped 418 cooldowns and 429 gate when system proxy changes (e.g. proxy A -> B).
+        {
+            let mut cd = self.cooldowns.write().unwrap_or_else(|p| p.into_inner());
+            cd.retain(|(_, via_proxy), _| !*via_proxy);
+        }
+        {
+            let mut rl = self.rate_limit_until.write().unwrap_or_else(|p| p.into_inner());
+            rl.1 = None;
+        }
+        self.set_prefer_fallback_proxy(false);
+        true
     }
 
     fn parse_retry_after_secs(headers: &HeaderMap) -> u64 {
@@ -257,6 +507,14 @@ impl EndpointPool {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .map(|secs| secs.clamp(MIN_IP_BAN_COOLDOWN_SECS, MAX_IP_BAN_COOLDOWN_SECS))
             .unwrap_or(DEFAULT_IP_BAN_COOLDOWN_SECS)
+    }
+
+    fn parse_429_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+        headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|secs| secs.clamp(MIN_429_RETRY_AFTER_SECS, MAX_429_GATE_SECS))
     }
 
     fn prefer_fallback_proxy(&self) -> bool {
@@ -289,8 +547,16 @@ impl EndpointPool {
         post_body: Option<&serde_json::Value>,
         request_timeout: Option<Duration>,
     ) -> Result<(serde_json::Value, u64), BinanceNetError> {
-        Self::fetch_checked_inner(client, base_url, path_and_query, post_body, None, request_timeout)
-            .await
+        Self::fetch_checked_inner(
+            client,
+            base_url,
+            path_and_query,
+            post_body,
+            None,
+            request_timeout,
+        )
+        .await
+        .map_err(|(err, _)| err)
     }
 
     async fn fetch_checked_with_headers(
@@ -299,7 +565,7 @@ impl EndpointPool {
         path_and_query: &str,
         post_body: Option<&serde_json::Value>,
         extra_headers: Option<&[(&str, &str)]>,
-    ) -> Result<(serde_json::Value, u64), BinanceNetError> {
+    ) -> Result<(serde_json::Value, u64), (BinanceNetError, Option<Duration>)> {
         Self::fetch_checked_inner(client, base_url, path_and_query, post_body, extra_headers, None)
             .await
     }
@@ -311,7 +577,7 @@ impl EndpointPool {
         post_body: Option<&serde_json::Value>,
         extra_headers: Option<&[(&str, &str)]>,
         request_timeout: Option<Duration>,
-    ) -> Result<(serde_json::Value, u64), BinanceNetError> {
+    ) -> Result<(serde_json::Value, u64), (BinanceNetError, Option<Duration>)> {
         let sep = if path_and_query.starts_with('/') { "" } else { "/" };
         let url = format!("{}{}{}", base_url.trim_end_matches('/'), sep, path_and_query);
         let started = Instant::now();
@@ -332,21 +598,28 @@ impl EndpointPool {
         let resp = req
             .send()
             .await
-            .map_err(|e| BinanceNetError::Transport(summarize_reqwest_error(e)))?;
+            .map_err(|e| (BinanceNetError::Transport(summarize_reqwest_error(e)), None))?;
 
         let status = resp.status();
         let code_u16 = status.as_u16();
         if code_u16 == 418 {
             let cooldown_secs = Self::parse_retry_after_secs(resp.headers());
-            return Err(BinanceNetError::IpBanned(format!(
-                "HTTP 418（冷却 {cooldown_secs} 秒）"
-            )));
+            return Err((
+                BinanceNetError::IpBanned(format!("HTTP 418（冷却 {cooldown_secs} 秒）")),
+                None,
+            ));
         }
         if code_u16 == 429 {
-            return Err(BinanceNetError::RateLimited(format!("HTTP {code_u16}")));
+            if let Some(secs) = Self::parse_429_retry_after_secs(resp.headers()) {
+                return Err((
+                    BinanceNetError::RateLimited(format!("HTTP 429（建议等待 {secs} 秒）")),
+                    Some(Duration::from_secs(secs)),
+                ));
+            }
+            return Err((BinanceNetError::RateLimited(format!("HTTP {code_u16}")), None));
         }
         if code_u16 == 451 {
-            return Err(BinanceNetError::RegionBlocked(code_u16));
+            return Err((BinanceNetError::RegionBlocked(code_u16), None));
         }
         if code_u16 == 400 || code_u16 == 401 || code_u16 == 403 {
             let text = resp.text().await.unwrap_or_default();
@@ -359,33 +632,52 @@ impl EndpointPool {
                     if matches!(api_code, -2014 | -2015 | -1022 | -1021 | -1002)
                         || code_u16 == 401
                     {
-                        return Err(BinanceNetError::AuthOrPermission(format!(
-                            "错误码 {api_code}: {msg}"
-                        )));
+                        return Err((
+                            BinanceNetError::AuthOrPermission(format!(
+                                "错误码 {api_code}: {msg}"
+                            )),
+                            None,
+                        ));
                     }
-                    return Err(BinanceNetError::InvalidPayload(format!(
-                        "HTTP {code_u16}（错误码 {api_code}）：{msg}"
-                    )));
+                    return Err((
+                        BinanceNetError::InvalidPayload(format!(
+                            "HTTP {code_u16}（错误码 {api_code}）：{msg}"
+                        )),
+                        None,
+                    ));
                 }
             }
             if code_u16 == 401 {
-                return Err(BinanceNetError::AuthOrPermission("HTTP 401 未授权".into()));
+                return Err((
+                    BinanceNetError::AuthOrPermission("HTTP 401 未授权".into()),
+                    None,
+                ));
             }
             if code_u16 == 403 {
-                return Err(BinanceNetError::RegionBlocked(code_u16));
+                return Err((BinanceNetError::RegionBlocked(code_u16), None));
             }
-            return Err(BinanceNetError::Transport(format!("HTTP {code_u16} 响应异常")));
+            return Err((
+                BinanceNetError::Transport(format!("HTTP {code_u16} 响应异常")),
+                None,
+            ));
         }
         if !status.is_success() {
-            return Err(BinanceNetError::Transport(format!("HTTP {code_u16} 响应异常")));
+            return Err((
+                BinanceNetError::Transport(format!("HTTP {code_u16} 响应异常")),
+                None,
+            ));
         }
 
         let text = resp
             .text()
             .await
-            .map_err(|e| BinanceNetError::Transport(summarize_reqwest_error(e)))?;
-        let json: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| BinanceNetError::InvalidPayload(format!("响应格式不是合法 JSON：{e}")))?;
+            .map_err(|e| (BinanceNetError::Transport(summarize_reqwest_error(e)), None))?;
+        let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+            (
+                BinanceNetError::InvalidPayload(format!("响应格式不是合法 JSON：{e}")),
+                None,
+            )
+        })?;
 
         if let Some(code) = json.get("code").and_then(|v| v.as_str()) {
             let msg = json
@@ -393,10 +685,16 @@ impl EndpointPool {
                 .and_then(|v| v.as_str())
                 .unwrap_or("系统繁忙");
             if code == "11012005" {
-                return Err(BinanceNetError::BusinessBusy(format!("11012005: {msg}")));
+                return Err((
+                    BinanceNetError::BusinessBusy(format!("11012005: {msg}")),
+                    None,
+                ));
             }
             if code == "90801003" {
-                return Err(BinanceNetError::RateLimited(format!("90801003: {msg}")));
+                return Err((
+                    BinanceNetError::RateLimited(format!("90801003: {msg}")),
+                    None,
+                ));
             }
         }
 
@@ -404,16 +702,16 @@ impl EndpointPool {
         Ok((json, latency_ms))
     }
 
-    async fn active_cooldown_until(&self, base_url: &str, via_proxy: bool) -> Option<Instant> {
+    fn active_cooldown_until(&self, base_url: &str, via_proxy: bool) -> Option<Instant> {
         let now = Instant::now();
-        let guard = self.cooldowns.read().await;
+        let guard = self.cooldowns.read().unwrap_or_else(|p| p.into_inner());
         guard
             .get(&(base_url.to_string(), via_proxy))
             .copied()
             .filter(|until| *until > now)
     }
 
-    async fn set_cooldown_from_error(&self, base_url: &str, via_proxy: bool, err: &BinanceNetError) {
+    fn set_cooldown_from_error(&self, base_url: &str, via_proxy: bool, err: &BinanceNetError) {
         if let BinanceNetError::IpBanned(msg) = err {
             let secs = msg
                 .split("冷却 ")
@@ -426,7 +724,7 @@ impl EndpointPool {
                 })
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(DEFAULT_IP_BAN_COOLDOWN_SECS);
-            let mut guard = self.cooldowns.write().await;
+            let mut guard = self.cooldowns.write().unwrap_or_else(|p| p.into_inner());
             guard.insert(
                 (base_url.to_string(), via_proxy),
                 Instant::now() + Duration::from_secs(secs),
@@ -434,46 +732,59 @@ impl EndpointPool {
         }
     }
 
-    async fn clear_cooldown(&self, base_url: &str, via_proxy: bool) {
-        let mut guard = self.cooldowns.write().await;
+    fn clear_cooldown(&self, base_url: &str, via_proxy: bool) {
+        let mut guard = self.cooldowns.write().unwrap_or_else(|p| p.into_inner());
         guard.remove(&(base_url.to_string(), via_proxy));
     }
 
-    async fn wait_rate_limit_gate(&self) {
-        let until = { *self.rate_limit_until.read().await };
+    async fn wait_rate_limit_gate(&self, via_proxy: bool) -> Result<(), BinanceNetError> {
+        let until = {
+            let guard = self.rate_limit_until.read().unwrap_or_else(|p| p.into_inner());
+            if via_proxy { guard.1 } else { guard.0 }
+        };
         if let Some(deadline) = until {
             let now = Instant::now();
             if deadline > now {
-                tokio::time::sleep(deadline.saturating_duration_since(now)).await;
+                let remaining = deadline.saturating_duration_since(now);
+                if remaining > Duration::from_secs(MAX_429_INLINE_RETRY_SECS) {
+                    let rem_secs = remaining.as_secs().max(1);
+                    return Err(BinanceNetError::RateLimited(format!(
+                        "HTTP 429（限流冷却剩余 {rem_secs} 秒）"
+                    )));
+                }
+                tokio::time::sleep(remaining).await;
             }
         }
+        Ok(())
     }
 
-    async fn set_rate_limit_gate(&self, duration: Duration) {
+    fn set_rate_limit_gate(&self, via_proxy: bool, duration: Duration) {
         let candidate = Instant::now() + duration;
-        let mut guard = self.rate_limit_until.write().await;
-        match *guard {
+        let mut guard = self.rate_limit_until.write().unwrap_or_else(|p| p.into_inner());
+        let slot = if via_proxy { &mut guard.1 } else { &mut guard.0 };
+        match *slot {
             Some(existing) if existing >= candidate => {}
-            _ => *guard = Some(candidate),
+            _ => *slot = Some(candidate),
         }
     }
 
     pub async fn probe_all(&self, health_path: &str) -> Vec<EndpointHealth> {
+        self.refresh_system_proxy_if_changed();
+        let (primary_client, primary_proxy, fallback_client) = self.snapshot_clients();
+
         let urls: Vec<String> = {
             let guard = self.state.read().await;
             guard.iter().map(|e| e.base_url.clone()).collect()
         };
 
-        let primary_proxy = self.primary_uses_proxy;
         let probe_timeout = self.request_timeout.min(PROBE_REQUEST_TIMEOUT);
         #[cfg(test)]
         let skip_loopback = self.skip_loopback_fallback;
         #[cfg(not(test))]
         let skip_loopback = true;
         let futures = urls.into_iter().map(|base_url| {
-            let client = self.primary_client.clone();
-            let fallback = self
-                .fallback_proxy_client
+            let client = primary_client.clone();
+            let fallback = fallback_client
                 .clone()
                 .filter(|_| !skip_loopback || !base_url.starts_with("http://127.0.0.1"));
             let path = health_path.to_string();
@@ -564,10 +875,9 @@ impl EndpointPool {
         for (health, cooldown_updates) in probed {
             for (via_proxy, err_opt) in cooldown_updates {
                 match err_opt {
-                    None => self.clear_cooldown(&health.base_url, via_proxy).await,
+                    None => self.clear_cooldown(&health.base_url, via_proxy),
                     Some(err) => {
-                        self.set_cooldown_from_error(&health.base_url, via_proxy, &err)
-                            .await;
+                        self.set_cooldown_from_error(&health.base_url, via_proxy, &err);
                     }
                 }
             }
@@ -578,7 +888,7 @@ impl EndpointPool {
         let any_direct_healthy = results.iter().any(|r| r.healthy && !r.via_proxy);
         let any_proxy_healthy = results.iter().any(|r| r.healthy && r.via_proxy);
         self.set_prefer_fallback_proxy(
-            !self.primary_uses_proxy && !any_direct_healthy && any_proxy_healthy,
+            !primary_proxy && fallback_client.is_some() && !any_direct_healthy && any_proxy_healthy,
         );
 
         let mut guard = self.state.write().await;
@@ -618,6 +928,7 @@ impl EndpointPool {
         let mut errors = Vec::new();
         let mut any_non_transport = false;
         let mut any_throttle = false;
+        let mut retry_after_hint: Option<Duration> = None;
 
         for base_url in urls {
             if target.abort_if_proxy_preferred && self.prefer_fallback_proxy() {
@@ -626,7 +937,7 @@ impl EndpointPool {
             if target.skip_loopback && base_url.starts_with("http://127.0.0.1") {
                 continue;
             }
-            if let Some(until) = self.active_cooldown_until(base_url, target.via_proxy).await {
+            if let Some(until) = self.active_cooldown_until(base_url, target.via_proxy) {
                 let rem_secs = until
                     .saturating_duration_since(Instant::now())
                     .as_secs()
@@ -668,28 +979,40 @@ impl EndpointPool {
             };
             match fetch_res {
                 Ok((json, latency_ms)) => {
-                    self.clear_cooldown(base_url, target.via_proxy).await;
+                    self.clear_cooldown(base_url, target.via_proxy);
                     self.record_outcome(base_url, Some(latency_ms), true, target.via_proxy, None)
                         .await;
                     return Ok(json);
                 }
-                Err(e @ BinanceNetError::AuthOrPermission(_)) => {
+                Err((e @ BinanceNetError::AuthOrPermission(_), _)) => {
                     return Err(ClientPassFailure::Auth(e));
                 }
-                Err(err) => {
+                Err((err, retry_after)) => {
                     let msg = err.to_string();
                     if !matches!(err, BinanceNetError::Transport(_)) {
                         any_non_transport = true;
                     }
                     if matches!(err, BinanceNetError::RateLimited(_)) {
                         any_throttle = true;
-                        self.set_rate_limit_gate(Duration::from_millis(600)).await;
+                        if let Some(wait) = retry_after {
+                            retry_after_hint = Some(
+                                retry_after_hint
+                                    .map(|cur| cur.max(wait))
+                                    .unwrap_or(wait),
+                            );
+                        }
+                        self.set_rate_limit_gate(
+                            target.via_proxy,
+                            retry_after.unwrap_or_else(|| Duration::from_millis(600)),
+                        );
                     } else if matches!(err, BinanceNetError::BusinessBusy(_)) {
                         any_throttle = true;
                     }
-                    let is_rate_limited = matches!(err, BinanceNetError::RateLimited(_));
-                    self.set_cooldown_from_error(base_url, target.via_proxy, &err)
-                        .await;
+                    let should_stop_pass = matches!(
+                        err,
+                        BinanceNetError::RateLimited(_) | BinanceNetError::IpBanned(_)
+                    );
+                    self.set_cooldown_from_error(base_url, target.via_proxy, &err);
                     if target.record_failures {
                         self.record_outcome(
                             base_url,
@@ -701,9 +1024,9 @@ impl EndpointPool {
                         .await;
                     }
                     errors.push(format!("{base_url} -> {msg}"));
-                    // 429 / 90801003 rate limits share the same exit IP bucket across .com/.info mirrors;
-                    // stop immediately instead of hammering sibling mirrors in the same pass.
-                    if is_rate_limited {
+                    // 429 / 90801003 rate limits and HTTP 418 IP bans share the same exit IP bucket
+                    // across .com/.info mirrors; stop immediately instead of hammering sibling mirrors.
+                    if should_stop_pass {
                         break;
                     }
                 }
@@ -714,6 +1037,7 @@ impl EndpointPool {
             errors,
             any_non_transport,
             any_throttle,
+            retry_after_hint,
         })
     }
 
@@ -726,7 +1050,7 @@ impl EndpointPool {
         let mut attempt = 0usize;
         loop {
             if attempt == 0 {
-                if target.abort_if_proxy_preferred {
+                let gate_res = if target.abort_if_proxy_preferred {
                     tokio::select! {
                         biased;
                         _ = self.wait_for_proxy_preferred() => {
@@ -734,12 +1058,21 @@ impl EndpointPool {
                                 errors: vec!["直连通道响应过慢，已切换至代理通道".into()],
                                 any_non_transport: false,
                                 any_throttle: false,
+                                retry_after_hint: None,
                             });
                         }
-                        _ = self.wait_rate_limit_gate() => {}
+                        res = self.wait_rate_limit_gate(target.via_proxy) => res,
                     }
                 } else {
-                    self.wait_rate_limit_gate().await;
+                    self.wait_rate_limit_gate(target.via_proxy).await
+                };
+                if let Err(gate_err) = gate_res {
+                    return Err(ClientPassFailure::Endpoints {
+                        errors: vec![gate_err.to_string()],
+                        any_non_transport: true,
+                        any_throttle: false,
+                        retry_after_hint: None,
+                    });
                 }
             }
             match self.try_client_pass(target, urls, req).await {
@@ -749,28 +1082,34 @@ impl EndpointPool {
                     errors,
                     any_non_transport,
                     any_throttle,
+                    retry_after_hint,
                 }) => {
+                    let retry_after_exceeds_inline = retry_after_hint
+                        .is_some_and(|d| d > Duration::from_secs(MAX_429_INLINE_RETRY_SECS));
                     if any_throttle
+                        && !retry_after_exceeds_inline
                         && attempt < THROTTLE_RETRY_BACKOFF_MS.len()
                         && !(target.abort_if_proxy_preferred && self.prefer_fallback_proxy())
                     {
-                        let delay_ms = THROTTLE_RETRY_BACKOFF_MS[attempt];
+                        let base_delay = Duration::from_millis(THROTTLE_RETRY_BACKOFF_MS[attempt]);
+                        let delay = retry_after_hint.map(|h| base_delay.max(h)).unwrap_or(base_delay);
                         attempt += 1;
                         if target.abort_if_proxy_preferred {
                             let aborted = tokio::select! {
                                 biased;
                                 _ = self.wait_for_proxy_preferred() => true,
-                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => false,
+                                _ = tokio::time::sleep(delay) => false,
                             };
                             if aborted {
                                 return Err(ClientPassFailure::Endpoints {
                                     errors,
                                     any_non_transport,
                                     any_throttle,
+                                    retry_after_hint,
                                 });
                             }
                         } else {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            tokio::time::sleep(delay).await;
                         }
                         continue;
                     }
@@ -778,6 +1117,7 @@ impl EndpointPool {
                         errors,
                         any_non_transport,
                         any_throttle,
+                        retry_after_hint,
                     });
                 }
             }
@@ -790,6 +1130,9 @@ impl EndpointPool {
         post_body: Option<&serde_json::Value>,
         extra_headers: Option<&[(&str, &str)]>,
     ) -> Result<serde_json::Value, BinanceNetError> {
+        self.refresh_system_proxy_if_changed();
+        let (primary_client, primary_uses_proxy, fallback_proxy_client) = self.snapshot_clients();
+
         let urls: Vec<String> = {
             let guard = self.state.read().await;
             guard.iter().map(|e| e.base_url.clone()).collect()
@@ -804,7 +1147,7 @@ impl EndpointPool {
         let mut preferred_proxy_transport_errors: Option<Vec<String>> = None;
 
         if self.prefer_fallback_proxy() {
-            if let Some(sys_client) = &self.fallback_proxy_client {
+            if let Some(sys_client) = &fallback_proxy_client {
                 tried_fallback_proxy = true;
                 let proxy_target = ClientTarget {
                     client: sys_client,
@@ -836,13 +1179,13 @@ impl EndpointPool {
         }
 
         let primary_target = ClientTarget {
-            client: &self.primary_client,
-            via_proxy: self.primary_uses_proxy,
+            client: &primary_client,
+            via_proxy: primary_uses_proxy,
             skip_loopback: false,
             record_failures: preferred_proxy_transport_errors.is_none(),
             abort_if_proxy_preferred: !tried_fallback_proxy
-                && !self.primary_uses_proxy
-                && self.fallback_proxy_client.is_some(),
+                && !primary_uses_proxy
+                && fallback_proxy_client.is_some(),
         };
         let primary_errors = match self
             .try_client_with_throttle_retries(&primary_target, &urls, &req)
@@ -860,7 +1203,7 @@ impl EndpointPool {
 
         let mut fallback_transport_errors: Option<Vec<String>> = None;
         if !tried_fallback_proxy {
-            if let Some(sys_client) = &self.fallback_proxy_client {
+            if let Some(sys_client) = &fallback_proxy_client {
                 let proxy_target = ClientTarget {
                     client: sys_client,
                     via_proxy: true,

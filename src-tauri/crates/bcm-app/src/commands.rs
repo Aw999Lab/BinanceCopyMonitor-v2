@@ -382,6 +382,7 @@ pub struct AppCoreState {
     pub watched_traders_notify: Arc<Notify>,
     pub latest_trader_snapshots: RwLock<HashMap<String, Option<TraderFullSnapshot>>>,
     pub derivatives_http_pool: RwLock<DerivativesHttpPool>,
+    pub last_system_proxy_sig: StdRwLock<Option<String>>,
 }
 
 impl AppCoreState {
@@ -423,6 +424,7 @@ impl AppCoreState {
         let initial_anomaly_cfg = storage.get_anomaly_config().unwrap_or_default();
         let initial_price_rules = storage.list_price_alert_rules().unwrap_or_default();
         let initial_watched_traders = storage.list_watched_traders().unwrap_or_default();
+        let initial_sys_sig = bcm_binance::current_system_proxy_signature();
         let initial_deriv_pool = DerivativesHttpPool::new(&settings.proxy_mode);
         // Preserve on-disk DB even if persisted CustomProxy URL was malformed; fall back pool safely.
         let pool = match Self::build_fapi_pool(settings.proxy_mode.clone()) {
@@ -462,7 +464,9 @@ impl AppCoreState {
             storage,
             endpoint_pool: RwLock::new(Arc::new(pool)),
             bapi_pool: RwLock::new(Arc::new(bapi)),
-            notify_bus: Arc::new(NotificationBus::new_default()),
+            notify_bus: Arc::new(NotificationBus::new_default_with_proxy_sig(
+                initial_sys_sig.clone(),
+            )),
             latest_ticks: Arc::new(RwLock::new(HashMap::new())),
             ticker_tx,
             anomaly_ws_tx,
@@ -501,6 +505,7 @@ impl AppCoreState {
             watched_traders_notify: Arc::new(Notify::new()),
             latest_trader_snapshots: RwLock::new(HashMap::new()),
             derivatives_http_pool: RwLock::new(initial_deriv_pool),
+            last_system_proxy_sig: StdRwLock::new(initial_sys_sig),
         })
     }
 
@@ -1575,7 +1580,9 @@ impl AppCoreState {
             Ok(Some((new_pool, new_bapi)))
         } else {
             bcm_binance::validate_proxy_mode(&settings.proxy_mode).map_err(|e| e.to_string())?;
+            let proxy_mode = settings.proxy_mode.clone();
             self.save_settings_sync(settings)?;
+            self.refresh_runtime_system_proxy_pools(proxy_mode).await;
             Ok(None)
         }
     }
@@ -1696,7 +1703,47 @@ impl AppCoreState {
         Self::merge_endpoint_health(fapi, bapi)
     }
 
+    async fn refresh_runtime_system_proxy_pools(&self, proxy_mode: ProxyMode) {
+        let latest_sig = bcm_binance::current_system_proxy_signature();
+        let state_sig_changed = {
+            let mut guard = self
+                .last_system_proxy_sig
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if *guard != latest_sig {
+                *guard = latest_sig.clone();
+                true
+            } else {
+                false
+            }
+        };
+        let fapi_refreshed = {
+            let pool = self.endpoint_pool.read().await.clone();
+            pool.refresh_system_proxy_if_changed()
+        };
+        let bapi_refreshed = {
+            let pool = self.bapi_pool.read().await.clone();
+            pool.refresh_system_proxy_if_changed()
+        };
+        let cg_refreshed = {
+            let mut cg_guard = self.derivatives_http_pool.write().await;
+            cg_guard.update_proxy(&proxy_mode)
+        };
+        let notify_refreshed = self.notify_bus.sync_system_proxy(latest_sig);
+        if state_sig_changed || fapi_refreshed || bapi_refreshed || cg_refreshed || notify_refreshed {
+            self.derivatives_cache.write().await.clear();
+            self.square_feed_cache.write().await.clear();
+            self.copy_lobby_cache.write().await.clear();
+            self.restart_ws_stream(proxy_mode);
+        }
+    }
+
     pub async fn probe_all_endpoints(&self) -> Vec<EndpointHealth> {
+        let proxy_mode = self
+            .get_settings_sync()
+            .map(|s| s.proxy_mode)
+            .unwrap_or_default();
+        self.refresh_runtime_system_proxy_pools(proxy_mode).await;
         let fapi_pool = self.endpoint_pool.read().await.clone();
         let bapi_pool = self.bapi_pool.read().await.clone();
         let (fapi, bapi) = tokio::join!(
@@ -1731,6 +1778,8 @@ impl AppCoreState {
         let outcome = if self.is_sandbox() {
             DispatchOutcome::default()
         } else {
+            self.notify_bus
+                .sync_system_proxy(bcm_binance::current_system_proxy_signature());
             let settings = self.get_settings_sync()?;
             let secrets = self.load_channel_secrets_sync()?;
             self.notify_bus.dispatch(event, &settings, &secrets).await
@@ -1774,6 +1823,8 @@ impl AppCoreState {
                 message: "试用分身已屏蔽外发通道".into(),
             });
         }
+        self.notify_bus
+            .sync_system_proxy(bcm_binance::current_system_proxy_signature());
         let secrets = self.load_channel_secrets_sync()?;
         let label = kind.label_zh();
         match self.notify_bus.send_test(kind, &secrets).await {
