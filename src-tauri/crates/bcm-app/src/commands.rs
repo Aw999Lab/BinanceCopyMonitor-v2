@@ -506,7 +506,7 @@ impl AppCoreState {
     }
 
     pub const DERIVATIVES_CACHE_TTL_MS: i64 = 25_000;
-    pub const SQUARE_FEED_CACHE_TTL_MS: i64 = 25_000;
+    pub const SQUARE_FEED_CACHE_TTL_MS: i64 = 45_000;
     pub const COPY_LOBBY_CACHE_TTL_MS: i64 = 25_000;
 
     fn normalize_copy_lobby_key(query: &LobbyQuery) -> CopyLobbyCacheKey {

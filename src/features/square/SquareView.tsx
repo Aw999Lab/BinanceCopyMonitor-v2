@@ -194,6 +194,16 @@ export function SquareView({
     [bridge],
   );
 
+  const refreshActiveFeed = useCallback(() => {
+    void loadFeed(
+      leftTab === 'news' ? 'News' : 'Discover',
+      1,
+      leftTab === 'watched' ? '全部' : selectedCoin,
+      false,
+      true,
+    );
+  }, [leftTab, selectedCoin, loadFeed]);
+
   useEffect(() => {
     if (leftTab === 'discover') {
       setFeedPosts([]);
@@ -203,6 +213,10 @@ export function SquareView({
       setFeedPosts([]);
       setHasMoreFeed(false);
       void loadFeed('News', 1, '全部', false);
+    } else {
+      feedSeqRef.current += 1;
+      setFeedError(null);
+      setLoadingFeed(false);
     }
   }, [leftTab, selectedCoin, loadFeed]);
 
@@ -640,15 +654,7 @@ export function SquareView({
               className="bn-tiny-btn"
               disabled={loadingFeed}
               aria-label="刷新广场动态"
-              onClick={() =>
-                void loadFeed(
-                  leftTab === 'news' ? 'News' : 'Discover',
-                  1,
-                  leftTab === 'watched' ? '全部' : selectedCoin,
-                  false,
-                  true,
-                )
-              }
+              onClick={refreshActiveFeed}
             >
               {loadingFeed ? '...' : '刷新'}
             </button>
@@ -996,15 +1002,7 @@ export function SquareView({
                     type="button"
                     className="bn-tiny-btn"
                     disabled={loadingFeed}
-                    onClick={() =>
-                      void loadFeed(
-                        leftTab === 'news' ? 'News' : 'Discover',
-                        1,
-                        leftTab === 'watched' ? '全部' : selectedCoin,
-                        false,
-                        true,
-                      )
-                    }
+                    onClick={refreshActiveFeed}
                   >
                     {loadingFeed ? '刷新中...' : '刷新动态'}
                   </button>
@@ -1042,8 +1040,26 @@ export function SquareView({
               )}
 
               {feedError && (leftTab === 'discover' || leftTab === 'news' || leftTab === 'watched') && (
-                <div style={{ padding: '14px 20px', color: 'var(--color-Sell)' }}>
-                  拉取广场动态失败：{feedError}
+                <div
+                  style={{
+                    padding: '14px 20px',
+                    color: 'var(--color-Sell)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span>拉取广场动态失败：{feedError}</span>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={loadingFeed}
+                    onClick={refreshActiveFeed}
+                  >
+                    重试加载
+                  </button>
                 </div>
               )}
 
@@ -1053,7 +1069,7 @@ export function SquareView({
                 </div>
               )}
 
-              {!loadingFeed && visiblePosts.length === 0 && (
+              {!loadingFeed && (!feedError || leftTab === 'bookmarks') && visiblePosts.length === 0 && (
                 <div style={{ padding: '32px 20px', color: 'var(--color-TertiaryText)', textAlign: 'center' }}>
                   {leftTab === 'watched'
                     ? '暂无已监控创作者的匹配动态，可在「发现」流点击 + 监控博主，或等待后台 30 秒轮询更新。'
