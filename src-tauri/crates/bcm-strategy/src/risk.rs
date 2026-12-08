@@ -194,7 +194,7 @@ impl RiskGuard {
         cfg.symbols = cleaned_syms.into_iter().take(10).collect();
 
         cfg.interval = match cfg.interval.trim() {
-            "5m" | "15m" | "1h" | "4h" => cfg.interval.trim().to_string(),
+            "1m" | "5m" | "15m" | "1h" | "4h" | "1d" => cfg.interval.trim().to_string(),
             _ => "15m".to_string(),
         };
         cfg.ai_filter.timeout_secs = cfg.ai_filter.timeout_secs.clamp(2, 15);

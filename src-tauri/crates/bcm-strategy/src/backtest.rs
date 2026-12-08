@@ -70,10 +70,18 @@ struct OpenBacktestPos {
     take_profit: Option<f64>,
     qty: f64,
     margin_used: f64,
+    entry_fee_usdt: f64,
     liq_price: f64,
     partial_taken: bool,
     pyramid_count: u32,
     opened_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TradeSettlement {
+    pub net_pnl_usdt: f64,
+    pub cash_delta_pnl_usdt: f64,
+    pub total_fee_usdt: f64,
 }
 
 pub fn apply_fill_slippage(raw_price: f64, is_buy: bool) -> f64 {
@@ -84,18 +92,87 @@ pub fn apply_fill_slippage(raw_price: f64, is_buy: bool) -> f64 {
     }
 }
 
+pub fn compute_trade_settlement(
+    side: PositionSideLabel,
+    entry_price: f64,
+    exit_price: f64,
+    qty: f64,
+    entry_fee_usdt: f64,
+) -> TradeSettlement {
+    let raw_pnl = match side {
+        PositionSideLabel::Long => (exit_price - entry_price) * qty,
+        PositionSideLabel::Short => (entry_price - exit_price) * qty,
+    };
+    let safe_entry_fee = if entry_fee_usdt.is_finite() && entry_fee_usdt >= 0.0 {
+        entry_fee_usdt
+    } else {
+        0.0
+    };
+    let close_fee = exit_price * qty * TAKER_FEE_RATE;
+    let total_fee_usdt = safe_entry_fee + close_fee;
+    TradeSettlement {
+        net_pnl_usdt: raw_pnl - total_fee_usdt,
+        cash_delta_pnl_usdt: raw_pnl - close_fee,
+        total_fee_usdt,
+    }
+}
+
 pub fn compute_trade_pnl_and_fee(
     side: PositionSideLabel,
     entry_price: f64,
     exit_price: f64,
     qty: f64,
 ) -> (f64, f64) {
-    let raw_pnl = match side {
-        PositionSideLabel::Long => (exit_price - entry_price) * qty,
-        PositionSideLabel::Short => (entry_price - exit_price) * qty,
+    let s = compute_trade_settlement(side, entry_price, exit_price, qty, 0.0);
+    (s.net_pnl_usdt, s.total_fee_usdt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_backtest_trade(
+    trades: &mut Vec<SimulatedTrade>,
+    trade_seq: &mut usize,
+    cash: &mut f64,
+    symbol: &str,
+    leverage: u32,
+    side: PositionSideLabel,
+    entry_price: f64,
+    exit_price: f64,
+    qty: f64,
+    margin_released: f64,
+    entry_fee_usdt: f64,
+    opened_at_ms: i64,
+    closed_at_ms: i64,
+    close_reason: impl Into<String>,
+    is_liquidation: bool,
+) {
+    let (net_pnl, cash_delta_pnl, total_fee) = if is_liquidation {
+        let safe_entry_fee = if entry_fee_usdt.is_finite() && entry_fee_usdt >= 0.0 {
+            entry_fee_usdt
+        } else {
+            0.0
+        };
+        (-(margin_released + safe_entry_fee), -margin_released, safe_entry_fee)
+    } else {
+        let s = compute_trade_settlement(side, entry_price, exit_price, qty, entry_fee_usdt);
+        (s.net_pnl_usdt, s.cash_delta_pnl_usdt, s.total_fee_usdt)
     };
-    let close_fee = exit_price * qty * TAKER_FEE_RATE;
-    (raw_pnl - close_fee, close_fee)
+    *cash = (*cash + margin_released + cash_delta_pnl).max(0.0);
+    *trade_seq += 1;
+    trades.push(SimulatedTrade {
+        id: format!("bt-{}", *trade_seq),
+        symbol: symbol.to_string(),
+        side,
+        entry_price,
+        exit_price,
+        qty,
+        leverage,
+        pnl_usdt: net_pnl,
+        pnl_pct: (net_pnl / margin_released.max(1e-6)) * 100.0,
+        fee_usdt: total_fee,
+        close_reason: close_reason.into(),
+        opened_at_ms,
+        closed_at_ms,
+    });
 }
 
 pub fn run_backtest(
@@ -113,6 +190,7 @@ pub fn run_backtest(
         ..Default::default()
     });
     let risk = clean_cfg.risk;
+    let effective_interval = clean_cfg.interval;
     let sym = clean_cfg.symbols[0].clone();
     let spec = default_symbol_trade_spec(&sym);
 
@@ -137,17 +215,19 @@ pub fn run_backtest(
         let day_bucket = bar.open_time_ms / 86_400_000;
         if last_day_bucket != Some(day_bucket) {
             last_day_bucket = Some(day_bucket);
-            daily_anchor = cash + open_pos.as_ref().map(|p| p.margin_used).unwrap_or(0.0);
+            daily_anchor = prev_equity;
             circuit_locked_day = None;
         }
 
         // 1. Check exits conservatively on current bar (Liquidation -> Stop-Loss -> Partial 2R TP / Full TP)
         if let Some(mut pos) = open_pos.take() {
             let mut closed_reason: Option<(f64, &str, bool)> = None;
-            let hit_liq = match pos.side {
-                PositionSideLabel::Long => bar.low <= pos.liq_price,
-                PositionSideLabel::Short => bar.high >= pos.liq_price,
-            };
+            let hit_liq = pos.liq_price.is_finite()
+                && pos.liq_price > 0.0
+                && match pos.side {
+                    PositionSideLabel::Long => bar.low <= pos.liq_price,
+                    PositionSideLabel::Short => bar.high >= pos.liq_price,
+                };
             if hit_liq {
                 liquidations += 1;
                 closed_reason = Some((pos.liq_price, "强平", true));
@@ -177,33 +257,33 @@ pub fn run_backtest(
                     if hit_2r && pos.qty * 0.5 >= spec.min_qty {
                         let half_qty = pos.qty * 0.5;
                         let half_margin = pos.margin_used * 0.5;
+                        let half_entry_fee = pos.entry_fee_usdt * 0.5;
                         let exit_px = apply_fill_slippage(
                             target_2r,
                             pos.side == PositionSideLabel::Short,
                         );
-                        let (net_pnl, fee) =
-                            compute_trade_pnl_and_fee(pos.side, pos.entry_price, exit_px, half_qty);
-                        cash += half_margin + net_pnl;
+                        settle_backtest_trade(
+                            &mut trades,
+                            &mut trade_seq,
+                            &mut cash,
+                            &sym,
+                            risk.max_leverage,
+                            pos.side,
+                            pos.entry_price,
+                            exit_px,
+                            half_qty,
+                            half_margin,
+                            half_entry_fee,
+                            pos.opened_at_ms,
+                            bar.close_time_ms,
+                            "2R 减半保本",
+                            false,
+                        );
                         pos.qty -= half_qty;
                         pos.margin_used -= half_margin;
+                        pos.entry_fee_usdt -= half_entry_fee;
                         pos.partial_taken = true;
                         pos.stop_price = pos.entry_price;
-                        trade_seq += 1;
-                        trades.push(SimulatedTrade {
-                            id: format!("bt-{trade_seq}"),
-                            symbol: sym.clone(),
-                            side: pos.side,
-                            entry_price: pos.entry_price,
-                            exit_price: exit_px,
-                            qty: half_qty,
-                            leverage: risk.max_leverage,
-                            pnl_usdt: net_pnl,
-                            pnl_pct: (net_pnl / half_margin.max(1e-6)) * 100.0,
-                            fee_usdt: fee,
-                            close_reason: "2R 减半保本".into(),
-                            opened_at_ms: pos.opened_at_ms,
-                            closed_at_ms: bar.close_time_ms,
-                        });
                     }
                     if let Some(tp) = pos.take_profit {
                         let hit_tp = match pos.side {
@@ -219,28 +299,23 @@ pub fn run_backtest(
             }
 
             if let Some((exit_px, reason, is_liq)) = closed_reason {
-                let (net_pnl, fee) = if is_liq {
-                    (-pos.margin_used, 0.0)
-                } else {
-                    compute_trade_pnl_and_fee(pos.side, pos.entry_price, exit_px, pos.qty)
-                };
-                cash = (cash + pos.margin_used + net_pnl).max(0.0);
-                trade_seq += 1;
-                trades.push(SimulatedTrade {
-                    id: format!("bt-{trade_seq}"),
-                    symbol: sym.clone(),
-                    side: pos.side,
-                    entry_price: pos.entry_price,
-                    exit_price: exit_px,
-                    qty: pos.qty,
-                    leverage: risk.max_leverage,
-                    pnl_usdt: net_pnl,
-                    pnl_pct: (net_pnl / pos.margin_used.max(1e-6)) * 100.0,
-                    fee_usdt: fee,
-                    close_reason: reason.into(),
-                    opened_at_ms: pos.opened_at_ms,
-                    closed_at_ms: bar.close_time_ms,
-                });
+                settle_backtest_trade(
+                    &mut trades,
+                    &mut trade_seq,
+                    &mut cash,
+                    &sym,
+                    risk.max_leverage,
+                    pos.side,
+                    pos.entry_price,
+                    exit_px,
+                    pos.qty,
+                    pos.margin_used,
+                    pos.entry_fee_usdt,
+                    pos.opened_at_ms,
+                    bar.close_time_ms,
+                    reason,
+                    is_liq,
+                );
             } else {
                 open_pos = Some(pos);
             }
@@ -261,25 +336,23 @@ pub fn run_backtest(
             circuit_locked_day = Some(day_bucket);
             if let Some(pos) = open_pos.take() {
                 let exit_px = apply_fill_slippage(bar.close, pos.side == PositionSideLabel::Short);
-                let (net_pnl, fee) =
-                    compute_trade_pnl_and_fee(pos.side, pos.entry_price, exit_px, pos.qty);
-                cash = (cash + pos.margin_used + net_pnl).max(0.0);
-                trade_seq += 1;
-                trades.push(SimulatedTrade {
-                    id: format!("bt-{trade_seq}"),
-                    symbol: sym.clone(),
-                    side: pos.side,
-                    entry_price: pos.entry_price,
-                    exit_price: exit_px,
-                    qty: pos.qty,
-                    leverage: risk.max_leverage,
-                    pnl_usdt: net_pnl,
-                    pnl_pct: (net_pnl / pos.margin_used.max(1e-6)) * 100.0,
-                    fee_usdt: fee,
-                    close_reason: "日内回撤熔断平仓".into(),
-                    opened_at_ms: pos.opened_at_ms,
-                    closed_at_ms: bar.close_time_ms,
-                });
+                settle_backtest_trade(
+                    &mut trades,
+                    &mut trade_seq,
+                    &mut cash,
+                    &sym,
+                    risk.max_leverage,
+                    pos.side,
+                    pos.entry_price,
+                    exit_px,
+                    pos.qty,
+                    pos.margin_used,
+                    pos.entry_fee_usdt,
+                    pos.opened_at_ms,
+                    bar.close_time_ms,
+                    "日内回撤熔断平仓",
+                    false,
+                );
             }
         }
 
@@ -310,25 +383,23 @@ pub fn run_backtest(
                     if let Some(pos) = open_pos.take() {
                         let exit_px =
                             apply_fill_slippage(bar.close, pos.side == PositionSideLabel::Short);
-                        let (net_pnl, fee) =
-                            compute_trade_pnl_and_fee(pos.side, pos.entry_price, exit_px, pos.qty);
-                        cash = (cash + pos.margin_used + net_pnl).max(0.0);
-                        trade_seq += 1;
-                        trades.push(SimulatedTrade {
-                            id: format!("bt-{trade_seq}"),
-                            symbol: sym.clone(),
-                            side: pos.side,
-                            entry_price: pos.entry_price,
-                            exit_price: exit_px,
-                            qty: pos.qty,
-                            leverage: risk.max_leverage,
-                            pnl_usdt: net_pnl,
-                            pnl_pct: (net_pnl / pos.margin_used.max(1e-6)) * 100.0,
-                            fee_usdt: fee,
-                            close_reason: sig.reason,
-                            opened_at_ms: pos.opened_at_ms,
-                            closed_at_ms: bar.close_time_ms,
-                        });
+                        settle_backtest_trade(
+                            &mut trades,
+                            &mut trade_seq,
+                            &mut cash,
+                            &sym,
+                            risk.max_leverage,
+                            pos.side,
+                            pos.entry_price,
+                            exit_px,
+                            pos.qty,
+                            pos.margin_used,
+                            pos.entry_fee_usdt,
+                            pos.opened_at_ms,
+                            bar.close_time_ms,
+                            sig.reason,
+                            false,
+                        );
                     }
                 }
                 SignalAction::AddPyramid => {
@@ -355,6 +426,7 @@ pub fn run_backtest(
                                         (pos.entry_price * pos.qty + entry_px * add_qty) / total_qty;
                                     pos.qty = total_qty;
                                     pos.margin_used += add_margin;
+                                    pos.entry_fee_usdt += open_fee;
                                     pos.stop_price = match pos.side {
                                         PositionSideLabel::Long => pos.stop_price.max(new_stop),
                                         PositionSideLabel::Short => pos.stop_price.min(new_stop),
@@ -413,6 +485,7 @@ pub fn run_backtest(
                                         take_profit: sig.take_profit_price,
                                         qty,
                                         margin_used,
+                                        entry_fee_usdt: open_fee,
                                         liq_price,
                                         partial_taken: false,
                                         pyramid_count: 0,
@@ -463,24 +536,36 @@ pub fn run_backtest(
     // Close leftover position cleanly at last close for report summary
     if let (Some(pos), Some(last_bar)) = (open_pos.take(), bars.last()) {
         let exit_px = apply_fill_slippage(last_bar.close, pos.side == PositionSideLabel::Short);
-        let (net_pnl, fee) = compute_trade_pnl_and_fee(pos.side, pos.entry_price, exit_px, pos.qty);
-        cash = (cash + pos.margin_used + net_pnl).max(0.0);
-        trade_seq += 1;
-        trades.push(SimulatedTrade {
-            id: format!("bt-{trade_seq}"),
-            symbol: sym.clone(),
-            side: pos.side,
-            entry_price: pos.entry_price,
-            exit_price: exit_px,
-            qty: pos.qty,
-            leverage: risk.max_leverage,
-            pnl_usdt: net_pnl,
-            pnl_pct: (net_pnl / pos.margin_used.max(1e-6)) * 100.0,
-            fee_usdt: fee,
-            close_reason: "回测期末结算".into(),
-            opened_at_ms: pos.opened_at_ms,
-            closed_at_ms: last_bar.close_time_ms,
-        });
+        settle_backtest_trade(
+            &mut trades,
+            &mut trade_seq,
+            &mut cash,
+            &sym,
+            risk.max_leverage,
+            pos.side,
+            pos.entry_price,
+            exit_px,
+            pos.qty,
+            pos.margin_used,
+            pos.entry_fee_usdt,
+            pos.opened_at_ms,
+            last_bar.close_time_ms,
+            "回测期末结算",
+            false,
+        );
+        let settled_equity = cash.max(0.0);
+        let settled_dd = if peak_equity > 0.0 {
+            ((peak_equity - settled_equity) / peak_equity).max(0.0) * 100.0
+        } else {
+            0.0
+        };
+        if settled_dd > max_dd_pct {
+            max_dd_pct = settled_dd;
+        }
+        if let Some(last_pt) = equity_curve.last_mut() {
+            last_pt.equity_usdt = (settled_equity * 100.0).round() / 100.0;
+            last_pt.drawdown_pct = (settled_dd * 100.0).round() / 100.0;
+        }
     }
 
     let final_equity = equity_curve
@@ -509,11 +594,11 @@ pub fn run_backtest(
     } else {
         0.0
     };
-    let sharpe_ratio = compute_sharpe(&bar_returns);
+    let sharpe_ratio = compute_sharpe(&bar_returns, &effective_interval);
 
     BacktestReport {
         symbol: sym,
-        interval: clean_cfg.interval,
+        interval: effective_interval,
         preset,
         preset_label: preset.label_zh().to_string(),
         high_risk: preset.is_high_risk(),
@@ -532,7 +617,19 @@ pub fn run_backtest(
     }
 }
 
-fn compute_sharpe(returns: &[f64]) -> f64 {
+fn bars_per_year(interval: &str) -> f64 {
+    match interval.trim() {
+        "1m" => 365.0 * 24.0 * 60.0,
+        "5m" => 365.0 * 24.0 * 12.0,
+        "15m" => 365.0 * 24.0 * 4.0,
+        "1h" => 365.0 * 24.0,
+        "4h" => 365.0 * 6.0,
+        "1d" => 365.0,
+        _ => 365.0 * 24.0 * 4.0,
+    }
+}
+
+fn compute_sharpe(returns: &[f64], interval: &str) -> f64 {
     if returns.len() < 4 {
         return 0.0;
     }
@@ -543,7 +640,7 @@ fn compute_sharpe(returns: &[f64]) -> f64 {
     if std <= 1e-9 {
         0.0
     } else {
-        (mean / std) * (365.0_f64).sqrt()
+        (mean / std) * bars_per_year(interval).sqrt()
     }
 }
 
@@ -584,5 +681,174 @@ mod tests {
         assert!(report.total_trades >= 1, "Expected at least one simulated trade");
         assert!(report.max_drawdown_pct < 20.0);
         assert_eq!(report.liquidation_count, 0);
+    }
+
+    #[test]
+    fn test_backtest_cross_day_anchor_includes_unrealized_pnl() {
+        // Part A: Overnight profit pullback must trigger next-day breaker even if equity > initial capital
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar((39 + i) * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        // Bar 94 (day 0): breakout opens Long at ~121.04 (TP ~129.0, SL ~117.0)
+        bars.push(make_bar(94 * 900_000, 114.5, 121.5, 114.2, 121.0));
+        // Bar 95 (last bar of day 0): rallies to 126.5 (< 2R/TP, large unrealized profit -> equity > 1060)
+        bars.push(make_bar(95 * 900_000, 121.0, 126.8, 120.8, 126.5));
+        // Bar 96 (first bar of day 1, open_time_ms = 86_400_000): pulls back to 122.0 (> entry 121.04, > SL 117.0)
+        // Equity stays > 1000 initial capital, yet drops > 3% from day-0 closing equity (~1065 -> ~1010)
+        bars.push(make_bar(96 * 900_000, 126.5, 126.6, 121.8, 122.0));
+        let risk = StrategyRiskConfig {
+            risk_per_trade_pct: 5.0,
+            max_leverage: 20,
+            daily_max_drawdown_pct: 3.0,
+            initial_capital_usdt: 1_000.0,
+            ..Default::default()
+        };
+        let report_a = run_backtest("SOLUSDT", "15m", StrategyPreset::TrendBreakout, &bars, &risk);
+        assert!(
+            report_a
+                .trades
+                .iter()
+                .any(|t| t.close_reason.contains("日内回撤熔断")),
+            "overnight profit pullback >3% from day-start equity must trigger daily breaker; trades: {:?}",
+            report_a.trades
+        );
+
+        // Part B: Small overnight floating loss (~ -2.5%) + small next-day dip (~ -0.8%) must NOT falsely trigger
+        // because intraday drawdown from day-start equity is < 3% (whereas from initial capital it exceeds 3%).
+        let mut bars_b = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars_b.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        // Open at bar 55 (121.0), stay near 120.5 on bar 56..95? Put breakout at bar 95 (last bar of day 0) or dip gently on day 0
+        bars_b.push(make_bar(95 * 900_000, 114.5, 121.5, 114.2, 121.0));
+        // Shift timestamps so bar 55 is actually bar 95 (day 0 last bar)
+        let mut shifted_b = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            let ts = (40 + i) * 900_000;
+            shifted_b.push(make_bar(ts, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        // Day 0 bar 94 opens Long at 121.0, Day 0 bar 95 dips slightly (~ -2.2% equity)
+        shifted_b.push(make_bar(94 * 900_000, 114.5, 121.5, 114.2, 121.0));
+        shifted_b.push(make_bar(95 * 900_000, 121.0, 121.1, 119.5, 119.6));
+        // Day 1 bar 96 dips another tiny bit (~ -1.0% equity, total from initial ~ -3.2% >= 3%, but intraday ~ -1.0% < 3%)
+        shifted_b.push(make_bar(96 * 900_000, 119.6, 119.7, 118.9, 118.95));
+
+        let risk_b = StrategyRiskConfig {
+            risk_per_trade_pct: 5.0,
+            max_leverage: 10,
+            daily_max_drawdown_pct: 3.0,
+            initial_capital_usdt: 1_000.0,
+            ..Default::default()
+        };
+        let report_b = run_backtest(
+            "SOLUSDT",
+            "15m",
+            StrategyPreset::TrendBreakout,
+            &shifted_b,
+            &risk_b,
+        );
+        assert!(
+            !report_b
+                .trades
+                .iter()
+                .any(|t| t.close_reason.contains("日内回撤熔断")),
+            "small intraday dip after overnight floating loss must not falsely trigger daily breaker; trades: {:?}",
+            report_b.trades
+        );
+    }
+
+    #[test]
+    fn test_backtest_round_trip_fees_reconcile_equity_and_trades() {
+        let mut bars = Vec::new();
+        for i in 0..60 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        for i in 60..110 {
+            let wave = if i % 4 == 0 { -1.2 } else { 0.6 };
+            let p = 115.0 + ((i - 60) as f64) * 0.9 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.5, p + 1.2, p - 0.8, p));
+        }
+        for i in 110..150 {
+            let wave = if i % 4 == 0 { 1.0 } else { -0.5 };
+            let p = 160.0 - ((i - 110) as f64) * 0.9 + wave;
+            bars.push(make_bar(i * 900_000, p + 0.6, p + 1.0, p - 1.1, p));
+        }
+
+        let report = run_backtest(
+            "BTCUSDT",
+            "15m",
+            StrategyPreset::TrendBreakout,
+            &bars,
+            &StrategyRiskConfig::default(),
+        );
+        assert!(!report.trades.is_empty());
+        for t in &report.trades {
+            if !t.close_reason.contains("强平") {
+                let close_only_fee = t.exit_price * t.qty * TAKER_FEE_RATE;
+                assert!(
+                    t.fee_usdt > close_only_fee * 1.5,
+                    "trade {} fee_usdt ({}) must include entry + exit fees (close_only={})",
+                    t.id,
+                    t.fee_usdt,
+                    close_only_fee
+                );
+            }
+        }
+        let sum_pnl: f64 = report.trades.iter().map(|t| t.pnl_usdt).sum();
+        let equity_delta = report.final_equity_usdt - report.initial_capital_usdt;
+        assert!(
+            (equity_delta - sum_pnl).abs() <= 0.05,
+            "final_equity delta ({equity_delta:.4}) must reconcile with sum(trades.pnl_usdt) ({sum_pnl:.4})"
+        );
+    }
+
+    #[test]
+    fn test_backtest_sharpe_scales_with_interval_annualization() {
+        let mut bars = Vec::new();
+        for i in 0..60 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        for i in 60..110 {
+            let wave = if i % 4 == 0 { -1.2 } else { 0.6 };
+            let p = 115.0 + ((i - 60) as f64) * 0.9 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.5, p + 1.2, p - 0.8, p));
+        }
+        let risk = StrategyRiskConfig::default();
+        let r_1d = run_backtest("BTCUSDT", "1d", StrategyPreset::TrendBreakout, &bars, &risk);
+        let r_4h = run_backtest("BTCUSDT", "4h", StrategyPreset::TrendBreakout, &bars, &risk);
+        let r_1h = run_backtest("BTCUSDT", "1h", StrategyPreset::TrendBreakout, &bars, &risk);
+        let r_15m = run_backtest("BTCUSDT", "15m", StrategyPreset::TrendBreakout, &bars, &risk);
+
+        assert_eq!(r_1d.interval, "1d");
+        assert!(r_1d.sharpe_ratio.abs() > 0.01);
+        assert!(
+            ((r_4h.sharpe_ratio / r_1d.sharpe_ratio) - 6.0_f64.sqrt()).abs() < 0.08,
+            "4h vs 1d sharpe ratio should scale by sqrt(6): 4h={}, 1d={}",
+            r_4h.sharpe_ratio,
+            r_1d.sharpe_ratio
+        );
+        assert!(
+            ((r_1h.sharpe_ratio / r_1d.sharpe_ratio) - 24.0_f64.sqrt()).abs() < 0.15,
+            "1h vs 1d sharpe ratio should scale by sqrt(24): 1h={}, 1d={}",
+            r_1h.sharpe_ratio,
+            r_1d.sharpe_ratio
+        );
+        assert!(
+            ((r_15m.sharpe_ratio / r_1d.sharpe_ratio) - 96.0_f64.sqrt()).abs() < 0.25,
+            "15m vs 1d sharpe ratio should scale by sqrt(96): 15m={}, 1d={}",
+            r_15m.sharpe_ratio,
+            r_1d.sharpe_ratio
+        );
     }
 }
