@@ -990,7 +990,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             </div>
 
             {/* Right 396px Column: 1:1 Bicoin 短线精灵 Live Feed */}
-            <aside className="ar-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <aside className="ar-card ar-elf-aside">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span style={{ fontSize: 15, fontWeight: 700 }}>币coin 短线精灵实时异动流</span>
                 <button
@@ -1023,16 +1023,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 ))}
               </div>
 
-              <div
-                className="num"
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 8,
-                  maxHeight: 740,
-                  overflowY: 'auto',
-                }}
-              >
+              <div className="ar-elf-list num">
                 {filteredElf.map((item) => {
                   const bullish = isElfItemBullish(item);
                   return (
