@@ -120,10 +120,26 @@ pub struct AnomalyEmission {
 struct SymbolWindow {
     samples: VecDeque<(i64, f64)>,
     prev_price: Option<f64>,
+    last_price_ts: Option<i64>,
     prev_high: f64,
     prev_low: f64,
+    last_full_24h_ts: Option<i64>,
+    stage_high_anchor: Option<f64>,
+    stage_low_anchor: Option<f64>,
     prev_quote_vol: Option<f64>,
     minute_vols: VecDeque<(i64, f64, bool)>,
+}
+
+const STAGE_EXTREME_MIN_BREAKOUT_RATIO: f64 = 0.0001;
+
+fn is_full_24h_ticker(tick: &TickerTick) -> bool {
+    tick.open_price.is_finite()
+        && tick.open_price > 0.0
+        && tick.high_price.is_finite()
+        && tick.high_price > 0.0
+        && tick.low_price.is_finite()
+        && tick.low_price > 0.0
+        && tick.high_price >= tick.low_price
 }
 
 #[derive(Default)]
@@ -294,7 +310,9 @@ impl ShortTermElfEngine {
         }
 
         // Snapshot previous state before mutating window
+        let full_24h = is_full_24h_ticker(tick);
         let (
+            is_stale_price,
             prev_price,
             prev_high,
             prev_low,
@@ -306,11 +324,19 @@ impl ShortTermElfEngine {
             cur_min_vol,
         ) = {
             let win = self.windows.entry(sym.clone()).or_default();
-            while let Some(&(old_ts, _)) = win.samples.front() {
-                if ts.saturating_sub(old_ts) > 300_000 {
-                    win.samples.pop_front();
-                } else {
-                    break;
+            let is_stale_price =
+                ts > 0 && win.last_price_ts.is_some_and(|prev_ts| ts < prev_ts);
+            let is_stale_24h =
+                ts > 0 && win.last_full_24h_ts.is_some_and(|prev_ts| ts < prev_ts);
+            let accept_24h = full_24h && !is_stale_24h;
+
+            if !is_stale_price {
+                while let Some(&(old_ts, _)) = win.samples.front() {
+                    if ts.saturating_sub(old_ts) > 300_000 {
+                        win.samples.pop_front();
+                    } else {
+                        break;
+                    }
                 }
             }
 
@@ -327,81 +353,96 @@ impl ShortTermElfEngine {
                 max_5m = max_5m.max(s_p);
             }
 
-            // Clamp negative 24h rolling quote_volume deltas to 0.0 & taint partial/roll-off buckets
-            let is_initial_tick = win.prev_quote_vol.is_none();
-            let mut rolloff_tainted = false;
-            let qv_delta = match win.prev_quote_vol {
-                Some(prev_qv) if tick.quote_volume.is_finite() => {
-                    let raw_diff = tick.quote_volume - prev_qv;
-                    if raw_diff < -1e-6 {
-                        rolloff_tainted = true;
-                        0.0
+            // Only update rolling 24h quote_volume from fresh full 24h tickers (never stale REST or partial ticks)
+            let (vol_surge_ratio, cur_min_vol) = if accept_24h && tick.quote_volume.is_finite() {
+                let is_initial_tick = win.prev_quote_vol.is_none();
+                let mut rolloff_tainted = false;
+                let qv_delta = match win.prev_quote_vol {
+                    Some(prev_qv) => {
+                        let raw_diff = tick.quote_volume - prev_qv;
+                        if raw_diff < -1e-6 {
+                            rolloff_tainted = true;
+                            0.0
+                        } else {
+                            raw_diff.max(0.0)
+                        }
+                    }
+                    None => 0.0,
+                };
+                win.prev_quote_vol = Some(tick.quote_volume);
+
+                let min_bucket = ts.div_euclid(60_000);
+                match win.minute_vols.back_mut() {
+                    Some((b, vol, tainted)) if *b == min_bucket => {
+                        *vol += qv_delta;
+                        if rolloff_tainted || is_initial_tick {
+                            *tainted = true;
+                        }
+                    }
+                    _ => {
+                        win.minute_vols.push_back((
+                            min_bucket,
+                            qv_delta,
+                            is_initial_tick || rolloff_tainted,
+                        ));
+                        while win.minute_vols.len() > 8 {
+                            win.minute_vols.pop_front();
+                        }
+                    }
+                }
+
+                let (cur_min_vol, cur_tainted) = win
+                    .minute_vols
+                    .back()
+                    .map(|x| (x.1, x.2))
+                    .unwrap_or((0.0, true));
+                let prior_pos: Vec<f64> = win
+                    .minute_vols
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .filter(|&&(_, v, tainted)| !tainted && v > 0.0)
+                    .map(|x| x.1)
+                    .collect();
+                let ratio = if !cur_tainted && prior_pos.len() >= 3 {
+                    let avg = prior_pos.iter().sum::<f64>() / (prior_pos.len() as f64);
+                    if avg > 1e-6 && cur_min_vol >= 500_000.0 {
+                        Some(cur_min_vol / avg)
                     } else {
-                        raw_diff.max(0.0)
+                        None
                     }
-                }
-                _ => 0.0,
-            };
-            win.prev_quote_vol = Some(tick.quote_volume);
-
-            let min_bucket = ts.div_euclid(60_000);
-            match win.minute_vols.back_mut() {
-                Some((b, vol, tainted)) if *b == min_bucket => {
-                    *vol += qv_delta;
-                    if rolloff_tainted || is_initial_tick {
-                        *tainted = true;
-                    }
-                }
-                _ => {
-                    win.minute_vols.push_back((
-                        min_bucket,
-                        qv_delta,
-                        is_initial_tick || rolloff_tainted,
-                    ));
-                    while win.minute_vols.len() > 8 {
-                        win.minute_vols.pop_front();
-                    }
-                }
-            }
-
-            let (cur_min_vol, cur_tainted) = win
-                .minute_vols
-                .back()
-                .map(|x| (x.1, x.2))
-                .unwrap_or((0.0, true));
-            let prior_pos: Vec<f64> = win
-                .minute_vols
-                .iter()
-                .rev()
-                .skip(1)
-                .filter(|&&(_, v, tainted)| !tainted && v > 0.0)
-                .map(|x| x.1)
-                .collect();
-            let vol_surge_ratio = if !cur_tainted && prior_pos.len() >= 3 {
-                let avg = prior_pos.iter().sum::<f64>() / (prior_pos.len() as f64);
-                if avg > 1e-6 && cur_min_vol >= 500_000.0 {
-                    Some(cur_min_vol / avg)
                 } else {
                     None
-                }
+                };
+                (ratio, cur_min_vol)
             } else {
-                None
+                (None, 0.0)
             };
 
             let pp = win.prev_price;
             let ph = win.prev_high;
             let pl = win.prev_low;
 
-            win.samples.push_back((ts, price));
-            win.prev_price = Some(price);
-            if tick.high_price > 0.0 {
-                win.prev_high = tick.high_price;
+            if !is_stale_price {
+                win.samples.push_back((ts, price));
+                win.prev_price = Some(price);
+                if ts > 0 {
+                    win.last_price_ts = Some(ts);
+                }
             }
-            if tick.low_price > 0.0 {
+            if accept_24h {
+                win.prev_high = tick.high_price;
                 win.prev_low = tick.low_price;
+                if ts > 0 {
+                    win.last_full_24h_ts = Some(ts);
+                }
+            } else if !is_stale_price && win.prev_high > 0.0 && win.prev_low > 0.0 {
+                win.prev_high = win.prev_high.max(price);
+                win.prev_low = win.prev_low.min(price);
             }
 
             (
+                is_stale_price,
                 pp,
                 ph,
                 pl,
@@ -414,7 +455,10 @@ impl ShortTermElfEngine {
             )
         };
 
-        // Initial session tick seeds baseline only — never fire IntegerBreakout / StageExtreme / RapidMove on tick 0
+        // Ignore out-of-order stale ticks and seed baseline on tick 0 without emitting price-move anomalies
+        if is_stale_price {
+            return out;
+        }
         let Some(prev_p) = prev_price else {
             return out;
         };
@@ -523,8 +567,53 @@ impl ShortTermElfEngine {
             }
         }
 
-        // 4) StageExtreme (rolling 24h High / 24h Low breakout without sticky all-time ratchet)
-        if prev_high > 0.0 && prev_p <= prev_high && price > prev_high {
+        // 4) StageExtreme (rolling 24h High / 24h Low breakout with >= 1bps confirmation)
+        let has_valid_range = prev_high > prev_low && prev_high > 0.0 && prev_low > 0.0;
+        let (high_trigger, low_trigger) = {
+            let win = self.windows.entry(sym.clone()).or_default();
+            if has_valid_range {
+                if prev_p <= prev_high && price > prev_high {
+                    win.stage_high_anchor = Some(match win.stage_high_anchor {
+                        Some(a) => a.min(prev_high),
+                        None => prev_high,
+                    });
+                }
+                if prev_p >= prev_low && price < prev_low {
+                    win.stage_low_anchor = Some(match win.stage_low_anchor {
+                        Some(a) => a.max(prev_low),
+                        None => prev_low,
+                    });
+                }
+            }
+
+            let high_hit = match win.stage_high_anchor {
+                Some(anchor) if !has_valid_range || price <= anchor => {
+                    win.stage_high_anchor = None;
+                    None
+                }
+                Some(anchor) if price >= anchor * (1.0 + STAGE_EXTREME_MIN_BREAKOUT_RATIO) => {
+                    win.stage_high_anchor = None;
+                    Some(anchor)
+                }
+                _ => None,
+            };
+
+            let low_hit = match win.stage_low_anchor {
+                Some(anchor) if !has_valid_range || price >= anchor => {
+                    win.stage_low_anchor = None;
+                    None
+                }
+                Some(anchor) if price <= anchor * (1.0 - STAGE_EXTREME_MIN_BREAKOUT_RATIO) => {
+                    win.stage_low_anchor = None;
+                    Some(anchor)
+                }
+                _ => None,
+            };
+
+            (high_hit, low_hit)
+        };
+
+        if let Some(anchor_high) = high_trigger {
             let key = format!("elf:{sym}:stage_high");
             if self.try_claim_cooldown(&key, ts, cd_ms) {
                 out.push(self.build_emission(
@@ -532,7 +621,7 @@ impl ShortTermElfEngine {
                     &sym,
                     true,
                     format!("[短线精灵] {sym} 刷新 24H 阶段新高"),
-                    format!("突破前高 {prev_high:.4} -> 现价 {price:.4}"),
+                    format!("突破前高 {anchor_high:.4} -> 现价 {price:.4}"),
                     price,
                     None,
                     None,
@@ -542,7 +631,7 @@ impl ShortTermElfEngine {
                     None,
                 ));
             }
-        } else if prev_low > 0.0 && prev_p >= prev_low && price < prev_low {
+        } else if let Some(anchor_low) = low_trigger {
             let key = format!("elf:{sym}:stage_low");
             if self.try_claim_cooldown(&key, ts, cd_ms) {
                 out.push(self.build_emission(
@@ -550,7 +639,7 @@ impl ShortTermElfEngine {
                     &sym,
                     false,
                     format!("[短线精灵] {sym} 跌破 24H 阶段新低"),
-                    format!("失守前低 {prev_low:.4} -> 现价 {price:.4}"),
+                    format!("失守前低 {anchor_low:.4} -> 现价 {price:.4}"),
                     price,
                     None,
                     None,
@@ -1091,5 +1180,199 @@ mod tests {
             first_cd_key, second_cd_key,
             "Re-armed one-shot rule must get a fresh phone cooldown key"
         );
+    }
+
+    #[test]
+    fn test_stage_extreme_ignores_partial_trade_ticks_and_sub_bps_jitter() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![];
+
+        // Partial tick before any 24h baseline must NEVER seed fake 24h bounds
+        let unseeded_partial = TickerTick {
+            symbol: "ETHUSDT".into(),
+            last_price: 1_444.78,
+            open_price: 0.0,
+            high_price: 1_444.78,
+            low_price: 1_444.78,
+            quote_volume: 0.0,
+            event_time_ms: 1_000,
+        };
+        assert!(engine
+            .ingest_ticker(&unseeded_partial, &cfg, &mut rules)
+            .is_empty());
+
+        let unseeded_drop = TickerTick {
+            symbol: "ETHUSDT".into(),
+            last_price: 1_444.61,
+            open_price: 0.0,
+            high_price: 1_444.61,
+            low_price: 1_444.61,
+            quote_volume: 0.0,
+            event_time_ms: 2_000,
+        };
+        assert!(
+            !engine
+                .ingest_ticker(&unseeded_drop, &cfg, &mut rules)
+                .iter()
+                .any(|e| e.item.kind == AnomalyKind::StageExtreme),
+            "Partial ticks before 24h baseline must never emit StageExtreme"
+        );
+
+        // Seed BTCUSDT with authentic 24h bounds (46,045.30 ~ 48,750.00), mid-range price 47,500
+        assert!(engine
+            .ingest_ticker(
+                &mk_tick("BTCUSDT", 47_500.0, 48_750.0, 46_045.30, 1.5e9, 10_000),
+                &cfg,
+                &mut rules
+            )
+            .is_empty());
+
+        // Mid-range partial trade/kline ticks (open_price = 0) with $0.10 oscillations must NEVER overwrite 24h bounds or trigger StageExtreme
+        for (idx, p) in [47_547.6, 47_547.7, 47_496.5, 47_496.4, 47_496.5]
+            .into_iter()
+            .enumerate()
+        {
+            let partial = TickerTick {
+                symbol: "BTCUSDT".into(),
+                last_price: p,
+                open_price: 0.0,
+                high_price: p,
+                low_price: p,
+                quote_volume: 0.0,
+                event_time_ms: 11_000 + (idx as i64) * 1_000,
+            };
+            let em = engine.ingest_ticker(&partial, &cfg, &mut rules);
+            assert!(
+                !em.iter().any(|e| e.item.kind == AnomalyKind::StageExtreme),
+                "Mid-range partial tick at {p} must not emit StageExtreme"
+            );
+            assert!(
+                !em.iter().any(|e| e.item.kind == AnomalyKind::VolumeSurge),
+                "Partial tick quote_volume=0 must not corrupt VolumeSurge"
+            );
+        }
+
+        // Sub-1bps ($0.10) poke at the real 24h high/low boundary must NOT spam StageExtreme
+        let poke_high = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 48_750.1, 48_750.1, 46_045.30, 1.501e9, 20_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            !poke_high.iter().any(|e| e.item.kind == AnomalyKind::StageExtreme),
+            "$0.10 poke past 24h high must be filtered as micro-jitter"
+        );
+
+        // Pull back inside range resets armed breakout anchor
+        let _ = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 48_745.0, 48_750.1, 46_045.30, 1.502e9, 21_000),
+            &cfg,
+            &mut rules,
+        );
+
+        // Genuine gradual breakout (>= 1 bps above 48,750.1 -> e.g. 48,751.0 then 48,756.0) MUST emit StageExtreme
+        let step1 = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 48_751.0, 48_751.0, 46_045.30, 1.503e9, 22_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(!step1.iter().any(|e| e.item.kind == AnomalyKind::StageExtreme));
+
+        let step2 = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 48_756.0, 48_756.0, 46_045.30, 1.504e9, 23_000),
+            &cfg,
+            &mut rules,
+        );
+        let high_em = step2
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::StageExtreme)
+            .expect("Genuine >=1bps gradual 24h high breakout must emit StageExtreme");
+        assert!(high_em.item.is_bullish);
+        assert!(high_em.item.headline.contains("刷新 24H 阶段新高"));
+        assert!(high_em.item.detail.contains("48750.1000"));
+
+        // Genuine breakdown below 24h low (46,045.30 -> 46,038.0) via partial live tick MUST emit bearish StageExtreme
+        let brk_low = engine.ingest_ticker(
+            &TickerTick {
+                symbol: "BTCUSDT".into(),
+                last_price: 46_038.0,
+                open_price: 0.0,
+                high_price: 0.0,
+                low_price: 0.0,
+                quote_volume: 0.0,
+                event_time_ms: 24_000,
+            },
+            &cfg,
+            &mut rules,
+        );
+        let low_em = brk_low
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::StageExtreme)
+            .expect("Genuine >=1bps 24h low breakdown must emit StageExtreme");
+        assert!(!low_em.item.is_bullish);
+        assert!(low_em.item.headline.contains("跌破 24H 阶段新低"));
+    }
+
+    #[test]
+    fn test_stage_extreme_staircase_micro_pullback_and_stale_rest_snapshot_guard() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![];
+
+        // 1) Seed 24h range 88,000 ~ 90,000
+        assert!(engine
+            .ingest_ticker(
+                &mk_tick("BTCUSDT", 89_990.0, 90_000.0, 88_000.0, 1.0e9, 100_000),
+                &cfg,
+                &mut rules
+            )
+            .is_empty());
+
+        // 2) Poke above 90,000 to 90,002 (+0.22 bps), then micro-pullback to 90,001.5 (still > 90,000)
+        assert!(!engine
+            .ingest_ticker(
+                &mk_tick("BTCUSDT", 90_002.0, 90_002.0, 88_000.0, 1.001e9, 101_000),
+                &cfg,
+                &mut rules
+            )
+            .iter()
+            .any(|e| e.item.kind == AnomalyKind::StageExtreme));
+        assert!(!engine
+            .ingest_ticker(
+                &mk_tick("BTCUSDT", 90_001.5, 90_002.0, 88_000.0, 1.002e9, 102_000),
+                &cfg,
+                &mut rules
+            )
+            .iter()
+            .any(|e| e.item.kind == AnomalyKind::StageExtreme));
+
+        // 3) Staircase continuation to 90,010 (+1.11 bps over original 90,000 anchor) MUST still emit StageExtreme!
+        let staircase = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 90_010.0, 90_010.0, 88_000.0, 1.003e9, 103_000),
+            &cfg,
+            &mut rules,
+        );
+        let hit = staircase
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::StageExtreme)
+            .expect("Staircase micro-pullback above anchor must not suppress >=1bps breakout");
+        assert!(hit.item.detail.contains("90000.0000"));
+
+        // 4) Stale out-of-order REST snapshot (older ts=99_000, lower 24h high=89_500) must NOT roll back 24h bounds
+        assert!(engine
+            .ingest_ticker(
+                &mk_tick("BTCUSDT", 89_400.0, 89_500.0, 88_000.0, 0.99e9, 99_000),
+                &cfg,
+                &mut rules
+            )
+            .is_empty());
+        // Subsequent fresh tick at 89,900 (< real 90,010 high) must NOT false-trigger against stale 89,500
+        let after_stale = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 89_900.0, 90_010.0, 88_000.0, 1.004e9, 104_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(!after_stale.iter().any(|e| e.item.kind == AnomalyKind::StageExtreme));
     }
 }

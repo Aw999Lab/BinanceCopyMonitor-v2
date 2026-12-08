@@ -34,6 +34,7 @@ import {
   layoutLiquidationBandOverlays,
   type LiquidationOverlayLayoutResult,
 } from './liqOverlayLayout';
+import { isElfItemBullish, sortElfAnomaliesDesc } from '../anomaly-radar/elfFeed';
 
 export const FUTURES_INTERVALS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
 export type FuturesInterval = (typeof FUTURES_INTERVALS)[number];
@@ -981,7 +982,7 @@ export function FuturesWorkspaceView({
               <div className="sym-stat">
                 <span className="sym-stat-k">24h最高价</span>
                 <span className="sym-stat-v">
-                  {activeTick
+                  {activeTick && activeTick.high_price > 0
                     ? formatByPrecision(activeTick.high_price, symbolSpec.price_precision)
                     : '--'}
                 </span>
@@ -990,7 +991,7 @@ export function FuturesWorkspaceView({
               <div className="sym-stat">
                 <span className="sym-stat-k">24h最低价</span>
                 <span className="sym-stat-v">
-                  {activeTick
+                  {activeTick && activeTick.low_price > 0
                     ? formatByPrecision(activeTick.low_price, symbolSpec.price_precision)
                     : '--'}
                 </span>
@@ -1989,36 +1990,41 @@ export function FuturesWorkspaceView({
 
           {midTab === 'anomaly' ? (
             <div className="num" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {elfAnomalies.slice(0, 6).map((item) => (
-                <div
-                  key={item.id}
-                  style={{
-                    padding: '4px 6px',
-                    borderRadius: 4,
-                    background: 'var(--color-CardBg)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 2,
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                    <b style={{ color: item.is_bullish ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                      {item.symbol}
-                    </b>
-                    <span style={{ color: 'var(--color-TertiaryText)' }}>
-                      {new Date(item.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
-                    </span>
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 11,
-                      color: item.is_bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                    }}
-                  >
-                    {item.headline}
-                  </div>
-                </div>
-              ))}
+              {sortElfAnomaliesDesc(elfAnomalies)
+                .slice(0, 6)
+                .map((item) => {
+                  const bullish = isElfItemBullish(item);
+                  return (
+                    <div
+                      key={item.id}
+                      style={{
+                        padding: '4px 6px',
+                        borderRadius: 4,
+                        background: 'var(--color-CardBg)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 2,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+                        <b style={{ color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                          {item.symbol}
+                        </b>
+                        <span style={{ color: 'var(--color-TertiaryText)' }}>
+                          {new Date(item.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                        }}
+                      >
+                        {item.headline}
+                      </div>
+                    </div>
+                  );
+                })}
               {elfAnomalies.length === 0 && (
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span>

@@ -10,6 +10,7 @@ import type {
   PriceAlertRule,
   PriceCondition,
 } from '../../bridge/types';
+import { isElfItemBullish, sortElfAnomaliesDesc } from './elfFeed';
 
 interface AnomalyRadarProps {
   bridge: BcmBridge;
@@ -263,7 +264,7 @@ export function AnomalyRadarView({
   }, [bridge, symbol, period]);
 
   const filteredElf = useMemo(
-    () => elfItems.filter((item) => matchesFilter(item.kind, elfFilter)),
+    () => sortElfAnomaliesDesc(elfItems.filter((item) => matchesFilter(item.kind, elfFilter))),
     [elfItems, elfFilter],
   );
 
@@ -910,7 +911,9 @@ export function AnomalyRadarView({
                   overflowY: 'auto',
                 }}
               >
-                {filteredElf.map((item) => (
+                {filteredElf.map((item) => {
+                  const bullish = isElfItemBullish(item);
+                  return (
                   <div key={item.id} className="ar-elf-card">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -920,10 +923,10 @@ export function AnomalyRadarView({
                             borderRadius: 4,
                             fontSize: 11,
                             fontWeight: 700,
-                            background: item.is_bullish
+                            background: bullish
                               ? 'var(--color-DepthBuyBg)'
                               : 'var(--color-DepthSellBg)',
-                            color: item.is_bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                            color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
                           }}
                         >
                           {kindBadgeLabel(item.kind)}
@@ -942,7 +945,7 @@ export function AnomalyRadarView({
                     <div
                       style={{
                         fontWeight: 600,
-                        color: item.is_bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                        color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
                       }}
                     >
                       {item.headline}
@@ -951,7 +954,8 @@ export function AnomalyRadarView({
                       {item.detail}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
 
                 {filteredElf.length === 0 && (
                   <div style={{ padding: '24px 8px', textAlign: 'center', color: 'var(--color-TertiaryText)' }}>

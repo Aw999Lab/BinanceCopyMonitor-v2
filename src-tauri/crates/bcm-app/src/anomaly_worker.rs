@@ -516,4 +516,74 @@ mod tests {
         let price_hit = make_item(AnomalyKind::PriceTargetHit, false);
         assert!(should_wake_host_popup(&price_hit));
     }
+
+    #[test]
+    fn test_coordinator_ignores_partial_trade_ticks_for_stage_extreme_after_24h_seed() {
+        let storage = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("storage");
+        let mut coord = AnomalyRuntimeCoordinator::new();
+
+        // Seed real 24h range for BTCUSDT & ETHUSDT
+        let seed_batch = vec![
+            TickerTick {
+                symbol: "BTCUSDT".into(),
+                last_price: 47_547.6,
+                open_price: 47_000.0,
+                high_price: 48_750.0,
+                low_price: 46_045.30,
+                quote_volume: 1_800_000_000.0,
+                event_time_ms: 100_000,
+            },
+            TickerTick {
+                symbol: "ETHUSDT".into(),
+                last_price: 1_444.78,
+                open_price: 1_450.0,
+                high_price: 1_517.70,
+                low_price: 1_422.95,
+                quote_volume: 900_000_000.0,
+                event_time_ms: 100_000,
+            },
+        ];
+        assert!(coord.process_ticks(&storage, &seed_batch).is_empty());
+
+        // Simulate trade/kline ticks in the middle of the 24h range
+        for (i, (btc_p, eth_p)) in [
+            (47_547.7, 1_444.61),
+            (47_496.5, 1_444.70),
+            (47_496.4, 1_444.78),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = 101_000 + (i as i64) * 1_000;
+            let btc_tick = crate::commands::trade_tick_to_ticker_update(
+                &bcm_core::PublicTradeTick {
+                    id: i as i64,
+                    symbol: "BTCUSDT".into(),
+                    price: btc_p,
+                    qty: 0.05,
+                    is_buyer_maker: false,
+                    timestamp_ms: ts,
+                },
+                ts,
+            )
+            .unwrap();
+            let eth_tick = crate::commands::trade_tick_to_ticker_update(
+                &bcm_core::PublicTradeTick {
+                    id: 100 + i as i64,
+                    symbol: "ETHUSDT".into(),
+                    price: eth_p,
+                    qty: 0.5,
+                    is_buyer_maker: true,
+                    timestamp_ms: ts,
+                },
+                ts,
+            )
+            .unwrap();
+            let out = coord.process_ticks(&storage, &[btc_tick, eth_tick]);
+            assert!(
+                !out.iter().any(|e| e.item.kind == AnomalyKind::StageExtreme),
+                "Mid-range trade ticks must not trigger StageExtreme"
+            );
+        }
+    }
 }
