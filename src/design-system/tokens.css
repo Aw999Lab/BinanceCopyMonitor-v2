@@ -986,7 +986,6 @@ html.bn-drawer-open body {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 8px;
-  margin-top: auto;
 }
 
 @media (max-width: 960px) {
@@ -1038,6 +1037,9 @@ html.bn-drawer-open body {
   .ct-cards-grid {
     grid-template-columns: 1fr;
   }
+  .ct-card-tags:empty {
+    display: none;
+  }
 }
 
 .ct-card {
@@ -1048,12 +1050,28 @@ html.bn-drawer-open body {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  height: 100%;
   cursor: pointer;
   transition: border-color 0.15s ease;
 }
 
 .ct-card:hover {
   border-color: var(--color-PrimaryYellow);
+}
+
+.ct-card-tags {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  align-items: center;
+  min-height: 18px;
+}
+
+.ct-card-bottom {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
 }
 
 .ct-loading-banner {
@@ -1074,6 +1092,7 @@ html.bn-drawer-open body {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  height: 100%;
 }
 
 .ct-skeleton-line {

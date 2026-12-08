@@ -230,4 +230,41 @@ describe('Binance design-system layout tokens', () => {
     const narrowCss = css.slice(narrowIdx);
     expect(narrowCss).toMatch(/\.ar-elf-aside\s*\{[^}]*position:\s*static;/s);
   });
+
+  it('keeps copy-trading lobby cards equal-height with reserved tag slot and bottom-pinned metrics/actions (#189)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const card = document.createElement('div');
+    card.className = 'ct-card';
+    const tags = document.createElement('div');
+    tags.className = 'ct-card-tags';
+    const bottom = document.createElement('div');
+    bottom.className = 'ct-card-bottom';
+    card.append(tags, bottom);
+    document.body.append(card);
+
+    try {
+      const cardStyle = getComputedStyle(card);
+      const tagsStyle = getComputedStyle(tags);
+      const bottomStyle = getComputedStyle(bottom);
+      expect(cardStyle.display).toBe('flex');
+      expect(cardStyle.flexDirection).toBe('column');
+      expect(cardStyle.height).toBe('100%');
+      expect(tagsStyle.display).toBe('flex');
+      expect(tagsStyle.flexWrap).toBe('wrap');
+      expect(parseFloat(tagsStyle.minHeight)).toBeGreaterThanOrEqual(18);
+      expect(bottomStyle.marginTop).toBe('auto');
+      expect(bottomStyle.display).toBe('flex');
+      expect(bottomStyle.flexDirection).toBe('column');
+    } finally {
+      card.remove();
+    }
+
+    const mobile600Idx = css.indexOf('@media (max-width: 600px)');
+    expect(mobile600Idx).toBeGreaterThan(-1);
+    const mobile600Css = css.slice(mobile600Idx);
+    expect(mobile600Css).toMatch(/\.ct-card-tags:empty\s*\{[^}]*display:\s*none;/s);
+  });
 });
