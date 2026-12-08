@@ -5,9 +5,12 @@ use bcm_core::{
     KlineBar, OrderBookSnapshot, ProxyMode, PublicTradeTick, TickerTick,
 };
 use futures_util::{SinkExt, StreamExt};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -173,6 +176,16 @@ pub fn parse_futures_market_ws_frame(raw: &str) -> Option<FuturesWsEvent> {
     }
 }
 
+async fn send_ws_pong<S, E>(ws_stream: &mut S, payload: Vec<u8>, write_timeout: Duration) -> bool
+where
+    S: futures_util::Sink<Message, Error = E> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(write_timeout, ws_stream.send(Message::Pong(payload))).await,
+        Ok(Ok(()))
+    )
+}
+
 pub fn spawn_futures_market_ws_stream(
     ws_urls: Vec<String>,
     proxy_mode: ProxyMode,
@@ -231,7 +244,12 @@ pub fn spawn_futures_market_ws_stream(
                                 }
                             }
                             Some(Ok(Message::Ping(payload))) => {
-                                let _ = ws_stream.send(Message::Pong(payload)).await;
+                                let ok =
+                                    send_ws_pong(&mut ws_stream, payload, Duration::from_secs(2))
+                                        .await;
+                                if !ok {
+                                    break;
+                                }
                             }
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                             _ => {}
@@ -338,6 +356,24 @@ pub fn spawn_anomaly_ws_stream(
     tx: mpsc::Sender<AnomalyWsEvent>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
+    spawn_anomaly_ws_stream_with_idle_timeout(
+        ws_urls,
+        proxy_mode,
+        min_whale_usdt,
+        DEFAULT_WS_IDLE_ROTATE,
+        tx,
+        cancel,
+    )
+}
+
+pub fn spawn_anomaly_ws_stream_with_idle_timeout(
+    ws_urls: Vec<String>,
+    proxy_mode: ProxyMode,
+    min_whale_usdt: f64,
+    idle_rotate: Duration,
+    tx: mpsc::Sender<AnomalyWsEvent>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
     ensure_rustls_provider();
     tokio::spawn(async move {
         if ws_urls.is_empty() {
@@ -345,6 +381,9 @@ pub fn spawn_anomaly_ws_stream(
         }
         let mut idx = 0usize;
         let mut backoff_ms = 500u64;
+        let idle_rotate = idle_rotate.max(Duration::from_millis(50));
+        let ping_interval = (idle_rotate / 2).max(Duration::from_millis(25));
+        let ping_write_timeout = Duration::from_secs(2).min(idle_rotate);
 
         while !cancel.is_cancelled() {
             let target_url = &ws_urls[idx % ws_urls.len()];
@@ -358,13 +397,35 @@ pub fn spawn_anomaly_ws_stream(
             match connect_res {
                 Ok(mut ws_stream) => {
                     backoff_ms = 500;
+                    let idle_sleep = tokio::time::sleep(idle_rotate);
+                    let ping_sleep = tokio::time::sleep(ping_interval);
+                    tokio::pin!(idle_sleep);
+                    tokio::pin!(ping_sleep);
                     loop {
                         let next_msg = tokio::select! {
                             _ = cancel.cancelled() => return,
+                            _ = &mut idle_sleep => break,
+                            _ = &mut ping_sleep => {
+                                let ping_res = tokio::time::timeout(
+                                    ping_write_timeout,
+                                    ws_stream.send(Message::Ping(Vec::new())),
+                                )
+                                .await;
+                                if !matches!(ping_res, Ok(Ok(()))) {
+                                    break;
+                                }
+                                ping_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + ping_interval);
+                                continue;
+                            }
                             msg = ws_stream.next() => msg,
                         };
                         match next_msg {
                             Some(Ok(Message::Text(txt))) => {
+                                let now = tokio::time::Instant::now();
+                                idle_sleep.as_mut().reset(now + idle_rotate);
+                                ping_sleep.as_mut().reset(now + ping_interval);
                                 if let Some(ev) = parse_anomaly_ws_frame(&txt, min_whale_usdt) {
                                     if tx.send(ev).await.is_err() {
                                         return;
@@ -372,6 +433,9 @@ pub fn spawn_anomaly_ws_stream(
                                 }
                             }
                             Some(Ok(Message::Binary(bin))) => {
+                                let now = tokio::time::Instant::now();
+                                idle_sleep.as_mut().reset(now + idle_rotate);
+                                ping_sleep.as_mut().reset(now + ping_interval);
                                 if let Ok(txt) = std::str::from_utf8(&bin) {
                                     if let Some(ev) = parse_anomaly_ws_frame(txt, min_whale_usdt) {
                                         if tx.send(ev).await.is_err() {
@@ -381,7 +445,17 @@ pub fn spawn_anomaly_ws_stream(
                                 }
                             }
                             Some(Ok(Message::Ping(payload))) => {
-                                let _ = ws_stream.send(Message::Pong(payload)).await;
+                                let now = tokio::time::Instant::now();
+                                idle_sleep.as_mut().reset(now + idle_rotate);
+                                ping_sleep.as_mut().reset(now + ping_interval);
+                                if !send_ws_pong(&mut ws_stream, payload, ping_write_timeout).await {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Pong(_))) => {
+                                let now = tokio::time::Instant::now();
+                                idle_sleep.as_mut().reset(now + idle_rotate);
+                                ping_sleep.as_mut().reset(now + ping_interval);
                             }
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                             _ => {}
@@ -467,163 +541,534 @@ pub fn parse_mini_ticker_frame(raw_json: &str) -> Vec<TickerTick> {
     out
 }
 
-fn parse_http_proxy_host_port(proxy_url: &str) -> Option<(String, u16)> {
-    let rest = proxy_url
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| proxy_url.trim().strip_prefix("https://"))?;
-    let authority = rest.split('/').next()?;
-    let host_port = authority.rsplit('@').next()?;
-    if let Some((h, p)) = host_port.rsplit_once(':') {
-        let port = p.parse::<u16>().ok()?;
-        Some((h.to_string(), port))
-    } else {
-        Some((host_port.to_string(), 8080))
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProxyScheme {
+    Http,
+    Https,
+    Socks5,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxySpec {
+    scheme: ProxyScheme,
+    host: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+enum WsUnderlyingStream {
+    Tcp(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for WsUnderlyingStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
     }
+}
+
+impl AsyncWrite for WsUnderlyingStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+fn percent_decode_str(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(val) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn parse_proxy_url_spec(proxy_url: &str) -> Result<ProxySpec, String> {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() {
+        return Err("proxy url is empty".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid proxy url: {e}"))?;
+    let scheme = match parsed.scheme().to_ascii_lowercase().as_str() {
+        "http" => ProxyScheme::Http,
+        "https" => ProxyScheme::Https,
+        "socks5" | "socks5h" | "socks" => ProxyScheme::Socks5,
+        other => return Err(format!("unsupported proxy scheme: {other}")),
+    };
+    let host = parsed
+        .host_str()
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string())
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "proxy url missing host".to_string())?;
+    let port = parsed.port().unwrap_or(match scheme {
+        ProxyScheme::Http => 8080,
+        ProxyScheme::Https => 443,
+        ProxyScheme::Socks5 => 1080,
+    });
+    let (username, password) = if !parsed.username().is_empty() || parsed.password().is_some() {
+        (
+            Some(percent_decode_str(parsed.username())),
+            Some(percent_decode_str(parsed.password().unwrap_or(""))),
+        )
+    } else {
+        (None, None)
+    };
+    Ok(ProxySpec {
+        scheme,
+        host,
+        port,
+        username,
+        password,
+    })
 }
 
 fn parse_ws_target_host_port(ws_url: &str) -> Option<(String, u16)> {
-    let (default_port, rest) = if let Some(r) = ws_url.strip_prefix("wss://") {
-        (443u16, r)
-    } else {
-        let r = ws_url.strip_prefix("ws://")?;
-        (80u16, r)
+    let parsed = url::Url::parse(ws_url.trim()).ok()?;
+    let default_port = match parsed.scheme().to_ascii_lowercase().as_str() {
+        "wss" => 443u16,
+        "ws" => 80u16,
+        _ => return None,
     };
-    let authority = rest.split('/').next()?;
-    if let Some((h, p)) = authority.rsplit_once(':') {
-        let port = p.parse::<u16>().ok()?;
-        Some((h.to_string(), port))
-    } else {
-        Some((authority.to_string(), default_port))
-    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string())
+        .filter(|h| !h.is_empty())?;
+    let port = parsed.port().unwrap_or(default_port);
+    Some((host, port))
 }
 
-async fn connect_ws_via_http_proxy(
+async fn read_http_connect_head<S: AsyncRead + Unpin>(stream: &mut S) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while buf.len() < 4096 {
+        let n = stream
+            .read(&mut byte)
+            .await
+            .map_err(|e| format!("proxy read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            return Ok(String::from_utf8_lossy(&buf).into_owned());
+        }
+    }
+    Err(format!(
+        "proxy CONNECT response headers incomplete or too large: {}",
+        String::from_utf8_lossy(&buf)
+    ))
+}
+
+fn is_http_connect_200(head: &str) -> bool {
+    let status_line = head.lines().next().unwrap_or("").trim();
+    let mut parts = status_line.split_whitespace();
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    let Some(code) = parts.next() else {
+        return false;
+    };
+    (version.eq_ignore_ascii_case("HTTP/1.1") || version.eq_ignore_ascii_case("HTTP/1.0"))
+        && code == "200"
+}
+
+async fn connect_ws_via_http_or_https_proxy(
     target_url: &str,
-    proxy_host: &str,
-    proxy_port: u16,
-) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    proxy: &ProxySpec,
+) -> Result<WebSocketStream<MaybeTlsStream<WsUnderlyingStream>>, String> {
     let (dst_host, dst_port) = parse_ws_target_host_port(target_url)
         .ok_or_else(|| format!("invalid ws target url: {target_url}"))?;
-    let mut tcp = TcpStream::connect((proxy_host, proxy_port))
+    let tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
         .await
         .map_err(|e| format!("proxy connect failed: {e}"))?;
-    let connect_req = format!(
-        "CONNECT {dst_host}:{dst_port} HTTP/1.1\r\nHost: {dst_host}:{dst_port}\r\nConnection: keep-alive\r\n\r\n"
+
+    let mut stream = if proxy.scheme == ProxyScheme::Https {
+        ensure_rustls_provider();
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let server_name = rustls_pki_types::ServerName::try_from(proxy.host.clone())
+            .map_err(|e| format!("invalid https proxy host: {e}"))?;
+        let tls = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| format!("https proxy TLS handshake failed: {e}"))?;
+        WsUnderlyingStream::Tls(Box::new(tls))
+    } else {
+        WsUnderlyingStream::Tcp(tcp)
+    };
+
+    let dst_authority = format_host_port(&dst_host, dst_port);
+    let mut connect_req = format!(
+        "CONNECT {dst_authority} HTTP/1.1\r\nHost: {dst_authority}\r\nConnection: keep-alive\r\n"
     );
-    tcp.write_all(connect_req.as_bytes())
+    if proxy.username.is_some() || proxy.password.is_some() {
+        let creds = format!(
+            "{}:{}",
+            proxy.username.as_deref().unwrap_or(""),
+            proxy.password.as_deref().unwrap_or("")
+        );
+        let token = encode_base64(creds.as_bytes());
+        connect_req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+    }
+    connect_req.push_str("\r\n");
+
+    stream
+        .write_all(connect_req.as_bytes())
         .await
         .map_err(|e| format!("proxy write failed: {e}"))?;
-
-    let mut resp_buf = [0u8; 1024];
-    let n = tcp
-        .read(&mut resp_buf)
+    stream
+        .flush()
         .await
-        .map_err(|e| format!("proxy read failed: {e}"))?;
-    let head = String::from_utf8_lossy(&resp_buf[..n]);
-    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        .map_err(|e| format!("proxy flush failed: {e}"))?;
+
+    let head = read_http_connect_head(&mut stream).await?;
+    if !is_http_connect_200(&head) {
         return Err(format!("proxy CONNECT rejected: {head}"));
     }
 
-    let (ws, _) = tokio_tungstenite::client_async_tls(target_url, tcp)
+    let (ws, _) = tokio_tungstenite::client_async_tls(target_url, stream)
         .await
         .map_err(|e| format!("ws handshake over proxy failed: {e}"))?;
     Ok(ws)
 }
 
-pub fn parse_windows_registry_proxy_server(raw: &str) -> Option<(String, u16)> {
+async fn connect_ws_via_socks5_proxy(
+    target_url: &str,
+    proxy: &ProxySpec,
+) -> Result<WebSocketStream<MaybeTlsStream<WsUnderlyingStream>>, String> {
+    let (dst_host, dst_port) = parse_ws_target_host_port(target_url)
+        .ok_or_else(|| format!("invalid ws target url: {target_url}"))?;
+    let mut tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
+        .await
+        .map_err(|e| format!("socks5 proxy connect failed: {e}"))?;
+
+    let has_creds = proxy.username.is_some() || proxy.password.is_some();
+    if has_creds {
+        tcp.write_all(&[0x05, 0x02, 0x00, 0x02])
+            .await
+            .map_err(|e| format!("socks5 greeting write failed: {e}"))?;
+    } else {
+        tcp.write_all(&[0x05, 0x01, 0x00])
+            .await
+            .map_err(|e| format!("socks5 greeting write failed: {e}"))?;
+    }
+
+    let mut greeting_resp = [0u8; 2];
+    tcp.read_exact(&mut greeting_resp)
+        .await
+        .map_err(|e| format!("socks5 greeting read failed: {e}"))?;
+    if greeting_resp[0] != 0x05 {
+        return Err(format!("invalid socks5 greeting version: {}", greeting_resp[0]));
+    }
+    match greeting_resp[1] {
+        0x00 => {}
+        0x02 => {
+            if !has_creds {
+                return Err("socks5 proxy requested auth without credentials".to_string());
+            }
+            let u_bytes = proxy.username.as_deref().unwrap_or("").as_bytes();
+            let p_bytes = proxy.password.as_deref().unwrap_or("").as_bytes();
+            if u_bytes.len() > 255 || p_bytes.len() > 255 {
+                return Err("socks5 credentials exceed 255 bytes".to_string());
+            }
+            let mut auth_req = Vec::with_capacity(3 + u_bytes.len() + p_bytes.len());
+            auth_req.push(0x01);
+            auth_req.push(u_bytes.len() as u8);
+            auth_req.extend_from_slice(u_bytes);
+            auth_req.push(p_bytes.len() as u8);
+            auth_req.extend_from_slice(p_bytes);
+            tcp.write_all(&auth_req)
+                .await
+                .map_err(|e| format!("socks5 auth write failed: {e}"))?;
+
+            let mut auth_resp = [0u8; 2];
+            tcp.read_exact(&mut auth_resp)
+                .await
+                .map_err(|e| format!("socks5 auth read failed: {e}"))?;
+            if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
+                return Err(format!("socks5 authentication failed: status={}", auth_resp[1]));
+            }
+        }
+        other => return Err(format!("socks5 auth method rejected: {other:#x}")),
+    }
+
+    let mut req = Vec::with_capacity(7 + dst_host.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    if let Ok(v4) = dst_host.parse::<std::net::Ipv4Addr>() {
+        req.push(0x01);
+        req.extend_from_slice(&v4.octets());
+    } else if let Ok(v6) = dst_host.parse::<std::net::Ipv6Addr>() {
+        req.push(0x04);
+        req.extend_from_slice(&v6.octets());
+    } else {
+        let host_bytes = dst_host.as_bytes();
+        if host_bytes.len() > 255 {
+            return Err("target hostname exceeds 255 bytes for socks5".to_string());
+        }
+        req.push(0x03);
+        req.push(host_bytes.len() as u8);
+        req.extend_from_slice(host_bytes);
+    }
+    req.extend_from_slice(&dst_port.to_be_bytes());
+    tcp.write_all(&req)
+        .await
+        .map_err(|e| format!("socks5 CONNECT write failed: {e}"))?;
+
+    let mut rep_hdr = [0u8; 4];
+    tcp.read_exact(&mut rep_hdr)
+        .await
+        .map_err(|e| format!("socks5 CONNECT read failed: {e}"))?;
+    if rep_hdr[0] != 0x05 || rep_hdr[1] != 0x00 {
+        return Err(format!(
+            "socks5 CONNECT failed: ver={}, rep={:#x}",
+            rep_hdr[0], rep_hdr[1]
+        ));
+    }
+    match rep_hdr[3] {
+        0x01 => {
+            let mut skip = [0u8; 6];
+            tcp.read_exact(&mut skip)
+                .await
+                .map_err(|e| format!("socks5 bound ipv4 read failed: {e}"))?;
+        }
+        0x04 => {
+            let mut skip = [0u8; 18];
+            tcp.read_exact(&mut skip)
+                .await
+                .map_err(|e| format!("socks5 bound ipv6 read failed: {e}"))?;
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            tcp.read_exact(&mut len)
+                .await
+                .map_err(|e| format!("socks5 bound domain len failed: {e}"))?;
+            let mut skip = vec![0u8; len[0] as usize + 2];
+            tcp.read_exact(&mut skip)
+                .await
+                .map_err(|e| format!("socks5 bound domain read failed: {e}"))?;
+        }
+        other => return Err(format!("socks5 unknown reply atyp: {other:#x}")),
+    }
+
+    let (ws, _) = tokio_tungstenite::client_async_tls(target_url, WsUnderlyingStream::Tcp(tcp))
+        .await
+        .map_err(|e| format!("ws handshake over socks5 proxy failed: {e}"))?;
+    Ok(ws)
+}
+
+async fn connect_ws_via_proxy(
+    target_url: &str,
+    proxy: &ProxySpec,
+) -> Result<WebSocketStream<MaybeTlsStream<WsUnderlyingStream>>, String> {
+    match proxy.scheme {
+        ProxyScheme::Http | ProxyScheme::Https => {
+            connect_ws_via_http_or_https_proxy(target_url, proxy).await
+        }
+        ProxyScheme::Socks5 => connect_ws_via_socks5_proxy(target_url, proxy).await,
+    }
+}
+
+async fn connect_ws_direct(
+    target_url: &str,
+) -> Result<WebSocketStream<MaybeTlsStream<WsUnderlyingStream>>, String> {
+    let (dst_host, dst_port) = parse_ws_target_host_port(target_url)
+        .ok_or_else(|| format!("invalid ws target url: {target_url}"))?;
+    let tcp = TcpStream::connect((dst_host.as_str(), dst_port))
+        .await
+        .map_err(|e| format!("ws direct tcp connect failed: {e}"))?;
+    let (ws, _) = tokio_tungstenite::client_async_tls(target_url, WsUnderlyingStream::Tcp(tcp))
+        .await
+        .map_err(|e| format!("ws direct handshake failed: {e}"))?;
+    Ok(ws)
+}
+
+fn parse_windows_registry_proxy_spec(raw: &str) -> Option<ProxySpec> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
+    if let Ok(spec) = parse_proxy_url_spec(trimmed) {
+        return Some(spec);
+    }
     if trimmed.contains('=') {
-        let mut fallback_http: Option<&str> = None;
+        let mut https_val: Option<&str> = None;
+        let mut http_val: Option<&str> = None;
+        let mut socks_val: Option<&str> = None;
         for part in trimmed.split(';') {
             let part = part.trim();
-            if let Some(v) = part.strip_prefix("https=") {
-                return parse_bare_or_url_proxy(v);
+            let Some((key, val)) = part.split_once('=') else {
+                continue;
+            };
+            let val = val.trim();
+            if val.is_empty() {
+                continue;
             }
-            if let Some(v) = part.strip_prefix("http=") {
-                fallback_http = Some(v);
+            match key.trim().to_ascii_lowercase().as_str() {
+                "https" => https_val = Some(val),
+                "http" => http_val = Some(val),
+                "socks" | "socks5" => socks_val = Some(val),
+                _ => {}
             }
         }
-        if let Some(v) = fallback_http {
-            return parse_bare_or_url_proxy(v);
-        }
-        None
+        https_val
+            .and_then(|v| parse_bare_or_url_proxy_spec(v, ProxyScheme::Http))
+            .or_else(|| http_val.and_then(|v| parse_bare_or_url_proxy_spec(v, ProxyScheme::Http)))
+            .or_else(|| socks_val.and_then(|v| parse_bare_or_url_proxy_spec(v, ProxyScheme::Socks5)))
     } else {
-        parse_bare_or_url_proxy(trimmed)
+        parse_bare_or_url_proxy_spec(trimmed, ProxyScheme::Http)
     }
 }
 
-fn parse_bare_or_url_proxy(val: &str) -> Option<(String, u16)> {
+pub fn parse_windows_registry_proxy_server(raw: &str) -> Option<(String, u16)> {
+    parse_windows_registry_proxy_spec(raw).map(|spec| (spec.host, spec.port))
+}
+
+fn parse_bare_or_url_proxy_spec(val: &str, default_scheme: ProxyScheme) -> Option<ProxySpec> {
     let v = val.trim();
     if v.is_empty() {
         return None;
     }
-    if v.starts_with("http://") || v.starts_with("https://") {
-        parse_http_proxy_host_port(v)
+    if v.contains("://") {
+        parse_proxy_url_spec(v).ok()
     } else {
-        parse_http_proxy_host_port(&format!("http://{v}"))
+        let prefix = match default_scheme {
+            ProxyScheme::Http => "http://",
+            ProxyScheme::Https => "https://",
+            ProxyScheme::Socks5 => "socks5://",
+        };
+        parse_proxy_url_spec(&format!("{prefix}{v}")).ok()
     }
 }
 
-#[cfg(windows)]
-fn windows_registry_http_proxy_host_port() -> Option<(String, u16)> {
+fn windows_registry_proxy_spec() -> Option<ProxySpec> {
     crate::endpoints::read_windows_registry_proxy_server()
-        .and_then(|proxy_str| parse_windows_registry_proxy_server(&proxy_str))
+        .and_then(|proxy_str| parse_windows_registry_proxy_spec(&proxy_str))
 }
 
-#[cfg(not(windows))]
-fn windows_registry_http_proxy_host_port() -> Option<(String, u16)> {
-    None
-}
-
-fn system_http_proxy_host_port() -> Option<(String, u16)> {
-    std::env::var("HTTPS_PROXY")
-        .or_else(|_| std::env::var("https_proxy"))
-        .or_else(|_| std::env::var("HTTP_PROXY"))
-        .or_else(|_| std::env::var("http_proxy"))
-        .ok()
-        .and_then(|u| parse_http_proxy_host_port(&u))
-        .or_else(windows_registry_http_proxy_host_port)
+fn system_proxy_spec() -> Option<ProxySpec> {
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            if let Some(spec) = parse_bare_or_url_proxy_spec(&val, ProxyScheme::Http) {
+                return Some(spec);
+            }
+        }
+    }
+    windows_registry_proxy_spec()
 }
 
 async fn connect_ws_with_optional_proxy(
     target_url: &str,
     proxy_mode: &ProxyMode,
-) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+) -> Result<WebSocketStream<MaybeTlsStream<WsUnderlyingStream>>, String> {
     let timeout_dur = Duration::from_secs(5);
 
     match proxy_mode {
         ProxyMode::CustomProxy { url } => {
-            if let Some((ph, pp)) = parse_http_proxy_host_port(url) {
-                return tokio::time::timeout(
-                    timeout_dur,
-                    connect_ws_via_http_proxy(target_url, &ph, pp),
-                )
+            let proxy = parse_proxy_url_spec(url)?;
+            tokio::time::timeout(timeout_dur, connect_ws_via_proxy(target_url, &proxy))
                 .await
-                .map_err(|_| "ws proxy connect timed out".to_string())?;
-            }
+                .map_err(|_| "ws proxy connect timed out".to_string())?
         }
         ProxyMode::SystemProxy => {
-            if let Some((ph, pp)) = system_http_proxy_host_port() {
+            if let Some(proxy) = system_proxy_spec() {
                 return tokio::time::timeout(
                     timeout_dur,
-                    connect_ws_via_http_proxy(target_url, &ph, pp),
+                    connect_ws_via_proxy(target_url, &proxy),
                 )
                 .await
                 .map_err(|_| "ws system proxy connect timed out".to_string())?;
             }
+            tokio::time::timeout(timeout_dur, connect_ws_direct(target_url))
+                .await
+                .map_err(|_| "ws connect timed out".to_string())?
         }
         ProxyMode::DirectFirstAuto => {
             if WS_PREFER_FALLBACK_PROXY.load(Ordering::Relaxed) {
-                if let Some((ph, pp)) = system_http_proxy_host_port() {
-                    if let Ok(Ok(ws)) = tokio::time::timeout(
-                        timeout_dur,
-                        connect_ws_via_http_proxy(target_url, &ph, pp),
-                    )
-                    .await
+                if let Some(proxy) = system_proxy_spec() {
+                    if let Ok(Ok(ws)) =
+                        tokio::time::timeout(timeout_dur, connect_ws_via_proxy(target_url, &proxy))
+                            .await
                     {
                         return Ok(ws);
                     }
@@ -631,33 +1076,24 @@ async fn connect_ws_with_optional_proxy(
                 }
             }
             let direct_timeout = Duration::from_secs(3);
-            let direct =
-                tokio::time::timeout(direct_timeout, tokio_tungstenite::connect_async(target_url))
-                    .await;
-            if let Ok(Ok((ws, _))) = direct {
+            if let Ok(Ok(ws)) =
+                tokio::time::timeout(direct_timeout, connect_ws_direct(target_url)).await
+            {
                 return Ok(ws);
             }
-            if let Some((ph, pp)) = system_http_proxy_host_port() {
-                let res = tokio::time::timeout(
-                    timeout_dur,
-                    connect_ws_via_http_proxy(target_url, &ph, pp),
-                )
-                .await
-                .map_err(|_| "ws fallback proxy connect timed out".to_string())?;
+            if let Some(proxy) = system_proxy_spec() {
+                let res =
+                    tokio::time::timeout(timeout_dur, connect_ws_via_proxy(target_url, &proxy))
+                        .await
+                        .map_err(|_| "ws fallback proxy connect timed out".to_string())?;
                 if res.is_ok() {
                     WS_PREFER_FALLBACK_PROXY.store(true, Ordering::Relaxed);
                 }
                 return res;
             }
-            return Err("direct ws connect failed and no fallback proxy configured".into());
+            Err("direct ws connect failed and no fallback proxy configured".into())
         }
     }
-
-    let (ws, _) = tokio::time::timeout(timeout_dur, tokio_tungstenite::connect_async(target_url))
-        .await
-        .map_err(|_| "ws connect timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-    Ok(ws)
 }
 
 pub fn spawn_mini_ticker_stream(
@@ -740,7 +1176,12 @@ pub fn spawn_mini_ticker_stream_with_idle_timeout(
                                 }
                             }
                             Some(Ok(Message::Ping(payload))) => {
-                                let _ = ws_stream.send(Message::Pong(payload)).await;
+                                let ok =
+                                    send_ws_pong(&mut ws_stream, payload, Duration::from_secs(2))
+                                        .await;
+                                if !ok {
+                                    break;
+                                }
                             }
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                             _ => {}
@@ -946,6 +1387,505 @@ mod tests {
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].symbol, "BTCUSDT");
         assert!((batch[0].last_price - 44850.5).abs() < 1e-6);
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn test_custom_proxy_socks5_routes_ws_through_proxy_and_never_direct() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = target_listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let payload = r#"[{"s":"BTCUSDT","c":"45100.0","o":"44000.0","h":"45200.0","l":"43800.0","q":"999999.0","E":1796554300001}]"#;
+                let _ = ws.send(Message::Text(payload.into())).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        });
+
+        let socks_hits = Arc::new(AtomicUsize::new(0));
+        let socks_hits_srv = Arc::clone(&socks_hits);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind socks5");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        tokio::spawn(async move {
+            if let Ok((mut client, _)) = proxy_listener.accept().await {
+                socks_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut hdr = [0u8; 2];
+                client.read_exact(&mut hdr).await.unwrap();
+                let mut methods = vec![0u8; hdr[1] as usize];
+                client.read_exact(&mut methods).await.unwrap();
+                client.write_all(&[0x05, 0x00]).await.unwrap();
+
+                let mut req = [0u8; 4];
+                client.read_exact(&mut req).await.unwrap();
+                let dst_host = match req[3] {
+                    0x01 => {
+                        let mut ip = [0u8; 4];
+                        client.read_exact(&mut ip).await.unwrap();
+                        std::net::Ipv4Addr::from(ip).to_string()
+                    }
+                    0x03 => {
+                        let mut len = [0u8; 1];
+                        client.read_exact(&mut len).await.unwrap();
+                        let mut dom = vec![0u8; len[0] as usize];
+                        client.read_exact(&mut dom).await.unwrap();
+                        String::from_utf8_lossy(&dom).to_string()
+                    }
+                    other => panic!("unexpected atyp {other}"),
+                };
+                let mut port_buf = [0u8; 2];
+                client.read_exact(&mut port_buf).await.unwrap();
+                let dst_port = u16::from_be_bytes(port_buf);
+                let mut upstream = TcpStream::connect((dst_host.as_str(), dst_port))
+                    .await
+                    .unwrap();
+                client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            }
+        });
+
+        let (tx, mut rx) = broadcast::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = spawn_mini_ticker_stream_with_proxy(
+            vec![format!("ws://{target_addr}/ws/!miniTicker@arr")],
+            ProxyMode::CustomProxy {
+                url: format!("socks5://{proxy_addr}"),
+            },
+            tx,
+            cancel.clone(),
+        );
+
+        let batch = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("ws via socks5 timeout")
+            .expect("batch");
+        assert_eq!(batch[0].symbol, "BTCUSDT");
+        assert_eq!(
+            socks_hits.load(Ordering::SeqCst),
+            1,
+            "CustomProxy(socks5://) must route through SOCKS5 and never bypass direct"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn test_custom_proxy_socks5h_with_credentials_authenticates_rfc1929() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = target_listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let payload = r#"[{"s":"ETHUSDT","c":"3100.0","o":"3000.0","h":"3150.0","l":"2950.0","q":"555555.0","E":1796554300002}]"#;
+                let _ = ws.send(Message::Text(payload.into())).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        });
+
+        let authed = Arc::new(AtomicBool::new(false));
+        let remote_dns_used = Arc::new(AtomicBool::new(false));
+        let authed_srv = Arc::clone(&authed);
+        let remote_dns_srv = Arc::clone(&remote_dns_used);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind socks5h");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        tokio::spawn(async move {
+            if let Ok((mut client, _)) = proxy_listener.accept().await {
+                let mut hdr = [0u8; 2];
+                client.read_exact(&mut hdr).await.unwrap();
+                let mut methods = vec![0u8; hdr[1] as usize];
+                client.read_exact(&mut methods).await.unwrap();
+                assert!(methods.contains(&0x02), "client must offer RFC 1929 user/pass auth");
+                client.write_all(&[0x05, 0x02]).await.unwrap();
+
+                let mut auth_hdr = [0u8; 2];
+                client.read_exact(&mut auth_hdr).await.unwrap();
+                let mut user = vec![0u8; auth_hdr[1] as usize];
+                client.read_exact(&mut user).await.unwrap();
+                let mut plen = [0u8; 1];
+                client.read_exact(&mut plen).await.unwrap();
+                let mut pass = vec![0u8; plen[0] as usize];
+                client.read_exact(&mut pass).await.unwrap();
+                if user == b"bcm_user" && pass == b"p@ss:1" {
+                    authed_srv.store(true, Ordering::SeqCst);
+                    client.write_all(&[0x01, 0x00]).await.unwrap();
+                } else {
+                    client.write_all(&[0x01, 0x01]).await.unwrap();
+                    return;
+                }
+
+                let mut req = [0u8; 4];
+                client.read_exact(&mut req).await.unwrap();
+                if req[3] == 0x03 {
+                    let mut len = [0u8; 1];
+                    client.read_exact(&mut len).await.unwrap();
+                    let mut dom = vec![0u8; len[0] as usize];
+                    client.read_exact(&mut dom).await.unwrap();
+                    if dom == b"binance-test.local" {
+                        remote_dns_srv.store(true, Ordering::SeqCst);
+                    }
+                }
+                let mut port_buf = [0u8; 2];
+                client.read_exact(&mut port_buf).await.unwrap();
+
+                let mut upstream = TcpStream::connect(target_addr).await.unwrap();
+                client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            }
+        });
+
+        let (tx, mut rx) = broadcast::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = spawn_mini_ticker_stream_with_proxy(
+            vec!["ws://binance-test.local:443/ws/!miniTicker@arr".to_string()],
+            ProxyMode::CustomProxy {
+                url: format!("socks5h://bcm_user:p%40ss%3A1@{proxy_addr}"),
+            },
+            tx,
+            cancel.clone(),
+        );
+
+        let batch = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("ws via socks5h timeout")
+            .expect("batch");
+        assert_eq!(batch[0].symbol, "ETHUSDT");
+        assert!(authed.load(Ordering::SeqCst));
+        assert!(remote_dns_used.load(Ordering::SeqCst));
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn test_custom_proxy_unsupported_scheme_fails_without_direct_fallback() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_srv = Arc::clone(&direct_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind direct");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                direct_hits_srv.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    let payload = r#"[{"s":"BTCUSDT","c":"45000.0","o":"44000.0","h":"45100.0","l":"43500.0","q":"1000.0","E":1796554300003}]"#;
+                    let _ = ws.send(Message::Text(payload.into())).await;
+                }
+            }
+        });
+
+        let (tx, mut rx) = broadcast::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = spawn_mini_ticker_stream_with_proxy(
+            vec![format!("ws://{addr}/ws/!miniTicker@arr")],
+            ProxyMode::CustomProxy {
+                url: "ftp://127.0.0.1:19999".to_string(),
+            },
+            tx,
+            cancel.clone(),
+        );
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "unsupported proxy scheme must error instead of connecting directly"
+        );
+        assert_eq!(
+            direct_hits.load(Ordering::SeqCst),
+            0,
+            "must never fall back to direct connection on unsupported CustomProxy"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn test_http_proxy_sends_proxy_authorization_basic_header() {
+        use std::sync::{Arc, Mutex};
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = target_listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let payload = r#"[{"s":"SOLUSDT","c":"180.5","o":"170.0","h":"185.0","l":"168.0","q":"444444.0","E":1796554300004}]"#;
+                let _ = ws.send(Message::Text(payload.into())).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        });
+
+        let seen_auth = Arc::new(Mutex::new(String::new()));
+        let seen_auth_srv = Arc::clone(&seen_auth);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        tokio::spawn(async move {
+            if let Ok((mut client, _)) = proxy_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = client.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                *seen_auth_srv.lock().unwrap() = req.clone();
+                if req.contains("Proxy-Authorization: Basic dXNlcjE6cEBzcw==")
+                {
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let mut upstream = TcpStream::connect(target_addr).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                } else {
+                    client
+                        .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let (tx, mut rx) = broadcast::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = spawn_mini_ticker_stream_with_proxy(
+            vec![format!("ws://{target_addr}/ws/!miniTicker@arr")],
+            ProxyMode::CustomProxy {
+                url: format!("http://user1:p%40ss@{proxy_addr}"),
+            },
+            tx,
+            cancel.clone(),
+        );
+
+        let batch = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("http proxy auth timeout")
+            .expect("batch");
+        assert_eq!(batch[0].symbol, "SOLUSDT");
+        assert!(
+            seen_auth
+                .lock()
+                .unwrap()
+                .contains("Proxy-Authorization: Basic dXNlcjE6cEBzcw=="),
+            "expected Proxy-Authorization Basic header, got: {}",
+            *seen_auth.lock().unwrap()
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn test_https_proxy_initiates_tls_handshake_instead_of_plaintext_connect() {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind https proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let (first_byte_tx, first_byte_rx) = tokio::sync::oneshot::channel::<u8>();
+        tokio::spawn(async move {
+            if let Ok((mut client, _)) = proxy_listener.accept().await {
+                let mut b = [0u8; 1];
+                if client.read_exact(&mut b).await.is_ok() {
+                    let _ = first_byte_tx.send(b[0]);
+                }
+            }
+        });
+
+        let (tx, _rx) = broadcast::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = spawn_mini_ticker_stream_with_proxy(
+            vec!["ws://127.0.0.1:1/ws/!miniTicker@arr".to_string()],
+            ProxyMode::CustomProxy {
+                url: format!("https://{proxy_addr}"),
+            },
+            tx,
+            cancel.clone(),
+        );
+
+        let first_byte = tokio::time::timeout(Duration::from_secs(3), first_byte_rx)
+            .await
+            .expect("https proxy accept timeout")
+            .expect("first byte");
+        assert_eq!(
+            first_byte, 0x16,
+            "https:// proxy must initiate TLS ClientHello (0x16), not plaintext CONNECT"
+        );
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[test]
+    fn test_parse_windows_registry_proxy_server_supports_socks_and_priority() {
+        assert_eq!(
+            parse_windows_registry_proxy_server("socks=127.0.0.1:7891"),
+            Some(("127.0.0.1".to_string(), 7891))
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_server("socks=socks5://user:pass@127.0.0.1:1080"),
+            Some(("127.0.0.1".to_string(), 1080))
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_server("http=127.0.0.1:7890;socks=127.0.0.1:7891"),
+            Some(("127.0.0.1".to_string(), 7890))
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_server("https=;http=127.0.0.1:7890"),
+            Some(("127.0.0.1".to_string(), 7890))
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_spec("socks=127.0.0.1:7891"),
+            Some(ProxySpec {
+                scheme: ProxyScheme::Socks5,
+                host: "127.0.0.1".to_string(),
+                port: 7891,
+                username: None,
+                password: None,
+            })
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_spec("http=127.0.0.1:7890;socks=127.0.0.1:7891")
+                .map(|s| s.scheme),
+            Some(ProxyScheme::Http)
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_server("https=://bad;http=127.0.0.1:7890"),
+            Some(("127.0.0.1".to_string(), 7890))
+        );
+        assert_eq!(
+            parse_windows_registry_proxy_spec("http://user:p=1@127.0.0.1:7890"),
+            Some(ProxySpec {
+                scheme: ProxyScheme::Http,
+                host: "127.0.0.1".to_string(),
+                port: 7890,
+                username: Some("user".to_string()),
+                password: Some("p=1".to_string()),
+            })
+        );
+        assert!(is_http_connect_200("HTTP/1.1 200 Connection Established\r\n\r\n"));
+        assert!(!is_http_connect_200("HTTP/1.1 2000 Weird\r\n\r\n"));
+        assert!(!is_http_connect_200("HTTP/1.1 407 Auth Required\r\n\r\n"));
+    }
+
+    #[tokio::test]
+    async fn test_anomaly_ws_stream_rotates_away_from_silent_mirror_on_idle_timeout() {
+        let silent_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind silent");
+        let silent_addr = silent_listener.local_addr().expect("silent addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = silent_listener.accept().await {
+                let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let active_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind active");
+        let active_addr = active_listener.local_addr().expect("active addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = active_listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let whale_frame = r#"{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1796454002000,"s":"BTCUSDT","p":"45000.0","q":"15.0","T":1796454002000,"m":false}}"#;
+                let _ = ws.send(Message::Text(whale_frame.into())).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        });
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = spawn_anomaly_ws_stream_with_idle_timeout(
+            vec![
+                format!("ws://{silent_addr}/stream"),
+                format!("ws://{active_addr}/stream"),
+            ],
+            ProxyMode::DirectFirstAuto,
+            250_000.0,
+            Duration::from_millis(150),
+            tx,
+            cancel.clone(),
+        );
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("anomaly ws silent rotation timeout")
+            .expect("anomaly event");
+        match ev {
+            AnomalyWsEvent::WhaleAggTrade(w) => assert_eq!(w.symbol, "BTCUSDT"),
+            other => panic!("expected WhaleAggTrade, got {other:?}"),
+        }
+
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn test_anomaly_ws_stream_stays_connected_on_pong_when_market_is_quiet() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_srv = Arc::clone(&conn_count);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind quiet");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let idx = conn_count_srv.fetch_add(1, Ordering::SeqCst);
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                if idx == 0 {
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(deadline) => break,
+                            msg = ws.next() => {
+                                match msg {
+                                    Some(Ok(Message::Ping(p))) => {
+                                        let _ = ws.send(Message::Pong(p)).await;
+                                    }
+                                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    let whale_frame = r#"{"stream":"ethusdt@aggTrade","data":{"e":"aggTrade","E":1796454003000,"s":"ETHUSDT","p":"3000.0","q":"100.0","T":1796454003000,"m":false}}"#;
+                    let _ = ws.send(Message::Text(whale_frame.into())).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        });
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = spawn_anomaly_ws_stream_with_idle_timeout(
+            vec![format!("ws://{addr}/stream")],
+            ProxyMode::DirectFirstAuto,
+            250_000.0,
+            Duration::from_millis(300),
+            tx,
+            cancel.clone(),
+        );
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("quiet ws with pong timeout")
+            .expect("anomaly event");
+        match ev {
+            AnomalyWsEvent::WhaleAggTrade(w) => assert_eq!(w.symbol, "ETHUSDT"),
+            other => panic!("expected WhaleAggTrade, got {other:?}"),
+        }
+        assert_eq!(
+            conn_count.load(Ordering::SeqCst),
+            1,
+            "healthy quiet anomaly WS answering Ping/Pong must stay connected without rotating"
+        );
 
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;

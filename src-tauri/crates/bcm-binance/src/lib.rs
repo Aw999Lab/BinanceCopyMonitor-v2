@@ -18,10 +18,11 @@ pub use endpoints::{
 };
 pub use ws_ticker::{
     build_futures_market_ws_urls, parse_anomaly_ws_frame, parse_futures_market_ws_frame,
-    parse_mini_ticker_frame, spawn_anomaly_ws_stream, spawn_futures_market_ws_stream,
-    spawn_mini_ticker_stream, spawn_mini_ticker_stream_with_idle_timeout,
-    spawn_mini_ticker_stream_with_proxy, AnomalyWsEvent, FuturesWsEvent, DEFAULT_ANOMALY_WS_URLS,
-    DEFAULT_FSTREAM_WS_BASES, DEFAULT_FSTREAM_WS_URLS,
+    parse_mini_ticker_frame, spawn_anomaly_ws_stream, spawn_anomaly_ws_stream_with_idle_timeout,
+    spawn_futures_market_ws_stream, spawn_mini_ticker_stream,
+    spawn_mini_ticker_stream_with_idle_timeout, spawn_mini_ticker_stream_with_proxy,
+    AnomalyWsEvent, FuturesWsEvent, DEFAULT_ANOMALY_WS_URLS, DEFAULT_FSTREAM_WS_BASES,
+    DEFAULT_FSTREAM_WS_URLS,
 };
 
 use std::sync::Once;
