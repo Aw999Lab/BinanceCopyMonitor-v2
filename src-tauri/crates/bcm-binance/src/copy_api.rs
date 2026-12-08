@@ -1,4 +1,4 @@
-use crate::{BinanceNetError, EndpointPool};
+use crate::{parse_avatar_url, BinanceNetError, EndpointPool};
 use bcm_core::{
     build_operation_timeline, compute_three_tier_leverage, reconstruct_hidden_positions,
     PortfolioStatus, PositionSideLabel, RawOrderFill, RawPositionHistory, ThreeTierLeverage,
@@ -133,6 +133,28 @@ fn validate_portfolio_id(raw: &str) -> Result<&str, BinanceNetError> {
     Ok(pid)
 }
 
+fn non_empty_trimmed(val: Option<&Value>) -> Option<&str> {
+    val.and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_detail_tags(detail: &Value) -> Vec<String> {
+    detail
+        .get("tagItemVos")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    non_empty_trimmed(t.get("tagLangKeyMessage"))
+                        .or_else(|| non_empty_trimmed(t.get("tagName")))
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn normalize_time_range(raw: &str) -> &'static str {
     match raw.trim().to_ascii_uppercase().as_str() {
         "7D" => "7D",
@@ -256,25 +278,13 @@ impl CopyTradeClient {
                     .and_then(|v| v.as_str())
                     .unwrap_or("Unknown")
                     .to_string();
-                let avatar_url = row
-                    .get("avatarUrl")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
+                let avatar_url = parse_avatar_url(row.get("avatarUrl"));
 
                 let mut tags = Vec::new();
-                if let Some(tf) = row
-                    .get("tradFiTag")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(tf) = non_empty_trimmed(row.get("tradFiTag")) {
                     tags.push(tf.to_string());
                 }
-                if let Some(ak) = row
-                    .get("apiKeyTag")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(ak) = non_empty_trimmed(row.get("apiKeyTag")) {
                     tags.push(ak.to_string());
                 }
 
@@ -632,20 +642,7 @@ impl CopyTradeClient {
         let leverage_summary = compute_three_tier_leverage(margin_balance_usdt, &positions);
         let timeline = build_operation_timeline(&recent_orders, 300_000);
 
-        let tags: Vec<String> = detail
-            .get("tagItemVos")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|t| {
-                        t.get("tagLangKeyMessage")
-                            .or_else(|| t.get("tagName"))
-                            .and_then(|s| s.as_str())
-                            .map(str::to_string)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let tags = parse_detail_tags(detail);
 
         Ok(TraderFullSnapshot {
             portfolio_id: pid.to_string(),
@@ -654,11 +651,7 @@ impl CopyTradeClient {
                 .and_then(|v| v.as_str())
                 .unwrap_or(pid)
                 .to_string(),
-            avatar_url: detail
-                .get("avatarUrl")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            avatar_url: parse_avatar_url(detail.get("avatarUrl")),
             status,
             position_show,
             time_range: stats.time_range,
@@ -790,20 +783,7 @@ impl CopyTradeClient {
         let margin_balance_usdt = num_f64(detail.get("marginBalance"));
         let leverage_summary = compute_three_tier_leverage(margin_balance_usdt, &positions);
 
-        let tags: Vec<String> = detail
-            .get("tagItemVos")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|t| {
-                        t.get("tagLangKeyMessage")
-                            .or_else(|| t.get("tagName"))
-                            .and_then(|s| s.as_str())
-                            .map(str::to_string)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let tags = parse_detail_tags(detail);
 
         Ok(TraderFullSnapshot {
             portfolio_id: pid.to_string(),
@@ -813,11 +793,7 @@ impl CopyTradeClient {
                 .or(fallback_nickname)
                 .unwrap_or(pid)
                 .to_string(),
-            avatar_url: detail
-                .get("avatarUrl")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            avatar_url: parse_avatar_url(detail.get("avatarUrl")),
             status,
             position_show,
             time_range: range.to_string(),
@@ -1321,6 +1297,91 @@ mod tests {
             max_active.load(Ordering::SeqCst) <= 3,
             "peak concurrent requests must stay <= 3, got {}",
             max_active.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn test_parse_avatar_url_and_detail_tags_edge_cases() {
+        assert_eq!(parse_avatar_url(Some(&json!("javascript:alert(1)"))), None);
+        assert_eq!(parse_avatar_url(Some(&json!("ftp://files.example/a.png"))), None);
+        assert_eq!(
+            parse_avatar_url(Some(&json!("http://img.example/a.png"))),
+            Some("http://img.example/a.png".to_string())
+        );
+        assert_eq!(
+            parse_avatar_url(Some(&json!(" //public.bnbstatic.com/a.jpg "))),
+            Some("https://public.bnbstatic.com/a.jpg".to_string())
+        );
+        assert_eq!(
+            parse_avatar_url(Some(&json!(
+                "https://bin.bnbstatic.com/static/content/static-sources/square-default-avatar.png"
+            ))),
+            None
+        );
+
+        let detail = json!({
+            "tagItemVos": [
+                { "tagLangKeyMessage": "   ", "tagName": "API_KEY_TRADE" },
+                { "tagLangKeyMessage": "", "tagName": "" },
+                { "tagLangKeyMessage": "  Top Performer  ", "tagName": "Top_Performer" }
+            ]
+        });
+        assert_eq!(
+            parse_detail_tags(&detail),
+            vec!["API_KEY_TRADE".to_string(), "Top Performer".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_query_lobby_normalizes_placeholder_and_protocol_relative_avatar_urls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"code":"000000","data":{"total":3,"list":[
+                        {"leadPortfolioId":"1","nickname":"云沚","avatarUrl":"https://bin.bnbstatic.com/static/content/static-sources/square-default-avatar.png","currentCopyCount":1,"maxCopyCount":10,"roi":10.0,"pnl":100.0,"aum":1000.0,"mdd":5.0,"winRate":50.0},
+                        {"leadPortfolioId":"2","nickname":"空格","avatarUrl":"   ","currentCopyCount":1,"maxCopyCount":10,"roi":10.0,"pnl":100.0,"aum":1000.0,"mdd":5.0,"winRate":50.0},
+                        {"leadPortfolioId":"3","nickname":"相对协议","avatarUrl":" //public.bnbstatic.com/image/a.jpg ","currentCopyCount":1,"maxCopyCount":10,"roi":10.0,"pnl":100.0,"aum":1000.0,"mdd":5.0,"winRate":50.0}
+                    ]},"success":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = CopyTradeClient::new(pool);
+        let page = client
+            .query_lobby(&LobbyQuery {
+                page_number: 1,
+                page_size: 10,
+                time_range: "30D".into(),
+                data_type: "PNL".into(),
+                nickname: "".into(),
+                hide_full: false,
+            })
+            .await
+            .expect("query lobby");
+
+        assert_eq!(page.items.len(), 3);
+        assert_eq!(page.items[0].avatar_url, None);
+        assert_eq!(page.items[1].avatar_url, None);
+        assert_eq!(
+            page.items[2].avatar_url.as_deref(),
+            Some("https://public.bnbstatic.com/image/a.jpg")
         );
     }
 

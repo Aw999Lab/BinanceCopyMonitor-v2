@@ -6,6 +6,7 @@ import type {
   SquarePost,
   WatchedSquareCreatorRecord,
 } from '../../bridge/types';
+import { Avatar } from '../../design-system/Avatar';
 import { SquareActionSvg, SquareVerifiedBadgeSvg } from '../../design-system/icons';
 import {
   formatSquareText,
@@ -94,50 +95,15 @@ function matchesCreatorRecord(post: SquarePost, creator: WatchedSquareCreatorRec
 }
 
 function AuthorAvatar({ name, url, size = 40 }: { name: string; url: string | null; size?: number }) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    setFailed(false);
-  }, [url]);
-  if (url && !failed) {
-    return (
-      <img
-        src={url}
-        alt={name}
-        width={size}
-        height={size}
-        onError={() => setFailed(true)}
-        style={{
-          width: size,
-          height: size,
-          borderRadius: '50%',
-          objectFit: 'cover',
-          border: '1px solid var(--color-Line)',
-          flexShrink: 0,
-        }}
-      />
-    );
-  }
-  const initial = (name.trim()[0] ?? 'B').toUpperCase();
   return (
-    <div
-      aria-hidden="true"
-      style={{
-        width: size,
-        height: size,
-        borderRadius: '50%',
-        background: 'var(--color-Input)',
-        border: '1px solid var(--color-PrimaryYellow)',
-        color: 'var(--color-BtnBg)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        fontWeight: 700,
-        fontSize: Math.max(12, Math.round(size * 0.42)),
-        flexShrink: 0,
-      }}
-    >
-      {initial}
-    </div>
+    <Avatar
+      name={name}
+      url={url}
+      size={size}
+      borderWidth={1}
+      borderColor="var(--color-PrimaryYellow)"
+      loadedBorderColor="var(--color-Line)"
+    />
   );
 }
 

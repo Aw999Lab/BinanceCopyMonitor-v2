@@ -34,6 +34,27 @@ pub(crate) fn ensure_rustls_provider() {
     });
 }
 
+/// Normalizes remote avatar URLs and discards empty, unsafe, or generic default placeholders.
+pub(crate) fn parse_avatar_url(val: Option<&serde_json::Value>) -> Option<String> {
+    let raw = val.and_then(|v| v.as_str())?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let normalized = if raw.starts_with("//") {
+        format!("https:{raw}")
+    } else {
+        raw.to_string()
+    };
+    let lower = normalized.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return None;
+    }
+    if lower.contains("/square-default-avatar.") {
+        return None;
+    }
+    Some(normalized)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum BinanceNetError {
     #[error("rate limited: {0}")]
