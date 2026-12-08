@@ -13,6 +13,10 @@ import type {
 } from '../../bridge/types';
 import { isElfItemBullish, sortElfAnomaliesDesc } from './elfFeed';
 import {
+  computeAnnualizedFundingPct,
+  sanitizeFundingIntervalHours,
+} from './fundingMath';
+import {
   FUTURES_SYMBOL_FORMAT_ERROR,
   parseFuturesSymbolInput,
 } from '../../utils/symbolInput';
@@ -594,7 +598,14 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             </div>
 
             <div className="ar-kpi-card">
-              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>实时资金费率 / 年化</span>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>实时资金费率 / 年化</span>
+                {overview && (
+                  <span className="bn-badge-tag">
+                    {sanitizeFundingIntervalHours(overview.funding_interval_hours)}h结算
+                  </span>
+                )}
+              </div>
               <b
                 style={{
                   fontSize: 16,
@@ -610,7 +621,9 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               </b>
               <span style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
                 折合年化{' '}
-                {overview ? `${(overview.funding_rate_pct * 3 * 365).toFixed(1)}%` : '--'}
+                {overview
+                  ? `${computeAnnualizedFundingPct(overview.funding_rate_pct, overview.funding_interval_hours).toFixed(1)}%`
+                  : '--'}
               </span>
             </div>
 
@@ -839,6 +852,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                     <thead>
                       <tr>
                         <th>永续合约</th>
+                        <th>周期</th>
                         <th>标记价</th>
                         <th>当期费率</th>
                         <th>年化</th>
@@ -856,11 +870,23 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                           }}
                         >
                           <td><b>{item.symbol}</b></td>
+                          <td>
+                            <span className="bn-badge-tag">
+                              {sanitizeFundingIntervalHours(item.funding_interval_hours)}h
+                            </span>
+                          </td>
                           <td>{formatSmartPrice(item.mark_price)}</td>
                           <td style={{ color: 'var(--color-EmphasizeText)', fontWeight: 600 }}>
                             +{item.funding_rate_pct.toFixed(4)}%
                           </td>
-                          <td>+{item.annualized_pct.toFixed(1)}%</td>
+                          <td>
+                            +
+                            {computeAnnualizedFundingPct(
+                              item.funding_rate_pct,
+                              item.funding_interval_hours,
+                            ).toFixed(1)}
+                            %
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -875,6 +901,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                     <thead>
                       <tr>
                         <th>永续合约</th>
+                        <th>周期</th>
                         <th>标记价</th>
                         <th>当期费率</th>
                         <th>年化</th>
@@ -892,11 +919,22 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                           }}
                         >
                           <td><b>{item.symbol}</b></td>
+                          <td>
+                            <span className="bn-badge-tag">
+                              {sanitizeFundingIntervalHours(item.funding_interval_hours)}h
+                            </span>
+                          </td>
                           <td>{formatSmartPrice(item.mark_price)}</td>
                           <td style={{ color: 'var(--color-Buy)', fontWeight: 600 }}>
                             {item.funding_rate_pct.toFixed(4)}%
                           </td>
-                          <td>{item.annualized_pct.toFixed(1)}%</td>
+                          <td>
+                            {computeAnnualizedFundingPct(
+                              item.funding_rate_pct,
+                              item.funding_interval_hours,
+                            ).toFixed(1)}
+                            %
+                          </td>
                         </tr>
                       ))}
                     </tbody>

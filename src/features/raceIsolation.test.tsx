@@ -86,6 +86,8 @@ function makeDerivatives(
     mark_price: markPrice,
     index_price: markPrice,
     funding_rate_pct: 0.01,
+    funding_interval_hours: 8,
+    annualized_pct: 10.95,
     next_funding_time_ms: 1796457600000,
     current_oi_usdt: oiUsdt,
     oi_change_5m_pct: 1.5,

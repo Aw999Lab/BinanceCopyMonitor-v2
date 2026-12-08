@@ -274,10 +274,11 @@ pub(crate) async fn process_symbol_bars(
         }
     }
 
+    let spec = futures_client.get_or_fetch_spec(sym).await;
     let mut state_dirty = true;
     let step_msg = {
         let mut paper = state.paper_portfolio.write().await;
-        paper.step_bar(sym, closed_bars, cfg, risk_mult, now_ms)
+        paper.step_bar_with_spec(sym, closed_bars, cfg, Some(&spec), risk_mult, now_ms)
     };
 
     if let Some(msg) = step_msg {

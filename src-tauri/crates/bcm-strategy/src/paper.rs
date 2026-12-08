@@ -1,7 +1,7 @@
 use crate::backtest::{apply_fill_slippage, compute_trade_settlement, SimulatedTrade};
 use crate::risk::{RiskGuard, StrategyConfig, StrategyRiskConfig};
 use crate::strategies::{evaluate_signal_at, MarketRegime, SignalAction};
-use bcm_core::{default_symbol_trade_spec, KlineBar, PositionSideLabel};
+use bcm_core::{default_symbol_trade_spec, quantize_to_step, KlineBar, PositionSideLabel, SymbolTradeSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use ts_rs::TS;
@@ -298,6 +298,18 @@ impl PaperPortfolio {
         risk_multiplier: f64,
         now_ms: i64,
     ) -> Option<String> {
+        self.step_bar_with_spec(symbol, bars, cfg, None, risk_multiplier, now_ms)
+    }
+
+    pub fn step_bar_with_spec(
+        &mut self,
+        symbol: &str,
+        bars: &[KlineBar],
+        cfg: &StrategyConfig,
+        authoritative_spec: Option<&SymbolTradeSpec>,
+        risk_multiplier: f64,
+        now_ms: i64,
+    ) -> Option<String> {
         if self.kill_switch_triggered {
             return Some("全局 Kill Switch 已激活，跳过开仓与加仓".into());
         }
@@ -413,7 +425,9 @@ impl PaperPortfolio {
                     PositionSideLabel::Short
                 };
                 let stop_px = sig.stop_price?;
-                let spec = default_symbol_trade_spec(symbol);
+                let spec = authoritative_spec
+                    .cloned()
+                    .unwrap_or_else(|| default_symbol_trade_spec(symbol));
                 let entry_px = apply_fill_slippage(last_bar.close, side == PositionSideLabel::Long);
                 let (qty, margin_used) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
                     equity_usdt: self.equity_usdt,
@@ -465,7 +479,9 @@ impl PaperPortfolio {
             SignalAction::AddPyramid if existing.is_some() => {
                 let stop_px = sig.stop_price?;
                 let pos = existing.unwrap();
-                let spec = default_symbol_trade_spec(symbol);
+                let spec = authoritative_spec
+                    .cloned()
+                    .unwrap_or_else(|| default_symbol_trade_spec(symbol));
                 let entry_px =
                     apply_fill_slippage(last_bar.close, pos.side == PositionSideLabel::Long);
                 let (add_qty, add_margin) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
@@ -489,9 +505,12 @@ impl PaperPortfolio {
                     .iter_mut()
                     .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
                 {
-                    let tot = p.qty + add_qty;
-                    p.entry_price = (p.entry_price * p.qty + entry_px * add_qty) / tot;
-                    p.qty = tot;
+                    let tot =
+                        quantize_to_step(p.qty + add_qty, spec.step_size, spec.quantity_precision);
+                    if tot > 0.0 {
+                        p.entry_price = (p.entry_price * p.qty + entry_px * add_qty) / tot;
+                        p.qty = tot;
+                    }
                     p.margin_used_usdt += add_margin;
                     p.entry_fee_usdt += open_fee;
                     p.stop_price = match p.side {
@@ -993,5 +1012,51 @@ mod tests {
         cfg.symbols = vec!["SOLUSDT".into()];
         let _ = paper.step_bar("SOLUSDT", &bars, &cfg, 1.0, 49_535_000);
         assert_eq!(paper.open_positions.len(), 1, "legacy position opened after bar close must not be stopped out by pre-open wick");
+    }
+
+    #[test]
+    fn test_paper_portfolio_step_bar_with_spec_uses_authoritative_exchange_spec() {
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        bars.push(make_bar(55 * 900_000, 114.5, 121.5, 114.2, 121.0));
+
+        let mut cfg = StrategyConfig {
+            auto_enabled: true,
+            preset: StrategyPreset::TrendBreakout,
+            ..Default::default()
+        };
+        cfg.symbols = vec!["CUSTOMUSDT".into()];
+        let custom_spec = SymbolTradeSpec {
+            symbol: "CUSTOMUSDT".into(),
+            base_asset: "CUSTOM".into(),
+            quote_asset: "USDT".into(),
+            tick_size: 0.01,
+            step_size: 2.0,
+            min_qty: 2.0,
+            min_notional: 5.0,
+            price_precision: 2,
+            quantity_precision: 0,
+        };
+
+        let mut paper = PaperPortfolio::new(1_000.0, 55 * 900_000);
+        let msg = paper.step_bar_with_spec(
+            "CUSTOMUSDT",
+            &bars,
+            &cfg,
+            Some(&custom_spec),
+            1.0,
+            55 * 900_000,
+        );
+        assert!(msg.is_some());
+        assert_eq!(paper.open_positions.len(), 1);
+        let qty = paper.open_positions[0].qty;
+        assert!(
+            qty >= 2.0 && ((qty / 2.0) - (qty / 2.0).round()).abs() < 1e-9,
+            "paper qty {qty} must quantize to authoritative step_size=2.0"
+        );
     }
 }

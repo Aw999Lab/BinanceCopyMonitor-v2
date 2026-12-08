@@ -14,6 +14,28 @@ pub struct LiquidationOrderTick {
     pub timestamp_ms: i64,
 }
 
+pub const DEFAULT_FUNDING_INTERVAL_HOURS: u32 = 8;
+
+pub fn default_funding_interval_hours() -> u32 {
+    DEFAULT_FUNDING_INTERVAL_HOURS
+}
+
+pub fn sanitize_funding_interval_hours(hours: u32) -> u32 {
+    if hours == 0 || hours > 24 {
+        DEFAULT_FUNDING_INTERVAL_HOURS
+    } else {
+        hours
+    }
+}
+
+pub fn compute_annualized_funding_pct(funding_rate_pct: f64, funding_interval_hours: u32) -> f64 {
+    if !funding_rate_pct.is_finite() {
+        return 0.0;
+    }
+    let hours = sanitize_funding_interval_hours(funding_interval_hours) as f64;
+    funding_rate_pct * (24.0 / hours) * 365.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct FundingRateRankItem {
@@ -22,6 +44,8 @@ pub struct FundingRateRankItem {
     pub index_price: f64,
     pub funding_rate_pct: f64,
     pub annualized_pct: f64,
+    #[serde(default = "default_funding_interval_hours")]
+    pub funding_interval_hours: u32,
     #[ts(type = "number")]
     pub next_funding_time_ms: i64,
 }
@@ -77,6 +101,10 @@ pub struct DerivativesOverview {
     pub mark_price: f64,
     pub index_price: f64,
     pub funding_rate_pct: f64,
+    #[serde(default = "default_funding_interval_hours")]
+    pub funding_interval_hours: u32,
+    #[serde(default)]
+    pub annualized_pct: f64,
     #[ts(type = "number")]
     pub next_funding_time_ms: i64,
     pub current_oi_usdt: f64,
@@ -191,27 +219,47 @@ pub fn rank_funding_extremes(
     items: &[FundingRateRankItem],
     top_n: usize,
 ) -> (Vec<FundingRateRankItem>, Vec<FundingRateRankItem>) {
+    let effective_annualized = |item: &FundingRateRankItem| -> f64 {
+        compute_annualized_funding_pct(item.funding_rate_pct, item.funding_interval_hours)
+    };
+
     let mut positives: Vec<FundingRateRankItem> = items
         .iter()
-        .filter(|i| i.funding_rate_pct.is_finite() && i.mark_price > 0.0 && i.funding_rate_pct > 0.0)
+        .filter(|i| {
+            i.funding_rate_pct.is_finite() && i.mark_price > 0.0 && i.funding_rate_pct > 0.0
+        })
         .cloned()
         .collect();
     positives.sort_by(|a, b| {
-        b.funding_rate_pct
-            .partial_cmp(&a.funding_rate_pct)
+        effective_annualized(b)
+            .partial_cmp(&effective_annualized(a))
             .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                b.funding_rate_pct
+                    .partial_cmp(&a.funding_rate_pct)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| a.symbol.cmp(&b.symbol))
     });
     positives.truncate(top_n);
 
     let mut negatives: Vec<FundingRateRankItem> = items
         .iter()
-        .filter(|i| i.funding_rate_pct.is_finite() && i.mark_price > 0.0 && i.funding_rate_pct < 0.0)
+        .filter(|i| {
+            i.funding_rate_pct.is_finite() && i.mark_price > 0.0 && i.funding_rate_pct < 0.0
+        })
         .cloned()
         .collect();
     negatives.sort_by(|a, b| {
-        a.funding_rate_pct
-            .partial_cmp(&b.funding_rate_pct)
+        effective_annualized(a)
+            .partial_cmp(&effective_annualized(b))
             .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                a.funding_rate_pct
+                    .partial_cmp(&b.funding_rate_pct)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| a.symbol.cmp(&b.symbol))
     });
     negatives.truncate(top_n);
 
@@ -258,9 +306,98 @@ mod tests {
             .all(|b| (0.0..=100.0).contains(&b.intensity_pct) && b.band_high > b.band_low));
 
         let (top_pos, top_neg) = rank_funding_extremes(&fx.funding_items, 2);
+        assert!(
+            fx.funding_items.iter().all(|i| i.funding_interval_hours == 8),
+            "Legacy fixtures omitting funding_interval_hours must default to 8h"
+        );
         assert_eq!(top_pos.len(), 2);
         assert_eq!(top_pos[0].symbol, "AGTUSDT");
         assert_eq!(top_neg.len(), 2);
         assert_eq!(top_neg[0].symbol, "COMPUSDT");
+    }
+
+    #[test]
+    fn test_compute_annualized_funding_pct_respects_1h_4h_8h_intervals() {
+        // 1h = 24 settlements/day -> 8x of 8h
+        assert!((compute_annualized_funding_pct(-0.0455, 1) - (-398.58)).abs() < 0.05);
+        // 4h = 6 settlements/day -> 2x of 8h
+        assert!((compute_annualized_funding_pct(-1.4638, 4) - (-3205.722)).abs() < 0.05);
+        // 8h = 3 settlements/day
+        assert!((compute_annualized_funding_pct(0.05, 8) - 54.75).abs() < 0.05);
+        // Invalid 0 or >24 sanitizes to 8h default
+        assert!((compute_annualized_funding_pct(0.05, 0) - 54.75).abs() < 0.05);
+        assert!((compute_annualized_funding_pct(0.05, 48) - 54.75).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_rank_funding_extremes_sorts_by_annualized_across_mixed_intervals() {
+        let items = vec![
+            FundingRateRankItem {
+                symbol: "POS8H".into(),
+                mark_price: 10.0,
+                index_price: 10.0,
+                funding_rate_pct: 0.12, // 0.12 * 3 * 365 = 131.4%
+                annualized_pct: compute_annualized_funding_pct(0.12, 8),
+                funding_interval_hours: 8,
+                next_funding_time_ms: 1_796_457_600_000,
+            },
+            FundingRateRankItem {
+                symbol: "POS4H".into(),
+                mark_price: 10.0,
+                index_price: 10.0,
+                funding_rate_pct: 0.10, // 0.10 * 6 * 365 = 219.0%
+                annualized_pct: compute_annualized_funding_pct(0.10, 4),
+                funding_interval_hours: 4,
+                next_funding_time_ms: 1_796_457_600_000,
+            },
+            FundingRateRankItem {
+                symbol: "POS1H".into(),
+                mark_price: 10.0,
+                index_price: 10.0,
+                funding_rate_pct: 0.04, // 0.04 * 24 * 365 = 350.4%
+                annualized_pct: compute_annualized_funding_pct(0.04, 1),
+                funding_interval_hours: 1,
+                next_funding_time_ms: 1_796_457_600_000,
+            },
+            FundingRateRankItem {
+                symbol: "NEG8H".into(),
+                mark_price: 10.0,
+                index_price: 10.0,
+                funding_rate_pct: -0.142, // -155.49%
+                annualized_pct: compute_annualized_funding_pct(-0.142, 8),
+                funding_interval_hours: 8,
+                next_funding_time_ms: 1_796_457_600_000,
+            },
+            FundingRateRankItem {
+                symbol: "NEG1H".into(),
+                mark_price: 10.0,
+                index_price: 10.0,
+                funding_rate_pct: -0.0455, // -398.58%
+                annualized_pct: compute_annualized_funding_pct(-0.0455, 1),
+                funding_interval_hours: 1,
+                next_funding_time_ms: 1_796_457_600_000,
+            },
+            FundingRateRankItem {
+                symbol: "NEG4H".into(),
+                mark_price: 10.0,
+                index_price: 10.0,
+                funding_rate_pct: -1.4638, // -3205.72%
+                annualized_pct: compute_annualized_funding_pct(-1.4638, 4),
+                funding_interval_hours: 4,
+                next_funding_time_ms: 1_796_457_600_000,
+            },
+        ];
+
+        let (top_pos, top_neg) = rank_funding_extremes(&items, 3);
+        assert_eq!(
+            top_pos.iter().map(|i| i.symbol.as_str()).collect::<Vec<_>>(),
+            vec!["POS1H", "POS4H", "POS8H"],
+            "1h/4h items with higher annualized yield must rank above 8h items with higher single-period rate"
+        );
+        assert_eq!(
+            top_neg.iter().map(|i| i.symbol.as_str()).collect::<Vec<_>>(),
+            vec!["NEG4H", "NEG1H", "NEG8H"],
+            "Negative ranking must sort by annualized yield ascending (most negative annualized first)"
+        );
     }
 }

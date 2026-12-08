@@ -35,6 +35,7 @@ import {
   layoutLiquidationBandOverlays,
 } from './liqOverlayLayout';
 import { isElfItemBullish, sortElfAnomaliesDesc } from '../anomaly-radar/elfFeed';
+import { sanitizeFundingIntervalHours } from '../anomaly-radar/fundingMath';
 import { type TickerStore, useTicker } from '../../stores/tickerStore';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
@@ -1528,7 +1529,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               </div>
 
               <div className="sym-stat">
-                <span className="sym-stat-k dashed-lbl">资金费率</span>
+                <span className="sym-stat-k dashed-lbl">
+                  资金费率{derivatives ? ` (${sanitizeFundingIntervalHours(derivatives.funding_interval_hours)}h)` : ''}
+                </span>
                 <span
                   className="sym-stat-v"
                   style={{

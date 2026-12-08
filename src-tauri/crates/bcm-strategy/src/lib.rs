@@ -7,7 +7,9 @@ pub mod strategies;
 pub mod testnet;
 
 pub use ai_filter::{evaluate_with_ai, AiDecision, AiVerdict};
-pub use backtest::{run_backtest, BacktestReport, EquityPoint, SimulatedTrade};
+pub use backtest::{
+    run_backtest, run_backtest_with_spec, BacktestReport, EquityPoint, SimulatedTrade,
+};
 pub use paper::{AutoPosition, PaperPortfolio};
 pub use risk::{
     validate_ai_endpoint_url, AiFilterConfig, ExecutionMode, OrderSizingInput, RiskGuard,

@@ -1,6 +1,6 @@
 use crate::risk::{RiskGuard, StrategyPreset, StrategyRiskConfig};
 use crate::strategies::{evaluate_signal_at, SignalAction};
-use bcm_core::{default_symbol_trade_spec, KlineBar, PositionSideLabel};
+use bcm_core::{default_symbol_trade_spec, quantize_to_step, KlineBar, PositionSideLabel, SymbolTradeSpec};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -182,6 +182,17 @@ pub fn run_backtest(
     bars: &[KlineBar],
     raw_risk: &StrategyRiskConfig,
 ) -> BacktestReport {
+    run_backtest_with_spec(symbol, interval, preset, bars, raw_risk, None)
+}
+
+pub fn run_backtest_with_spec(
+    symbol: &str,
+    interval: &str,
+    preset: StrategyPreset,
+    bars: &[KlineBar],
+    raw_risk: &StrategyRiskConfig,
+    authoritative_spec: Option<&SymbolTradeSpec>,
+) -> BacktestReport {
     let clean_cfg = RiskGuard::sanitize_config(crate::risk::StrategyConfig {
         preset,
         symbols: vec![symbol.to_string()],
@@ -192,7 +203,9 @@ pub fn run_backtest(
     let risk = clean_cfg.risk;
     let effective_interval = clean_cfg.interval;
     let sym = clean_cfg.symbols[0].clone();
-    let spec = default_symbol_trade_spec(&sym);
+    let spec = authoritative_spec
+        .cloned()
+        .unwrap_or_else(|| default_symbol_trade_spec(&sym));
 
     let initial = risk.initial_capital_usdt;
     let mut cash = initial;
@@ -254,10 +267,17 @@ pub fn run_backtest(
                             PositionSideLabel::Long => bar.high >= target_2r,
                             PositionSideLabel::Short => bar.low <= target_2r,
                         };
-                    if hit_2r && pos.qty * 0.5 >= spec.min_qty {
-                        let half_qty = pos.qty * 0.5;
-                        let half_margin = pos.margin_used * 0.5;
-                        let half_entry_fee = pos.entry_fee_usdt * 0.5;
+                    let half_qty =
+                        quantize_to_step(pos.qty * 0.5, spec.step_size, spec.quantity_precision);
+                    let remaining_qty = quantize_to_step(
+                        (pos.qty - half_qty).max(0.0),
+                        spec.step_size,
+                        spec.quantity_precision,
+                    );
+                    if hit_2r && half_qty >= spec.min_qty && remaining_qty >= spec.min_qty {
+                        let half_frac = (half_qty / pos.qty).clamp(0.0, 1.0);
+                        let half_margin = pos.margin_used * half_frac;
+                        let half_entry_fee = pos.entry_fee_usdt * half_frac;
                         let exit_px = apply_fill_slippage(
                             target_2r,
                             pos.side == PositionSideLabel::Short,
@@ -279,7 +299,7 @@ pub fn run_backtest(
                             "2R 减半保本",
                             false,
                         );
-                        pos.qty -= half_qty;
+                        pos.qty = remaining_qty;
                         pos.margin_used -= half_margin;
                         pos.entry_fee_usdt -= half_entry_fee;
                         pos.partial_taken = true;
@@ -421,7 +441,11 @@ pub fn run_backtest(
                             }) {
                                 let open_fee = entry_px * add_qty * TAKER_FEE_RATE;
                                 if cash >= add_margin + open_fee {
-                                    let total_qty = pos.qty + add_qty;
+                                    let total_qty = quantize_to_step(
+                                        pos.qty + add_qty,
+                                        spec.step_size,
+                                        spec.quantity_precision,
+                                    );
                                     pos.entry_price =
                                         (pos.entry_price * pos.qty + entry_px * add_qty) / total_qty;
                                     pos.qty = total_qty;
@@ -850,5 +874,79 @@ mod tests {
             r_15m.sharpe_ratio,
             r_1d.sharpe_ratio
         );
+    }
+
+    #[test]
+    fn test_run_backtest_with_spec_uses_authoritative_exchange_spec() {
+        let mut bars = Vec::new();
+        for i in 0..60 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        for i in 60..110 {
+            let wave = if i % 4 == 0 { -1.2 } else { 0.6 };
+            let p = 115.0 + ((i - 60) as f64) * 0.9 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.5, p + 1.2, p - 0.8, p));
+        }
+
+        // Authoritative spec has integer step_size=1.0 (default for TESTSPECUSDT would be 0.1)
+        let custom_spec = SymbolTradeSpec {
+            symbol: "TESTSPECUSDT".into(),
+            base_asset: "TESTSPEC".into(),
+            quote_asset: "USDT".into(),
+            tick_size: 0.01,
+            step_size: 1.0,
+            min_qty: 1.0,
+            min_notional: 5.0,
+            price_precision: 2,
+            quantity_precision: 0,
+        };
+        let report = run_backtest_with_spec(
+            "TESTSPECUSDT",
+            "15m",
+            StrategyPreset::TrendBreakout,
+            &bars,
+            &StrategyRiskConfig::default(),
+            Some(&custom_spec),
+        );
+        assert!(report.total_trades >= 1);
+        for tr in &report.trades {
+            assert!(
+                (tr.qty - tr.qty.round()).abs() < 1e-9,
+                "backtest trade qty {} must conform to authoritative step_size=1.0",
+                tr.qty
+            );
+        }
+
+        // Fractional step_size=0.1 must avoid IEEE-754 subtraction dust in 2R partial TP
+        let frac_spec = SymbolTradeSpec {
+            symbol: "FRACUSDT".into(),
+            base_asset: "FRAC".into(),
+            quote_asset: "USDT".into(),
+            tick_size: 0.01,
+            step_size: 0.1,
+            min_qty: 0.1,
+            min_notional: 5.0,
+            price_precision: 2,
+            quantity_precision: 1,
+        };
+        let frac_report = run_backtest_with_spec(
+            "FRACUSDT",
+            "15m",
+            StrategyPreset::TrendBreakout,
+            &bars,
+            &StrategyRiskConfig::default(),
+            Some(&frac_spec),
+        );
+        assert!(frac_report.total_trades >= 1);
+        for tr in &frac_report.trades {
+            let scaled = tr.qty * 10.0;
+            assert!(
+                (scaled - scaled.round()).abs() < 1e-9,
+                "fractional step_size=0.1 trade qty {} must have no IEEE-754 float dust",
+                tr.qty
+            );
+        }
     }
 }

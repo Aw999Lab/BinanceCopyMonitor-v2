@@ -238,6 +238,8 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       mark_price: 96420.5,
       index_price: 96410.0,
       funding_rate_pct: -0.0185,
+      funding_interval_hours: 8,
+      annualized_pct: -20.2575,
       next_funding_time_ms: 1796457600000,
       current_oi_usdt: 5120000000,
       oi_change_5m_pct: 3.42,
@@ -283,10 +285,10 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
         },
       ],
       funding_top_positive: [
-        { symbol: 'AGTUSDT', mark_price: 0.023, index_price: 0.0229, funding_rate_pct: 0.158, annualized_pct: 173.0, next_funding_time_ms: 1796457600000 },
+        { symbol: 'AGTUSDT', mark_price: 0.023, index_price: 0.0229, funding_rate_pct: 0.158, annualized_pct: 173.0, funding_interval_hours: 8, next_funding_time_ms: 1796457600000 },
       ],
       funding_top_negative: [
-        { symbol: 'COMPUSDT', mark_price: 12.3, index_price: 12.28, funding_rate_pct: -0.142, annualized_pct: -155.5, next_funding_time_ms: 1796457600000 },
+        { symbol: 'COMPUSDT', mark_price: 12.3, index_price: 12.28, funding_rate_pct: -0.142, annualized_pct: -155.5, funding_interval_hours: 8, next_funding_time_ms: 1796457600000 },
       ],
       recent_liquidations: [
         { symbol: 'BTCUSDT', side: 'BUY', price: 96450, qty: 2.5, notional_usdt: 241125, timestamp_ms: 1796453450000 },
@@ -2130,6 +2132,74 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       expect(callCount).toBeGreaterThanOrEqual(3);
     });
   });
+
+  it('displays true settlement interval (1h/4h/8h) and annualized funding yield in AnomalyRadarView KPI and leaderboards', async () => {
+    const user = userEvent.setup();
+    const baseBridge = createMockBridge();
+    const baseOverview = await baseBridge.getDerivativesOverview('BTCUSDT', '5m');
+    const nmrOverview: DerivativesOverview = {
+      ...baseOverview,
+      symbol: 'NMRUSDT',
+      funding_rate_pct: -1.4638,
+      funding_interval_hours: 4,
+      annualized_pct: -3205.7,
+      funding_top_positive: [
+        {
+          symbol: 'LYNUSDT',
+          mark_price: 0.42,
+          index_price: 0.42,
+          funding_rate_pct: 0.1533,
+          annualized_pct: 335.7,
+          funding_interval_hours: 4,
+          next_funding_time_ms: 1796457600000,
+        },
+      ],
+      funding_top_negative: [
+        {
+          symbol: 'NMRUSDT',
+          mark_price: 12.5,
+          index_price: 12.55,
+          funding_rate_pct: -1.4638,
+          annualized_pct: -3205.7,
+          funding_interval_hours: 4,
+          next_funding_time_ms: 1796457600000,
+        },
+        {
+          symbol: 'ACEUSDT',
+          mark_price: 0.52,
+          index_price: 0.52,
+          funding_rate_pct: -0.0455,
+          annualized_pct: -398.6,
+          funding_interval_hours: 1,
+          next_funding_time_ms: 1796457600000,
+        },
+      ],
+    };
+
+    const bridge = createMockBridge({
+      getDerivativesOverview: vi.fn().mockImplementation(async (sym: string) => {
+        if (sym === 'NMRUSDT') return nmrOverview;
+        return baseOverview;
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '数据与异动' }));
+
+    const searchInput = await screen.findByPlaceholderText('合约如 XRPUSDT');
+    await user.clear(searchInput);
+    await user.type(searchInput, 'NMRUSDT');
+    await user.click(screen.getByRole('button', { name: '切换' }));
+
+    expect(await screen.findByText('4h结算')).toBeInTheDocument();
+    expect(screen.getByText(/折合年化 -3205\.7%/)).toBeInTheDocument();
+    const aceRow = screen.getByText('ACEUSDT').closest('tr');
+    const nmrRow = screen.getByText('NMRUSDT').closest('tr');
+    const lynRow = screen.getByText('LYNUSDT').closest('tr');
+    expect(aceRow?.textContent).toContain('1h');
+    expect(nmrRow?.textContent).toContain('4h');
+    expect(lynRow?.textContent).toContain('4h');
+  }, 15000);
 
   it('disables SignalToast popup by default while still refreshing alert history on incoming alert-event', async () => {
     const user = userEvent.setup();

@@ -1,3 +1,4 @@
+import { defaultSymbolTradeSpec } from '../features/futures/copySizing';
 import type {
   DerivativesOverview,
   ElfAnomalyItem,
@@ -440,6 +441,8 @@ export function buildDemoDerivativesOverview(symbol: string, period = '5m'): Der
     mark_price: mark,
     index_price: Number((mark * 0.9997).toFixed(1)),
     funding_rate_pct: 0.0185,
+    funding_interval_hours: 8,
+    annualized_pct: Number((0.0185 * 3 * 365).toFixed(2)),
     next_funding_time_ms: BASE_NOW + 9_420_000,
     current_oi_usdt: 19_860_000_000,
     oi_change_5m_pct: 1.84,
@@ -538,16 +541,16 @@ export function buildDemoDerivativesOverview(symbol: string, period = '5m'): Der
       },
     ],
     funding_top_positive: [
-      { symbol: 'SUIUSDT', mark_price: 4.128, index_price: 4.125, funding_rate_pct: 0.0842, annualized_pct: 92.2, next_funding_time_ms: BASE_NOW + 9_420_000 },
-      { symbol: 'DOGEUSDT', mark_price: 0.4182, index_price: 0.4179, funding_rate_pct: 0.0615, annualized_pct: 67.3, next_funding_time_ms: BASE_NOW + 9_420_000 },
-      { symbol: 'SOLUSDT', mark_price: 215.4, index_price: 215.2, funding_rate_pct: 0.0428, annualized_pct: 46.9, next_funding_time_ms: BASE_NOW + 9_420_000 },
-      { symbol: 'XRPUSDT', mark_price: 2.482, index_price: 2.48, funding_rate_pct: 0.0312, annualized_pct: 34.2, next_funding_time_ms: BASE_NOW + 9_420_000 },
+      { symbol: 'SUIUSDT', mark_price: 4.128, index_price: 4.125, funding_rate_pct: 0.0842, annualized_pct: 92.2, funding_interval_hours: 8, next_funding_time_ms: BASE_NOW + 9_420_000 },
+      { symbol: 'DOGEUSDT', mark_price: 0.4182, index_price: 0.4179, funding_rate_pct: 0.0615, annualized_pct: 67.3, funding_interval_hours: 8, next_funding_time_ms: BASE_NOW + 9_420_000 },
+      { symbol: 'SOLUSDT', mark_price: 215.4, index_price: 215.2, funding_rate_pct: 0.0428, annualized_pct: 46.9, funding_interval_hours: 8, next_funding_time_ms: BASE_NOW + 9_420_000 },
+      { symbol: 'XRPUSDT', mark_price: 2.482, index_price: 2.48, funding_rate_pct: 0.0312, annualized_pct: 34.2, funding_interval_hours: 8, next_funding_time_ms: BASE_NOW + 9_420_000 },
     ],
     funding_top_negative: [
-      { symbol: 'TRBUSDT', mark_price: 68.45, index_price: 68.62, funding_rate_pct: -0.142, annualized_pct: -155.5, next_funding_time_ms: BASE_NOW + 9_420_000 },
-      { symbol: 'BLZUSDT', mark_price: 0.1642, index_price: 0.1648, funding_rate_pct: -0.0985, annualized_pct: -107.9, next_funding_time_ms: BASE_NOW + 9_420_000 },
-      { symbol: 'API3USDT', mark_price: 2.185, index_price: 2.189, funding_rate_pct: -0.064, annualized_pct: -70.1, next_funding_time_ms: BASE_NOW + 9_420_000 },
-      { symbol: 'ARKUSDT', mark_price: 0.692, index_price: 0.693, funding_rate_pct: -0.0512, annualized_pct: -56.1, next_funding_time_ms: BASE_NOW + 9_420_000 },
+      { symbol: 'TRBUSDT', mark_price: 68.45, index_price: 68.62, funding_rate_pct: -0.142, annualized_pct: -311.0, funding_interval_hours: 4, next_funding_time_ms: BASE_NOW + 9_420_000 },
+      { symbol: 'BLZUSDT', mark_price: 0.1642, index_price: 0.1648, funding_rate_pct: -0.0985, annualized_pct: -215.7, funding_interval_hours: 4, next_funding_time_ms: BASE_NOW + 9_420_000 },
+      { symbol: 'API3USDT', mark_price: 2.185, index_price: 2.189, funding_rate_pct: -0.064, annualized_pct: -70.1, funding_interval_hours: 8, next_funding_time_ms: BASE_NOW + 9_420_000 },
+      { symbol: 'ARKUSDT', mark_price: 0.692, index_price: 0.693, funding_rate_pct: -0.0512, annualized_pct: -56.1, funding_interval_hours: 8, next_funding_time_ms: BASE_NOW + 9_420_000 },
     ],
     recent_liquidations: DEMO_LIQUIDATIONS,
     coinglass_api_enhanced: false,
@@ -793,17 +796,7 @@ export function buildDemoFuturesSnapshot(symbol: string, interval: string): Futu
   return {
     symbol: cleanSym,
     interval,
-    spec: {
-      symbol: cleanSym,
-      base_asset: cleanSym.replace(/USDT$|USDC$/, ''),
-      quote_asset: cleanSym.endsWith('USDC') ? 'USDC' : 'USDT',
-      tick_size: targetClose >= 1000 ? 0.1 : 0.01,
-      step_size: targetClose >= 1000 ? 0.001 : 0.01,
-      min_qty: targetClose >= 1000 ? 0.001 : 0.01,
-      min_notional: targetClose >= 10000 ? 100 : 20,
-      price_precision: targetClose >= 1000 ? 1 : 2,
-      quantity_precision: targetClose >= 1000 ? 3 : 2,
-    },
+    spec: defaultSymbolTradeSpec(cleanSym),
     klines,
     depth: {
       symbol: cleanSym,

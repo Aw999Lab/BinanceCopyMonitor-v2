@@ -24,7 +24,7 @@ use bcm_storage::{
     StoredAlertRecord, WatchedSquareCreatorRecord, WatchedTraderRecord,
 };
 use bcm_strategy::{
-    run_backtest, BacktestReport, ExecutionMode, PaperPortfolio, RiskGuard, StrategyConfig,
+    run_backtest_with_spec, BacktestReport, ExecutionMode, PaperPortfolio, RiskGuard, StrategyConfig,
     StrategyPreset, TestnetExecutor,
 };
 use serde::{Deserialize, Serialize};
@@ -2818,12 +2818,13 @@ pub async fn run_strategy_backtest(
     let int = normalize_kline_interval(&interval).map_err(|e| e.to_string())?;
     let lim = limit.unwrap_or(240).clamp(80, 500);
     let client = state.futures_client().await;
-    let bars = client
-        .fetch_klines(&sym, int, lim)
-        .await
-        .map_err(|e| format!("拉取 {sym} {int} 历史K线失败: {e}"))?;
+    let (bars_res, spec) = tokio::join!(
+        client.fetch_klines(&sym, int, lim),
+        client.get_or_fetch_spec(&sym)
+    );
+    let bars = bars_res.map_err(|e| format!("拉取 {sym} {int} 历史K线失败: {e}"))?;
     let risk = state.strategy_config.read().await.risk.clone();
-    Ok(run_backtest(&sym, int, preset, &bars, &risk))
+    Ok(run_backtest_with_spec(&sym, int, preset, &bars, &risk, Some(&spec)))
 }
 
 #[tauri::command]
@@ -2837,14 +2838,15 @@ pub async fn compare_strategy_presets(
     let int = normalize_kline_interval(&interval).map_err(|e| e.to_string())?;
     let lim = limit.unwrap_or(240).clamp(80, 500);
     let client = state.futures_client().await;
-    let bars = client
-        .fetch_klines(&sym, int, lim)
-        .await
-        .map_err(|e| format!("拉取 {sym} {int} 历史K线失败: {e}"))?;
+    let (bars_res, spec) = tokio::join!(
+        client.fetch_klines(&sym, int, lim),
+        client.get_or_fetch_spec(&sym)
+    );
+    let bars = bars_res.map_err(|e| format!("拉取 {sym} {int} 历史K线失败: {e}"))?;
     let risk = state.strategy_config.read().await.risk.clone();
     let reports = StrategyPreset::all()
         .iter()
-        .map(|&preset| run_backtest(&sym, int, preset, &bars, &risk))
+        .map(|&preset| run_backtest_with_spec(&sym, int, preset, &bars, &risk, Some(&spec)))
         .collect();
     Ok(reports)
 }
