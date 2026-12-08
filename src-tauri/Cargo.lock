@@ -297,13 +297,17 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "ts-rs",
+ "url",
+ "webpki-roots 0.26.11",
  "windows-sys 0.59.0",
 ]
 
