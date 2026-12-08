@@ -13,8 +13,9 @@ use bcm_binance::{
 };
 use bcm_core::{
     compare_personal_vs_trader, redact_secret, AlertCategory, AlertEvent, AlertSeverity,
-    AppSettings, EndpointHealth, KlineBar, PersonalAccountSnapshot, PositionComparisonReport,
-    ProxyMode, PublicTradeTick, SymbolTradeSpec, TickerTick, TraderComparisonInput,
+    AppSettings, EndpointHealth, KlineBar, OrderBookSnapshot, PersonalAccountSnapshot,
+    PositionComparisonReport, ProxyMode, PublicTradeTick, SymbolTradeSpec, TickerTick,
+    TraderComparisonInput,
 };
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
 use bcm_storage::{
@@ -54,6 +55,105 @@ const ALLOWED_SECRET_KEYS: &[&str] = &[
     "binance_testnet_api_secret",
     "ai_filter_api_key",
 ];
+
+#[derive(Debug)]
+pub(crate) struct FuturesEmitThrottle {
+    trade_interval: Duration,
+    depth_interval: Duration,
+    last_trade_emit: Option<Instant>,
+    last_depth_emit: Option<Instant>,
+    pending_trade: Option<PublicTradeTick>,
+    pending_depth: Option<OrderBookSnapshot>,
+}
+
+impl FuturesEmitThrottle {
+    pub(crate) fn new(trade_interval: Duration, depth_interval: Duration) -> Self {
+        Self {
+            trade_interval,
+            depth_interval,
+            last_trade_emit: None,
+            last_depth_emit: None,
+            pending_trade: None,
+            pending_depth: None,
+        }
+    }
+
+    pub(crate) fn on_trade(&mut self, now: Instant, tr: PublicTradeTick) -> Option<PublicTradeTick> {
+        let can_emit = self
+            .last_trade_emit
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.trade_interval);
+        if can_emit {
+            self.last_trade_emit = Some(now);
+            self.pending_trade = None;
+            Some(tr)
+        } else {
+            self.pending_trade = Some(tr);
+            None
+        }
+    }
+
+    pub(crate) fn on_depth(&mut self, now: Instant, ob: OrderBookSnapshot) -> Option<OrderBookSnapshot> {
+        let can_emit = self
+            .last_depth_emit
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.depth_interval);
+        if can_emit {
+            self.last_depth_emit = Some(now);
+            self.pending_depth = None;
+            Some(ob)
+        } else {
+            self.pending_depth = Some(ob);
+            None
+        }
+    }
+
+    pub(crate) fn next_flush_at(&self) -> Option<Instant> {
+        let trade_due = self
+            .pending_trade
+            .as_ref()
+            .and(self.last_trade_emit)
+            .and_then(|t| t.checked_add(self.trade_interval));
+        let depth_due = self
+            .pending_depth
+            .as_ref()
+            .and(self.last_depth_emit)
+            .and_then(|t| t.checked_add(self.depth_interval));
+        match (trade_due, depth_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    pub(crate) fn flush_due(
+        &mut self,
+        now: Instant,
+    ) -> (Option<PublicTradeTick>, Option<OrderBookSnapshot>) {
+        let trade_due = self.pending_trade.is_some()
+            && self
+                .last_trade_emit
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= self.trade_interval);
+        let flushed_trade = if trade_due {
+            self.last_trade_emit = Some(now);
+            self.pending_trade.take()
+        } else {
+            None
+        };
+
+        let depth_due = self.pending_depth.is_some()
+            && self
+                .last_depth_emit
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= self.depth_interval);
+        let flushed_depth = if depth_due {
+            self.last_depth_emit = Some(now);
+            self.pending_depth.take()
+        } else {
+            None
+        };
+
+        (flushed_trade, flushed_depth)
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct OverlayGeneration {
@@ -205,6 +305,7 @@ pub struct AppCoreState {
     pub futures_ws_cancel: Mutex<Option<CancellationToken>>,
     pub futures_app_handle: Mutex<Option<AppHandle>>,
     pub active_futures_sub: Mutex<(String, String)>,
+    pub futures_stream_lock: Mutex<()>,
     pub last_ws_mini_ticker_ms: Arc<AtomicI64>,
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
     pub overlay_gen: Arc<OverlayGeneration>,
@@ -308,6 +409,7 @@ impl AppCoreState {
             futures_ws_cancel: Mutex::new(None),
             futures_app_handle: Mutex::new(None),
             active_futures_sub: Mutex::new(("BTCUSDT".to_string(), "15m".to_string())),
+            futures_stream_lock: Mutex::new(()),
             last_ws_mini_ticker_ms: Arc::new(AtomicI64::new(0)),
             ws_worker_cancel: Mutex::new(None),
             overlay_gen: Arc::new(OverlayGeneration::default()),
@@ -768,22 +870,49 @@ impl AppCoreState {
     pub fn subscribe_futures_stream(&self, symbol: &str, interval: &str) -> Result<(), String> {
         let sym = validate_futures_symbol(symbol).map_err(|e| e.to_string())?;
         let int = normalize_kline_interval(interval).map_err(|e| e.to_string())?;
-        {
+        let _stream_guard = self
+            .futures_stream_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let same_sub = {
             let mut sub = self
                 .active_futures_sub
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            *sub = (sym, int.to_string());
+            let same = sub.0 == sym && sub.1 == int;
+            if !same {
+                *sub = (sym, int.to_string());
+            }
+            same
+        };
+        if same_sub {
+            let ws_running = self
+                .futures_ws_cancel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .is_some_and(|tok| !tok.is_cancelled());
+            if ws_running {
+                return Ok(());
+            }
         }
         let proxy = self
             .get_settings_sync()
             .map(|s| s.proxy_mode)
             .unwrap_or_default();
-        self.restart_futures_ws_stream(proxy);
+        self.restart_futures_ws_stream_locked(proxy);
         Ok(())
     }
 
     pub fn restart_futures_ws_stream(&self, proxy_mode: ProxyMode) {
+        let _stream_guard = self
+            .futures_stream_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.restart_futures_ws_stream_locked(proxy_mode);
+    }
+
+    fn restart_futures_ws_stream_locked(&self, proxy_mode: ProxyMode) {
         let rt = tauri::async_runtime::handle();
         let _rt_guard = rt.inner().enter();
         let (symbol, interval) = {
@@ -799,6 +928,16 @@ impl AppCoreState {
                 .clone()
         };
         let child_cancel = self.shutdown.child_token();
+        let Some(app) = app_opt else {
+            let mut guard = self
+                .futures_ws_cancel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = guard.take() {
+                prev.cancel();
+            }
+            return;
+        };
         {
             let mut guard = self
                 .futures_ws_cancel
@@ -809,10 +948,6 @@ impl AppCoreState {
             }
             *guard = Some(child_cancel.clone());
         }
-
-        let Some(app) = app_opt else {
-            return;
-        };
 
         let ws_urls = build_futures_market_ws_urls(&symbol, &interval);
         let (tx, mut rx) = mpsc::channel::<FuturesWsEvent>(256);
@@ -827,9 +962,30 @@ impl AppCoreState {
         tauri::async_runtime::spawn(async move {
             let mut last_tick_forward = Instant::now() - Duration::from_secs(1);
             let mut clock_offset_ms: Option<i64> = None;
+            let mut throttle = FuturesEmitThrottle::new(
+                Duration::from_millis(120),
+                Duration::from_millis(150),
+            );
             loop {
+                let flush_sleep = async {
+                    match throttle.next_flush_at() {
+                        Some(deadline) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
                     _ = child_cancel.cancelled() => break,
+                    _ = flush_sleep => {
+                        let (tr_opt, ob_opt) = throttle.flush_due(Instant::now());
+                        if let Some(tr) = tr_opt {
+                            let _ = app.emit("futures-trade-tick", &tr);
+                        }
+                        if let Some(ob) = ob_opt {
+                            let _ = app.emit("futures-depth-update", ob);
+                        }
+                    }
                     ev_opt = rx.recv() => {
                         let Some(ev) = ev_opt else {
                             break;
@@ -862,7 +1018,9 @@ impl AppCoreState {
                                 );
                             }
                             FuturesWsEvent::Depth(ob) => {
-                                let _ = app.emit("futures-depth-update", ob);
+                                if let Some(emit_ob) = throttle.on_depth(Instant::now(), ob) {
+                                    let _ = app.emit("futures-depth-update", emit_ob);
+                                }
                             }
                             FuturesWsEvent::Trade(tr) => {
                                 let now_ms = SystemTime::now()
@@ -878,7 +1036,9 @@ impl AppCoreState {
                                         let _ = ticker_tx.send(vec![tick]);
                                     }
                                 }
-                                let _ = app.emit("futures-trade-tick", &tr);
+                                if let Some(emit_tr) = throttle.on_trade(Instant::now(), tr) {
+                                    let _ = app.emit("futures-trade-tick", &emit_tr);
+                                }
                             }
                         }
                     }
@@ -1311,7 +1471,10 @@ pub async fn save_secret(
 pub async fn get_secret_status(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<SecretStatus, String> {
-    state.get_secret_status_sync()
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.get_secret_status_sync())
+        .await
+        .map_err(|e| format!("读取密钥状态任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -1695,7 +1858,10 @@ pub async fn subscribe_futures_market(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
     state.set_futures_app_handle(app);
-    state.subscribe_futures_stream(&symbol, &interval)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.subscribe_futures_stream(&symbol, &interval))
+        .await
+        .map_err(|e| format!("订阅合约行情流任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -2442,6 +2608,96 @@ mod tests {
             .expect("valid futures sub");
         let sub = state.active_futures_sub.lock().unwrap();
         assert_eq!(*sub, ("ETHUSDT".to_string(), "4h".to_string()));
+    }
+
+    #[test]
+    fn test_subscribe_futures_stream_preserves_active_ws_token_on_identical_resubscribe() {
+        let state = AppCoreState::new_in_memory().expect("state");
+        let active_token = CancellationToken::new();
+        {
+            let mut guard = state.futures_ws_cancel.lock().unwrap();
+            *guard = Some(active_token.clone());
+        }
+
+        // Re-subscribing to the already-active (BTCUSDT, 15m) must NOT cancel the live WS token
+        state
+            .subscribe_futures_stream("btcusdt", "15m")
+            .expect("idempotent subscribe");
+        assert!(
+            !active_token.is_cancelled(),
+            "identical symbol+interval resubscribe must not tear down active futures WS stream"
+        );
+
+        // Switching to a different symbol/interval MUST cancel the previous WS token
+        state
+            .subscribe_futures_stream("SOLUSDT", "5m")
+            .expect("switch subscribe");
+        assert!(
+            active_token.is_cancelled(),
+            "switching symbol/interval must cancel previous futures WS stream"
+        );
+    }
+
+    #[test]
+    fn test_futures_emit_throttle_coalesces_bursts_and_flushes_trailing() {
+        let mut throttle =
+            FuturesEmitThrottle::new(Duration::from_millis(120), Duration::from_millis(150));
+        let t0 = Instant::now();
+        let mk_trade = |id: i64, price: f64| PublicTradeTick {
+            id,
+            symbol: "SOLUSDT".to_string(),
+            price,
+            qty: 1.0,
+            is_buyer_maker: false,
+            timestamp_ms: 1796451800000 + id,
+        };
+        let mk_depth = |ts: i64| OrderBookSnapshot {
+            symbol: "SOLUSDT".to_string(),
+            asks: vec![],
+            bids: vec![],
+            updated_at_ms: ts,
+        };
+
+        // Leading-edge trade and depth emit immediately
+        assert_eq!(throttle.on_trade(t0, mk_trade(1, 210.0)).unwrap().id, 1);
+        assert_eq!(
+            throttle.on_depth(t0, mk_depth(100)).unwrap().updated_at_ms,
+            100
+        );
+        assert!(throttle.next_flush_at().is_none());
+
+        // Burst within throttle window gets buffered, keeping only the latest item
+        assert!(throttle
+            .on_trade(t0 + Duration::from_millis(20), mk_trade(2, 210.5))
+            .is_none());
+        assert!(throttle
+            .on_trade(t0 + Duration::from_millis(40), mk_trade(3, 211.0))
+            .is_none());
+        assert!(throttle
+            .on_depth(t0 + Duration::from_millis(50), mk_depth(200))
+            .is_none());
+        assert_eq!(
+            throttle.next_flush_at(),
+            Some(t0 + Duration::from_millis(120))
+        );
+
+        // Before 120ms, nothing flushes
+        assert_eq!(throttle.flush_due(t0 + Duration::from_millis(110)), (None, None));
+
+        // At 120ms, latest buffered trade flushes; depth still waits until 150ms
+        let (flushed_tr, flushed_ob) = throttle.flush_due(t0 + Duration::from_millis(120));
+        assert_eq!(flushed_tr.unwrap().id, 3);
+        assert!(flushed_ob.is_none());
+        assert_eq!(
+            throttle.next_flush_at(),
+            Some(t0 + Duration::from_millis(150))
+        );
+
+        // At 150ms, latest buffered depth flushes and queue becomes idle
+        let (flushed_tr2, flushed_ob2) = throttle.flush_due(t0 + Duration::from_millis(150));
+        assert!(flushed_tr2.is_none());
+        assert_eq!(flushed_ob2.unwrap().updated_at_ms, 200);
+        assert!(throttle.next_flush_at().is_none());
     }
 
     #[test]

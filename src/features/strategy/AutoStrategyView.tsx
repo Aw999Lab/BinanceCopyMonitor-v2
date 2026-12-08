@@ -10,8 +10,19 @@ import type {
   StrategyPreset,
 } from '../../bridge/types';
 
+export interface StrategyViewCache {
+  state: StrategyDashboardState | null;
+  secretStatus: SecretStatus | null;
+  reports: BacktestReport[];
+  selectedReportPreset: StrategyPreset;
+  btSymbol: string;
+  btInterval: string;
+}
+
 interface AutoStrategyViewProps {
   bridge: BcmBridge;
+  initialCache?: StrategyViewCache;
+  onCacheUpdate?: (cache: StrategyViewCache) => void;
 }
 
 const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
@@ -125,24 +136,38 @@ function buildEquityPolyline(report: BacktestReport): string {
     .join(' ');
 }
 
-export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
-  const [state, setState] = useState<StrategyDashboardState | null>(null);
-  const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(null);
-  const [btSymbol, setBtSymbol] = useState('BTCUSDT');
-  const [btInterval, setBtInterval] = useState('15m');
+export function AutoStrategyView({ bridge, initialCache, onCacheUpdate }: AutoStrategyViewProps) {
+  const [state, setState] = useState<StrategyDashboardState | null>(
+    () => initialCache?.state ?? null,
+  );
+  const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(
+    () => initialCache?.secretStatus ?? null,
+  );
+  const [btSymbol, setBtSymbol] = useState(() => initialCache?.btSymbol ?? 'BTCUSDT');
+  const [btInterval, setBtInterval] = useState(() => initialCache?.btInterval ?? '15m');
   const [comparing, setComparing] = useState(false);
-  const [reports, setReports] = useState<BacktestReport[]>([]);
-  const [selectedReportPreset, setSelectedReportPreset] = useState<StrategyPreset>('RegimeAdaptive');
+  const [reports, setReports] = useState<BacktestReport[]>(() => initialCache?.reports ?? []);
+  const [selectedReportPreset, setSelectedReportPreset] = useState<StrategyPreset>(
+    () => initialCache?.selectedReportPreset ?? 'RegimeAdaptive',
+  );
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const [draftConfig, setDraftConfig] = useState<StrategyConfig | null>(null);
-  const [riskDrafts, setRiskDrafts] = useState<Record<RiskNumericField, string>>({
-    risk_per_trade_pct: '1',
-    max_leverage: '5',
-    daily_max_drawdown_pct: '3',
-  });
-  const [resetCapitalInput, setResetCapitalInput] = useState('1000');
+  const [draftConfig, setDraftConfig] = useState<StrategyConfig | null>(
+    () => initialCache?.state?.config ?? null,
+  );
+  const [riskDrafts, setRiskDrafts] = useState<Record<RiskNumericField, string>>(() =>
+    initialCache?.state
+      ? buildRiskDrafts(initialCache.state.config.risk)
+      : {
+          risk_per_trade_pct: '1',
+          max_leverage: '5',
+          daily_max_drawdown_pct: '3',
+        },
+  );
+  const [resetCapitalInput, setResetCapitalInput] = useState(() =>
+    initialCache?.state ? String(initialCache.state.config.risk.initial_capital_usdt) : '1000',
+  );
 
   const [showApiConfig, setShowApiConfig] = useState(false);
   const [tnKeyInput, setTnKeyInput] = useState('');
@@ -150,6 +175,33 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
   const [aiKeyInput, setAiKeyInput] = useState('');
   const [tnTestResult, setTnTestResult] = useState<string | null>(null);
   const pendingActionRef = useRef<'save' | 'reset' | null>(null);
+  const dirtyDraftRef = useRef(false);
+  const dirtyResetCapitalRef = useRef(false);
+  const strategyReqSeq = useRef(0);
+  const cacheSnapshotRef = useRef<StrategyViewCache>({
+    state,
+    secretStatus,
+    reports,
+    selectedReportPreset,
+    btSymbol,
+    btInterval,
+  });
+
+  const onCacheUpdateRef = useRef(onCacheUpdate);
+  onCacheUpdateRef.current = onCacheUpdate;
+
+  cacheSnapshotRef.current = {
+    state,
+    secretStatus,
+    reports,
+    selectedReportPreset,
+    btSymbol,
+    btInterval,
+  };
+
+  useEffect(() => {
+    onCacheUpdateRef.current?.(cacheSnapshotRef.current);
+  }, [state, secretStatus, reports, selectedReportPreset, btSymbol, btInterval]);
 
   const markPendingAction = (action: 'save' | 'reset') => {
     pendingActionRef.current = action;
@@ -161,17 +213,26 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
   };
 
   const syncConfigDrafts = (cfg: StrategyConfig) => {
+    dirtyDraftRef.current = false;
     setDraftConfig(cfg);
     setRiskDrafts(buildRiskDrafts(cfg.risk));
   };
 
   useEffect(() => {
     let mounted = true;
-    void Promise.all([bridge.getStrategyState(), bridge.getSecretStatus()]).then(([st, sec]) => {
-      if (!mounted) return;
+    const seq = ++strategyReqSeq.current;
+    void bridge.getStrategyState().then((st) => {
+      if (!mounted || seq !== strategyReqSeq.current) return;
       setState(st);
-      syncConfigDrafts(st.config);
-      setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
+      if (!dirtyDraftRef.current) {
+        syncConfigDrafts(st.config);
+      }
+      if (!dirtyResetCapitalRef.current) {
+        setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
+      }
+    });
+    void bridge.getSecretStatus().then((sec) => {
+      if (!mounted) return;
       setSecretStatus(sec);
     });
 
@@ -189,8 +250,10 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
 
     return () => {
       mounted = false;
+      onCacheUpdateRef.current?.(cacheSnapshotRef.current);
       unlisten?.();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge]);
 
   const activeReport = useMemo(
@@ -219,6 +282,7 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
   };
 
   const handleRiskInputChange = (field: RiskNumericField, raw: string) => {
+    dirtyDraftRef.current = true;
     setRiskDrafts((prev) => ({ ...prev, [field]: raw }));
     if (!draftConfig) return;
     const parsed = parseBoundedNumber(raw, RISK_FIELD_SPECS[field]);
@@ -306,12 +370,14 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
       }
       nextRisk[field] = parsed.value;
     }
+    const seq = ++strategyReqSeq.current;
     try {
       const next = await bridge.saveStrategyConfig({
         ...draftConfig,
         risk: nextRisk,
         auto_enabled: autoEnabled,
       });
+      if (seq !== strategyReqSeq.current) return;
       setState(next);
       syncConfigDrafts(next.config);
       setStatusMessage(
@@ -326,8 +392,10 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
 
   const handleKillSwitch = async () => {
     setErrorMessage(null);
+    const seq = ++strategyReqSeq.current;
     try {
       const next = await bridge.triggerStrategyKillSwitch();
+      if (seq !== strategyReqSeq.current) return;
       setState(next);
       syncConfigDrafts(next.config);
       setStatusMessage('已触发紧急一键全平 (Kill Switch)，所有模拟/Testnet 仓位已清仓并停止托管');
@@ -349,8 +417,11 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
       );
       return;
     }
+    const seq = ++strategyReqSeq.current;
     try {
       const next = await bridge.resetPaperPortfolio(parsed.value);
+      if (seq !== strategyReqSeq.current) return;
+      dirtyResetCapitalRef.current = false;
       setState(next);
       syncConfigDrafts(next.config);
       setResetCapitalInput(String(next.config.risk.initial_capital_usdt));
@@ -718,9 +789,10 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
               <select
                 aria-label="执行模式"
                 value={draftConfig.mode}
-                onChange={(e) =>
-                  setDraftConfig({ ...draftConfig, mode: e.target.value as ExecutionMode })
-                }
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
+                  setDraftConfig({ ...draftConfig, mode: e.target.value as ExecutionMode });
+                }}
                 style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               >
                 <option value="Paper">本地模拟盘 (Paper · 零资金风险)</option>
@@ -733,9 +805,10 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
               <select
                 aria-label="主执行策略预设"
                 value={draftConfig.preset}
-                onChange={(e) =>
-                  setDraftConfig({ ...draftConfig, preset: e.target.value as StrategyPreset })
-                }
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
+                  setDraftConfig({ ...draftConfig, preset: e.target.value as StrategyPreset });
+                }}
                 style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               >
                 {PRESET_OPTIONS.map((opt) => (
@@ -787,15 +860,16 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
               <input
                 type="text"
                 value={draftConfig.symbols.join(',')}
-                onChange={(e) =>
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
                   setDraftConfig({
                     ...draftConfig,
                     symbols: e.target.value
                       .split(',')
                       .map((s) => s.trim().toUpperCase())
                       .filter(Boolean),
-                  })
-                }
+                  });
+                }}
                 style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               />
             </label>
@@ -811,7 +885,10 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                 type="text"
                 inputMode="decimal"
                 value={resetCapitalInput}
-                onChange={(e) => setResetCapitalInput(e.target.value)}
+                onChange={(e) => {
+                  dirtyResetCapitalRef.current = true;
+                  setResetCapitalInput(e.target.value);
+                }}
                 onBlur={(e) => handleResetCapitalBlur(e.relatedTarget)}
                 style={{ width: 110, maxWidth: '100%', background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '4px 8px' }}
               />
@@ -866,12 +943,13 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                   <input
                     type="checkbox"
                     checked={draftConfig.ai_filter.enabled}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      dirtyDraftRef.current = true;
                       setDraftConfig({
                         ...draftConfig,
                         ai_filter: { ...draftConfig.ai_filter, enabled: e.target.checked },
-                      })
-                    }
+                      });
+                    }}
                     style={{ accentColor: '#FCD535', flexShrink: 0 }}
                   />
                   <span>启用 AI 行情共振二次过滤（OpenAI 兼容接口，只准拦截或减半）</span>
@@ -880,12 +958,13 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                   type="text"
                   placeholder="Endpoint URL"
                   value={draftConfig.ai_filter.endpoint_url}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    dirtyDraftRef.current = true;
                     setDraftConfig({
                       ...draftConfig,
                       ai_filter: { ...draftConfig.ai_filter, endpoint_url: e.target.value },
-                    })
-                  }
+                    });
+                  }}
                   style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
                 />
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -893,12 +972,13 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                     type="text"
                     placeholder="Model (如 gpt-4o-mini)"
                     value={draftConfig.ai_filter.model}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      dirtyDraftRef.current = true;
                       setDraftConfig({
                         ...draftConfig,
                         ai_filter: { ...draftConfig.ai_filter, model: e.target.value },
-                      })
-                    }
+                      });
+                    }}
                     style={{ flex: '1 1 130px', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
                   />
                   <input

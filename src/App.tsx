@@ -30,13 +30,22 @@ import { AcademyView } from './features/academy/AcademyView';
 import { AnomalyRadarView } from './features/anomaly-radar/AnomalyRadarView';
 import { mergeElfAnomalies, mergeElfAnomaly } from './features/anomaly-radar/elfFeed';
 import { CopyTradingView } from './features/copy-trading/CopyTradingView';
-import { FuturesWorkspaceView } from './features/futures/FuturesWorkspaceView';
+import {
+  type FuturesDerivativesCacheEntry,
+  type FuturesInterval,
+  type FuturesMarketCacheEntry,
+  type FuturesViewPrefs,
+  FuturesWorkspaceView,
+} from './features/futures/FuturesWorkspaceView';
 import {
   type DrawerTabKind,
   NotificationAndNetDrawer,
 } from './features/settings/NotificationAndNetDrawer';
 import { SquareView } from './features/square/SquareView';
-import { AutoStrategyView } from './features/strategy/AutoStrategyView';
+import {
+  AutoStrategyView,
+  type StrategyViewCache,
+} from './features/strategy/AutoStrategyView';
 import { SignalToast } from './windows/alert-overlay/SignalToast';
 import { parseFuturesSymbolInput } from './utils/symbolInput';
 
@@ -182,6 +191,18 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     'alerts',
   );
   const [activeSymbol, setActiveSymbol] = useState<string>('BTCUSDT');
+  const [futuresInterval, setFuturesInterval] = useState<FuturesInterval>('15m');
+  const futuresMarketCacheRef = useRef<Record<string, FuturesMarketCacheEntry>>({});
+  const futuresDerivCacheRef = useRef<Record<string, FuturesDerivativesCacheEntry>>({});
+  const futuresViewPrefsRef = useRef<Partial<FuturesViewPrefs>>({});
+  const strategyCacheRef = useRef<StrategyViewCache>({
+    state: null,
+    secretStatus: null,
+    reports: [],
+    selectedReportPreset: 'RegimeAdaptive',
+    btSymbol: 'BTCUSDT',
+    btInterval: '15m',
+  });
   const [watchedSquareCreators, setWatchedSquareCreators] = useState<WatchedSquareCreatorRecord[]>([]);
   const [squareBookmarks, setSquareBookmarks] = useState<SquarePost[]>([]);
   const [cachedSquarePosts, setCachedSquarePosts] = useState<SquarePost[]>([]);
@@ -204,11 +225,6 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     mql.addEventListener?.('change', onChange);
     return () => mql.removeEventListener?.('change', onChange);
   }, []);
-
-  useEffect(() => {
-    if (isOverlayWindow || typeof document === 'undefined') return;
-    document.body.setAttribute('data-section', section);
-  }, [isOverlayWindow, section]);
 
   useEffect(() => {
     let mounted = true;
@@ -709,6 +725,20 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           settings={settings}
           activeSymbol={activeSymbol}
           onChangeSymbol={setActiveSymbol}
+          interval={futuresInterval}
+          onChangeInterval={setFuturesInterval}
+          getCachedMarket={(key) => futuresMarketCacheRef.current[key]}
+          onCacheMarket={(key, entry) => {
+            futuresMarketCacheRef.current[key] = entry;
+          }}
+          getCachedDerivatives={(sym) => futuresDerivCacheRef.current[sym]}
+          onCacheDerivatives={(sym, entry) => {
+            futuresDerivCacheRef.current[sym] = entry;
+          }}
+          initialViewPrefs={futuresViewPrefsRef.current}
+          onChangeViewPrefs={(prefs) => {
+            futuresViewPrefsRef.current = prefs;
+          }}
           tickMap={tickMap}
           alertHistory={alertHistory}
           watchedTraders={watchedTraders}
@@ -798,7 +828,15 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         <AcademyView onNavigateTarget={(target) => setSection(target)} />
       )}
 
-      {section === 'strategy' && <AutoStrategyView bridge={bridge} />}
+      {section === 'strategy' && (
+        <AutoStrategyView
+          bridge={bridge}
+          initialCache={strategyCacheRef.current}
+          onCacheUpdate={(next) => {
+            strategyCacheRef.current = next;
+          }}
+        />
+      )}
 
       {!isMobile ? (
         section === 'futures' && (

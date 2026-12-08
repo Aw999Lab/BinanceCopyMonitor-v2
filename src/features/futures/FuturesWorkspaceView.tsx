@@ -62,11 +62,46 @@ interface TraderOverlayLine {
   effectiveLev: number | null;
 }
 
+export interface FuturesMarketCacheEntry {
+  snap: FuturesMarketSnapshot;
+  updatedAtMs: number;
+}
+
+export interface FuturesDerivativesCacheEntry {
+  overview: DerivativesOverview;
+  updatedAtMs: number;
+}
+
+export interface FuturesViewPrefs {
+  visibleCount: number;
+  showTraderOverlay: boolean;
+  showLiqOverlay: boolean;
+  fitAllLiqBands: boolean;
+  midTab: 'anomaly' | 'trades';
+  depthMode: 'both' | 'bid' | 'ask';
+  tickMult: number;
+  copyRatio: number;
+  capitalInput: string;
+  stopLossPctInput: string;
+}
+
+const MARKET_CACHE_TTL_MS = 5_000;
+const DERIVATIVES_CACHE_TTL_MS = 15_000;
+const TRADE_TICK_COALESCE_MS = 80;
+
 interface FuturesWorkspaceProps {
   bridge: BcmBridge;
   settings: AppSettings;
   activeSymbol: string;
   onChangeSymbol: (sym: string) => void;
+  interval?: FuturesInterval;
+  onChangeInterval?: (tf: FuturesInterval) => void;
+  getCachedMarket?: (key: string) => FuturesMarketCacheEntry | undefined;
+  onCacheMarket?: (key: string, entry: FuturesMarketCacheEntry) => void;
+  getCachedDerivatives?: (sym: string) => FuturesDerivativesCacheEntry | undefined;
+  onCacheDerivatives?: (sym: string, entry: FuturesDerivativesCacheEntry) => void;
+  initialViewPrefs?: Partial<FuturesViewPrefs>;
+  onChangeViewPrefs?: (prefs: FuturesViewPrefs) => void;
   tickMap: Record<string, TickerTick>;
   alertHistory: StoredAlertRecord[];
   watchedTraders: WatchedTraderRecord[];
@@ -144,6 +179,14 @@ export function FuturesWorkspaceView({
   settings,
   activeSymbol,
   onChangeSymbol,
+  interval: controlledInterval,
+  onChangeInterval,
+  getCachedMarket,
+  onCacheMarket,
+  getCachedDerivatives,
+  onCacheDerivatives,
+  initialViewPrefs,
+  onChangeViewPrefs,
   tickMap,
   alertHistory,
   watchedTraders,
@@ -160,34 +203,61 @@ export function FuturesWorkspaceView({
   onOpenDrawer,
 }: FuturesWorkspaceProps) {
   const activeSymbolNorm = activeSymbol.trim().toUpperCase();
-  const [interval, setInterval] = useState<FuturesInterval>('15m');
+  const [uncontrolledInterval, setUncontrolledInterval] = useState<FuturesInterval>('15m');
+  const interval = controlledInterval ?? uncontrolledInterval;
+  const setInterval = (tf: FuturesInterval) => {
+    if (onChangeInterval) {
+      onChangeInterval(tf);
+    } else {
+      setUncontrolledInterval(tf);
+    }
+  };
+
+  const initialMarket = getCachedMarket?.(`${activeSymbolNorm}:${interval}`);
+  const initialDeriv =
+    getCachedDerivatives?.(activeSymbolNorm)?.overview ??
+    (activeSymbolNorm === 'BTCUSDT' ? btcDerivatives : null);
+
   const [customSymInput, setCustomSymInput] = useState('');
   const [symbolInputError, setSymbolInputError] = useState<string | null>(null);
   const [marketSnapState, setMarketSnapState] = useState<{
     symbol: string;
     interval: FuturesInterval;
     snap: FuturesMarketSnapshot;
-  } | null>(null);
+  } | null>(() =>
+    initialMarket
+      ? { symbol: activeSymbolNorm, interval, snap: initialMarket.snap }
+      : null,
+  );
   const [klineState, setKlineState] = useState<{
     symbol: string;
     interval: FuturesInterval;
     bars: KlineBar[];
-  }>({ symbol: activeSymbolNorm, interval: '15m', bars: [] });
+  }>(() => ({
+    symbol: activeSymbolNorm,
+    interval,
+    bars: initialMarket?.snap.klines ?? [],
+  }));
   const [depthState, setDepthState] = useState<{
     symbol: string;
     depth: OrderBookSnapshot;
-  } | null>(null);
+  } | null>(() =>
+    initialMarket ? { symbol: activeSymbolNorm, depth: initialMarket.snap.depth } : null,
+  );
   const [tradesState, setTradesState] = useState<{
     symbol: string;
     trades: PublicTradeTick[];
-  }>({ symbol: activeSymbolNorm, trades: [] });
+  }>(() => ({
+    symbol: activeSymbolNorm,
+    trades: initialMarket?.snap.recent_trades ?? [],
+  }));
   const [liveTradeTick, setLiveTradeTick] = useState<PublicTradeTick | null>(null);
   const [specState, setSpecState] = useState<{
     symbol: string;
     spec: SymbolTradeSpec;
   }>(() => ({
     symbol: activeSymbolNorm,
-    spec: defaultSymbolTradeSpec(activeSymbolNorm),
+    spec: initialMarket?.snap.spec ?? defaultSymbolTradeSpec(activeSymbolNorm),
   }));
   const [loadingChart, setLoadingChart] = useState(false);
   const [chartErrorState, setChartErrorState] = useState<{
@@ -200,25 +270,35 @@ export function FuturesWorkspaceView({
     symbol: string;
     data: DerivativesOverview;
   } | null>(() =>
-    activeSymbolNorm === 'BTCUSDT' && btcDerivatives
-      ? { symbol: 'BTCUSDT', data: btcDerivatives }
-      : null,
+    initialDeriv ? { symbol: activeSymbolNorm, data: initialDeriv } : null,
   );
-  const [showTraderOverlay, setShowTraderOverlay] = useState(true);
-  const [showLiqOverlay, setShowLiqOverlay] = useState(true);
-  const [fitAllLiqBands, setFitAllLiqBands] = useState(false);
-  const [midTab, setMidTab] = useState<'anomaly' | 'trades'>('anomaly');
-  const [depthMode, setDepthMode] = useState<'both' | 'bid' | 'ask'>('both');
-  const [tickMult, setTickMult] = useState<number>(1);
+  const [showTraderOverlay, setShowTraderOverlay] = useState(
+    initialViewPrefs?.showTraderOverlay ?? true,
+  );
+  const [showLiqOverlay, setShowLiqOverlay] = useState(initialViewPrefs?.showLiqOverlay ?? true);
+  const [fitAllLiqBands, setFitAllLiqBands] = useState(
+    initialViewPrefs?.fitAllLiqBands ?? false,
+  );
+  const [midTab, setMidTab] = useState<'anomaly' | 'trades'>(
+    initialViewPrefs?.midTab ?? 'anomaly',
+  );
+  const [depthMode, setDepthMode] = useState<'both' | 'bid' | 'ask'>(
+    initialViewPrefs?.depthMode ?? 'both',
+  );
+  const [tickMult, setTickMult] = useState<number>(initialViewPrefs?.tickMult ?? 1);
 
-  const [visibleCount, setVisibleCount] = useState<number>(80);
+  const [visibleCount, setVisibleCount] = useState<number>(initialViewPrefs?.visibleCount ?? 80);
   const [panOffset, setPanOffset] = useState<number>(0);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [hoverY, setHoverY] = useState<number | null>(null);
 
-  const [copyRatio, setCopyRatio] = useState<number>(0.5);
-  const [capitalInput, setCapitalInput] = useState<string>('10000');
-  const [stopLossPctInput, setStopLossPctInput] = useState<string>('2.0');
+  const [copyRatio, setCopyRatio] = useState<number>(initialViewPrefs?.copyRatio ?? 0.5);
+  const [capitalInput, setCapitalInput] = useState<string>(
+    initialViewPrefs?.capitalInput ?? '10000',
+  );
+  const [stopLossPctInput, setStopLossPctInput] = useState<string>(
+    initialViewPrefs?.stopLossPctInput ?? '2.0',
+  );
   const [comparisonState, setComparisonState] = useState<{
     pid: string;
     report: PositionComparisonReport;
@@ -259,29 +339,117 @@ export function FuturesWorkspaceView({
   const marketReqSeq = useRef(0);
   const derivReqSeq = useRef(0);
   const compareReqSeq = useRef(0);
+  const lastTradeFlushAtRef = useRef(0);
+  const pendingTradesRef = useRef<PublicTradeTick[]>([]);
+  const tradeFlushTimerRef = useRef<number | null>(null);
+  const latestMarketRef = useRef<{
+    snap: FuturesMarketSnapshot | null;
+    klines: KlineBar[];
+    depth: OrderBookSnapshot | null;
+    recentTrades: PublicTradeTick[];
+    spec: SymbolTradeSpec;
+    fetchedAtMs: number;
+  }>({
+    snap: initialMarket?.snap ?? null,
+    klines: initialMarket?.snap.klines ?? [],
+    depth: initialMarket?.snap.depth ?? null,
+    recentTrades: initialMarket?.snap.recent_trades ?? [],
+    spec: initialMarket?.snap.spec ?? defaultSymbolTradeSpec(activeSymbol),
+    fetchedAtMs: initialMarket?.updatedAtMs ?? 0,
+  });
+  const viewPrefsRef = useRef<FuturesViewPrefs>({
+    visibleCount,
+    showTraderOverlay,
+    showLiqOverlay,
+    fitAllLiqBands,
+    midTab,
+    depthMode,
+    tickMult,
+    copyRatio,
+    capitalInput,
+    stopLossPctInput,
+  });
 
-  const loadMarketData = async (sym: string, tf: FuturesInterval) => {
+  latestMarketRef.current = {
+    snap: marketSnap,
+    klines,
+    depth,
+    recentTrades,
+    spec: symbolSpec,
+    fetchedAtMs: latestMarketRef.current.fetchedAtMs,
+  };
+  viewPrefsRef.current = {
+    visibleCount,
+    showTraderOverlay,
+    showLiqOverlay,
+    fitAllLiqBands,
+    midTab,
+    depthMode,
+    tickMult,
+    copyRatio,
+    capitalInput,
+    stopLossPctInput,
+  };
+
+  const persistLiveMarketToCache = (expectedSym?: string, expectedTf?: FuturesInterval) => {
+    const cur = latestMarketRef.current;
+    if (!onCacheMarket || !cur.snap || cur.klines.length === 0) return;
+    if (cur.snap.symbol !== cur.spec.symbol) return;
+    if (expectedSym && cur.snap.symbol !== expectedSym) return;
+    if (expectedTf && cur.snap.interval !== expectedTf) return;
+    const key = `${cur.snap.symbol}:${cur.snap.interval}`;
+    onCacheMarket(key, {
+      snap: {
+        ...cur.snap,
+        klines: cur.klines,
+        depth: cur.depth ?? cur.snap.depth,
+        recent_trades: cur.recentTrades,
+        spec: cur.spec,
+      },
+      updatedAtMs: cur.fetchedAtMs > 0 ? cur.fetchedAtMs : Date.now(),
+    });
+  };
+
+  const loadMarketData = async (sym: string, tf: FuturesInterval, force = false) => {
     const symNorm = sym.trim().toUpperCase();
     const seq = ++marketReqSeq.current;
-    setLoadingChart(true);
-    setChartErrorState(null);
+    const cacheKey = `${symNorm}:${tf}`;
+    const cached = !force ? getCachedMarket?.(cacheKey) : undefined;
+    void bridge.subscribeFuturesMarket(symNorm, tf).catch(() => undefined);
+
+    if (cached) {
+      setMarketSnapState({ symbol: symNorm, interval: tf, snap: cached.snap });
+      setKlineState({ symbol: symNorm, interval: tf, bars: cached.snap.klines });
+      setDepthState({ symbol: symNorm, depth: cached.snap.depth });
+      setTradesState({ symbol: symNorm, trades: cached.snap.recent_trades });
+      setSpecState({ symbol: symNorm, spec: cached.snap.spec });
+      latestMarketRef.current.fetchedAtMs = cached.updatedAtMs;
+      setLoadingChart(false);
+      setChartErrorState(null);
+      if (Date.now() - cached.updatedAtMs < MARKET_CACHE_TTL_MS) {
+        return;
+      }
+    } else {
+      setLoadingChart(true);
+      setChartErrorState(null);
+    }
+
     try {
-      const [snap] = await Promise.all([
-        bridge.getFuturesMarketSnapshot(symNorm, tf),
-        bridge.subscribeFuturesMarket(symNorm, tf).catch(() => undefined),
-      ]);
+      const snap = await bridge.getFuturesMarketSnapshot(symNorm, tf);
       if (seq !== marketReqSeq.current) return;
+      const now = Date.now();
+      latestMarketRef.current.fetchedAtMs = now;
       setMarketSnapState({ symbol: symNorm, interval: tf, snap });
       setKlineState({ symbol: symNorm, interval: tf, bars: snap.klines });
       setDepthState({ symbol: symNorm, depth: snap.depth });
       setTradesState({ symbol: symNorm, trades: snap.recent_trades });
       setSpecState({ symbol: symNorm, spec: snap.spec });
-      setPanOffset(0);
-      setHoverIdx(null);
-      setHoverY(null);
+      onCacheMarket?.(cacheKey, { snap, updatedAtMs: now });
     } catch (err) {
       if (seq !== marketReqSeq.current) return;
-      setChartErrorState({ symbol: symNorm, interval: tf, message: String(err) });
+      if (!cached) {
+        setChartErrorState({ symbol: symNorm, interval: tf, message: String(err) });
+      }
     } finally {
       if (seq === marketReqSeq.current) {
         setLoadingChart(false);
@@ -292,49 +460,131 @@ export function FuturesWorkspaceView({
   useEffect(() => {
     const seq = ++derivReqSeq.current;
     setLiveTradeTick(null);
-    setDepthState(null);
-    setTradesState({ symbol: activeSymbolNorm, trades: [] });
-    setSpecState({ symbol: activeSymbolNorm, spec: defaultSymbolTradeSpec(activeSymbolNorm) });
     setSymbolInputError(null);
-    setDerivativesState(
-      activeSymbolNorm === 'BTCUSDT' && btcDerivatives
-        ? { symbol: 'BTCUSDT', data: btcDerivatives }
-        : null,
-    );
+    const cachedDeriv = getCachedDerivatives?.(activeSymbolNorm);
+    if (cachedDeriv) {
+      setDerivativesState({ symbol: activeSymbolNorm, data: cachedDeriv.overview });
+      if (Date.now() - cachedDeriv.updatedAtMs < DERIVATIVES_CACHE_TTL_MS) {
+        return () => {
+          derivReqSeq.current += 1;
+        };
+      }
+    } else {
+      setDerivativesState(
+        activeSymbolNorm === 'BTCUSDT' && btcDerivatives
+          ? { symbol: 'BTCUSDT', data: btcDerivatives }
+          : null,
+      );
+    }
     void bridge
       .getDerivativesOverview(activeSymbolNorm, '5m')
       .then((ov) => {
         if (seq !== derivReqSeq.current) return;
         setDerivativesState({ symbol: activeSymbolNorm, data: ov });
+        onCacheDerivatives?.(activeSymbolNorm, { overview: ov, updatedAtMs: Date.now() });
         if (activeSymbolNorm === 'BTCUSDT') {
           onBtcDerivativesLoaded(ov);
         }
       })
       .catch(() => {
         if (seq !== derivReqSeq.current) return;
-        if (activeSymbolNorm !== 'BTCUSDT') {
+        if (activeSymbolNorm !== 'BTCUSDT' && !cachedDeriv) {
           setDerivativesState(null);
         }
       });
+    return () => {
+      derivReqSeq.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge, activeSymbolNorm]);
 
   useEffect(() => {
-    setMarketSnapState(null);
-    setKlineState({ symbol: activeSymbolNorm, interval, bars: [] });
+    const effectSym = activeSymbolNorm;
+    const effectTf = interval;
+    const cached = getCachedMarket?.(`${effectSym}:${effectTf}`);
+    if (!cached) {
+      setMarketSnapState(null);
+      setKlineState({ symbol: effectSym, interval: effectTf, bars: [] });
+      setDepthState(null);
+      setTradesState({ symbol: effectSym, trades: [] });
+      setSpecState({ symbol: effectSym, spec: defaultSymbolTradeSpec(effectSym) });
+    }
     setPanOffset(0);
     setHoverIdx(null);
     setHoverY(null);
     setChartErrorState(null);
-    void loadMarketData(activeSymbolNorm, interval);
+    void loadMarketData(effectSym, effectTf);
+    return () => {
+      persistLiveMarketToCache(effectSym, effectTf);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge, activeSymbolNorm, interval]);
+
+  useEffect(() => {
+    return () => {
+      marketReqSeq.current += 1;
+      derivReqSeq.current += 1;
+      onChangeViewPrefs?.(viewPrefsRef.current);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     let mounted = true;
     let unlistenKline: (() => void) | undefined;
     let unlistenDepth: (() => void) | undefined;
     let unlistenTrade: (() => void) | undefined;
+
+    const flushPendingTrades = () => {
+      tradeFlushTimerRef.current = null;
+      if (!mounted || pendingTradesRef.current.length === 0) return;
+      const batch = pendingTradesRef.current;
+      pendingTradesRef.current = [];
+      lastTradeFlushAtRef.current = Date.now();
+      const latest = batch[batch.length - 1];
+
+      setLiveTradeTick(latest);
+      setTradesState((prev) => {
+        const baseTrades = prev.symbol === activeSymbolNorm ? prev.trades : [];
+        const merged = [...batch.slice().reverse()];
+        const seen = new Set(merged.map((t) => `${t.id}-${t.timestamp_ms}`));
+        for (const item of baseTrades) {
+          const key = `${item.id}-${item.timestamp_ms}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            merged.push(item);
+          }
+          if (merged.length >= 30) break;
+        }
+        return { symbol: activeSymbolNorm, trades: merged.slice(0, 30) };
+      });
+      setKlineState((prev) => {
+        if (prev.symbol !== activeSymbolNorm || prev.interval !== interval || prev.bars.length === 0) {
+          return prev;
+        }
+        const last = prev.bars[prev.bars.length - 1];
+        if (latest.timestamp_ms < last.open_time_ms) return prev;
+        let high = last.high;
+        let low = last.low;
+        for (const tick of batch) {
+          if (tick.timestamp_ms >= last.open_time_ms) {
+            if (tick.price > high) high = tick.price;
+            if (tick.price < low) low = tick.price;
+          }
+        }
+        if (last.close === latest.price && last.high === high && last.low === low) {
+          return prev;
+        }
+        const copy = prev.bars.slice();
+        copy[copy.length - 1] = {
+          ...last,
+          close: latest.price,
+          high,
+          low,
+        };
+        return { ...prev, bars: copy };
+      });
+    };
 
     void bridge
       .onFuturesKlineUpdate((upd) => {
@@ -381,31 +631,20 @@ export function FuturesWorkspaceView({
     void bridge
       .onFuturesTradeTick((tr) => {
         if (!mounted || tr.symbol.toUpperCase() !== activeSymbolNorm) return;
-        setLiveTradeTick(tr);
-        setTradesState((prev) => {
-          if (prev.symbol !== activeSymbolNorm) {
-            return { symbol: activeSymbolNorm, trades: [tr] };
+        pendingTradesRef.current.push(tr);
+        const elapsed = Date.now() - lastTradeFlushAtRef.current;
+        if (elapsed >= TRADE_TICK_COALESCE_MS) {
+          if (tradeFlushTimerRef.current !== null) {
+            window.clearTimeout(tradeFlushTimerRef.current);
+            tradeFlushTimerRef.current = null;
           }
-          if (prev.trades.some((p) => p.id === tr.id && p.timestamp_ms === tr.timestamp_ms)) {
-            return prev;
-          }
-          return { symbol: activeSymbolNorm, trades: [tr, ...prev.trades].slice(0, 30) };
-        });
-        setKlineState((prev) => {
-          if (prev.symbol !== activeSymbolNorm || prev.interval !== interval || prev.bars.length === 0) {
-            return prev;
-          }
-          const last = prev.bars[prev.bars.length - 1];
-          if (tr.timestamp_ms < last.open_time_ms) return prev;
-          const copy = prev.bars.slice();
-          copy[copy.length - 1] = {
-            ...last,
-            close: tr.price,
-            high: Math.max(last.high, tr.price),
-            low: Math.min(last.low, tr.price),
-          };
-          return { ...prev, bars: copy };
-        });
+          flushPendingTrades();
+        } else if (tradeFlushTimerRef.current === null) {
+          tradeFlushTimerRef.current = window.setTimeout(
+            flushPendingTrades,
+            Math.max(10, TRADE_TICK_COALESCE_MS - elapsed),
+          );
+        }
       })
       .then((fn) => {
         if (!mounted) {
@@ -417,6 +656,11 @@ export function FuturesWorkspaceView({
 
     return () => {
       mounted = false;
+      pendingTradesRef.current = [];
+      if (tradeFlushTimerRef.current !== null) {
+        window.clearTimeout(tradeFlushTimerRef.current);
+        tradeFlushTimerRef.current = null;
+      }
       unlistenKline?.();
       unlistenDepth?.();
       unlistenTrade?.();
@@ -1203,7 +1447,7 @@ export function FuturesWorkspaceView({
               <button
                 type="button"
                 className="bn-tiny-btn"
-                onClick={() => void loadMarketData(activeSymbolNorm, interval)}
+                onClick={() => void loadMarketData(activeSymbolNorm, interval, true)}
               >
                 {loadingChart ? '同步中...' : '刷新K线'}
               </button>
@@ -1260,7 +1504,7 @@ export function FuturesWorkspaceView({
               <button
                 type="button"
                 className="bn-tiny-btn"
-                onClick={() => void loadMarketData(activeSymbolNorm, interval)}
+                onClick={() => void loadMarketData(activeSymbolNorm, interval, true)}
               >
                 重试
               </button>
@@ -1310,9 +1554,13 @@ export function FuturesWorkspaceView({
                       visibleBars.length - 1,
                       Math.max(0, Math.floor((relX / candlePlotW) * visibleBars.length)),
                     );
-                    setHoverIdx(idx);
-                    setHoverY(relY);
-                  } else {
+                    if (idx !== hoverIdx) {
+                      setHoverIdx(idx);
+                    }
+                    if (hoverY === null || Math.abs(hoverY - relY) >= 2) {
+                      setHoverY(relY);
+                    }
+                  } else if (hoverIdx !== null || hoverY !== null) {
                     setHoverIdx(null);
                     setHoverY(null);
                   }
