@@ -427,11 +427,15 @@ export const defaultBridge: BcmBridge = {
     return () => {};
   },
 
-  async querySquareFeed(query: SquareFeedQuery) {
+  async querySquareFeed(query: SquareFeedQuery, force?: boolean) {
     if (isTauriRuntime()) {
-      return invoke<SquareFeedPage>('query_square_feed', { query });
+      return invoke<SquareFeedPage>(
+        'query_square_feed',
+        force ? { query, force: true } : { query },
+      );
     }
     void query;
+    void force;
     return buildDemoSquareFeed();
   },
 

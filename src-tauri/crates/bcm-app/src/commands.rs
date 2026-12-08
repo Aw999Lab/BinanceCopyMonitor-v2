@@ -8,8 +8,8 @@ use bcm_binance::{
     AnomalyWsEvent, BinanceNetError, CopyTradeClient, DerivativesClient, EndpointPool,
     FuturesMarketClient, FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery,
     PersonalAccountClient, SquareClient, SquareCommentsPage, SquareFeedPage, SquareFeedQuery,
-    SquarePost, TraderFullSnapshot, DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS,
-    DEFAULT_FAPI_ENDPOINTS, DEFAULT_FSTREAM_WS_URLS,
+    SquareFeedTab, SquarePost, TraderFullSnapshot, normalize_coin_filter, DEFAULT_ANOMALY_WS_URLS,
+    DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS, DEFAULT_FSTREAM_WS_URLS,
 };
 use bcm_core::{
     compare_personal_vs_trader, redact_secret, AlertCategory, AlertEvent, AlertSeverity,
@@ -178,6 +178,10 @@ const GITHUB_RELEASES_LATEST_URL: &str =
     "https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest";
 
 type InflightLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+type SquareFeedCacheKey = (u8, u32, u32, Option<String>);
+type SquareInflightLockMap = HashMap<SquareFeedCacheKey, Arc<tokio::sync::Mutex<()>>>;
+
+pub const BAPI_POOL_TIMEOUT_SECS: u64 = 10;
 
 pub struct AppCoreState {
     pub storage: Arc<Storage>,
@@ -191,6 +195,8 @@ pub struct AppCoreState {
     pub funding_cache: RwLock<Vec<FundingRateRankItem>>,
     pub derivatives_cache: RwLock<HashMap<(String, String), DerivativesOverview>>,
     pub derivatives_inflight: tokio::sync::Mutex<InflightLockMap>,
+    pub square_feed_cache: RwLock<HashMap<SquareFeedCacheKey, SquareFeedPage>>,
+    pub square_feed_inflight: tokio::sync::Mutex<SquareInflightLockMap>,
     pub recent_liquidations: RwLock<VecDeque<LiquidationOrderTick>>,
     pub futures_specs_cache: Arc<RwLock<HashMap<String, SymbolTradeSpec>>>,
     pub futures_ws_cancel: Mutex<Option<CancellationToken>>,
@@ -234,7 +240,12 @@ impl AppCoreState {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        EndpointPool::new(endpoints, proxy_mode, Duration::from_secs(6)).map_err(|e| e.to_string())
+        EndpointPool::new(
+            endpoints,
+            proxy_mode,
+            Duration::from_secs(BAPI_POOL_TIMEOUT_SECS),
+        )
+        .map_err(|e| e.to_string())
     }
 
     fn from_storage(storage: Arc<Storage>) -> Result<Self, String> {
@@ -285,6 +296,8 @@ impl AppCoreState {
             funding_cache: RwLock::new(Vec::new()),
             derivatives_cache: RwLock::new(HashMap::new()),
             derivatives_inflight: tokio::sync::Mutex::new(HashMap::new()),
+            square_feed_cache: RwLock::new(HashMap::new()),
+            square_feed_inflight: tokio::sync::Mutex::new(HashMap::new()),
             recent_liquidations: RwLock::new(VecDeque::new()),
             futures_specs_cache: Arc::new(RwLock::new(HashMap::new())),
             futures_ws_cancel: Mutex::new(None),
@@ -377,6 +390,103 @@ impl AppCoreState {
     }
 
     pub const DERIVATIVES_CACHE_TTL_MS: i64 = 25_000;
+    pub const SQUARE_FEED_CACHE_TTL_MS: i64 = 25_000;
+
+    fn normalize_square_feed_key(query: &SquareFeedQuery) -> SquareFeedCacheKey {
+        let tab_code = match query.tab {
+            SquareFeedTab::Discover => 0,
+            SquareFeedTab::News => 1,
+        };
+        let coin = match query.tab {
+            SquareFeedTab::Discover => normalize_coin_filter(query.coin.as_deref()),
+            SquareFeedTab::News => None,
+        };
+        (
+            tab_code,
+            query.page_index.max(1),
+            query.page_size.clamp(5, 40),
+            coin,
+        )
+    }
+
+    pub async fn get_or_fetch_square_feed(
+        &self,
+        query: &SquareFeedQuery,
+        max_age_ms: i64,
+    ) -> Result<SquareFeedPage, BinanceNetError> {
+        let client = self.square_client().await;
+        self.get_or_fetch_square_feed_with_client(&client, query, max_age_ms)
+            .await
+    }
+
+    pub async fn get_or_fetch_square_feed_with_client(
+        &self,
+        client: &SquareClient,
+        query: &SquareFeedQuery,
+        max_age_ms: i64,
+    ) -> Result<SquareFeedPage, BinanceNetError> {
+        let key = Self::normalize_square_feed_key(query);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if max_age_ms > 0 {
+            let guard = self.square_feed_cache.read().await;
+            if let Some(cached) = guard.get(&key) {
+                if now_ms.saturating_sub(cached.fetched_at_ms) <= max_age_ms {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let key_lock = {
+            let mut inflight = self.square_feed_inflight.lock().await;
+            inflight
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _permit = key_lock.lock().await;
+
+        if max_age_ms > 0 {
+            let now_after = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let guard = self.square_feed_cache.read().await;
+            if let Some(cached) = guard.get(&key) {
+                if now_after.saturating_sub(cached.fetched_at_ms) <= max_age_ms {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let page = client.fetch_feed(query).await?;
+        let to_cache: Vec<(String, String, i64, String)> = page
+            .posts
+            .iter()
+            .filter_map(|p| {
+                serde_json::to_string(p)
+                    .ok()
+                    .map(|raw| (p.id.clone(), p.author_id.clone(), p.published_at_sec, raw))
+            })
+            .collect();
+        if !to_cache.is_empty() {
+            let _ = self.storage.upsert_square_cached_posts(&to_cache);
+        }
+        {
+            let mut w = self.square_feed_cache.write().await;
+            if w.len() >= 32 {
+                let cutoff = now_ms.saturating_sub(Self::SQUARE_FEED_CACHE_TTL_MS);
+                w.retain(|_, v| v.fetched_at_ms >= cutoff);
+                if w.len() >= 32 {
+                    w.clear();
+                }
+            }
+            w.insert(key, page.clone());
+        }
+        Ok(page)
+    }
 
     fn normalize_derivatives_cache_key(symbol: &str, period: &str) -> (String, String) {
         let sym = symbol.trim().to_ascii_uppercase();
@@ -725,6 +835,14 @@ impl AppCoreState {
             {
                 let mut bguard = self.bapi_pool.write().await;
                 *bguard = new_bapi.clone();
+            }
+            {
+                let mut dcache = self.derivatives_cache.write().await;
+                dcache.clear();
+            }
+            {
+                let mut scache = self.square_feed_cache.write().await;
+                scache.clear();
             }
             self.restart_ws_stream(settings.proxy_mode);
             Ok(Some((new_pool, new_bapi)))
@@ -1427,23 +1545,18 @@ pub async fn subscribe_futures_market(
 #[tauri::command]
 pub async fn query_square_feed(
     query: SquareFeedQuery,
+    force: Option<bool>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<SquareFeedPage, String> {
-    let client = state.square_client().await;
-    let page = client.fetch_feed(&query).await.map_err(|e| e.to_string())?;
-    let to_cache: Vec<(String, String, i64, String)> = page
-        .posts
-        .iter()
-        .filter_map(|p| {
-            serde_json::to_string(p)
-                .ok()
-                .map(|raw| (p.id.clone(), p.author_id.clone(), p.published_at_sec, raw))
-        })
-        .collect();
-    if !to_cache.is_empty() {
-        let _ = state.storage.upsert_square_cached_posts(&to_cache);
-    }
-    Ok(page)
+    let max_age_ms = if force.unwrap_or(false) {
+        0
+    } else {
+        AppCoreState::SQUARE_FEED_CACHE_TTL_MS
+    };
+    state
+        .get_or_fetch_square_feed(&query, max_age_ms)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2610,6 +2723,110 @@ mod tests {
             .expect("reset");
         assert!(!reset.portfolio.kill_switch_triggered);
         assert!((reset.portfolio.equity_usdt - 3_000.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn test_square_feed_cache_coalesces_inflight_and_respects_force_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const {
+            assert!(
+                BAPI_POOL_TIMEOUT_SECS >= 10,
+                "bapi_pool timeout must allow 240KB Square payloads to settle"
+            );
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let h = hits_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let seq = h.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let body = format!(
+                        r#"{{"code":"000000","data":{{"contents":[{{"id":"sq-{seq}","cardType":"BUZZ_SHORT","contentType":1,"authorName":"广场信号源","squareAuthorId":"UID_SQ","username":"sq_user","date":1796539000,"content":"第 {seq} 次拉取 $BTCUSDT","likeCount":5,"commentCount":1,"quoteCount":0,"shareCount":0,"viewCount":100}}]}},"success":true}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = SquareClient::new(pool);
+        let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
+        let query = SquareFeedQuery {
+            tab: SquareFeedTab::Discover,
+            page_index: 1,
+            page_size: 12,
+            coin: None,
+        };
+
+        let (r1, r2) = tokio::join!(
+            state.get_or_fetch_square_feed_with_client(
+                &client,
+                &query,
+                AppCoreState::SQUARE_FEED_CACHE_TTL_MS,
+            ),
+            state.get_or_fetch_square_feed_with_client(
+                &client,
+                &query,
+                AppCoreState::SQUARE_FEED_CACHE_TTL_MS,
+            ),
+        );
+        let p1 = r1.expect("p1");
+        let p2 = r2.expect("p2");
+        assert_eq!(p1.posts.len(), 1);
+        assert_eq!(p2.posts[0].id, p1.posts[0].id);
+
+        // Warm cache hit within TTL
+        let p3 = state
+            .get_or_fetch_square_feed_with_client(
+                &client,
+                &query,
+                AppCoreState::SQUARE_FEED_CACHE_TTL_MS,
+            )
+            .await
+            .expect("p3 cached");
+        assert_eq!(p3.posts[0].id, "sq-1");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "Concurrent startup pre-warm + SquareView open + warm read must issue only 1 HTTP request"
+        );
+
+        // SQLite cached posts must also be populated
+        let db_cached = state
+            .storage
+            .list_square_cached_post_jsons(10)
+            .expect("list cached");
+        assert!(db_cached.iter().any(|raw| raw.contains("sq-1")));
+
+        // Force refresh (max_age_ms = 0) bypasses cache
+        let p4 = state
+            .get_or_fetch_square_feed_with_client(&client, &query, 0)
+            .await
+            .expect("p4 force refresh");
+        assert_eq!(p4.posts[0].id, "sq-2");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

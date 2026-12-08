@@ -37,6 +37,7 @@ struct ClientTarget<'a> {
     client: &'a reqwest::Client,
     via_proxy: bool,
     skip_loopback: bool,
+    record_failures: bool,
 }
 
 const THROTTLE_RETRY_BACKOFF_MS: &[u64] = &[600, 1500, 3000];
@@ -86,8 +87,10 @@ fn build_client(
     force_no_proxy: bool,
 ) -> Result<reqwest::Client, BinanceNetError> {
     ensure_rustls_provider();
+    let connect_timeout = timeout.min(Duration::from_secs(3));
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
+        .connect_timeout(connect_timeout)
         .http2_adaptive_window(true)
         .default_headers(default_headers())
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) BinanceCopyMonitor/2.0");
@@ -509,8 +512,16 @@ impl EndpointPool {
                     }
                     self.set_cooldown_from_error(base_url, target.via_proxy, &err)
                         .await;
-                    self.record_outcome(base_url, None, false, target.via_proxy, Some(msg.clone()))
+                    if target.record_failures {
+                        self.record_outcome(
+                            base_url,
+                            None,
+                            false,
+                            target.via_proxy,
+                            Some(msg.clone()),
+                        )
                         .await;
+                    }
                     errors.push(format!("{base_url} -> {msg}"));
                 }
             }
@@ -572,6 +583,7 @@ impl EndpointPool {
         };
 
         let mut tried_fallback_proxy = false;
+        let mut preferred_proxy_transport_errors: Option<Vec<String>> = None;
 
         if self.prefer_fallback_proxy.load(Ordering::Relaxed) {
             if let Some(sys_client) = &self.fallback_proxy_client {
@@ -580,6 +592,7 @@ impl EndpointPool {
                     client: sys_client,
                     via_proxy: true,
                     skip_loopback: true,
+                    record_failures: true,
                 };
                 match self
                     .try_client_with_throttle_retries(&proxy_target, &urls, &req)
@@ -597,7 +610,7 @@ impl EndpointPool {
                         if any_non_transport {
                             return Err(BinanceNetError::AllEndpointsFailed(errors.join("; ")));
                         }
-                        self.prefer_fallback_proxy.store(false, Ordering::Relaxed);
+                        preferred_proxy_transport_errors = Some(errors);
                     }
                 }
             }
@@ -607,12 +620,18 @@ impl EndpointPool {
             client: &self.primary_client,
             via_proxy: self.primary_uses_proxy,
             skip_loopback: false,
+            record_failures: preferred_proxy_transport_errors.is_none(),
         };
         let primary_errors = match self
             .try_client_with_throttle_retries(&primary_target, &urls, &req)
             .await
         {
-            Ok(json) => return Ok(json),
+            Ok(json) => {
+                if preferred_proxy_transport_errors.is_some() {
+                    self.prefer_fallback_proxy.store(false, Ordering::Relaxed);
+                }
+                return Ok(json);
+            }
             Err(ClientPassFailure::Auth(e)) => return Err(e),
             Err(ClientPassFailure::Endpoints { errors, .. }) => errors,
         };
@@ -623,6 +642,7 @@ impl EndpointPool {
                     client: sys_client,
                     via_proxy: true,
                     skip_loopback: true,
+                    record_failures: true,
                 };
                 match self
                     .try_client_with_throttle_retries(&proxy_target, &urls, &req)
@@ -647,6 +667,12 @@ impl EndpointPool {
                     }
                 }
             }
+        }
+
+        if let Some(proxy_errors) = preferred_proxy_transport_errors {
+            return Err(BinanceNetError::AllEndpointsFailed(
+                proxy_errors.join("; "),
+            ));
         }
 
         Err(BinanceNetError::AllEndpointsFailed(

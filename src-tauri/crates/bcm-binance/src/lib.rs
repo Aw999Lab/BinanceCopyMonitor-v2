@@ -535,4 +535,89 @@ mod tests {
             "Endpoint in 418 cooldown must not be hammered again immediately"
         );
     }
+
+    #[tokio::test]
+    async fn test_proxy_transport_failure_keeps_proxy_preference_when_direct_also_fails_transport() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_clone = proxy_hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                let h = proxy_hits_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let attempt = h.fetch_add(1, Ordering::SeqCst) + 1;
+                    if attempt == 1 {
+                        // Simulate a large Square payload exceeding a short timeout on proxy
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    } else {
+                        let body = r#"{"code":"000000","data":{"contents":[]},"success":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let direct_451 = spawn_http_stub(
+            "451 Unavailable For Legal Reasons",
+            r#"{"code":0,"msg":"Service unavailable"}"#,
+            Duration::ZERO,
+        )
+        .await;
+
+        let pool = EndpointPool::new_with_fallback_proxy_for_test(
+            vec![
+                "http://nonexistent-mirror-a.invalid".to_string(),
+                direct_451.clone(),
+            ],
+            &format!("http://{proxy_addr}"),
+            true,
+            Duration::from_millis(150),
+        )
+        .expect("pool");
+
+        let _ = pool
+            .post_json(
+                "/bapi/composite/v2/friendly/pgc/feed/community/list",
+                &serde_json::json!({"pageIndex": 1, "pageSize": 12}),
+            )
+            .await
+            .expect_err("first timed-out pass should return Err");
+
+        assert!(
+            pool.prefers_fallback_proxy(),
+            "Transient proxy timeout when direct returns 451 or transport failure must NOT clear prefer_fallback_proxy"
+        );
+        let health = pool.snapshot_health().await;
+        let mirror_health = health
+            .iter()
+            .find(|h| h.base_url == "http://nonexistent-mirror-a.invalid")
+            .expect("nonexistent mirror entry");
+        assert!(
+            mirror_health.via_proxy,
+            "Failed direct fallback probe must NOT overwrite proxy health snapshot: {health:?}"
+        );
+
+        // Next call immediately uses proxy and succeeds
+        let ok = pool
+            .post_json(
+                "/bapi/composite/v2/friendly/pgc/feed/community/list",
+                &serde_json::json!({"pageIndex": 1, "pageSize": 12}),
+            )
+            .await
+            .expect("proxy recovery must succeed without direct delay");
+        assert_eq!(ok["code"], "000000");
+    }
 }

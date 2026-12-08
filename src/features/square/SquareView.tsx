@@ -26,6 +26,7 @@ interface SquareViewProps {
   liveNewPosts: SquarePost[];
   onRefreshWatchedCreators: (list: WatchedSquareCreatorRecord[]) => void;
   onRefreshBookmarks: (list: SquarePost[]) => void;
+  onCachePosts?: (posts: SquarePost[]) => void;
   onJumpToFuturesChart: (symbol: string) => void;
 }
 
@@ -148,6 +149,7 @@ export function SquareView({
   liveNewPosts,
   onRefreshWatchedCreators,
   onRefreshBookmarks,
+  onCachePosts,
   onJumpToFuturesChart,
 }: SquareViewProps) {
   const [leftTab, setLeftTab] = useState<SquareLeftTab>('discover');
@@ -179,22 +181,36 @@ export function SquareView({
 
   const feedSeqRef = useRef<number>(0);
   const commentSeqRef = useRef<number>(0);
+  const onCachePostsRef = useRef(onCachePosts);
+  onCachePostsRef.current = onCachePosts;
 
   const loadFeed = useCallback(
-    async (tab: SquareFeedTab, page: number, coin: string, append: boolean) => {
+    async (
+      tab: SquareFeedTab,
+      page: number,
+      coin: string,
+      append: boolean,
+      force = false,
+    ) => {
       const reqId = ++feedSeqRef.current;
       setLoadingFeed(true);
       setFeedError(null);
       try {
-        const res = await bridge.querySquareFeed({
+        const query = {
           tab,
           page_index: page,
-          page_size: 20,
+          page_size: 12,
           coin: tab === 'Discover' && coin !== '全部' ? coin : null,
-        });
+        };
+        const res = force
+          ? await bridge.querySquareFeed(query, true)
+          : await bridge.querySquareFeed(query);
         if (reqId !== feedSeqRef.current) return;
         setPageIndex(page);
         setHasMoreFeed(res.has_more);
+        if (!append && tab === 'Discover' && coin === '全部' && res.posts.length > 0) {
+          onCachePostsRef.current?.(res.posts);
+        }
         setFeedPosts((prev) => {
           if (!append) return res.posts;
           const seen = new Set(prev.map((p) => p.id));
@@ -214,8 +230,12 @@ export function SquareView({
 
   useEffect(() => {
     if (leftTab === 'discover') {
+      setFeedPosts([]);
+      setHasMoreFeed(false);
       void loadFeed('Discover', 1, selectedCoin, false);
     } else if (leftTab === 'news') {
+      setFeedPosts([]);
+      setHasMoreFeed(false);
       void loadFeed('News', 1, '全部', false);
     }
   }, [leftTab, selectedCoin, loadFeed]);
@@ -333,7 +353,10 @@ export function SquareView({
         .sort((a, b) => b.published_at_sec - a.published_at_sec);
     } else {
       const merged = new Map<string, SquarePost>();
-      for (const p of [...(leftTab === 'discover' ? liveNewPosts : []), ...feedPosts]) {
+      const useCachedFallback =
+        leftTab === 'discover' && selectedCoin === '全部' && feedPosts.length === 0;
+      const sourcePosts = useCachedFallback ? cachedPosts : feedPosts;
+      for (const p of [...(leftTab === 'discover' ? liveNewPosts : []), ...sourcePosts]) {
         if (!merged.has(p.id)) merged.set(p.id, p);
       }
       base = Array.from(merged.values());
@@ -355,6 +378,7 @@ export function SquareView({
     liveNewPosts,
     feedPosts,
     cachedPosts,
+    selectedCoin,
     watchedCreators,
     selectedCreatorFilter,
     keywordFilter,
@@ -656,6 +680,7 @@ export function SquareView({
                   1,
                   leftTab === 'watched' ? '全部' : selectedCoin,
                   false,
+                  true,
                 )
               }
             >
@@ -1011,6 +1036,7 @@ export function SquareView({
                         1,
                         leftTab === 'watched' ? '全部' : selectedCoin,
                         false,
+                        true,
                       )
                     }
                   >
@@ -1049,7 +1075,7 @@ export function SquareView({
                 </div>
               )}
 
-              {feedError && (leftTab === 'discover' || leftTab === 'news') && (
+              {feedError && (leftTab === 'discover' || leftTab === 'news' || leftTab === 'watched') && (
                 <div style={{ padding: '14px 20px', color: 'var(--color-Sell)' }}>
                   拉取广场动态失败：{feedError}
                 </div>
