@@ -559,7 +559,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
     }),
     installAppUpdate: vi.fn().mockResolvedValue(false),
     onAppUpdateProgress: vi.fn().mockResolvedValue(() => {}),
-    getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: false }),
+    getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: false, app_version: '0.5.4' }),
     getStrategyState: vi.fn().mockResolvedValue({
       config: {
         auto_enabled: false,
@@ -1874,7 +1874,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
   it('shows 试用分身 micro-badge and skips update check and update badge in sandbox profile', async () => {
     const bridge = createMockBridge({
-      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: 'dogfood', sandbox: true, has_alert_overlay: false }),
+      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: 'dogfood', sandbox: true, has_alert_overlay: false, app_version: '0.5.4' }),
       checkAppUpdate: vi.fn().mockResolvedValue({
         supported: true,
         update_available: true,
@@ -2114,7 +2114,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const user = userEvent.setup();
     const fallbackHooks: { emitAlert?: Parameters<BcmBridge['onAlertEvent']>[0] } = {};
     const fallbackBridge = createMockBridge({
-      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: false }),
+      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: false, app_version: '0.5.4' }),
       onAlertEvent: vi.fn().mockImplementation(async (cb) => {
         fallbackHooks.emitAlert = cb;
         return () => {};
@@ -2151,7 +2151,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     // Desktop mode (has_alert_overlay: true) must NOT render a second in-app toast
     const desktopHooks: { emitAlert?: Parameters<BcmBridge['onAlertEvent']>[0] } = {};
     const desktopBridge = createMockBridge({
-      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: true }),
+      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: true, app_version: '0.5.4' }),
       getSettings: vi.fn().mockResolvedValue({
         theme: 'Dark',
         proxy_mode: { kind: 'direct_first_auto' },
@@ -3427,5 +3427,138 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText(/临时对标/)).toBeInTheDocument();
     expect(screen.getByText(/均价 96,100\.0/)).toBeInTheDocument();
     expect(screen.queryByText(/当前暂无 BTCUSDT 持仓/)).not.toBeInTheDocument();
+  }, 15000);
+
+  it('blocks empty secret saves, adds WxPusher test and read-only API hints (#144)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge({
+      testChannel: vi.fn().mockResolvedValue({ ok: true, message: 'WxPusher 测试已发送' }),
+    });
+    render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    expect(await screen.findByRole('dialog', { name: '通知与网络配置抽屉' })).toBeInTheDocument();
+
+    // 1) Empty and whitespace-only submits on all channels must NOT call saveSecret or falsely report success
+    await user.type(screen.getByPlaceholderText('输入 PushPlus Token'), '   ');
+    await user.click(screen.getByRole('button', { name: '保存 PushPlus 密钥' }));
+    expect(bridge.saveSecret).not.toHaveBeenCalled();
+    expect(screen.queryByText(/已通过.*保存/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '保存喵提醒密钥' }));
+    expect(bridge.saveSecret).not.toHaveBeenCalled();
+    expect(screen.queryByText(/喵提醒 ID 已加密保存/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '保存飞书' }));
+    expect(bridge.saveSecret).not.toHaveBeenCalled();
+    expect(screen.queryByText(/飞书机器人 Webhook 已加密保存/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(bridge.saveSecret).not.toHaveBeenCalled();
+    expect(screen.queryByText(/WxPusher 配置已加密保存/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '保存 CG Key' }));
+    expect(bridge.saveSecret).not.toHaveBeenCalled();
+    expect(screen.queryByText(/CoinGlass Open API Key 已通过/)).not.toBeInTheDocument();
+
+    // 2) Beginner hints explain non-phone Miaotixing code
+    expect(screen.getByText(/非手机号/)).toBeInTheDocument();
+
+    // 3) WxPusher test button stays disabled on partial save and enables once both AppToken & UID are saved
+    const wxTestBtn = screen.getByRole('button', { name: '测 WxPusher' });
+    expect(wxTestBtn).toBeDisabled();
+    vi.mocked(bridge.getSecretStatus).mockResolvedValueOnce({
+      ...(await bridge.getSecretStatus()),
+      has_wxpusher_app_token: true,
+      wxpusher_app_token_masked: 'AT_****1234',
+    });
+    await user.type(screen.getByPlaceholderText('AppToken'), 'AT_test_token_1234');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText(/请继续补充 UID 后即可测试/)).toBeInTheDocument();
+    expect(wxTestBtn).toBeDisabled();
+
+    vi.mocked(bridge.getSecretStatus).mockResolvedValue({
+      ...(await bridge.getSecretStatus()),
+      has_wxpusher_app_token: true,
+      has_wxpusher_uid: true,
+      wxpusher_app_token_masked: 'AT_****1234',
+      wxpusher_uid_masked: 'UID_****5678',
+    });
+    await user.type(screen.getByPlaceholderText('WxPusher UID'), 'UID_test_5678');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => {
+      expect(bridge.saveSecret).toHaveBeenCalledWith('wxpusher_app_token', 'AT_test_token_1234');
+      expect(bridge.saveSecret).toHaveBeenCalledWith('wxpusher_uid', 'UID_test_5678');
+    });
+    expect(wxTestBtn).toBeEnabled();
+    await user.click(wxTestBtn);
+    expect(bridge.testChannel).toHaveBeenCalledWith('WechatWxPusher');
+
+    // 4) Read-only API tab blocks empty submit, shows permissions hint & disabled reason for 测试只读连接
+    await user.click(screen.getByRole('button', { name: '只读 API 对照' }));
+    expect(screen.getByText(/切勿开启现货\/合约交易与提现权限/)).toBeInTheDocument();
+    const saveCallsBeforeRo = vi.mocked(bridge.saveSecret).mock.calls.length;
+    await user.click(screen.getByRole('button', { name: '保存只读 API 密钥' }));
+    expect(vi.mocked(bridge.saveSecret).mock.calls.length).toBe(saveCallsBeforeRo);
+    expect(screen.getByText('请输入只读 Binance API Key 或 Secret 后再保存')).toBeInTheDocument();
+    const testReadOnlyBtn = screen.getByRole('button', { name: '测试只读连接' });
+    expect(testReadOnlyBtn).toBeDisabled();
+    expect(testReadOnlyBtn).toHaveAttribute('title');
+    expect(screen.getByText(/前置提示：请先在上方保存 Binance 只读 API/)).toBeInTheDocument();
+
+    // 5) Explicit clear button clears WxPusher when configured
+    await user.click(screen.getByRole('button', { name: '通知与电话' }));
+    const clearWxBtn = screen.getByRole('button', { name: '清除 WxPusher 配置' });
+    await user.click(clearWxBtn);
+    await waitFor(() => {
+      expect(bridge.saveSecret).toHaveBeenCalledWith('wxpusher_app_token', '');
+      expect(bridge.saveSecret).toHaveBeenCalledWith('wxpusher_uid', '');
+    });
+
+    // 6) Sibling AutoStrategyView empty secret submit must NOT claim saved
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+    await user.click(screen.getByRole('button', { name: 'AI 策略' }));
+    await user.click(await screen.findByRole('button', { name: '配置 Testnet API 与 AI 过滤' }));
+    const saveCallsBeforeStrategy = vi.mocked(bridge.saveSecret).mock.calls.length;
+    await user.click(screen.getByRole('button', { name: '保存加密密钥' }));
+    expect(vi.mocked(bridge.saveSecret).mock.calls.length).toBe(saveCallsBeforeStrategy);
+    expect(screen.queryByText('密钥已加密保存至本地密钥库')).not.toBeInTheDocument();
+  }, 15000);
+
+  it('shows honest unchecked update state and true app version instead of v0.1.0 when updateInfo is null (#144)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge({
+      getRuntimeProfile: vi.fn().mockResolvedValue({
+        profile: 'dogfood',
+        sandbox: true,
+        has_alert_overlay: false,
+        app_version: '0.5.4',
+      }),
+      checkAppUpdate: vi.fn().mockResolvedValue({
+        supported: true,
+        update_available: false,
+        current_version: '0.5.4',
+        latest_version: null,
+        release_notes: null,
+        published_at: null,
+        release_url: 'https://github.com/Aw999Lab/bcm-terminal/releases/latest',
+      }),
+    });
+    render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(screen.getByRole('button', { name: '版本更新' }));
+
+    expect(screen.getByText(/当前版本 v0\.5\.4/)).toBeInTheDocument();
+    expect(screen.queryByText(/当前版本 v0\.1\.0/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/当前已是最新版本/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/上方“检查更新”/)).not.toBeInTheDocument();
+    expect(await screen.findByText(/尚未完成在线更新检查/)).toBeInTheDocument();
+    expect(screen.getByText(/下方“检查更新”/)).toBeInTheDocument();
+
+    // Manual 检查更新 in sandbox still works and updates status honestly
+    await user.click(screen.getByRole('button', { name: '检查更新' }));
+    expect(await screen.findByText(/当前已是最新版本/)).toBeInTheDocument();
+    expect(screen.getByText(/下方“检查更新”/)).toBeInTheDocument();
   }, 15000);
 });

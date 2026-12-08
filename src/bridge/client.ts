@@ -565,7 +565,7 @@ export const defaultBridge: BcmBridge = {
     return {
       supported: false,
       update_available: false,
-      current_version: '0.1.0',
+      current_version: '',
       latest_version: null,
       release_notes: null,
       published_at: null,
@@ -594,7 +594,7 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<RuntimeProfileInfo>('get_runtime_profile');
     }
-    return { profile: null, sandbox: false, has_alert_overlay: false };
+    return { profile: null, sandbox: false, has_alert_overlay: false, app_version: '' };
   },
 
   async getStrategyState() {
