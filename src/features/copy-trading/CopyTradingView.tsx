@@ -11,6 +11,7 @@ import { Avatar } from '../../design-system/Avatar';
 import { HelpTip } from '../../design-system/HelpTip';
 import { LeadTraderDetailView } from './LeadTraderDetailView';
 import { formatTraderTagEntries, traderTagColor } from './traderDisplay';
+import { getLobbySectionTitle, sortLobbyCards } from './lobbySort';
 
 interface CopyTradingProps {
   bridge: BcmBridge;
@@ -74,9 +75,19 @@ export function CopyTradingView({
   const [dataType, setDataType] = useState('PNL');
   const [hideFull, setHideFull] = useState(false);
   const [searchInput, setSearchInput] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [debouncedNickname, setDebouncedNickname] = useState('');
 
-  const [cards, setCards] = useState<LobbyTraderCard[]>([]);
+  const [lobbyState, setLobbyState] = useState<{
+    items: LobbyTraderCard[];
+    timeRange: string;
+    dataType: string;
+    searchQuery: string;
+  }>({
+    items: [],
+    timeRange: '30D',
+    dataType: 'PNL',
+    searchQuery: '',
+  });
   const [loadingLobby, setLoadingLobby] = useState(false);
   const [lobbyError, setLobbyError] = useState<string | null>(null);
 
@@ -88,13 +99,20 @@ export function CopyTradingView({
   const lobbyReqSeqRef = useRef(0);
   const detailReqSeqRef = useRef(0);
 
+  const trimmedSearch = searchInput.trim().slice(0, 64);
+  const isDirectPortfolioId = /^\d{15,}$/.test(trimmedSearch);
+  const effectiveSearchInput = isDirectPortfolioId ? '' : trimmedSearch;
+
   useEffect(() => {
-    const normalized = searchInput.trim().slice(0, 64);
+    if (!effectiveSearchInput) {
+      setDebouncedNickname('');
+      return;
+    }
     const timer = window.setTimeout(() => {
-      setDebouncedSearch(normalized);
-    }, 280);
+      setDebouncedNickname(effectiveSearchInput);
+    }, 250);
     return () => window.clearTimeout(timer);
-  }, [searchInput]);
+  }, [effectiveSearchInput]);
 
   useEffect(() => {
     let cancelled = false;
@@ -107,16 +125,27 @@ export function CopyTradingView({
         page_size: 20,
         time_range: timeRange,
         data_type: dataType,
-        nickname: /^\d{15,}$/.test(debouncedSearch) ? '' : debouncedSearch,
+        nickname: debouncedNickname,
         hide_full: hideFull,
       })
       .then((page) => {
         if (!cancelled && reqSeq === lobbyReqSeqRef.current) {
-          setCards(page.items);
+          setLobbyState({
+            items: page.items,
+            timeRange,
+            dataType,
+            searchQuery: debouncedNickname,
+          });
         }
       })
       .catch((err) => {
         if (!cancelled && reqSeq === lobbyReqSeqRef.current) {
+          setLobbyState({
+            items: [],
+            timeRange,
+            dataType,
+            searchQuery: debouncedNickname,
+          });
           setLobbyError(String(err));
         }
       })
@@ -128,7 +157,7 @@ export function CopyTradingView({
     return () => {
       cancelled = true;
     };
-  }, [bridge, timeRange, dataType, hideFull, debouncedSearch]);
+  }, [bridge, timeRange, dataType, hideFull, debouncedNickname]);
 
   const handleBackToLobby = () => {
     // Invalidate any in-flight detail fetch so stale responses cannot mutate lobby/next detail state.
@@ -271,9 +300,17 @@ export function CopyTradingView({
     onRefreshWatched(nextList);
   };
 
-  const renderTraderCard = (card: LobbyTraderCard) => {
+  const renderTraderCard = (card: LobbyTraderCard, cardTimeRange: string) => {
     const isWatched = watched.some((w) => w.portfolio_id === card.portfolio_id);
     const localizedTags = formatTraderTagEntries(card.tags);
+    const roiText = Number.isFinite(card.roi)
+      ? `${card.roi >= 0 ? '+' : ''}${card.roi.toFixed(2)}%`
+      : '--';
+    const pnlText = Number.isFinite(card.pnl)
+      ? `${card.pnl >= 0 ? '+' : ''}${card.pnl.toLocaleString('en-US', { maximumFractionDigits: 0 })} U`
+      : '--';
+    const aumText = Number.isFinite(card.aum) ? `${(card.aum / 10000).toFixed(1)}万U` : '--';
+    const mddText = Number.isFinite(card.mdd) ? `${card.mdd.toFixed(1)}%` : '--';
     return (
       <div
         key={card.portfolio_id}
@@ -333,7 +370,7 @@ export function CopyTradingView({
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div>
             <div style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-              收益率 ({timeRange})
+              收益率 ({cardTimeRange})
             </div>
             <div
               style={{
@@ -343,12 +380,10 @@ export function CopyTradingView({
                 lineHeight: '24px',
               }}
             >
-              {card.roi >= 0 ? '+' : ''}
-              {card.roi.toFixed(2)}%
+              {roiText}
             </div>
             <div style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
-              PnL {card.pnl >= 0 ? '+' : ''}
-              {card.pnl.toLocaleString('en-US', { maximumFractionDigits: 0 })} U
+              PnL {pnlText}
             </div>
           </div>
           <MiniDualSparkline points={card.sparkline} />
@@ -366,11 +401,11 @@ export function CopyTradingView({
         >
           <div>
             <div style={{ color: 'var(--color-TertiaryText)' }}>AUM</div>
-            <b>{(card.aum / 10000).toFixed(1)}万U</b>
+            <b>{aumText}</b>
           </div>
           <div>
             <div style={{ color: 'var(--color-TertiaryText)' }}>最大回撤</div>
-            <b>{card.mdd.toFixed(1)}%</b>
+            <b>{mddText}</b>
           </div>
           <div style={{ textAlign: 'right' }}>
             <div style={{ color: 'var(--color-TertiaryText)' }}>夏普</div>
@@ -400,13 +435,12 @@ export function CopyTradingView({
     );
   };
 
-  const hasSecondaryGroup = cards.length > 4 && !debouncedSearch && (dataType === 'PNL' || dataType === 'ROI');
-  const primaryTitle = dataType === 'ROI' ? '高收益' : '高盈亏';
-  const secondaryTitle = dataType === 'ROI' ? '高盈亏' : '高收益';
-  const primaryCards = hasSecondaryGroup ? cards.slice(0, 4) : cards;
-  const secondaryCards = hasSecondaryGroup
-    ? [...cards.slice(4)].sort((a, b) => (dataType === 'ROI' ? b.pnl - a.pnl : b.roi - a.roi))
-    : [];
+  const sectionTitle = getLobbySectionTitle(
+    lobbyState.dataType,
+    lobbyState.timeRange,
+    lobbyState.searchQuery,
+  );
+  const sortedCards = sortLobbyCards(lobbyState.items, lobbyState.dataType);
 
   return (
     <div className="ct-container ct-lobby">
@@ -475,6 +509,7 @@ export function CopyTradingView({
           <div className="ct-filter-row">
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <select
+                aria-label="时间范围"
                 className="ct-select"
                 value={timeRange}
                 onChange={(e) => setTimeRange(e.target.value)}
@@ -484,6 +519,7 @@ export function CopyTradingView({
                 <option value="90D">90天</option>
               </select>
               <select
+                aria-label="排序维度"
                 className="ct-select"
                 value={dataType}
                 onChange={(e) => setDataType(e.target.value)}
@@ -515,19 +551,18 @@ export function CopyTradingView({
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value.slice(0, 64))}
                   onKeyDown={(e) => {
-                    const trimmed = searchInput.trim();
-                    if (e.key === 'Enter' && /^\d{15,}$/.test(trimmed)) {
-                      void openTraderDetail(trimmed);
+                    if (e.key === 'Enter' && isDirectPortfolioId) {
+                      void openTraderDetail(trimmedSearch);
                     }
                   }}
                 />
               </div>
-              {/^\d{15,}$/.test(searchInput.trim()) && (
+              {isDirectPortfolioId && (
                 <button
                   type="button"
                   className="bn-btn-yellow"
                   style={{ height: 38 }}
-                  onClick={() => void openTraderDetail(searchInput.trim())}
+                  onClick={() => void openTraderDetail(trimmedSearch)}
                 >
                   直达穿透
                 </button>
@@ -541,25 +576,22 @@ export function CopyTradingView({
             </div>
           )}
 
-          {primaryCards.length > 0 && (
-            <section aria-label={primaryTitle}>
-              <h2 className="ct-section-title">{primaryTitle}</h2>
+          {loadingLobby && (
+            <div className="ct-empty-msg" style={{ color: 'var(--color-SecondaryText)', marginBottom: 12 }}>
+              正在加载带单员榜单...
+            </div>
+          )}
+
+          {sortedCards.length > 0 && (
+            <section aria-label={sectionTitle}>
+              <h2 className="ct-section-title">{sectionTitle}</h2>
               <div className="ct-cards-grid num">
-                {primaryCards.map(renderTraderCard)}
+                {sortedCards.map((card) => renderTraderCard(card, lobbyState.timeRange))}
               </div>
             </section>
           )}
 
-          {secondaryCards.length > 0 && (
-            <section aria-label={secondaryTitle}>
-              <h2 className="ct-section-title">{secondaryTitle}</h2>
-              <div className="ct-cards-grid num">
-                {secondaryCards.map(renderTraderCard)}
-              </div>
-            </section>
-          )}
-
-          {!loadingLobby && cards.length === 0 && !lobbyError && (
+          {!loadingLobby && sortedCards.length === 0 && !lobbyError && (
             <div className="ct-empty-msg" style={{ color: 'var(--color-TertiaryText)' }}>
               未查询到符合筛选条件的带单项目
             </div>

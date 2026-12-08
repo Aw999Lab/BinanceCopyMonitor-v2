@@ -1587,8 +1587,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(await screen.findByRole('button', { name: '跟单交易' }));
 
     expect(await screen.findByText('热门带单员直达穿透')).toBeInTheDocument();
-    expect(await screen.findByRole('heading', { name: '高盈亏' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: '高收益' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '高盈亏排行（30天）' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /高收益/ })).not.toBeInTheDocument();
 
     const detailBtns = screen.getAllByRole('button', { name: '穿透详情' });
     const watchBtns = screen.getAllByRole('button', { name: '加入监控' });
@@ -2585,4 +2585,118 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(ctField).toBeTruthy();
     expect(parseFloat(ctField?.style.width || '0')).toBeGreaterThanOrEqual(280);
   });
+
+  it('updates section heading and strictly orders copy-trading cards when switching sort dimension (#101)', async () => {
+    const user = userEvent.setup();
+    const baseBridge = createMockBridge();
+    const basePage = await baseBridge.queryCopyLobby({
+      page_number: 1,
+      page_size: 20,
+      time_range: '30D',
+      data_type: 'PNL',
+      nickname: '',
+      hide_full: false,
+    });
+    const baseCard = basePage.items[0];
+    const sampleCards = [
+      { ...baseCard, portfolio_id: '9100000000000000001', nickname: 'TraderAlpha', pnl: 500_000, roi: 120.5, mdd: 18.5, aum: 3_000_000 },
+      { ...baseCard, portfolio_id: '9100000000000000002', nickname: 'TraderBeta', pnl: 400_000, roi: 340.2, mdd: 9.2, aum: 800_000 },
+      { ...baseCard, portfolio_id: '9100000000000000003', nickname: 'TraderGamma', pnl: 300_000, roi: 250.8, mdd: 4.1, aum: 2_400_000 },
+      { ...baseCard, portfolio_id: '9100000000000000004', nickname: 'TraderDelta', pnl: 200_000, roi: 980.1, mdd: 25.0, aum: 150_000 },
+      { ...baseCard, portfolio_id: '9100000000000000005', nickname: 'TraderEcho', pnl: 150_000, roi: 2548.34, mdd: 1.5, aum: 1_200_000 },
+      { ...baseCard, portfolio_id: '9100000000000000006', nickname: 'TraderFoxtrot', pnl: 180_000, roi: 1001.02, mdd: 12.0, aum: 600_000 },
+    ];
+
+    const bridge = createMockBridge({
+      queryCopyLobby: vi.fn().mockImplementation(async (query) => {
+        const kw = query.nickname?.trim().toLowerCase();
+        const filtered = kw
+          ? sampleCards.filter((c) => c.nickname.toLowerCase().includes(kw))
+          : sampleCards;
+        return { total: filtered.length, items: filtered };
+      }),
+    });
+
+    const getCardNamesInOrder = () =>
+      Array.from(document.querySelectorAll('.ct-cards-grid .ct-card')).map((card) => {
+        const titleEl = card.querySelector('div[style*="font-size: 15px"]');
+        return titleEl?.textContent?.trim() ?? '';
+      });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '跟单交易' }));
+
+    // 1. Default PNL (30D): unified PNL list, no misleading secondary 高收益 group
+    expect(await screen.findByRole('heading', { name: '高盈亏排行（30天）' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /高收益/ })).not.toBeInTheDocument();
+    expect(getCardNamesInOrder()).toEqual([
+      'TraderAlpha',
+      'TraderBeta',
+      'TraderGamma',
+      'TraderDelta',
+      'TraderFoxtrot',
+      'TraderEcho',
+    ]);
+
+    // 2. Switch to ROI: heading reflects ROI, no 高盈亏 heading, cards strictly sorted by ROI DESC
+    const sortSelect = screen.getByRole('combobox', { name: '排序维度' });
+    await user.selectOptions(sortSelect, 'ROI');
+    expect(await screen.findByRole('heading', { name: '高收益排行（30天）' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /高盈亏/ })).not.toBeInTheDocument();
+    expect(getCardNamesInOrder()).toEqual([
+      'TraderEcho',
+      'TraderFoxtrot',
+      'TraderDelta',
+      'TraderBeta',
+      'TraderGamma',
+      'TraderAlpha',
+    ]);
+
+    // 3. Switch to MDD and 7D: heading reflects 低回撤 (7天), cards strictly sorted by MDD ASC
+    const rangeSelect = screen.getByRole('combobox', { name: '时间范围' });
+    await user.selectOptions(rangeSelect, '7D');
+    await user.selectOptions(sortSelect, 'MDD');
+    expect(await screen.findByRole('heading', { name: '低回撤排行（7天）' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /高盈亏/ })).not.toBeInTheDocument();
+    expect(getCardNamesInOrder()).toEqual([
+      'TraderEcho',
+      'TraderGamma',
+      'TraderBeta',
+      'TraderFoxtrot',
+      'TraderAlpha',
+      'TraderDelta',
+    ]);
+
+    // 4. Switch to AUM: heading reflects 资产规模排行 (7天), cards strictly sorted by AUM DESC
+    await user.selectOptions(sortSelect, 'AUM');
+    expect(await screen.findByRole('heading', { name: '资产规模排行（7天）' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: /高盈亏/ })).not.toBeInTheDocument();
+    expect(getCardNamesInOrder()).toEqual([
+      'TraderAlpha',
+      'TraderGamma',
+      'TraderEcho',
+      'TraderBeta',
+      'TraderFoxtrot',
+      'TraderDelta',
+    ]);
+
+    // 5. Search keeps sorted order and updates heading to 搜索结果
+    const searchInput = screen.getByPlaceholderText('搜索交易员昵称或粘贴 Portfolio ID');
+    await user.type(searchInput, 'Trader');
+    expect(await screen.findByRole('heading', { name: '搜索结果' })).toBeInTheDocument();
+    expect(getCardNamesInOrder()).toEqual([
+      'TraderAlpha',
+      'TraderGamma',
+      'TraderEcho',
+      'TraderBeta',
+      'TraderFoxtrot',
+      'TraderDelta',
+    ]);
+
+    // 6. Pasting a 15+ digit Portfolio ID keeps active sort heading instead of mislabeling 搜索结果
+    await user.clear(searchInput);
+    await user.type(searchInput, '5108371059752839168');
+    expect(await screen.findByRole('heading', { name: '资产规模排行（7天）' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: '搜索结果' })).not.toBeInTheDocument();
+  }, 15000);
 });

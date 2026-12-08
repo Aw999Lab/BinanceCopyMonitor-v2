@@ -263,6 +263,7 @@ impl CopyTradeClient {
                 &payload,
             )
             .await?;
+        ensure_bapi_ok(&root, "home-page/query-list")?;
 
         let data = root.get("data").unwrap_or(&Value::Null);
         let total = num_u32(data.get("total"));
@@ -1116,6 +1117,49 @@ mod tests {
         assert_eq!(page.items[0].nickname, "鎏渊");
         assert_eq!(page.items[0].sparkline.len(), 2);
         assert!(page.items[0].tags.contains(&"Tradfi".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_query_lobby_rejects_business_error_instead_of_returning_empty() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"code":"500001","message":"upstream error","success":false,"data":null}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = CopyTradeClient::new(pool);
+        let err = client
+            .query_lobby(&LobbyQuery {
+                page_number: 1,
+                page_size: 20,
+                time_range: "30D".into(),
+                data_type: "ROI".into(),
+                nickname: "".into(),
+                hide_full: false,
+            })
+            .await
+            .expect_err("non-zero business code must return Err");
+        assert!(
+            err.to_string().contains("home-page/query-list"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]
