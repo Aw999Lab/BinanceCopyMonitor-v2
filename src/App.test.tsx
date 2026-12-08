@@ -1196,6 +1196,80 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByRole('button', { name: '重开' })).toBeInTheDocument();
   });
 
+  it('sorts out-of-order live elf-anomaly-event items descending by timestamp and renders StageExtreme bullish/bearish colors accurately', async () => {
+    const user = userEvent.setup();
+    const hooks: { emitElf?: (item: Awaited<ReturnType<BcmBridge['listElfAnomalies']>>[number]) => void } = {};
+    const bridge = createMockBridge({
+      listElfAnomalies: vi.fn().mockResolvedValue([]),
+      onElfAnomalyEvent: vi.fn().mockImplementation((cb) => {
+        hooks.emitElf = cb;
+        return Promise.resolve(() => {});
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '数据与异动' }));
+
+    // Emit newer exchange timestamp first, then intermediate funding, then older local-clock timestamp
+    await act(async () => {
+      hooks.emitElf?.({
+        id: 'elf-stage-high',
+        kind: 'StageExtreme',
+        symbol: 'ETHUSDT',
+        is_bullish: true,
+        headline: '[短线精灵] ETHUSDT 刷新 24H 阶段新高',
+        detail: '突破前高 1517.7000 -> 现价 1518.1000',
+        price: 1518.1,
+        delta_pct: null,
+        notional_usdt: null,
+        phone_triggered: false,
+        timestamp_ms: 1_765_178_027_000, // 23:13:47
+      });
+      hooks.emitElf?.({
+        id: 'elf-funding',
+        kind: 'ExtremeFunding',
+        symbol: 'HUTUSDT',
+        is_bullish: false,
+        headline: '[极端费率] HUTUSDT 资金费率 +0.1369%',
+        detail: '正费率极值 · 标记价 58.1900',
+        price: 58.19,
+        delta_pct: 0.1369,
+        notional_usdt: null,
+        phone_triggered: false,
+        timestamp_ms: 1_765_178_025_000, // 23:13:45
+      });
+      hooks.emitElf?.({
+        id: 'elf-stage-low',
+        kind: 'StageExtreme',
+        symbol: 'ETHUSDT',
+        is_bullish: false,
+        headline: '[短线精灵] ETHUSDT 跌破 24H 阶段新低',
+        detail: '失守前低 1422.9500 -> 现价 1422.5000',
+        price: 1422.5,
+        delta_pct: null,
+        notional_usdt: null,
+        phone_triggered: false,
+        timestamp_ms: 1_765_178_024_000, // 23:13:44
+      });
+    });
+
+    const lowHeadline = await screen.findByText('[短线精灵] ETHUSDT 跌破 24H 阶段新低');
+    const highHeadline = screen.getByText('[短线精灵] ETHUSDT 刷新 24H 阶段新高');
+    const fundingHeadline = screen.getByText('[极端费率] HUTUSDT 资金费率 +0.1369%');
+
+    // Bearish StageExtreme must use Sell red color; Bullish StageExtreme must use Buy green color
+    expect(lowHeadline).toHaveStyle({ color: 'var(--color-Sell)' });
+    expect(highHeadline).toHaveStyle({ color: 'var(--color-Buy)' });
+
+    // Order in DOM must be strictly descending by timestamp: 23:13:47 -> 23:13:45 -> 23:13:44
+    expect(
+      highHeadline.compareDocumentPosition(fundingHeadline) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      fundingHeadline.compareDocumentPosition(lowHeadline) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
   it('supports M4 multi-timeframe K-line (1m-1d), symbol switching, live depth/trades, trader+CoinGlass overlays, and precision-aware copy sizing', async () => {
     const user = userEvent.setup();
     const baseBridge = createMockBridge();

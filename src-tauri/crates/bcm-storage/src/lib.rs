@@ -620,7 +620,7 @@ impl Storage {
         let _ = conn.execute(
             "DELETE FROM elf_anomalies
              WHERE id NOT IN (
-                SELECT id FROM elf_anomalies ORDER BY timestamp_ms DESC LIMIT 500
+                SELECT id FROM elf_anomalies ORDER BY timestamp_ms DESC, rowid DESC LIMIT 500
              )",
             [],
         );
@@ -632,7 +632,7 @@ impl Storage {
         let mut stmt = conn
             .prepare(
                 "SELECT item_json FROM elf_anomalies
-                 ORDER BY timestamp_ms DESC
+                 ORDER BY timestamp_ms DESC, rowid DESC
                  LIMIT ?1",
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
