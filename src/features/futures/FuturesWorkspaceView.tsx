@@ -28,6 +28,11 @@ import {
   defaultSymbolTradeSpec,
   estimatePositionLiquidationPrice,
 } from './copySizing';
+import {
+  computeChartPlotGeometry,
+  layoutLiquidationBandOverlays,
+  type LiquidationOverlayLayoutResult,
+} from './liqOverlayLayout';
 
 export const FUTURES_INTERVALS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
 export type FuturesInterval = (typeof FUTURES_INTERVALS)[number];
@@ -421,6 +426,7 @@ export function FuturesWorkspaceView({
 
     const axisW = 72;
     const plotW = Math.max(120, width - axisW);
+    const { candlePlotW } = computeChartPlotGeometry(plotW);
     const topPad = 42;
     const volH = 68;
     const plotH = Math.max(140, height - topPad - volH - 18);
@@ -492,31 +498,41 @@ export function FuturesWorkspaceView({
       ctx.fillText(formatByPrecision(val, symbolSpec.price_precision), plotW + 6, y + 4);
     }
 
-    // CoinGlass 8-band Liquidation Magnet Overlay
+    // CoinGlass 8-band Liquidation Magnet Overlay (bands across plot; pills isolated to right gutter)
+    let liqOverlay: LiquidationOverlayLayoutResult | null = null;
     if (showLiqOverlay && liquidationBands.length > 0) {
-      for (const band of liquidationBands) {
-        const yTop = priceToY(band.band_high);
-        const yBot = priceToY(band.band_low);
-        if (yBot < topPad - 10 || yTop > plotBot + 10) continue;
-        const clampedTop = Math.max(topPad, yTop);
-        const clampedBot = Math.min(plotBot, yBot);
-        const bandH = Math.max(4, clampedBot - clampedTop);
-        const alpha = 0.08 + (band.intensity_pct / 100) * 0.22;
-        ctx.fillStyle = band.is_short_liquidation
-          ? `rgba(46, 189, 133, ${alpha.toFixed(2)})`
-          : `rgba(246, 70, 93, ${alpha.toFixed(2)})`;
-        ctx.fillRect(0, clampedTop, plotW, bandH);
+      ctx.font = '10px Arial';
+      liqOverlay = layoutLiquidationBandOverlays({
+        bands: liquidationBands,
+        candlePlotW,
+        plotW,
+        topPad,
+        plotBot,
+        priceToY,
+        hoverY,
+        isLight,
+        formatCompactUsd,
+        measureTextWidth: (text) => ctx.measureText(text).width,
+      });
+      for (const rect of liqOverlay.bandRects) {
+        ctx.fillStyle = rect.fillStyle;
+        ctx.fillRect(0, rect.clampedTop, plotW, rect.bandH);
 
-        ctx.fillStyle = band.is_short_liquidation ? '#2EBD85' : '#F6465D';
-        ctx.font = '10px Arial';
-        const tag = `${band.leverage_tier}x${band.is_short_liquidation ? '空' : '多'} $${formatCompactUsd(band.intensity_usdt)}`;
-        ctx.fillText(tag, Math.max(8, plotW - 118), clampedTop + Math.min(11, bandH));
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = rect.guideColor;
+        ctx.lineWidth = rect.isHovered ? 1.25 : 1;
+        ctx.beginPath();
+        ctx.moveTo(rect.isHovered ? 0 : candlePlotW, rect.centerY);
+        ctx.lineTo(plotW, rect.centerY);
+        ctx.stroke();
+        ctx.restore();
       }
     }
 
     // Volume bars
     const maxVol = Math.max(1e-9, ...visibleBars.map((b) => b.volume));
-    const slotW = plotW / visibleBars.length;
+    const slotW = candlePlotW / visibleBars.length;
     const bodyW = Math.max(2, Math.min(14, slotW * 0.68));
     for (let i = 0; i < visibleBars.length; i += 1) {
       const b = visibleBars[i];
@@ -641,6 +657,35 @@ export function FuturesWorkspaceView({
             );
           }
         }
+      }
+    }
+
+    // Draw CoinGlass pill badges inside the clean right-side gutter (never overlapping candles)
+    if (liqOverlay && liqOverlay.pills.length > 0) {
+      ctx.font = '10px Arial';
+      for (const pill of liqOverlay.pills) {
+        ctx.save();
+        ctx.strokeStyle = pill.borderColor;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(candlePlotW, pill.guideY);
+        ctx.lineTo(pill.x, pill.y + pill.h / 2);
+        ctx.stroke();
+
+        ctx.fillStyle = pill.bgColor;
+        if (typeof ctx.roundRect === 'function') {
+          ctx.beginPath();
+          ctx.roundRect(pill.x, pill.y, pill.w, pill.h, 4);
+          ctx.fill();
+          ctx.stroke();
+        } else {
+          ctx.fillRect(pill.x, pill.y, pill.w, pill.h);
+          ctx.strokeRect(pill.x, pill.y, pill.w, pill.h);
+        }
+
+        ctx.fillStyle = pill.textColor;
+        ctx.fillText(pill.text, pill.textX, pill.textY);
+        ctx.restore();
       }
     }
 
@@ -1102,11 +1147,12 @@ export function FuturesWorkspaceView({
                 onMouseMove={(e) => {
                   const rect = e.currentTarget.getBoundingClientRect();
                   const plotW = Math.max(120, rect.width - 72);
+                  const { candlePlotW } = computeChartPlotGeometry(plotW);
                   const relX = e.clientX - rect.left;
                   const relY = e.clientY - rect.top;
                   if (dragRef.current.dragging && visibleBars.length > 0) {
                     const dx = e.clientX - dragRef.current.startX;
-                    const barShift = Math.round((dx / plotW) * visibleBars.length);
+                    const barShift = Math.round((dx / candlePlotW) * visibleBars.length);
                     const maxOff = Math.max(0, klines.length - visibleCount);
                     setPanOffset(
                       Math.min(maxOff, Math.max(0, dragRef.current.startOffset + barShift)),
@@ -1115,7 +1161,7 @@ export function FuturesWorkspaceView({
                   if (relX >= 0 && relX <= plotW && visibleBars.length > 0) {
                     const idx = Math.min(
                       visibleBars.length - 1,
-                      Math.max(0, Math.floor((relX / plotW) * visibleBars.length)),
+                      Math.max(0, Math.floor((relX / candlePlotW) * visibleBars.length)),
                     );
                     setHoverIdx(idx);
                     setHoverY(relY);
