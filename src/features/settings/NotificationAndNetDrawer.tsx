@@ -122,6 +122,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const [customProxyUrl, setCustomProxyUrl] = useState(
     settings.proxy_mode.kind === 'custom_proxy' ? settings.proxy_mode.url : 'http://127.0.0.1:7890',
   );
+  const [customProxyDraftSelected, setCustomProxyDraftSelected] = useState(false);
   const [cooldownText, setCooldownText] = useState(String(settings.phone_cooldown_secs));
 
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
@@ -131,6 +132,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const [probing, setProbing] = useState(false);
   const [savingProxy, setSavingProxy] = useState(false);
   const latestSettingsRef = useRef(settings);
+  const probingRef = useRef(false);
   const probeSeqRef = useRef(0);
   const settingsSaveSeqRef = useRef(0);
   const proxySaveSeqRef = useRef(0);
@@ -167,6 +169,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     if (!open) return;
     setActiveTab(initialTab);
   }, [open, initialTab]);
+
+  useEffect(() => {
+    if (open) return;
+    setCustomProxyDraftSelected(false);
+    if (latestSettingsRef.current.proxy_mode.kind === 'custom_proxy') {
+      setCustomProxyUrl(latestSettingsRef.current.proxy_mode.url);
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -373,9 +383,23 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     }
   };
 
-  const handleProbe = async () => {
-    if (probing) return;
+  const showingCustomProxy =
+    settings.proxy_mode.kind === 'custom_proxy' || customProxyDraftSelected;
+  const hasUnappliedCustomProxy =
+    (customProxyDraftSelected && settings.proxy_mode.kind !== 'custom_proxy') ||
+    (settings.proxy_mode.kind === 'custom_proxy' &&
+      customProxyUrl.trim() !== settings.proxy_mode.url.trim());
+  const activeProxyLabel =
+    settings.proxy_mode.kind === 'direct_first_auto'
+      ? '免梯直连优先'
+      : settings.proxy_mode.kind === 'system_proxy'
+        ? '跟随本机系统代理'
+        : `自定义代理 (${settings.proxy_mode.url})`;
+
+  const handleProbe = async (options?: { successFeedback?: string | null }) => {
+    if (probingRef.current) return;
     const seq = ++probeSeqRef.current;
+    probingRef.current = true;
     setProbing(true);
     try {
       const report = await bridge.probeEndpoints();
@@ -384,18 +408,33 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       hasLocalProbeRef.current = true;
       setEndpoints(sorted);
       onEndpointsUpdated?.(sorted);
-      setFeedbackMsg(null);
+      if (options && 'successFeedback' in options) {
+        setFeedbackMsg(options.successFeedback ?? null);
+      } else if (hasUnappliedCustomProxy) {
+        setFeedbackMsg(
+          `自定义代理尚未点击「应用」，本次测速仍沿用当前已生效策略（${activeProxyLabel}）；如需测速新代理地址，请先点击「应用」`,
+        );
+      } else {
+        setFeedbackMsg(null);
+      }
     } catch (err) {
       if (seq !== probeSeqRef.current) return;
-      setFeedbackMsg(`节点测速失败：${formatUserErrorZh(err)}`);
+      const errPrefix = options?.successFeedback
+        ? `${options.successFeedback}，但节点测速失败`
+        : '节点测速失败';
+      setFeedbackMsg(`${errPrefix}：${formatUserErrorZh(err)}`);
     } finally {
       if (seq === probeSeqRef.current) {
+        probingRef.current = false;
         setProbing(false);
       }
     }
   };
 
-  const applySettingsSafely = async (patch: Partial<AppSettings>): Promise<boolean> => {
+  const applySettingsSafely = async (
+    patch: Partial<AppSettings>,
+    successFeedback: string | null = null,
+  ): Promise<boolean> => {
     const seq = ++settingsSaveSeqRef.current;
     const prev = latestSettingsRef.current;
     const next: AppSettings = { ...prev, ...patch };
@@ -403,7 +442,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     try {
       await onSaveSettings(next);
       if (seq === settingsSaveSeqRef.current) {
-        setFeedbackMsg(null);
+        setFeedbackMsg(successFeedback);
       }
       return true;
     } catch (err) {
@@ -415,15 +454,34 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     }
   };
 
-  const applyProxyModeNonBlocking = async (nextProxy: ProxyMode) => {
+  const applyProxyModeNonBlocking = async (
+    nextProxy: ProxyMode,
+    options?: { successFeedback?: string | null; autoProbe?: boolean },
+  ) => {
     // Invalidate any in-flight probe started under the previous proxy mode so stale
     // responses never overwrite newer results or keep the re-probe button locked.
     probeSeqRef.current += 1;
+    probingRef.current = false;
     setProbing(false);
     const saveSeq = ++proxySaveSeqRef.current;
     setSavingProxy(true);
     try {
-      await applySettingsSafely({ proxy_mode: nextProxy });
+      const ok = await applySettingsSafely(
+        { proxy_mode: nextProxy },
+        options?.successFeedback ?? null,
+      );
+      if (!ok || saveSeq !== proxySaveSeqRef.current) return;
+      // Supersede any manual probe started while saveSettings was still in flight.
+      probeSeqRef.current += 1;
+      probingRef.current = false;
+      setProbing(false);
+      if (nextProxy.kind === 'custom_proxy') {
+        lastSyncedCustomProxyUrlRef.current = nextProxy.url;
+        setCustomProxyDraftSelected(false);
+      }
+      if (options?.autoProbe) {
+        void handleProbe({ successFeedback: options.successFeedback ?? null });
+      }
     } finally {
       if (saveSeq === proxySaveSeqRef.current) {
         setSavingProxy(false);
@@ -431,10 +489,27 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     }
   };
 
-  const updateProxyMode = async (kind: 'direct_first_auto' | 'system_proxy' | 'custom_proxy') => {
-    const nextProxy: ProxyMode =
-      kind === 'custom_proxy' ? { kind: 'custom_proxy', url: customProxyUrl } : { kind };
-    await applyProxyModeNonBlocking(nextProxy);
+  const selectNonCustomProxyMode = async (kind: 'direct_first_auto' | 'system_proxy') => {
+    setCustomProxyDraftSelected(false);
+    if (latestSettingsRef.current.proxy_mode.kind === kind) {
+      setFeedbackMsg(null);
+      return;
+    }
+    await applyProxyModeNonBlocking({ kind });
+  };
+
+  const handleApplyCustomProxy = async () => {
+    const trimmed = customProxyUrl.trim();
+    if (!trimmed) {
+      setFeedbackMsg('自定义代理地址不能为空，请填写 http://、https:// 或 socks5:// 开头的代理地址');
+      return;
+    }
+    setCustomProxyUrl(trimmed);
+    const appliedFeedback = `已应用自定义代理：${trimmed}`;
+    await applyProxyModeNonBlocking(
+      { kind: 'custom_proxy', url: trimmed },
+      { successFeedback: appliedFeedback, autoProbe: true },
+    );
   };
 
   const activeVoiceKind: ChannelKind =
@@ -945,8 +1020,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <input
                   type="radio"
                   name="proxy_mode"
-                  checked={settings.proxy_mode.kind === 'direct_first_auto'}
-                  onChange={() => void updateProxyMode('direct_first_auto')}
+                  checked={!customProxyDraftSelected && settings.proxy_mode.kind === 'direct_first_auto'}
+                  onChange={() => void selectNonCustomProxyMode('direct_first_auto')}
                   style={{ accentColor: '#FCD535' }}
                 />
                 <span>免梯子官方多域名并发测速直连优先（阻断自动故障转移）</span>
@@ -955,8 +1030,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <input
                   type="radio"
                   name="proxy_mode"
-                  checked={settings.proxy_mode.kind === 'system_proxy'}
-                  onChange={() => void updateProxyMode('system_proxy')}
+                  checked={!customProxyDraftSelected && settings.proxy_mode.kind === 'system_proxy'}
+                  onChange={() => void selectNonCustomProxyMode('system_proxy')}
                   style={{ accentColor: '#FCD535' }}
                 />
                 <span>跟随本机系统代理</span>
@@ -965,33 +1040,42 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <input
                   type="radio"
                   name="proxy_mode"
-                  checked={settings.proxy_mode.kind === 'custom_proxy'}
-                  onChange={() => void updateProxyMode('custom_proxy')}
+                  checked={showingCustomProxy}
+                  onChange={() => setCustomProxyDraftSelected(true)}
                   style={{ accentColor: '#FCD535' }}
                 />
                 <span>固定自定义代理地址</span>
               </label>
-              {settings.proxy_mode.kind === 'custom_proxy' && (
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <div className="bn-field" style={{ flex: 1, height: 34 }}>
-                    <input
-                      value={customProxyUrl}
-                      onChange={(e) => setCustomProxyUrl(e.target.value)}
-                      placeholder="http://127.0.0.1:7890"
-                    />
+              {showingCustomProxy && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <div className="bn-field" style={{ flex: 1, height: 34 }}>
+                      <input
+                        aria-label="自定义代理地址"
+                        value={customProxyUrl}
+                        onChange={(e) => setCustomProxyUrl(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleApplyCustomProxy();
+                          }
+                        }}
+                        placeholder="http://127.0.0.1:7890"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className={hasUnappliedCustomProxy ? 'bn-btn-yellow' : 'bn-btn-gray'}
+                      onClick={() => void handleApplyCustomProxy()}
+                    >
+                      应用
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className="bn-btn-gray"
-                    onClick={() =>
-                      void applyProxyModeNonBlocking({
-                        kind: 'custom_proxy',
-                        url: customProxyUrl,
-                      })
-                    }
-                  >
-                    应用
-                  </button>
+                  {hasUnappliedCustomProxy && (
+                    <div style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', lineHeight: '16px' }}>
+                      待应用草稿：点击「应用」后保存并自动测速；未应用前测速与请求仍沿用当前有效策略（{activeProxyLabel}）
+                    </div>
+                  )}
                 </div>
               )}
               {savingProxy && (
