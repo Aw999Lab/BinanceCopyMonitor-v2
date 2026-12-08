@@ -3624,4 +3624,25 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText(/当前已是最新版本/)).toBeInTheDocument();
     expect(screen.getByText(/下方“检查更新”/)).toBeInTheDocument();
   }, 15000);
+
+  it('keeps NotificationAndNetDrawer header and tab bar pinned with flex-shrink: 0 inside scrollable body (#160)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
+    const header = screen.getByText('通知电话与免梯网络中枢').parentElement as HTMLElement;
+    const tabBar = drawer.querySelector('.bn-line-tabs') as HTMLElement;
+    const body = drawer.querySelector('.bn-drawer-body') as HTMLElement;
+
+    expect(header.style.flexShrink).toBe('0');
+    expect(tabBar).not.toBeNull();
+    expect(tabBar.style.flexShrink).toBe('0');
+    expect(body).not.toBeNull();
+    expect(body.parentElement).toBe(drawer);
+
+    await user.click(screen.getByRole('button', { name: '免梯网络' }));
+    expect(screen.getByText('币安免梯子智能多域名连接策略')).toBeInTheDocument();
+  }, 15000);
 });

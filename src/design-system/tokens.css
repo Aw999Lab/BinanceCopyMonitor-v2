@@ -235,6 +235,7 @@ select {
   height: 40px;
   padding: 0 16px;
   border-bottom: 1px solid var(--color-LineSubtle);
+  flex-shrink: 0;
 }
 
 .bn-line-tab {
@@ -248,6 +249,8 @@ select {
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .bn-line-tab.active {
@@ -599,6 +602,13 @@ table.bn-tbl td {
   border-left: 1px solid var(--color-Line);
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.bn-drawer-body {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
