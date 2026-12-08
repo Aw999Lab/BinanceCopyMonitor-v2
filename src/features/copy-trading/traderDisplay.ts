@@ -1,27 +1,198 @@
-const TRADER_TAG_LABELS: Record<string, string> = {
-  API_KEY_TRADE: 'API 实盘',
-  API: 'API 实盘',
-  TRADFI: 'TradFi',
-  HIGH_LEVERAGE: '高杠杆',
-  MEDIUM_LEVERAGE: '10x-20x 杠杆',
-  '10X_TO_20X_LEVERAGE': '10x-20x 杠杆',
-  '10X_20X_LEVERAGE': '10x-20x 杠杆',
-  LOW_LEVERAGE: '低杠杆',
-  TOP_PERFORMER: '绩优带单',
-  MONEY_MAKER: '盈利达人',
-  MASTER: '大师带单',
-  EXPERT: '专家带单',
-  NEW_TRADER: '新锐带单',
-  NEW_TALENT: '新锐带单',
-  STEADY: '稳健型',
-  CONSERVATIVE: '稳健型',
-  AGGRESSIVE: '激进型',
-  LOW_RISK: '低风险',
-  MEDIUM_RISK: '中风险',
-  HIGH_RISK: '高风险',
-  LOW_DRAWDOWN: '低回撤',
-  HIGH_WIN_RATE: '高胜率',
-  WHALE: '大额资金',
+export type TraderTagTone = 'neutral' | 'caution' | 'risk';
+
+export interface LocalizedTraderTag {
+  label: string;
+  title: string;
+  tone: TraderTagTone;
+}
+
+interface TagMeta {
+  label: string;
+  title: string;
+  tone: TraderTagTone;
+}
+
+const TRADER_TAG_META: Record<string, TagMeta> = {
+  API_KEY_TRADE: {
+    label: 'API 实盘',
+    title: 'API 实盘：通过 API 接口自动或量化执行策略交易',
+    tone: 'neutral',
+  },
+  API: {
+    label: 'API 实盘',
+    title: 'API 实盘：通过 API 接口自动或量化执行策略交易',
+    tone: 'neutral',
+  },
+  TRADFI: {
+    label: '传统金融合约',
+    title: '传统金融合约：交易覆盖黄金、外汇、股指等传统金融资产永续合约',
+    tone: 'neutral',
+  },
+  HIGH_LEVERAGE: {
+    label: '高杠杆风险',
+    title: '高杠杆风险：近期开仓杠杆偏高，净值波动与强平风险较高',
+    tone: 'risk',
+  },
+  高杠杆: {
+    label: '高杠杆风险',
+    title: '高杠杆风险：近期开仓杠杆偏高，净值波动与强平风险较高',
+    tone: 'risk',
+  },
+  高杠杆风险: {
+    label: '高杠杆风险',
+    title: '高杠杆风险：近期开仓杠杆偏高，净值波动与强平风险较高',
+    tone: 'risk',
+  },
+  MEDIUM_LEVERAGE: {
+    label: '10x-20x 杠杆',
+    title: '中高杠杆：常用 10 倍至 20 倍杠杆进行合约交易',
+    tone: 'caution',
+  },
+  '10X_TO_20X_LEVERAGE': {
+    label: '10x-20x 杠杆',
+    title: '中高杠杆：常用 10 倍至 20 倍杠杆进行合约交易',
+    tone: 'caution',
+  },
+  '10X_20X_LEVERAGE': {
+    label: '10x-20x 杠杆',
+    title: '中高杠杆：常用 10 倍至 20 倍杠杆进行合约交易',
+    tone: 'caution',
+  },
+  '10_20X_LEVERAGE': {
+    label: '10x-20x 杠杆',
+    title: '中高杠杆：常用 10 倍至 20 倍杠杆进行合约交易',
+    tone: 'caution',
+  },
+  '10_倍至_20_倍杠杆': {
+    label: '10x-20x 杠杆',
+    title: '中高杠杆：常用 10 倍至 20 倍杠杆进行合约交易',
+    tone: 'caution',
+  },
+  '10倍至20倍杠杆': {
+    label: '10x-20x 杠杆',
+    title: '中高杠杆：常用 10 倍至 20 倍杠杆进行合约交易',
+    tone: 'caution',
+  },
+  LOW_LEVERAGE: {
+    label: '低杠杆',
+    title: '低杠杆：常用较低杠杆倍数，仓位风险相对可控',
+    tone: 'neutral',
+  },
+  低杠杆: {
+    label: '低杠杆',
+    title: '低杠杆：常用较低杠杆倍数，仓位风险相对可控',
+    tone: 'neutral',
+  },
+  MOST_RESILIENT: {
+    label: '高韧性/抗回撤',
+    title: '高韧性/抗回撤：在剧烈行情下回撤控制与修复能力较强',
+    tone: 'neutral',
+  },
+  极具韧性: {
+    label: '高韧性/抗回撤',
+    title: '高韧性/抗回撤：在剧烈行情下回撤控制与修复能力较强',
+    tone: 'neutral',
+  },
+  WHALE_MANAGER: {
+    label: '大额资金带单',
+    title: '大额资金带单：管理或自有带单资金规模较大的头部交易员',
+    tone: 'neutral',
+  },
+  WHALE: {
+    label: '大额资金带单',
+    title: '大额资金带单：管理或自有带单资金规模较大的头部交易员',
+    tone: 'neutral',
+  },
+  高净值人士: {
+    label: '大额资金带单',
+    title: '大额资金带单：管理或自有带单资金规模较大的头部交易员',
+    tone: 'neutral',
+  },
+  TOP_PERFORMER: {
+    label: '绩优带单',
+    title: '绩优带单：近阶段综合收益表现位居榜单前列',
+    tone: 'neutral',
+  },
+  MONEY_MAKER: {
+    label: '盈利达人',
+    title: '盈利达人：累计带单盈利能力突出的交易员',
+    tone: 'neutral',
+  },
+  MASTER: {
+    label: '大师带单',
+    title: '大师带单：历史带单经验丰富的交易员',
+    tone: 'neutral',
+  },
+  EXPERT: {
+    label: '专家带单',
+    title: '专家带单：具备较高策略成熟度的交易员',
+    tone: 'neutral',
+  },
+  NEW_TRADER: {
+    label: '新锐带单',
+    title: '新锐带单：近期表现突出的新晋带单员',
+    tone: 'neutral',
+  },
+  NEW_TALENT: {
+    label: '新锐带单',
+    title: '新锐带单：近期表现突出的新晋带单员',
+    tone: 'neutral',
+  },
+  STEADY: {
+    label: '稳健型',
+    title: '稳健型：收益曲线相对平稳、风险控制偏保守',
+    tone: 'neutral',
+  },
+  STEADY_EDDY: {
+    label: '稳健型',
+    title: '稳健型：收益曲线相对平稳、风险控制偏保守',
+    tone: 'neutral',
+  },
+  CONSERVATIVE: {
+    label: '稳健型',
+    title: '稳健型：收益曲线相对平稳、风险控制偏保守',
+    tone: 'neutral',
+  },
+  AGGRESSIVE: {
+    label: '激进型',
+    title: '激进型：收益弹性较高但波动与回撤也更大',
+    tone: 'caution',
+  },
+  LOW_RISK: {
+    label: '低风险',
+    title: '低风险：历史回撤与杠杆水平整体偏低',
+    tone: 'neutral',
+  },
+  MEDIUM_RISK: {
+    label: '中风险',
+    title: '中风险：具备一定杠杆与净值波动特征',
+    tone: 'caution',
+  },
+  HIGH_RISK: {
+    label: '高风险',
+    title: '高风险：策略波动或杠杆较高，需注意仓位配比',
+    tone: 'risk',
+  },
+  LOW_DRAWDOWN: {
+    label: '低回撤',
+    title: '低回撤：历史最大回撤控制表现较好',
+    tone: 'neutral',
+  },
+  HIGH_WIN_RATE: {
+    label: '高胜率',
+    title: '高胜率：历史平仓胜率处于较高水平',
+    tone: 'neutral',
+  },
+  HIGH_FREQUENCY: {
+    label: '高频交易',
+    title: '高频交易：交易频次较高，偏向短线或高频策略',
+    tone: 'neutral',
+  },
+  SMART_MONEY: {
+    label: '聪明钱',
+    title: '聪明钱：具备较高胜率或资金择时优势的交易员',
+    tone: 'neutral',
+  },
 };
 
 const POSITION_STATUS_LABELS: Record<string, string> = {
@@ -32,25 +203,46 @@ const POSITION_STATUS_LABELS: Record<string, string> = {
   ACTIVE: '进行中',
 };
 
+function normalizeTagKey(rawTag: string): string {
+  return rawTag.trim().replace(/[\s_-]+/g, '_').toUpperCase();
+}
+
+/** Maps upstream Binance copy-trading tag keys/enums to natural Simplified Chinese metadata. */
+export function formatTraderTagMeta(rawTag: string): LocalizedTraderTag | null {
+  const trimmed = rawTag.trim();
+  if (!trimmed) return null;
+  const meta = TRADER_TAG_META[normalizeTagKey(trimmed)];
+  if (meta) return meta;
+  return { label: trimmed, title: trimmed, tone: 'neutral' };
+}
+
 /** Maps upstream Binance copy-trading tag keys/enums to natural Simplified Chinese labels. */
 export function formatTraderTag(rawTag: string): string {
-  const trimmed = rawTag.trim();
-  if (!trimmed) return '';
-  const key = trimmed.replace(/[\s_-]+/g, '_').toUpperCase();
-  return TRADER_TAG_LABELS[key] ?? trimmed;
+  return formatTraderTagMeta(rawTag)?.label ?? '';
 }
 
 /** Formats and deduplicates a trader's tag list while preserving order. */
 export function formatTraderTags(tags: readonly string[]): string[] {
+  return formatTraderTagEntries(tags).map((t) => t.label);
+}
+
+/** Formats and deduplicates a trader's tag entries with hover tooltips and risk tones. */
+export function formatTraderTagEntries(tags: readonly string[]): LocalizedTraderTag[] {
   const seen = new Set<string>();
-  const result: string[] = [];
+  const result: LocalizedTraderTag[] = [];
   for (const raw of tags) {
-    const label = formatTraderTag(raw);
-    if (!label || seen.has(label)) continue;
-    seen.add(label);
-    result.push(label);
+    const meta = formatTraderTagMeta(raw);
+    if (!meta || seen.has(meta.label)) continue;
+    seen.add(meta.label);
+    result.push(meta);
   }
   return result;
+}
+
+export function traderTagColor(tone: TraderTagTone): string | undefined {
+  if (tone === 'risk') return 'var(--color-Sell)';
+  if (tone === 'caution') return 'var(--color-PrimaryYellow)';
+  return undefined;
 }
 
 /** Localizes upstream position history side labels (`Long`/`Short`). */

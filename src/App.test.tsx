@@ -2497,12 +2497,13 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(await screen.findByRole('button', { name: '跟单交易' }));
     expect(await screen.findByText('熬鹰资本')).toBeInTheDocument();
 
-    // 1) Localized tags in lobby: API_KEY_TRADE -> API 实盘, Tradfi -> TradFi, 10x-20x leverage -> 10x-20x 杠杆
+    // 1) Localized tags in lobby: API_KEY_TRADE -> API 实盘, Tradfi -> 传统金融合约, 10x-20x leverage -> 10x-20x 杠杆
     expect(screen.queryByText('API_KEY_TRADE')).not.toBeInTheDocument();
     expect(screen.queryByText('Tradfi')).not.toBeInTheDocument();
+    expect(screen.queryByText('TradFi')).not.toBeInTheDocument();
     expect(screen.getByText('API 实盘')).toBeInTheDocument();
     expect(screen.getByText('10x-20x 杠杆')).toBeInTheDocument();
-    expect(screen.getAllByText('TradFi').length).toBe(3);
+    expect(screen.getAllByText('传统金融合约').length).toBe(3);
 
     // 2) Generic Binance default placeholder URL renders initial fallback directly without hanging <img>
     expect(screen.queryByAltText('云沚')).not.toBeInTheDocument();
