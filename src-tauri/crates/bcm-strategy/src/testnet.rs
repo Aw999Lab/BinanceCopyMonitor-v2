@@ -1,8 +1,10 @@
 use bcm_binance::personal_api::sign_hmac_sha256_hex;
-use bcm_core::PositionSideLabel;
+use bcm_core::{default_symbol_trade_spec, quantize_to_step, PositionSideLabel, SymbolTradeSpec};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ts_rs::TS;
 
@@ -33,6 +35,51 @@ pub struct TestnetOrderReceipt {
     pub avg_price: f64,
 }
 
+/// Structured failure variants for Testnet order/stop workflows so callers know whether
+/// Testnet remains flat, holds its prior protected position, or has an unprotected exposure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestnetOrderError {
+    InvalidInput(String),
+    EntryRejected(String),
+    StopRejectedCompensated {
+        entry_order_id: i64,
+        stop_error: String,
+        close_order_id: Option<i64>,
+    },
+    StopRejectedCompensationFailed {
+        entry_order_id: i64,
+        stop_error: String,
+        close_error: String,
+    },
+}
+
+impl fmt::Display for TestnetOrderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "{msg}"),
+            Self::EntryRejected(err) => write!(f, "Testnet 市价开仓失败: {err}"),
+            Self::StopRejectedCompensated {
+                entry_order_id,
+                stop_error,
+                close_order_id,
+            } => write!(
+                f,
+                "Testnet 保护止损单(STOP_MARKET)失败 ({stop_error})，已立即对该标的补偿平仓 (entryId={entry_order_id}, closeId={close_order_id:?})"
+            ),
+            Self::StopRejectedCompensationFailed {
+                entry_order_id,
+                stop_error,
+                close_error,
+            } => write!(
+                f,
+                "Testnet 保护止损单(STOP_MARKET)失败 ({stop_error}) 且补偿平仓失败 ({close_error})，请立即人工检查裸奔持仓 (entryId={entry_order_id})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TestnetOrderError {}
+
 /// Signed Testnet market order + STOP_MARKET protective order payload.
 pub struct TestnetOrderRequest<'a> {
     pub symbol: &'a str,
@@ -40,6 +87,18 @@ pub struct TestnetOrderRequest<'a> {
     pub qty: f64,
     pub stop_price: f64,
     pub client_order_id: &'a str,
+    pub spec: Option<&'a SymbolTradeSpec>,
+}
+
+struct PreparedOrderParams<'a> {
+    sym_upper: String,
+    spec: SymbolTradeSpec,
+    qty_str: String,
+    quantized_qty: f64,
+    stop_price_str: String,
+    order_side: &'static str,
+    stop_side: &'static str,
+    authoritative_spec: Option<&'a SymbolTradeSpec>,
 }
 
 /// Strictly isolated executor targeting ONLY `testnet.binancefuture.com` (or localhost test mocks).
@@ -199,12 +258,47 @@ impl TestnetExecutor {
         Ok(out)
     }
 
-    pub async fn place_market_order_with_stop(
-        &self,
-        api_key: &str,
-        api_secret: &str,
-        req: &TestnetOrderRequest<'_>,
-    ) -> Result<TestnetOrderReceipt, String> {
+    fn prepare_order_params<'a>(
+        req: &'a TestnetOrderRequest<'a>,
+    ) -> Result<PreparedOrderParams<'a>, TestnetOrderError> {
+        let sym_upper = req.symbol.trim().to_ascii_uppercase();
+        if sym_upper.is_empty() {
+            return Err(TestnetOrderError::InvalidInput("交易对不能为空".into()));
+        }
+        if !req.qty.is_finite()
+            || req.qty <= 0.0
+            || !req.stop_price.is_finite()
+            || req.stop_price <= 0.0
+        {
+            return Err(TestnetOrderError::InvalidInput(
+                "Testnet 下单数量与止损价必须为正数".into(),
+            ));
+        }
+
+        let spec = req
+            .spec
+            .cloned()
+            .unwrap_or_else(|| default_symbol_trade_spec(&sym_upper));
+
+        let qty_prec = effective_precision(spec.step_size, spec.quantity_precision);
+        let quantized_qty = quantize_to_step(req.qty, spec.step_size, qty_prec);
+        if !quantized_qty.is_finite() || quantized_qty <= 0.0 || quantized_qty < spec.min_qty {
+            return Err(TestnetOrderError::InvalidInput(format!(
+                "{sym_upper} 规整后下单量 ({quantized_qty}) 低于最小限制 ({})",
+                spec.min_qty
+            )));
+        }
+        let qty_str = format_with_precision(quantized_qty, qty_prec);
+
+        let quantized_stop = quantize_stop_price(req.stop_price, req.side, &spec);
+        if !quantized_stop.is_finite() || quantized_stop <= 0.0 {
+            return Err(TestnetOrderError::InvalidInput(format!(
+                "{sym_upper} 规整后止损价无效 ({quantized_stop})"
+            )));
+        }
+        let price_prec = effective_precision(spec.tick_size, spec.price_precision);
+        let stop_price_str = format_with_precision(quantized_stop, price_prec);
+
         let order_side = match req.side {
             PositionSideLabel::Long => "BUY",
             PositionSideLabel::Short => "SELL",
@@ -213,89 +307,377 @@ impl TestnetExecutor {
             PositionSideLabel::Long => "SELL",
             PositionSideLabel::Short => "BUY",
         };
-        let sym_upper = req.symbol.to_ascii_uppercase();
+
+        Ok(PreparedOrderParams {
+            sym_upper,
+            spec,
+            qty_str,
+            quantized_qty,
+            stop_price_str,
+            order_side,
+            stop_side,
+            authoritative_spec: req.spec,
+        })
+    }
+
+    async fn submit_market_entry(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        prep: &PreparedOrderParams<'_>,
+        client_order_id: &str,
+    ) -> Result<(i64, f64, f64), TestnetOrderError> {
         let entry = self
             .signed_request(
                 reqwest::Method::POST,
                 "/fapi/v1/order",
                 &[
-                    ("symbol", sym_upper.clone()),
-                    ("side", order_side.into()),
+                    ("symbol", prep.sym_upper.clone()),
+                    ("side", prep.order_side.into()),
                     ("type", "MARKET".into()),
-                    ("quantity", format!("{:.6}", req.qty)),
-                    ("newClientOrderId", req.client_order_id.into()),
+                    ("quantity", prep.qty_str.clone()),
+                    ("newOrderRespType", "RESULT".into()),
+                    ("newClientOrderId", client_order_id.into()),
                 ],
                 api_key,
                 api_secret,
             )
-            .await?;
+            .await
+            .map_err(TestnetOrderError::EntryRejected)?;
+
+        let status_str = entry
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(status_str.as_str(), "EXPIRED" | "CANCELED" | "REJECTED") {
+            return Err(TestnetOrderError::EntryRejected(format!(
+                "{} 市价开仓未成交 (status={status_str})",
+                prep.sym_upper
+            )));
+        }
 
         let entry_order_id = entry.get("orderId").and_then(|v| v.as_i64()).unwrap_or(0);
-        let executed_qty = entry.get("executedQty").and_then(parse_num).unwrap_or(req.qty);
+        // Only treat missing/zero executedQty as rejected when status explicitly indicates unfilled;
+        // otherwise fall back to requested quantized_qty so ACK-like responses never trigger phantom rollback.
+        let executed_qty = entry
+            .get("executedQty")
+            .and_then(parse_num)
+            .filter(|&q| q.is_finite() && q > 0.0)
+            .unwrap_or(prep.quantized_qty);
         let avg_price = entry.get("avgPrice").and_then(parse_num).unwrap_or(0.0);
+        Ok((entry_order_id, executed_qty, avg_price))
+    }
 
+    async fn submit_protective_stop(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        prep: &PreparedOrderParams<'_>,
+    ) -> Result<i64, String> {
         let stop_resp = self
             .signed_request(
                 reqwest::Method::POST,
                 "/fapi/v1/order",
                 &[
-                    ("symbol", sym_upper.clone()),
-                    ("side", stop_side.into()),
+                    ("symbol", prep.sym_upper.clone()),
+                    ("side", prep.stop_side.into()),
                     ("type", "STOP_MARKET".into()),
-                    ("stopPrice", format!("{:.4}", req.stop_price)),
+                    ("stopPrice", prep.stop_price_str.clone()),
                     ("closePosition", "true".into()),
                     ("workingType", "MARK_PRICE".into()),
                 ],
                 api_key,
                 api_secret,
             )
-            .await;
+            .await?;
 
-        let stop_order_id = stop_resp
-            .ok()
-            .and_then(|v| v.get("orderId").and_then(|o| o.as_i64()));
+        stop_resp
+            .get("orderId")
+            .and_then(|o| o.as_i64())
+            .filter(|&id| id > 0)
+            .ok_or_else(|| format!("STOP_MARKET 响应缺少有效 orderId: {stop_resp}"))
+    }
+
+    async fn compensate_single_symbol_close(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        prep: &PreparedOrderParams<'_>,
+        entry_order_id: i64,
+        close_qty: f64,
+        stop_error: String,
+    ) -> TestnetOrderError {
+        let close_qty_str = format_close_qty(close_qty, prep.authoritative_spec);
+        match self
+            .signed_request(
+                reqwest::Method::POST,
+                "/fapi/v1/order",
+                &[
+                    ("symbol", prep.sym_upper.clone()),
+                    ("side", prep.stop_side.into()),
+                    ("type", "MARKET".into()),
+                    ("quantity", close_qty_str),
+                    ("reduceOnly", "true".into()),
+                ],
+                api_key,
+                api_secret,
+            )
+            .await
+        {
+            Ok(close_val) => {
+                let close_order_id = close_val
+                    .get("orderId")
+                    .and_then(|o| o.as_i64())
+                    .filter(|&id| id > 0);
+                TestnetOrderError::StopRejectedCompensated {
+                    entry_order_id,
+                    stop_error,
+                    close_order_id,
+                }
+            }
+            Err(close_error) => TestnetOrderError::StopRejectedCompensationFailed {
+                entry_order_id,
+                stop_error,
+                close_error,
+            },
+        }
+    }
+
+    pub async fn place_market_order_with_stop(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        req: &TestnetOrderRequest<'_>,
+    ) -> Result<TestnetOrderReceipt, TestnetOrderError> {
+        let prep = Self::prepare_order_params(req)?;
+        let (entry_order_id, executed_qty, avg_price) = self
+            .submit_market_entry(api_key, api_secret, &prep, req.client_order_id)
+            .await?;
+
+        let stop_order_id = match self.submit_protective_stop(api_key, api_secret, &prep).await {
+            Ok(id) => id,
+            Err(stop_error) => {
+                return Err(self
+                    .compensate_single_symbol_close(
+                        api_key,
+                        api_secret,
+                        &prep,
+                        entry_order_id,
+                        executed_qty,
+                        stop_error,
+                    )
+                    .await);
+            }
+        };
 
         Ok(TestnetOrderReceipt {
-            symbol: sym_upper,
+            symbol: prep.sym_upper,
             client_order_id: req.client_order_id.to_string(),
             entry_order_id,
-            stop_order_id,
+            stop_order_id: Some(stop_order_id),
             executed_qty,
             avg_price,
         })
     }
 
+    /// Executes a pyramid add-on (`req.qty` = delta quantity) and ratchets the symbol's `STOP_MARKET`
+    /// to `req.stop_price`. If stop replacement fails, flattens the symbol's full Testnet exposure.
+    pub async fn place_pyramid_add_with_stop(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        req: &TestnetOrderRequest<'_>,
+        prior_qty: f64,
+    ) -> Result<TestnetOrderReceipt, TestnetOrderError> {
+        let prep = Self::prepare_order_params(req)?;
+        let (entry_order_id, executed_add_qty, avg_price) = self
+            .submit_market_entry(api_key, api_secret, &prep, req.client_order_id)
+            .await?;
+
+        // Cancel existing stop order(s) for this symbol ONLY before placing tightened stop
+        let cancel_res = self
+            .signed_request(
+                reqwest::Method::DELETE,
+                "/fapi/v1/allOpenOrders",
+                &[("symbol", prep.sym_upper.clone())],
+                api_key,
+                api_secret,
+            )
+            .await;
+
+        let stop_res = match cancel_res {
+            Ok(_) => self.submit_protective_stop(api_key, api_secret, &prep).await,
+            Err(cancel_err) => Err(format!("撤销旧止损挂单失败: {cancel_err}")),
+        };
+
+        let stop_order_id = match stop_res {
+            Ok(id) => id,
+            Err(stop_error) => {
+                let mut specs = HashMap::new();
+                if let Some(s) = prep.authoritative_spec {
+                    specs.insert(prep.sym_upper.clone(), s.clone());
+                } else {
+                    specs.insert(prep.sym_upper.clone(), prep.spec.clone());
+                }
+                match self
+                    .close_symbols(
+                        api_key,
+                        api_secret,
+                        std::slice::from_ref(&prep.sym_upper),
+                        &specs,
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        return Err(TestnetOrderError::StopRejectedCompensated {
+                            entry_order_id,
+                            stop_error,
+                            close_order_id: None,
+                        });
+                    }
+                    Err(close_err) => {
+                        // Also try direct reduceOnly close of prior + added qty if positionRisk query failed
+                        let total_qty = (prior_qty.max(0.0) + executed_add_qty).max(executed_add_qty);
+                        return Err(match self
+                            .compensate_single_symbol_close(
+                                api_key,
+                                api_secret,
+                                &prep,
+                                entry_order_id,
+                                total_qty,
+                                format!("{stop_error}; close_symbols: {close_err}"),
+                            )
+                            .await
+                        {
+                            TestnetOrderError::StopRejectedCompensated {
+                                entry_order_id,
+                                stop_error,
+                                close_order_id,
+                            } => TestnetOrderError::StopRejectedCompensated {
+                                entry_order_id,
+                                stop_error,
+                                close_order_id,
+                            },
+                            other => other,
+                        });
+                    }
+                }
+            }
+        };
+
+        Ok(TestnetOrderReceipt {
+            symbol: prep.sym_upper,
+            client_order_id: req.client_order_id.to_string(),
+            entry_order_id,
+            stop_order_id: Some(stop_order_id),
+            executed_qty: executed_add_qty,
+            avg_price,
+        })
+    }
+
+    /// Cancels open orders and closes active Testnet positions strictly for `symbols`.
+    /// Never touches positions or open orders belonging to other symbols.
+    pub async fn close_symbols(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        symbols: &[String],
+        specs: &HashMap<String, SymbolTradeSpec>,
+    ) -> Result<Vec<String>, String> {
+        if symbols.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.close_positions_internal(api_key, api_secret, Some(symbols), &[], specs, "平仓")
+            .await
+    }
+
+    /// Emergency Kill Switch: cancels open orders and market-closes ALL active Testnet positions.
     pub async fn emergency_close_all(
         &self,
         api_key: &str,
         api_secret: &str,
         symbols: &[String],
+        specs: &HashMap<String, SymbolTradeSpec>,
+    ) -> Result<Vec<String>, String> {
+        self.close_positions_internal(api_key, api_secret, None, symbols, specs, "强平")
+            .await
+    }
+
+    async fn close_positions_internal(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        target_symbols: Option<&[String]>,
+        extra_cancel_symbols: &[String],
+        specs: &HashMap<String, SymbolTradeSpec>,
+        action_verb: &str,
     ) -> Result<Vec<String>, String> {
         let positions = self.fetch_open_positions(api_key, api_secret).await?;
-        let mut actions = Vec::new();
-        let mut cancel_set: Vec<String> = symbols.iter().map(|s| s.to_ascii_uppercase()).collect();
-        for p in &positions {
-            if !cancel_set.contains(&p.symbol) {
-                cancel_set.push(p.symbol.clone());
+
+        let target_set: Option<HashSet<String>> = target_symbols.map(|syms| {
+            syms.iter()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+        if let Some(ref set) = target_set {
+            if set.is_empty() {
+                return Ok(Vec::new());
             }
         }
+
+        let positions_to_close: Vec<TestnetPosition> = match target_set {
+            Some(ref set) => positions
+                .into_iter()
+                .filter(|p| set.contains(&p.symbol))
+                .collect(),
+            None => positions,
+        };
+
+        let mut seen_cancel = HashSet::new();
+        let mut cancel_set = Vec::new();
+        let cancel_source: Vec<String> = match target_symbols {
+            Some(syms) => syms.to_vec(),
+            None => extra_cancel_symbols
+                .iter()
+                .cloned()
+                .chain(positions_to_close.iter().map(|p| p.symbol.clone()))
+                .collect(),
+        };
+        for raw in cancel_source {
+            let sym = raw.trim().to_ascii_uppercase();
+            if !sym.is_empty() && seen_cancel.insert(sym.clone()) {
+                cancel_set.push(sym);
+            }
+        }
+
+        let mut actions = Vec::new();
+        let mut errors = Vec::new();
+
         for sym in cancel_set {
-            let _ = self
+            if let Err(err) = self
                 .signed_request(
                     reqwest::Method::DELETE,
                     "/fapi/v1/allOpenOrders",
-                    &[("symbol", sym)],
+                    &[("symbol", sym.clone())],
                     api_key,
                     api_secret,
                 )
-                .await;
+                .await
+            {
+                errors.push(format!("撤销 {sym} 挂单失败: {err}"));
+            }
         }
-        for pos in positions {
+
+        for pos in positions_to_close {
             let close_side = match pos.side {
                 PositionSideLabel::Long => "SELL",
                 PositionSideLabel::Short => "BUY",
             };
-            let _ = self
+            let qty_str = format_close_qty(pos.qty, specs.get(&pos.symbol));
+
+            match self
                 .signed_request(
                     reqwest::Method::POST,
                     "/fapi/v1/order",
@@ -303,17 +685,97 @@ impl TestnetExecutor {
                         ("symbol", pos.symbol.clone()),
                         ("side", close_side.into()),
                         ("type", "MARKET".into()),
-                        ("quantity", format!("{:.6}", pos.qty)),
+                        ("quantity", qty_str.clone()),
                         ("reduceOnly", "true".into()),
                     ],
                     api_key,
                     api_secret,
                 )
-                .await?;
-            actions.push(format!("Testnet 已市价强平 {} qty={}", pos.symbol, pos.qty));
+                .await
+            {
+                Ok(_) => actions.push(format!(
+                    "Testnet 已市价{action_verb} {} qty={qty_str}",
+                    pos.symbol
+                )),
+                Err(err) => errors.push(format!(
+                    "{action_verb} {} (qty={qty_str}) 失败: {err}",
+                    pos.symbol
+                )),
+            }
         }
-        Ok(actions)
+
+        if errors.is_empty() {
+            Ok(actions)
+        } else {
+            let done_summary = if actions.is_empty() {
+                "无".to_string()
+            } else {
+                actions.join("; ")
+            };
+            Err(format!("{} (已执行: {done_summary})", errors.join("; ")))
+        }
     }
+}
+
+fn decimals_from_step(step: f64) -> u32 {
+    if !step.is_finite() || step <= 0.0 {
+        return 0;
+    }
+    let s = format!("{step:.8}");
+    let Some((_, frac)) = s.split_once('.') else {
+        return 0;
+    };
+    frac.trim_end_matches('0').len() as u32
+}
+
+fn effective_precision(step: f64, declared_precision: u32) -> u32 {
+    declared_precision.max(decimals_from_step(step)).min(8)
+}
+
+fn format_with_precision(val: f64, precision: u32) -> String {
+    format!("{val:.prec$}", prec = precision.min(8) as usize)
+}
+
+fn format_raw_trimmed(val: f64) -> String {
+    let s = format!("{val:.8}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn format_close_qty(raw_qty: f64, known_spec: Option<&SymbolTradeSpec>) -> String {
+    match known_spec {
+        Some(spec) => {
+            let prec = effective_precision(spec.step_size, spec.quantity_precision);
+            let q = quantize_to_step(raw_qty, spec.step_size, prec);
+            if q > 0.0 {
+                format_with_precision(q, prec)
+            } else {
+                format_raw_trimmed(raw_qty)
+            }
+        }
+        // Without an authoritative SymbolTradeSpec, never floor against a coarser fallback step_size
+        // (e.g. 1.25 would become 1.2 and leave dust open). Position amounts from Testnet already match exchange precision.
+        None => format_raw_trimmed(raw_qty),
+    }
+}
+
+fn quantize_stop_price(stop_price: f64, side: PositionSideLabel, spec: &SymbolTradeSpec) -> f64 {
+    if !stop_price.is_finite() || stop_price <= 0.0 {
+        return 0.0;
+    }
+    let prec = effective_precision(spec.tick_size, spec.price_precision);
+    let factor = 10_f64.powi(prec as i32);
+    if !spec.tick_size.is_finite() || spec.tick_size <= 0.0 {
+        return match side {
+            PositionSideLabel::Long => (stop_price * factor).floor() / factor,
+            PositionSideLabel::Short => (stop_price * factor).ceil() / factor,
+        };
+    }
+    let steps = match side {
+        PositionSideLabel::Long => ((stop_price / spec.tick_size) + 1e-12).floor(),
+        PositionSideLabel::Short => ((stop_price / spec.tick_size) - 1e-12).ceil(),
+    };
+    let quantized = steps * spec.tick_size;
+    (quantized * factor).round() / factor
 }
 
 fn parse_num(v: &Value) -> Option<f64> {
@@ -364,7 +826,7 @@ mod tests {
                     } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
                         r#"{"code":200,"msg":"success"}"#.to_string()
                     } else {
-                        r#"{"orderId":1001,"executedQty":"0.05","avgPrice":"47000"}"#.to_string()
+                        r#"{"orderId":1001,"status":"FILLED","executedQty":"0.05","avgPrice":"47000"}"#.to_string()
                     };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -389,6 +851,7 @@ mod tests {
                     qty: 0.05,
                     stop_price: 46_000.0,
                     client_order_id: "bcm_auto_1",
+                    spec: None,
                 },
             )
             .await
@@ -397,15 +860,390 @@ mod tests {
         assert_eq!(receipt.stop_order_id, Some(1001));
 
         let closed = exec
-            .emergency_close_all("tn_key", "tn_sec", &["BTCUSDT".into()])
+            .emergency_close_all("tn_key", "tn_sec", &["BTCUSDT".into()], &HashMap::new())
             .await
             .expect("emergency close");
         assert_eq!(closed.len(), 1);
 
         let recorded = requests.lock().unwrap();
-        assert!(recorded.iter().any(|l| l.contains("type=STOP_MARKET") && l.contains("closePosition=true")));
+        assert!(recorded.iter().any(|l| {
+            l.contains("quantity=0.050")
+                && l.contains("type=MARKET")
+                && l.contains("newOrderRespType=RESULT")
+        }));
+        assert!(recorded.iter().any(|l| {
+            l.contains("type=STOP_MARKET")
+                && l.contains("closePosition=true")
+                && l.contains("stopPrice=46000.0")
+        }));
         assert!(recorded.iter().any(|l| l.contains("signature=")));
         assert!(recorded.iter().any(|l| l.contains("DELETE /fapi/v1/allOpenOrders")));
         assert!(recorded.iter().any(|l| l.contains("reduceOnly=true")));
+    }
+
+    #[tokio::test]
+    async fn test_place_market_order_quantizes_by_symbol_trade_spec_and_rejects_below_min_qty() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line);
+                    let body = r#"{"orderId":1501,"status":"FILLED","executedQty":"12","avgPrice":"0.25"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let doge_spec = SymbolTradeSpec {
+            symbol: "DOGEUSDT".into(),
+            base_asset: "DOGE".into(),
+            quote_asset: "USDT".into(),
+            tick_size: 0.0001,
+            step_size: 1.0,
+            min_qty: 5.0,
+            min_notional: 5.0,
+            price_precision: 4,
+            quantity_precision: 0,
+        };
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("mock exec");
+
+        // Rejects below min_qty BEFORE hitting network
+        let err = exec
+            .place_market_order_with_stop(
+                "tn_key",
+                "tn_sec",
+                &TestnetOrderRequest {
+                    symbol: "DOGEUSDT",
+                    side: PositionSideLabel::Short,
+                    qty: 4.9,
+                    stop_price: 0.27123,
+                    client_order_id: "bcm_min_reject",
+                    spec: Some(&doge_spec),
+                },
+            )
+            .await
+            .expect_err("must reject below min_qty");
+        assert!(matches!(err, TestnetOrderError::InvalidInput(_)));
+        assert!(requests.lock().unwrap().is_empty());
+
+        // Short stop_price rounds UP to tick_size, qty floors to integer step_size
+        let receipt = exec
+            .place_market_order_with_stop(
+                "tn_key",
+                "tn_sec",
+                &TestnetOrderRequest {
+                    symbol: "DOGEUSDT",
+                    side: PositionSideLabel::Short,
+                    qty: 12.78,
+                    stop_price: 0.27123,
+                    client_order_id: "bcm_doge_1",
+                    spec: Some(&doge_spec),
+                },
+            )
+            .await
+            .expect("quantized order");
+        assert_eq!(receipt.stop_order_id, Some(1501));
+
+        let recorded = requests.lock().unwrap();
+        assert!(recorded.iter().any(|l| l.contains("quantity=12&")));
+        assert!(recorded.iter().any(|l| l.contains("stopPrice=0.2713&")));
+    }
+
+    #[tokio::test]
+    async fn test_stop_market_failure_must_compensate_and_return_err() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let (status, body) = if line.contains("type=STOP_MARKET") {
+                        ("400 Bad Request", r#"{"code":-1111,"msg":"Precision is over the maximum defined for this asset."}"#.to_string())
+                    } else if line.contains("reduceOnly=true") {
+                        ("200 OK", r#"{"orderId":2002,"executedQty":"10","avgPrice":"0.25"}"#.to_string())
+                    } else {
+                        ("200 OK", r#"{"orderId":2001,"status":"FILLED","executedQty":"10","avgPrice":"0.25"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("mock exec");
+        let res = exec
+            .place_market_order_with_stop(
+                "tn_key",
+                "tn_sec",
+                &TestnetOrderRequest {
+                    symbol: "DOGEUSDT",
+                    side: PositionSideLabel::Long,
+                    qty: 10.0,
+                    stop_price: 0.23,
+                    client_order_id: "bcm_red_1",
+                    spec: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                res,
+                Err(TestnetOrderError::StopRejectedCompensated {
+                    entry_order_id: 2001,
+                    close_order_id: Some(2002),
+                    ..
+                })
+            ),
+            "STOP_MARKET failure must compensate and return StopRejectedCompensated: {res:?}"
+        );
+        let recorded = requests.lock().unwrap();
+        assert!(
+            recorded.iter().any(|l| l.contains("symbol=DOGEUSDT") && l.contains("side=SELL") && l.contains("reduceOnly=true") && l.contains("quantity=10&")),
+            "must send compensating reduceOnly close for DOGEUSDT with quantized qty: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stop_market_and_compensation_close_both_fail_returns_critical_err() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+
+                    let (status, body) = if line.contains("type=STOP_MARKET") {
+                        ("400 Bad Request", r#"{"code":-2021,"msg":"Order would immediately trigger."}"#.to_string())
+                    } else if line.contains("reduceOnly=true") {
+                        ("503 Service Unavailable", r#"{"code":-1001,"msg":"close failed"}"#.to_string())
+                    } else {
+                        ("200 OK", r#"{"orderId":2101,"status":"FILLED","executedQty":"0.05","avgPrice":"47000"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("mock exec");
+        let res = exec
+            .place_market_order_with_stop(
+                "tn_key",
+                "tn_sec",
+                &TestnetOrderRequest {
+                    symbol: "BTCUSDT",
+                    side: PositionSideLabel::Long,
+                    qty: 0.05,
+                    stop_price: 46_000.0,
+                    client_order_id: "bcm_naked_1",
+                    spec: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(res, Err(TestnetOrderError::StopRejectedCompensationFailed { entry_order_id: 2101, .. })),
+            "must report StopRejectedCompensationFailed when both stop and close fail: {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_close_symbols_only_touches_target_symbols_and_preserves_other_positions_and_precision() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let body = if line.contains("/fapi/v2/positionRisk") {
+                        // MUUSDT is not in default_symbol_trade_spec (fallback step_size=0.1); positionAmt=1.25 must NOT truncate to 1.2
+                        r#"[
+                            {"symbol":"MUUSDT","positionAmt":"1.25","entryPrice":"100","markPrice":"101","unRealizedProfit":"1.25","leverage":"5"},
+                            {"symbol":"ETHUSDT","positionAmt":"1.25","entryPrice":"2500","markPrice":"2520","unRealizedProfit":"25.0","leverage":"5"},
+                            {"symbol":"SOLUSDT","positionAmt":"-5.0","entryPrice":"150","markPrice":"148","unRealizedProfit":"10.0","leverage":"5"}
+                        ]"#.to_string()
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        r#"{"code":200,"msg":"success"}"#.to_string()
+                    } else {
+                        r#"{"orderId":3101,"executedQty":"1.25","avgPrice":"101"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("mock exec");
+        let closed = exec
+            .close_symbols("tn_key", "tn_sec", &["MUUSDT".into()], &HashMap::new())
+            .await
+            .expect("close single symbol");
+        assert_eq!(closed.len(), 1);
+        assert!(closed[0].contains("MUUSDT") && closed[0].contains("1.25"));
+
+        let recorded = requests.lock().unwrap();
+        assert!(recorded.iter().any(|l| l.contains("DELETE /fapi/v1/allOpenOrders") && l.contains("symbol=MUUSDT")));
+        assert!(recorded.iter().any(|l| {
+            l.contains("POST /fapi/v1/order")
+                && l.contains("symbol=MUUSDT")
+                && l.contains("quantity=1.25&")
+                && l.contains("reduceOnly=true")
+        }));
+        assert!(
+            !recorded.iter().any(|l| l.contains("ETHUSDT") || l.contains("SOLUSDT")),
+            "close_symbols must NEVER cancel or close unrelated positions: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_emergency_close_all_surfaces_cancel_order_errors_and_attempts_all_positions() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let (status, body) = if line.contains("/fapi/v2/positionRisk") {
+                        ("200 OK", r#"[
+                            {"symbol":"BTCUSDT","positionAmt":"0.05","entryPrice":"47000","markPrice":"47200","unRealizedProfit":"10.0","leverage":"5"},
+                            {"symbol":"ETHUSDT","positionAmt":"1.0","entryPrice":"2500","markPrice":"2520","unRealizedProfit":"20.0","leverage":"5"}
+                        ]"#.to_string())
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") && line.contains("symbol=BTCUSDT") {
+                        ("500 Internal Server Error", r#"{"code":-1000,"msg":"cancel failed"}"#.to_string())
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        ("200 OK", r#"{"code":200,"msg":"success"}"#.to_string())
+                    } else {
+                        ("200 OK", r#"{"orderId":3001,"executedQty":"0.05","avgPrice":"47200"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("mock exec");
+        let res = exec
+            .emergency_close_all("tn_key", "tn_sec", &["BTCUSDT".into()], &HashMap::new())
+            .await;
+        let err = res.expect_err("cancel open orders failure must be surfaced");
+        assert!(err.contains("撤销 BTCUSDT 挂单失败"), "unexpected err: {err}");
+
+        let recorded = requests.lock().unwrap();
+        assert!(recorded.iter().any(|l| l.contains("POST /fapi/v1/order") && l.contains("symbol=BTCUSDT")));
+        assert!(recorded.iter().any(|l| l.contains("POST /fapi/v1/order") && l.contains("symbol=ETHUSDT")));
+    }
+
+    #[tokio::test]
+    async fn test_pyramid_add_updates_stop_and_compensates_full_exposure_if_new_stop_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let (status, body) = if line.contains("type=STOP_MARKET") {
+                        ("400 Bad Request", r#"{"code":-2021,"msg":"stop immediately trigger"}"#.to_string())
+                    } else if line.contains("/fapi/v2/positionRisk") {
+                        ("200 OK", r#"[{"symbol":"BTCUSDT","positionAmt":"0.08","entryPrice":"50500","markPrice":"51000","unRealizedProfit":"40.0","leverage":"5"}]"#.to_string())
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        ("200 OK", r#"{"code":200,"msg":"success"}"#.to_string())
+                    } else {
+                        ("200 OK", r#"{"orderId":4001,"status":"FILLED","executedQty":"0.03","avgPrice":"51000"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("mock exec");
+        let err = exec
+            .place_pyramid_add_with_stop(
+                "tn_key",
+                "tn_sec",
+                &TestnetOrderRequest {
+                    symbol: "BTCUSDT",
+                    side: PositionSideLabel::Long,
+                    qty: 0.03,
+                    stop_price: 50_000.0,
+                    client_order_id: "bcm_pyr_1",
+                    spec: None,
+                },
+                0.05,
+            )
+            .await
+            .expect_err("failed new stop after add must flatten full position");
+        assert!(matches!(err, TestnetOrderError::StopRejectedCompensated { .. }));
+
+        let recorded = requests.lock().unwrap();
+        assert!(recorded.iter().any(|l| l.contains("POST /fapi/v1/order") && l.contains("quantity=0.080") && l.contains("reduceOnly=true")));
     }
 }

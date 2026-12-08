@@ -355,6 +355,34 @@ impl PaperPortfolio {
         self.refresh_equity();
     }
 
+    /// Rolls back a newly opened paper position (and its entry fee) when the paired Testnet order was never filled.
+    pub fn rollback_unfilled_open(&mut self, symbol: &str) -> bool {
+        let Some(idx) = self.open_positions.iter().position(|p| p.symbol == symbol) else {
+            return false;
+        };
+        let pos = self.open_positions.remove(idx);
+        let open_fee = pos.entry_price * pos.qty * TAKER_FEE_RATE;
+        let refund = pos.margin_used_usdt + if open_fee.is_finite() { open_fee } else { 0.0 };
+        if refund.is_finite() && refund >= 0.0 {
+            self.available_margin_usdt += refund;
+        }
+        self.refresh_equity();
+        true
+    }
+
+    /// Restores a prior position snapshot and available margin when a Testnet pyramid add-on was rejected before execution.
+    pub fn restore_position_snapshot(&mut self, prev: &AutoPosition, prev_available_margin: f64) {
+        if let Some(pos) = self.open_positions.iter_mut().find(|p| p.symbol == prev.symbol) {
+            *pos = prev.clone();
+        } else {
+            self.open_positions.push(prev.clone());
+        }
+        if prev_available_margin.is_finite() && prev_available_margin >= 0.0 {
+            self.available_margin_usdt = prev_available_margin;
+        }
+        self.refresh_equity();
+    }
+
     pub fn emergency_close_all(&mut self, reason: &str, now_ms: i64) -> usize {
         self.kill_switch_triggered = true;
         let symbols: Vec<(String, f64)> = self
