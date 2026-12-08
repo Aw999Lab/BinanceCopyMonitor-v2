@@ -4068,4 +4068,33 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(screen.getAllByRole('button', { name: '新闻' })[0]);
     expect(document.querySelector('.sq-mobile-filters.open')).not.toBeInTheDocument();
   }, 15000);
+
+  it('uses .bn-drawer-tabs without inline overflowX:auto, locks background scroll on open, and restores on close (#164)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    expect(document.documentElement.classList.contains('bn-drawer-open')).toBe(false);
+
+    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    const drawer = await screen.findByRole('dialog', { name: '通知与网络配置抽屉' });
+    const tabBar = drawer.querySelector('.bn-line-tabs') as HTMLElement;
+
+    expect(tabBar).toHaveClass('bn-drawer-tabs');
+    expect(tabBar.style.overflowX).toBe('');
+    expect(tabBar.style.flexShrink).toBe('0');
+    expect(document.documentElement.classList.contains('bn-drawer-open')).toBe(true);
+
+    // Every sub-tab and probe button remains reachable
+    await user.click(screen.getByRole('button', { name: '免梯网络' }));
+    expect(screen.getByText('币安免梯子智能多域名连接策略')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '只读 API 对照' }));
+    expect(screen.getByText(/可选个人只读 Binance API 持仓对照/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '版本更新' }));
+    expect(screen.getByText('应用内安全签名在线更新')).toBeInTheDocument();
+
+    // Closing drawer unlocks background scroll
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+    expect(document.documentElement.classList.contains('bn-drawer-open')).toBe(false);
+  }, 15000);
 });

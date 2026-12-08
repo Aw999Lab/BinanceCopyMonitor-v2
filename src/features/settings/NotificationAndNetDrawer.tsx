@@ -91,6 +91,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
+    document.documentElement.classList.add('bn-drawer-open');
     void bridge.getSecretStatus().then((st) => {
       if (!cancelled) setSecretStatus(st);
     });
@@ -100,6 +101,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     window.addEventListener('keydown', onKeyDown);
     return () => {
       cancelled = true;
+      document.documentElement.classList.remove('bn-drawer-open');
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [open, bridge, onClose]);
@@ -379,7 +381,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
           </button>
         </div>
 
-        <div className="bn-line-tabs" style={{ gap: 14, overflowX: 'auto', flexShrink: 0 }}>
+        <div className="bn-line-tabs bn-drawer-tabs" style={{ flexShrink: 0 }}>
           <button
             type="button"
             className={`bn-line-tab ${activeTab === 'notify' ? 'active' : ''}`}

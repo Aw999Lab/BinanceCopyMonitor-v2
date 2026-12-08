@@ -606,11 +606,40 @@ table.bn-tbl td {
   overscroll-behavior: contain;
 }
 
+html.bn-drawer-open,
+html.bn-drawer-open body {
+  overflow: hidden;
+}
+
+.bn-drawer-tabs {
+  gap: 14px;
+  overflow-x: auto;
+}
+
 .bn-drawer-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-Line) transparent;
+}
+
+.bn-drawer-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.bn-drawer-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.bn-drawer-body::-webkit-scrollbar-thumb {
+  background: var(--color-Line);
+  border-radius: 3px;
+}
+
+.bn-drawer-body::-webkit-scrollbar-thumb:hover {
+  background: var(--color-InputLine);
 }
 
 .bn-drawer-handle {
@@ -755,6 +784,22 @@ table.bn-tbl td {
   .bn-line-tab {
     font-size: 13px;
     white-space: nowrap;
+  }
+  .bn-drawer-tabs {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 40px;
+    gap: 2px 10px;
+    padding: 0 10px;
+    overflow-x: visible;
+  }
+  .bn-drawer-tabs .bn-line-tab {
+    height: 36px;
+    font-size: 12px;
+  }
+  .bn-drawer-tabs .bn-tiny-btn {
+    font-size: 11px;
+    padding: 0 8px;
   }
   .m-tabbar {
     position: fixed;
