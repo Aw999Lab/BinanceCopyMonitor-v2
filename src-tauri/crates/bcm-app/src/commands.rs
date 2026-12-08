@@ -668,6 +668,7 @@ impl AppCoreState {
         let ticker_tx = self.ticker_tx.clone();
         tauri::async_runtime::spawn(async move {
             let mut last_tick_forward = Instant::now() - Duration::from_secs(1);
+            let mut clock_offset_ms: Option<i64> = None;
             loop {
                 tokio::select! {
                     _ = child_cancel.cancelled() => break,
@@ -681,6 +682,7 @@ impl AppCoreState {
                                     .duration_since(UNIX_EPOCH)
                                     .map(|d| d.as_millis() as i64)
                                     .unwrap_or(0);
+                                let aligned_ms = now_ms.saturating_add(clock_offset_ms.unwrap_or(0));
                                 if last_tick_forward.elapsed() >= Duration::from_millis(200)
                                     && bar.close.is_finite()
                                     && bar.close > 0.0
@@ -690,10 +692,10 @@ impl AppCoreState {
                                         symbol: symbol.clone(),
                                         last_price: bar.close,
                                         open_price: 0.0,
-                                        high_price: bar.close,
-                                        low_price: bar.close,
+                                        high_price: 0.0,
+                                        low_price: 0.0,
                                         quote_volume: 0.0,
-                                        event_time_ms: now_ms,
+                                        event_time_ms: aligned_ms,
                                     }]);
                                 }
                                 let _ = app.emit(
@@ -709,6 +711,9 @@ impl AppCoreState {
                                     .duration_since(UNIX_EPOCH)
                                     .map(|d| d.as_millis() as i64)
                                     .unwrap_or(tr.timestamp_ms);
+                                if tr.timestamp_ms > 0 {
+                                    clock_offset_ms = Some(tr.timestamp_ms - now_ms);
+                                }
                                 if last_tick_forward.elapsed() >= Duration::from_millis(200) {
                                     if let Some(tick) = trade_tick_to_ticker_update(&tr, now_ms) {
                                         last_tick_forward = Instant::now();
@@ -1186,7 +1191,7 @@ pub fn trade_tick_to_ticker_update(tr: &PublicTradeTick, now_ms: i64) -> Option<
         return None;
     }
     let ts = if tr.timestamp_ms > 0 {
-        tr.timestamp_ms.max(now_ms)
+        tr.timestamp_ms
     } else {
         now_ms
     };
@@ -1194,8 +1199,8 @@ pub fn trade_tick_to_ticker_update(tr: &PublicTradeTick, now_ms: i64) -> Option<
         symbol: tr.symbol.trim().to_ascii_uppercase(),
         last_price: tr.price,
         open_price: 0.0,
-        high_price: tr.price,
-        low_price: tr.price,
+        high_price: 0.0,
+        low_price: 0.0,
         quote_volume: 0.0,
         event_time_ms: ts,
     })
@@ -1228,16 +1233,12 @@ pub fn merge_ticker_into_map(map: &mut HashMap<String, TickerTick>, tick: Ticker
             if tick.open_price <= 0.0 {
                 // Trade-derived update: keep 24h open/volume while rolling live price & 24h bounds.
                 existing.last_price = tick.last_price;
-                existing.high_price = if existing.high_price > 0.0 {
-                    existing.high_price.max(tick.last_price)
-                } else {
-                    tick.last_price
-                };
-                existing.low_price = if existing.low_price > 0.0 {
-                    existing.low_price.min(tick.last_price)
-                } else {
-                    tick.last_price
-                };
+                if existing.high_price > 0.0 {
+                    existing.high_price = existing.high_price.max(tick.last_price);
+                }
+                if existing.low_price > 0.0 {
+                    existing.low_price = existing.low_price.min(tick.last_price);
+                }
                 if tick.event_time_ms > existing.event_time_ms {
                     existing.event_time_ms = tick.event_time_ms;
                 }
@@ -2392,6 +2393,46 @@ mod tests {
             },
         );
         assert!((map.get("BTCUSDT").unwrap().last_price - 45200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_trade_tick_to_ticker_update_does_not_forge_24h_bounds() {
+        let trade = PublicTradeTick {
+            id: 99,
+            symbol: "BTCUSDT".into(),
+            price: 47_547.7,
+            qty: 0.1,
+            is_buyer_maker: false,
+            timestamp_ms: 1_796_554_010_000,
+        };
+        // Even if host local clock is ahead, keep exchange timestamp so 24h WS updates aren't shadowed
+        let tick = trade_tick_to_ticker_update(&trade, 1_796_554_099_000).expect("trade tick");
+        assert_eq!(tick.open_price, 0.0);
+        assert_eq!(tick.high_price, 0.0);
+        assert_eq!(tick.low_price, 0.0);
+        assert_eq!(tick.quote_volume, 0.0);
+        assert_eq!(tick.event_time_ms, 1_796_554_010_000);
+
+        // Partial trade tick before 24h snapshot must backfill cleanly once 24h snapshot arrives
+        let mut map = HashMap::new();
+        merge_ticker_into_map(&mut map, tick.clone());
+        merge_ticker_into_map(
+            &mut map,
+            TickerTick {
+                symbol: "BTCUSDT".into(),
+                last_price: 47_540.0,
+                open_price: 47_000.0,
+                high_price: 48_750.0,
+                low_price: 46_045.3,
+                quote_volume: 1_800_000_000.0,
+                event_time_ms: 1_796_554_005_000,
+            },
+        );
+        let backfilled = map.get("BTCUSDT").expect("backfilled btc");
+        assert!((backfilled.last_price - 47_547.7).abs() < 1e-6);
+        assert!((backfilled.high_price - 48_750.0).abs() < 1e-6);
+        assert!((backfilled.low_price - 46_045.3).abs() < 1e-6);
+        assert!((backfilled.open_price - 47_000.0).abs() < 1e-6);
     }
 
     #[tokio::test]

@@ -17,6 +17,7 @@ import type {
   TraderPosition,
   WatchedTraderRecord,
 } from '../../bridge/types';
+import { HelpTip } from '../../design-system/HelpTip';
 import {
   DepthAskOnlyIcon,
   DepthBidOnlyIcon,
@@ -33,6 +34,7 @@ import {
   layoutLiquidationBandOverlays,
   type LiquidationOverlayLayoutResult,
 } from './liqOverlayLayout';
+import { isElfItemBullish, sortElfAnomaliesDesc } from '../anomaly-radar/elfFeed';
 
 export const FUTURES_INTERVALS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
 export type FuturesInterval = (typeof FUTURES_INTERVALS)[number];
@@ -72,6 +74,7 @@ interface FuturesWorkspaceProps {
   onBtcDerivativesLoaded: (ov: DerivativesOverview) => void;
   bottomTab: 'alerts' | 'watched_positions' | 'personal_compare';
   onChangeBottomTab: (tab: 'alerts' | 'watched_positions' | 'personal_compare') => void;
+  onNavigateCopy: () => void;
   onNavigateData: () => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
 }
@@ -148,6 +151,7 @@ export function FuturesWorkspaceView({
   onBtcDerivativesLoaded,
   bottomTab,
   onChangeBottomTab,
+  onNavigateCopy,
   onNavigateData,
   onOpenDrawer,
 }: FuturesWorkspaceProps) {
@@ -978,7 +982,7 @@ export function FuturesWorkspaceView({
               <div className="sym-stat">
                 <span className="sym-stat-k">24h最高价</span>
                 <span className="sym-stat-v">
-                  {activeTick
+                  {activeTick && activeTick.high_price > 0
                     ? formatByPrecision(activeTick.high_price, symbolSpec.price_precision)
                     : '--'}
                 </span>
@@ -987,7 +991,7 @@ export function FuturesWorkspaceView({
               <div className="sym-stat">
                 <span className="sym-stat-k">24h最低价</span>
                 <span className="sym-stat-v">
-                  {activeTick
+                  {activeTick && activeTick.low_price > 0
                     ? formatByPrecision(activeTick.low_price, symbolSpec.price_precision)
                     : '--'}
                 </span>
@@ -1001,7 +1005,13 @@ export function FuturesWorkspaceView({
               </div>
 
               <div className="sym-stat">
-                <span className="sym-stat-k dashed-lbl">语音电话防骚扰锁</span>
+                <span className="sym-stat-k" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <span className="dashed-lbl">语音电话防骚扰锁</span>
+                  <HelpTip
+                    label="语音电话防骚扰锁"
+                    text="同一币种在冷却期内（默认 300 秒）最多只拨打 1 次紧急语音电话，避免行情剧烈波动时连续轰炸；可在右上角通知中枢调整。"
+                  />
+                </span>
                 <span className="sym-stat-v" style={{ color: 'var(--color-PrimaryYellow)' }}>
                   {settings.phone_cooldown_secs}s 冷却
                 </span>
@@ -1048,6 +1058,10 @@ export function FuturesWorkspaceView({
                   style={{ accentColor: '#FCD535' }}
                 />
                 <span style={{ color: 'var(--color-SecondaryText)' }}>CoinGlass 8档清算磁吸带</span>
+                <HelpTip
+                  label="CoinGlass 8档清算磁吸带"
+                  text="估算 10x~100x 多空高杠杆仓位集中强平的价格区域；价格靠近密集区时易出现插针扫流动性，可用于避开危险止损位。"
+                />
               </label>
               {showLiqOverlay && (
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
@@ -1351,139 +1365,204 @@ export function FuturesWorkspaceView({
             </button>
           </div>
           {bottomTab === 'alerts' && (
-            <div className="bn-table-scroll">
-              <table className="bn-tbl num">
-                <thead>
-                  <tr>
-                    <th>时间</th>
-                    <th>标的</th>
-                    <th>事件标题</th>
-                    <th>摘要</th>
-                    <th>已投递通道</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {alertHistory.map((item) => (
-                    <tr key={item.event.id}>
-                      <td>
-                        {new Date(item.event.timestamp_ms).toLocaleTimeString('zh-CN', {
-                          hour12: false,
-                        })}
-                      </td>
-                      <td>
-                        <b>{item.event.symbol ?? 'SYS'}</b>
-                      </td>
-                      <td style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
-                        {item.event.title}
-                      </td>
-                      <td>{item.event.summary}</td>
-                      <td>{item.delivered_channels.join(', ') || '本机置顶弹窗'}</td>
-                    </tr>
-                  ))}
-                  {alertHistory.length === 0 && (
+            alertHistory.length === 0 ? (
+              <div style={{ padding: 12 }}>
+                <div
+                  style={{
+                    background: 'var(--color-CardBg)',
+                    border: '1px solid var(--color-Line)',
+                    borderRadius: 8,
+                    padding: 14,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <b style={{ fontSize: 13 }}>暂无信号与电话触发记录</b>
+                    <span style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
+                      先在「跟单交易」添加监控带单员，并在通知中枢配置微信、飞书或语音电话；触发开平仓或异动时会自动记录于此。
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="bn-btn-yellow"
+                      onClick={onNavigateCopy}
+                    >
+                      前往跟单大厅添加监控
+                    </button>
+                    <button
+                      type="button"
+                      className="bn-btn-gray"
+                      onClick={() => onOpenDrawer('notify')}
+                    >
+                      打开通知配置
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="bn-table-scroll">
+                <table className="bn-tbl num">
+                  <thead>
                     <tr>
-                      <td colSpan={5} style={{ color: 'var(--color-TertiaryText)' }}>
-                        暂无历史信号，可点击右上角“模拟信号弹窗”或打开通知中枢拨打测试电话验证全链路。
-                      </td>
+                      <th>时间</th>
+                      <th>标的</th>
+                      <th>事件标题</th>
+                      <th>摘要</th>
+                      <th>已投递通道</th>
                     </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {alertHistory.map((item) => (
+                      <tr key={item.event.id}>
+                        <td>
+                          {new Date(item.event.timestamp_ms).toLocaleTimeString('zh-CN', {
+                            hour12: false,
+                          })}
+                        </td>
+                        <td>
+                          <b>{item.event.symbol ?? 'SYS'}</b>
+                        </td>
+                        <td style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
+                          {item.event.title}
+                        </td>
+                        <td>{item.event.summary}</td>
+                        <td>{item.delivered_channels.join(', ') || '本机置顶弹窗'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
           )}
 
           {bottomTab === 'watched_positions' && (
-            <div className="bn-table-scroll">
-              <table className="bn-tbl num">
-                <thead>
-                  <tr>
-                    <th>带单员</th>
-                    <th>合约</th>
-                    <th>方向 · 面板杠杆</th>
-                    <th>持仓数量</th>
-                    <th>开仓均价</th>
-                    <th>标记价格</th>
-                    <th>未实现盈亏 (ROE)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {allWatchedPositions.map((row) => (
-                    <tr
-                      key={`${row.portfolioId}-${row.pos.symbol}-${row.pos.side}`}
-                      style={{ cursor: 'pointer' }}
-                      onClick={() => {
-                        onChangeSymbol(row.pos.symbol.toUpperCase());
-                        onChangeBenchmarkTrader(row.portfolioId);
-                      }}
-                    >
-                      <td style={{ fontWeight: 600 }}>{row.nickname}</td>
-                      <td>
-                        <b>{row.pos.symbol}</b>{' '}
-                        {row.pos.is_hidden_penetrated && (
-                          <span className="bn-badge-tag">隐藏已穿透</span>
-                        )}
-                      </td>
-                      <td
-                        style={{
-                          color: row.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                          fontWeight: 600,
-                        }}
-                      >
-                        {row.pos.side === 'Long' ? '做多' : '做空'}{' '}
-                        {row.pos.leverage
-                          ? `${row.pos.leverage_inferred ? '~' : ''}${row.pos.leverage}x`
-                          : '全仓'}
-                      </td>
-                      <td
-                        style={{
-                          color: row.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                        }}
-                      >
-                        {row.pos.side === 'Long' ? '+' : '-'}
-                        {row.pos.qty.toLocaleString('en-US', {
-                          minimumFractionDigits: 3,
-                          maximumFractionDigits: 4,
-                        })}
-                      </td>
-                      <td>
-                        {row.pos.entry_price.toLocaleString('en-US', {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 4,
-                        })}
-                      </td>
-                      <td>
-                        {row.pos.mark_price.toLocaleString('en-US', {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 4,
-                        })}
-                      </td>
-                      <td
-                        style={{
-                          color:
-                            row.pos.unrealized_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                          fontWeight: 600,
-                        }}
-                      >
-                        {row.pos.unrealized_pnl >= 0 ? '+' : ''}
-                        {row.pos.unrealized_pnl.toLocaleString('en-US', {
-                          minimumFractionDigits: 2,
-                          maximumFractionDigits: 2,
-                        })}{' '}
-                        USDT ({row.pos.roe_pct >= 0 ? '+' : ''}
-                        {row.pos.roe_pct.toFixed(2)}%)
-                      </td>
-                    </tr>
-                  ))}
-                  {allWatchedPositions.length === 0 && (
+            allWatchedPositions.length === 0 ? (
+              <div style={{ padding: 12 }}>
+                <div
+                  style={{
+                    background: 'var(--color-CardBg)',
+                    border: '1px solid var(--color-Line)',
+                    borderRadius: 8,
+                    padding: 14,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <b style={{ fontSize: 13 }}>
+                      {watchedTraders.length === 0
+                        ? '暂未添加监控带单员'
+                        : `已监控 ${watchedTraders.length} 位带单员，当前暂无持仓`}
+                    </b>
+                    <span style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
+                      {watchedTraders.length === 0
+                        ? '前往「跟单交易」将带单员加入重点监控后，本表会实时汇总其公开与穿透持仓，并在开平仓时毫秒级提醒。'
+                        : '当前监控的带单员暂无未平仓合约，可前往「跟单交易」查看更多带单员或查看历史操作。'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="bn-btn-yellow"
+                    onClick={onNavigateCopy}
+                  >
+                    前往跟单交易添加监控
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="bn-table-scroll">
+                <table className="bn-tbl num">
+                  <thead>
                     <tr>
-                      <td colSpan={7} style={{ color: 'var(--color-TertiaryText)' }}>
-                        暂无监控带单持仓，可在“跟单交易”页将带单员加入重点监控。
-                      </td>
+                      <th>带单员</th>
+                      <th>合约</th>
+                      <th>方向 · 面板杠杆</th>
+                      <th>持仓数量</th>
+                      <th>开仓均价</th>
+                      <th>标记价格</th>
+                      <th>未实现盈亏 (ROE)</th>
                     </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {allWatchedPositions.map((row) => (
+                      <tr
+                        key={`${row.portfolioId}-${row.pos.symbol}-${row.pos.side}`}
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => {
+                          onChangeSymbol(row.pos.symbol.toUpperCase());
+                          onChangeBenchmarkTrader(row.portfolioId);
+                        }}
+                      >
+                        <td style={{ fontWeight: 600 }}>{row.nickname}</td>
+                        <td>
+                          <b>{row.pos.symbol}</b>{' '}
+                          {row.pos.is_hidden_penetrated && (
+                            <span className="bn-badge-tag">隐藏已穿透</span>
+                          )}
+                        </td>
+                        <td
+                          style={{
+                            color: row.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                            fontWeight: 600,
+                          }}
+                        >
+                          {row.pos.side === 'Long' ? '做多' : '做空'}{' '}
+                          {row.pos.leverage
+                            ? `${row.pos.leverage_inferred ? '~' : ''}${row.pos.leverage}x`
+                            : '全仓'}
+                        </td>
+                        <td
+                          style={{
+                            color: row.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                          }}
+                        >
+                          {row.pos.side === 'Long' ? '+' : '-'}
+                          {row.pos.qty.toLocaleString('en-US', {
+                            minimumFractionDigits: 3,
+                            maximumFractionDigits: 4,
+                          })}
+                        </td>
+                        <td>
+                          {row.pos.entry_price.toLocaleString('en-US', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 4,
+                          })}
+                        </td>
+                        <td>
+                          {row.pos.mark_price.toLocaleString('en-US', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 4,
+                          })}
+                        </td>
+                        <td
+                          style={{
+                            color:
+                              row.pos.unrealized_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                            fontWeight: 600,
+                          }}
+                        >
+                          {row.pos.unrealized_pnl >= 0 ? '+' : ''}
+                          {row.pos.unrealized_pnl.toLocaleString('en-US', {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}{' '}
+                          USDT ({row.pos.roe_pct >= 0 ? '+' : ''}
+                          {row.pos.roe_pct.toFixed(2)}%)
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
           )}
 
           {bottomTab === 'personal_compare' && (
@@ -1911,36 +1990,41 @@ export function FuturesWorkspaceView({
 
           {midTab === 'anomaly' ? (
             <div className="num" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {elfAnomalies.slice(0, 6).map((item) => (
-                <div
-                  key={item.id}
-                  style={{
-                    padding: '4px 6px',
-                    borderRadius: 4,
-                    background: 'var(--color-CardBg)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 2,
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                    <b style={{ color: item.is_bullish ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                      {item.symbol}
-                    </b>
-                    <span style={{ color: 'var(--color-TertiaryText)' }}>
-                      {new Date(item.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
-                    </span>
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 11,
-                      color: item.is_bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                    }}
-                  >
-                    {item.headline}
-                  </div>
-                </div>
-              ))}
+              {sortElfAnomaliesDesc(elfAnomalies)
+                .slice(0, 6)
+                .map((item) => {
+                  const bullish = isElfItemBullish(item);
+                  return (
+                    <div
+                      key={item.id}
+                      style={{
+                        padding: '4px 6px',
+                        borderRadius: 4,
+                        background: 'var(--color-CardBg)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 2,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+                        <b style={{ color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                          {item.symbol}
+                        </b>
+                        <span style={{ color: 'var(--color-TertiaryText)' }}>
+                          {new Date(item.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                        }}
+                      >
+                        {item.headline}
+                      </div>
+                    </div>
+                  );
+                })}
               {elfAnomalies.length === 0 && (
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span>
@@ -2020,9 +2104,13 @@ export function FuturesWorkspaceView({
           </span>
           <span
             className="bn-tiny-btn"
-            style={{ display: 'inline-flex', alignItems: 'center', color: 'var(--color-PrimaryYellow)' }}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--color-PrimaryYellow)' }}
           >
-            纯算仓辅助
+            <span>纯算仓辅助</span>
+            <HelpTip
+              label="纯算仓辅助"
+              text="仅根据参考本金、跟单比例与实时行情计算建议开仓数量和止损风险额，不会自动下单或动用账户资金。"
+            />
           </span>
         </div>
 
@@ -2115,12 +2203,51 @@ export function FuturesWorkspaceView({
                 : '--'}
             </span>
           </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span style={{ color: 'var(--color-TertiaryText)' }}>
-              对标{activeBenchSnap ? ` (${activeBenchSnap.nickname})` : '实际动态杠杆'}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+            <span style={{ color: 'var(--color-TertiaryText)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span>对标{activeBenchSnap ? ` (${activeBenchSnap.nickname})` : '实际动态杠杆'}</span>
+              <HelpTip
+                label="对标实际动态杠杆"
+                text="带单员总持仓名义价值 ÷ 动态保证金权益，反映真实账户杠杆倍数；未选带单员时默认按 1.00x 本金比例估算。"
+              />
             </span>
-            <b style={{ color: 'var(--color-Buy)' }}>~{benchmarkEffLev.toFixed(2)}x</b>
+            {activeBenchSnap ? (
+              benchmarkEffLev > 0 ? (
+                <b style={{ color: 'var(--color-Buy)' }}>~{benchmarkEffLev.toFixed(2)}x</b>
+              ) : (
+                <span style={{ color: 'var(--color-TertiaryText)' }}>0.00x (按 1.00x 估算)</span>
+              )
+            ) : (
+              <span style={{ color: 'var(--color-TertiaryText)' }}>未选带单员 (按 1.00x 估算)</span>
+            )}
           </div>
+          {!activeBenchSnap && (
+            <div
+              style={{
+                fontSize: 11,
+                lineHeight: '16px',
+                color: 'var(--color-SecondaryText)',
+                background: 'var(--color-BasicBg)',
+                border: '1px solid var(--color-Line)',
+                borderRadius: 6,
+                padding: '6px 8px',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 6,
+              }}
+            >
+              <span>未选定对标带单员：当前仅按参考本金 × 跟单比例估算</span>
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                style={{ color: 'var(--color-PrimaryYellow)', flexShrink: 0 }}
+                onClick={onNavigateCopy}
+              >
+                去选带单员
+              </button>
+            </div>
+          )}
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
             <span style={{ color: 'var(--color-TertiaryText)' }}>建议开仓数量</span>
             <b style={{ color: 'var(--color-BtnBg)', fontSize: 13 }}>

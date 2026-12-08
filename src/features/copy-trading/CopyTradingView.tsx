@@ -7,6 +7,7 @@ import type {
   WatchedTraderRecord,
   WatchTier,
 } from '../../bridge/types';
+import { HelpTip } from '../../design-system/HelpTip';
 import { LeadTraderDetailView } from './LeadTraderDetailView';
 
 interface CopyTradingProps {
@@ -356,8 +357,12 @@ export function CopyTradingView({
       <div className="ct-hero">
         <div>
           <div className="ct-hero-title">合约跟单交易</div>
-          <div className="ct-hero-sub">
-            公开仓位直读 + 隐藏仓位通过 60 天成交与历史平仓记录自动回放穿透 · 三层真实杠杆透视
+          <div className="ct-hero-sub" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span>公开仓位直读 + 隐藏仓位通过 60 天成交与历史平仓记录自动回放穿透 · 三层真实杠杆透视</span>
+            <HelpTip
+              label="三层真实杠杆"
+              text="同时展示带单员的①账户动态权益有效杠杆、②静态本金名义杠杆、③单币种持仓杠杆；避免被“面板 50x”或历史浮盈掩盖真实爆仓风险。"
+            />
           </div>
         </div>
 

@@ -96,6 +96,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
           onBtcDerivativesLoaded={vi.fn()}
           bottomTab="alerts"
           onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
           onNavigateData={vi.fn()}
           onOpenDrawer={vi.fn()}
         />,

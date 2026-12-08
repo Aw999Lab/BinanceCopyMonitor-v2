@@ -28,6 +28,7 @@ import {
 } from './design-system/icons';
 import { AcademyView } from './features/academy/AcademyView';
 import { AnomalyRadarView } from './features/anomaly-radar/AnomalyRadarView';
+import { mergeElfAnomalies, mergeElfAnomaly } from './features/anomaly-radar/elfFeed';
 import { CopyTradingView } from './features/copy-trading/CopyTradingView';
 import { FuturesWorkspaceView } from './features/futures/FuturesWorkspaceView';
 import {
@@ -244,7 +245,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       setEndpoints(eps);
       setWatchedTraders(watched);
       setTraderSnapshots((prev) => ({ ...nextSnaps, ...prev }));
-      setElfAnomalies(elfs);
+      setElfAnomalies((prev) => mergeElfAnomalies(elfs, prev, 120));
       setPriceRules(pRules);
       setAnomalyConfig(aCfg);
       if (btcOv) setBtcDerivatives(btcOv);
@@ -335,7 +336,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
 
     void bridge.onElfAnomalyEvent((item) => {
       if (!mounted) return;
-      setElfAnomalies((prev) => [item, ...prev.filter((p) => p.id !== item.id)].slice(0, 120));
+      setElfAnomalies((prev) => mergeElfAnomaly(prev, item, 120));
       if (item.kind === 'PriceTargetHit') {
         void bridge.listPriceAlertRules().then((nextRules) => {
           if (mounted) setPriceRules(nextRules);
@@ -705,6 +706,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           onBtcDerivativesLoaded={setBtcDerivatives}
           bottomTab={bottomTab}
           onChangeBottomTab={setBottomTab}
+          onNavigateCopy={() => setSection('copy')}
           onNavigateData={() => setSection('data')}
           onOpenDrawer={(tab) => openDrawer(tab ?? 'notify')}
         />

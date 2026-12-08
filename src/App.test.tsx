@@ -1196,6 +1196,80 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByRole('button', { name: '重开' })).toBeInTheDocument();
   });
 
+  it('sorts out-of-order live elf-anomaly-event items descending by timestamp and renders StageExtreme bullish/bearish colors accurately', async () => {
+    const user = userEvent.setup();
+    const hooks: { emitElf?: (item: Awaited<ReturnType<BcmBridge['listElfAnomalies']>>[number]) => void } = {};
+    const bridge = createMockBridge({
+      listElfAnomalies: vi.fn().mockResolvedValue([]),
+      onElfAnomalyEvent: vi.fn().mockImplementation((cb) => {
+        hooks.emitElf = cb;
+        return Promise.resolve(() => {});
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '数据与异动' }));
+
+    // Emit newer exchange timestamp first, then intermediate funding, then older local-clock timestamp
+    await act(async () => {
+      hooks.emitElf?.({
+        id: 'elf-stage-high',
+        kind: 'StageExtreme',
+        symbol: 'ETHUSDT',
+        is_bullish: true,
+        headline: '[短线精灵] ETHUSDT 刷新 24H 阶段新高',
+        detail: '突破前高 1517.7000 -> 现价 1518.1000',
+        price: 1518.1,
+        delta_pct: null,
+        notional_usdt: null,
+        phone_triggered: false,
+        timestamp_ms: 1_765_178_027_000, // 23:13:47
+      });
+      hooks.emitElf?.({
+        id: 'elf-funding',
+        kind: 'ExtremeFunding',
+        symbol: 'HUTUSDT',
+        is_bullish: false,
+        headline: '[极端费率] HUTUSDT 资金费率 +0.1369%',
+        detail: '正费率极值 · 标记价 58.1900',
+        price: 58.19,
+        delta_pct: 0.1369,
+        notional_usdt: null,
+        phone_triggered: false,
+        timestamp_ms: 1_765_178_025_000, // 23:13:45
+      });
+      hooks.emitElf?.({
+        id: 'elf-stage-low',
+        kind: 'StageExtreme',
+        symbol: 'ETHUSDT',
+        is_bullish: false,
+        headline: '[短线精灵] ETHUSDT 跌破 24H 阶段新低',
+        detail: '失守前低 1422.9500 -> 现价 1422.5000',
+        price: 1422.5,
+        delta_pct: null,
+        notional_usdt: null,
+        phone_triggered: false,
+        timestamp_ms: 1_765_178_024_000, // 23:13:44
+      });
+    });
+
+    const lowHeadline = await screen.findByText('[短线精灵] ETHUSDT 跌破 24H 阶段新低');
+    const highHeadline = screen.getByText('[短线精灵] ETHUSDT 刷新 24H 阶段新高');
+    const fundingHeadline = screen.getByText('[极端费率] HUTUSDT 资金费率 +0.1369%');
+
+    // Bearish StageExtreme must use Sell red color; Bullish StageExtreme must use Buy green color
+    expect(lowHeadline).toHaveStyle({ color: 'var(--color-Sell)' });
+    expect(highHeadline).toHaveStyle({ color: 'var(--color-Buy)' });
+
+    // Order in DOM must be strictly descending by timestamp: 23:13:47 -> 23:13:45 -> 23:13:44
+    expect(
+      highHeadline.compareDocumentPosition(fundingHeadline) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      fundingHeadline.compareDocumentPosition(lowHeadline) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
   it('supports M4 multi-timeframe K-line (1m-1d), symbol switching, live depth/trades, trader+CoinGlass overlays, and precision-aware copy sizing', async () => {
     const user = userEvent.setup();
     const baseBridge = createMockBridge();
@@ -2129,4 +2203,104 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText(/拉取广场动态失败：.*News failed/)).toBeInTheDocument();
     expect(screen.queryByText(/最新广场快讯 \$ETH/)).not.toBeInTheDocument();
   });
+
+  it('guides zero-config newcomers with empty-state CTAs, honest unlinked copy-sizer state, jargon HelpTips, localized 未配置 labels, and weakened unconfigured channel tests (#84)', async () => {
+    const user = userEvent.setup();
+    const zeroBridge = createMockBridge({
+      getSettings: vi.fn().mockResolvedValue({
+        theme: 'Dark',
+        proxy_mode: { kind: 'direct_first_auto' },
+        phone_cooldown_secs: 300,
+        tts_enabled: true,
+        popup_enabled: false,
+        feishu_enabled: false,
+        wechat_pushplus_enabled: false,
+        wxpusher_enabled: false,
+        voice_phone_provider: 'PushPlusVoice',
+        voice_phone_enabled: false,
+        personal_readonly_api_enabled: false,
+      }),
+      getSecretStatus: vi.fn().mockResolvedValue({
+        has_feishu_webhook: false,
+        has_pushplus_token: false,
+        has_wxpusher_app_token: false,
+        has_wxpusher_uid: false,
+        has_miaotixing_id: false,
+        has_coinglass_api_key: false,
+        has_binance_readonly_api_key: false,
+        has_binance_readonly_api_secret: false,
+        has_binance_testnet_api_key: false,
+        has_binance_testnet_api_secret: false,
+        has_ai_filter_api_key: false,
+        feishu_webhook_masked: '<empty>',
+        pushplus_token_masked: '<empty>',
+        wxpusher_app_token_masked: '<empty>',
+        wxpusher_uid_masked: '<empty>',
+        miaotixing_id_masked: '<empty>',
+        coinglass_api_key_masked: '<empty>',
+        binance_readonly_api_key_masked: '<empty>',
+        binance_readonly_api_secret_masked: '<empty>',
+        binance_testnet_api_key_masked: '<empty>',
+        binance_testnet_api_secret_masked: '<empty>',
+        ai_filter_api_key_masked: '<empty>',
+        secret_storage_backend: 'Windows DPAPI (CryptProtectData)',
+      }),
+      listAlerts: vi.fn().mockResolvedValue([]),
+      listWatchedTraders: vi.fn().mockResolvedValue([]),
+      getCachedTraderSnapshots: vi.fn().mockResolvedValue([]),
+    });
+
+    render(<App bridge={zeroBridge} />);
+
+    // 1) Copy sizer without benchmark trader must NOT show misleading green ~0.00x
+    await waitFor(() => {
+      expect(screen.getAllByText(/96,420\.5/).length).toBeGreaterThan(0);
+    });
+    expect(screen.queryByText('~0.00x')).not.toBeInTheDocument();
+    expect(screen.getByText(/未选带单员 \(按 1\.00x 估算\)/)).toBeInTheDocument();
+    expect(screen.getByText(/未选定对标带单员：当前仅按参考本金/)).toBeInTheDocument();
+
+    // 2) Core jargon HelpTips render concise plain-language tooltips on click without toggling checkboxes
+    for (const term of ['语音电话防骚扰锁', 'CoinGlass 8档清算磁吸带', '纯算仓辅助']) {
+      const tipBtn = screen.getByRole('button', { name: `解释：${term}` });
+      await user.click(tipBtn);
+      expect(await screen.findByRole('tooltip')).toBeInTheDocument();
+      await user.click(tipBtn);
+    }
+
+    // 3) Empty-state alerts tab provides direct one-click CTAs instead of suggesting test calls first
+    expect(screen.getByRole('button', { name: '前往跟单大厅添加监控' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '打开通知配置' }));
+    expect(await screen.findByRole('dialog', { name: '通知与网络配置抽屉' })).toBeInTheDocument();
+
+    // 4) Settings drawer shows Chinese 未配置 instead of <empty>, and weakens unconfigured test phone CTA
+    expect(screen.queryByText(/<empty>/)).not.toBeInTheDocument();
+    expect(screen.getAllByText(/未配置/).length).toBeGreaterThanOrEqual(4);
+    const dialBtn = screen.getByRole('button', { name: '拨打测试电话' });
+    expect(dialBtn).toBeDisabled();
+    expect(dialBtn).not.toHaveClass('bn-btn-yellow');
+    expect(screen.getByText(/请先在上方保存 PushPlus Token/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '发送微信测试' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '测飞书' })).toBeDisabled();
+
+    // Also verify 只读 API 对照 tab has no <empty>
+    await user.click(screen.getByRole('button', { name: '只读 API 对照' }));
+    expect(screen.queryByText(/<empty>/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+
+    // 5) Empty-state watched_positions tab provides one-click jump to CopyTradingView
+    await user.click(screen.getByRole('button', { name: /监控带单持仓 \(0\)/ }));
+    await user.click(screen.getByRole('button', { name: '前往跟单交易添加监控' }));
+    expect(await screen.findByText('合约跟单交易')).toBeInTheDocument();
+
+    // 6) CopyTradingView exposes 三层真实杠杆 HelpTip
+    const levTipBtn = screen.getByRole('button', { name: '解释：三层真实杠杆' });
+    await user.click(levTipBtn);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(/有效杠杆/);
+
+    // 7) Sibling AutoStrategyView API panel also displays 未配置 instead of <empty>
+    await user.click(screen.getByRole('button', { name: 'AI 策略' }));
+    await user.click(await screen.findByRole('button', { name: '配置 Testnet API 与 AI 过滤' }));
+    expect(screen.queryByText(/<empty>/)).not.toBeInTheDocument();
+  }, 15000);
 });

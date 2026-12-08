@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { computeSignature, isHarnessEnvError, normalizeError, runCli } from './file-issues.mjs';
+import { computeSignature, isHarnessEnvError, normalizeError, runCli, summarizeErrorZh } from './file-issues.mjs';
 
 describe('dogfood file-issues deduplication', () => {
   it('produces identical normalized error and signature when live price snapshots differ', () => {
@@ -72,6 +72,21 @@ describe('dogfood file-issues deduplication', () => {
       expect(isHarnessEnvError('CDP endpoint 127.0.0.1:9333 unreachable or #root empty after 30s')).toBe(false);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('always produces Chinese issue title summaries without leaking raw English Playwright errors', () => {
+    const samples = [
+      'locator.waitFor: Timeout <n>ms exceeded.',
+      'page.evaluate: Target page, context or browser has been closed',
+      'Sandbox process exited during/after scenarios',
+      'CDP endpoint <num>.<num>:9333 unreachable or #root empty after 30s',
+      'Unexpected unknown english stack error without keywords',
+    ];
+    for (const raw of samples) {
+      const zh = summarizeErrorZh(raw);
+      expect(zh).toMatch(/[\u4e00-\u9fa5]/);
+      expect(zh).not.toMatch(/[A-Za-z]{4,}/);
     }
   });
 });

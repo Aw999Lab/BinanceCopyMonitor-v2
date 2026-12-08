@@ -22,6 +22,17 @@ function scenarioLabel(name) {
   return SCENARIO_ZH_LABELS[name] ? `${SCENARIO_ZH_LABELS[name]}（${name}）` : name;
 }
 
+export function summarizeErrorZh(norm) {
+  const s = String(norm || '');
+  if (/timeout|timed out|exceeded/i.test(s)) return '等待页面元素或接口响应超时';
+  if (/target page, context or browser has been closed|browser disconnected/i.test(s)) return '页面或浏览器窗口意外关闭';
+  if (/exited during\/after scenarios|process exited/i.test(s)) return '沙箱进程在运行期间意外退出';
+  if (/unreachable|#root empty|cdp/i.test(s)) return '调试端口不可达或界面未渲染';
+  if (/panicked at/i.test(s)) return '后端进程发生异常崩溃';
+  if (/[\u4e00-\u9fa5]/.test(s) && !/[a-z]{5,}/i.test(s)) return s.slice(0, 48);
+  return '自动化巡检场景执行失败（详见正文）';
+}
+
 function parseArgs(argv) {
   let reportPath = '';
   let dryRun = false;
@@ -210,9 +221,9 @@ for (const fail of failures) {
       actions.push({ action: 'commented', issueNumber: existing.number, sig, count, url: commentUrl });
     }
   } else {
-    const shortTitleErr = norm.slice(0, 64);
+    const zhSummary = summarizeErrorZh(norm);
     const zhScene = SCENARIO_ZH_LABELS[fail.name] || fail.name;
-    const title = redact(`[自动巡检] ${zhScene}异常 (${version})：${shortTitleErr}`);
+    const title = redact(`[自动巡检] ${zhScene}异常 (${version})：${zhSummary}`);
     const labels = fail.name === 'launch-smoke'
       ? 'agent-found,dogfood,bug,P0'
       : 'agent-found,dogfood,bug';
