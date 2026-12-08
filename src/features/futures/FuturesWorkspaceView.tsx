@@ -39,8 +39,14 @@ import {
 import {
   type ChartObstacleBox,
   layoutTraderOverlayPills,
+  type TraderAxisTagLayout,
   type TraderOverlayPillInput,
 } from './traderOverlayLayout';
+import {
+  type AxisBadgeRange,
+  deoverlapAxisTagsFromLivePrice,
+  layoutRightAxisPriceTicks,
+} from './priceAxisLayout';
 import { isElfItemBullish, sortElfAnomaliesDesc } from '../anomaly-radar/elfFeed';
 import { sanitizeFundingIntervalHours } from '../anomaly-radar/fundingMath';
 import { type TickerStore, useTicker } from '../../stores/tickerStore';
@@ -471,6 +477,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const traderAxisTagsRef = useRef<TraderAxisTagLayout[]>([]);
   const [chartViewportSize, setChartViewportSize] = useState<{
     width: number;
     height: number;
@@ -1037,6 +1044,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const inspectedMa99 = inspectedIdx >= 0 ? ma99All[inspectedIdx] : null;
 
   const scaleAnchorPrice = latestBar?.close ?? activeMarkPrice ?? 0;
+  const showEmptyChartLoading = visibleBars.length === 0 && loadingChart;
 
   useEffect(() => {
     const cvs = canvasRef.current;
@@ -1109,17 +1117,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       ctx.stroke();
 
       if (visibleBars.length === 0) {
+        traderAxisTagsRef.current = [];
         ctx.fillStyle = isLight ? '#707A8A' : '#929AA5';
         ctx.font = '12px Arial';
         ctx.fillText(
-          loadingChart ? `正在加载 ${activeSymbolNorm} ${interval} K 线数据...` : '暂无 K 线数据',
+          showEmptyChartLoading ? `正在加载 ${activeSymbolNorm} ${interval} K 线数据...` : '暂无 K 线数据',
           20,
           height / 2,
         );
         return;
       }
 
-      const { minP, maxP, priceToY } = computeChartScale({
+      const { priceToY } = computeChartScale({
         width,
         height,
         visibleBars,
@@ -1130,15 +1139,6 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         fitAllLiqBands,
         liquidationBands,
       });
-
-      // Right price axis labels
-      ctx.fillStyle = '#707A8A';
-      ctx.font = '11px Arial';
-      for (let i = 0; i <= 4; i += 1) {
-        const val = maxP - ((maxP - minP) / 4) * i;
-        const y = topPad + (plotH / 4) * i;
-        ctx.fillText(formatByPrecision(val, symbolSpec.price_precision), plotW + 6, y + 4);
-      }
 
       // CoinGlass 8-band Liquidation Magnet Overlay (base bands across plot; gutter pills rendered on overlay layer)
       if (showLiqOverlay && liquidationBands.length > 0) {
@@ -1248,6 +1248,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       drawMa(ma99All, '#7358FF');
 
       // Watched Trader Entry Avg + Liquidation Estimate Lines & Pill Labels
+      traderAxisTagsRef.current = [];
       if (showTraderOverlay) {
         const pillInputs: TraderOverlayPillInput[] = [];
         const pillBg = isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(24, 26, 32, 0.92)';
@@ -1375,14 +1376,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             ctx.restore();
           }
 
-          for (const tag of axisTags) {
-            ctx.save();
-            drawRoundedPillFrame(ctx, tag.x, tag.y, tag.w, tag.h, 3, tag.bgColor, tag.borderColor);
-            ctx.font = '10px Arial';
-            ctx.fillStyle = tag.textColor;
-            ctx.fillText(tag.text, tag.textX, tag.textY);
-            ctx.restore();
-          }
+          traderAxisTagsRef.current = axisTags;
         }
       }
 
@@ -1402,7 +1396,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     liquidationBands,
     scaleAnchorPrice,
     symbolSpec.price_precision,
-    loadingChart,
+    showEmptyChartLoading,
     activeSymbolNorm,
     interval,
     chartViewportSize,
@@ -1431,17 +1425,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       if (visibleBars.length === 0) return;
 
       const isLight = settings.theme === 'Light';
-      const { axisW, plotW, candlePlotW, topPad, plotBot, priceToY } = computeChartScale({
-        width,
-        height,
-        visibleBars,
-        showTraderOverlay,
-        traderOverlayLines,
-        scaleAnchorPrice,
-        showLiqOverlay,
-        fitAllLiqBands,
-        liquidationBands,
-      });
+      const { axisW, plotW, candlePlotW, topPad, plotH, plotBot, minP, maxP, priceToY } =
+        computeChartScale({
+          width,
+          height,
+          visibleBars,
+          showTraderOverlay,
+          traderOverlayLines,
+          scaleAnchorPrice,
+          showLiqOverlay,
+          fitAllLiqBands,
+          liquidationBands,
+        });
 
       const livePriceY =
         refPrice > 0 ? Math.min(plotBot, Math.max(topPad, priceToY(refPrice))) : null;
@@ -1503,6 +1498,43 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           ctx.fillText(pill.text, pill.textX, pill.textY);
           ctx.restore();
         }
+      }
+
+      // Right price axis labels (hide grid ticks colliding with live price or trader axis tags)
+      const adjustedAxisTags = showTraderOverlay
+        ? deoverlapAxisTagsFromLivePrice(traderAxisTagsRef.current, livePriceY, topPad, plotBot)
+        : [];
+      const axisAvoidRanges: AxisBadgeRange[] = adjustedAxisTags.map((tag) => ({
+        top: tag.y,
+        bottom: tag.y + tag.h,
+      }));
+      if (livePriceY !== null) {
+        axisAvoidRanges.push({ top: livePriceY - 9, bottom: livePriceY + 9 });
+      }
+      const visibleAxisTicks = layoutRightAxisPriceTicks({
+        minP,
+        maxP,
+        topPad,
+        plotH,
+        avoidRanges: axisAvoidRanges,
+      });
+      ctx.fillStyle = '#707A8A';
+      ctx.font = '11px Arial';
+      for (const tick of visibleAxisTicks) {
+        ctx.fillText(
+          formatByPrecision(tick.price, symbolSpec.price_precision),
+          plotW + 6,
+          tick.textY,
+        );
+      }
+
+      for (const tag of adjustedAxisTags) {
+        ctx.save();
+        drawRoundedPillFrame(ctx, tag.x, tag.y, tag.w, tag.h, 3, tag.bgColor, tag.borderColor);
+        ctx.font = '10px Arial';
+        ctx.fillStyle = tag.textColor;
+        ctx.fillText(tag.text, tag.textX, tag.textY);
+        ctx.restore();
       }
 
       // Last price right-axis badge
