@@ -35,9 +35,10 @@ import {
   NotificationAndNetDrawer,
 } from './features/settings/NotificationAndNetDrawer';
 import { SquareView } from './features/square/SquareView';
+import { AutoStrategyView } from './features/strategy/AutoStrategyView';
 import { SignalToast } from './windows/alert-overlay/SignalToast';
 
-type NavSection = 'futures' | 'copy' | 'data' | 'square' | 'academy';
+type NavSection = 'futures' | 'copy' | 'data' | 'square' | 'academy' | 'strategy';
 
 const DEFAULT_ANOMALY_CONFIG: AnomalyRuleConfig = {
   rapid_move_1m_pct: 2.2,
@@ -568,11 +569,32 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
               >
                 学院
               </button>
+              <button
+                type="button"
+                className={`bn-nav-item ${section === 'strategy' ? 'active' : ''}`}
+                onClick={() => setSection('strategy')}
+              >
+                AI 策略
+              </button>
             </nav>
           )}
         </div>
 
         <div className="bn-h-right">
+          {isMobile && (
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              style={
+                section === 'strategy'
+                  ? { borderColor: 'var(--color-PrimaryYellow)', color: 'var(--color-PrimaryYellow)' }
+                  : undefined
+              }
+              onClick={() => setSection('strategy')}
+            >
+              AI策略
+            </button>
+          )}
           {runtimeProfile.sandbox && (
             <span
               className="micro-badge"
@@ -749,6 +771,8 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       {section === 'academy' && (
         <AcademyView onNavigateTarget={(target) => setSection(target)} />
       )}
+
+      {section === 'strategy' && <AutoStrategyView bridge={bridge} />}
 
       {!isMobile ? (
         section === 'futures' && (

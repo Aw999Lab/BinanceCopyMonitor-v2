@@ -6,6 +6,7 @@ members = [
     "crates/bcm-storage",
     "crates/bcm-binance",
     "crates/bcm-notify",
+    "crates/bcm-strategy",
     "crates/bcm-app",
 ]
 
@@ -20,6 +21,7 @@ bcm-binance = { path = "crates/bcm-binance" }
 bcm-core = { path = "crates/bcm-core" }
 bcm-notify = { path = "crates/bcm-notify" }
 bcm-storage = { path = "crates/bcm-storage" }
+bcm-strategy = { path = "crates/bcm-strategy" }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "system-proxy", "socks", "charset", "gzip"] }
 ring = "0.17"

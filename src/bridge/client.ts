@@ -44,6 +44,9 @@ import type {
   SquareFeedQuery,
   SquarePost,
   StoredAlertRecord,
+  StrategyConfig,
+  StrategyDashboardState,
+  StrategyPreset,
   TestChannelResult,
   TickerTick,
   TraderFullSnapshot,
@@ -105,6 +108,9 @@ export const defaultBridge: BcmBridge = {
       has_coinglass_api_key: false,
       has_binance_readonly_api_key: false,
       has_binance_readonly_api_secret: false,
+      has_binance_testnet_api_key: false,
+      has_binance_testnet_api_secret: false,
+      has_ai_filter_api_key: false,
       feishu_webhook_masked: '<empty>',
       pushplus_token_masked: '<empty>',
       wxpusher_app_token_masked: '<empty>',
@@ -113,6 +119,9 @@ export const defaultBridge: BcmBridge = {
       coinglass_api_key_masked: '<empty>',
       binance_readonly_api_key_masked: '<empty>',
       binance_readonly_api_secret_masked: '<empty>',
+      binance_testnet_api_key_masked: '<empty>',
+      binance_testnet_api_secret_masked: '<empty>',
+      ai_filter_api_key_masked: '<empty>',
       secret_storage_backend: 'Browser Preview',
     };
   },
@@ -547,4 +556,195 @@ export const defaultBridge: BcmBridge = {
     }
     return { profile: null, sandbox: false, has_alert_overlay: false };
   },
+
+  async getStrategyState() {
+    if (isTauriRuntime()) {
+      return invoke<StrategyDashboardState>('get_strategy_state');
+    }
+    return { ...localStrategyState };
+  },
+
+  async saveStrategyConfig(config: StrategyConfig) {
+    if (isTauriRuntime()) {
+      return invoke<StrategyDashboardState>('save_strategy_config', { config });
+    }
+    localStrategyState = {
+      ...localStrategyState,
+      config,
+      logs: [
+        {
+          timestamp_ms: Date.now(),
+          level: 'INFO',
+          symbol: 'SYSTEM',
+          message: `[浏览器预览] 已更新策略配置 (${config.preset})`,
+        },
+        ...localStrategyState.logs,
+      ],
+    };
+    return { ...localStrategyState };
+  },
+
+  async runStrategyBacktest(
+    symbol: string,
+    interval: string,
+    preset: StrategyPreset,
+    limit = 240,
+  ) {
+    if (isTauriRuntime()) {
+      return invoke<import('./types').BacktestReport>('run_strategy_backtest', {
+        symbol,
+        interval,
+        preset,
+        limit,
+      });
+    }
+    return buildMockBacktestReport(symbol, interval, preset);
+  },
+
+  async compareStrategyPresets(symbol: string, interval: string, limit = 240) {
+    if (isTauriRuntime()) {
+      return invoke<import('./types').BacktestReport[]>('compare_strategy_presets', {
+        symbol,
+        interval,
+        limit,
+      });
+    }
+    const presets: StrategyPreset[] = [
+      'RegimeAdaptive',
+      'TrendBreakout',
+      'MeanReversion',
+      'CompoundRollingExp',
+    ];
+    return presets.map((p) => buildMockBacktestReport(symbol, interval, p));
+  },
+
+  async resetPaperPortfolio(initialCapitalUsdt: number) {
+    if (isTauriRuntime()) {
+      return invoke<StrategyDashboardState>('reset_paper_portfolio', { initialCapitalUsdt });
+    }
+    localStrategyState = {
+      ...localStrategyState,
+      portfolio: {
+        ...localStrategyState.portfolio,
+        initial_capital_usdt: initialCapitalUsdt,
+        available_margin_usdt: initialCapitalUsdt,
+        equity_usdt: initialCapitalUsdt,
+        daily_anchor_equity_usdt: initialCapitalUsdt,
+        circuit_breaker_reason: null,
+        kill_switch_triggered: false,
+        open_positions: [],
+      },
+    };
+    return { ...localStrategyState };
+  },
+
+  async triggerStrategyKillSwitch() {
+    if (isTauriRuntime()) {
+      return invoke<StrategyDashboardState>('trigger_strategy_kill_switch');
+    }
+    localStrategyState = {
+      ...localStrategyState,
+      config: { ...localStrategyState.config, auto_enabled: false },
+      portfolio: {
+        ...localStrategyState.portfolio,
+        kill_switch_triggered: true,
+        open_positions: [],
+      },
+    };
+    return { ...localStrategyState };
+  },
+
+  async testTestnetConnection() {
+    if (isTauriRuntime()) {
+      return invoke<TestChannelResult>('test_testnet_connection');
+    }
+    return {
+      ok: true,
+      message: '[浏览器预览模式] Binance Futures Testnet 模拟连通正常 (5000.00 USDT)',
+    };
+  },
+
+  async onStrategyStateUpdated(cb: (state: StrategyDashboardState) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<StrategyDashboardState>('strategy-state-updated', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
 };
+
+let localStrategyState: StrategyDashboardState = {
+  config: {
+    auto_enabled: false,
+    mode: 'Paper',
+    preset: 'RegimeAdaptive',
+    symbols: ['BTCUSDT', 'ETHUSDT', 'MUUSDT', 'SNDKUSDT', 'CLUSDT'],
+    interval: '15m',
+    risk: {
+      risk_per_trade_pct: 1.0,
+      max_leverage: 5,
+      daily_max_drawdown_pct: 3.0,
+      max_open_positions: 2,
+      initial_capital_usdt: 1000,
+    },
+    ai_filter: {
+      enabled: false,
+      endpoint_url: 'https://api.openai.com/v1/chat/completions',
+      model: 'gpt-4o-mini',
+      timeout_secs: 6,
+    },
+  },
+  portfolio: {
+    initial_capital_usdt: 1000,
+    available_margin_usdt: 1000,
+    equity_usdt: 1000,
+    daily_anchor_equity_usdt: 1000,
+    last_day_bucket: 0,
+    circuit_breaker_reason: null,
+    kill_switch_triggered: false,
+    open_positions: [],
+    closed_trades: [],
+    last_regime: 'Ranging',
+  },
+  logs: [],
+};
+
+function buildMockBacktestReport(
+  symbol: string,
+  interval: string,
+  preset: StrategyPreset,
+): import('./types').BacktestReport {
+  const labels: Record<StrategyPreset, string> = {
+    RegimeAdaptive: 'AI 市场状态自适应 (推荐)',
+    TrendBreakout: '趋势突破跟踪 (低回撤)',
+    MeanReversion: '均值回归反打 (高胜率)',
+    CompoundRollingExp: '小资金浮盈滚仓实验 (高风险)',
+  };
+  const ret =
+    preset === 'RegimeAdaptive' ? 14.8 : preset === 'TrendBreakout' ? 11.2 : preset === 'MeanReversion' ? 8.6 : -38.4;
+  return {
+    symbol,
+    interval,
+    preset,
+    preset_label: labels[preset],
+    high_risk: preset === 'CompoundRollingExp',
+    bar_count: 240,
+    initial_capital_usdt: 1000,
+    final_equity_usdt: Number((1000 * (1 + ret / 100)).toFixed(2)),
+    total_return_pct: ret,
+    max_drawdown_pct: preset === 'CompoundRollingExp' ? 49.5 : preset === 'MeanReversion' ? 3.4 : 4.2,
+    win_rate_pct: preset === 'MeanReversion' ? 66.7 : preset === 'RegimeAdaptive' ? 56.2 : preset === 'TrendBreakout' ? 45.0 : 28.0,
+    profit_factor: preset === 'CompoundRollingExp' ? 0.62 : 2.15,
+    sharpe_ratio: preset === 'CompoundRollingExp' ? -0.9 : 2.04,
+    total_trades: 16,
+    liquidation_count: preset === 'CompoundRollingExp' ? 1 : 0,
+    equity_curve: [
+      { timestamp_ms: 1, equity_usdt: 1000, drawdown_pct: 0 },
+      { timestamp_ms: 2, equity_usdt: 1045, drawdown_pct: 0 },
+      { timestamp_ms: 3, equity_usdt: Number((1000 * (1 + ret / 100)).toFixed(2)), drawdown_pct: 2.1 },
+    ],
+    trades: [],
+  };
+}

@@ -189,6 +189,13 @@ impl Storage {
 
             CREATE INDEX IF NOT EXISTS idx_square_cached_posts_pub_desc
                 ON square_cached_posts (published_at_sec DESC);
+
+            CREATE TABLE IF NOT EXISTS strategy_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                config_json TEXT NOT NULL,
+                portfolio_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
             ",
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -250,6 +257,40 @@ impl Storage {
             "INSERT INTO kv_settings (id, json) VALUES (1, ?1)
              ON CONFLICT(id) DO UPDATE SET json = excluded.json",
             params![raw],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_strategy_state(&self) -> Result<Option<(String, String)>, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT config_json, portfolio_json FROM strategy_state WHERE id = 1",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|e| StorageError::Sqlite(e.to_string()))
+    }
+
+    pub fn save_strategy_state(
+        &self,
+        config_json: &str,
+        portfolio_json: &str,
+    ) -> Result<(), StorageError> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO strategy_state (id, config_json, portfolio_json, updated_at_ms)
+             VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+                 config_json = excluded.config_json,
+                 portfolio_json = excluded.portfolio_json,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![config_json, portfolio_json, now_ms],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
@@ -1323,5 +1364,21 @@ mod tests {
             loaded_after.popup_enabled,
             "Manual popup_enabled=true must persist once user_version >= 1"
         );
+    }
+
+    #[test]
+    fn test_strategy_state_roundtrip_and_persistence() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("strategy.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher).expect("open");
+        assert!(store.load_strategy_state().expect("empty load").is_none());
+
+        store
+            .save_strategy_state(r#"{"auto_enabled":true}"#, r#"{"equity_usdt":1050.0}"#)
+            .expect("save strategy state");
+        let loaded = store.load_strategy_state().expect("load").expect("present");
+        assert!(loaded.0.contains("auto_enabled"));
+        assert!(loaded.1.contains("1050.0"));
     }
 }

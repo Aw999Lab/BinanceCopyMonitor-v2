@@ -275,6 +275,7 @@ dependencies = [
  "bcm-core",
  "bcm-notify",
  "bcm-storage",
+ "bcm-strategy",
  "serde",
  "serde_json",
  "tauri",
@@ -343,6 +344,20 @@ dependencies = [
  "thiserror 2.0.21",
  "ts-rs",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "bcm-strategy"
+version = "0.1.0"
+dependencies = [
+ "bcm-binance",
+ "bcm-core",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "ts-rs",
 ]
 
 [[package]]

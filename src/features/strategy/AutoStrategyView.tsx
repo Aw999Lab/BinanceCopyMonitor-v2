@@ -1,0 +1,814 @@
+import { useEffect, useMemo, useState } from 'react';
+import type {
+  BacktestReport,
+  BcmBridge,
+  ExecutionMode,
+  SecretStatus,
+  StrategyConfig,
+  StrategyDashboardState,
+  StrategyPreset,
+} from '../../bridge/types';
+
+interface AutoStrategyViewProps {
+  bridge: BcmBridge;
+}
+
+const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
+  {
+    id: 'RegimeAdaptive',
+    name: 'AI 市场状态自适应 (推荐)',
+    desc: '根据 ADX + 波动率在趋势/震荡间自动切换，波动极端时自动空仓回避插针',
+  },
+  {
+    id: 'TrendBreakout',
+    name: '趋势突破跟踪 (低回撤)',
+    desc: 'EMA20/50 + 唐奇安通道突破 + 2 ATR 硬止损 + 2R 减半保本，低频稳健',
+  },
+  {
+    id: 'MeanReversion',
+    name: '均值回归反打 (高胜率)',
+    desc: 'RSI 极端超买/超卖 + 布林带拐头回归中轨 + 硬止损防单边暴跌',
+  },
+  {
+    id: 'CompoundRollingExp',
+    name: '小资金浮盈滚仓实验 (高风险)',
+    desc: '⚠️ 实验对比用：顺势浮盈 ≥ +1.5R 时分批金字塔加仓，实测高回撤/高爆仓率',
+  },
+];
+
+const QUICK_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'MUUSDT', 'SNDKUSDT', 'CLUSDT'];
+
+function formatNum(n: number, digits = 2): string {
+  if (!Number.isFinite(n)) return '--';
+  return n.toLocaleString('en-US', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}
+
+function buildEquityPolyline(report: BacktestReport): string {
+  const pts = report.equity_curve;
+  if (pts.length === 0) return '0,40 320,40';
+  const vals = pts.map((p) => p.equity_usdt);
+  const min = Math.min(...vals);
+  const max = Math.max(...vals);
+  const span = Math.max(max - min, 1);
+  return pts
+    .map((p, idx) => {
+      const x = pts.length === 1 ? 160 : (idx / (pts.length - 1)) * 320;
+      const y = 74 - ((p.equity_usdt - min) / span) * 64;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(' ');
+}
+
+export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
+  const [state, setState] = useState<StrategyDashboardState | null>(null);
+  const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(null);
+  const [btSymbol, setBtSymbol] = useState('BTCUSDT');
+  const [btInterval, setBtInterval] = useState('15m');
+  const [comparing, setComparing] = useState(false);
+  const [reports, setReports] = useState<BacktestReport[]>([]);
+  const [selectedReportPreset, setSelectedReportPreset] = useState<StrategyPreset>('RegimeAdaptive');
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const [draftConfig, setDraftConfig] = useState<StrategyConfig | null>(null);
+  const [resetCapitalInput, setResetCapitalInput] = useState('1000');
+
+  const [showApiConfig, setShowApiConfig] = useState(false);
+  const [tnKeyInput, setTnKeyInput] = useState('');
+  const [tnSecInput, setTnSecInput] = useState('');
+  const [aiKeyInput, setAiKeyInput] = useState('');
+  const [tnTestResult, setTnTestResult] = useState<string | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    void Promise.all([bridge.getStrategyState(), bridge.getSecretStatus()]).then(([st, sec]) => {
+      if (!mounted) return;
+      setState(st);
+      setDraftConfig(st.config);
+      setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
+      setSecretStatus(sec);
+    });
+
+    let unlisten: (() => void) | undefined;
+    void bridge.onStrategyStateUpdated((st) => {
+      if (!mounted) return;
+      setState(st);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, [bridge]);
+
+  const activeReport = useMemo(
+    () =>
+      reports.find((r) => r.preset === selectedReportPreset) ?? reports[0] ?? null,
+    [reports, selectedReportPreset],
+  );
+
+  const handleCompareBacktest = async () => {
+    setComparing(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const sym = btSymbol.trim().toUpperCase() || 'BTCUSDT';
+      const list = await bridge.compareStrategyPresets(sym, btInterval, 240);
+      setReports(list);
+      if (list.length > 0 && !list.some((r) => r.preset === selectedReportPreset)) {
+        setSelectedReportPreset(list[0].preset);
+      }
+      setStatusMessage(`已完成 ${sym} (${btInterval}) 最近 240 根币安实盘 K 线的 4 套策略真实回测对比`);
+    } catch (err) {
+      setErrorMessage(String(err));
+    } finally {
+      setComparing(false);
+    }
+  };
+
+  const handleSaveAndToggle = async (autoEnabled: boolean) => {
+    if (!draftConfig) return;
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const next = await bridge.saveStrategyConfig({
+        ...draftConfig,
+        auto_enabled: autoEnabled,
+      });
+      setState(next);
+      setDraftConfig(next.config);
+      setStatusMessage(
+        autoEnabled
+          ? `自动托管已启动（${next.config.mode === 'Paper' ? '本地模拟盘 Paper' : '币安测试网 Testnet'}）`
+          : '已保存风控与策略配置（托管暂停中）',
+      );
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  };
+
+  const handleKillSwitch = async () => {
+    setErrorMessage(null);
+    try {
+      const next = await bridge.triggerStrategyKillSwitch();
+      setState(next);
+      setDraftConfig(next.config);
+      setStatusMessage('已触发紧急一键全平 (Kill Switch)，所有模拟/Testnet 仓位已清仓并停止托管');
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  };
+
+  const handleResetPaper = async () => {
+    setErrorMessage(null);
+    const cap = Number(resetCapitalInput);
+    const validCap = Number.isFinite(cap) && cap >= 10 ? cap : 1000;
+    try {
+      const next = await bridge.resetPaperPortfolio(validCap);
+      setState(next);
+      setDraftConfig(next.config);
+      setStatusMessage(`模拟盘资金已重置为 ${formatNum(validCap)} USDT，熔断锁已解除`);
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  };
+
+  const handleSaveApiSecrets = async () => {
+    setErrorMessage(null);
+    try {
+      if (tnKeyInput.trim()) {
+        await bridge.saveSecret('binance_testnet_api_key', tnKeyInput.trim());
+        setTnKeyInput('');
+      }
+      if (tnSecInput.trim()) {
+        await bridge.saveSecret('binance_testnet_api_secret', tnSecInput.trim());
+        setTnSecInput('');
+      }
+      if (aiKeyInput.trim()) {
+        await bridge.saveSecret('ai_filter_api_key', aiKeyInput.trim());
+        setAiKeyInput('');
+      }
+      const refreshed = await bridge.getSecretStatus();
+      setSecretStatus(refreshed);
+      setStatusMessage('密钥已加密保存至本地密钥库');
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  };
+
+  const handleTestTestnet = async () => {
+    setErrorMessage(null);
+    try {
+      const res = await bridge.testTestnetConnection();
+      setTnTestResult(res.message);
+    } catch (err) {
+      setTnTestResult(`测试失败: ${String(err)}`);
+    }
+  };
+
+  const portfolio = state?.portfolio;
+  const isKilled = portfolio?.kill_switch_triggered ?? false;
+  const isRunning = state?.config.auto_enabled && !isKilled;
+
+  return (
+    <div style={{ padding: '16px 20px 80px', maxWidth: 1360, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
+      {/* Top Safety Banner & Kill Switch */}
+      <div
+        style={{
+          background: 'var(--color-CardBg)',
+          border: '1px solid var(--color-Line)',
+          borderRadius: 8,
+          padding: '14px 16px',
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+        }}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <h1 style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>
+              AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管
+            </h1>
+            <span
+              className="micro-badge"
+              style={{
+                background: isKilled
+                  ? 'rgba(246, 70, 93, 0.16)'
+                  : isRunning
+                    ? 'rgba(46, 189, 133, 0.16)'
+                    : 'rgba(132, 142, 156, 0.16)',
+                color: isKilled
+                  ? 'var(--color-Sell)'
+                  : isRunning
+                    ? 'var(--color-Buy)'
+                    : 'var(--color-SecondaryText)',
+                fontWeight: 700,
+              }}
+            >
+              {isKilled
+                ? '已熔断 (Kill Switch)'
+                : isRunning
+                  ? state?.config.mode === 'Paper'
+                    ? '模拟盘运行中'
+                    : 'Testnet 运行中'
+                  : '托管待启动'}
+            </span>
+          </div>
+          <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)' }}>
+            硬安全隔离：仅支持本地模拟盘与 <code className="num">testnet.binancefuture.com</code> 测试网，禁止触碰真实实盘资金；所有开仓强制附带硬止损并受 Rust <code className="num">RiskGuard</code> 约束。
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void handleKillSwitch()}
+          style={{
+            background: '#F6465D',
+            color: '#FFFFFF',
+            border: 'none',
+            borderRadius: 6,
+            padding: '10px 16px',
+            fontWeight: 700,
+            fontSize: 13,
+            cursor: 'pointer',
+          }}
+        >
+          紧急一键全平 (Kill Switch)
+        </button>
+      </div>
+
+      {(statusMessage || errorMessage) && (
+        <div
+          style={{
+            padding: '8px 12px',
+            borderRadius: 6,
+            fontSize: 12,
+            background: errorMessage ? 'rgba(246, 70, 93, 0.12)' : 'rgba(46, 189, 133, 0.12)',
+            color: errorMessage ? 'var(--color-Sell)' : 'var(--color-Buy)',
+            border: `1px solid ${errorMessage ? 'rgba(246, 70, 93, 0.35)' : 'rgba(46, 189, 133, 0.35)'}`,
+          }}
+        >
+          {errorMessage ?? statusMessage}
+        </div>
+      )}
+
+      {/* 4-Strategy Live Backtest Comparison */}
+      <section
+        style={{
+          background: 'var(--color-CardBg)',
+          border: '1px solid var(--color-Line)',
+          borderRadius: 8,
+          padding: 16,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 12,
+        }}
+      >
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+          <div>
+            <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>1. 四套策略历史回测横向对比（实盘 K 线 · 含双边手续费与滑点）</h2>
+            <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', marginTop: 2 }}>
+              真实扣除 0.05% 吃单费与 0.03% 滑点，优先模拟强平/止损触发，直观对比高收益滚仓实验与低回撤稳健方案的真实胜率与爆仓率。
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+            <select
+              aria-label="回测合约标的"
+              value={btSymbol}
+              onChange={(e) => setBtSymbol(e.target.value)}
+              style={{
+                background: 'var(--color-Input)',
+                color: 'var(--color-PrimaryText)',
+                border: '1px solid var(--color-Line)',
+                borderRadius: 4,
+                padding: '6px 10px',
+                fontSize: 12,
+              }}
+            >
+              {QUICK_SYMBOLS.map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="回测K线周期"
+              value={btInterval}
+              onChange={(e) => setBtInterval(e.target.value)}
+              style={{
+                background: 'var(--color-Input)',
+                color: 'var(--color-PrimaryText)',
+                border: '1px solid var(--color-Line)',
+                borderRadius: 4,
+                padding: '6px 10px',
+                fontSize: 12,
+              }}
+            >
+              <option value="15m">15m</option>
+              <option value="1h">1h</option>
+              <option value="4h">4h</option>
+            </select>
+            <button
+              type="button"
+              className="bn-btn-yellow"
+              disabled={comparing}
+              onClick={() => void handleCompareBacktest()}
+              style={{ padding: '7px 14px', fontSize: 12, borderRadius: 4, fontWeight: 700 }}
+            >
+              {comparing ? '回测计算中...' : '拉取币安实盘 K 线并对比 4 套策略'}
+            </button>
+          </div>
+        </div>
+
+        {reports.length > 0 ? (
+          <>
+            <div style={{ overflowX: 'auto' }}>
+              <table className="num" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+                <thead>
+                  <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)', textAlign: 'left' }}>
+                    <th style={{ padding: '8px 6px' }}>策略预设</th>
+                    <th style={{ padding: '8px 6px' }}>总收益率</th>
+                    <th style={{ padding: '8px 6px' }}>最大回撤</th>
+                    <th style={{ padding: '8px 6px' }}>胜率</th>
+                    <th style={{ padding: '8px 6px' }}>盈亏比</th>
+                    <th style={{ padding: '8px 6px' }}>夏普</th>
+                    <th style={{ padding: '8px 6px' }}>成交笔数</th>
+                    <th style={{ padding: '8px 6px' }}>强平次数</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {reports.map((rep) => {
+                    const active = rep.preset === activeReport?.preset;
+                    return (
+                      <tr
+                        key={rep.preset}
+                        onClick={() => setSelectedReportPreset(rep.preset)}
+                        style={{
+                          cursor: 'pointer',
+                          borderBottom: '1px solid var(--color-Line)',
+                          background: active ? 'rgba(252, 213, 53, 0.08)' : 'transparent',
+                        }}
+                      >
+                        <td style={{ padding: '8px 6px', fontWeight: 600 }}>
+                          {rep.preset_label}{' '}
+                          {rep.high_risk && (
+                            <span className="micro-badge" style={{ color: 'var(--color-Sell)', marginLeft: 4 }}>
+                              高爆仓风险
+                            </span>
+                          )}
+                        </td>
+                        <td
+                          style={{
+                            padding: '8px 6px',
+                            color: rep.total_return_pct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                            fontWeight: 700,
+                          }}
+                        >
+                          {rep.total_return_pct >= 0 ? '+' : ''}
+                          {formatNum(rep.total_return_pct)}%
+                        </td>
+                        <td style={{ padding: '8px 6px', color: 'var(--color-Sell)' }}>
+                          -{formatNum(rep.max_drawdown_pct)}%
+                        </td>
+                        <td style={{ padding: '8px 6px' }}>{formatNum(rep.win_rate_pct, 1)}%</td>
+                        <td style={{ padding: '8px 6px' }}>{formatNum(rep.profit_factor)}</td>
+                        <td style={{ padding: '8px 6px' }}>{formatNum(rep.sharpe_ratio)}</td>
+                        <td style={{ padding: '8px 6px' }}>{rep.total_trades}</td>
+                        <td
+                          style={{
+                            padding: '8px 6px',
+                            color: rep.liquidation_count > 0 ? 'var(--color-Sell)' : 'var(--color-SecondaryText)',
+                            fontWeight: rep.liquidation_count > 0 ? 700 : 400,
+                          }}
+                        >
+                          {rep.liquidation_count}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {activeReport && (
+              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(260px, 1fr) minmax(260px, 1fr)', gap: 12 }}>
+                <div style={{ background: 'var(--color-Bg)', borderRadius: 6, padding: 12 }}>
+                  <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
+                    资金曲线预览 · {activeReport.preset_label}（{formatNum(activeReport.initial_capital_usdt)} → {formatNum(activeReport.final_equity_usdt)} USDT）
+                  </div>
+                  <svg viewBox="0 0 320 84" style={{ width: '100%', height: 90 }}>
+                    <polyline
+                      fill="none"
+                      stroke={activeReport.total_return_pct >= 0 ? '#2EBD85' : '#F6465D'}
+                      strokeWidth="2"
+                      points={buildEquityPolyline(activeReport)}
+                    />
+                  </svg>
+                </div>
+                <div style={{ background: 'var(--color-Bg)', borderRadius: 6, padding: 12, maxHeight: 140, overflowY: 'auto' }}>
+                  <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
+                    最近回测模拟成交 ({activeReport.trades.length})
+                  </div>
+                  {activeReport.trades.length === 0 ? (
+                    <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }}>本周期未触发达标开仓信号</div>
+                  ) : (
+                    activeReport.trades.slice(-6).reverse().map((tr) => (
+                      <div key={tr.id} className="num" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, padding: '3px 0', borderBottom: '1px solid var(--color-Line)' }}>
+                        <span>
+                          {tr.side === 'Long' ? '多' : '空'} {tr.symbol} ({tr.close_reason})
+                        </span>
+                        <span style={{ color: tr.pnl_usdt >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                          {tr.pnl_usdt >= 0 ? '+' : ''}
+                          {formatNum(tr.pnl_usdt)}U ({formatNum(tr.pnl_pct, 1)}%)
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+          </>
+        ) : (
+          <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', padding: '12px 0' }}>
+            点击右上角按钮，实时拉取币安合约 K 线并对比 4 套策略的真实收益率、最大回撤与胜率。
+          </div>
+        )}
+      </section>
+
+      {/* Auto-Execution & RiskGuard Config */}
+      {draftConfig && (
+        <section
+          style={{
+            background: 'var(--color-CardBg)',
+            border: '1px solid var(--color-Line)',
+            borderRadius: 8,
+            padding: 16,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 12,
+          }}
+        >
+          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+            <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>2. 自动托管与硬风控底线 (RiskGuard)</h2>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => setShowApiConfig((v) => !v)}
+              >
+                {showApiConfig ? '收起 Testnet & AI 密钥配置' : '配置 Testnet API 与 AI 过滤'}
+              </button>
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => void handleSaveAndToggle(false)}
+              >
+                仅保存配置 / 停止托管
+              </button>
+              <button
+                type="button"
+                className="bn-btn-yellow"
+                onClick={() => void handleSaveAndToggle(true)}
+                style={{ padding: '7px 14px', fontSize: 12, borderRadius: 4, fontWeight: 700 }}
+              >
+                开启自动托管
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 10, fontSize: 12 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>执行模式</span>
+              <select
+                aria-label="执行模式"
+                value={draftConfig.mode}
+                onChange={(e) =>
+                  setDraftConfig({ ...draftConfig, mode: e.target.value as ExecutionMode })
+                }
+                style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+              >
+                <option value="Paper">本地模拟盘 (Paper · 零资金风险)</option>
+                <option value="BinanceTestnet">币安合约测试网 (Testnet)</option>
+              </select>
+            </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>主执行策略预设</span>
+              <select
+                aria-label="主执行策略预设"
+                value={draftConfig.preset}
+                onChange={(e) =>
+                  setDraftConfig({ ...draftConfig, preset: e.target.value as StrategyPreset })
+                }
+                style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+              >
+                {PRESET_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>单笔最大止损风险 (0.25%–5%)</span>
+              <input
+                type="number"
+                step="0.25"
+                min="0.25"
+                max="5"
+                value={draftConfig.risk.risk_per_trade_pct}
+                onChange={(e) =>
+                  setDraftConfig({
+                    ...draftConfig,
+                    risk: { ...draftConfig.risk, risk_per_trade_pct: Number(e.target.value) },
+                  })
+                }
+                style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+              />
+            </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>最大杠杆上限 (1x–20x)</span>
+              <input
+                type="number"
+                min="1"
+                max="20"
+                value={draftConfig.risk.max_leverage}
+                onChange={(e) =>
+                  setDraftConfig({
+                    ...draftConfig,
+                    risk: { ...draftConfig.risk, max_leverage: Number(e.target.value) },
+                  })
+                }
+                style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+              />
+            </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>日内回撤熔断线 (1%–25%)</span>
+              <input
+                type="number"
+                step="0.5"
+                min="1"
+                max="25"
+                value={draftConfig.risk.daily_max_drawdown_pct}
+                onChange={(e) =>
+                  setDraftConfig({
+                    ...draftConfig,
+                    risk: { ...draftConfig.risk, daily_max_drawdown_pct: Number(e.target.value) },
+                  })
+                }
+                style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+              />
+            </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>托管标的 (逗号分隔)</span>
+              <input
+                type="text"
+                value={draftConfig.symbols.join(',')}
+                onChange={(e) =>
+                  setDraftConfig({
+                    ...draftConfig,
+                    symbols: e.target.value
+                      .split(',')
+                      .map((s) => s.trim().toUpperCase())
+                      .filter(Boolean),
+                  })
+                }
+                style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+              />
+            </label>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', fontSize: 12, paddingTop: 4 }}>
+            <span style={{ color: 'var(--color-TertiaryText)' }}>
+              {PRESET_OPTIONS.find((o) => o.id === draftConfig.preset)?.desc}
+            </span>
+            <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input
+                aria-label="重置模拟盘本金"
+                type="number"
+                value={resetCapitalInput}
+                onChange={(e) => setResetCapitalInput(e.target.value)}
+                style={{ width: 96, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '4px 8px' }}
+              />
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => void handleResetPaper()}
+              >
+                重置模拟盘 / 解除熔断
+              </button>
+            </div>
+          </div>
+
+          {showApiConfig && (
+            <div style={{ marginTop: 6, padding: 12, borderRadius: 6, background: 'var(--color-Bg)', border: '1px solid var(--color-Line)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 12, fontSize: 12 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ fontWeight: 700 }}>
+                  Binance Futures Testnet API（加密存储：{secretStatus?.binance_testnet_api_key_masked ?? '<empty>'}）
+                </div>
+                <input
+                  type="password"
+                  placeholder="输入 Testnet API Key（仅测试网）"
+                  value={tnKeyInput}
+                  onChange={(e) => setTnKeyInput(e.target.value)}
+                  style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                />
+                <input
+                  type="password"
+                  placeholder="输入 Testnet API Secret"
+                  value={tnSecInput}
+                  onChange={(e) => setTnSecInput(e.target.value)}
+                  style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                />
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="bn-tiny-btn" onClick={() => void handleSaveApiSecrets()}>
+                    保存加密密钥
+                  </button>
+                  <button type="button" className="bn-btn-yellow" style={{ padding: '4px 10px', borderRadius: 4 }} onClick={() => void handleTestTestnet()}>
+                    测试 Testnet 连通与余额
+                  </button>
+                </div>
+                {tnTestResult && (
+                  <div style={{ color: 'var(--color-SecondaryText)' }}>{tnTestResult}</div>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+                  <input
+                    type="checkbox"
+                    checked={draftConfig.ai_filter.enabled}
+                    onChange={(e) =>
+                      setDraftConfig({
+                        ...draftConfig,
+                        ai_filter: { ...draftConfig.ai_filter, enabled: e.target.checked },
+                      })
+                    }
+                    style={{ accentColor: '#FCD535' }}
+                  />
+                  <span>启用 AI 行情共振二次过滤（OpenAI 兼容接口，只准拦截或减半）</span>
+                </label>
+                <input
+                  type="text"
+                  placeholder="Endpoint URL"
+                  value={draftConfig.ai_filter.endpoint_url}
+                  onChange={(e) =>
+                    setDraftConfig({
+                      ...draftConfig,
+                      ai_filter: { ...draftConfig.ai_filter, endpoint_url: e.target.value },
+                    })
+                  }
+                  style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                />
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    type="text"
+                    placeholder="Model (如 gpt-4o-mini)"
+                    value={draftConfig.ai_filter.model}
+                    onChange={(e) =>
+                      setDraftConfig({
+                        ...draftConfig,
+                        ai_filter: { ...draftConfig.ai_filter, model: e.target.value },
+                      })
+                    }
+                    style={{ flex: 1, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                  />
+                  <input
+                    type="password"
+                    placeholder={`AI Key (${secretStatus?.ai_filter_api_key_masked ?? '<empty>'})`}
+                    value={aiKeyInput}
+                    onChange={(e) => setAiKeyInput(e.target.value)}
+                    style={{ flex: 1, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Portfolio, Positions & Logs */}
+      <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 14 }}>
+        <div style={{ background: 'var(--color-CardBg)', border: '1px solid var(--color-Line)', borderRadius: 8, padding: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <h3 style={{ fontSize: 14, fontWeight: 700, margin: 0 }}>3. 模拟盘净值与当前持仓</h3>
+            <span className="num" style={{ fontSize: 12, color: 'var(--color-PrimaryYellow)', fontWeight: 700 }}>
+              权益 {formatNum(portfolio?.equity_usdt ?? 1000)} USDT · 可用 {formatNum(portfolio?.available_margin_usdt ?? 1000)} USDT
+            </span>
+          </div>
+          {portfolio?.circuit_breaker_reason && (
+            <div style={{ fontSize: 12, color: 'var(--color-Sell)', marginBottom: 8 }}>
+              熔断告警：{portfolio.circuit_breaker_reason}
+            </div>
+          )}
+          {!portfolio || portfolio.open_positions.length === 0 ? (
+            <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', padding: '10px 0' }}>
+              当前无自动持仓（开启自动托管后每 30 秒按已收盘 K 线严格评估）
+            </div>
+          ) : (
+            <table className="num" style={{ width: '100%', fontSize: 12, borderCollapse: 'collapse' }}>
+              <thead>
+                <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)', textAlign: 'left' }}>
+                  <th style={{ padding: '6px 4px' }}>合约</th>
+                  <th style={{ padding: '6px 4px' }}>数量 / 杠杆</th>
+                  <th style={{ padding: '6px 4px' }}>开仓 / 止损</th>
+                  <th style={{ padding: '6px 4px' }}>浮盈亏</th>
+                </tr>
+              </thead>
+              <tbody>
+                {portfolio.open_positions.map((pos) => (
+                  <tr key={pos.symbol} style={{ borderBottom: '1px solid var(--color-Line)' }}>
+                    <td style={{ padding: '6px 4px', fontWeight: 700 }}>
+                      {pos.symbol} ({pos.side === 'Long' ? '多' : '空'})
+                    </td>
+                    <td style={{ padding: '6px 4px' }}>
+                      {pos.qty} · {pos.leverage}x
+                    </td>
+                    <td style={{ padding: '6px 4px' }}>
+                      {formatNum(pos.entry_price)} / <span style={{ color: 'var(--color-Sell)' }}>{formatNum(pos.stop_price)}</span>
+                    </td>
+                    <td style={{ padding: '6px 4px', color: pos.unrealized_pnl_usdt >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                      {pos.unrealized_pnl_usdt >= 0 ? '+' : ''}
+                      {formatNum(pos.unrealized_pnl_usdt)}U
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+
+        <div style={{ background: 'var(--color-CardBg)', border: '1px solid var(--color-Line)', borderRadius: 8, padding: 14, maxHeight: 260, overflowY: 'auto' }}>
+          <h3 style={{ fontSize: 14, fontWeight: 700, margin: '0 0 10px' }}>4. 策略与风控执行日志</h3>
+          {!state || state.logs.length === 0 ? (
+            <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }}>暂无执行日志</div>
+          ) : (
+            state.logs.map((entry, idx) => (
+              <div key={`${entry.timestamp_ms}-${idx}`} className="num" style={{ fontSize: 11, padding: '4px 0', borderBottom: '1px solid var(--color-Line)' }}>
+                <span style={{ color: 'var(--color-TertiaryText)', marginRight: 6 }}>
+                  {new Date(entry.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
+                </span>
+                <span style={{ color: entry.level === 'ERROR' || entry.level === 'WARN' ? 'var(--color-Sell)' : 'var(--color-PrimaryYellow)', marginRight: 6 }}>
+                  [{entry.symbol}]
+                </span>
+                <span>{entry.message}</span>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

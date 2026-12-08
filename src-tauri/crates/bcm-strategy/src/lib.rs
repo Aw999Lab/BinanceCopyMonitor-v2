@@ -1,0 +1,20 @@
+pub mod ai_filter;
+pub mod backtest;
+pub mod indicators;
+pub mod paper;
+pub mod risk;
+pub mod strategies;
+pub mod testnet;
+
+pub use ai_filter::{evaluate_with_ai, AiDecision, AiVerdict};
+pub use backtest::{run_backtest, BacktestReport, EquityPoint, SimulatedTrade};
+pub use paper::{AutoPosition, PaperPortfolio};
+pub use risk::{
+    AiFilterConfig, ExecutionMode, OrderSizingInput, RiskGuard, StrategyConfig, StrategyPreset,
+    StrategyRiskConfig,
+};
+pub use strategies::{evaluate_signal_at, MarketRegime, SignalAction, StrategySignal};
+pub use testnet::{
+    TestnetExecutor, TestnetOrderReceipt, TestnetOrderRequest, TestnetPosition,
+    BINANCE_FUTURES_TESTNET_URL,
+};
