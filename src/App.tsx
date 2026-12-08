@@ -157,6 +157,10 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
 
   const [settings, setSettings] = useState<AppSettings>(INITIAL_SETTINGS);
   const settingsRef = useRef<AppSettings>(INITIAL_SETTINGS);
+  const settingsHydratedRef = useRef(false);
+  const settingsDirtyRef = useRef(false);
+  const pendingThemeOverrideRef = useRef<AppSettings['theme'] | null>(null);
+  const settingsSaveSeqRef = useRef(0);
   const [section, setSection] = useState<NavSection>('futures');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTabKind>('notify');
@@ -237,9 +241,23 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     let unlistenDeriv: (() => void) | undefined;
     let unlistenSquarePost: (() => void) | undefined;
     let unlistenUpdateProgress: (() => void) | undefined;
+    let unlistenSettingsUpdated: (() => void) | undefined;
 
     if (isOverlayWindow) {
-      void bridge.getSettings().then((s) => {
+      void bridge
+        .getSettings()
+        .then((s) => {
+          if (!mounted) return;
+          document.documentElement.setAttribute(
+            'data-theme',
+            s.theme === 'Light' ? 'light' : 'dark',
+          );
+          settingsRef.current = s;
+          setSettings(s);
+        })
+        .catch(() => {});
+
+      void bridge.onSettingsUpdated?.((s) => {
         if (!mounted) return;
         document.documentElement.setAttribute(
           'data-theme',
@@ -247,6 +265,8 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
         );
         settingsRef.current = s;
         setSettings(s);
+      }).then((fn) => {
+        unlistenSettingsUpdated = fn;
       });
 
       void bridge.onAlertEvent((ev) => {
@@ -263,13 +283,43 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
 
       return () => {
         mounted = false;
+        unlistenSettingsUpdated?.();
         unlistenAlerts?.();
         unlistenSilentAlerts?.();
       };
     }
 
+    void bridge
+      .getSettings()
+      .then((s) => {
+        if (!mounted) return;
+        settingsHydratedRef.current = true;
+        const pendingTheme = pendingThemeOverrideRef.current;
+        if (pendingTheme !== null) {
+          pendingThemeOverrideRef.current = null;
+          const merged: AppSettings = { ...s, theme: pendingTheme };
+          settingsDirtyRef.current = true;
+          settingsRef.current = merged;
+          setSettings(merged);
+          document.documentElement.setAttribute(
+            'data-theme',
+            merged.theme === 'Light' ? 'light' : 'dark',
+          );
+          void bridge.saveSettings(merged).catch(() => {});
+          return;
+        }
+        if (!settingsDirtyRef.current) {
+          document.documentElement.setAttribute(
+            'data-theme',
+            s.theme === 'Light' ? 'light' : 'dark',
+          );
+          settingsRef.current = s;
+          setSettings(s);
+        }
+      })
+      .catch(() => {});
+
     void Promise.all([
-      bridge.getSettings(),
       bridge.getInitialTicks(),
       bridge.listAlerts(10),
       bridge.getEndpointHealth(),
@@ -278,11 +328,10 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       bridge.listElfAnomalies(60),
       bridge.listPriceAlertRules(),
       bridge.getAnomalyRuleConfig(),
-      bridge.getDerivativesOverview('BTCUSDT', '5m').catch(() => null),
       bridge.listWatchedSquareCreators(),
       bridge.listSquareBookmarks(),
       bridge.listCachedSquarePosts(60),
-    ]).then(([s, initial, rows, eps, watched, snaps, elfs, pRules, aCfg, btcOv, sqCreators, sqBookmarks, sqCached]) => {
+    ]).then(([initial, rows, eps, watched, snaps, elfs, pRules, aCfg, sqCreators, sqBookmarks, sqCached]) => {
       if (!mounted) return;
       const nextTicks: Record<string, TickerTick> = {};
       for (const t of initial) {
@@ -292,12 +341,6 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       for (const sn of snaps) {
         nextSnaps[sn.portfolio_id] = sn;
       }
-      document.documentElement.setAttribute(
-        'data-theme',
-        s.theme === 'Light' ? 'light' : 'dark',
-      );
-      settingsRef.current = s;
-      setSettings(s);
       setTickMap((prev) => ({ ...nextTicks, ...prev }));
       setAlertHistory(rows);
       setEndpoints(eps);
@@ -306,14 +349,21 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       setElfAnomalies((prev) => mergeElfAnomalies(elfs, prev, 120));
       setPriceRules(pRules);
       setAnomalyConfig(aCfg);
-      if (btcOv) setBtcDerivatives(btcOv);
       setWatchedSquareCreators(sqCreators);
       setSquareBookmarks(sqBookmarks);
       setCachedSquarePosts(sqCached);
       if (watched.length > 0) {
         setBenchmarkTraderId((prev) => prev ?? watched[0].portfolio_id);
       }
-    });
+    }).catch(() => {});
+
+    // Fetch live BTC derivatives overview independently so slow network calls never block theme/settings hydration.
+    void bridge
+      .getDerivativesOverview('BTCUSDT', '5m')
+      .then((btcOv) => {
+        if (mounted && btcOv) setBtcDerivatives(btcOv);
+      })
+      .catch(() => {});
 
     void bridge.onTickerBatch((batch) => {
       if (!mounted) return;
@@ -466,19 +516,52 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     return () => window.clearTimeout(timer);
   }, [activeToast, isOverlayWindow, runtimeProfile.has_alert_overlay, settings.popup_enabled]);
 
-  const handleSaveSettings = async (next: AppSettings) => {
-    await bridge.saveSettings(next);
-    settingsRef.current = next;
-    setSettings(next);
+  const applyThemeAttribute = (theme: AppSettings['theme']) => {
     document.documentElement.setAttribute(
       'data-theme',
-      next.theme === 'Light' ? 'light' : 'dark',
+      theme === 'Light' ? 'light' : 'dark',
     );
   };
 
+  const handleSaveSettings = async (next: AppSettings) => {
+    const seq = ++settingsSaveSeqRef.current;
+    await bridge.saveSettings(next);
+    settingsDirtyRef.current = true;
+    settingsHydratedRef.current = true;
+    pendingThemeOverrideRef.current = null;
+    if (seq === settingsSaveSeqRef.current) {
+      settingsRef.current = next;
+      setSettings(next);
+      applyThemeAttribute(next.theme);
+    } else {
+      const merged: AppSettings = { ...next, theme: settingsRef.current.theme };
+      settingsRef.current = merged;
+      setSettings(merged);
+      applyThemeAttribute(merged.theme);
+      void bridge.saveSettings(merged).catch(() => {});
+    }
+  };
+
   const handleToggleTheme = async () => {
-    const nextTheme = settings.theme === 'Dark' ? 'Light' : 'Dark';
-    await handleSaveSettings({ ...settings, theme: nextTheme });
+    const current = settingsRef.current;
+    const baseTheme = pendingThemeOverrideRef.current ?? current.theme;
+    const nextTheme = baseTheme === 'Dark' ? 'Light' : 'Dark';
+    const next: AppSettings = { ...current, theme: nextTheme };
+    ++settingsSaveSeqRef.current;
+    settingsRef.current = next;
+    setSettings(next);
+    applyThemeAttribute(nextTheme);
+    if (!settingsHydratedRef.current) {
+      // Defer disk persistence until initial getSettings() hydrates so we never clobber saved user settings with INITIAL_SETTINGS.
+      pendingThemeOverrideRef.current = nextTheme;
+      return;
+    }
+    settingsDirtyRef.current = true;
+    try {
+      await bridge.saveSettings(next);
+    } catch {
+      // Keep immediate visual theme switch responsive even if backend persistence fails transiently.
+    }
   };
 
   const handleTriggerDemo = async () => {

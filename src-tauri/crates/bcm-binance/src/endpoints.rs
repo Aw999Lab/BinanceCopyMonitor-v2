@@ -41,6 +41,7 @@ struct ClientTarget<'a> {
 }
 
 const THROTTLE_RETRY_BACKOFF_MS: &[u64] = &[750, 1600, 3200];
+const PROBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_IP_BAN_COOLDOWN_SECS: u64 = 60;
 const MIN_IP_BAN_COOLDOWN_SECS: u64 = 5;
 const MAX_IP_BAN_COOLDOWN_SECS: u64 = 300;
@@ -51,6 +52,9 @@ pub struct EndpointPool {
     primary_uses_proxy: bool,
     fallback_proxy_client: Option<reqwest::Client>,
     prefer_fallback_proxy: AtomicBool,
+    request_timeout: Duration,
+    #[cfg(test)]
+    skip_loopback_fallback: bool,
     state: RwLock<Vec<EndpointHealth>>,
     cooldowns: RwLock<HashMap<(String, bool), Instant>>,
     rate_limit_until: RwLock<Option<Instant>>,
@@ -82,6 +86,23 @@ fn validate_custom_proxy_url(raw: &str) -> Result<String, BinanceNetError> {
     Ok(trimmed.to_string())
 }
 
+fn parse_custom_proxy(raw: &str) -> Result<reqwest::Proxy, BinanceNetError> {
+    let valid = validate_custom_proxy_url(raw)?;
+    reqwest::Proxy::all(&valid)
+        .map_err(|e| BinanceNetError::Transport(format!("invalid custom proxy url: {e}")))
+}
+
+/// Validates proxy configuration without allocating full TLS/HTTP client pools.
+pub fn validate_proxy_mode(mode: &ProxyMode) -> Result<(), BinanceNetError> {
+    match mode {
+        ProxyMode::DirectFirstAuto | ProxyMode::SystemProxy => Ok(()),
+        ProxyMode::CustomProxy { url } => {
+            let _ = parse_custom_proxy(url)?;
+            Ok(())
+        }
+    }
+}
+
 fn build_client(
     timeout: Duration,
     mode: &ProxyMode,
@@ -99,10 +120,7 @@ fn build_client(
     if force_no_proxy {
         builder = builder.no_proxy();
     } else if let ProxyMode::CustomProxy { url } = mode {
-        let valid = validate_custom_proxy_url(url)?;
-        let proxy = reqwest::Proxy::all(&valid)
-            .map_err(|e| BinanceNetError::Transport(format!("invalid custom proxy url: {e}")))?;
-        builder = builder.proxy(proxy);
+        builder = builder.proxy(parse_custom_proxy(url)?);
     }
 
     builder
@@ -162,6 +180,9 @@ impl EndpointPool {
             primary_uses_proxy,
             fallback_proxy_client,
             prefer_fallback_proxy: AtomicBool::new(false),
+            request_timeout: timeout,
+            #[cfg(test)]
+            skip_loopback_fallback: true,
             state: RwLock::new(initial_state),
             cooldowns: RwLock::new(HashMap::new()),
             rate_limit_until: RwLock::new(None),
@@ -198,10 +219,18 @@ impl EndpointPool {
             primary_uses_proxy: false,
             fallback_proxy_client: Some(fallback_client),
             prefer_fallback_proxy: AtomicBool::new(prefer_fallback),
+            request_timeout: timeout,
+            #[cfg(test)]
+            skip_loopback_fallback: true,
             state: RwLock::new(initial_state),
             cooldowns: RwLock::new(HashMap::new()),
             rate_limit_until: RwLock::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_loopback_fallback_for_test(&mut self) {
+        self.skip_loopback_fallback = false;
     }
 
     fn parse_retry_after_secs(headers: &HeaderMap) -> u64 {
@@ -218,13 +247,15 @@ impl EndpointPool {
         self.prefer_fallback_proxy.load(Ordering::Relaxed)
     }
 
-    async fn fetch_checked(
+    async fn fetch_checked_with_timeout(
         client: &reqwest::Client,
         base_url: &str,
         path_and_query: &str,
         post_body: Option<&serde_json::Value>,
+        request_timeout: Option<Duration>,
     ) -> Result<(serde_json::Value, u64), BinanceNetError> {
-        Self::fetch_checked_with_headers(client, base_url, path_and_query, post_body, None).await
+        Self::fetch_checked_inner(client, base_url, path_and_query, post_body, None, request_timeout)
+            .await
     }
 
     async fn fetch_checked_with_headers(
@@ -234,6 +265,18 @@ impl EndpointPool {
         post_body: Option<&serde_json::Value>,
         extra_headers: Option<&[(&str, &str)]>,
     ) -> Result<(serde_json::Value, u64), BinanceNetError> {
+        Self::fetch_checked_inner(client, base_url, path_and_query, post_body, extra_headers, None)
+            .await
+    }
+
+    async fn fetch_checked_inner(
+        client: &reqwest::Client,
+        base_url: &str,
+        path_and_query: &str,
+        post_body: Option<&serde_json::Value>,
+        extra_headers: Option<&[(&str, &str)]>,
+        request_timeout: Option<Duration>,
+    ) -> Result<(serde_json::Value, u64), BinanceNetError> {
         let sep = if path_and_query.starts_with('/') { "" } else { "/" };
         let url = format!("{}{}{}", base_url.trim_end_matches('/'), sep, path_and_query);
         let started = Instant::now();
@@ -242,6 +285,9 @@ impl EndpointPool {
             Some(body) => client.post(&url).json(body),
             None => client.get(&url),
         };
+        if let Some(t) = request_timeout {
+            req = req.timeout(t);
+        }
         if let Some(headers) = extra_headers {
             for (k, v) in headers {
                 req = req.header(*k, *v);
@@ -379,65 +425,111 @@ impl EndpointPool {
         };
 
         let primary_proxy = self.primary_uses_proxy;
+        let probe_timeout = self.request_timeout.min(PROBE_REQUEST_TIMEOUT);
+        #[cfg(test)]
+        let skip_loopback = self.skip_loopback_fallback;
+        #[cfg(not(test))]
+        let skip_loopback = true;
         let futures = urls.into_iter().map(|base_url| {
             let client = self.primary_client.clone();
-            let fallback = self.fallback_proxy_client.clone();
+            let fallback = self
+                .fallback_proxy_client
+                .clone()
+                .filter(|_| !skip_loopback || !base_url.starts_with("http://127.0.0.1"));
             let path = health_path.to_string();
             async move {
-                match Self::fetch_checked(&client, &base_url, &path, None).await {
-                    Ok((_, latency_ms)) => (
+                let primary_fut = Self::fetch_checked_with_timeout(
+                    &client,
+                    &base_url,
+                    &path,
+                    None,
+                    Some(probe_timeout),
+                );
+                let (primary_res, fallback_res) = match fallback {
+                    Some(sys_client) => {
+                        let fallback_fut = Self::fetch_checked_with_timeout(
+                            &sys_client,
+                            &base_url,
+                            &path,
+                            None,
+                            Some(probe_timeout),
+                        );
+                        let (p, f) = tokio::join!(primary_fut, fallback_fut);
+                        (p, Some(f))
+                    }
+                    None => (primary_fut.await, None),
+                };
+
+                let mut cooldown_updates = Vec::new();
+                let health = match primary_res {
+                    Ok((_, latency_ms)) => {
+                        cooldown_updates.push((primary_proxy, None));
+                        if let Some(fb) = fallback_res {
+                            cooldown_updates.push((true, fb.err()));
+                        }
                         EndpointHealth {
                             base_url,
                             latency_ms: Some(latency_ms),
                             healthy: true,
                             via_proxy: primary_proxy,
                             last_error: None,
-                        },
-                        None,
-                    ),
+                        }
+                    }
                     Err(primary_err) => {
-                        if let Some(sys_client) = fallback {
-                            if !base_url.starts_with("http://127.0.0.1") {
-                                if let Ok((_, latency_ms)) =
-                                    Self::fetch_checked(&sys_client, &base_url, &path, None).await
-                                {
-                                    return (
-                                        EndpointHealth {
-                                            base_url,
-                                            latency_ms: Some(latency_ms),
-                                            healthy: true,
-                                            via_proxy: true,
-                                            last_error: None,
-                                        },
-                                        None,
-                                    );
+                        cooldown_updates.push((primary_proxy, Some(primary_err.clone())));
+                        match fallback_res {
+                            Some(Ok((_, latency_ms))) => {
+                                cooldown_updates.push((true, None));
+                                EndpointHealth {
+                                    base_url,
+                                    latency_ms: Some(latency_ms),
+                                    healthy: true,
+                                    via_proxy: true,
+                                    last_error: None,
                                 }
                             }
-                        }
-                        let msg = primary_err.to_string();
-                        (
-                            EndpointHealth {
+                            Some(Err(fb_err)) => {
+                                cooldown_updates.push((true, Some(fb_err.clone())));
+                                let msg = if matches!(primary_err, BinanceNetError::Transport(_))
+                                    && !matches!(fb_err, BinanceNetError::Transport(_))
+                                {
+                                    fb_err.to_string()
+                                } else {
+                                    primary_err.to_string()
+                                };
+                                EndpointHealth {
+                                    base_url,
+                                    latency_ms: None,
+                                    healthy: false,
+                                    via_proxy: primary_proxy,
+                                    last_error: Some(msg),
+                                }
+                            }
+                            None => EndpointHealth {
                                 base_url,
                                 latency_ms: None,
                                 healthy: false,
                                 via_proxy: primary_proxy,
-                                last_error: Some(msg),
+                                last_error: Some(primary_err.to_string()),
                             },
-                            Some(primary_err),
-                        )
+                        }
                     }
-                }
+                };
+                (health, cooldown_updates)
             }
         });
 
         let probed = join_all(futures).await;
         let mut results = Vec::with_capacity(probed.len());
-        for (health, err_opt) in probed {
-            if health.healthy {
-                self.clear_cooldown(&health.base_url, health.via_proxy).await;
-            } else if let Some(err) = err_opt {
-                self.set_cooldown_from_error(&health.base_url, health.via_proxy, &err)
-                    .await;
+        for (health, cooldown_updates) in probed {
+            for (via_proxy, err_opt) in cooldown_updates {
+                match err_opt {
+                    None => self.clear_cooldown(&health.base_url, via_proxy).await,
+                    Some(err) => {
+                        self.set_cooldown_from_error(&health.base_url, via_proxy, &err)
+                            .await;
+                    }
+                }
             }
             results.push(health);
         }

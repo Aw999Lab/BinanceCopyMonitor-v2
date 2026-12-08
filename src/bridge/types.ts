@@ -182,6 +182,7 @@ export type SecretKey =
 export interface BcmBridge {
   getSettings(): Promise<AppSettings>;
   saveSettings(settings: AppSettings): Promise<void>;
+  onSettingsUpdated?(cb: (settings: AppSettings) => void): Promise<() => void>;
   saveSecret(key: SecretKey, value: string): Promise<void>;
   getSecretStatus(): Promise<SecretStatus>;
   testChannel(kind: ChannelKind): Promise<TestChannelResult>;
