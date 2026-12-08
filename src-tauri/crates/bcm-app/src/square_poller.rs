@@ -232,7 +232,10 @@ fn current_epoch_ms() -> i64 {
 
 pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
     tauri::async_runtime::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        let mut ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(30),
+        );
 
         loop {
             tokio::select! {
@@ -248,13 +251,14 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             }
 
             let client = state.square_client().await;
+            let p1_query = SquareFeedQuery {
+                tab: SquareFeedTab::Discover,
+                page_index: 1,
+                page_size: 12,
+                coin: None,
+            };
             let (p1, p2, news) = tokio::join!(
-                client.fetch_feed(&SquareFeedQuery {
-                    tab: SquareFeedTab::Discover,
-                    page_index: 1,
-                    page_size: 20,
-                    coin: None,
-                }),
+                state.get_or_fetch_square_feed(&p1_query, 15_000),
                 client.fetch_feed(&SquareFeedQuery {
                     tab: SquareFeedTab::Discover,
                     page_index: 2,
@@ -269,6 +273,18 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 }),
             );
 
+            let mut ip_banned = false;
+            let mut rate_limited = false;
+            for res in [&p1, &p2, &news] {
+                if let Err(err) = res {
+                    if err.is_ip_banned() {
+                        ip_banned = true;
+                    } else if err.is_rate_limited() {
+                        rate_limited = true;
+                    }
+                }
+            }
+
             let mut dedup: HashMap<String, SquarePost> = HashMap::new();
             for page in [p1, p2, news].into_iter().flatten() {
                 for post in page.posts {
@@ -276,6 +292,13 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 }
             }
             if dedup.is_empty() {
+                if ip_banned || rate_limited {
+                    let backoff_secs = if ip_banned { 30 } else { 15 };
+                    tokio::select! {
+                        _ = state.shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    }
+                }
                 continue;
             }
             let combined: Vec<SquarePost> = dedup.into_values().collect();

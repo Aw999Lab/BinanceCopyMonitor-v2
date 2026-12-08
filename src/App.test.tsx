@@ -2030,4 +2030,103 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(screen.getByRole('button', { name: '测试 Testnet 连通与余额' }));
     expect(await screen.findByText(/可用测试保证金 4800\.00 USDT/)).toBeInTheDocument();
   });
+
+  it('renders cached Square posts immediately on Discover while live feed refreshes, and surfaces errors without hiding cache', async () => {
+    const user = userEvent.setup();
+    let resolveFeed!: (val: Awaited<ReturnType<BcmBridge['querySquareFeed']>>) => void;
+    const pendingFeed = new Promise<Awaited<ReturnType<BcmBridge['querySquareFeed']>>>((resolve) => {
+      resolveFeed = resolve;
+    });
+
+    const cachedPost = {
+      id: 'cached-sq-1',
+      card_type: 'BUZZ_SHORT',
+      is_long_article: false,
+      title: null,
+      body: '缓存广场信号 $BTC 关键支撑验证',
+      author_id: 'UID_CACHE_1',
+      username: 'CachedTrader',
+      author_name: '缓存实盘博主',
+      author_avatar: null,
+      author_verified: false,
+      author_verification_type: 0,
+      published_at_sec: 1796538000,
+      images: [],
+      coin_tags: [],
+      hashtags: [],
+      futures_share: null,
+      quote_post: null,
+      like_count: 5,
+      comment_count: 1,
+      quote_count: 0,
+      share_count: 0,
+      view_count: 100,
+      web_link: null,
+    };
+
+    const bridge = createMockBridge({
+      listCachedSquarePosts: vi.fn().mockResolvedValue([cachedPost]),
+      querySquareFeed: vi.fn().mockReturnValueOnce(pendingFeed),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '广场' }));
+
+    // Must show cached Discover card immediately while live querySquareFeed is still pending
+    expect(await screen.findByText(/缓存广场信号 \$BTC/)).toBeInTheDocument();
+    expect(document.querySelectorAll('.sq-post-card').length).toBe(1);
+
+    // Resolving live feed updates seamlessly
+    await act(async () => {
+      resolveFeed({
+        posts: [
+          {
+            ...cachedPost,
+            id: 'live-sq-2',
+            author_name: '实时广场博主',
+            body: '最新广场快讯 $ETH 突破前高',
+          },
+        ],
+        has_more: false,
+        fetched_at_ms: 1796539020000,
+      });
+    });
+
+    expect(await screen.findAllByText('实时广场博主')).not.toHaveLength(0);
+    expect(screen.getByText(/最新广场快讯 \$ETH/)).toBeInTheDocument();
+
+    // Manual refresh passes force=true
+    vi.mocked(bridge.querySquareFeed).mockResolvedValueOnce({
+      posts: [
+        {
+          ...cachedPost,
+          id: 'live-sq-2',
+          author_name: '实时广场博主',
+          body: '最新广场快讯 $ETH 突破前高',
+        },
+      ],
+      has_more: false,
+      fetched_at_ms: 1796539025000,
+    });
+    await user.click(screen.getByRole('button', { name: '刷新动态' }));
+    await waitFor(() => {
+      expect(bridge.querySquareFeed).toHaveBeenCalledWith(
+        expect.objectContaining({ tab: 'Discover', page_index: 1 }),
+        true,
+      );
+    });
+
+    // Switching away and back to Square keeps cached posts visible even if refresh rejects (error must still show!)
+    await user.click(screen.getByRole('button', { name: '合约' }));
+    vi.mocked(bridge.querySquareFeed).mockRejectedValueOnce(new Error('All endpoints failed'));
+    await user.click(screen.getByRole('button', { name: '广场' }));
+    expect(await screen.findByText(/拉取广场动态失败：.*All endpoints failed/)).toBeInTheDocument();
+    expect(screen.getByText(/最新广场快讯 \$ETH/)).toBeInTheDocument();
+
+    // Switching to News when News rejects must NOT leak stale Discover posts into News
+    vi.mocked(bridge.querySquareFeed).mockRejectedValueOnce(new Error('News failed'));
+    await user.click(screen.getByRole('button', { name: '新闻' }));
+    expect(await screen.findByText(/拉取广场动态失败：.*News failed/)).toBeInTheDocument();
+    expect(screen.queryByText(/最新广场快讯 \$ETH/)).not.toBeInTheDocument();
+  });
 });

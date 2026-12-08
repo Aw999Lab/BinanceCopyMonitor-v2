@@ -761,6 +761,15 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           liveNewPosts={liveSquarePosts}
           onRefreshWatchedCreators={setWatchedSquareCreators}
           onRefreshBookmarks={setSquareBookmarks}
+          onCachePosts={(posts) =>
+            setCachedSquarePosts((prev) => {
+              const merged = new Map<string, SquarePost>();
+              for (const p of [...posts, ...prev]) {
+                if (!merged.has(p.id)) merged.set(p.id, p);
+              }
+              return Array.from(merged.values()).slice(0, 60);
+            })
+          }
           onJumpToFuturesChart={(sym) => {
             setActiveSymbol(sym.trim().toUpperCase() || 'BTCUSDT');
             setSection('futures');

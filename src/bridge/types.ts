@@ -220,7 +220,7 @@ export interface BcmBridge {
   onFuturesDepthUpdate(cb: (ob: OrderBookSnapshot) => void): Promise<() => void>;
   onFuturesTradeTick(cb: (tr: PublicTradeTick) => void): Promise<() => void>;
 
-  querySquareFeed(query: SquareFeedQuery): Promise<SquareFeedPage>;
+  querySquareFeed(query: SquareFeedQuery, force?: boolean): Promise<SquareFeedPage>;
   getSquareComments(postId: string, pageIndex: number, pageSize: number): Promise<SquareCommentsPage>;
   listWatchedSquareCreators(): Promise<WatchedSquareCreatorRecord[]>;
   upsertWatchedSquareCreator(record: WatchedSquareCreatorRecord): Promise<WatchedSquareCreatorRecord[]>;

@@ -4,6 +4,7 @@ pub mod copy_poller;
 pub mod square_poller;
 pub mod strategy_worker;
 
+use bcm_binance::{SquareFeedQuery, SquareFeedTab};
 use commands::{merge_ticker_into_map, AppCoreState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -201,7 +202,20 @@ pub fn run() {
                     bapi.probe_all("/bapi/futures/v1/public/future/common/get-funding-info")
                 );
                 let client = state_probe.futures_client().await;
-                if let Ok(ticks) = client.fetch_24hr_tickers().await {
+                let warm_square_query = SquareFeedQuery {
+                    tab: SquareFeedTab::Discover,
+                    page_index: 1,
+                    page_size: 12,
+                    coin: None,
+                };
+                let (ticks_res, _) = tokio::join!(
+                    client.fetch_24hr_tickers(),
+                    state_probe.get_or_fetch_square_feed(
+                        &warm_square_query,
+                        AppCoreState::SQUARE_FEED_CACHE_TTL_MS,
+                    )
+                );
+                if let Ok(ticks) = ticks_res {
                     let _ = state_probe.ticker_tx.send(ticks);
                 }
             });
