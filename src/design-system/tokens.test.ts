@@ -172,4 +172,30 @@ describe('Binance design-system layout tokens', () => {
       drawer.remove();
     }
   });
+
+  it('wraps .bn-drawer-tabs on 390px mobile without horizontal clipping, locks background scroll when open, and uses slim themed drawer scrollbar (#164)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const mobileIdx = css.indexOf('@media (max-width: 767px)');
+    expect(mobileIdx).toBeGreaterThan(-1);
+    const mobileCss = css.slice(mobileIdx);
+
+    expect(mobileCss).toMatch(/\.bn-drawer-tabs\s*\{[^}]*flex-wrap:\s*wrap;[^}]*height:\s*auto;[^}]*overflow-x:\s*visible;/s);
+    expect(mobileCss).toMatch(/\.bn-drawer-tabs\s+\.bn-line-tab\s*\{[^}]*height:\s*36px;/s);
+
+    const body = document.createElement('div');
+    body.className = 'bn-drawer-body';
+    document.body.append(body);
+    document.documentElement.classList.add('bn-drawer-open');
+    try {
+      expect(getComputedStyle(body).scrollbarWidth).toBe('thin');
+      expect(getComputedStyle(document.documentElement).overflow).toBe('hidden');
+      expect(getComputedStyle(document.body).overflow).toBe('hidden');
+    } finally {
+      document.documentElement.classList.remove('bn-drawer-open');
+      body.remove();
+    }
+  });
 });
