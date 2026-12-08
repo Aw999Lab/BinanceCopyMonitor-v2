@@ -1,0 +1,107 @@
+import { useEffect, useState } from 'react';
+import { defaultBridge } from '../../bridge/client';
+import type { AlertEvent, BcmBridge } from '../../bridge/types';
+import { SignalToast } from './SignalToast';
+
+/**
+ * Lightweight standalone window entry for `#alert-overlay`.
+ * Isolated from main terminal feature modules so the overlay window never parses or loads them.
+ */
+export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
+  const [activeToast, setActiveToast] = useState<AlertEvent | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    let settingsEventReceived = false;
+    let unlistenAlerts: (() => void) | undefined;
+    let unlistenSilentAlerts: (() => void) | undefined;
+    let unlistenSettingsUpdated: (() => void) | undefined;
+
+    void bridge
+      .getSettings()
+      .then((s) => {
+        if (!mounted || settingsEventReceived) return;
+        document.documentElement.setAttribute(
+          'data-theme',
+          s.theme === 'Light' ? 'light' : 'dark',
+        );
+      })
+      .catch(() => {});
+
+    void bridge
+      .onSettingsUpdated?.((s) => {
+        if (!mounted) return;
+        settingsEventReceived = true;
+        document.documentElement.setAttribute(
+          'data-theme',
+          s.theme === 'Light' ? 'light' : 'dark',
+        );
+      })
+      ?.then(
+        (fn) => {
+          if (!mounted) {
+            fn();
+          } else {
+            unlistenSettingsUpdated = fn;
+          }
+        },
+        () => {},
+      );
+
+    void bridge
+      .onAlertEvent((ev) => {
+        if (mounted) setActiveToast(ev);
+      })
+      .then(
+        (fn) => {
+          if (!mounted) {
+            fn();
+          } else {
+            unlistenAlerts = fn;
+          }
+        },
+        () => {},
+      );
+
+    void bridge
+      .onAlertToastSilentUpdate((ev) => {
+        if (mounted) setActiveToast(ev);
+      })
+      .then(
+        (fn) => {
+          if (!mounted) {
+            fn();
+          } else {
+            unlistenSilentAlerts = fn;
+          }
+        },
+        () => {},
+      );
+
+    return () => {
+      mounted = false;
+      unlistenSettingsUpdated?.();
+      unlistenAlerts?.();
+      unlistenSilentAlerts?.();
+    };
+  }, [bridge]);
+
+  const fallbackAlert: AlertEvent = activeToast ?? {
+    id: 'overlay-ready',
+    category: 'SystemTest',
+    severity: 'CriticalPhone',
+    cooldown_key: 'ready',
+    title: '置顶信号悬浮窗已就绪',
+    summary: '监控到带单员开平仓或短线精灵异动时将毫秒级置顶弹出。',
+    symbol: 'BTCUSDT',
+    timestamp_ms: Date.now(),
+  };
+
+  return (
+    <SignalToast
+      event={fallbackAlert}
+      standalone
+      onDismiss={() => void bridge.dismissOverlay().catch(() => {})}
+    />
+  );
+}

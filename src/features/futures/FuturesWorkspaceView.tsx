@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppSettings,
   BcmBridge,
@@ -32,9 +32,9 @@ import {
 import {
   computeChartPlotGeometry,
   layoutLiquidationBandOverlays,
-  type LiquidationOverlayLayoutResult,
 } from './liqOverlayLayout';
 import { isElfItemBullish, sortElfAnomaliesDesc } from '../anomaly-radar/elfFeed';
+import { type TickerStore, useTicker } from '../../stores/tickerStore';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
   parseFuturesSymbolInput,
@@ -102,7 +102,8 @@ interface FuturesWorkspaceProps {
   onCacheDerivatives?: (sym: string, entry: FuturesDerivativesCacheEntry) => void;
   initialViewPrefs?: Partial<FuturesViewPrefs>;
   onChangeViewPrefs?: (prefs: FuturesViewPrefs) => void;
-  tickMap: Record<string, TickerTick>;
+  tickerStore?: TickerStore;
+  tickMap?: Record<string, TickerTick>;
   alertHistory: StoredAlertRecord[];
   watchedTraders: WatchedTraderRecord[];
   traderSnapshots: Record<string, TraderFullSnapshot>;
@@ -174,7 +175,86 @@ function aggregateOrderBookLevels(
   return result;
 }
 
-export function FuturesWorkspaceView({
+function syncCanvasSize(cvs: HTMLCanvasElement, width: number, height: number) {
+  if (cvs.width !== width) cvs.width = width;
+  if (cvs.height !== height) cvs.height = height;
+}
+
+function computeChartScale({
+  width,
+  height,
+  visibleBars,
+  showTraderOverlay,
+  traderOverlayLines,
+  scaleAnchorPrice,
+  showLiqOverlay,
+  fitAllLiqBands,
+  liquidationBands,
+}: {
+  width: number;
+  height: number;
+  visibleBars: KlineBar[];
+  showTraderOverlay: boolean;
+  traderOverlayLines: TraderOverlayLine[];
+  scaleAnchorPrice: number;
+  showLiqOverlay: boolean;
+  fitAllLiqBands: boolean;
+  liquidationBands: DerivativesOverview['liquidation_bands'];
+}) {
+  const axisW = 72;
+  const plotW = Math.max(120, width - axisW);
+  const { candlePlotW } = computeChartPlotGeometry(plotW);
+  const topPad = 42;
+  const volH = 68;
+  const plotH = Math.max(140, height - topPad - volH - 18);
+  const plotBot = topPad + plotH;
+
+  let minP = Math.min(...visibleBars.map((b) => b.low));
+  let maxP = Math.max(...visibleBars.map((b) => b.high));
+
+  if (showTraderOverlay) {
+    for (const line of traderOverlayLines) {
+      if (Math.abs(line.pos.entry_price - scaleAnchorPrice) / Math.max(scaleAnchorPrice, 1) <= 0.15) {
+        minP = Math.min(minP, line.pos.entry_price);
+        maxP = Math.max(maxP, line.pos.entry_price);
+      }
+      if (
+        line.liqPrice !== null &&
+        Math.abs(line.liqPrice - scaleAnchorPrice) / Math.max(scaleAnchorPrice, 1) <= 0.15
+      ) {
+        minP = Math.min(minP, line.liqPrice);
+        maxP = Math.max(maxP, line.liqPrice);
+      }
+    }
+  }
+
+  if (showLiqOverlay && fitAllLiqBands) {
+    for (const band of liquidationBands) {
+      minP = Math.min(minP, band.band_low);
+      maxP = Math.max(maxP, band.band_high);
+    }
+  }
+
+  const span = Math.max(maxP - minP, maxP * 0.002, 1e-6);
+  minP -= span * 0.08;
+  maxP += span * 0.08;
+  const priceToY = (p: number) => topPad + ((maxP - p) / (maxP - minP)) * plotH;
+
+  return {
+    axisW,
+    plotW,
+    candlePlotW,
+    topPad,
+    volH,
+    plotH,
+    plotBot,
+    minP,
+    maxP,
+    priceToY,
+  };
+}
+
+export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   bridge,
   settings,
   activeSymbol,
@@ -187,6 +267,7 @@ export function FuturesWorkspaceView({
   onCacheDerivatives,
   initialViewPrefs,
   onChangeViewPrefs,
+  tickerStore,
   tickMap,
   alertHistory,
   watchedTraders,
@@ -331,6 +412,11 @@ export function FuturesWorkspaceView({
       : null;
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [chartViewportSize, setChartViewportSize] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
   const dragRef = useRef<{ dragging: boolean; startX: number; startOffset: number }>({
     dragging: false,
     startX: 0,
@@ -667,7 +753,8 @@ export function FuturesWorkspaceView({
     };
   }, [bridge, activeSymbolNorm, interval]);
 
-  const activeTick = tickMap[activeSymbolNorm];
+  const subscribedTick = useTicker(tickerStore, activeSymbolNorm);
+  const activeTick = subscribedTick ?? tickMap?.[activeSymbolNorm];
   const latestBar = klines.length > 0 ? klines[klines.length - 1] : null;
   const activeTradeTick =
     liveTradeTick && liveTradeTick.symbol.toUpperCase() === activeSymbolNorm ? liveTradeTick : null;
@@ -748,306 +835,258 @@ export function FuturesWorkspaceView({
   const inspectedMa25 = inspectedIdx >= 0 ? ma25All[inspectedIdx] : null;
   const inspectedMa99 = inspectedIdx >= 0 ? ma99All[inspectedIdx] : null;
 
+  const scaleAnchorPrice = latestBar?.close ?? derivatives?.mark_price ?? 0;
+
+  useEffect(() => {
+    const cvs = canvasRef.current;
+    if (!cvs) return;
+    const updateSize = (nextW: number, nextH: number) => {
+      const w = Math.round(nextW);
+      const h = Math.round(nextH);
+      if (w <= 0 || h <= 0) return;
+      setChartViewportSize((prev) =>
+        prev && prev.width === w && prev.height === h ? prev : { width: w, height: h },
+      );
+    };
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        updateSize(entry.contentRect.width, entry.contentRect.height);
+      });
+      observer.observe(cvs);
+      return () => observer.disconnect();
+    }
+    const onResize = () => updateSize(cvs.clientWidth, cvs.clientHeight);
+    onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Base K-line canvas: redraws only on bar/overlay/theme/size changes, never on crosshair or tick-only updates
   useEffect(() => {
     const cvs = canvasRef.current;
     if (!cvs || typeof cvs.getContext !== 'function') return;
-    let ctx: CanvasRenderingContext2D | null = null;
-    try {
-      ctx = cvs.getContext('2d');
-    } catch {
-      return;
-    }
-    if (!ctx) return;
-
-    const width = cvs.clientWidth || 760;
-    const height = cvs.clientHeight || 430;
-    cvs.width = width;
-    cvs.height = height;
-
-    const isLight = settings.theme === 'Light';
-    ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
-    ctx.fillRect(0, 0, width, height);
-
-    const axisW = 72;
-    const plotW = Math.max(120, width - axisW);
-    const { candlePlotW } = computeChartPlotGeometry(plotW);
-    const topPad = 42;
-    const volH = 68;
-    const plotH = Math.max(140, height - topPad - volH - 18);
-    const plotBot = topPad + plotH;
-
-    // Grid lines
-    ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(193,204,219,0.07)';
-    ctx.lineWidth = 1;
-    for (let i = 0; i <= 4; i += 1) {
-      const y = topPad + (plotH / 4) * i;
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(plotW, y);
-      ctx.stroke();
-    }
-    ctx.beginPath();
-    ctx.moveTo(plotW, 0);
-    ctx.lineTo(plotW, height);
-    ctx.stroke();
-
-    if (visibleBars.length === 0) {
-      ctx.fillStyle = isLight ? '#707A8A' : '#929AA5';
-      ctx.font = '12px Arial';
-      ctx.fillText(
-        loadingChart ? `正在加载 ${activeSymbolNorm} ${interval} K 线数据...` : '暂无 K 线数据',
-        20,
-        height / 2,
-      );
-      return;
-    }
-
-    let minP = Math.min(...visibleBars.map((b) => b.low));
-    let maxP = Math.max(...visibleBars.map((b) => b.high));
-
-    if (showTraderOverlay) {
-      for (const line of traderOverlayLines) {
-        if (Math.abs(line.pos.entry_price - refPrice) / Math.max(refPrice, 1) <= 0.15) {
-          minP = Math.min(minP, line.pos.entry_price);
-          maxP = Math.max(maxP, line.pos.entry_price);
-        }
-        if (
-          line.liqPrice !== null &&
-          Math.abs(line.liqPrice - refPrice) / Math.max(refPrice, 1) <= 0.15
-        ) {
-          minP = Math.min(minP, line.liqPrice);
-          maxP = Math.max(maxP, line.liqPrice);
-        }
+    const rafId = window.requestAnimationFrame(() => {
+      let ctx: CanvasRenderingContext2D | null = null;
+      try {
+        ctx = cvs.getContext('2d');
+      } catch {
+        return;
       }
-    }
+      if (!ctx) return;
 
-    if (showLiqOverlay && fitAllLiqBands) {
-      for (const band of liquidationBands) {
-        minP = Math.min(minP, band.band_low);
-        maxP = Math.max(maxP, band.band_high);
+      const width = chartViewportSize?.width || cvs.clientWidth || 760;
+      const height = chartViewportSize?.height || cvs.clientHeight || 430;
+      syncCanvasSize(cvs, width, height);
+      if (typeof ctx.clearRect === 'function') {
+        ctx.clearRect(0, 0, width, height);
       }
-    }
 
-    const span = Math.max(maxP - minP, maxP * 0.002, 1e-6);
-    minP -= span * 0.08;
-    maxP += span * 0.08;
-    const priceToY = (p: number) => topPad + ((maxP - p) / (maxP - minP)) * plotH;
+      const isLight = settings.theme === 'Light';
+      ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
+      ctx.fillRect(0, 0, width, height);
 
-    // Right price axis labels
-    ctx.fillStyle = '#707A8A';
-    ctx.font = '11px Arial';
-    for (let i = 0; i <= 4; i += 1) {
-      const val = maxP - ((maxP - minP) / 4) * i;
-      const y = topPad + (plotH / 4) * i;
-      ctx.fillText(formatByPrecision(val, symbolSpec.price_precision), plotW + 6, y + 4);
-    }
+      const axisW = 72;
+      const plotW = Math.max(120, width - axisW);
+      const { candlePlotW } = computeChartPlotGeometry(plotW);
+      const topPad = 42;
+      const volH = 68;
+      const plotH = Math.max(140, height - topPad - volH - 18);
+      const plotBot = topPad + plotH;
 
-    // CoinGlass 8-band Liquidation Magnet Overlay (bands across plot; pills isolated to right gutter)
-    let liqOverlay: LiquidationOverlayLayoutResult | null = null;
-    if (showLiqOverlay && liquidationBands.length > 0) {
-      ctx.font = '10px Arial';
-      liqOverlay = layoutLiquidationBandOverlays({
-        bands: liquidationBands,
-        candlePlotW,
-        plotW,
-        topPad,
-        plotBot,
-        priceToY,
-        hoverY,
-        isLight,
-        formatCompactUsd,
-        measureTextWidth: (text) => ctx.measureText(text).width,
-      });
-      for (const rect of liqOverlay.bandRects) {
-        ctx.fillStyle = rect.fillStyle;
-        ctx.fillRect(0, rect.clampedTop, plotW, rect.bandH);
-
-        ctx.save();
-        ctx.setLineDash([3, 3]);
-        ctx.strokeStyle = rect.guideColor;
-        ctx.lineWidth = rect.isHovered ? 1.25 : 1;
+      // Grid lines
+      ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(193,204,219,0.07)';
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= 4; i += 1) {
+        const y = topPad + (plotH / 4) * i;
         ctx.beginPath();
-        ctx.moveTo(rect.isHovered ? 0 : candlePlotW, rect.centerY);
-        ctx.lineTo(plotW, rect.centerY);
+        ctx.moveTo(0, y);
+        ctx.lineTo(plotW, y);
         ctx.stroke();
-        ctx.restore();
       }
-    }
-
-    // Volume bars
-    const maxVol = Math.max(1e-9, ...visibleBars.map((b) => b.volume));
-    const slotW = candlePlotW / visibleBars.length;
-    const bodyW = Math.max(2, Math.min(14, slotW * 0.68));
-    for (let i = 0; i < visibleBars.length; i += 1) {
-      const b = visibleBars[i];
-      const bull = b.close >= b.open;
-      const cx = i * slotW + slotW * 0.5;
-      const vh = (b.volume / maxVol) * (volH - 8);
-      ctx.fillStyle = bull ? 'rgba(46,189,133,0.38)' : 'rgba(246,70,93,0.38)';
-      ctx.fillRect(cx - bodyW / 2, height - 6 - vh, bodyW, vh);
-    }
-
-    // Candlesticks
-    for (let i = 0; i < visibleBars.length; i += 1) {
-      const b = visibleBars[i];
-      const bull = b.close >= b.open;
-      const color = bull ? '#2EBD85' : '#F6465D';
-      const cx = i * slotW + slotW * 0.5;
-      const yHigh = priceToY(b.high);
-      const yLow = priceToY(b.low);
-      const yOpen = priceToY(b.open);
-      const yClose = priceToY(b.close);
-      ctx.strokeStyle = color;
-      ctx.fillStyle = color;
       ctx.beginPath();
-      ctx.moveTo(cx, yHigh);
-      ctx.lineTo(cx, yLow);
+      ctx.moveTo(plotW, 0);
+      ctx.lineTo(plotW, height);
       ctx.stroke();
-      const top = Math.min(yOpen, yClose);
-      const h = Math.max(1.5, Math.abs(yClose - yOpen));
-      ctx.fillRect(cx - bodyW / 2, top, bodyW, h);
-    }
 
-    // MA(7 / 25 / 99) curves
-    const drawMa = (series: (number | null)[], stroke: string) => {
-      ctx.strokeStyle = stroke;
-      ctx.lineWidth = 1.25;
-      ctx.beginPath();
-      let started = false;
-      for (let i = 0; i < visibleBars.length; i += 1) {
-        const v = series[startIdx + i];
-        if (v === null || v === undefined) continue;
-        const cx = i * slotW + slotW * 0.5;
-        const cy = priceToY(v);
-        if (!started) {
-          ctx.moveTo(cx, cy);
-          started = true;
-        } else {
-          ctx.lineTo(cx, cy);
-        }
+      if (visibleBars.length === 0) {
+        ctx.fillStyle = isLight ? '#707A8A' : '#929AA5';
+        ctx.font = '12px Arial';
+        ctx.fillText(
+          loadingChart ? `正在加载 ${activeSymbolNorm} ${interval} K 线数据...` : '暂无 K 线数据',
+          20,
+          height / 2,
+        );
+        return;
       }
-      if (started) ctx.stroke();
-    };
-    drawMa(ma7All, '#F0B90B');
-    drawMa(ma25All, '#EB40B5');
-    drawMa(ma99All, '#7358FF');
 
-    // Last price reference dashed line
-    if (refPrice > 0) {
-      const ly = Math.min(plotBot, Math.max(topPad, priceToY(refPrice)));
-      ctx.save();
-      ctx.setLineDash([2, 3]);
-      ctx.strokeStyle = latestBar && latestBar.close >= latestBar.open ? '#2EBD85' : '#F6465D';
-      ctx.beginPath();
-      ctx.moveTo(0, ly);
-      ctx.lineTo(plotW, ly);
-      ctx.stroke();
-      ctx.restore();
-      ctx.fillStyle = latestBar && latestBar.close >= latestBar.open ? '#2EBD85' : '#F6465D';
-      ctx.fillRect(plotW + 2, ly - 9, axisW - 4, 18);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 10px Arial';
-      ctx.fillText(formatByPrecision(refPrice, symbolSpec.price_precision), plotW + 6, ly + 4);
-    }
+      const { minP, maxP, priceToY } = computeChartScale({
+        width,
+        height,
+        visibleBars,
+        showTraderOverlay,
+        traderOverlayLines,
+        scaleAnchorPrice,
+        showLiqOverlay,
+        fitAllLiqBands,
+        liquidationBands,
+      });
 
-    // Watched Trader Entry Avg + Liquidation Estimate Lines
-    if (showTraderOverlay) {
-      for (const line of traderOverlayLines) {
-        const entryY = priceToY(line.pos.entry_price);
-        if (entryY >= topPad - 6 && entryY <= plotBot + 6) {
-          const clampedEntryY = Math.min(plotBot, Math.max(topPad, entryY));
+      // Right price axis labels
+      ctx.fillStyle = '#707A8A';
+      ctx.font = '11px Arial';
+      for (let i = 0; i <= 4; i += 1) {
+        const val = maxP - ((maxP - minP) / 4) * i;
+        const y = topPad + (plotH / 4) * i;
+        ctx.fillText(formatByPrecision(val, symbolSpec.price_precision), plotW + 6, y + 4);
+      }
+
+      // CoinGlass 8-band Liquidation Magnet Overlay (base bands across plot; gutter pills rendered on overlay layer)
+      if (showLiqOverlay && liquidationBands.length > 0) {
+        ctx.font = '10px Arial';
+        const { bandRects } = layoutLiquidationBandOverlays({
+          bands: liquidationBands,
+          candlePlotW,
+          plotW,
+          topPad,
+          plotBot,
+          priceToY,
+          hoverY: null,
+          isLight,
+          formatCompactUsd,
+          measureTextWidth: (text) => ctx.measureText(text).width,
+        });
+        for (const rect of bandRects) {
+          ctx.fillStyle = rect.fillStyle;
+          ctx.fillRect(0, rect.clampedTop, plotW, rect.bandH);
+
           ctx.save();
-          ctx.setLineDash([6, 4]);
-          ctx.strokeStyle = line.isBenchmark ? '#FCD535' : '#1E80FF';
-          ctx.lineWidth = 1.5;
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = rect.guideColor;
+          ctx.lineWidth = 1;
           ctx.beginPath();
-          ctx.moveTo(0, clampedEntryY);
-          ctx.lineTo(plotW, clampedEntryY);
+          ctx.moveTo(candlePlotW, rect.centerY);
+          ctx.lineTo(plotW, rect.centerY);
           ctx.stroke();
           ctx.restore();
-
-          const sideTag = line.pos.side === 'Long' ? '做多' : '做空';
-          const levTag = line.pos.leverage
-            ? `${line.pos.leverage_inferred ? '~' : ''}${line.pos.leverage}x`
-            : '全仓';
-          ctx.fillStyle = line.isBenchmark ? '#FCD535' : '#1E80FF';
-          ctx.font = '11px Arial';
-          ctx.fillText(
-            `[${line.nickname}] ${sideTag} ${levTag} 均价 ${formatByPrecision(line.pos.entry_price, symbolSpec.price_precision)}`,
-            10,
-            Math.max(topPad + 12, clampedEntryY - 4),
-          );
         }
+      }
 
-        if (line.liqPrice !== null) {
-          const liqY = priceToY(line.liqPrice);
-          if (liqY >= topPad - 6 && liqY <= plotBot + 6) {
-            const clampedLiqY = Math.min(plotBot, Math.max(topPad, liqY));
+      // Volume bars
+      const maxVol = Math.max(1e-9, ...visibleBars.map((b) => b.volume));
+      const slotW = candlePlotW / visibleBars.length;
+      const bodyW = Math.max(2, Math.min(14, slotW * 0.68));
+      for (let i = 0; i < visibleBars.length; i += 1) {
+        const b = visibleBars[i];
+        const bull = b.close >= b.open;
+        const cx = i * slotW + slotW * 0.5;
+        const vh = (b.volume / maxVol) * (volH - 8);
+        ctx.fillStyle = bull ? 'rgba(46,189,133,0.38)' : 'rgba(246,70,93,0.38)';
+        ctx.fillRect(cx - bodyW / 2, height - 6 - vh, bodyW, vh);
+      }
+
+      // Candlesticks
+      for (let i = 0; i < visibleBars.length; i += 1) {
+        const b = visibleBars[i];
+        const bull = b.close >= b.open;
+        const color = bull ? '#2EBD85' : '#F6465D';
+        const cx = i * slotW + slotW * 0.5;
+        const yHigh = priceToY(b.high);
+        const yLow = priceToY(b.low);
+        const yOpen = priceToY(b.open);
+        const yClose = priceToY(b.close);
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(cx, yHigh);
+        ctx.lineTo(cx, yLow);
+        ctx.stroke();
+        const top = Math.min(yOpen, yClose);
+        const h = Math.max(1.5, Math.abs(yClose - yOpen));
+        ctx.fillRect(cx - bodyW / 2, top, bodyW, h);
+      }
+
+      // MA(7 / 25 / 99) curves
+      const drawMa = (series: (number | null)[], stroke: string) => {
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < visibleBars.length; i += 1) {
+          const v = series[startIdx + i];
+          if (v === null || v === undefined) continue;
+          const cx = i * slotW + slotW * 0.5;
+          const cy = priceToY(v);
+          if (!started) {
+            ctx.moveTo(cx, cy);
+            started = true;
+          } else {
+            ctx.lineTo(cx, cy);
+          }
+        }
+        if (started) ctx.stroke();
+      };
+      drawMa(ma7All, '#F0B90B');
+      drawMa(ma25All, '#EB40B5');
+      drawMa(ma99All, '#7358FF');
+
+      // Watched Trader Entry Avg + Liquidation Estimate Lines
+      if (showTraderOverlay) {
+        for (const line of traderOverlayLines) {
+          const entryY = priceToY(line.pos.entry_price);
+          if (entryY >= topPad - 6 && entryY <= plotBot + 6) {
+            const clampedEntryY = Math.min(plotBot, Math.max(topPad, entryY));
             ctx.save();
-            ctx.setLineDash([3, 3]);
-            ctx.strokeStyle = '#FF693D';
-            ctx.lineWidth = 1.25;
+            ctx.setLineDash([6, 4]);
+            ctx.strokeStyle = line.isBenchmark ? '#FCD535' : '#1E80FF';
+            ctx.lineWidth = 1.5;
             ctx.beginPath();
-            ctx.moveTo(0, clampedLiqY);
-            ctx.lineTo(plotW, clampedLiqY);
+            ctx.moveTo(0, clampedEntryY);
+            ctx.lineTo(plotW, clampedEntryY);
             ctx.stroke();
             ctx.restore();
-            ctx.fillStyle = '#FF693D';
+
+            const sideTag = line.pos.side === 'Long' ? '做多' : '做空';
+            const levTag = line.pos.leverage
+              ? `${line.pos.leverage_inferred ? '~' : ''}${line.pos.leverage}x`
+              : '全仓';
+            ctx.fillStyle = line.isBenchmark ? '#FCD535' : '#1E80FF';
             ctx.font = '11px Arial';
             ctx.fillText(
-              `[${line.nickname}] 强平估算 ${formatByPrecision(line.liqPrice, symbolSpec.price_precision)}`,
+              `[${line.nickname}] ${sideTag} ${levTag} 均价 ${formatByPrecision(line.pos.entry_price, symbolSpec.price_precision)}`,
               10,
-              Math.min(plotBot - 4, clampedLiqY + 12),
+              Math.max(topPad + 12, clampedEntryY - 4),
             );
+          }
+
+          if (line.liqPrice !== null) {
+            const liqY = priceToY(line.liqPrice);
+            if (liqY >= topPad - 6 && liqY <= plotBot + 6) {
+              const clampedLiqY = Math.min(plotBot, Math.max(topPad, liqY));
+              ctx.save();
+              ctx.setLineDash([3, 3]);
+              ctx.strokeStyle = '#FF693D';
+              ctx.lineWidth = 1.25;
+              ctx.beginPath();
+              ctx.moveTo(0, clampedLiqY);
+              ctx.lineTo(plotW, clampedLiqY);
+              ctx.stroke();
+              ctx.restore();
+              ctx.fillStyle = '#FF693D';
+              ctx.font = '11px Arial';
+              ctx.fillText(
+                `[${line.nickname}] 强平估算 ${formatByPrecision(line.liqPrice, symbolSpec.price_precision)}`,
+                10,
+                Math.min(plotBot - 4, clampedLiqY + 12),
+              );
+            }
           }
         }
       }
-    }
 
-    // Draw CoinGlass pill badges inside the clean right-side gutter (never overlapping candles)
-    if (liqOverlay && liqOverlay.pills.length > 0) {
-      ctx.font = '10px Arial';
-      for (const pill of liqOverlay.pills) {
-        ctx.save();
-        ctx.strokeStyle = pill.borderColor;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(candlePlotW, pill.guideY);
-        ctx.lineTo(pill.x, pill.y + pill.h / 2);
-        ctx.stroke();
-
-        ctx.fillStyle = pill.bgColor;
-        if (typeof ctx.roundRect === 'function') {
-          ctx.beginPath();
-          ctx.roundRect(pill.x, pill.y, pill.w, pill.h, 4);
-          ctx.fill();
-          ctx.stroke();
-        } else {
-          ctx.fillRect(pill.x, pill.y, pill.w, pill.h);
-          ctx.strokeRect(pill.x, pill.y, pill.w, pill.h);
-        }
-
-        ctx.fillStyle = pill.textColor;
-        ctx.fillText(pill.text, pill.textX, pill.textY);
-        ctx.restore();
-      }
-    }
-
-    // Crosshair
-    if (hoverIdx !== null && hoverIdx >= 0 && hoverIdx < visibleBars.length && hoverY !== null) {
-      const cx = hoverIdx * slotW + slotW * 0.5;
-      const cy = Math.min(plotBot, Math.max(topPad, hoverY));
-      ctx.save();
-      ctx.setLineDash([4, 4]);
-      ctx.strokeStyle = 'rgba(146,154,165,0.6)';
-      ctx.beginPath();
-      ctx.moveTo(cx, topPad);
-      ctx.lineTo(cx, plotBot);
-      ctx.moveTo(0, cy);
-      ctx.lineTo(plotW, cy);
-      ctx.stroke();
-      ctx.restore();
-    }
+    });
+    return () => window.cancelAnimationFrame(rafId);
   }, [
     visibleBars,
     startIdx,
@@ -1060,14 +1099,155 @@ export function FuturesWorkspaceView({
     fitAllLiqBands,
     traderOverlayLines,
     liquidationBands,
-    refPrice,
-    latestBar,
+    scaleAnchorPrice,
     symbolSpec.price_precision,
     loadingChart,
     activeSymbolNorm,
     interval,
+    chartViewportSize,
+  ]);
+
+  // Lightweight overlay canvas: redraws only hovered band highlight, live price reference line, and crosshair
+  useEffect(() => {
+    const cvs = overlayCanvasRef.current;
+    if (!cvs || typeof cvs.getContext !== 'function') return;
+    const rafId = window.requestAnimationFrame(() => {
+      let ctx: CanvasRenderingContext2D | null = null;
+      try {
+        ctx = cvs.getContext('2d');
+      } catch {
+        return;
+      }
+      if (!ctx) return;
+
+      const baseCvs = canvasRef.current;
+      const width = chartViewportSize?.width || baseCvs?.clientWidth || cvs.clientWidth || 760;
+      const height = chartViewportSize?.height || baseCvs?.clientHeight || cvs.clientHeight || 430;
+      syncCanvasSize(cvs, width, height);
+      if (typeof ctx.clearRect === 'function') {
+        ctx.clearRect(0, 0, width, height);
+      }
+      if (visibleBars.length === 0) return;
+
+      const isLight = settings.theme === 'Light';
+      const { axisW, plotW, candlePlotW, topPad, plotBot, priceToY } = computeChartScale({
+        width,
+        height,
+        visibleBars,
+        showTraderOverlay,
+        traderOverlayLines,
+        scaleAnchorPrice,
+        showLiqOverlay,
+        fitAllLiqBands,
+        liquidationBands,
+      });
+
+      if (showLiqOverlay && liquidationBands.length > 0) {
+        ctx.font = '10px Arial';
+        const overlayLiq = layoutLiquidationBandOverlays({
+          bands: liquidationBands,
+          candlePlotW,
+          plotW,
+          topPad,
+          plotBot,
+          priceToY,
+          hoverY,
+          isLight,
+          formatCompactUsd,
+          measureTextWidth: (text) => ctx.measureText(text).width,
+        });
+        for (const rect of overlayLiq.bandRects) {
+          if (!rect.isHovered) continue;
+          ctx.fillStyle = rect.fillStyle;
+          ctx.fillRect(0, rect.clampedTop, plotW, rect.bandH);
+
+          ctx.save();
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = rect.guideColor;
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.moveTo(0, rect.centerY);
+          ctx.lineTo(plotW, rect.centerY);
+          ctx.stroke();
+          ctx.restore();
+        }
+        // Draw all right-gutter pills here so hover priority re-slots cleanly without duplicating base pills
+        for (const pill of overlayLiq.pills) {
+          ctx.save();
+          ctx.strokeStyle = pill.borderColor;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(candlePlotW, pill.guideY);
+          ctx.lineTo(pill.x, pill.y + pill.h / 2);
+          ctx.stroke();
+
+          ctx.fillStyle = pill.bgColor;
+          if (typeof ctx.roundRect === 'function') {
+            ctx.beginPath();
+            ctx.roundRect(pill.x, pill.y, pill.w, pill.h, 4);
+            ctx.fill();
+            ctx.stroke();
+          } else {
+            ctx.fillRect(pill.x, pill.y, pill.w, pill.h);
+            ctx.strokeRect(pill.x, pill.y, pill.w, pill.h);
+          }
+          ctx.fillStyle = pill.textColor;
+          ctx.fillText(pill.text, pill.textX, pill.textY);
+          ctx.restore();
+        }
+      }
+
+      // Last price reference dashed line
+      if (refPrice > 0) {
+        const ly = Math.min(plotBot, Math.max(topPad, priceToY(refPrice)));
+        ctx.save();
+        ctx.setLineDash([2, 3]);
+        ctx.strokeStyle = latestBar && latestBar.close >= latestBar.open ? '#2EBD85' : '#F6465D';
+        ctx.beginPath();
+        ctx.moveTo(0, ly);
+        ctx.lineTo(plotW, ly);
+        ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = latestBar && latestBar.close >= latestBar.open ? '#2EBD85' : '#F6465D';
+        ctx.fillRect(plotW + 2, ly - 9, axisW - 4, 18);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = 'bold 10px Arial';
+        ctx.fillText(formatByPrecision(refPrice, symbolSpec.price_precision), plotW + 6, ly + 4);
+      }
+
+      // Crosshair
+      if (hoverIdx !== null && hoverIdx >= 0 && hoverIdx < visibleBars.length && hoverY !== null) {
+        const slotW = candlePlotW / visibleBars.length;
+        const cx = hoverIdx * slotW + slotW * 0.5;
+        const cy = Math.min(plotBot, Math.max(topPad, hoverY));
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.strokeStyle = 'rgba(146,154,165,0.6)';
+        ctx.beginPath();
+        ctx.moveTo(cx, topPad);
+        ctx.lineTo(cx, plotBot);
+        ctx.moveTo(0, cy);
+        ctx.lineTo(plotW, cy);
+        ctx.stroke();
+        ctx.restore();
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    visibleBars,
+    settings.theme,
+    showTraderOverlay,
+    showLiqOverlay,
+    fitAllLiqBands,
+    traderOverlayLines,
+    liquidationBands,
+    scaleAnchorPrice,
+    refPrice,
+    latestBar,
+    symbolSpec.price_precision,
     hoverIdx,
     hoverY,
+    chartViewportSize,
   ]);
 
   // Benchmark trader & symbol-aware proportional copy sizing
@@ -1516,58 +1696,71 @@ export function FuturesWorkspaceView({
             <div className="draw-bar">
               <DrawBarIcons />
             </div>
-            <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden' }}>
-              <canvas
-                ref={canvasRef}
-                style={{ width: '100%', height: '100%', display: 'block', cursor: 'crosshair' }}
-                onMouseDown={(e) => {
-                  dragRef.current = {
-                    dragging: true,
-                    startX: e.clientX,
-                    startOffset: panOffset,
-                  };
-                }}
-                onMouseUp={() => {
-                  dragRef.current.dragging = false;
-                }}
-                onMouseLeave={() => {
-                  dragRef.current.dragging = false;
+            <div
+              style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden', cursor: 'crosshair' }}
+              onMouseDown={(e) => {
+                dragRef.current = {
+                  dragging: true,
+                  startX: e.clientX,
+                  startOffset: panOffset,
+                };
+              }}
+              onMouseUp={() => {
+                dragRef.current.dragging = false;
+              }}
+              onMouseLeave={() => {
+                dragRef.current.dragging = false;
+                setHoverIdx(null);
+                setHoverY(null);
+              }}
+              onMouseMove={(e) => {
+                const rect = (canvasRef.current ?? e.currentTarget).getBoundingClientRect();
+                const plotW = Math.max(120, rect.width - 72);
+                const { candlePlotW } = computeChartPlotGeometry(plotW);
+                const relX = e.clientX - rect.left;
+                const relY = e.clientY - rect.top;
+                if (dragRef.current.dragging && visibleBars.length > 0) {
+                  const dx = e.clientX - dragRef.current.startX;
+                  const barShift = Math.round((dx / candlePlotW) * visibleBars.length);
+                  const maxOff = Math.max(0, klines.length - visibleCount);
+                  setPanOffset(
+                    Math.min(maxOff, Math.max(0, dragRef.current.startOffset + barShift)),
+                  );
+                }
+                if (relX >= 0 && relX <= plotW && visibleBars.length > 0) {
+                  const idx = Math.min(
+                    visibleBars.length - 1,
+                    Math.max(0, Math.floor((relX / candlePlotW) * visibleBars.length)),
+                  );
+                  if (idx !== hoverIdx) {
+                    setHoverIdx(idx);
+                  }
+                  if (hoverY === null || Math.abs(hoverY - relY) >= 2) {
+                    setHoverY(relY);
+                  }
+                } else if (hoverIdx !== null || hoverY !== null) {
                   setHoverIdx(null);
                   setHoverY(null);
-                }}
-                onMouseMove={(e) => {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const plotW = Math.max(120, rect.width - 72);
-                  const { candlePlotW } = computeChartPlotGeometry(plotW);
-                  const relX = e.clientX - rect.left;
-                  const relY = e.clientY - rect.top;
-                  if (dragRef.current.dragging && visibleBars.length > 0) {
-                    const dx = e.clientX - dragRef.current.startX;
-                    const barShift = Math.round((dx / candlePlotW) * visibleBars.length);
-                    const maxOff = Math.max(0, klines.length - visibleCount);
-                    setPanOffset(
-                      Math.min(maxOff, Math.max(0, dragRef.current.startOffset + barShift)),
-                    );
-                  }
-                  if (relX >= 0 && relX <= plotW && visibleBars.length > 0) {
-                    const idx = Math.min(
-                      visibleBars.length - 1,
-                      Math.max(0, Math.floor((relX / candlePlotW) * visibleBars.length)),
-                    );
-                    if (idx !== hoverIdx) {
-                      setHoverIdx(idx);
-                    }
-                    if (hoverY === null || Math.abs(hoverY - relY) >= 2) {
-                      setHoverY(relY);
-                    }
-                  } else if (hoverIdx !== null || hoverY !== null) {
-                    setHoverIdx(null);
-                    setHoverY(null);
-                  }
-                }}
-                onWheel={(e) => {
-                  const delta = e.deltaY > 0 ? 10 : -10;
-                  setVisibleCount((prev) => Math.min(200, Math.max(20, prev + delta)));
+                }
+              }}
+              onWheel={(e) => {
+                const delta = e.deltaY > 0 ? 10 : -10;
+                setVisibleCount((prev) => Math.min(200, Math.max(20, prev + delta)));
+              }}
+            >
+              <canvas
+                ref={canvasRef}
+                style={{ width: '100%', height: '100%', display: 'block' }}
+              />
+              <canvas
+                ref={overlayCanvasRef}
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  width: '100%',
+                  height: '100%',
+                  display: 'block',
+                  pointerEvents: 'none',
                 }}
               />
 
@@ -2696,4 +2889,4 @@ export function FuturesWorkspaceView({
       </div>
     </main>
   );
-}
+});
