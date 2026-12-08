@@ -38,6 +38,7 @@ struct ClientTarget<'a> {
     via_proxy: bool,
     skip_loopback: bool,
     record_failures: bool,
+    abort_if_proxy_preferred: bool,
 }
 
 const THROTTLE_RETRY_BACKOFF_MS: &[u64] = &[750, 1600, 3200];
@@ -245,6 +246,11 @@ impl EndpointPool {
     #[cfg(test)]
     pub(crate) fn prefers_fallback_proxy(&self) -> bool {
         self.prefer_fallback_proxy.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_prefer_fallback_proxy_for_test(&self, val: bool) {
+        self.prefer_fallback_proxy.store(val, Ordering::Relaxed);
     }
 
     async fn fetch_checked_with_timeout(
@@ -581,6 +587,9 @@ impl EndpointPool {
         let mut any_throttle = false;
 
         for base_url in urls {
+            if target.abort_if_proxy_preferred && self.prefer_fallback_proxy.load(Ordering::Relaxed) {
+                break;
+            }
             if target.skip_loopback && base_url.starts_with("http://127.0.0.1") {
                 continue;
             }
@@ -673,7 +682,11 @@ impl EndpointPool {
                     any_non_transport,
                     any_throttle,
                 }) => {
-                    if any_throttle && attempt < THROTTLE_RETRY_BACKOFF_MS.len() {
+                    if any_throttle
+                        && attempt < THROTTLE_RETRY_BACKOFF_MS.len()
+                        && !(target.abort_if_proxy_preferred
+                            && self.prefer_fallback_proxy.load(Ordering::Relaxed))
+                    {
                         let delay_ms = THROTTLE_RETRY_BACKOFF_MS[attempt];
                         attempt += 1;
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -716,6 +729,7 @@ impl EndpointPool {
                     via_proxy: true,
                     skip_loopback: true,
                     record_failures: true,
+                    abort_if_proxy_preferred: false,
                 };
                 match self
                     .try_client_with_throttle_retries(&proxy_target, &urls, &req)
@@ -744,6 +758,9 @@ impl EndpointPool {
             via_proxy: self.primary_uses_proxy,
             skip_loopback: false,
             record_failures: preferred_proxy_transport_errors.is_none(),
+            abort_if_proxy_preferred: !tried_fallback_proxy
+                && !self.primary_uses_proxy
+                && self.fallback_proxy_client.is_some(),
         };
         let primary_errors = match self
             .try_client_with_throttle_retries(&primary_target, &urls, &req)
@@ -759,6 +776,7 @@ impl EndpointPool {
             Err(ClientPassFailure::Endpoints { errors, .. }) => errors,
         };
 
+        let mut fallback_transport_errors: Option<Vec<String>> = None;
         if !tried_fallback_proxy {
             if let Some(sys_client) = &self.fallback_proxy_client {
                 let proxy_target = ClientTarget {
@@ -766,6 +784,7 @@ impl EndpointPool {
                     via_proxy: true,
                     skip_loopback: true,
                     record_failures: true,
+                    abort_if_proxy_preferred: false,
                 };
                 match self
                     .try_client_with_throttle_retries(&proxy_target, &urls, &req)
@@ -787,6 +806,7 @@ impl EndpointPool {
                                 sys_errors.join("; "),
                             ));
                         }
+                        fallback_transport_errors = Some(sys_errors);
                     }
                 }
             }
@@ -798,9 +818,11 @@ impl EndpointPool {
             ));
         }
 
-        Err(BinanceNetError::AllEndpointsFailed(
-            primary_errors.join("; "),
-        ))
+        let mut all_errors = primary_errors;
+        if let Some(sys_errors) = fallback_transport_errors {
+            all_errors.extend(sys_errors);
+        }
+        Err(BinanceNetError::AllEndpointsFailed(all_errors.join("; ")))
     }
 
     async fn record_outcome(

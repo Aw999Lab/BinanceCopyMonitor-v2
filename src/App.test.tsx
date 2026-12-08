@@ -2263,7 +2263,18 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     vi.mocked(bridge.querySquareFeed).mockRejectedValueOnce(new Error('News failed'));
     await user.click(screen.getAllByRole('button', { name: '新闻' })[0]);
     expect(await screen.findByText(/拉取广场动态失败：.*News failed/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重试加载' })).toBeInTheDocument();
+    expect(screen.queryByText('当前筛选条件下暂无动态。')).not.toBeInTheDocument();
     expect(screen.queryByText(/最新广场快讯 \$ETH/)).not.toBeInTheDocument();
+
+    // Switching from failed News to Bookmarks or Watched clears stale error and renders empty state
+    await user.click(screen.getAllByRole('button', { name: /书签 \(0\)/ })[0]);
+    expect(screen.getByText(/暂无本地收藏的帖子/)).toBeInTheDocument();
+    expect(screen.queryByText(/News failed/)).not.toBeInTheDocument();
+
+    await user.click(screen.getAllByRole('button', { name: /监控博主 \(0\)/ })[0]);
+    expect(screen.getByText(/暂无已监控创作者的匹配动态/)).toBeInTheDocument();
+    expect(screen.queryByText(/News failed/)).not.toBeInTheDocument();
   });
 
   it('shows copy-trading loading feedback instead of blank void while pending and supports retry/refresh (#105)', async () => {
@@ -3227,5 +3238,73 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     } finally {
       window.location.hash = origHash;
     }
+  });
+
+  it('hydrates cached Square posts from SQLite when switching to 广场 after startup pre-warm populates storage', async () => {
+    const user = userEvent.setup();
+    const warmedPost = {
+      id: 'warmed-sq-106',
+      card_type: 'BUZZ_SHORT',
+      is_long_article: false,
+      title: null,
+      body: '启动预热写入 SQLite 的广场快讯 $BTCUSDT',
+      author_id: 'uid-warm-106',
+      username: 'warm_sq',
+      author_name: '预热信号源',
+      author_avatar: null,
+      author_verified: true,
+      author_verification_type: 1,
+      published_at_sec: 1796538800,
+      images: [],
+      coin_tags: [
+        {
+          code: 'BTC',
+          futures_symbol: 'BTCUSDT',
+          price: '96500',
+          price_change_pct: 2.1,
+          logo_url: null,
+        },
+      ],
+      hashtags: [],
+      futures_share: null,
+      quote_post: null,
+      like_count: 12,
+      comment_count: 2,
+      quote_count: 0,
+      share_count: 0,
+      view_count: 320,
+      web_link: null,
+    };
+
+    let resolveDeriv!: (v: null) => void;
+    const deferredDeriv = new Promise<null>((r) => {
+      resolveDeriv = r;
+    });
+    const pendingFeed = new Promise<never>(() => {});
+    const listCachedSquarePosts = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([warmedPost]);
+
+    const bridge = createMockBridge({
+      listCachedSquarePosts,
+      getDerivativesOverview: vi.fn().mockReturnValue(deferredDeriv),
+      querySquareFeed: vi.fn().mockReturnValue(pendingFeed),
+    });
+
+    render(<App bridge={bridge} />);
+    await screen.findByText('合约');
+
+    await user.click(screen.getByRole('button', { name: '广场' }));
+
+    expect(await screen.findByText(/启动预热写入 SQLite 的广场快讯 \$BTCUSDT/)).toBeInTheDocument();
+    expect(document.querySelectorAll('.sq-post-card').length).toBe(1);
+
+    // Late-resolving startup Promise.all must NOT overwrite newly hydrated cachedSquarePosts with stale []
+    await act(async () => {
+      resolveDeriv(null);
+    });
+    expect(screen.getByText(/启动预热写入 SQLite 的广场快讯 \$BTCUSDT/)).toBeInTheDocument();
+    expect(document.querySelectorAll('.sq-post-card').length).toBe(1);
   });
 });
