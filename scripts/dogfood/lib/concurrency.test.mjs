@@ -132,4 +132,168 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('scopes Test-SandboxExePath strictly to dogfood-runs/bin and rejects user client paths', () => {
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-sandbox-exe-'));
+    try {
+      const sandboxExe = path.join(tmpRepo, 'dogfood-runs', 'bin', 'v0.5.3', 'binance-copy-monitor.exe');
+      const userExe = path.join(tmpRepo, 'AppData', 'Local', 'Binance', 'binance-copy-monitor.exe');
+      const psCmd = `
+        . '${scriptPath}';
+        $a = Test-SandboxExePath -ExecutablePath '${sandboxExe}' -RepoRoot '${tmpRepo}';
+        $b = Test-SandboxExePath -ExecutablePath '${userExe}' -RepoRoot '${tmpRepo}';
+        $c = Test-SandboxExePath -ExecutablePath '' -RepoRoot '${tmpRepo}';
+        "$a,$b,$c"
+      `;
+      const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+
+      expect(res.status).toBe(0);
+      expect((res.stdout || '').trim()).toBe('True,False,False');
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('detects active vs expired .ai-user.lock via Test-AiUserLockActive', () => {
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-ai-lock-'));
+    try {
+      const aiDir = path.join(tmpRepo, 'dogfood-runs', 'ai-user');
+      fs.mkdirSync(aiDir, { recursive: true });
+      const lockFile = path.join(aiDir, '.ai-user.lock');
+
+      const freshIso = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+      const staleIso = new Date(Date.now() - 40 * 60 * 1000).toISOString();
+
+      const psCmd = `
+        . '${scriptPath}';
+        $missing = Test-AiUserLockActive -RepoRoot '${tmpRepo}' -MaxAgeMinutes 20;
+        '{"conversationId":"conv-1","acquiredAtUtc":"${freshIso}"}' | Set-Content -LiteralPath '${lockFile}' -Encoding UTF8;
+        $fresh = Test-AiUserLockActive -RepoRoot '${tmpRepo}' -MaxAgeMinutes 20;
+        '{"conversationId":"conv-2","acquiredAtUtc":"${staleIso}"}' | Set-Content -LiteralPath '${lockFile}' -Encoding UTF8;
+        $stale = Test-AiUserLockActive -RepoRoot '${tmpRepo}' -MaxAgeMinutes 20;
+        'not-json' | Set-Content -LiteralPath '${lockFile}' -Encoding UTF8;
+        $bad = Test-AiUserLockActive -RepoRoot '${tmpRepo}' -MaxAgeMinutes 20;
+        "$missing,$fresh,$stale,$bad"
+      `;
+      const offlineEnv = { ...process.env };
+      delete offlineEnv.ANTIGRAVITY_LS_ADDRESS;
+      delete offlineEnv.ANTIGRAVITY_CSRF_TOKEN;
+      const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
+        encoding: 'utf8',
+        env: offlineEnv,
+        timeout: 15000,
+      });
+
+      expect(res.status).toBe(0);
+      expect((res.stdout || '').trim()).toBe('False,True,False,False');
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('causes run.ps1 to exit 2 (BLOCKED) when .ai-user.lock is actively held', () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-run-ailock-'));
+    try {
+      const tmpLib = path.join(tmpRepo, 'scripts', 'dogfood', 'lib');
+      const aiDir = path.join(tmpRepo, 'dogfood-runs', 'ai-user');
+      fs.mkdirSync(tmpLib, { recursive: true });
+      fs.mkdirSync(aiDir, { recursive: true });
+      fs.copyFileSync(path.join(DOGFOOD_DIR, 'run.ps1'), path.join(tmpRepo, 'scripts', 'dogfood', 'run.ps1'));
+      fs.copyFileSync(path.join(LIB_DIR, 'concurrency.ps1'), path.join(tmpLib, 'concurrency.ps1'));
+
+      const freshIso = new Date().toISOString();
+      fs.writeFileSync(
+        path.join(aiDir, '.ai-user.lock'),
+        JSON.stringify({ conversationId: 'conv-active', acquiredAtUtc: freshIso }),
+        'utf8',
+      );
+
+      const offlineEnv = { ...process.env };
+      delete offlineEnv.ANTIGRAVITY_LS_ADDRESS;
+      delete offlineEnv.ANTIGRAVITY_CSRF_TOKEN;
+      const res = spawnSync(
+        resolvePwsh(),
+        ['-NoProfile', '-File', path.join(tmpRepo, 'scripts', 'dogfood', 'run.ps1'), '-SkipInstall'],
+        { encoding: 'utf8', env: offlineEnv, timeout: 15000 },
+      );
+
+      const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
+      expect(res.status).toBe(2);
+      expect(combined).toMatch(/BLOCKED:.*ai-user\.lock/i);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('waits and retries in ensure-sandbox.ps1 when launch-smoke exits 2 due to concurrent dogfood', () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-ensure-retry-'));
+    try {
+      const tmpLib = path.join(tmpRepo, 'scripts', 'dogfood', 'lib');
+      const pwDir = path.join(tmpRepo, 'node_modules', 'playwright-core');
+      fs.mkdirSync(tmpLib, { recursive: true });
+      fs.mkdirSync(pwDir, { recursive: true });
+      fs.writeFileSync(path.join(pwDir, 'package.json'), '{"name":"playwright-core"}', 'utf8');
+
+      fs.copyFileSync(
+        path.join(DOGFOOD_DIR, 'ensure-sandbox.ps1'),
+        path.join(tmpRepo, 'scripts', 'dogfood', 'ensure-sandbox.ps1'),
+      );
+      fs.copyFileSync(path.join(LIB_DIR, 'concurrency.ps1'), path.join(tmpLib, 'concurrency.ps1'));
+
+      const marker = path.join(tmpRepo, 'smoke-count.txt');
+      fs.writeFileSync(
+        path.join(tmpRepo, 'scripts', 'dogfood', 'launch-smoke.ps1'),
+        `param([string]$Exe,[int]$Seconds,[int]$Port,[switch]$Sandbox)
+$c = if (Test-Path '${marker}') { [int](Get-Content '${marker}' -Raw) } else { 0 }
+$c++
+Set-Content '${marker}' -Value "$c" -NoNewline
+if ($c -eq 1) {
+  Write-Host "BLOCKED: Concurrent dogfood/smoke process detected (PID=99999)."
+  exit 2
+}
+Write-Host "LAUNCH SMOKE PASSED"
+exit 0
+`,
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(tmpLib, 'check-cdp.mjs'),
+        'process.exit(0);\n',
+        'utf8',
+      );
+      const dummyExe = path.join(tmpRepo, 'binance-copy-monitor.exe');
+      fs.writeFileSync(dummyExe, 'dummy', 'utf8');
+
+      const res = spawnSync(
+        resolvePwsh(),
+        [
+          '-NoProfile',
+          '-File',
+          path.join(tmpRepo, 'scripts', 'dogfood', 'ensure-sandbox.ps1'),
+          '-Exe',
+          dummyExe,
+          '-Port',
+          '19333',
+          '-Seconds',
+          '1',
+          '-WaitConcurrentSeconds',
+          '8',
+          '-PollConcurrentSeconds',
+          '1',
+        ],
+        { encoding: 'utf8', timeout: 45000 },
+      );
+
+      expect(res.status).toBe(0);
+      expect(fs.readFileSync(marker, 'utf8')).toBe('2');
+      expect(res.stdout || '').toContain('"sandbox":true');
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  }, 60000);
 });

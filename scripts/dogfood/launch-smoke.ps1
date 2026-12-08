@@ -17,6 +17,11 @@ $ExePath = (Resolve-Path $Exe).Path
 $ExeName = [System.IO.Path]::GetFileName($ExePath)
 
 . (Join-Path $PSScriptRoot "lib\concurrency.ps1")
+if (-not (Find-PlaywrightCoreDir -RepoRoot $RepoRoot) -and $env:BCM_DOGFOOD_NO_NPM_INSTALL -eq "1") {
+    Write-Host "BLOCKED: Dogfood harness dependency 'playwright-core' is missing and auto-install is disabled (BCM_DOGFOOD_NO_NPM_INSTALL=1)." -ForegroundColor Yellow
+    exit 2
+}
+
 $activePeer = Get-ConcurrentDogfoodProcess
 if ($activePeer.Count -gt 0) {
     Write-Host ("BLOCKED: Concurrent dogfood/smoke process detected (PID={0})." -f (($activePeer | ForEach-Object { $_.ProcessId }) -join ",")) -ForegroundColor Yellow

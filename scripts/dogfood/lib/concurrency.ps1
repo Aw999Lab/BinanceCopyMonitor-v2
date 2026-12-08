@@ -227,15 +227,133 @@ function Write-SandboxInstance {
 
 function Stop-SandboxProcess {
     param(
-        [string]$RepoRoot,
-        [int]$Port = 9333
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [int]$Port = 9333,
+        [int]$WaitSeconds = 5
     )
+    $targetPids = New-Object 'System.Collections.Generic.HashSet[int]'
     $proc = Get-SandboxProcess -RepoRoot $RepoRoot
     if ($proc) {
+        [void]$targetPids.Add([int]$proc.Id)
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 400
     }
-    Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match ("dogfood-runs[\\/]webview2-{0}" -f $Port) } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    if ($Port -eq 9333) {
+        foreach ($orphan in (Get-SandboxExeProcesses -RepoRoot $RepoRoot)) {
+            [void]$targetPids.Add([int]$orphan.ProcessId)
+            Stop-Process -Id ([int]$orphan.ProcessId) -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $wvPattern = "dogfood-runs[\\/]webview2-{0}" -f $Port
+    $wvProcs = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match $wvPattern })
+    foreach ($wv in $wvProcs) {
+        [void]$targetPids.Add([int]$wv.ProcessId)
+        Stop-Process -Id ([int]$wv.ProcessId) -Force -ErrorAction SilentlyContinue
+    }
+
+    if ($targetPids.Count -eq 0) {
+        return
+    }
+
+    # Wait until sandbox & WebView2 processes fully release EBWebView file locks before relaunching
+    $deadline = (Get-Date).AddSeconds([Math]::Max(1, $WaitSeconds))
+    while ((Get-Date) -lt $deadline) {
+        $aliveApp = @(Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue |
+            Where-Object { $targetPids.Contains([int]$_.Id) })
+        $aliveWv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match $wvPattern })
+        if ($aliveApp.Count -eq 0 -and $aliveWv.Count -eq 0) {
+            break
+        }
+        foreach ($rem in $aliveWv) {
+            Stop-Process -Id ([int]$rem.ProcessId) -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 150
+    }
+}
+
+function Test-SandboxExePath {
+    param(
+        [string]$ExecutablePath,
+        [Parameter(Mandatory = $true)][string]$RepoRoot
+    )
+    if ([string]::IsNullOrWhiteSpace($ExecutablePath) -or [string]::IsNullOrWhiteSpace($RepoRoot)) {
+        return $false
+    }
+    try {
+        $binRoot = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot "dogfood-runs\bin")).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        $normExe = [System.IO.Path]::GetFullPath($ExecutablePath)
+        return $normExe.StartsWith($binRoot, [StringComparison]::OrdinalIgnoreCase)
+    } catch {
+        return $false
+    }
+}
+
+function Get-SandboxExeProcesses {
+    param([Parameter(Mandatory = $true)][string]$RepoRoot)
+    return @(Get-CimInstance Win32_Process -Filter "Name='binance-copy-monitor.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot })
+}
+
+function Test-AiUserLockActive {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [int]$MaxAgeMinutes = 20
+    )
+    $lockPath = Join-Path $RepoRoot "dogfood-runs\ai-user\.ai-user.lock"
+    if (-not (Test-Path -LiteralPath $lockPath)) {
+        return $false
+    }
+    try {
+        $info = Get-Content -LiteralPath $lockPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        if (-not $info -or [string]::IsNullOrWhiteSpace([string]$info.conversationId) -or -not $info.acquiredAtUtc) {
+            return $false
+        }
+        $rawTs = $info.acquiredAtUtc
+        $acquiredUtc = if ($rawTs -is [DateTime]) {
+            if ($rawTs.Kind -eq [DateTimeKind]::Unspecified) {
+                [DateTime]::SpecifyKind($rawTs, [DateTimeKind]::Utc)
+            } else {
+                $rawTs.ToUniversalTime()
+            }
+        } elseif ($rawTs -is [DateTimeOffset]) {
+            $rawTs.UtcDateTime
+        } else {
+            $s = [string]$rawTs
+            if ($s -notmatch '(Z|[+-]\d{2}:?\d{2})$') {
+                $parsed = [DateTime]::MinValue
+                if ([DateTime]::TryParse($s, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$parsed)) {
+                    $parsed
+                } else {
+                    return $false
+                }
+            } else {
+                [DateTimeOffset]::Parse($s).UtcDateTime
+            }
+        }
+        $ageMin = ((Get-Date).ToUniversalTime() - $acquiredUtc).TotalMinutes
+        if ($ageMin -lt -5 -or $ageMin -gt $MaxAgeMinutes) {
+            return $false
+        }
+        $convId = [string]$info.conversationId
+        if ($env:ANTIGRAVITY_LS_ADDRESS -and $env:ANTIGRAVITY_CSRF_TOKEN -and ($convId -notlike "pid-*")) {
+            try {
+                $baseUrl = "http://$($env:ANTIGRAVITY_LS_ADDRESS)/product.v1.ConversationService"
+                $headers = @{
+                    "Content-Type"             = "application/json"
+                    "Connect-Protocol-Version" = "1"
+                    "x-antigravity-csrf-token" = $env:ANTIGRAVITY_CSRF_TOKEN
+                }
+                $body = @{ conversationId = $convId } | ConvertTo-Json -Compress
+                $conv = Invoke-RestMethod -Method Post -Uri "$baseUrl/GetConversation" -Headers $headers -Body $body -TimeoutSec 3
+                if ($conv.conversation -and $conv.conversation.state.runState -ne "RUN_STATE_RUNNING") {
+                    return $false
+                }
+            } catch {}
+        }
+        return $true
+    } catch {
+        return $false
+    }
 }

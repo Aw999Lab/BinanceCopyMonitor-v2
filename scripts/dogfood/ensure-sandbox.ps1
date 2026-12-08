@@ -2,7 +2,9 @@ param(
     [string]$Tag = "",
     [string]$Exe = "",
     [int]$Port = 9333,
-    [int]$Seconds = 10
+    [int]$Seconds = 10,
+    [int]$WaitConcurrentSeconds = 90,
+    [int]$PollConcurrentSeconds = 5
 )
 
 $ErrorActionPreference = "Stop"
@@ -45,21 +47,32 @@ $smokeArgs = @(
     "-Port", $Port,
     "-Sandbox"
 )
-$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$smokeOut = Join-Path $TmpDir "ensure-$stamp.stdout.log"
-$smokeErr = Join-Path $TmpDir "ensure-$stamp.stderr.log"
+$waitDeadline = (Get-Date).AddSeconds([Math]::Max(0, $WaitConcurrentSeconds))
+while ($true) {
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $smokeOut = Join-Path $TmpDir "ensure-$stamp.stdout.log"
+    $smokeErr = Join-Path $TmpDir "ensure-$stamp.stderr.log"
 
-$sp = Start-Process -FilePath $pwshPath -ArgumentList $smokeArgs `
-    -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr -NoNewWindow -PassThru
-$sp.WaitForExit()
-if ($sp.ExitCode -eq 2) {
+    $sp = Start-Process -FilePath $pwshPath -ArgumentList $smokeArgs `
+        -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr -NoNewWindow -PassThru
+    $sp.WaitForExit()
+    if ($sp.ExitCode -eq 0) {
+        break
+    }
     $outText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -ErrorAction SilentlyContinue } else { "" }
-    if ($outText) { Write-Host $outText.Trim() -ForegroundColor Yellow }
-    exit 2
-}
-if ($sp.ExitCode -ne 0) {
     $errText = if (Test-Path $smokeErr) { Get-Content $smokeErr -Raw -ErrorAction SilentlyContinue } else { "" }
-    $outText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -ErrorAction SilentlyContinue } else { "" }
+    if ($sp.ExitCode -eq 2) {
+        $isConcurrentBlock = $outText -match 'Concurrent dogfood/smoke process detected'
+        $remainingSec = ($waitDeadline - (Get-Date)).TotalSeconds
+        if ($isConcurrentBlock -and $remainingSec -gt 0) {
+            $sleepSec = [Math]::Max(1, [Math]::Min($PollConcurrentSeconds, [int][Math]::Ceiling($remainingSec)))
+            Write-Host "WAIT: Concurrent dogfood/smoke in progress; retrying ensure-sandbox in ${sleepSec}s..." -ForegroundColor Yellow
+            Start-Sleep -Seconds $sleepSec
+            continue
+        }
+        if ($outText) { Write-Host $outText.Trim() -ForegroundColor Yellow }
+        exit 2
+    }
     throw "launch-smoke failed (exit=$($sp.ExitCode)): $outText`n$errText"
 }
 
