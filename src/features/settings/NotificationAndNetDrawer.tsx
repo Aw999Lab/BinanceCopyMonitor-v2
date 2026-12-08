@@ -8,6 +8,7 @@ import type {
   ChannelKind,
   EndpointHealth,
   ProxyMode,
+  SecretKey,
   SecretStatus,
   VoicePhoneProvider,
 } from '../../bridge/types';
@@ -22,6 +23,7 @@ interface DrawerProps {
   onSaveSettings: (next: AppSettings) => Promise<void>;
   bridge: BcmBridge;
   updateInfo?: AppUpdateInfo | null;
+  appVersion?: string | null;
   checkingUpdate?: boolean;
   installingUpdate?: boolean;
   updateProgress?: AppUpdateProgress | null;
@@ -42,6 +44,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   onSaveSettings,
   bridge,
   updateInfo = null,
+  appVersion = null,
   checkingUpdate = false,
   installingUpdate = false,
   updateProgress = null,
@@ -108,76 +111,159 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     return st;
   };
 
-  const handleSavePushPlus = async () => {
-    await bridge.saveSecret('pushplus_token', pushplusInput);
-    setPushplusInput('');
-    const st = await refreshSecrets();
-    setFeedbackMsg(`PushPlus 密钥已通过 ${st.secret_storage_backend || '系统加密存储'} 保存`);
-  };
-
-  const handleSaveFeishu = async () => {
+  const saveSingleSecret = async (
+    key: SecretKey,
+    rawValue: string,
+    emptyPrompt: string,
+    formatSuccess: (st: SecretStatus) => string,
+    clearInput: () => void,
+    errorPrefix = '保存失败',
+  ) => {
+    const trimmed = rawValue.trim();
+    if (!trimmed) {
+      setFeedbackMsg(emptyPrompt);
+      return;
+    }
     try {
-      await bridge.saveSecret('feishu_webhook', feishuInput);
-      setFeishuInput('');
-      await refreshSecrets();
-      setFeedbackMsg('飞书机器人 Webhook 已加密保存');
+      await bridge.saveSecret(key, trimmed);
+      clearInput();
+      const st = await refreshSecrets();
+      setFeedbackMsg(formatSuccess(st));
     } catch (err) {
-      setFeedbackMsg(`保存飞书 Webhook 失败：${String(err)}`);
+      setFeedbackMsg(`${errorPrefix}：${String(err)}`);
     }
   };
 
-  const handleSaveMiaotixing = async () => {
-    await bridge.saveSecret('miaotixing_id', miaotixingInput);
-    setMiaotixingInput('');
-    await refreshSecrets();
-    setFeedbackMsg('喵提醒 ID 已加密保存');
+  const clearSecrets = async (keys: SecretKey[], successText: string) => {
+    try {
+      for (const k of keys) {
+        await bridge.saveSecret(k, '');
+      }
+      await refreshSecrets();
+      setFeedbackMsg(successText);
+    } catch (err) {
+      setFeedbackMsg(`清除失败：${String(err)}`);
+    }
   };
+
+  const handleSavePushPlus = () =>
+    saveSingleSecret(
+      'pushplus_token',
+      pushplusInput,
+      '请输入 PushPlus Token 后再保存',
+      (st) => `PushPlus 密钥已通过 ${st.secret_storage_backend || '系统加密存储'} 保存`,
+      () => setPushplusInput(''),
+    );
+
+  const handleSaveFeishu = () =>
+    saveSingleSecret(
+      'feishu_webhook',
+      feishuInput,
+      '请输入飞书机器人 Webhook 地址后再保存',
+      () => '飞书机器人 Webhook 已加密保存',
+      () => setFeishuInput(''),
+      '保存飞书 Webhook 失败',
+    );
+
+  const handleSaveMiaotixing = () =>
+    saveSingleSecret(
+      'miaotixing_id',
+      miaotixingInput,
+      '请输入喵提醒码 ID 后再保存',
+      () => '喵提醒 ID 已加密保存',
+      () => setMiaotixingInput(''),
+    );
 
   const handleSaveWxPusher = async () => {
-    if (wxAppTokenInput.trim()) {
-      await bridge.saveSecret('wxpusher_app_token', wxAppTokenInput);
-      setWxAppTokenInput('');
+    const token = wxAppTokenInput.trim();
+    const uid = wxUidInput.trim();
+    if (!token && !uid) {
+      setFeedbackMsg('请输入 WxPusher AppToken 或 UID 后再保存');
+      return;
     }
-    if (wxUidInput.trim()) {
-      await bridge.saveSecret('wxpusher_uid', wxUidInput);
-      setWxUidInput('');
+    let savedAny = false;
+    try {
+      if (token) {
+        await bridge.saveSecret('wxpusher_app_token', token);
+        setWxAppTokenInput('');
+        savedAny = true;
+      }
+      if (uid) {
+        await bridge.saveSecret('wxpusher_uid', uid);
+        setWxUidInput('');
+        savedAny = true;
+      }
+      const st = await refreshSecrets();
+      if (st.has_wxpusher_app_token && st.has_wxpusher_uid) {
+        setFeedbackMsg('WxPusher 配置已加密保存');
+      } else if (!st.has_wxpusher_app_token) {
+        setFeedbackMsg('WxPusher UID 已加密保存（请继续补充 AppToken 后即可测试）');
+      } else {
+        setFeedbackMsg('WxPusher AppToken 已加密保存（请继续补充 UID 后即可测试）');
+      }
+    } catch (err) {
+      if (savedAny) {
+        await refreshSecrets().catch(() => {});
+      }
+      setFeedbackMsg(`保存 WxPusher 配置失败：${String(err)}`);
     }
-    await refreshSecrets();
-    setFeedbackMsg('WxPusher 配置已加密保存');
   };
 
-  const handleSaveCoinGlass = async () => {
-    await bridge.saveSecret('coinglass_api_key', coinglassKeyInput);
-    setCoinglassKeyInput('');
-    const st = await refreshSecrets();
-    setFeedbackMsg(`CoinGlass Open API Key 已通过 ${st.secret_storage_backend || '系统加密存储'} 保存`);
-  };
+  const handleSaveCoinGlass = () =>
+    saveSingleSecret(
+      'coinglass_api_key',
+      coinglassKeyInput,
+      '请输入 CoinGlass API Key 后再保存',
+      (st) => `CoinGlass Open API Key 已通过 ${st.secret_storage_backend || '系统加密存储'} 保存`,
+      () => setCoinglassKeyInput(''),
+    );
 
   const handleSavePersonalReadOnlyApi = async () => {
-    if (!bnReadOnlyKeyInput.trim() && !bnReadOnlySecretInput.trim()) {
+    const key = bnReadOnlyKeyInput.trim();
+    const sec = bnReadOnlySecretInput.trim();
+    if (!key && !sec) {
       setFeedbackMsg('请输入只读 Binance API Key 或 Secret 后再保存');
       return;
     }
-    if (bnReadOnlyKeyInput.trim()) {
-      await bridge.saveSecret('binance_readonly_api_key', bnReadOnlyKeyInput);
-      setBnReadOnlyKeyInput('');
+    let savedAny = false;
+    try {
+      if (key) {
+        await bridge.saveSecret('binance_readonly_api_key', key);
+        setBnReadOnlyKeyInput('');
+        savedAny = true;
+      }
+      if (sec) {
+        await bridge.saveSecret('binance_readonly_api_secret', sec);
+        setBnReadOnlySecretInput('');
+        savedAny = true;
+      }
+      const st = await refreshSecrets();
+      const backend = st.secret_storage_backend || '系统加密存储';
+      const switchHint = latestSettingsRef.current.personal_readonly_api_enabled
+        ? ''
+        : '（请开启上方「启用个人只读 API 仓位对照」开关后即可测试或对照）';
+      setFeedbackMsg(`个人只读 Binance API 密钥已通过 ${backend} 加密保存${switchHint}`);
+    } catch (err) {
+      if (savedAny) {
+        await refreshSecrets().catch(() => {});
+      }
+      setFeedbackMsg(`保存只读 API 密钥失败：${String(err)}`);
     }
-    if (bnReadOnlySecretInput.trim()) {
-      await bridge.saveSecret('binance_readonly_api_secret', bnReadOnlySecretInput);
-      setBnReadOnlySecretInput('');
-    }
-    const st = await refreshSecrets();
-    setFeedbackMsg(
-      `个人只读 Binance API 密钥已通过 ${st.secret_storage_backend || '系统加密存储'} 加密保存`,
-    );
   };
 
   const handleClearPersonalReadOnlyApi = async () => {
-    await bridge.saveSecret('binance_readonly_api_key', '');
-    await bridge.saveSecret('binance_readonly_api_secret', '');
-    await applySettingsSafely({ personal_readonly_api_enabled: false });
-    await refreshSecrets();
-    setFeedbackMsg('已清除个人只读 API 密钥并关闭仓位对照开关');
+    try {
+      await bridge.saveSecret('binance_readonly_api_key', '');
+      await bridge.saveSecret('binance_readonly_api_secret', '');
+      await refreshSecrets();
+      const ok = await applySettingsSafely({ personal_readonly_api_enabled: false });
+      if (ok) {
+        setFeedbackMsg('已清除个人只读 API 密钥并关闭仓位对照开关');
+      }
+    } catch (err) {
+      await refreshSecrets().catch(() => {});
+      setFeedbackMsg(`清除个人 API 密钥失败：${String(err)}`);
+    }
   };
 
   const handleTestPersonalReadOnlyApi = async () => {
@@ -196,8 +282,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
   const handleTestChannel = async (kind: ChannelKind) => {
     setFeedbackMsg('正在请求通道测试...');
-    const res = await bridge.testChannel(kind);
-    setFeedbackMsg(res.message);
+    try {
+      const res = await bridge.testChannel(kind);
+      setFeedbackMsg(res.message);
+    } catch (err) {
+      setFeedbackMsg(`通道测试失败：${String(err)}`);
+    }
   };
 
   const handleProbe = async () => {
@@ -214,16 +304,18 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     }
   };
 
-  const applySettingsSafely = async (patch: Partial<AppSettings>) => {
+  const applySettingsSafely = async (patch: Partial<AppSettings>): Promise<boolean> => {
     const prev = latestSettingsRef.current;
     const next: AppSettings = { ...prev, ...patch };
     latestSettingsRef.current = next;
     try {
       await onSaveSettings(next);
       setFeedbackMsg(null);
+      return true;
     } catch (err) {
       latestSettingsRef.current = prev;
       setFeedbackMsg(`保存配置失败：${String(err)}`);
+      return false;
     }
   };
 
@@ -244,7 +336,20 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       : Boolean(secretStatus?.has_pushplus_token);
   const voiceReady = settings.voice_phone_enabled && voiceSecretConfigured;
   const pushplusConfigured = Boolean(secretStatus?.has_pushplus_token);
+  const miaotixingConfigured = Boolean(secretStatus?.has_miaotixing_id);
   const feishuConfigured = Boolean(secretStatus?.has_feishu_webhook);
+  const wxpusherConfigured = Boolean(
+    secretStatus?.has_wxpusher_app_token && secretStatus?.has_wxpusher_uid,
+  );
+  const wxpusherAnyConfigured = Boolean(
+    secretStatus?.has_wxpusher_app_token || secretStatus?.has_wxpusher_uid,
+  );
+  const coinglassConfigured = Boolean(secretStatus?.has_coinglass_api_key);
+  const readOnlyKeysConfigured = Boolean(
+    secretStatus?.has_binance_readonly_api_key && secretStatus?.has_binance_readonly_api_secret,
+  );
+  const readOnlyTestReady = settings.personal_readonly_api_enabled && readOnlyKeysConfigured;
+  const displayVersion = (updateInfo?.current_version || appVersion || '').trim();
 
   return (
     <div className="bn-drawer-backdrop" onClick={onClose}>
@@ -431,6 +536,19 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <button type="button" className="bn-btn-gray" onClick={() => void handleSavePushPlus()}>
                     保存 PushPlus 密钥
                   </button>
+                  {pushplusConfigured && (
+                    <button
+                      type="button"
+                      className="bn-btn-gray"
+                      aria-label="清除 PushPlus 密钥"
+                      onClick={() => void clearSecrets(['pushplus_token'], '已清除 PushPlus 密钥')}
+                    >
+                      清除
+                    </button>
+                  )}
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px', marginTop: 4 }}>
+                  获取方式：微信关注“PushPlus 推送加”或官网复制个人 Token（微信推送与语音电话共用）。
                 </div>
               </div>
 
@@ -450,6 +568,19 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <button type="button" className="bn-btn-gray" onClick={() => void handleSaveMiaotixing()}>
                     保存喵提醒密钥
                   </button>
+                  {miaotixingConfigured && (
+                    <button
+                      type="button"
+                      className="bn-btn-gray"
+                      aria-label="清除喵提醒密钥"
+                      onClick={() => void clearSecrets(['miaotixing_id'], '已清除喵提醒 ID')}
+                    >
+                      清除
+                    </button>
+                  )}
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px', marginTop: 4 }}>
+                  获取方式：微信“喵提醒”公众号新建提醒后获取提醒码（非手机号，仅作语音直呼凭据）。
                 </div>
               </div>
 
@@ -559,6 +690,16 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <button type="button" className="bn-btn-gray" onClick={() => void handleSaveFeishu()}>
                   保存飞书
                 </button>
+                {feishuConfigured && (
+                  <button
+                    type="button"
+                    className="bn-btn-gray"
+                    aria-label="清除飞书 Webhook"
+                    onClick={() => void clearSecrets(['feishu_webhook'], '已清除飞书 Webhook')}
+                  >
+                    清除
+                  </button>
+                )}
                 <button
                   type="button"
                   className="bn-btn-gray"
@@ -573,9 +714,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   测飞书
                 </button>
               </div>
+              <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                获取方式：飞书群设置 → 群机器人 → 添加自定义机器人，复制 https://open.feishu.cn/... 地址。
+              </div>
 
               <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span>WxPusher 微信通道（UID：{formatSecretStatusLabel(secretStatus?.wxpusher_uid_masked)}）</span>
+                <span>
+                  WxPusher 微信通道（Token：{formatSecretStatusLabel(secretStatus?.wxpusher_app_token_masked)} · UID：{formatSecretStatusLabel(secretStatus?.wxpusher_uid_masked)}）
+                </span>
                 <input
                   type="checkbox"
                   checked={settings.wxpusher_enabled}
@@ -585,8 +731,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   style={{ accentColor: '#FCD535' }}
                 />
               </label>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <div className="bn-field" style={{ flex: 1, height: 32 }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <div className="bn-field" style={{ flex: 1, minWidth: 100, height: 32 }}>
                   <input
                     type="password"
                     placeholder="AppToken"
@@ -594,7 +740,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     onChange={(e) => setWxAppTokenInput(e.target.value)}
                   />
                 </div>
-                <div className="bn-field" style={{ flex: 1, height: 32 }}>
+                <div className="bn-field" style={{ flex: 1, minWidth: 100, height: 32 }}>
                   <input
                     placeholder="WxPusher UID"
                     value={wxUidInput}
@@ -604,6 +750,34 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <button type="button" className="bn-btn-gray" onClick={() => void handleSaveWxPusher()}>
                   保存
                 </button>
+                {wxpusherAnyConfigured && (
+                  <button
+                    type="button"
+                    className="bn-btn-gray"
+                    aria-label="清除 WxPusher 配置"
+                    onClick={() =>
+                      void clearSecrets(['wxpusher_app_token', 'wxpusher_uid'], '已清除 WxPusher 配置')
+                    }
+                  >
+                    清除
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  disabled={!wxpusherConfigured}
+                  title={!wxpusherConfigured ? '请先保存 WxPusher AppToken 与 UID' : undefined}
+                  style={{
+                    opacity: wxpusherConfigured ? 1 : 0.55,
+                    cursor: wxpusherConfigured ? 'pointer' : 'not-allowed',
+                  }}
+                  onClick={() => void handleTestChannel('WechatWxPusher')}
+                >
+                  测 WxPusher
+                </button>
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                获取方式：WxPusher 后台创建应用获得 AppToken，关注对应公众号后复制个人 UID。
               </div>
 
               <div style={{ marginTop: 4 }}>
@@ -622,6 +796,18 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <button type="button" className="bn-btn-gray" onClick={() => void handleSaveCoinGlass()}>
                     保存 CG Key
                   </button>
+                  {coinglassConfigured && (
+                    <button
+                      type="button"
+                      className="bn-btn-gray"
+                      aria-label="清除 CoinGlass Key"
+                      onClick={() =>
+                        void clearSecrets(['coinglass_api_key'], '已清除 CoinGlass API Key')
+                      }
+                    >
+                      清除
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -773,6 +959,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   {' '}
                   {secretStatus?.secret_storage_backend || '本机密钥保护'}
                 </b>
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginTop: 4 }}>
+                  权限要求：在币安网页端「API 管理」创建系统生成密钥，仅勾选“允许读取”与“合约”查询，切勿开启现货/合约交易与提现权限。
+                </div>
               </div>
 
               <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -830,7 +1019,18 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <button
                   type="button"
                   className="bn-btn-gray"
-                  disabled={!settings.personal_readonly_api_enabled || testingPersonalApi}
+                  disabled={!readOnlyTestReady || testingPersonalApi}
+                  title={
+                    !readOnlyKeysConfigured
+                      ? '请先在上方保存 Binance 只读 API Key 与 Secret'
+                      : !settings.personal_readonly_api_enabled
+                        ? '请先开启上方「启用个人只读 API 仓位对照」开关'
+                        : undefined
+                  }
+                  style={{
+                    opacity: readOnlyTestReady && !testingPersonalApi ? 1 : 0.55,
+                    cursor: readOnlyTestReady && !testingPersonalApi ? 'pointer' : 'not-allowed',
+                  }}
                   onClick={() => void handleTestPersonalReadOnlyApi()}
                 >
                   {testingPersonalApi ? '连接中...' : '测试只读连接'}
@@ -843,6 +1043,13 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   清除个人 API 密钥
                 </button>
               </div>
+              {!readOnlyTestReady && (
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                  {!readOnlyKeysConfigured
+                    ? '前置提示：请先在上方保存 Binance 只读 API Key 与 Secret，并开启「启用个人只读 API 仓位对照」开关后即可测试连接。'
+                    : '前置提示：密钥已保存，请开启上方「启用个人只读 API 仓位对照」开关后即可测试只读连接。'}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -873,7 +1080,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     fontWeight: 600,
                   }}
                 >
-                  当前版本 v{updateInfo?.current_version ?? '0.1.0'}
+                  当前版本 {displayVersion ? `v${displayVersion}` : '未获取'}
                 </span>
               </div>
 
@@ -928,7 +1135,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     ? '当前运行在浏览器预览或移动端环境，支持直接从 GitHub Releases 下载安装包/APK 覆盖升级，本地配置同样完整保留。'
                     : checkingUpdate
                       ? '正在校验 GitHub Releases 最新签名清单...'
-                      : '当前已是最新版本（支持开机自动检查与上方“检查更新”手动触发，会复用你配置的自定义代理）。'}
+                      : !updateInfo
+                        ? '尚未完成在线更新检查（可能处于试用沙箱或网络受限），请点击下方“检查更新”手动核验（会复用你配置的自定义代理）。'
+                        : '当前已是最新版本（支持开机自动检查与下方“检查更新”手动触发，会复用你配置的自定义代理）。'}
                 </div>
               )}
 

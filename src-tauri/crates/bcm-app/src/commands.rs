@@ -250,6 +250,7 @@ pub struct RuntimeProfileInfo {
     pub profile: Option<String>,
     pub sandbox: bool,
     pub has_alert_overlay: bool,
+    pub app_version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -446,6 +447,13 @@ impl AppCoreState {
     }
 
     pub fn get_runtime_profile_info(&self) -> RuntimeProfileInfo {
+        self.get_runtime_profile_info_with_version(env!("CARGO_PKG_VERSION"))
+    }
+
+    pub fn get_runtime_profile_info_with_version(
+        &self,
+        app_version: impl Into<String>,
+    ) -> RuntimeProfileInfo {
         let profile = self
             .runtime_profile
             .lock()
@@ -456,6 +464,7 @@ impl AppCoreState {
             sandbox,
             profile,
             has_alert_overlay: cfg!(desktop) && !sandbox,
+            app_version: app_version.into(),
         }
     }
 
@@ -1564,9 +1573,11 @@ pub fn present_alert_on_host(
 
 #[tauri::command]
 pub async fn get_runtime_profile(
+    app: AppHandle,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<RuntimeProfileInfo, String> {
-    Ok(state.get_runtime_profile_info())
+    let app_version = app.package_info().version.to_string();
+    Ok(state.get_runtime_profile_info_with_version(app_version))
 }
 
 #[tauri::command]
@@ -3274,9 +3285,10 @@ mod tests {
     fn test_should_wake_popup_respects_opt_in_and_15s_cooldown() {
         let state = AppCoreState::new_in_memory().expect("state");
 
-        // Runtime profile reflects has_alert_overlay in desktop vs sandbox mode
-        let normal_info = state.get_runtime_profile_info();
+        // Runtime profile reflects has_alert_overlay in desktop vs sandbox mode and forwards app_version
+        let normal_info = state.get_runtime_profile_info_with_version("0.5.4");
         assert_eq!(normal_info.has_alert_overlay, cfg!(desktop));
+        assert_eq!(normal_info.app_version, "0.5.4");
         state.set_runtime_profile(Some("dogfood".into()));
         assert!(!state.get_runtime_profile_info().has_alert_overlay);
         state.set_runtime_profile(None);

@@ -433,6 +433,10 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
 
   const handleSaveApiSecrets = async () => {
     setErrorMessage(null);
+    if (!tnKeyInput.trim() && !tnSecInput.trim() && !aiKeyInput.trim()) {
+      setStatusMessage('请先输入至少一项 Testnet 或 AI 密钥后再保存');
+      return;
+    }
     try {
       if (tnKeyInput.trim()) {
         await bridge.saveSecret('binance_testnet_api_key', tnKeyInput.trim());

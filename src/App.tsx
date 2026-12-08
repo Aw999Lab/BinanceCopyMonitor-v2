@@ -307,11 +307,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     profile: null,
     sandbox: false,
     has_alert_overlay: false,
+    app_version: '',
   });
   const runtimeProfileRef = useRef<RuntimeProfileInfo>({
     profile: null,
     sandbox: false,
     has_alert_overlay: false,
+    app_version: '',
   });
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -1121,7 +1123,8 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             settings={settings}
             onSaveSettings={handleSaveSettings}
             bridge={bridge}
-            updateInfo={runtimeProfile.sandbox ? null : updateInfo}
+            updateInfo={updateInfo}
+            appVersion={runtimeProfile.app_version}
             checkingUpdate={checkingUpdate}
             installingUpdate={installingUpdate}
             updateProgress={updateProgress}
