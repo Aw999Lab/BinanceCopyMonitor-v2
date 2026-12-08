@@ -61,4 +61,151 @@ describe('elfFeed helpers', () => {
     });
     expect(isElfItemBullish(highBreakout)).toBe(true);
   });
+
+  it('guards IntegerBreakout, ExtremeFunding, and directional kinds against stale is_bullish flags', () => {
+    const intDown = mkElf({
+      id: 'int-down',
+      kind: 'IntegerBreakout',
+      symbol: 'SOLUSDT',
+      is_bullish: true,
+      headline: '[短线精灵] SOLUSDT 向下失守整数关口 60',
+      detail: '最新成交价 59.9800',
+    });
+    expect(isElfItemBullish(intDown)).toBe(false);
+
+    const intUp = mkElf({
+      id: 'int-up',
+      kind: 'IntegerBreakout',
+      symbol: 'SOLUSDT',
+      is_bullish: false,
+      headline: '[短线精灵] SOLUSDT 向上突破整数关口 60',
+      detail: '最新成交价 60.0200',
+    });
+    expect(isElfItemBullish(intUp)).toBe(true);
+
+    const posFunding = mkElf({
+      id: 'fund-pos',
+      kind: 'ExtremeFunding',
+      symbol: 'DAMDUSDT',
+      is_bullish: true,
+      headline: '[极端费率] DAMDUSDT 资金费率 +0.2301%',
+      detail: '正费率极值 · 多头拥挤谨防洗盘 · 标记价 10.0987',
+      delta_pct: 0.2301,
+    });
+    expect(isElfItemBullish(posFunding)).toBe(false);
+
+    const posFundingNoDelta = mkElf({
+      id: 'fund-pos-no-delta',
+      kind: 'ExtremeFunding',
+      symbol: 'DAMDUSDT',
+      is_bullish: true,
+      headline: '[极端费率] DAMDUSDT 资金费率 +0.2301%',
+      detail: '标记价 10.0987',
+      delta_pct: null,
+    });
+    expect(isElfItemBullish(posFundingNoDelta)).toBe(false);
+
+    const negFunding = mkElf({
+      id: 'fund-neg',
+      kind: 'ExtremeFunding',
+      symbol: 'SOMIUSDT',
+      is_bullish: false,
+      headline: '[极端费率] SOMIUSDT 资金费率 -0.3022%',
+      detail: '负费率极值 · 空头拥挤谨防轧空 · 标记价 0.1521',
+      delta_pct: -0.3022,
+    });
+    expect(isElfItemBullish(negFunding)).toBe(true);
+
+    expect(
+      isElfItemBullish(
+        mkElf({
+          id: 'dump-1',
+          kind: 'RapidDump',
+          is_bullish: true,
+          headline: '[短线精灵] BTCUSDT 1m 高台跳水 -2.50%',
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isElfItemBullish(
+        mkElf({
+          id: 'pump-1',
+          kind: 'RapidPump',
+          is_bullish: false,
+          headline: '[短线精灵] BTCUSDT 1m 急速拉升 +2.50%',
+        }),
+      ),
+    ).toBe(true);
+
+    expect(
+      isElfItemBullish(
+        mkElf({
+          id: 'liq-long',
+          kind: 'LargeLiquidation',
+          is_bullish: true,
+          headline: '[大额爆仓] BTCUSDT 多单爆仓 $150.0K',
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isElfItemBullish(
+        mkElf({
+          id: 'target-down',
+          kind: 'PriceTargetHit',
+          is_bullish: true,
+          headline: '[点位预警] BTCUSDT 向下跌破 80000.0000',
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isElfItemBullish(
+        mkElf({
+          id: 'fund-unsigned',
+          kind: 'ExtremeFunding',
+          is_bullish: true,
+          headline: '[极端费率] DAMDUSDT 资金费率 0.2301%',
+          detail: '标记价 10.0987',
+          delta_pct: null,
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isElfItemBullish(
+        mkElf({
+          id: 'liq-long-head',
+          kind: 'LargeLiquidation',
+          is_bullish: true,
+          headline: 'BTCUSDT 60秒多头连环爆仓 $1.92M',
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isElfItemBullish(
+        mkElf({
+          id: 'oi-drop-delta',
+          kind: 'OiSurge',
+          is_bullish: true,
+          headline: '[OI异动] BTCUSDT 5m 持仓变化',
+          delta_pct: -4.2,
+        }),
+      ),
+    ).toBe(false);
+
+    expect(
+      isElfItemBullish(
+        mkElf({
+          id: 'dirty-null-strings',
+          kind: 'RapidPump',
+          is_bullish: true,
+          headline: null as unknown as string,
+          detail: undefined as unknown as string,
+        }),
+      ),
+    ).toBe(true);
+  });
 });
