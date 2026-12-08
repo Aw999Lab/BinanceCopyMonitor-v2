@@ -4470,4 +4470,185 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(commentsSection.textContent).not.toContain('1 hrs ago');
     expect(commentsSection.textContent).not.toContain('29 mins ago');
   }, 15000);
+
+  it('does not save or probe unapplied custom proxy draft on radio select, keeps active strategy on probe until 应用 is clicked, and auto-probes with feedback on 应用 (#191)', async () => {
+    const user = userEvent.setup();
+    let currentProxyKind: 'direct_first_auto' | 'system_proxy' | 'custom_proxy' = 'direct_first_auto';
+    let currentCustomUrl = '';
+    const saveSettings = vi.fn().mockImplementation(async (next: Awaited<ReturnType<BcmBridge['getSettings']>>) => {
+      currentProxyKind = next.proxy_mode.kind;
+      currentCustomUrl = next.proxy_mode.kind === 'custom_proxy' ? next.proxy_mode.url : '';
+    });
+    const probeEndpoints = vi.fn().mockImplementation(async () => {
+      const viaProxy = currentProxyKind !== 'direct_first_auto';
+      return [
+        {
+          base_url: 'https://www.binance.com',
+          latency_ms: currentProxyKind === 'custom_proxy' ? 18 : 42,
+          healthy: true,
+          via_proxy: viaProxy,
+          last_error: null,
+        },
+        {
+          base_url: 'https://www.binance.info',
+          latency_ms: currentProxyKind === 'custom_proxy' ? 21 : 55,
+          healthy: true,
+          via_proxy: viaProxy,
+          last_error: null,
+        },
+        {
+          base_url: 'https://fapi.binance.com',
+          latency_ms: currentProxyKind === 'custom_proxy' ? 15 : 31,
+          healthy: true,
+          via_proxy: viaProxy,
+          last_error: null,
+        },
+      ];
+    });
+
+    const bridge = createMockBridge({
+      getEndpointHealth: vi.fn().mockResolvedValue([]),
+      saveSettings,
+      probeEndpoints,
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+
+    const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
+    const customRadio = within(drawer).getByLabelText('固定自定义代理地址') as HTMLInputElement;
+    const directRadio = within(drawer).getByLabelText(
+      '免梯子官方多域名并发测速直连优先（阻断自动故障转移）',
+    ) as HTMLInputElement;
+
+    // 1) Clicking 固定自定义代理地址 only expands input + 应用 button without saving or switching to 7890
+    await user.click(customRadio);
+    expect(customRadio.checked).toBe(true);
+    expect(directRadio.checked).toBe(false);
+    const proxyInput = within(drawer).getByPlaceholderText('http://127.0.0.1:7890') as HTMLInputElement;
+    const applyBtn = within(drawer).getByRole('button', { name: '应用' });
+    expect(proxyInput.value).toBe('http://127.0.0.1:7890');
+    expect(applyBtn).toBeInTheDocument();
+    expect(saveSettings).not.toHaveBeenCalled();
+
+    // 2) Clicking 网络测速诊断 before clicking 应用 probes using previous active strategy (direct_first_auto), NOT 7890, and warns clearly
+    await user.click(within(drawer).getByRole('button', { name: '网络测速诊断' }));
+    expect(saveSettings).not.toHaveBeenCalled();
+    expect(probeEndpoints).toHaveBeenCalledTimes(1);
+    expect(await within(drawer).findByText(/尚未点击「应用」/)).toBeInTheDocument();
+    expect(within(drawer).getAllByText('免梯直连').length).toBe(3);
+
+    // 3) Switching back to direct_first_auto radio hides draft input without mutating saved settings
+    await user.click(directRadio);
+    expect(directRadio.checked).toBe(true);
+    expect(within(drawer).queryByPlaceholderText('http://127.0.0.1:7890')).not.toBeInTheDocument();
+    expect(saveSettings).not.toHaveBeenCalled();
+
+    // 4) Re-select 固定自定义代理地址, close without applying, and reopen -> radio resets to active strategy
+    await user.click(within(drawer).getByLabelText('固定自定义代理地址'));
+    await user.click(within(drawer).getByRole('button', { name: '关闭' }));
+    await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(screen.getByRole('button', { name: '免梯网络' }));
+    const reopenedDrawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
+    expect(
+      (within(reopenedDrawer).getByLabelText('免梯子官方多域名并发测速直连优先（阻断自动故障转移）') as HTMLInputElement).checked,
+    ).toBe(true);
+    expect(within(reopenedDrawer).queryByPlaceholderText('http://127.0.0.1:7890')).not.toBeInTheDocument();
+
+    // 5) Select custom proxy, edit to 7897, click 应用 -> saves, auto-probes new proxy, and shows 已应用自定义代理 feedback
+    await user.click(within(reopenedDrawer).getByLabelText('固定自定义代理地址'));
+    const input2 = within(reopenedDrawer).getByPlaceholderText('http://127.0.0.1:7890') as HTMLInputElement;
+    await user.clear(input2);
+    await user.type(input2, '  http://127.0.0.1:7897  ');
+    await user.click(within(reopenedDrawer).getByRole('button', { name: '应用' }));
+
+    await waitFor(() => {
+      expect(saveSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          proxy_mode: { kind: 'custom_proxy', url: 'http://127.0.0.1:7897' },
+        }),
+      );
+    });
+    expect(currentCustomUrl).toBe('http://127.0.0.1:7897');
+    await waitFor(() => {
+      expect(probeEndpoints).toHaveBeenCalledTimes(2);
+    });
+    expect(await within(reopenedDrawer).findByText(/已应用自定义代理/)).toBeInTheDocument();
+    expect(within(reopenedDrawer).getAllByText('代理连通').length).toBe(3);
+
+    // 6) Editing an already-applied custom proxy URL without clicking 应用 also flags draft & keeps saved URL on probe
+    await user.clear(input2);
+    await user.type(input2, 'http://127.0.0.1:10808');
+    await user.click(within(reopenedDrawer).getByRole('button', { name: '立即并发重测' }));
+    expect(saveSettings).toHaveBeenCalledTimes(1);
+    expect(probeEndpoints).toHaveBeenCalledTimes(3);
+    expect(await within(reopenedDrawer).findByText(/尚未点击「应用」/)).toBeInTheDocument();
+  }, 15000);
+
+  it('rejects empty custom proxy URL on 应用 and handles slow save + auto-probe non-blockingly (#191)', async () => {
+    const user = userEvent.setup();
+    let resolveSave!: () => void;
+    let resolveProbe!: (
+      v: Array<{ base_url: string; latency_ms: number | null; healthy: boolean; via_proxy: boolean; last_error: string | null }>,
+    ) => void;
+    const saveSettings = vi.fn().mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const probeEndpoints = vi.fn().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+
+    const bridge = createMockBridge({
+      getEndpointHealth: vi.fn().mockResolvedValue([]),
+      saveSettings,
+      probeEndpoints,
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+
+    const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
+    await user.click(within(drawer).getByLabelText('固定自定义代理地址'));
+    const input = within(drawer).getByPlaceholderText('http://127.0.0.1:7890');
+
+    // Empty URL -> validation message, never calls saveSettings
+    await user.clear(input);
+    await user.click(within(drawer).getByRole('button', { name: '应用' }));
+    expect(saveSettings).not.toHaveBeenCalled();
+    expect(await within(drawer).findByText(/自定义代理地址不能为空/)).toBeInTheDocument();
+
+    // Valid URL with slow save + slow auto-probe -> drawer closes non-blockingly
+    await user.type(input, 'http://127.0.0.1:7897');
+    await user.click(within(drawer).getByRole('button', { name: '应用' }));
+    expect(saveSettings).toHaveBeenCalledTimes(1);
+    expect(probeEndpoints).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSave();
+    });
+
+    await waitFor(() => {
+      expect(probeEndpoints).toHaveBeenCalledTimes(1);
+    });
+    expect(await within(drawer).findByText(/已应用自定义代理/)).toBeInTheDocument();
+    expect(within(drawer).getByRole('button', { name: '测速中...' })).toBeDisabled();
+
+    // Drawer can close immediately even while auto-probe is still in flight
+    await user.click(within(drawer).getByRole('button', { name: '关闭' }));
+    expect(screen.queryByRole('dialog', { name: '通知与网络配置抽屉' })).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveProbe([
+        { base_url: 'https://www.binance.com', latency_ms: 19, healthy: true, via_proxy: true, last_error: null },
+      ]);
+    });
+  }, 15000);
 });
