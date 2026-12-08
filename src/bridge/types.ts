@@ -196,7 +196,8 @@ export interface BcmBridge {
   onAlertEvent(cb: (ev: AlertEvent) => void): Promise<() => void>;
   onAlertToastSilentUpdate(cb: (ev: AlertEvent) => void): Promise<() => void>;
 
-  queryCopyLobby(query: LobbyQuery): Promise<LobbyPage>;
+  queryCopyLobby(query: LobbyQuery, force?: boolean): Promise<LobbyPage>;
+  getCachedCopyLobby(): Promise<LobbyPage | null>;
   getTraderSnapshot(portfolioId: string, timeRange?: string): Promise<TraderFullSnapshot>;
   getCachedTraderSnapshots(): Promise<TraderFullSnapshot[]>;
   listWatchedTraders(): Promise<WatchedTraderRecord[]>;

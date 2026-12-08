@@ -925,6 +925,38 @@ table.bn-tbl td {
   border-color: var(--color-PrimaryYellow);
 }
 
+.ct-loading-banner {
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--color-Line);
+  background: var(--color-CardBg);
+  color: var(--color-SecondaryText);
+  font-size: 12px;
+}
+
+.ct-skeleton-card {
+  background: var(--color-BasicBg);
+  border: 1px solid var(--color-Line);
+  border-radius: 16px;
+  padding: 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ct-skeleton-line {
+  background: var(--color-CardBg);
+  border-radius: 6px;
+}
+
+.ct-refresh-btn {
+  height: 38px;
+  padding: 0 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .ld-grid {
   display: grid;
   grid-template-columns: 384px 1fr;
@@ -1003,8 +1035,14 @@ table.bn-tbl td {
     width: 100%;
   }
   .ct-search-field {
-    width: 100% !important;
+    flex: 1;
+    min-width: 0;
+    width: auto !important;
     height: 34px !important;
+  }
+  .ct-refresh-btn {
+    height: 34px;
+    padding: 0 10px;
   }
   .ct-section-title {
     font-size: 16px;
@@ -1014,7 +1052,12 @@ table.bn-tbl td {
   .ct-cards-grid {
     gap: 10px;
   }
-  .ct-card {
+  .ct-loading-banner {
+    margin-left: 15px;
+    margin-right: 15px;
+  }
+  .ct-card,
+  .ct-skeleton-card {
     border-radius: 0;
     border-left: none;
     border-right: none;

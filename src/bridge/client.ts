@@ -237,9 +237,12 @@ export const defaultBridge: BcmBridge = {
     return () => {};
   },
 
-  async queryCopyLobby(query: LobbyQuery) {
+  async queryCopyLobby(query: LobbyQuery, force?: boolean) {
     if (isTauriRuntime()) {
-      return invoke<LobbyPage>('query_copy_lobby', { query });
+      return invoke<LobbyPage>(
+        'query_copy_lobby',
+        force ? { query, force } : { query },
+      );
     }
     const page = buildDemoLobbyPage();
     const kw = query.nickname?.trim().toLowerCase();
@@ -254,6 +257,13 @@ export const defaultBridge: BcmBridge = {
     }
     items = sortLobbyCards(items, query.data_type);
     return { total: items.length, items };
+  },
+
+  async getCachedCopyLobby() {
+    if (isTauriRuntime()) {
+      return invoke<LobbyPage | null>('get_cached_copy_lobby');
+    }
+    return null;
   },
 
   async getTraderSnapshot(portfolioId: string, timeRange = '30D') {

@@ -337,11 +337,21 @@ impl CopyTradeClient {
     }
 
     pub async fn query_lobby(&self, query: &LobbyQuery) -> Result<LobbyPage, BinanceNetError> {
+        let time_range = if query.time_range.trim().is_empty() {
+            "30D".to_string()
+        } else {
+            query.time_range.trim().to_ascii_uppercase()
+        };
+        let data_type = if query.data_type.trim().is_empty() {
+            "PNL".to_string()
+        } else {
+            query.data_type.trim().to_ascii_uppercase()
+        };
         let payload = json!({
             "pageNumber": query.page_number.max(1),
             "pageSize": query.page_size.clamp(1, 50),
-            "timeRange": if query.time_range.is_empty() { "30D" } else { query.time_range.as_str() },
-            "dataType": if query.data_type.is_empty() { "PNL" } else { query.data_type.as_str() },
+            "timeRange": time_range,
+            "dataType": data_type,
             "favoriteOnly": false,
             "hideFull": query.hide_full,
             "nickname": query.nickname.trim(),
@@ -361,11 +371,16 @@ impl CopyTradeClient {
         ensure_bapi_ok(&root, "home-page/query-list")?;
 
         let data = root.get("data").unwrap_or(&Value::Null);
+        let list = data
+            .get("list")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                BinanceNetError::InvalidPayload("query-list missing data.list array".into())
+            })?;
         let total = num_u32(data.get("total"));
         let mut items = Vec::new();
 
-        if let Some(list) = data.get("list").and_then(|v| v.as_array()) {
-            for row in list {
+        for row in list {
                 let Some(pid) = row.get("leadPortfolioId").and_then(|v| v.as_str()) else {
                     continue;
                 };
@@ -412,7 +427,6 @@ impl CopyTradeClient {
                     tags,
                     sparkline,
                 });
-            }
         }
 
         Ok(LobbyPage { total, items })
@@ -1982,6 +1996,73 @@ mod tests {
         assert!(merged_sorted
             .windows(2)
             .all(|w| w[0].order_update_time_ms >= w[1].order_update_time_ms));
+    }
+
+    #[tokio::test]
+    async fn test_query_lobby_errors_on_nonzero_bapi_code_and_parses_cards() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let call_num_c = call_num.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let seq = call_num_c.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let body = if seq == 1 {
+                        r#"{"code":"500001","message":"lobby temporarily unavailable","success":false}"#
+                    } else if seq == 2 {
+                        r#"{"code":"000000","data":null,"success":true}"#
+                    } else {
+                        r#"{"code":"000000","data":{"total":1,"list":[{"leadPortfolioId":"5108371059752839168","nickname":"鎏渊","currentCopyCount":599,"maxCopyCount":600,"roi":188.5,"pnl":250000.0,"aum":1200000.0,"mdd":12.4,"winRate":68.0,"sharpRatio":2.1,"tradFiTag":"Tradfi","chartItems":[{"dateTime":1796000000000,"value":10.0},{"dateTime":1796086400000,"value":18.5}]}]},"success":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+        let query = LobbyQuery {
+            page_number: 1,
+            page_size: 20,
+            time_range: "30D".into(),
+            data_type: "PNL".into(),
+            nickname: "".into(),
+            hide_full: false,
+        };
+
+        let err = client
+            .query_lobby(&query)
+            .await
+            .expect_err("non-zero business code on query-list must return Err, not empty LobbyPage");
+        assert!(err.to_string().contains("500001"));
+
+        let err_null = client
+            .query_lobby(&query)
+            .await
+            .expect_err("missing data.list array must return Err, not empty LobbyPage");
+        assert!(err_null.to_string().contains("data.list"));
+
+        let page = client.query_lobby(&query).await.expect("valid lobby page");
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].nickname, "鎏渊");
     }
 
     #[tokio::test]

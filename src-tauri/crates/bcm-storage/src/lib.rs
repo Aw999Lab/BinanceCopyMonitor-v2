@@ -196,6 +196,12 @@ impl Storage {
                 portfolio_json TEXT NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS copy_lobby_cache (
+                cache_key TEXT PRIMARY KEY,
+                page_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
             ",
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -852,6 +858,51 @@ impl Storage {
         }
         Ok(out)
     }
+
+    pub fn save_copy_lobby_cache_json(
+        &self,
+        cache_key: &str,
+        page_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO copy_lobby_cache (cache_key, page_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                page_json = excluded.page_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![cache_key, page_json, updated_at_ms],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let _ = tx.execute(
+            "DELETE FROM copy_lobby_cache
+             WHERE cache_key NOT IN (
+                SELECT cache_key FROM copy_lobby_cache ORDER BY updated_at_ms DESC LIMIT 16
+             )",
+            [],
+        );
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_copy_lobby_cache_json(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT page_json FROM copy_lobby_cache WHERE cache_key = ?1",
+            params![cache_key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| StorageError::Sqlite(e.to_string()))
+    }
 }
 
 #[cfg(test)]
@@ -1380,5 +1431,36 @@ mod tests {
         let loaded = store.load_strategy_state().expect("load").expect("present");
         assert!(loaded.0.contains("auto_enabled"));
         assert!(loaded.1.contains("1050.0"));
+    }
+
+    #[test]
+    fn test_copy_lobby_cache_roundtrip_and_pruning() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("copy_lobby.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher).expect("open");
+        assert!(store
+            .load_copy_lobby_cache_json("default")
+            .expect("empty load")
+            .is_none());
+
+        for i in 0..20_i64 {
+            store
+                .save_copy_lobby_cache_json(
+                    &format!("key-{i}"),
+                    &format!(r#"{{"total":{i},"items":[]}}"#),
+                    1_000 + i,
+                )
+                .expect("save cache entry");
+        }
+        assert!(store
+            .load_copy_lobby_cache_json("key-0")
+            .expect("pruned oldest")
+            .is_none());
+        let newest = store
+            .load_copy_lobby_cache_json("key-19")
+            .expect("load newest")
+            .expect("present");
+        assert!(newest.contains(r#""total":19"#));
     }
 }

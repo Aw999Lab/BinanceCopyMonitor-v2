@@ -280,9 +280,12 @@ const GITHUB_RELEASES_LATEST_URL: &str =
 type InflightLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 type SquareFeedCacheKey = (u8, u32, u32, Option<String>);
 type SquareInflightLockMap = HashMap<SquareFeedCacheKey, Arc<tokio::sync::Mutex<()>>>;
+type CopyLobbyCacheKey = (u32, u32, String, String, String, bool);
+type CopyLobbyInflightLockMap = HashMap<CopyLobbyCacheKey, Arc<tokio::sync::Mutex<()>>>;
 type TraderInflightLockMap = HashMap<String, Arc<tokio::sync::Mutex<()>>>;
 
 pub const BAPI_POOL_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_COPY_LOBBY_CACHE_KEY: &str = "default";
 
 pub struct AppCoreState {
     pub storage: Arc<Storage>,
@@ -298,6 +301,8 @@ pub struct AppCoreState {
     pub derivatives_inflight: tokio::sync::Mutex<InflightLockMap>,
     pub square_feed_cache: RwLock<HashMap<SquareFeedCacheKey, SquareFeedPage>>,
     pub square_feed_inflight: tokio::sync::Mutex<SquareInflightLockMap>,
+    pub copy_lobby_cache: RwLock<HashMap<CopyLobbyCacheKey, (i64, LobbyPage)>>,
+    pub copy_lobby_inflight: tokio::sync::Mutex<CopyLobbyInflightLockMap>,
     pub trader_snapshot_cache: RwLock<HashMap<(String, String), (i64, TraderFullSnapshot)>>,
     pub trader_snapshot_inflight: tokio::sync::Mutex<TraderInflightLockMap>,
     pub recent_liquidations: RwLock<VecDeque<LiquidationOrderTick>>,
@@ -403,6 +408,8 @@ impl AppCoreState {
             derivatives_inflight: tokio::sync::Mutex::new(HashMap::new()),
             square_feed_cache: RwLock::new(HashMap::new()),
             square_feed_inflight: tokio::sync::Mutex::new(HashMap::new()),
+            copy_lobby_cache: RwLock::new(HashMap::new()),
+            copy_lobby_inflight: tokio::sync::Mutex::new(HashMap::new()),
             trader_snapshot_cache: RwLock::new(HashMap::new()),
             trader_snapshot_inflight: tokio::sync::Mutex::new(HashMap::new()),
             recent_liquidations: RwLock::new(VecDeque::new()),
@@ -500,6 +507,129 @@ impl AppCoreState {
 
     pub const DERIVATIVES_CACHE_TTL_MS: i64 = 25_000;
     pub const SQUARE_FEED_CACHE_TTL_MS: i64 = 25_000;
+    pub const COPY_LOBBY_CACHE_TTL_MS: i64 = 25_000;
+
+    fn normalize_copy_lobby_key(query: &LobbyQuery) -> CopyLobbyCacheKey {
+        let time_range = if query.time_range.trim().is_empty() {
+            "30D".to_string()
+        } else {
+            query.time_range.trim().to_ascii_uppercase()
+        };
+        let data_type = if query.data_type.trim().is_empty() {
+            "PNL".to_string()
+        } else {
+            query.data_type.trim().to_ascii_uppercase()
+        };
+        (
+            query.page_number.max(1),
+            query.page_size.clamp(1, 50),
+            time_range,
+            data_type,
+            query.nickname.trim().to_string(),
+            query.hide_full,
+        )
+    }
+
+    fn is_default_copy_lobby_key(key: &CopyLobbyCacheKey) -> bool {
+        key.0 == 1
+            && key.1 == 20
+            && key.2 == "30D"
+            && key.3 == "PNL"
+            && key.4.is_empty()
+            && !key.5
+    }
+
+    pub async fn get_or_fetch_copy_lobby(
+        &self,
+        query: &LobbyQuery,
+        max_age_ms: i64,
+    ) -> Result<LobbyPage, BinanceNetError> {
+        let client = self.copy_client().await;
+        self.get_or_fetch_copy_lobby_with_client(&client, query, max_age_ms)
+            .await
+    }
+
+    pub async fn get_or_fetch_copy_lobby_with_client(
+        &self,
+        client: &CopyTradeClient,
+        query: &LobbyQuery,
+        max_age_ms: i64,
+    ) -> Result<LobbyPage, BinanceNetError> {
+        let key = Self::normalize_copy_lobby_key(query);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if max_age_ms > 0 {
+            let guard = self.copy_lobby_cache.read().await;
+            if let Some((fetched_at_ms, cached)) = guard.get(&key) {
+                if now_ms.saturating_sub(*fetched_at_ms) <= max_age_ms {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let key_lock = {
+            let mut inflight = self.copy_lobby_inflight.lock().await;
+            inflight.retain(|k, lock| k == &key || Arc::strong_count(lock) > 1);
+            inflight
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _permit = key_lock.lock().await;
+
+        if max_age_ms > 0 {
+            let now_after = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let guard = self.copy_lobby_cache.read().await;
+            if let Some((fetched_at_ms, cached)) = guard.get(&key) {
+                if now_after.saturating_sub(*fetched_at_ms) <= max_age_ms {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let page = client.query_lobby(query).await?;
+        let done_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(now_ms);
+        if Self::is_default_copy_lobby_key(&key) && !page.items.is_empty() {
+            if let Ok(raw) = serde_json::to_string(&page) {
+                let _ = self.storage.save_copy_lobby_cache_json(
+                    DEFAULT_COPY_LOBBY_CACHE_KEY,
+                    &raw,
+                    done_ms,
+                );
+            }
+        }
+        {
+            let mut w = self.copy_lobby_cache.write().await;
+            if w.len() >= 24 {
+                let cutoff = done_ms.saturating_sub(Self::COPY_LOBBY_CACHE_TTL_MS);
+                w.retain(|_, (ts, _)| *ts >= cutoff);
+                if w.len() >= 24 {
+                    w.clear();
+                }
+            }
+            w.insert(key, (done_ms, page.clone()));
+        }
+        Ok(page)
+    }
+
+    pub fn load_cached_copy_lobby_sync(&self) -> Result<Option<LobbyPage>, String> {
+        let Some(raw) = self
+            .storage
+            .load_copy_lobby_cache_json(DEFAULT_COPY_LOBBY_CACHE_KEY)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<LobbyPage>(&raw).ok())
+    }
 
     fn normalize_square_feed_key(query: &SquareFeedQuery) -> SquareFeedCacheKey {
         let tab_code = match query.tab {
@@ -1163,6 +1293,10 @@ impl AppCoreState {
                 let mut scache = self.square_feed_cache.write().await;
                 scache.clear();
             }
+            {
+                let mut lcache = self.copy_lobby_cache.write().await;
+                lcache.clear();
+            }
             self.restart_ws_stream(settings.proxy_mode);
             Ok(Some((new_pool, new_bapi)))
         } else {
@@ -1621,10 +1755,25 @@ pub async fn dismiss_alert_overlay(
 #[tauri::command]
 pub async fn query_copy_lobby(
     query: LobbyQuery,
+    force: Option<bool>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<LobbyPage, String> {
-    let client = state.copy_client().await;
-    client.query_lobby(&query).await.map_err(|e| e.to_string())
+    let max_age_ms = if force.unwrap_or(false) {
+        0
+    } else {
+        AppCoreState::COPY_LOBBY_CACHE_TTL_MS
+    };
+    state
+        .get_or_fetch_copy_lobby(&query, max_age_ms)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_cached_copy_lobby(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Option<LobbyPage>, String> {
+    state.load_cached_copy_lobby_sync()
 }
 
 #[tauri::command]
@@ -3436,5 +3585,140 @@ mod tests {
         assert_eq!(s90d.time_range, "90D");
         assert_eq!(detail_hits.load(Ordering::SeqCst), 2);
         assert_eq!(orders_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_copy_lobby_cache_coalesces_inflight_persists_default_and_respects_force_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let h = hits_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let seq = h.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let nick = if req.contains(r#""timeRange":"7D""#) {
+                        format!("七日榜-{seq}")
+                    } else {
+                        format!("默认榜-{seq}")
+                    };
+                    let body = format!(
+                        r#"{{"code":"000000","data":{{"total":1,"list":[{{"leadPortfolioId":"5108371059752839168","nickname":"{nick}","currentCopyCount":10,"maxCopyCount":600,"roi":120.0,"pnl":100000.0,"aum":500000.0,"mdd":10.0,"winRate":65.0,"chartItems":[]}}]}},"success":true}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+        let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
+        let default_query = LobbyQuery {
+            page_number: 1,
+            page_size: 20,
+            time_range: "30D".into(),
+            data_type: "PNL".into(),
+            nickname: "".into(),
+            hide_full: false,
+        };
+
+        // Concurrent startup prewarm + UI mount coalesce into 1 upstream request
+        let (r1, r2) = tokio::join!(
+            state.get_or_fetch_copy_lobby_with_client(
+                &client,
+                &default_query,
+                AppCoreState::COPY_LOBBY_CACHE_TTL_MS,
+            ),
+            state.get_or_fetch_copy_lobby_with_client(
+                &client,
+                &default_query,
+                AppCoreState::COPY_LOBBY_CACHE_TTL_MS,
+            ),
+        );
+        let p1 = r1.expect("p1");
+        let p2 = r2.expect("p2");
+        assert_eq!(p1.items[0].nickname, "默认榜-1");
+        assert_eq!(p2.items[0].nickname, "默认榜-1");
+
+        // Warm hit within TTL reuses memory cache
+        let p3 = state
+            .get_or_fetch_copy_lobby_with_client(
+                &client,
+                &default_query,
+                AppCoreState::COPY_LOBBY_CACHE_TTL_MS,
+            )
+            .await
+            .expect("p3 cached");
+        assert_eq!(p3.items[0].nickname, "默认榜-1");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Default page persisted to SQLite fallback
+        let db_cached = state
+            .load_cached_copy_lobby_sync()
+            .expect("load sqlite lobby")
+            .expect("default lobby cached");
+        assert_eq!(db_cached.items[0].nickname, "默认榜-1");
+
+        // Non-default query hits upstream and must NOT overwrite default SQLite cache
+        let q7d = LobbyQuery {
+            time_range: "7D".into(),
+            ..default_query.clone()
+        };
+        let p7d = state
+            .get_or_fetch_copy_lobby_with_client(
+                &client,
+                &q7d,
+                AppCoreState::COPY_LOBBY_CACHE_TTL_MS,
+            )
+            .await
+            .expect("7d");
+        assert_eq!(p7d.items[0].nickname, "七日榜-2");
+        assert_eq!(
+            state
+                .load_cached_copy_lobby_sync()
+                .expect("reload")
+                .expect("still default")
+                .items[0]
+                .nickname,
+            "默认榜-1"
+        );
+
+        // Force refresh (max_age_ms = 0) bypasses memory cache and updates SQLite fallback
+        let p4 = state
+            .get_or_fetch_copy_lobby_with_client(&client, &default_query, 0)
+            .await
+            .expect("p4 force refresh");
+        assert_eq!(p4.items[0].nickname, "默认榜-3");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            state
+                .load_cached_copy_lobby_sync()
+                .expect("reload updated")
+                .expect("updated default")
+                .items[0]
+                .nickname,
+            "默认榜-3"
+        );
     }
 }
