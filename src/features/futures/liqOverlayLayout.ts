@@ -45,6 +45,7 @@ export interface LiquidationOverlayLayoutInput {
   plotBot: number;
   priceToY: (price: number) => number;
   hoverY: number | null;
+  avoidY?: number | null;
   isLight: boolean;
   formatCompactUsd: (val: number) => string;
   measureTextWidth?: (text: string) => number;
@@ -80,6 +81,7 @@ export function layoutLiquidationBandOverlays({
   plotBot,
   priceToY,
   hoverY,
+  avoidY = null,
   isLight,
   formatCompactUsd,
   measureTextWidth = (text) => text.length * 6,
@@ -88,6 +90,7 @@ export function layoutLiquidationBandOverlays({
   for (const band of bands) {
     const yTop = priceToY(band.band_high);
     const yBot = priceToY(band.band_low);
+    if (!Number.isFinite(yTop) || !Number.isFinite(yBot)) continue;
     if (yBot < topPad - 10 || yTop > plotBot + 10) continue;
     const clampedTop = Math.max(topPad, yTop);
     const clampedBot = Math.min(plotBot, yBot);
@@ -153,15 +156,22 @@ export function layoutLiquidationBandOverlays({
     }
 
     const idealY = Math.min(maxY, Math.max(minY, Math.round(item.centerY - pillH / 2)));
-    const candidateYs = [
-      idealY,
-      Math.max(minY, idealY - (pillH + 3)),
-      Math.min(maxY, idealY + (pillH + 3)),
-    ];
+    const step = pillH + 3;
+    const rawCandidates = [idealY];
+    for (let k = 1; k <= 6; k += 1) {
+      rawCandidates.push(Math.max(minY, idealY - step * k));
+      rawCandidates.push(Math.min(maxY, idealY + step * k));
+    }
+    const candidateYs = Array.from(new Set(rawCandidates));
 
-    const chosenY = candidateYs.find(
+    const nonCollidingYs = candidateYs.filter(
       (cy) => !pills.some((placed) => Math.abs(cy - placed.y) < pillH + 3),
     );
+    const hasAvoidY = avoidY !== null && Number.isFinite(avoidY);
+    const chosenY =
+      (hasAvoidY
+        ? nonCollidingYs.find((cy) => avoidY! < cy - 2 || avoidY! > cy + pillH + 2)
+        : undefined) ?? nonCollidingYs[0];
     if (chosenY === undefined) continue;
 
     const pillX = Math.max(gutterLeft, gutterRight - pillW);
