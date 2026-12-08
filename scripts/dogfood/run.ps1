@@ -21,6 +21,11 @@ $RunsRoot = Join-Path $RepoRoot "dogfood-runs"
 New-Item -ItemType Directory -Force -Path $RunsRoot | Out-Null
 
 . (Join-Path $PSScriptRoot "lib\concurrency.ps1")
+if ($useSandbox -and (Test-AiUserLockActive -RepoRoot $RepoRoot)) {
+    Write-Host "BLOCKED: Active AI User session lock detected (.ai-user.lock). Skipping overlapping run." -ForegroundColor Yellow
+    exit 2
+}
+
 $activePeer = Get-ConcurrentDogfoodProcess
 if ($activePeer.Count -gt 0) {
     Write-Host ("BLOCKED: Concurrent dogfood/smoke process detected (PID={0}). Skipping overlapping run." -f (($activePeer | ForEach-Object { $_.ProcessId }) -join ",")) -ForegroundColor Yellow
