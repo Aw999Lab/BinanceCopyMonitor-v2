@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import type {
   BacktestReport,
@@ -39,6 +39,68 @@ const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
 
 const QUICK_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'MUUSDT', 'SNDKUSDT', 'CLUSDT'];
 
+type RiskNumericField = 'risk_per_trade_pct' | 'max_leverage' | 'daily_max_drawdown_pct';
+
+interface NumericBoundSpec {
+  label: string;
+  min: number;
+  max: number;
+  unit: string;
+  integer?: boolean;
+}
+
+const RISK_FIELD_SPECS: Record<RiskNumericField, NumericBoundSpec> = {
+  risk_per_trade_pct: { label: '单笔最大止损风险', min: 0.25, max: 5, unit: '%' },
+  max_leverage: { label: '最大杠杆上限', min: 1, max: 20, unit: 'x', integer: true },
+  daily_max_drawdown_pct: { label: '日内回撤熔断线', min: 1, max: 25, unit: '%' },
+};
+
+const CAPITAL_BOUND_SPEC: NumericBoundSpec = {
+  label: '重置模拟盘本金',
+  min: 10,
+  max: 10_000_000,
+  unit: ' USDT',
+};
+
+type BoundedParseResult =
+  | { ok: true; value: number }
+  | { ok: false; reason: 'empty' | 'nonfinite' | 'range'; clampedValue?: number };
+
+function parseBoundedNumber(raw: string, spec: NumericBoundSpec): BoundedParseResult {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, reason: 'empty' };
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return { ok: false, reason: 'nonfinite' };
+  const normalized = spec.integer ? Math.round(parsed) : parsed;
+  if (normalized < spec.min || normalized > spec.max) {
+    return {
+      ok: false,
+      reason: 'range',
+      clampedValue: Math.min(spec.max, Math.max(spec.min, normalized)),
+    };
+  }
+  return { ok: true, value: normalized };
+}
+
+function buildRiskDrafts(risk: StrategyConfig['risk']): Record<RiskNumericField, string> {
+  return {
+    risk_per_trade_pct: String(risk.risk_per_trade_pct),
+    max_leverage: String(risk.max_leverage),
+    daily_max_drawdown_pct: String(risk.daily_max_drawdown_pct),
+  };
+}
+
+function isBlurTargetingAction(
+  relatedTarget: EventTarget | null,
+  pendingAction: 'save' | 'reset' | null,
+  action: 'save' | 'reset',
+): boolean {
+  return (
+    pendingAction === action ||
+    (relatedTarget instanceof HTMLElement && relatedTarget.dataset.strategyAction === action)
+  );
+}
+
 function formatNum(n: number, digits = 2): string {
   if (!Number.isFinite(n)) return '--';
   return n.toLocaleString('en-US', {
@@ -75,6 +137,11 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [draftConfig, setDraftConfig] = useState<StrategyConfig | null>(null);
+  const [riskDrafts, setRiskDrafts] = useState<Record<RiskNumericField, string>>({
+    risk_per_trade_pct: '1',
+    max_leverage: '5',
+    daily_max_drawdown_pct: '3',
+  });
   const [resetCapitalInput, setResetCapitalInput] = useState('1000');
 
   const [showApiConfig, setShowApiConfig] = useState(false);
@@ -82,13 +149,28 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
   const [tnSecInput, setTnSecInput] = useState('');
   const [aiKeyInput, setAiKeyInput] = useState('');
   const [tnTestResult, setTnTestResult] = useState<string | null>(null);
+  const pendingActionRef = useRef<'save' | 'reset' | null>(null);
+
+  const markPendingAction = (action: 'save' | 'reset') => {
+    pendingActionRef.current = action;
+    window.setTimeout(() => {
+      if (pendingActionRef.current === action) {
+        pendingActionRef.current = null;
+      }
+    }, 0);
+  };
+
+  const syncConfigDrafts = (cfg: StrategyConfig) => {
+    setDraftConfig(cfg);
+    setRiskDrafts(buildRiskDrafts(cfg.risk));
+  };
 
   useEffect(() => {
     let mounted = true;
     void Promise.all([bridge.getStrategyState(), bridge.getSecretStatus()]).then(([st, sec]) => {
       if (!mounted) return;
       setState(st);
-      setDraftConfig(st.config);
+      syncConfigDrafts(st.config);
       setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
       setSecretStatus(sec);
     });
@@ -98,6 +180,10 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
       if (!mounted) return;
       setState(st);
     }).then((fn) => {
+      if (!mounted) {
+        fn();
+        return;
+      }
       unlisten = fn;
     });
 
@@ -132,17 +218,102 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
     }
   };
 
+  const handleRiskInputChange = (field: RiskNumericField, raw: string) => {
+    setRiskDrafts((prev) => ({ ...prev, [field]: raw }));
+    if (!draftConfig) return;
+    const parsed = parseBoundedNumber(raw, RISK_FIELD_SPECS[field]);
+    if (parsed.ok) {
+      setDraftConfig({
+        ...draftConfig,
+        risk: { ...draftConfig.risk, [field]: parsed.value },
+      });
+    }
+  };
+
+  const handleRiskInputBlur = (field: RiskNumericField, relatedTarget: EventTarget | null) => {
+    if (!draftConfig || isBlurTargetingAction(relatedTarget, pendingActionRef.current, 'save')) {
+      return;
+    }
+    const spec = RISK_FIELD_SPECS[field];
+    const currentValid = draftConfig.risk[field];
+    const parsed = parseBoundedNumber(riskDrafts[field], spec);
+    if (parsed.ok) {
+      setRiskDrafts((prev) => ({ ...prev, [field]: String(parsed.value) }));
+      if (parsed.value !== currentValid) {
+        setDraftConfig({
+          ...draftConfig,
+          risk: { ...draftConfig.risk, [field]: parsed.value },
+        });
+      }
+      return;
+    }
+    if (parsed.reason === 'range' && parsed.clampedValue !== undefined && Number(riskDrafts[field]) > 0) {
+      const clamped = parsed.clampedValue;
+      setDraftConfig({
+        ...draftConfig,
+        risk: { ...draftConfig.risk, [field]: clamped },
+      });
+      setRiskDrafts((prev) => ({ ...prev, [field]: String(clamped) }));
+      setErrorMessage(
+        `${spec.label}超出允许范围 (${spec.min}–${spec.max}${spec.unit})，已自动同步为边界值 ${clamped}${spec.unit}`,
+      );
+      return;
+    }
+    setRiskDrafts((prev) => ({ ...prev, [field]: String(currentValid) }));
+    setErrorMessage(
+      `${spec.label}输入无效（需为 ${spec.min}–${spec.max}${spec.unit} 之间的有限正数），已恢复为 ${currentValid}${spec.unit}`,
+    );
+  };
+
+  const handleResetCapitalBlur = (relatedTarget: EventTarget | null) => {
+    if (isBlurTargetingAction(relatedTarget, pendingActionRef.current, 'reset')) return;
+    const fallbackCap = state?.config.risk.initial_capital_usdt ?? 1000;
+    const parsed = parseBoundedNumber(resetCapitalInput, CAPITAL_BOUND_SPEC);
+    if (parsed.ok) {
+      setResetCapitalInput(String(parsed.value));
+      return;
+    }
+    if (parsed.reason === 'range' && parsed.clampedValue !== undefined && Number(resetCapitalInput) > 0) {
+      setResetCapitalInput(String(parsed.clampedValue));
+      setErrorMessage(
+        `${CAPITAL_BOUND_SPEC.label}超出允许范围 (10–10,000,000 USDT)，已自动同步为 ${formatNum(parsed.clampedValue)} USDT`,
+      );
+      return;
+    }
+    setResetCapitalInput(String(fallbackCap));
+    setErrorMessage(
+      `${CAPITAL_BOUND_SPEC.label}输入无效（需为 10–10,000,000 USDT），已恢复为 ${formatNum(fallbackCap)} USDT`,
+    );
+  };
+
   const handleSaveAndToggle = async (autoEnabled: boolean) => {
+    pendingActionRef.current = null;
     if (!draftConfig) return;
     setErrorMessage(null);
     setStatusMessage(null);
+    const nextRisk = { ...draftConfig.risk };
+    const fields: RiskNumericField[] = ['risk_per_trade_pct', 'max_leverage', 'daily_max_drawdown_pct'];
+    for (const field of fields) {
+      const spec = RISK_FIELD_SPECS[field];
+      const parsed = parseBoundedNumber(riskDrafts[field], spec);
+      if (!parsed.ok) {
+        const fallback = draftConfig.risk[field];
+        setRiskDrafts((prev) => ({ ...prev, [field]: String(fallback) }));
+        setErrorMessage(
+          `${spec.label}校验失败：请输入 ${spec.min}–${spec.max}${spec.unit} 之间的有限正数，已拦截保存并恢复为 ${fallback}${spec.unit}`,
+        );
+        return;
+      }
+      nextRisk[field] = parsed.value;
+    }
     try {
       const next = await bridge.saveStrategyConfig({
         ...draftConfig,
+        risk: nextRisk,
         auto_enabled: autoEnabled,
       });
       setState(next);
-      setDraftConfig(next.config);
+      syncConfigDrafts(next.config);
       setStatusMessage(
         autoEnabled
           ? `自动托管已启动（${next.config.mode === 'Paper' ? '本地模拟盘 Paper' : '币安测试网 Testnet'}）`
@@ -158,7 +329,7 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
     try {
       const next = await bridge.triggerStrategyKillSwitch();
       setState(next);
-      setDraftConfig(next.config);
+      syncConfigDrafts(next.config);
       setStatusMessage('已触发紧急一键全平 (Kill Switch)，所有模拟/Testnet 仓位已清仓并停止托管');
     } catch (err) {
       setErrorMessage(String(err));
@@ -166,14 +337,24 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
   };
 
   const handleResetPaper = async () => {
+    pendingActionRef.current = null;
     setErrorMessage(null);
-    const cap = Number(resetCapitalInput);
-    const validCap = Number.isFinite(cap) && cap >= 10 ? cap : 1000;
+    setStatusMessage(null);
+    const fallbackCap = state?.config.risk.initial_capital_usdt ?? 1000;
+    const parsed = parseBoundedNumber(resetCapitalInput, CAPITAL_BOUND_SPEC);
+    if (!parsed.ok) {
+      setResetCapitalInput(String(fallbackCap));
+      setErrorMessage(
+        `${CAPITAL_BOUND_SPEC.label}校验失败：请输入 10–10,000,000 USDT 之间的有效金额，已拦截重置并恢复为 ${formatNum(fallbackCap)} USDT`,
+      );
+      return;
+    }
     try {
-      const next = await bridge.resetPaperPortfolio(validCap);
+      const next = await bridge.resetPaperPortfolio(parsed.value);
       setState(next);
-      setDraftConfig(next.config);
-      setStatusMessage(`模拟盘资金已重置为 ${formatNum(validCap)} USDT，熔断锁已解除`);
+      syncConfigDrafts(next.config);
+      setResetCapitalInput(String(next.config.risk.initial_capital_usdt));
+      setStatusMessage(`模拟盘资金已重置为 ${formatNum(next.config.risk.initial_capital_usdt)} USDT，熔断锁已解除`);
     } catch (err) {
       setErrorMessage(String(err));
     }
@@ -217,7 +398,7 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
   const isRunning = state?.config.auto_enabled && !isKilled;
 
   return (
-    <div style={{ padding: '16px 20px 80px', maxWidth: 1360, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
+    <div className="as-container">
       {/* Top Safety Banner & Kill Switch */}
       <div
         style={{
@@ -371,7 +552,7 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
 
         {reports.length > 0 ? (
           <>
-            <div style={{ overflowX: 'auto' }}>
+            <div className="bn-table-scroll">
               <table className="num" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
                 <thead>
                   <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)', textAlign: 'left' }}>
@@ -440,8 +621,8 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
             </div>
 
             {activeReport && (
-              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(260px, 1fr) minmax(260px, 1fr)', gap: 12 }}>
-                <div style={{ background: 'var(--color-Bg)', borderRadius: 6, padding: 12 }}>
+              <div className="as-backtest-split">
+                <div style={{ background: 'var(--color-Bg)', borderRadius: 6, padding: 12, minWidth: 0 }}>
                   <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
                     资金曲线预览 · {activeReport.preset_label}（{formatNum(activeReport.initial_capital_usdt)} → {formatNum(activeReport.final_equity_usdt)} USDT）
                   </div>
@@ -454,7 +635,7 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                     />
                   </svg>
                 </div>
-                <div style={{ background: 'var(--color-Bg)', borderRadius: 6, padding: 12, maxHeight: 140, overflowY: 'auto' }}>
+                <div style={{ background: 'var(--color-Bg)', borderRadius: 6, padding: 12, maxHeight: 140, overflowY: 'auto', minWidth: 0 }}>
                   <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
                     最近回测模拟成交 ({activeReport.trades.length})
                   </div>
@@ -509,14 +690,20 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
               </button>
               <button
                 type="button"
+                data-strategy-action="save"
                 className="bn-tiny-btn"
+                onPointerDown={() => markPendingAction('save')}
+                onMouseDown={() => markPendingAction('save')}
                 onClick={() => void handleSaveAndToggle(false)}
               >
                 仅保存配置 / 停止托管
               </button>
               <button
                 type="button"
+                data-strategy-action="save"
                 className="bn-btn-yellow"
+                onPointerDown={() => markPendingAction('save')}
+                onMouseDown={() => markPendingAction('save')}
                 onClick={() => void handleSaveAndToggle(true)}
                 style={{ padding: '7px 14px', fontSize: 12, borderRadius: 4, fontWeight: 700 }}
               >
@@ -525,8 +712,8 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
             </div>
           </div>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 10, fontSize: 12 }}>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div className="as-risk-grid">
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>执行模式</span>
               <select
                 aria-label="执行模式"
@@ -534,14 +721,14 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                 onChange={(e) =>
                   setDraftConfig({ ...draftConfig, mode: e.target.value as ExecutionMode })
                 }
-                style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               >
                 <option value="Paper">本地模拟盘 (Paper · 零资金风险)</option>
                 <option value="BinanceTestnet">币安合约测试网 (Testnet)</option>
               </select>
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>主执行策略预设</span>
               <select
                 aria-label="主执行策略预设"
@@ -549,7 +736,7 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                 onChange={(e) =>
                   setDraftConfig({ ...draftConfig, preset: e.target.value as StrategyPreset })
                 }
-                style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               >
                 {PRESET_OPTIONS.map((opt) => (
                   <option key={opt.id} value={opt.id}>
@@ -559,60 +746,43 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
               </select>
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>单笔最大止损风险 (0.25%–5%)</span>
               <input
-                type="number"
-                step="0.25"
-                min="0.25"
-                max="5"
-                value={draftConfig.risk.risk_per_trade_pct}
-                onChange={(e) =>
-                  setDraftConfig({
-                    ...draftConfig,
-                    risk: { ...draftConfig.risk, risk_per_trade_pct: Number(e.target.value) },
-                  })
-                }
-                style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                type="text"
+                inputMode="decimal"
+                value={riskDrafts.risk_per_trade_pct}
+                onChange={(e) => handleRiskInputChange('risk_per_trade_pct', e.target.value)}
+                onBlur={(e) => handleRiskInputBlur('risk_per_trade_pct', e.relatedTarget)}
+                style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               />
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>最大杠杆上限 (1x–20x)</span>
               <input
-                type="number"
-                min="1"
-                max="20"
-                value={draftConfig.risk.max_leverage}
-                onChange={(e) =>
-                  setDraftConfig({
-                    ...draftConfig,
-                    risk: { ...draftConfig.risk, max_leverage: Number(e.target.value) },
-                  })
-                }
-                style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                type="text"
+                inputMode="numeric"
+                value={riskDrafts.max_leverage}
+                onChange={(e) => handleRiskInputChange('max_leverage', e.target.value)}
+                onBlur={(e) => handleRiskInputBlur('max_leverage', e.relatedTarget)}
+                style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               />
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>日内回撤熔断线 (1%–25%)</span>
               <input
-                type="number"
-                step="0.5"
-                min="1"
-                max="25"
-                value={draftConfig.risk.daily_max_drawdown_pct}
-                onChange={(e) =>
-                  setDraftConfig({
-                    ...draftConfig,
-                    risk: { ...draftConfig.risk, daily_max_drawdown_pct: Number(e.target.value) },
-                  })
-                }
-                style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                type="text"
+                inputMode="decimal"
+                value={riskDrafts.daily_max_drawdown_pct}
+                onChange={(e) => handleRiskInputChange('daily_max_drawdown_pct', e.target.value)}
+                onBlur={(e) => handleRiskInputBlur('daily_max_drawdown_pct', e.relatedTarget)}
+                style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               />
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>托管标的 (逗号分隔)</span>
               <input
                 type="text"
@@ -626,26 +796,31 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                       .filter(Boolean),
                   })
                 }
-                style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               />
             </label>
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', fontSize: 12, paddingTop: 4 }}>
-            <span style={{ color: 'var(--color-TertiaryText)' }}>
+            <span style={{ color: 'var(--color-TertiaryText)', minWidth: 0 }}>
               {PRESET_OPTIONS.find((o) => o.id === draftConfig.preset)?.desc}
             </span>
-            <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center' }}>
+            <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', maxWidth: '100%' }}>
               <input
                 aria-label="重置模拟盘本金"
-                type="number"
+                type="text"
+                inputMode="decimal"
                 value={resetCapitalInput}
                 onChange={(e) => setResetCapitalInput(e.target.value)}
-                style={{ width: 96, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '4px 8px' }}
+                onBlur={(e) => handleResetCapitalBlur(e.relatedTarget)}
+                style={{ width: 110, maxWidth: '100%', background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '4px 8px' }}
               />
               <button
                 type="button"
+                data-strategy-action="reset"
                 className="bn-tiny-btn"
+                onPointerDown={() => markPendingAction('reset')}
+                onMouseDown={() => markPendingAction('reset')}
                 onClick={() => void handleResetPaper()}
               >
                 重置模拟盘 / 解除熔断
@@ -654,9 +829,9 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
           </div>
 
           {showApiConfig && (
-            <div style={{ marginTop: 6, padding: 12, borderRadius: 6, background: 'var(--color-Bg)', border: '1px solid var(--color-Line)', display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 12, fontSize: 12 }}>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div style={{ fontWeight: 700 }}>
+            <div className="as-api-grid">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
+                <div style={{ fontWeight: 700, overflowWrap: 'anywhere' }}>
                   Binance Futures Testnet API（加密存储：{formatSecretStatusLabel(secretStatus?.binance_testnet_api_key_masked)}）
                 </div>
                 <input
@@ -664,16 +839,16 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                   placeholder="输入 Testnet API Key（仅测试网）"
                   value={tnKeyInput}
                   onChange={(e) => setTnKeyInput(e.target.value)}
-                  style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                  style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
                 />
                 <input
                   type="password"
                   placeholder="输入 Testnet API Secret"
                   value={tnSecInput}
                   onChange={(e) => setTnSecInput(e.target.value)}
-                  style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                  style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
                 />
-                <div style={{ display: 'flex', gap: 8 }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <button type="button" className="bn-tiny-btn" onClick={() => void handleSaveApiSecrets()}>
                     保存加密密钥
                   </button>
@@ -682,11 +857,11 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                   </button>
                 </div>
                 {tnTestResult && (
-                  <div style={{ color: 'var(--color-SecondaryText)' }}>{tnTestResult}</div>
+                  <div style={{ color: 'var(--color-SecondaryText)', overflowWrap: 'anywhere' }}>{tnTestResult}</div>
                 )}
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
                   <input
                     type="checkbox"
@@ -697,7 +872,7 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                         ai_filter: { ...draftConfig.ai_filter, enabled: e.target.checked },
                       })
                     }
-                    style={{ accentColor: '#FCD535' }}
+                    style={{ accentColor: '#FCD535', flexShrink: 0 }}
                   />
                   <span>启用 AI 行情共振二次过滤（OpenAI 兼容接口，只准拦截或减半）</span>
                 </label>
@@ -711,9 +886,9 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                       ai_filter: { ...draftConfig.ai_filter, endpoint_url: e.target.value },
                     })
                   }
-                  style={{ background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                  style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
                 />
-                <div style={{ display: 'flex', gap: 8 }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <input
                     type="text"
                     placeholder="Model (如 gpt-4o-mini)"
@@ -724,14 +899,14 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
                         ai_filter: { ...draftConfig.ai_filter, model: e.target.value },
                       })
                     }
-                    style={{ flex: 1, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                    style={{ flex: '1 1 130px', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
                   />
                   <input
                     type="password"
                     placeholder={`AI Key (${formatSecretStatusLabel(secretStatus?.ai_filter_api_key_masked)})`}
                     value={aiKeyInput}
                     onChange={(e) => setAiKeyInput(e.target.value)}
-                    style={{ flex: 1, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                    style={{ flex: '1 1 130px', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
                   />
                 </div>
               </div>
@@ -741,9 +916,9 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
       )}
 
       {/* Portfolio, Positions & Logs */}
-      <section style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: 14 }}>
-        <div style={{ background: 'var(--color-CardBg)', border: '1px solid var(--color-Line)', borderRadius: 8, padding: 14 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+      <section className="as-portfolio-grid">
+        <div style={{ background: 'var(--color-CardBg)', border: '1px solid var(--color-Line)', borderRadius: 8, padding: 14, minWidth: 0 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 10 }}>
             <h3 style={{ fontSize: 14, fontWeight: 700, margin: 0 }}>3. 模拟盘净值与当前持仓</h3>
             <span className="num" style={{ fontSize: 12, color: 'var(--color-PrimaryYellow)', fontWeight: 700 }}>
               权益 {formatNum(portfolio?.equity_usdt ?? 1000)} USDT · 可用 {formatNum(portfolio?.available_margin_usdt ?? 1000)} USDT
@@ -759,45 +934,47 @@ export function AutoStrategyView({ bridge }: AutoStrategyViewProps) {
               当前无自动持仓（开启自动托管后每 30 秒按已收盘 K 线严格评估）
             </div>
           ) : (
-            <table className="num" style={{ width: '100%', fontSize: 12, borderCollapse: 'collapse' }}>
-              <thead>
-                <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)', textAlign: 'left' }}>
-                  <th style={{ padding: '6px 4px' }}>合约</th>
-                  <th style={{ padding: '6px 4px' }}>数量 / 杠杆</th>
-                  <th style={{ padding: '6px 4px' }}>开仓 / 止损</th>
-                  <th style={{ padding: '6px 4px' }}>浮盈亏</th>
-                </tr>
-              </thead>
-              <tbody>
-                {portfolio.open_positions.map((pos) => (
-                  <tr key={pos.symbol} style={{ borderBottom: '1px solid var(--color-Line)' }}>
-                    <td style={{ padding: '6px 4px', fontWeight: 700 }}>
-                      {pos.symbol} ({pos.side === 'Long' ? '多' : '空'})
-                    </td>
-                    <td style={{ padding: '6px 4px' }}>
-                      {pos.qty} · {pos.leverage}x
-                    </td>
-                    <td style={{ padding: '6px 4px' }}>
-                      {formatNum(pos.entry_price)} / <span style={{ color: 'var(--color-Sell)' }}>{formatNum(pos.stop_price)}</span>
-                    </td>
-                    <td style={{ padding: '6px 4px', color: pos.unrealized_pnl_usdt >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                      {pos.unrealized_pnl_usdt >= 0 ? '+' : ''}
-                      {formatNum(pos.unrealized_pnl_usdt)}U
-                    </td>
+            <div className="bn-table-scroll">
+              <table className="num" style={{ width: '100%', fontSize: 12, borderCollapse: 'collapse' }}>
+                <thead>
+                  <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)', textAlign: 'left' }}>
+                    <th style={{ padding: '6px 4px' }}>合约</th>
+                    <th style={{ padding: '6px 4px' }}>数量 / 杠杆</th>
+                    <th style={{ padding: '6px 4px' }}>开仓 / 止损</th>
+                    <th style={{ padding: '6px 4px' }}>浮盈亏</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {portfolio.open_positions.map((pos) => (
+                    <tr key={pos.symbol} style={{ borderBottom: '1px solid var(--color-Line)' }}>
+                      <td style={{ padding: '6px 4px', fontWeight: 700 }}>
+                        {pos.symbol} ({pos.side === 'Long' ? '多' : '空'})
+                      </td>
+                      <td style={{ padding: '6px 4px' }}>
+                        {pos.qty} · {pos.leverage}x
+                      </td>
+                      <td style={{ padding: '6px 4px' }}>
+                        {formatNum(pos.entry_price)} / <span style={{ color: 'var(--color-Sell)' }}>{formatNum(pos.stop_price)}</span>
+                      </td>
+                      <td style={{ padding: '6px 4px', color: pos.unrealized_pnl_usdt >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                        {pos.unrealized_pnl_usdt >= 0 ? '+' : ''}
+                        {formatNum(pos.unrealized_pnl_usdt)}U
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
 
-        <div style={{ background: 'var(--color-CardBg)', border: '1px solid var(--color-Line)', borderRadius: 8, padding: 14, maxHeight: 260, overflowY: 'auto' }}>
+        <div style={{ background: 'var(--color-CardBg)', border: '1px solid var(--color-Line)', borderRadius: 8, padding: 14, maxHeight: 260, overflowY: 'auto', minWidth: 0 }}>
           <h3 style={{ fontSize: 14, fontWeight: 700, margin: '0 0 10px' }}>4. 策略与风控执行日志</h3>
           {!state || state.logs.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }}>暂无执行日志</div>
           ) : (
             state.logs.map((entry, idx) => (
-              <div key={`${entry.timestamp_ms}-${idx}`} className="num" style={{ fontSize: 11, padding: '4px 0', borderBottom: '1px solid var(--color-Line)' }}>
+              <div key={`${entry.timestamp_ms}-${idx}`} className="num" style={{ fontSize: 11, padding: '4px 0', borderBottom: '1px solid var(--color-Line)', overflowWrap: 'anywhere' }}>
                 <span style={{ color: 'var(--color-TertiaryText)', marginRight: 6 }}>
                   {new Date(entry.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
                 </span>

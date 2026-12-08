@@ -132,6 +132,19 @@ pub struct OrderSizingInput<'a> {
     pub risk_multiplier: f64,
 }
 
+pub const MIN_INITIAL_CAPITAL_USDT: f64 = 10.0;
+pub const MAX_INITIAL_CAPITAL_USDT: f64 = 10_000_000.0;
+pub const DEFAULT_INITIAL_CAPITAL_USDT: f64 = 1_000.0;
+
+/// Clamps initial capital to safe operational bounds `[10, 10_000_000]`, falling back on non-finite input.
+pub fn sanitize_initial_capital(capital_usdt: f64) -> f64 {
+    if capital_usdt.is_finite() {
+        capital_usdt.clamp(MIN_INITIAL_CAPITAL_USDT, MAX_INITIAL_CAPITAL_USDT)
+    } else {
+        DEFAULT_INITIAL_CAPITAL_USDT
+    }
+}
+
 /// Hard-enforces risk boundaries so no strategy preset or AI verdict can bypass account limits.
 pub struct RiskGuard;
 
@@ -149,11 +162,7 @@ impl RiskGuard {
             3.0
         };
         cfg.risk.max_open_positions = cfg.risk.max_open_positions.clamp(1, 5);
-        cfg.risk.initial_capital_usdt = if cfg.risk.initial_capital_usdt.is_finite() {
-            cfg.risk.initial_capital_usdt.max(10.0)
-        } else {
-            1_000.0
-        };
+        cfg.risk.initial_capital_usdt = sanitize_initial_capital(cfg.risk.initial_capital_usdt);
 
         let mut cleaned_syms: Vec<String> = cfg
             .symbols
@@ -186,7 +195,12 @@ impl RiskGuard {
         daily_anchor_equity_usdt: f64,
         risk: &StrategyRiskConfig,
     ) -> Option<String> {
-        if daily_anchor_equity_usdt <= 0.0 || !equity_usdt.is_finite() {
+        if !daily_anchor_equity_usdt.is_finite()
+            || daily_anchor_equity_usdt <= 0.0
+            || !equity_usdt.is_finite()
+            || !risk.daily_max_drawdown_pct.is_finite()
+            || risk.daily_max_drawdown_pct <= 0.0
+        {
             return None;
         }
         let dd_pct = ((daily_anchor_equity_usdt - equity_usdt) / daily_anchor_equity_usdt) * 100.0;
@@ -227,6 +241,13 @@ impl RiskGuard {
         {
             return Err("账户可用保证金不足".into());
         }
+        if !input.risk_multiplier.is_finite()
+            || !input.risk.risk_per_trade_pct.is_finite()
+            || input.risk.risk_per_trade_pct <= 0.0
+            || input.risk.max_leverage == 0
+        {
+            return Err("风控参数或风险乘数无效".into());
+        }
         let stop_dist_pct =
             ((input.entry_price - input.stop_price).abs() / input.entry_price).max(0.002);
         let mult = input.risk_multiplier.clamp(0.1, 1.0);
@@ -234,26 +255,38 @@ impl RiskGuard {
         let risk_notional = max_loss_usdt / stop_dist_pct;
         let leverage_cap_notional =
             input.available_margin_usdt.max(0.0) * (input.risk.max_leverage as f64) * 0.92;
+        if !max_loss_usdt.is_finite()
+            || !risk_notional.is_finite()
+            || !leverage_cap_notional.is_finite()
+        {
+            return Err("仓位名义价值计算超出数值安全上限".into());
+        }
         let target_notional = risk_notional.min(leverage_cap_notional);
+        if !target_notional.is_finite() {
+            return Err("仓位名义价值计算超出数值安全上限".into());
+        }
         if target_notional < input.spec.min_notional {
             return Err(format!(
                 "计算仓位名义价值 ({target_notional:.2}U) 低于 {} 最小门槛 ({:.2}U)",
                 input.spec.symbol, input.spec.min_notional
             ));
         }
-        let qty = quantize_to_step(
-            target_notional / input.entry_price,
-            input.spec.step_size,
-            input.spec.quantity_precision,
-        );
+        let raw_qty = target_notional / input.entry_price;
+        if !raw_qty.is_finite() {
+            return Err("下单数量计算超出数值安全上限".into());
+        }
+        let qty = quantize_to_step(raw_qty, input.spec.step_size, input.spec.quantity_precision);
         let actual_notional = qty * input.entry_price;
+        let margin_used = actual_notional / (input.risk.max_leverage as f64);
+        if !qty.is_finite() || !actual_notional.is_finite() || !margin_used.is_finite() {
+            return Err("取整后仓位或保证金超出数值安全上限".into());
+        }
         if qty < input.spec.min_qty || actual_notional < input.spec.min_notional {
             return Err(format!(
                 "取整后下单量 ({qty}) 低于 {} 最小限制",
                 input.spec.symbol
             ));
         }
-        let margin_used = actual_notional / (input.risk.max_leverage as f64);
         Ok((qty, margin_used))
     }
 
@@ -330,5 +363,61 @@ mod tests {
         assert!((qty - 0.25).abs() < 1e-6);
         assert!((margin - 100.0).abs() < 1e-3);
         assert!(RiskGuard::check_daily_breaker(965.0, 1_000.0, &StrategyRiskConfig::default()).is_some());
+    }
+
+    #[test]
+    fn test_risk_guard_clamps_extreme_capital_and_guards_compute_order_qty_overflow() {
+        let extreme = StrategyConfig {
+            risk: StrategyRiskConfig {
+                initial_capital_usdt: 1e308,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sanitized = RiskGuard::sanitize_config(extreme);
+        assert!(
+            (sanitized.risk.initial_capital_usdt - 10_000_000.0).abs() < 1e-6,
+            "initial_capital_usdt 1e308 should clamp to 10_000_000.0, got {}",
+            sanitized.risk.initial_capital_usdt
+        );
+
+        let inf_cfg = RiskGuard::sanitize_config(StrategyConfig {
+            risk: StrategyRiskConfig {
+                initial_capital_usdt: f64::INFINITY,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!((inf_cfg.risk.initial_capital_usdt - 1_000.0).abs() < 1e-6);
+
+        let spec = default_symbol_trade_spec("BTCUSDT");
+        let risk_cfg = StrategyRiskConfig::default();
+        let overflow_res = RiskGuard::compute_order_qty(&OrderSizingInput {
+            equity_usdt: 1e308,
+            available_margin_usdt: 1e308,
+            entry_price: 50_000.0,
+            stop_price: 49_000.0,
+            side: PositionSideLabel::Long,
+            risk: &risk_cfg,
+            spec: &spec,
+            risk_multiplier: 1.0,
+        });
+        let err = overflow_res.expect_err("1e308 equity must fail with overflow guard rather than returning 0/inf qty");
+        assert!(
+            !err.contains("取整后下单量 (0)"),
+            "should reject overflow explicitly before quantize_to_step, got: {err}"
+        );
+
+        let nan_mult_res = RiskGuard::compute_order_qty(&OrderSizingInput {
+            equity_usdt: 1_000.0,
+            available_margin_usdt: 1_000.0,
+            entry_price: 50_000.0,
+            stop_price: 49_000.0,
+            side: PositionSideLabel::Long,
+            risk: &risk_cfg,
+            spec: &spec,
+            risk_multiplier: f64::NAN,
+        });
+        assert!(nan_mult_res.is_err(), "NaN risk_multiplier must be rejected");
     }
 }
