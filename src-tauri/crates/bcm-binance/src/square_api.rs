@@ -267,6 +267,40 @@ pub fn to_futures_symbol(code_or_symbol: &str) -> String {
     }
 }
 
+/// Returns true when a digit-prefixed cashtag (e.g. `$1000PEPE`, `$1INCH`, `$1MBABYDOGE`)
+/// is a real Binance ticker rather than a dollar amount abbreviation (`$60K`, `$30M`, `$1.24B`, `$100USD`).
+fn is_valid_digit_prefixed_code(upper_code: &str) -> bool {
+    if matches!(
+        upper_code,
+        "1INCH" | "1INCHUSDT" | "1MBABYDOGE" | "1MBABYDOGEUSDT"
+    ) {
+        return true;
+    }
+    let suffix = upper_code
+        .strip_prefix("1000000")
+        .or_else(|| upper_code.strip_prefix("1000"));
+    let Some(rest) = suffix else {
+        return false;
+    };
+    rest.len() >= 3
+        && rest.chars().all(|c| c.is_ascii_alphabetic())
+        && !matches!(
+            rest,
+            "USD"
+                | "USDC"
+                | "FDUSD"
+                | "BUSD"
+                | "TUSD"
+                | "MIL"
+                | "MILLION"
+                | "BILLION"
+                | "TRILLION"
+                | "DOLLAR"
+                | "DOLLARS"
+                | "THOUSAND"
+        )
+}
+
 /// Extracts uppercase cashtags written as `$BTC` when not already listed in `tradingPairsV2`.
 pub fn extract_coin_tags_from_text(text: &str) -> Vec<SquareCoinTag> {
     let mut seen = HashSet::new();
@@ -274,11 +308,11 @@ pub fn extract_coin_tags_from_text(text: &str) -> Vec<SquareCoinTag> {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'$' {
+        if bytes[i] == b'$' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
             let start = i + 1;
             let mut end = start;
             while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric() && (end - start) < 12)
+                && (bytes[end].is_ascii_alphanumeric() && (end - start) < 16)
             {
                 end += 1;
             }
@@ -297,7 +331,9 @@ pub fn extract_coin_tags_from_text(text: &str) -> Vec<SquareCoinTag> {
                         code.as_str(),
                         "USDT" | "USDC" | "FDUSD" | "BUSD" | "TUSD" | "USD"
                     );
-                    if !is_quote_only && seen.insert(code.clone()) {
+                    let starts_with_digit = code.as_bytes()[0].is_ascii_digit();
+                    let valid_ticker = !starts_with_digit || is_valid_digit_prefixed_code(&code);
+                    if !is_quote_only && valid_ticker && seen.insert(code.clone()) {
                         out.push(SquareCoinTag {
                             futures_symbol: to_futures_symbol(&code),
                             code,
@@ -730,6 +766,48 @@ mod tests {
 
         assert_eq!(normalize_coin_filter(Some(" $btcUsdt ")), Some("BTC".into()));
         assert_eq!(normalize_coin_filter(Some("")), None);
+    }
+
+    #[test]
+    fn test_extract_coin_tags_excludes_dollar_amounts_and_preserves_digit_tickers() {
+        let tags = extract_coin_tags_from_text(
+            "Bought $60K of $EVAA. Next targets: $47K -> $38K -> $35K -> $32K, volume $30M / $1.24B / $500k / $2b / $1t / $10bn / $50mm / $100usd / $10x / $1million / $1000billion / $1000dollars. Keep $1000PEPE and $1INCH.",
+        );
+        let codes: Vec<&str> = tags.iter().map(|t| t.code.as_str()).collect();
+        assert_eq!(codes, vec!["EVAA", "1000PEPE", "1INCH"]);
+
+        let sample = json!({
+            "code": "000000",
+            "data": {
+                "contents": [
+                    {
+                        "id": "395669361847411",
+                        "authorName": "专吃小孩",
+                        "username": "Childeater",
+                        "date": 1796539000,
+                        "content": "Bought $60K of EVAA.",
+                        "tradingPairsV2": [
+                            {
+                                "code": "EVAA",
+                                "symbol": "EVAAUSDT",
+                                "futuresSymbol": "EVAAUSDT",
+                                "price": "0.4541",
+                                "priceChange": "6.13"
+                            }
+                        ]
+                    }
+                ]
+            },
+            "success": true
+        });
+        let page = parse_community_feed_response(&sample, 20).expect("parse community");
+        assert_eq!(page.posts.len(), 1);
+        let post_codes: Vec<&str> = page.posts[0]
+            .coin_tags
+            .iter()
+            .map(|t| t.code.as_str())
+            .collect();
+        assert_eq!(post_codes, vec!["EVAA"]);
     }
 
     #[test]

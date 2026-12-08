@@ -348,7 +348,7 @@ export const SquareView = memo(function SquareView({
       (p) =>
         p.author_name.toLowerCase().includes(q) ||
         p.username.toLowerCase().includes(q) ||
-        (p.title ?? '').toLowerCase().includes(q) ||
+        formatSquareText(p.title ?? '').toLowerCase().includes(q) ||
         formatSquareText(p.body).toLowerCase().includes(q) ||
         p.coin_tags.some((t) => t.code.toLowerCase().includes(q)),
     );
@@ -520,7 +520,10 @@ export const SquareView = memo(function SquareView({
         <div style={{ color: 'var(--color-SecondaryText)', fontWeight: 600, marginBottom: 4 }}>
           引用 @{q.author_name}
         </div>
-        {q.title && <div style={{ fontWeight: 600, marginBottom: 4 }}>{q.title}</div>}
+        {(() => {
+          const title = q.title ? formatSquareText(q.title) : '';
+          return title ? <div style={{ fontWeight: 600, marginBottom: 4 }}>{title}</div> : null;
+        })()}
         <div style={{ color: 'var(--color-SecondaryText)', lineHeight: '18px' }}>
           <SquareRichText segments={quoteSegments} />
         </div>
@@ -831,11 +834,14 @@ export const SquareView = memo(function SquareView({
                   </button>
                 </div>
 
-                {detailPost.title && (
-                  <h2 style={{ fontSize: 18, fontWeight: 700, lineHeight: '26px', marginTop: 14 }}>
-                    {detailPost.title}
-                  </h2>
-                )}
+                {(() => {
+                  const title = detailPost.title ? formatSquareText(detailPost.title) : '';
+                  return title ? (
+                    <h2 style={{ fontSize: 18, fontWeight: 700, lineHeight: '26px', marginTop: 14 }}>
+                      {title}
+                    </h2>
+                  ) : null;
+                })()}
 
                 <div
                   style={{
@@ -1121,11 +1127,14 @@ export const SquareView = memo(function SquareView({
                       </button>
                     </div>
 
-                    {post.title && (
-                      <h3 style={{ fontSize: 15, fontWeight: 700, lineHeight: '22px', marginTop: 10 }}>
-                        {post.title}
-                      </h3>
-                    )}
+                    {(() => {
+                      const title = post.title ? formatSquareText(post.title) : '';
+                      return title ? (
+                        <h3 style={{ fontSize: 15, fontWeight: 700, lineHeight: '22px', marginTop: 10 }}>
+                          {title}
+                        </h3>
+                      ) : null;
+                    })()}
 
                     <p
                       style={{

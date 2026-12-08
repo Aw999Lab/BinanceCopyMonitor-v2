@@ -2022,6 +2022,78 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(commentText?.textContent).not.toContain('https://www.binance.com/');
   });
 
+  it('strips {alpha}(...), {spot}(...), and {future}(...) markup in Square feed and detail view (#150)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge({
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [
+          {
+            id: '395664768439277',
+            card_type: 'BUZZ_SHORT',
+            is_long_article: false,
+            title: null,
+            body: 'do you believe $EVAA will hit again 30$ #EVAA and watch {future}(EDENUSDT)\n{alpha}(560xaa036928c9c0df07d525b55ea8ee690bb5a628c1)\n{spot}(XRPUSDT)',
+            author_id: 'UID_KOMAL',
+            username: 'komihijabi1',
+            author_name: 'Komal hijabi',
+            author_avatar: null,
+            author_verified: false,
+            author_verification_type: 0,
+            published_at_sec: 1796535000,
+            images: [],
+            coin_tags: [
+              {
+                code: 'EVAA',
+                futures_symbol: 'EVAAUSDT',
+                price: '0.4541',
+                price_change_pct: 6.13,
+                logo_url: null,
+              },
+            ],
+            hashtags: [],
+            futures_share: null,
+            quote_post: null,
+            like_count: 10,
+            comment_count: 1,
+            quote_count: 0,
+            share_count: 0,
+            view_count: 320,
+            web_link: 'https://www.binance.com/en/square/post/395664768439277',
+          },
+        ],
+        has_more: false,
+        fetched_at_ms: 1796539010000,
+      }),
+      getSquareComments: vi.fn().mockResolvedValue({
+        post_id: '395664768439277',
+        comments: [],
+        has_more: false,
+        page_index: 1,
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '广场' }));
+
+    const card = (await screen.findByText(/do you believe \$EVAA/)).closest('article');
+    expect(card).toBeTruthy();
+    expect(card?.textContent).not.toContain('{alpha}');
+    expect(card?.textContent).not.toContain('560xaa036928');
+    expect(card?.textContent).not.toContain('{spot}');
+    expect(card?.textContent).not.toContain('{future}');
+    expect(card?.textContent).toContain('$EDEN');
+
+    await user.click(card!);
+    expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+    const detailArticle = document.querySelector('main.sq-mid article');
+    expect(detailArticle?.textContent).toContain('do you believe $EVAA');
+    expect(detailArticle?.textContent).toContain('$EDEN');
+    expect(detailArticle?.textContent).not.toContain('{alpha}');
+    expect(detailArticle?.textContent).not.toContain('560xaa036928');
+    expect(detailArticle?.textContent).not.toContain('{spot}');
+    expect(detailArticle?.textContent).not.toContain('{future}');
+  }, 15000);
+
   it('seeds AnomalyRadarView immediately with startup btcDerivatives while background refresh is pending', async () => {
     const user = userEvent.setup();
     let callCount = 0;

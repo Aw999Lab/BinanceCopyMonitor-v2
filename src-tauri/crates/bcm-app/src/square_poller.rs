@@ -55,12 +55,153 @@ fn find_balanced_paren_end(s: &str) -> Option<usize> {
     None
 }
 
+fn is_known_square_widget_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "alpha"
+            | "spot"
+            | "future"
+            | "futures"
+            | "margin"
+            | "convert"
+            | "earn"
+            | "stock"
+            | "web3"
+            | "token"
+            | "coin"
+            | "ct"
+            | "perps"
+            | "dex"
+            | "nft"
+            | "pool"
+            | "launchpool"
+            | "megadrop"
+            | "airdrop"
+            | "wallet"
+            | "defi"
+            | "campaign"
+    )
+}
+
+fn looks_like_square_widget_payload(payload: &str) -> bool {
+    let up = payload.to_ascii_uppercase();
+    if let Some(hex_start) = up.find("0X") {
+        let prefix = &up[..hex_start];
+        let hex_part = &up[hex_start + 2..];
+        if !prefix.is_empty()
+            && prefix.chars().all(|c| c.is_ascii_digit())
+            && hex_part.len() >= 12
+            && hex_part.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return true;
+        }
+    }
+    if up.starts_with("CT_") && up.len() > 4 && up[3..].chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    for quote in ["USDT", "USDC", "FDUSD", "BUSD"] {
+        if let Some(base) = up.strip_suffix(quote) {
+            if (2..=15).contains(&base.len()) && base.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn try_parse_square_widget_tag(raw: &str, start_idx: usize) -> Option<(usize, Option<String>)> {
+    if !raw[start_idx..].starts_with('{') {
+        return None;
+    }
+    let rel_close_brace = raw[start_idx + 1..].find('}')?;
+    let close_brace = start_idx + 1 + rel_close_brace;
+    if raw.as_bytes().get(close_brace + 1) != Some(&b'(') {
+        return None;
+    }
+    let kind = &raw[start_idx + 1..close_brace];
+    let kind_len = kind.len();
+    if !(2..=21).contains(&kind_len)
+        || !kind.as_bytes()[0].is_ascii_alphabetic()
+        || !kind
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+
+    let rel_close_paren = raw[close_brace + 2..].find(')')?;
+    let close_paren = close_brace + 2 + rel_close_paren;
+    let payload = raw[close_brace + 2..close_paren].trim();
+    if payload.is_empty() || payload.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    let kind_lower = kind.to_ascii_lowercase();
+    if !is_known_square_widget_kind(&kind_lower) && !looks_like_square_widget_payload(payload) {
+        return None;
+    }
+
+    let line_start = raw[..start_idx].rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let before_on_line = &raw[line_start..start_idx];
+    let line_end = raw[close_paren + 1..]
+        .find('\n')
+        .map(|p| close_paren + 1 + p)
+        .unwrap_or(raw.len());
+    let after_on_line = &raw[close_paren + 1..line_end];
+
+    let standalone_line = before_on_line.chars().all(|c| c == ' ' || c == '\t')
+        && after_on_line.chars().all(|c| c == ' ' || c == '\t');
+    if standalone_line {
+        let next_idx = if line_end < raw.len() {
+            line_end + 1
+        } else {
+            raw.len()
+        };
+        return Some((next_idx, None));
+    }
+
+    let replacement = if matches!(
+        kind_lower.as_str(),
+        "spot" | "future" | "futures" | "margin" | "convert" | "perps"
+    ) {
+        let upper = payload.to_ascii_uppercase();
+        let base = ["USDT", "USDC", "FDUSD", "BUSD"]
+            .iter()
+            .find_map(|q| upper.strip_suffix(q).filter(|b| !b.is_empty()))
+            .unwrap_or(&upper);
+        if (2..=15).contains(&base.len()) && base.chars().all(|c| c.is_ascii_alphanumeric()) {
+            Some(format!("${base}"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Some((close_paren + 1, replacement))
+}
+
 pub fn strip_markdown_links(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
 
     while i < raw.len() {
         let rest = &raw[i..];
+        if rest.starts_with('{') {
+            if let Some((end_idx, replacement)) = try_parse_square_widget_tag(raw, i) {
+                if let Some(text) = replacement {
+                    out.push_str(&text);
+                } else if !out.is_empty()
+                    && !out.ends_with(char::is_whitespace)
+                    && end_idx < raw.len()
+                    && !raw[end_idx..].starts_with(char::is_whitespace)
+                {
+                    out.push(' ');
+                }
+                i = end_idx;
+                continue;
+            }
+        }
         let is_image = rest.starts_with("![");
         let bracket_start = if is_image { i + 1 } else { i };
 
@@ -436,5 +577,13 @@ mod tests {
             !summary.contains("https://") && !summary.contains("]("),
             "raw markdown link leaked into alert summary: {summary}"
         );
+    }
+
+    #[test]
+    fn test_summarize_post_for_alert_strips_widget_tags() {
+        let mut post = sample_post("post-widget", "UID_CHIEF", 1_796_000_500);
+        post.body = "Watch {alpha}(560xaa036928c9c0df07d525b55ea8ee690bb5a628c1) and long {future}(EDENUSDT) now.\n\n{spot}(XRPUSDT)".into();
+        let summary = summarize_post_for_alert(&post);
+        assert_eq!(summary, "Watch and long $EDEN now.");
     }
 }

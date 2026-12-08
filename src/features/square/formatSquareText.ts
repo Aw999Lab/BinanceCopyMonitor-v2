@@ -149,6 +149,101 @@ function tryParseAngleAutolink(input: string, startIdx: number): ParsedMatch | n
   };
 }
 
+const KNOWN_SQUARE_WIDGET_KINDS = new Set([
+  'alpha',
+  'spot',
+  'future',
+  'futures',
+  'margin',
+  'convert',
+  'earn',
+  'stock',
+  'web3',
+  'token',
+  'coin',
+  'ct',
+  'perps',
+  'dex',
+  'nft',
+  'pool',
+  'launchpool',
+  'megadrop',
+  'airdrop',
+  'wallet',
+  'defi',
+  'campaign',
+]);
+
+const TRADING_WIDGET_KINDS = new Set([
+  'spot',
+  'future',
+  'futures',
+  'margin',
+  'convert',
+  'perps',
+]);
+
+function extractWidgetTicker(kind: string, payload: string): string | null {
+  if (!TRADING_WIDGET_KINDS.has(kind)) return null;
+  if (!/^[A-Z0-9]{2,15}(?:USDT|USDC|FDUSD|BUSD)?$/i.test(payload)) return null;
+  const upper = payload.toUpperCase();
+  const base = upper.replace(/(?:USDT|USDC|FDUSD|BUSD)$/, '');
+  return `$${base || upper}`;
+}
+
+interface WidgetTagMatch {
+  endIndex: number;
+  standaloneLine: boolean;
+  replacement: string | null;
+}
+
+/**
+ * Matches Binance Square inline widget tokens like `{alpha}(560x...)`,
+ * `{future}(EDENUSDT)`, or `{spot}(XRPUSDT)`.
+ */
+function tryParseSquareWidgetTag(input: string, startIdx: number): WidgetTagMatch | null {
+  if (input[startIdx] !== '{') return null;
+  const closeBrace = input.indexOf('}', startIdx + 1);
+  if (closeBrace === -1 || input[closeBrace + 1] !== '(') return null;
+
+  const rawKind = input.slice(startIdx + 1, closeBrace);
+  if (!/^[a-z][a-z0-9_-]{1,20}$/i.test(rawKind)) return null;
+
+  const closeParen = input.indexOf(')', closeBrace + 2);
+  if (closeParen === -1) return null;
+
+  const payload = input.slice(closeBrace + 2, closeParen).trim();
+  if (!payload || /[\s\r\n]/.test(payload)) return null;
+
+  const kind = rawKind.toLowerCase();
+  const isKnownKind = KNOWN_SQUARE_WIDGET_KINDS.has(kind);
+  const looksLikeWidgetPayload =
+    /^(?:\d+0x[0-9a-f]{12,}|CT_\d+\S+|[A-Z0-9]{2,15}(?:USDT|USDC|FDUSD|BUSD))$/i.test(payload);
+  if (!isKnownKind && !looksLikeWidgetPayload) return null;
+
+  // Determine whether the widget sits alone on its own line.
+  const lineStart = input.lastIndexOf('\n', startIdx - 1) + 1;
+  const beforeOnLine = input.slice(lineStart, startIdx);
+  const nextNewline = input.indexOf('\n', closeParen + 1);
+  const lineEnd = nextNewline === -1 ? input.length : nextNewline;
+  const afterOnLine = input.slice(closeParen + 1, lineEnd);
+
+  const standaloneLine = /^[ \t]*$/.test(beforeOnLine) && /^[ \t]*$/.test(afterOnLine);
+  if (standaloneLine) {
+    return {
+      endIndex: nextNewline === -1 ? input.length : nextNewline + 1,
+      standaloneLine: true,
+      replacement: null,
+    };
+  }
+
+  return {
+    endIndex: closeParen + 1,
+    standaloneLine: false,
+    replacement: extractWidgetTicker(kind, payload),
+  };
+}
+
 function pushTextSegment(out: SquareTextSegment[], chunk: string): void {
   if (!chunk) return;
   const prev = out[out.length - 1];
@@ -159,9 +254,24 @@ function pushTextSegment(out: SquareTextSegment[], chunk: string): void {
   }
 }
 
+function endsWithHorizontalSpace(out: SquareTextSegment[]): boolean {
+  const prev = out[out.length - 1];
+  if (!prev || prev.kind !== 'text' || prev.text.length === 0) return false;
+  const last = prev.text[prev.text.length - 1];
+  return last === ' ' || last === '\t';
+}
+
+function trimTrailingSpacesOnLastText(out: SquareTextSegment[]): void {
+  const prev = out[out.length - 1];
+  if (prev && prev.kind === 'text') {
+    prev.text = prev.text.replace(/[ \t]+$/, '');
+  }
+}
+
 /**
  * Parses raw Binance Square text into display segments, converting Markdown links
- * `[text](url)` and image embeds into readable mentions/labels without raw URLs.
+ * `[text](url)`, image embeds, and internal `{alpha}(...)`/`{spot}(...)` widget tags
+ * into readable text without raw URLs or markup tokens.
  */
 export function parseSquareTextSegments(raw: string): SquareTextSegment[] {
   if (!raw) return [];
@@ -198,6 +308,44 @@ export function parseSquareTextSegments(raw: string): SquareTextSegment[] {
         plainStart = i;
         continue;
       }
+    } else if (ch === '{') {
+      const widget = tryParseSquareWidgetTag(normalized, i);
+      if (widget) {
+        if (i > plainStart) {
+          pushTextSegment(out, normalized.slice(plainStart, i));
+        }
+        if (widget.standaloneLine) {
+          trimTrailingSpacesOnLastText(out);
+          i = widget.endIndex;
+        } else if (widget.replacement) {
+          pushTextSegment(out, widget.replacement);
+          i = widget.endIndex;
+        } else {
+          let nextIdx = widget.endIndex;
+          const hadLeadingSpace = endsWithHorizontalSpace(out);
+          const atLineStart =
+            out.length === 0 ||
+            (out[out.length - 1].kind === 'text' &&
+              out[out.length - 1].text.endsWith('\n'));
+          if (hadLeadingSpace || atLineStart) {
+            while (
+              nextIdx < normalized.length &&
+              (normalized[nextIdx] === ' ' || normalized[nextIdx] === '\t')
+            ) {
+              nextIdx += 1;
+            }
+            if (
+              hadLeadingSpace &&
+              (nextIdx === normalized.length || normalized[nextIdx] === '\n')
+            ) {
+              trimTrailingSpacesOnLastText(out);
+            }
+          }
+          i = nextIdx;
+        }
+        plainStart = i;
+        continue;
+      }
     }
     i += 1;
   }
@@ -206,14 +354,32 @@ export function parseSquareTextSegments(raw: string): SquareTextSegment[] {
     pushTextSegment(out, normalized.slice(plainStart));
   }
 
-  // Collapse 3+ consecutive newlines caused by stripped image lines
-  return out
+  // Collapse 3+ consecutive newlines and trim leading/trailing whitespace-only line ends
+  const cleaned = out
     .map((seg) =>
       seg.kind === 'text'
         ? { ...seg, text: seg.text.replace(/\n{3,}/g, '\n\n') }
         : seg,
     )
     .filter((seg) => seg.text.length > 0);
+
+  const first = cleaned[0];
+  if (first && first.kind === 'text') {
+    first.text = first.text.replace(/^\s+/, '');
+    if (first.text.length === 0) {
+      cleaned.shift();
+    }
+  }
+
+  const last = cleaned[cleaned.length - 1];
+  if (last && last.kind === 'text') {
+    last.text = last.text.replace(/\s+$/, '');
+    if (last.text.length === 0) {
+      cleaned.pop();
+    }
+  }
+
+  return cleaned;
 }
 
 export function formatSquareText(raw: string): string {
