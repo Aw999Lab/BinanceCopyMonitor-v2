@@ -512,6 +512,7 @@ impl DerivativesClient {
             .unwrap_or(0);
 
         let prem_path = format!("/fapi/v1/premiumIndex?symbol={sym}");
+        let rt_oi_path = format!("/fapi/v1/openInterest?symbol={sym}");
         let oi_path = format!("/futures/data/openInterestHist?symbol={sym}&period={per}&limit=24");
         let oi_5m_path = format!("/futures/data/openInterestHist?symbol={sym}&period=5m&limit=13");
         let ls_path =
@@ -535,8 +536,9 @@ impl DerivativesClient {
 
         let interval_fut = self.resolve_overview_funding_interval_hours(&sym, funding_snapshot, now_ms);
 
-        let (prem_res, oi_res, oi_5m_opt, ls_res, tk_res, cg_liq_opt, funding_interval_hours) = tokio::join!(
+        let (prem_res, rt_oi_res, oi_res, oi_5m_opt, ls_res, tk_res, cg_liq_opt, funding_interval_hours) = tokio::join!(
             self.pool.get_json(&prem_path),
+            self.pool.get_json(&rt_oi_path),
             self.pool.get_json(&oi_path),
             oi_5m_fut,
             self.pool.get_json(&ls_path),
@@ -564,11 +566,20 @@ impl DerivativesClient {
                 .unwrap_or_default()
         };
 
-        let current_oi_usdt = oi_series
-            .last()
-            .or_else(|| kpi_5m_series.last())
-            .map(|p| p.open_interest_usdt)
-            .unwrap_or(0.0);
+        let rt_oi_qty = rt_oi_res
+            .ok()
+            .and_then(|v| {
+                let qty = parse_f64(v.get("openInterest"));
+                (qty > 0.0).then_some(qty)
+            });
+        let current_oi_usdt = match (rt_oi_qty, mark_price > 0.0) {
+            (Some(qty), true) => qty * mark_price,
+            _ => oi_series
+                .last()
+                .or_else(|| kpi_5m_series.last())
+                .map(|p| p.open_interest_usdt)
+                .unwrap_or(0.0),
+        };
         let oi_change_5m_pct = kpi_5m_series.last().map(|p| p.change_pct).unwrap_or(0.0);
         let oi_change_1h_pct = if kpi_5m_series.len() >= 13 {
             let lookback_idx = kpi_5m_series.len() - 13;
@@ -761,6 +772,8 @@ mod tests {
                         format!(
                             r#"[{{"symbol":"BTCUSDT","markPrice":"45100.0","indexPrice":"45110.0","lastFundingRate":"-0.0001805","nextFundingTime":{fut_next}}},{{"symbol":"ETHUSDT_270326","markPrice":"2600.0","indexPrice":"2500.0","lastFundingRate":"0.0","nextFundingTime":0}},{{"symbol":"DEADUSDT","markPrice":"1.0","indexPrice":"1.0","lastFundingRate":"0.025","nextFundingTime":1700000000000}},{{"symbol":"AGTUSDT","markPrice":"0.023","indexPrice":"0.0229","lastFundingRate":"0.0015","nextFundingTime":{fut_next}}},{{"symbol":"NMRUSDT","markPrice":"12.50","indexPrice":"12.55","lastFundingRate":"-0.014638","nextFundingTime":{fut_next}}},{{"symbol":"ACEUSDT","markPrice":"0.52","indexPrice":"0.52","lastFundingRate":"-0.000455","nextFundingTime":{fut_next}}},{{"symbol":"ALT8HUSDT","markPrice":"1.20","indexPrice":"1.20","lastFundingRate":"-0.0010","nextFundingTime":{fut_next}}}]"#
                         )
+                    } else if first.contains("/fapi/v1/openInterest?symbol=BTCUSDT") {
+                        r#"{"symbol":"BTCUSDT","openInterest":"120000.0","time":1796453400000}"#.to_string()
                     } else if first.contains("/futures/data/openInterestHist?symbol=BTCUSDT&period=4h") {
                         r#"[{"symbol":"BTCUSDT","sumOpenInterest":"90000.0","sumOpenInterestValue":"4000000000.0","timestamp":1796400000000},{"symbol":"BTCUSDT","sumOpenInterest":"113700.0","sumOpenInterestValue":"5127870000.0","timestamp":1796414400000}]"#.to_string()
                     } else if first.contains("/futures/data/openInterestHist") {
@@ -894,6 +907,26 @@ mod tests {
         // Second call must reuse cached fundingInfo (hit count stays 1)
         let _ = client.fetch_perpetual_funding_rates().await.expect("cached fundingInfo");
         assert_eq!(funding_info_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_derivatives_overview_uses_live_open_interest_when_available() {
+        let (u451, uok, _) = spawn_derivatives_router().await;
+        let pool = Arc::new(
+            EndpointPool::new(vec![u451, uok], ProxyMode::DirectFirstAuto, Duration::from_secs(2))
+                .unwrap(),
+        );
+        let client = DerivativesClient::new(pool);
+        let ov = client
+            .fetch_derivatives_overview("BTCUSDT", "5m", &[], &[], None)
+            .await
+            .expect("overview with live openInterest");
+        // Live /fapi/v1/openInterest = 120000.0 * markPrice 45100.0 = 5,412,000,000.0 (instead of stale 5m hist 5,127,870,000.0)
+        assert!(
+            (ov.current_oi_usdt - 5_412_000_000.0).abs() < 1.0,
+            "expected live openInterest * mark_price = 5412000000, got {}",
+            ov.current_oi_usdt
+        );
     }
 
     #[tokio::test]

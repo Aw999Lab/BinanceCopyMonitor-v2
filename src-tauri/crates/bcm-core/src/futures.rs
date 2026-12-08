@@ -51,6 +51,19 @@ pub struct PublicTradeTick {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
+pub struct FuturesMarkPriceUpdate {
+    pub symbol: String,
+    pub mark_price: f64,
+    pub index_price: f64,
+    pub funding_rate_pct: Option<f64>,
+    #[ts(type = "number")]
+    pub next_funding_time_ms: i64,
+    #[ts(type = "number")]
+    pub event_time_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct SymbolTradeSpec {
     pub symbol: String,
     pub base_asset: String,

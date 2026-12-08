@@ -402,6 +402,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
     onFuturesKlineUpdate: vi.fn().mockResolvedValue(() => {}),
     onFuturesDepthUpdate: vi.fn().mockResolvedValue(() => {}),
     onFuturesTradeTick: vi.fn().mockResolvedValue(() => {}),
+    onFuturesMarkPriceUpdate: vi.fn().mockResolvedValue(() => {}),
     querySquareFeed: vi.fn().mockResolvedValue({
       posts: [
         {
@@ -4232,4 +4233,143 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(screen.getByRole('button', { name: '免梯网络' }));
     expect(screen.queryByText('9999 ms')).not.toBeInTheDocument();
   }, 15000);
+
+  it('periodically refreshes FuturesWorkspaceView derivatives overview and responds to onDerivativesOverviewUpdated while staying on BTCUSDT (#171)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const baseOv = await createMockBridge().getDerivativesOverview('BTCUSDT', '5m');
+      const refreshedOv = {
+        ...baseOv,
+        mark_price: 97_250.5,
+        funding_rate_pct: 0.0312,
+        current_oi_usdt: 5_480_000_000,
+        fetched_at_ms: baseOv.fetched_at_ms + 15_000,
+      };
+      const pushedOv = {
+        ...baseOv,
+        mark_price: 97_500.0,
+        funding_rate_pct: 0.0425,
+        current_oi_usdt: 5_610_000_000,
+        fetched_at_ms: baseOv.fetched_at_ms + 30_000,
+      };
+
+      const derivListeners: Array<(ov: typeof baseOv) => void> = [];
+      const getDerivativesOverview = vi
+        .fn()
+        .mockResolvedValueOnce(baseOv) // App startup prefetch
+        .mockResolvedValueOnce(baseOv) // FuturesWorkspaceView initial load
+        .mockResolvedValueOnce(refreshedOv); // Periodic refresh while staying on BTCUSDT
+
+      const bridge = createMockBridge({
+        getDerivativesOverview,
+        onDerivativesOverviewUpdated: vi.fn().mockImplementation((cb) => {
+          derivListeners.push(cb);
+          return Promise.resolve(() => {});
+        }),
+      });
+
+      render(<App bridge={bridge} />);
+      expect((await screen.findAllByText('96,420.5')).length).toBeGreaterThan(0);
+      expect(screen.getByText('$5.12B')).toBeInTheDocument();
+
+      // Advance past periodic derivatives refresh interval without switching symbol
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(16_000);
+      });
+
+      await waitFor(() => {
+        expect(getDerivativesOverview).toHaveBeenCalledTimes(3);
+      });
+      expect((await screen.findAllByText('97,250.5')).length).toBeGreaterThan(0);
+      expect(screen.getByText('+0.0312%')).toBeInTheDocument();
+      expect(screen.getByText('$5.48B')).toBeInTheDocument();
+
+      // Background derivatives-overview-updated push also updates Futures header
+      act(() => {
+        for (const cb of derivListeners) {
+          cb(pushedOv);
+        }
+      });
+      expect((await screen.findAllByText('97,500.0')).length).toBeGreaterThan(0);
+      expect(screen.getByText('+0.0425%')).toBeInTheDocument();
+      expect(screen.getByText('$5.61B')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 15000);
+
+  it('updates header mark price, funding rate, and liquidation bands live on onFuturesMarkPriceUpdate while isolating cross-symbol updates (#171)', async () => {
+    let markPriceCb: ((upd: {
+      symbol: string;
+      mark_price: number;
+      index_price: number;
+      funding_rate_pct: number | null;
+      next_funding_time_ms: number;
+      event_time_ms: number;
+    }) => void) | null = null;
+    const derivListeners: Array<(ov: Awaited<ReturnType<BcmBridge['getDerivativesOverview']>>) => void> = [];
+    const baseOv = await createMockBridge().getDerivativesOverview('BTCUSDT', '5m');
+
+    const bridge = createMockBridge({
+      onFuturesMarkPriceUpdate: vi.fn().mockImplementation((cb) => {
+        markPriceCb = cb;
+        return Promise.resolve(() => {});
+      }),
+      onDerivativesOverviewUpdated: vi.fn().mockImplementation((cb) => {
+        derivListeners.push(cb);
+        return Promise.resolve(() => {});
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    expect((await screen.findAllByText('96,420.5')).length).toBeGreaterThan(0);
+    expect(screen.getByText('-0.0185%')).toBeInTheDocument();
+    expect(screen.getByText(/97,960\.0/)).toBeInTheDocument();
+
+    // Cross-symbol update for ETHUSDT must be ignored while viewing BTCUSDT
+    act(() => {
+      markPriceCb?.({
+        symbol: 'ETHUSDT',
+        mark_price: 3_510.25,
+        index_price: 3_509.8,
+        funding_rate_pct: 0.055,
+        next_funding_time_ms: 1796457600000,
+        event_time_ms: 1796451806000,
+      });
+    });
+    expect(screen.queryByText('3,510.25')).not.toBeInTheDocument();
+    expect(screen.getByText('-0.0185%')).toBeInTheDocument();
+
+    // Live BTCUSDT markPriceUpdate updates header mark price, funding rate, and re-anchors liquidation bands
+    act(() => {
+      markPriceCb?.({
+        symbol: 'BTCUSDT',
+        mark_price: 97_000.0,
+        index_price: 96_990.0,
+        funding_rate_pct: 0.025,
+        next_funding_time_ms: 1796457600000,
+        event_time_ms: 1796451807000,
+      });
+    });
+
+    expect((await screen.findAllByText('97,000.0')).length).toBeGreaterThan(0);
+    expect(screen.getByText('+0.0250%')).toBeInTheDocument();
+    // 50x short band: 97960 * (97000 / 96420.5) = 98548.8
+    expect(screen.getByText(/98,548\.8/)).toBeInTheDocument();
+
+    // A background REST/worker derivatives snapshot arriving immediately after WS update must update OI without regressing active live mark price
+    act(() => {
+      for (const cb of derivListeners) {
+        cb({
+          ...baseOv,
+          mark_price: 96_480.0,
+          funding_rate_pct: -0.01,
+          current_oi_usdt: 5_330_000_000,
+        });
+      }
+    });
+    expect(screen.getByText('$5.33B')).toBeInTheDocument();
+    expect((screen.getAllByText('97,000.0')).length).toBeGreaterThan(0);
+    expect(screen.getByText('+0.0250%')).toBeInTheDocument();
+  });
 });

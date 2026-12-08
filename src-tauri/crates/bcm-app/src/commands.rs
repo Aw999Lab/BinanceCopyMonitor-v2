@@ -599,7 +599,7 @@ impl AppCoreState {
         w.client_for(pool, &proxy)
     }
 
-    pub const DERIVATIVES_CACHE_TTL_MS: i64 = 25_000;
+    pub const DERIVATIVES_CACHE_TTL_MS: i64 = 12_000;
     pub const SQUARE_FEED_CACHE_TTL_MS: i64 = 45_000;
     pub const COPY_LOBBY_CACHE_TTL_MS: i64 = 25_000;
 
@@ -1301,6 +1301,9 @@ impl AppCoreState {
                                 if let Some(emit_tr) = throttle.on_trade(Instant::now(), tr) {
                                     let _ = app.emit("futures-trade-tick", &emit_tr);
                                 }
+                            }
+                            FuturesWsEvent::MarkPrice(mp) => {
+                                let _ = app.emit("futures-mark-price-update", &mp);
                             }
                         }
                     }

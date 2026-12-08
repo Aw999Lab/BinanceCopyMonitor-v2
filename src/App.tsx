@@ -607,8 +607,10 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
 
     void bridge
       .onDerivativesOverviewUpdated((ov) => {
-        if (!mounted) return;
-        if (ov.symbol === 'BTCUSDT') {
+        if (!mounted || ov.period !== '5m') return;
+        const sym = ov.symbol.toUpperCase();
+        futuresDerivCacheRef.current[sym] = { overview: ov, updatedAtMs: Date.now() };
+        if (sym === 'BTCUSDT') {
           setBtcDerivatives(ov);
         }
       })

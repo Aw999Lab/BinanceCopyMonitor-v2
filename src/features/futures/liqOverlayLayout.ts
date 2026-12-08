@@ -202,3 +202,31 @@ export function layoutLiquidationBandOverlays({
 
   return { bandRects, pills };
 }
+
+/**
+ * Re-anchors CoinGlass liquidation magnet bands when live WS mark price advances
+ * ahead of the latest REST derivatives overview snapshot.
+ */
+export function reanchorLiquidationBands(
+  bands: LiquidationClusterBand[],
+  anchorMarkPrice: number,
+  nextMarkPrice: number,
+): LiquidationClusterBand[] {
+  if (
+    bands.length === 0 ||
+    !Number.isFinite(anchorMarkPrice) ||
+    anchorMarkPrice <= 0 ||
+    !Number.isFinite(nextMarkPrice) ||
+    nextMarkPrice <= 0 ||
+    Math.abs(nextMarkPrice - anchorMarkPrice) <= 1e-12
+  ) {
+    return bands;
+  }
+  const ratio = nextMarkPrice / anchorMarkPrice;
+  return bands.map((band) => ({
+    ...band,
+    band_low: band.band_low * ratio,
+    band_high: band.band_high * ratio,
+    center_price: band.center_price * ratio,
+  }));
+}
