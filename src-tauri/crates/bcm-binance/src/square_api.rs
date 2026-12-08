@@ -394,7 +394,7 @@ fn parse_quote_post(item: &Value) -> Option<SquareQuotedPost> {
     Some(SquareQuotedPost {
         id,
         author_name,
-        author_avatar: non_empty_str(q.get("authorAvatar")),
+        author_avatar: crate::parse_avatar_url(q.get("authorAvatar")),
         title,
         body,
     })
@@ -475,7 +475,7 @@ fn parse_square_post(item: &Value) -> Option<SquarePost> {
         author_id,
         username,
         author_name,
-        author_avatar: non_empty_str(item.get("authorAvatar")),
+        author_avatar: crate::parse_avatar_url(item.get("authorAvatar")),
         author_verified,
         author_verification_type: verification_type,
         published_at_sec: num_i64(item.get("date")),
@@ -571,7 +571,7 @@ pub fn parse_comments_response(
                 square_uid,
                 nickname,
                 username,
-                avatar_url: non_empty_str(row.get("userIcon")),
+                avatar_url: crate::parse_avatar_url(row.get("userIcon")),
                 verified_type: row
                     .get("userVerificationType")
                     .and_then(|v| v.as_i64())
@@ -858,6 +858,53 @@ mod tests {
         assert_eq!(page.posts.len(), 1);
         assert!(page.posts[0].is_long_article);
         assert_eq!(page.posts[0].body, "完整长文正文内容");
+    }
+
+    #[test]
+    fn test_square_post_and_comment_normalize_placeholder_and_relative_avatars() {
+        let feed_root = serde_json::json!({
+            "code": "000000",
+            "data": {
+                "contents": [
+                    {
+                        "id": "p-1",
+                        "content": "测试帖子",
+                        "authorName": "广场作者",
+                        "authorAvatar": "https://bin.bnbstatic.com/static/content/static-sources/square-default-avatar.png",
+                        "quoteContent": {
+                            "id": "q-1",
+                            "authorName": "引用作者",
+                            "authorAvatar": " //public.bnbstatic.com/q.png ",
+                            "content": "引用内容"
+                        }
+                    }
+                ]
+            },
+            "success": true
+        });
+        let page = parse_community_feed_response(&feed_root, 10).expect("feed");
+        assert_eq!(page.posts[0].author_avatar, None);
+        assert_eq!(
+            page.posts[0].quote_post.as_ref().and_then(|q| q.author_avatar.as_deref()),
+            Some("https://public.bnbstatic.com/q.png")
+        );
+
+        let cmt_root = serde_json::json!({
+            "code": "000000",
+            "data": {
+                "data": [
+                    {
+                        "commentId": "c-1",
+                        "comment": "好帖",
+                        "nickName": "评论者",
+                        "userIcon": "javascript:alert(1)"
+                    }
+                ]
+            },
+            "success": true
+        });
+        let cmts = parse_comments_response(&cmt_root, "p-1", 1, 10).expect("comments");
+        assert_eq!(cmts.comments[0].avatar_url, None);
     }
 
     #[tokio::test]

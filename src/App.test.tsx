@@ -2402,4 +2402,152 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText(/带单员总览/)).toBeInTheDocument();
     expect(container.querySelector('.bn-table-scroll table.bn-tbl')).toBeTruthy();
   });
+
+  it('falls back to initial avatar on loading/error/default-placeholder and localizes API_KEY_TRADE and trader tags (#99)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    bridge.queryCopyLobby = vi.fn().mockResolvedValue({
+      total: 3,
+      items: [
+        {
+          portfolio_id: '5108371059752839168',
+          nickname: '鎏渊',
+          avatar_url: 'https://broken.example/liuyuan.jpg',
+          current_copy_count: 600,
+          max_copy_count: 600,
+          roi: 913.74,
+          pnl: 2157653,
+          aum: 1815000,
+          mdd: 20.2,
+          win_rate: 78.18,
+          sharp_ratio: 2.49,
+          tags: ['Tradfi'],
+          sparkline: [],
+        },
+        {
+          portfolio_id: '5323669014384329216',
+          nickname: '云沚',
+          avatar_url: 'https://bin.bnbstatic.com/static/content/static-sources/square-default-avatar.png',
+          current_copy_count: 238,
+          max_copy_count: 300,
+          roi: 111.92,
+          pnl: 557675,
+          aum: 650000,
+          mdd: 18.6,
+          win_rate: 55.3,
+          sharp_ratio: null,
+          tags: ['Tradfi'],
+          sparkline: [],
+        },
+        {
+          portfolio_id: '5075281354358777856',
+          nickname: '熬鹰资本',
+          avatar_url: 'https://ok.example/aoying.png',
+          current_copy_count: 1000,
+          max_copy_count: 1000,
+          roi: 20.82,
+          pnl: 223179,
+          aum: 7324000,
+          mdd: 19.7,
+          win_rate: 71.4,
+          sharp_ratio: 2.56,
+          tags: ['Tradfi', 'API_KEY_TRADE', '10x-20x leverage'],
+          sparkline: [],
+        },
+      ],
+    });
+    const baseSnap = await bridge.getTraderSnapshot('5075281354358777856', '30D');
+    bridge.getTraderSnapshot = vi.fn().mockResolvedValue({
+      ...baseSnap,
+      portfolio_id: '5075281354358777856',
+      nickname: '熬鹰资本',
+      avatar_url: 'https://broken.example/detail-aoying.png',
+      tags: ['10x to 20x leverage', 'TradFi', 'API', 'Top Performer', 'Money Maker', 'API_KEY_TRADE'],
+      recent_orders: [
+        {
+          symbol: 'BTCUSDT',
+          side: 'BUY',
+          position_side: 'LONG',
+          executed_qty: 1.5,
+          avg_price: 95000,
+          total_pnl: 0,
+          order_time_ms: 1796000000000,
+          order_update_time_ms: 1796000000000,
+        },
+      ],
+      position_history: [
+        {
+          symbol: 'BTCUSDT',
+          side: 'Long',
+          status: 'Partially Closed',
+          opened_ms: 1796000000000,
+          closed_ms: null,
+          avg_cost: 94000,
+          avg_close_price: 96000,
+          closing_pnl: 3000,
+          max_open_interest: 2,
+          closed_volume: 1,
+          leverage: 20,
+          update_time_ms: 1796000100000,
+        },
+      ],
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '跟单交易' }));
+    expect(await screen.findByText('熬鹰资本')).toBeInTheDocument();
+
+    // 1) Localized tags in lobby: API_KEY_TRADE -> API 实盘, Tradfi -> TradFi, 10x-20x leverage -> 10x-20x 杠杆
+    expect(screen.queryByText('API_KEY_TRADE')).not.toBeInTheDocument();
+    expect(screen.queryByText('Tradfi')).not.toBeInTheDocument();
+    expect(screen.getByText('API 实盘')).toBeInTheDocument();
+    expect(screen.getByText('10x-20x 杠杆')).toBeInTheDocument();
+    expect(screen.getAllByText('TradFi').length).toBe(3);
+
+    // 2) Generic Binance default placeholder URL renders initial fallback directly without hanging <img>
+    expect(screen.queryByAltText('云沚')).not.toBeInTheDocument();
+    expect(screen.getByText('云')).toBeInTheDocument();
+
+    // 3) Pending remote avatars keep initial fallback visible while loading (no blank black circle)
+    expect(screen.getByText('鎏')).toBeInTheDocument();
+    expect(screen.getByText('熬')).toBeInTheDocument();
+
+    // 4) Broken remote avatar switches cleanly to fallback and drops broken <img>
+    const liuyuanImg = screen.getByAltText('鎏渊');
+    fireEvent.error(liuyuanImg);
+    expect(screen.queryByAltText('鎏渊')).not.toBeInTheDocument();
+    expect(screen.getByText('鎏')).toBeInTheDocument();
+
+    // 5) Successful remote avatar load reveals <img> and hides fallback initial
+    const aoyingImg = screen.getByAltText('熬鹰资本');
+    fireEvent.load(aoyingImg);
+    expect(aoyingImg).toHaveStyle({ opacity: '1' });
+    expect(screen.queryByText('熬')).not.toBeInTheDocument();
+
+    // 6) Detail view also localizes tags (deduplicated) and falls back on broken avatar
+    const detailBtns = screen.getAllByRole('button', { name: /穿透详情/ });
+    await user.click(detailBtns[2]);
+    expect(await screen.findByText('带单员总览')).toBeInTheDocument();
+    expect(screen.queryByText('API_KEY_TRADE')).not.toBeInTheDocument();
+    expect(screen.queryByText('Top Performer')).not.toBeInTheDocument();
+    expect(screen.getAllByText('API 实盘')).toHaveLength(1);
+    expect(screen.getByText('10x-20x 杠杆')).toBeInTheDocument();
+    expect(screen.getByText('绩优带单')).toBeInTheDocument();
+    expect(screen.getByText('盈利达人')).toBeInTheDocument();
+
+    expect(screen.getByText('熬')).toBeInTheDocument();
+    fireEvent.error(screen.getByAltText('熬鹰资本'));
+    expect(screen.queryByAltText('熬鹰资本')).not.toBeInTheDocument();
+    expect(screen.getByText('熬')).toBeInTheDocument();
+
+    // 7) Position history & recent order enums in detail tabs are also localized
+    await user.click(screen.getByRole('button', { name: /仓位历史记录/ }));
+    expect(screen.getByText('做多')).toBeInTheDocument();
+    expect(screen.getByText('部分平仓')).toBeInTheDocument();
+    expect(screen.queryByText('Partially Closed')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /最新操作记录/ }));
+    expect(screen.getByText('买入 (做多)')).toBeInTheDocument();
+    expect(screen.queryByText('BUY (LONG)')).not.toBeInTheDocument();
+  });
 });

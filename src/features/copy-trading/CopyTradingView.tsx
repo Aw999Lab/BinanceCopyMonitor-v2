@@ -7,8 +7,10 @@ import type {
   WatchedTraderRecord,
   WatchTier,
 } from '../../bridge/types';
+import { Avatar } from '../../design-system/Avatar';
 import { HelpTip } from '../../design-system/HelpTip';
 import { LeadTraderDetailView } from './LeadTraderDetailView';
+import { formatTraderTags } from './traderDisplay';
 
 interface CopyTradingProps {
   bridge: BcmBridge;
@@ -271,6 +273,7 @@ export function CopyTradingView({
 
   const renderTraderCard = (card: LobbyTraderCard) => {
     const isWatched = watched.some((w) => w.portfolio_id === card.portfolio_id);
+    const displayTags = formatTraderTags(card.tags);
     return (
       <div
         key={card.portfolio_id}
@@ -278,34 +281,10 @@ export function CopyTradingView({
         onClick={() => void openTraderDetail(card.portfolio_id)}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-            <div
-              style={{
-                width: 44,
-                height: 44,
-                borderRadius: '50%',
-                background: '#29313D',
-                border: '1.5px solid #D89F00',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                fontWeight: 700,
-                color: 'var(--color-BtnBg)',
-                overflow: 'hidden',
-              }}
-            >
-              {card.avatar_url ? (
-                <img
-                  src={card.avatar_url}
-                  alt={card.nickname}
-                  style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                />
-              ) : (
-                card.nickname.slice(0, 1)
-              )}
-            </div>
-            <div>
-              <div style={{ fontSize: 15, fontWeight: 700 }}>{card.nickname}</div>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', minWidth: 0, flex: 1 }}>
+            <Avatar name={card.nickname} url={card.avatar_url} size={44} borderWidth={1.5} />
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: 15, fontWeight: 700, overflowWrap: 'anywhere' }}>{card.nickname}</div>
               <div
                 style={{
                   color: 'var(--color-TertiaryText)',
@@ -332,9 +311,9 @@ export function CopyTradingView({
           </div>
         </div>
 
-        {card.tags.length > 0 && (
+        {displayTags.length > 0 && (
           <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-            {card.tags.map((t) => (
+            {displayTags.map((t) => (
               <span key={t} className="micro-badge">
                 {t}
               </span>

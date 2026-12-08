@@ -6,6 +6,13 @@ import type {
   WatchedTraderRecord,
   WatchTier,
 } from '../../bridge/types';
+import { Avatar } from '../../design-system/Avatar';
+import {
+  formatOrderDirection,
+  formatPositionSide,
+  formatPositionStatus,
+  formatTraderTags,
+} from './traderDisplay';
 
 interface LeadDetailProps {
   snapshot: TraderFullSnapshot;
@@ -170,40 +177,15 @@ export function LeadTraderDetailView({
           gap: 16,
         }}
       >
-        <div style={{ display: 'flex', gap: 16, alignItems: 'center' }}>
-          <div
-            style={{
-              width: 64,
-              height: 64,
-              borderRadius: '50%',
-              background: '#29313D',
-              border: '2px solid #D89F00',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontSize: 22,
-              fontWeight: 700,
-              color: 'var(--color-BtnBg)',
-              overflow: 'hidden',
-            }}
-          >
-            {snapshot.avatar_url ? (
-              <img
-                src={snapshot.avatar_url}
-                alt={snapshot.nickname}
-                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-              />
-            ) : (
-              snapshot.nickname.slice(0, 1)
-            )}
-          </div>
-          <div>
+        <div style={{ display: 'flex', gap: 16, alignItems: 'center', minWidth: 0, flex: 1 }}>
+          <Avatar name={snapshot.nickname} url={snapshot.avatar_url} size={64} borderWidth={2} />
+          <div style={{ minWidth: 0, flex: 1 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span style={{ fontSize: 22, fontWeight: 700 }}>{snapshot.nickname}</span>
+              <span style={{ fontSize: 22, fontWeight: 700, overflowWrap: 'anywhere' }}>{snapshot.nickname}</span>
               <span className="micro-badge" style={{ color: 'var(--color-PrimaryYellow)' }}>
                 {snapshot.position_show ? '公开实盘' : '隐藏穿透'}
               </span>
-              {snapshot.tags.map((t) => (
+              {formatTraderTags(snapshot.tags).map((t) => (
                 <span key={t} className="micro-badge">
                   {t}
                 </span>
@@ -686,7 +668,7 @@ export function LeadTraderDetailView({
                 {snapshot.position_history.map((ph, idx) => (
                   <tr key={ph.symbol + '-' + ph.opened_ms + '-' + idx}>
                     <td><b>{ph.symbol}</b></td>
-                    <td>{ph.side}</td>
+                    <td>{formatPositionSide(ph.side)}</td>
                     <td>{ph.leverage !== null ? `${ph.leverage}x` : '--'}</td>
                     <td>{formatUsd(ph.avg_cost)}</td>
                     <td>{formatUsd(ph.avg_close_price)}</td>
@@ -694,7 +676,7 @@ export function LeadTraderDetailView({
                       {ph.closing_pnl >= 0 ? '+' : ''}
                       {formatUsd(ph.closing_pnl)} USDT
                     </td>
-                    <td><span className="micro-badge">{ph.status}</span></td>
+                    <td><span className="micro-badge">{formatPositionStatus(ph.status)}</span></td>
                   </tr>
                 ))}
               </tbody>
@@ -720,7 +702,7 @@ export function LeadTraderDetailView({
                   <tr key={ord.symbol + '-' + ord.order_update_time_ms + '-' + idx}>
                     <td>{new Date(ord.order_update_time_ms).toLocaleString('zh-CN', { hour12: false })}</td>
                     <td><b>{ord.symbol}</b></td>
-                    <td>{ord.side} ({ord.position_side})</td>
+                    <td>{formatOrderDirection(ord.side, ord.position_side)}</td>
                     <td>{ord.executed_qty.toFixed(4)}</td>
                     <td>{formatUsd(ord.avg_price)}</td>
                     <td style={{ color: ord.total_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
