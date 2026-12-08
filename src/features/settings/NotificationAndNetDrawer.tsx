@@ -369,6 +369,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
+            flexShrink: 0,
           }}
         >
           <span style={{ fontSize: 16, fontWeight: 700 }}>通知电话与免梯网络中枢</span>
@@ -377,7 +378,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
           </button>
         </div>
 
-        <div className="bn-line-tabs" style={{ gap: 14, overflowX: 'auto' }}>
+        <div className="bn-line-tabs" style={{ gap: 14, overflowX: 'auto', flexShrink: 0 }}>
           <button
             type="button"
             className={`bn-line-tab ${activeTab === 'notify' ? 'active' : ''}`}
@@ -420,6 +421,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
           </button>
         </div>
 
+        <div className="bn-drawer-body">
         {feedbackMsg && (
           <div
             style={{
@@ -1219,6 +1221,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
             </div>
           </div>
         )}
+        </div>
       </aside>
     </div>
   );

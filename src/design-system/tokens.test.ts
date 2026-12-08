@@ -146,4 +146,30 @@ describe('Binance design-system layout tokens', () => {
     }
     expect(css).toMatch(/@media\s*\(max-width:\s*767px\)[\s\S]*\.ac-search-field\s*\{[^}]*width:\s*100%/);
   });
+
+  it('prevents .bn-line-tabs and .bn-line-tab from shrinking to 0px inside tall flex drawers (#160)', () => {
+    const drawer = document.createElement('aside');
+    drawer.className = 'bn-drawer';
+    const tabs = document.createElement('div');
+    tabs.className = 'bn-line-tabs';
+    const tab = document.createElement('button');
+    tab.className = 'bn-line-tab';
+    tab.textContent = '免梯网络';
+    const body = document.createElement('div');
+    body.className = 'bn-drawer-body';
+    tabs.append(tab);
+    drawer.append(tabs, body);
+    document.body.append(drawer);
+
+    try {
+      expect(getComputedStyle(drawer).overflow).toBe('hidden');
+      expect(getComputedStyle(tabs).flexShrink).toBe('0');
+      expect(getComputedStyle(tab).flexShrink).toBe('0');
+      expect(getComputedStyle(tab).whiteSpace).toBe('nowrap');
+      expect(getComputedStyle(body).minHeight).toMatch(/^0(px)?$/);
+      expect(getComputedStyle(body).overflowY).toBe('auto');
+    } finally {
+      drawer.remove();
+    }
+  });
 });
