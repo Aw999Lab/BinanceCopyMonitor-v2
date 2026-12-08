@@ -88,4 +88,16 @@ describe('Binance design-system layout tokens', () => {
     expect(mobileCss).toMatch(/\.ticker-tape::-webkit-scrollbar[\s\S]*display:\s*none;/);
     expect(mobileCss).toMatch(/\.sym-header-stats::-webkit-scrollbar[\s\S]*display:\s*none;/);
   });
+
+  it('prevents desktop 1440px sym-header scrollbar overflow, sets dark color-scheme, and avoids sticky header clipping on futures (#82)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    expect(css).toMatch(/\[data-theme='dark'\][\s\S]*?color-scheme:\s*dark;/);
+    expect(css).toMatch(/\.sym-header\s*\{[^}]*overflow:\s*hidden;/s);
+    expect(css).toMatch(/\.sym-header-stats\s*\{[^}]*min-width:\s*0;[^}]*scrollbar-width:\s*none;/s);
+    expect(css).toMatch(/\.sym-header-stats::-webkit-scrollbar[\s\S]*display:\s*none;/);
+    expect(css).toMatch(/body\[data-section='futures'\]\s+\.bn-header\s*\{[^}]*position:\s*static;/s);
+  });
 });

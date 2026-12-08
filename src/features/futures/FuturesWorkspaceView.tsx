@@ -859,7 +859,7 @@ export function FuturesWorkspaceView({
               <form onSubmit={handleSymbolSubmit} className="sym-header-search-form">
                 <input
                   aria-label="输入合约代码"
-                  placeholder="搜合约 如 SUIUSDT"
+                  placeholder="搜合约 SUIUSDT"
                   className="sym-header-search-input"
                   value={customSymInput}
                   onChange={(e) => setCustomSymInput(e.target.value)}
@@ -1265,7 +1265,7 @@ export function FuturesWorkspaceView({
         </div>
 
         {/* Bottom Panel */}
-        <div className="f-panel" style={{ minHeight: 165 }}>
+        <div className="f-panel" style={{ minHeight: 150 }}>
           <div
             style={{
               minHeight: 36,

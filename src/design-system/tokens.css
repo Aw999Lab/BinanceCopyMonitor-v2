@@ -25,6 +25,7 @@
 
 :root,
 [data-theme='dark'] {
+  color-scheme: dark;
   --color-BasicBg: #181a20;
   --color-SecondaryBg: #0b0e11;
   --color-TradeBg: #0b0e11;
@@ -48,6 +49,7 @@
 }
 
 [data-theme='light'] {
+  color-scheme: light;
   --color-BasicBg: #ffffff;
   --color-SecondaryBg: #f5f5f5;
   --color-TradeBg: #eaecef;
@@ -341,6 +343,15 @@ select {
   font-size: 11px;
   overflow-x: auto;
   white-space: nowrap;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.ticker-tape::-webkit-scrollbar,
+.sym-header-stats::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .futures-workspace {
@@ -359,18 +370,18 @@ select {
 
 .sym-header {
   height: 58px;
-  padding: 0 16px;
+  padding: 0 12px;
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 12px;
   border-bottom: 1px solid var(--color-LineSubtle);
-  overflow-x: auto;
+  overflow: hidden;
 }
 
 .sym-header-pair {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
@@ -380,7 +391,7 @@ select {
 }
 
 .sym-header-search-input {
-  width: 112px;
+  width: 94px;
   height: 26px;
   background: var(--color-Input);
   border: 1px solid var(--color-Line);
@@ -397,8 +408,12 @@ select {
 .sym-header-stats {
   display: flex;
   align-items: center;
-  gap: 20px;
-  flex-shrink: 0;
+  gap: 10px;
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
 
 .sym-stat {
@@ -428,7 +443,7 @@ select {
 .chart-body {
   display: grid;
   grid-template-columns: 38px 1fr;
-  height: 430px;
+  height: 400px;
 }
 
 .draw-bar {
@@ -597,6 +612,12 @@ table.bn-tbl td {
 
 .m-tabbar {
   display: none;
+}
+
+@media (min-width: 768px) {
+  body[data-section='futures'] .bn-header {
+    position: static;
+  }
 }
 
 @media (max-width: 1180px) {
