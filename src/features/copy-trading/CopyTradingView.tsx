@@ -507,7 +507,7 @@ export function CopyTradingView({
             <div className="ct-search-wrap" style={{ display: 'flex', gap: 8 }}>
               <div
                 className="bn-field ct-search-field"
-                style={{ width: 260, height: 38, background: 'var(--color-BasicBg)', borderColor: 'var(--color-Line)' }}
+                style={{ width: 286, height: 38, background: 'var(--color-BasicBg)', borderColor: 'var(--color-Line)' }}
               >
                 <input
                   placeholder="搜索交易员昵称或粘贴 Portfolio ID"

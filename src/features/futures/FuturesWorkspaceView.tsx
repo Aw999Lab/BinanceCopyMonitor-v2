@@ -1114,7 +1114,7 @@ export function FuturesWorkspaceView({
               </div>
 
               <div className="sym-stat">
-                <span className="sym-stat-k" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span className="sym-stat-k" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   <span className="dashed-lbl">语音电话防骚扰锁</span>
                   <HelpTip
                     label="语音电话防骚扰锁"
@@ -2337,7 +2337,7 @@ export function FuturesWorkspaceView({
             </span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-            <span style={{ color: 'var(--color-TertiaryText)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <span style={{ color: 'var(--color-TertiaryText)', display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
               <span>对标{activeBenchSnap ? ` (${activeBenchSnap.nickname})` : '实际动态杠杆'}</span>
               <HelpTip
                 label="对标实际动态杠杆"
@@ -2346,12 +2346,12 @@ export function FuturesWorkspaceView({
             </span>
             {activeBenchSnap ? (
               benchmarkEffLev > 0 ? (
-                <b style={{ color: 'var(--color-Buy)' }}>~{benchmarkEffLev.toFixed(2)}x</b>
+                <b style={{ color: 'var(--color-Buy)', flexShrink: 0, whiteSpace: 'nowrap' }}>~{benchmarkEffLev.toFixed(2)}x</b>
               ) : (
-                <span style={{ color: 'var(--color-TertiaryText)' }}>0.00x (按 1.00x 估算)</span>
+                <span style={{ color: 'var(--color-TertiaryText)', flexShrink: 0, whiteSpace: 'nowrap' }}>0.00x (按 1.00x 估算)</span>
               )
             ) : (
-              <span style={{ color: 'var(--color-TertiaryText)' }}>未选带单员 (按 1.00x 估算)</span>
+              <span style={{ color: 'var(--color-TertiaryText)', flexShrink: 0, whiteSpace: 'nowrap' }}>未选带单员 (按 1.00x 估算)</span>
             )}
           </div>
           {!activeBenchSnap && (

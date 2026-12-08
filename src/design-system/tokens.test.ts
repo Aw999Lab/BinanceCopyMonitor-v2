@@ -100,4 +100,50 @@ describe('Binance design-system layout tokens', () => {
     expect(css).toMatch(/\.sym-header-stats::-webkit-scrollbar[\s\S]*display:\s*none;/);
     expect(css).toMatch(/body\[data-section='futures'\]\s+\.bn-header\s*\{[^}]*position:\s*static;/s);
   });
+
+  it('prevents sym-stat help-tip overlap and widens desktop search inputs so placeholders are never clipped (#100)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const mobileIdx = css.indexOf('@media (max-width: 767px)');
+    const desktopCss = mobileIdx > -1 ? css.slice(0, mobileIdx) : css;
+
+    // Prevent flex shrinkage inside .sym-header-stats and around inline HelpTip icons
+    const statEl = document.createElement('div');
+    statEl.className = 'sym-stat';
+    const tipWrap = document.createElement('span');
+    tipWrap.className = 'bn-help-tip-wrap';
+    const fieldEl = document.createElement('div');
+    fieldEl.className = 'bn-field';
+    const fieldInput = document.createElement('input');
+    fieldEl.append(fieldInput);
+    document.body.append(statEl, tipWrap, fieldEl);
+    try {
+      expect(getComputedStyle(statEl).flexShrink).toBe('0');
+      expect(getComputedStyle(tipWrap).flexShrink).toBe('0');
+      expect(getComputedStyle(fieldEl).minWidth).toBe('0');
+      expect(getComputedStyle(fieldInput).minWidth).toBe('0');
+    } finally {
+      statEl.remove();
+      tipWrap.remove();
+      fieldEl.remove();
+    }
+
+    // Futures header search input must be wide enough for "搜合约 SUIUSDT" (>= 108px)
+    const searchMatch = desktopCss.match(/\.sym-header-search-input\s*\{[^}]*width:\s*(\d+)px;/s);
+    expect(searchMatch).not.toBeNull();
+    expect(Number(searchMatch?.[1] ?? 0)).toBeGreaterThanOrEqual(108);
+
+    // Academy toolbar search field uses dedicated responsive width class (.ac-search-field >= 260px on desktop)
+    const acField = document.createElement('div');
+    acField.className = 'bn-field ac-search-field';
+    document.body.append(acField);
+    try {
+      expect(parseFloat(getComputedStyle(acField).width)).toBeGreaterThanOrEqual(260);
+    } finally {
+      acField.remove();
+    }
+    expect(css).toMatch(/@media\s*\(max-width:\s*767px\)[\s\S]*\.ac-search-field\s*\{[^}]*width:\s*100%/);
+  });
 });

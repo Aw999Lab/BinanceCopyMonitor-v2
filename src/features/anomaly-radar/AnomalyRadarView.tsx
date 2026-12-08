@@ -447,7 +447,7 @@ export function AnomalyRadarView({
           ))}
 
           <div style={{ display: 'flex', gap: 4 }}>
-            <div className="bn-field num" style={{ width: 124, height: 28 }}>
+            <div className="bn-field num" style={{ width: 148, height: 28, padding: '0 10px' }}>
               <input
                 placeholder="合约如 XRPUSDT"
                 value={customSymbol}
@@ -1100,7 +1100,7 @@ export function AnomalyRadarView({
             )}
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>监控合约</div>
                 <div className="bn-field num" style={{ height: 36 }}>
                   <input
@@ -1112,7 +1112,7 @@ export function AnomalyRadarView({
                 </div>
               </div>
 
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>触发方向</div>
                 <select
                   aria-label="预警触发方向"
@@ -1128,7 +1128,7 @@ export function AnomalyRadarView({
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>预警目标价格 (USDT)</div>
                 <div className="bn-field num" style={{ height: 36 }}>
                   <input
@@ -1138,11 +1138,11 @@ export function AnomalyRadarView({
                   />
                 </div>
               </div>
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>战术备注 (选填)</div>
                 <div className="bn-field" style={{ height: 36 }}>
                   <input
-                    placeholder="例如：突破周线颈线追多"
+                    placeholder="如：突破周线追多"
                     value={ruleNote}
                     onChange={(e) => setRuleNote(e.target.value)}
                   />

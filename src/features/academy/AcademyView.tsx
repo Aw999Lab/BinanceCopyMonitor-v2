@@ -145,10 +145,10 @@ export function AcademyView({ onNavigateTarget }: AcademyViewProps) {
             </button>
           ))}
         </div>
-        <div className="bn-field" style={{ height: 34, minWidth: 220 }}>
+        <div className="bn-field ac-search-field" style={{ height: 34 }}>
           <input
             aria-label="离线搜索交易学院课程"
-            placeholder="搜索课程关键词（如 强平 / 马丁 / OI）..."
+            placeholder="搜索课程关键词（如 强平 / 马丁 / OI）"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />

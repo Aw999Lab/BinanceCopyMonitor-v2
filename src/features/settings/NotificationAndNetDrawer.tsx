@@ -534,7 +534,7 @@ export function NotificationAndNetDrawer({
                 <div className="bn-field" style={{ flex: 1, height: 34 }}>
                   <input
                     type="password"
-                    placeholder="输入飞书机器人 Webhook 地址"
+                    placeholder="飞书 Webhook 地址"
                     value={feishuInput}
                     onChange={(e) => setFeishuInput(e.target.value)}
                   />
@@ -572,7 +572,7 @@ export function NotificationAndNetDrawer({
                 <div className="bn-field" style={{ flex: 1, height: 32 }}>
                   <input
                     type="password"
-                    placeholder="WxPusher AppToken"
+                    placeholder="AppToken"
                     value={wxAppTokenInput}
                     onChange={(e) => setWxAppTokenInput(e.target.value)}
                   />
@@ -597,7 +597,7 @@ export function NotificationAndNetDrawer({
                   <div className="bn-field" style={{ flex: 1, height: 32 }}>
                     <input
                       type="password"
-                      placeholder="选填 CoinGlass API Key（不填默认使用币安官方流）"
+                      placeholder="选填 CoinGlass API Key"
                       value={coinglassKeyInput}
                       onChange={(e) => setCoinglassKeyInput(e.target.value)}
                     />
@@ -791,7 +791,7 @@ export function NotificationAndNetDrawer({
                 <div className="bn-field" style={{ height: 34 }}>
                   <input
                     type="password"
-                    placeholder="输入 Binance API Secret（本机加密存储，永不明文落盘）"
+                    placeholder="输入 Binance API Secret（本机加密存储）"
                     value={bnReadOnlySecretInput}
                     onChange={(e) => setBnReadOnlySecretInput(e.target.value)}
                   />
