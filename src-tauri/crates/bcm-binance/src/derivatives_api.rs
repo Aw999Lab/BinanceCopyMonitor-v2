@@ -1,3 +1,4 @@
+use crate::endpoints::SystemProxyDetector;
 use crate::{ensure_rustls_provider, BinanceNetError, EndpointPool};
 use bcm_anomaly::{
     estimate_liquidation_bands, rank_funding_extremes, DerivativesOverview, FundingRateRankItem,
@@ -56,12 +57,30 @@ pub fn new_cg_cache() -> CoinGlassCache {
     Arc::new(RwLock::new(None))
 }
 
-pub fn build_cg_http_client(proxy_mode: &ProxyMode) -> reqwest::Client {
+fn build_cg_http_client_with_sig(
+    proxy_mode: &ProxyMode,
+    sys_sig: Option<&str>,
+    detector: &SystemProxyDetector,
+) -> reqwest::Client {
     ensure_rustls_provider();
     let mut b = reqwest::Client::builder().timeout(Duration::from_millis(2_500));
     match proxy_mode {
-        ProxyMode::DirectFirstAuto => {}
-        ProxyMode::SystemProxy => {}
+        ProxyMode::DirectFirstAuto | ProxyMode::SystemProxy => {
+            if detector.uses_explicit_proxy_url() {
+                match sys_sig {
+                    Some(url) => {
+                        if let Ok(px) = reqwest::Proxy::all(url.trim()) {
+                            b = b.proxy(px);
+                        }
+                    }
+                    None => {
+                        b = b.no_proxy();
+                    }
+                }
+            } else if sys_sig.is_none() {
+                b = b.no_proxy();
+            }
+        }
         ProxyMode::CustomProxy { url } => {
             if let Ok(px) = reqwest::Proxy::all(url.trim()) {
                 b = b.proxy(px);
@@ -71,26 +90,64 @@ pub fn build_cg_http_client(proxy_mode: &ProxyMode) -> reqwest::Client {
     b.build().unwrap_or_default()
 }
 
+pub fn build_cg_http_client(proxy_mode: &ProxyMode) -> reqwest::Client {
+    let detector = SystemProxyDetector::Os;
+    let sys_sig = detector.current_signature();
+    build_cg_http_client_with_sig(proxy_mode, sys_sig.as_deref(), &detector)
+}
+
 #[derive(Debug, Clone)]
 pub struct DerivativesHttpPool {
     proxy_mode: ProxyMode,
+    system_proxy_sig: Option<String>,
+    detector: SystemProxyDetector,
     cg_client: reqwest::Client,
     cg_cache: CoinGlassCache,
 }
 
 impl DerivativesHttpPool {
     pub fn new(proxy_mode: &ProxyMode) -> Self {
+        Self::new_with_detector(proxy_mode, SystemProxyDetector::Os)
+    }
+
+    fn new_with_detector(proxy_mode: &ProxyMode, detector: SystemProxyDetector) -> Self {
+        let sys_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            None
+        } else {
+            detector.current_signature()
+        };
+        let cg_client = build_cg_http_client_with_sig(proxy_mode, sys_sig.as_deref(), &detector);
         Self {
             proxy_mode: proxy_mode.clone(),
-            cg_client: build_cg_http_client(proxy_mode),
+            system_proxy_sig: sys_sig,
+            detector,
+            cg_client,
             cg_cache: new_cg_cache(),
         }
     }
 
-    pub fn update_proxy(&mut self, proxy_mode: &ProxyMode) {
-        if &self.proxy_mode != proxy_mode {
+    #[cfg(test)]
+    pub(crate) fn new_with_proxy_detector_for_test(
+        proxy_mode: &ProxyMode,
+        detector_fn: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    ) -> Self {
+        Self::new_with_detector(proxy_mode, SystemProxyDetector::Mock(detector_fn))
+    }
+
+    pub fn update_proxy(&mut self, proxy_mode: &ProxyMode) -> bool {
+        let next_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            None
+        } else {
+            self.detector.current_signature()
+        };
+        if &self.proxy_mode != proxy_mode || self.system_proxy_sig != next_sig {
             self.proxy_mode = proxy_mode.clone();
-            self.cg_client = build_cg_http_client(proxy_mode);
+            self.system_proxy_sig = next_sig.clone();
+            self.cg_client =
+                build_cg_http_client_with_sig(proxy_mode, next_sig.as_deref(), &self.detector);
+            true
+        } else {
+            false
         }
     }
 
@@ -104,7 +161,18 @@ impl DerivativesHttpPool {
     }
 
     pub fn matches_proxy(&self, proxy_mode: &ProxyMode) -> bool {
-        &self.proxy_mode == proxy_mode
+        if &self.proxy_mode != proxy_mode {
+            return false;
+        }
+        if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            return true;
+        }
+        self.system_proxy_sig == self.detector.current_signature()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn system_proxy_signature(&self) -> Option<&str> {
+        self.system_proxy_sig.as_deref()
     }
 
     pub fn build_client(&self, pool: Arc<EndpointPool>) -> DerivativesClient {

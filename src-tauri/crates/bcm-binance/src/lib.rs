@@ -13,7 +13,8 @@ pub use personal_api::*;
 pub use square_api::*;
 
 pub use endpoints::{
-    validate_proxy_mode, EndpointPool, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
+    current_system_proxy_signature, validate_proxy_mode, EndpointPool, DEFAULT_BAPI_ENDPOINTS,
+    DEFAULT_FAPI_ENDPOINTS,
 };
 pub use ws_ticker::{
     build_futures_market_ws_urls, parse_anomaly_ws_frame, parse_futures_market_ws_frame,
@@ -1134,5 +1135,384 @@ mod tests {
 
         assert!(BinanceNetError::AllEndpointsFailed("HTTP 429 限流".into()).is_rate_limited());
         assert!(BinanceNetError::AllEndpointsFailed("HTTP 418 冷却封禁".into()).is_ip_banned());
+    }
+
+    #[tokio::test]
+    async fn test_http_418_aborts_sibling_mirrors_in_same_pass() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+        let addr_a = listener_a.local_addr().expect("addr a");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener_a.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let resp = "HTTP/1.1 418 I'm a teapot\r\nRetry-After: 30\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+        let addr_b = listener_b.local_addr().expect("addr b");
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let hits_b_c = hits_b.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener_b.accept().await {
+                let h = hits_b_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = EndpointPool::new(
+            vec![format!("http://{addr_a}"), format!("http://{addr_b}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+
+        let err = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect_err("418 must fail without hitting sibling mirror B");
+        assert!(err.is_ip_banned(), "expected ip banned error, got: {err}");
+        assert_eq!(
+            hits_b.load(Ordering::SeqCst),
+            0,
+            "HTTP 418 IP ban must abort same-pass sibling mirror requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_429_respects_retry_after_header() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let h = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let n = h.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = r#"{"ok":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let pool = EndpointPool::new(
+            vec![format!("http://{addr}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(5),
+        )
+        .expect("pool");
+
+        let started = std::time::Instant::now();
+        let res = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect("429 should recover after Retry-After");
+        let elapsed = started.elapsed();
+        assert_eq!(res["ok"], true);
+        assert!(
+            elapsed >= Duration::from_millis(1800),
+            "HTTP 429 retry must respect Retry-After: 2 instead of firing at 750ms (elapsed={elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_direct_first_auto_without_system_proxy_avoids_duplicate_probe_and_retry_amplification() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let h = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 451 Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut pool = EndpointPool::new_with_proxy_detector_for_test(
+            vec![format!("http://{addr}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+            Arc::new(|| None),
+        )
+        .expect("pool");
+        pool.allow_loopback_fallback_for_test();
+
+        let health = pool.probe_all("/fapi/v1/time").await;
+        assert_eq!(health.len(), 1);
+        assert!(!health[0].via_proxy);
+        assert!(
+            !pool.prefers_fallback_proxy(),
+            "without a system proxy, DirectFirstAuto must never set prefer_fallback_proxy"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "probe_all without system proxy must send 1 request, not 2x concurrent requests"
+        );
+
+        hits.store(0, Ordering::SeqCst);
+        let err = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect_err("451 should fail");
+        assert!(err.to_string().contains("451"), "unexpected err: {err}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "request_json_with_headers without system proxy must NOT run a fake fallback pass"
+        );
+        assert!(!pool.prefers_fallback_proxy());
+    }
+
+    #[tokio::test]
+    async fn test_runtime_system_proxy_refresh_rebuilds_clients_on_enable_port_change_and_disable() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, RwLock as StdRwLock,
+        };
+
+        // Direct target rejects with 451; proxy A & proxy B return distinct payloads.
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind direct");
+        let direct_addr = direct_listener.local_addr().expect("direct addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = direct_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let resp = "HTTP/1.1 451 Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        async fn spawn_http_proxy_stub(tag: &'static str) -> (String, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+            let addr = listener.local_addr().expect("proxy addr");
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = hits.clone();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let h = hits_c.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = s.read(&mut buf).await;
+                        h.fetch_add(1, Ordering::SeqCst);
+                        let body = format!(r#"{{"via":"{tag}"}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (format!("http://{addr}"), hits)
+        }
+
+        let (proxy_a_url, hits_a) = spawn_http_proxy_stub("proxy-a").await;
+        let (proxy_b_url, hits_b) = spawn_http_proxy_stub("proxy-b").await;
+
+        let active_sig: Arc<StdRwLock<Option<String>>> = Arc::new(StdRwLock::new(None));
+        let sig_reader = active_sig.clone();
+        let detector_fn: Arc<dyn Fn() -> Option<String> + Send + Sync> =
+            Arc::new(move || sig_reader.read().unwrap().clone());
+
+        let mut pool = EndpointPool::new_with_proxy_detector_for_test(
+            vec![format!("http://localhost:{}", direct_addr.port())],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+            detector_fn.clone(),
+        )
+        .expect("pool");
+        pool.allow_loopback_fallback_for_test();
+
+        let mut cg_pool = DerivativesHttpPool::new_with_proxy_detector_for_test(
+            &ProxyMode::SystemProxy,
+            detector_fn,
+        );
+        assert_eq!(cg_pool.system_proxy_signature(), None);
+
+        // 1. Initially no proxy -> probe fails
+        let r0 = pool.probe_all("/fapi/v1/time").await;
+        assert!(!r0[0].healthy);
+        assert!(!pool.prefers_fallback_proxy());
+
+        // 2. Enable system proxy A -> probe_all & DerivativesHttpPool hot-refresh immediately
+        *active_sig.write().unwrap() = Some(proxy_a_url.clone());
+        let r1 = pool.probe_all("/fapi/v1/time").await;
+        assert!(r1[0].healthy);
+        assert!(r1[0].via_proxy);
+        assert!(pool.prefers_fallback_proxy());
+        assert!(hits_a.load(Ordering::SeqCst) >= 1);
+        assert!(!cg_pool.matches_proxy(&ProxyMode::SystemProxy));
+        assert!(cg_pool.update_proxy(&ProxyMode::SystemProxy));
+        assert_eq!(cg_pool.system_proxy_signature(), Some(proxy_a_url.as_str()));
+
+        // 3. Switch system proxy port to B -> get_json hot-refreshes without restart
+        *active_sig.write().unwrap() = Some(proxy_b_url.clone());
+        let res = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect("must hot-switch to new system proxy port B");
+        assert_eq!(res["via"], "proxy-b");
+        assert!(hits_b.load(Ordering::SeqCst) >= 1);
+        assert!(cg_pool.update_proxy(&ProxyMode::SystemProxy));
+        assert_eq!(cg_pool.system_proxy_signature(), Some(proxy_b_url.as_str()));
+
+        // 4. Disable system proxy -> drops fallback client & resets prefer_fallback_proxy
+        *active_sig.write().unwrap() = None;
+        let r2 = pool.probe_all("/fapi/v1/time").await;
+        assert!(!r2[0].healthy);
+        assert!(!pool.prefers_fallback_proxy());
+        assert!(cg_pool.update_proxy(&ProxyMode::SystemProxy));
+        assert_eq!(cg_pool.system_proxy_signature(), None);
+    }
+
+    #[tokio::test]
+    async fn test_http_429_long_retry_after_skips_inline_retry_and_arms_gate() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let h = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 25\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = EndpointPool::new(
+            vec![format!("http://{addr}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(3),
+        )
+        .expect("pool");
+
+        let started = std::time::Instant::now();
+        let err = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect_err("long Retry-After must fail fast without sleeping 25s");
+        let elapsed = started.elapsed();
+        assert!(err.is_rate_limited(), "got: {err}");
+        assert!(err.to_string().contains("25"), "must preserve Retry-After seconds: {err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "must not retry inline when Retry-After > 10s");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "must return promptly when Retry-After > 10s (elapsed={elapsed:?})"
+        );
+
+        // Subsequent request during the 25s gate must also fail fast (< 1s) instead of sleeping 25s
+        let started2 = std::time::Instant::now();
+        let err2 = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect_err("subsequent call during >10s gate must fail fast");
+        assert!(err2.is_rate_limited(), "got: {err2}");
+        assert!(
+            started2.elapsed() < Duration::from_secs(1),
+            "subsequent call must fail fast instead of sleeping 25s"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "rate-limit gate must block hitting server while cooldown > 10s"
+        );
+
+        // Direct 429 gate (via_proxy=false) must NOT stall fallback proxy (via_proxy=true)
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"ok":true,"via":"proxy"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut split_pool = EndpointPool::new_with_fallback_proxy_for_test(
+            vec![format!("http://localhost:{}", addr.port())],
+            &format!("http://{proxy_addr}"),
+            false,
+            Duration::from_secs(3),
+        )
+        .expect("split pool");
+        split_pool.allow_loopback_fallback_for_test();
+
+        let started_split = std::time::Instant::now();
+        let res = split_pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect("direct 429 must fall back to proxy without stalling 25s");
+        assert_eq!(res["via"], "proxy");
+        assert!(
+            started_split.elapsed() < Duration::from_secs(2),
+            "proxy fallback must not be stalled by direct 25s gate (elapsed={:?})",
+            started_split.elapsed()
+        );
     }
 }

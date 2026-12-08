@@ -5,7 +5,7 @@ use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, AppSettings, VoicePhone
 use channels::{send_channel_payload, validate_channel_credentials};
 use cooldown::CooldownGuard;
 use serde::{Deserialize, Serialize};
-use std::sync::Once;
+use std::sync::{Once, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use ts_rs::TS;
@@ -89,38 +89,92 @@ pub struct DispatchOutcome {
 }
 
 pub struct NotificationBus {
-    http: reqwest::Client,
+    http: StdRwLock<reqwest::Client>,
+    // `None` = fixed client supplied by test constructor; `Some(sig)` = managed dynamically via `sync_system_proxy`.
+    dynamic_proxy_sig: StdRwLock<Option<Option<String>>>,
     endpoints: NotifyEndpointOverrides,
     phone_cooldown: CooldownGuard,
+}
+
+fn build_notify_http_client(timeout: Duration, no_proxy: bool) -> reqwest::Client {
+    ensure_rustls_provider();
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
 impl NotificationBus {
     pub fn new_with_endpoints(http: reqwest::Client, endpoints: NotifyEndpointOverrides) -> Self {
         ensure_rustls_provider();
         Self {
-            http,
+            http: StdRwLock::new(http),
+            dynamic_proxy_sig: StdRwLock::new(None),
             endpoints,
             phone_cooldown: CooldownGuard::new(),
         }
     }
 
     pub fn new_default() -> Self {
-        ensure_rustls_provider();
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self::new_with_endpoints(http, NotifyEndpointOverrides::default())
+        Self::new_default_with_proxy_sig(None)
+    }
+
+    pub fn new_default_with_proxy_sig(initial_sig: Option<String>) -> Self {
+        let http = build_notify_http_client(Duration::from_secs(10), initial_sig.is_none());
+        Self {
+            http: StdRwLock::new(http),
+            dynamic_proxy_sig: StdRwLock::new(Some(initial_sig)),
+            endpoints: NotifyEndpointOverrides::default(),
+            phone_cooldown: CooldownGuard::new(),
+        }
     }
 
     pub fn new_with_endpoints_no_proxy(endpoints: NotifyEndpointOverrides) -> Self {
-        ensure_rustls_provider();
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = build_notify_http_client(Duration::from_secs(5), true);
         Self::new_with_endpoints(http, endpoints)
+    }
+
+    fn http_client(&self) -> reqwest::Client {
+        self.http.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Rebuilds the internal `reqwest::Client` when the OS/env system proxy changes at runtime.
+    pub fn sync_system_proxy(&self, latest_sig: Option<String>) -> bool {
+        {
+            let guard = self
+                .dynamic_proxy_sig
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(cur_sig) = guard.as_ref() else {
+                return false;
+            };
+            if *cur_sig == latest_sig {
+                return false;
+            }
+        }
+        let next_client = build_notify_http_client(Duration::from_secs(10), latest_sig.is_none());
+        let mut sig_guard = self
+            .dynamic_proxy_sig
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(cur_sig) = sig_guard.as_mut() else {
+            return false;
+        };
+        if *cur_sig == latest_sig {
+            return false;
+        }
+        *cur_sig = latest_sig;
+        *self.http.write().unwrap_or_else(|p| p.into_inner()) = next_client;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dynamic_proxy_signature(&self) -> Option<Option<String>> {
+        self.dynamic_proxy_sig
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub async fn dispatch(
@@ -142,8 +196,9 @@ impl NotificationBus {
             msg_channels.push(ChannelKind::WechatWxPusher);
         }
 
+        let http = self.http_client();
         for kind in msg_channels {
-            match send_channel_payload(&self.http, &self.endpoints, kind, event, secrets).await {
+            match send_channel_payload(&http, &self.endpoints, kind, event, secrets).await {
                 Ok(()) => outcome.delivered.push(kind),
                 Err(err) => outcome.errors.push((kind, err.to_string())),
             }
@@ -170,7 +225,7 @@ impl NotificationBus {
             match self.phone_cooldown.try_acquire(&cooldown_key, cooldown_dur) {
                 Ok(()) => {
                     match send_channel_payload(
-                        &self.http,
+                        &http,
                         &self.endpoints,
                         phone_kind,
                         event,
@@ -214,7 +269,8 @@ impl NotificationBus {
             symbol: Some("BTCUSDT".into()),
             timestamp_ms: now_ms,
         };
-        send_channel_payload(&self.http, &self.endpoints, kind, &test_event, secrets).await
+        let http = self.http_client();
+        send_channel_payload(&http, &self.endpoints, kind, &test_event, secrets).await
     }
 }
 
@@ -647,5 +703,24 @@ mod tests {
             empty_err.contains("空响应") && !empty_err.contains("empty response body"),
             "got: {empty_err}"
         );
+    }
+
+    #[test]
+    fn test_notification_bus_sync_system_proxy_rebuilds_only_dynamic_clients() {
+        let fixed = NotificationBus::new_with_endpoints_no_proxy(NotifyEndpointOverrides::default());
+        assert_eq!(fixed.dynamic_proxy_signature(), None);
+        assert!(!fixed.sync_system_proxy(Some("http://127.0.0.1:7890".into())));
+
+        let dynamic = NotificationBus::new_default_with_proxy_sig(None);
+        assert_eq!(dynamic.dynamic_proxy_signature(), Some(None));
+        assert!(!dynamic.sync_system_proxy(None));
+        assert!(dynamic.sync_system_proxy(Some("http://127.0.0.1:7890".into())));
+        assert_eq!(
+            dynamic.dynamic_proxy_signature(),
+            Some(Some("http://127.0.0.1:7890".into()))
+        );
+        assert!(!dynamic.sync_system_proxy(Some("http://127.0.0.1:7890".into())));
+        assert!(dynamic.sync_system_proxy(None));
+        assert_eq!(dynamic.dynamic_proxy_signature(), Some(None));
     }
 }

@@ -570,60 +570,8 @@ fn parse_bare_or_url_proxy(val: &str) -> Option<(String, u16)> {
 
 #[cfg(windows)]
 fn windows_registry_http_proxy_host_port() -> Option<(String, u16)> {
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
-    };
-
-    fn wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
-    let enable_name = wide_null("ProxyEnable");
-    let mut enable_val: u32 = 0;
-    let mut enable_len = std::mem::size_of::<u32>() as u32;
-
-    // SAFETY: Valid null-terminated UTF-16 strings and properly sized stack output buffer.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            enable_name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            (&mut enable_val as *mut u32).cast(),
-            &mut enable_len,
-        )
-    };
-    if status != 0 || enable_val == 0 {
-        return None;
-    }
-
-    let server_name = wide_null("ProxyServer");
-    let mut buf = [0u16; 512];
-    let mut buf_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
-    // SAFETY: `buf` is 1024 bytes of valid writable memory and `buf_bytes` tracks exact byte length.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            server_name.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            buf.as_mut_ptr().cast(),
-            &mut buf_bytes,
-        )
-    };
-    if status != 0 {
-        return None;
-    }
-    let u16_len = (buf_bytes as usize / 2).min(buf.len());
-    let nul_pos = buf[..u16_len]
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(u16_len);
-    let proxy_str = String::from_utf16_lossy(&buf[..nul_pos]);
-    parse_windows_registry_proxy_server(&proxy_str)
+    crate::endpoints::read_windows_registry_proxy_server()
+        .and_then(|proxy_str| parse_windows_registry_proxy_server(&proxy_str))
 }
 
 #[cfg(not(windows))]
