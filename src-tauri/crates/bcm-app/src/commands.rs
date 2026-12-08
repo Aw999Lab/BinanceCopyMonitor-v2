@@ -316,6 +316,7 @@ pub struct AppCoreState {
     pub strategy_config: RwLock<StrategyConfig>,
     pub paper_portfolio: RwLock<PaperPortfolio>,
     pub strategy_logs: RwLock<VecDeque<StrategyLogEntry>>,
+    pub testnet_failed_bar_guard: RwLock<HashMap<String, i64>>,
     pub save_settings_lock: tokio::sync::Mutex<()>,
 }
 
@@ -421,6 +422,7 @@ impl AppCoreState {
             strategy_config: RwLock::new(hydrated_cfg),
             paper_portfolio: RwLock::new(hydrated_portfolio),
             strategy_logs: RwLock::new(VecDeque::new()),
+            testnet_failed_bar_guard: RwLock::new(HashMap::new()),
             save_settings_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -2233,6 +2235,15 @@ impl AppCoreState {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn get_futures_specs_snapshot(&self) -> HashMap<String, SymbolTradeSpec> {
+        let cached = self.futures_specs_cache.read().await.clone();
+        if !cached.is_empty() {
+            return cached;
+        }
+        let client = self.futures_client().await;
+        client.fetch_exchange_specs().await.unwrap_or_default()
+    }
+
     pub async fn get_strategy_dashboard_state(&self) -> StrategyDashboardState {
         StrategyDashboardState {
             config: self.strategy_config.read().await.clone(),
@@ -2253,6 +2264,7 @@ impl AppCoreState {
             let mut guard = self.strategy_config.write().await;
             *guard = clean.clone();
         }
+        self.testnet_failed_bar_guard.write().await.clear();
         self.append_strategy_log(
             "INFO",
             "SYSTEM",
@@ -2286,6 +2298,7 @@ impl AppCoreState {
             let mut paper = self.paper_portfolio.write().await;
             *paper = PaperPortfolio::new(cap, now_ms);
         }
+        self.testnet_failed_bar_guard.write().await.clear();
         self.append_strategy_log(
             "INFO",
             "SYSTEM",
@@ -2317,6 +2330,7 @@ impl AppCoreState {
         )
         .await;
 
+        let mut testnet_close_err: Option<String> = None;
         if cfg.mode == ExecutionMode::BinanceTestnet && !self.is_sandbox() {
             let k = self
                 .storage
@@ -2327,25 +2341,41 @@ impl AppCoreState {
                 .get_secret("binance_testnet_api_secret")
                 .map_err(|e| e.to_string())?;
             if let (Some(key), Some(sec)) = (k, s) {
+                let specs = self.get_futures_specs_snapshot().await;
                 let exec = TestnetExecutor::new(None)?;
-                match exec.emergency_close_all(&key, &sec, &cfg.symbols).await {
+                match exec
+                    .emergency_close_all(&key, &sec, &cfg.symbols, &specs)
+                    .await
+                {
                     Ok(actions) => {
                         for act in actions {
                             self.append_strategy_log("WARN", "TESTNET", act).await;
                         }
                     }
                     Err(err) => {
+                        {
+                            let mut paper = self.paper_portfolio.write().await;
+                            paper.circuit_breaker_reason = Some(format!(
+                                "Testnet Kill Switch 清仓报错，请立即人工核查测试网持仓: {err}"
+                            ));
+                        }
                         self.append_strategy_log(
                             "ERROR",
                             "TESTNET",
                             format!("Testnet Kill Switch 清仓报错: {err}"),
                         )
                         .await;
+                        testnet_close_err = Some(err);
                     }
                 }
             }
         }
         self.persist_strategy_state().await?;
+        if let Some(err) = testnet_close_err {
+            return Err(format!(
+                "模拟盘已停止并熔断，但 Testnet 清仓报错，请立即人工检查测试网持仓: {err}"
+            ));
+        }
         Ok(self.get_strategy_dashboard_state().await)
     }
 }
@@ -2418,9 +2448,20 @@ pub async fn reset_paper_portfolio(
 
 #[tauri::command]
 pub async fn trigger_strategy_kill_switch(
+    app: AppHandle,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<StrategyDashboardState, String> {
-    state.trigger_strategy_kill_switch_sync().await
+    match state.trigger_strategy_kill_switch_sync().await {
+        Ok(snapshot) => {
+            let _ = app.emit("strategy-state-updated", &snapshot);
+            Ok(snapshot)
+        }
+        Err(err) => {
+            let snapshot = state.get_strategy_dashboard_state().await;
+            let _ = app.emit("strategy-state-updated", &snapshot);
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
