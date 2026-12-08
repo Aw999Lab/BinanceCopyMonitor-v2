@@ -15,8 +15,27 @@ import {
   truncateSquareSegments,
   type SquareTextSegment,
 } from './formatSquareText';
+import {
+  aggregateHotCoinTags,
+  dedupePostCoinTags,
+  postMatchesSquareCoin,
+} from './squareCoinFilter';
 
-type SquareLeftTab = 'discover' | 'watched' | 'news' | 'bookmarks';
+export type SquareLeftTab = 'discover' | 'watched' | 'news' | 'bookmarks';
+
+export interface SquareViewContext {
+  leftTab: SquareLeftTab;
+  selectedCoin: string;
+  keywordFilter: string;
+  selectedCreatorFilter: string | null;
+  feedPosts: SquarePost[];
+  pageIndex: number;
+  hasMoreFeed: boolean;
+  detailPost: SquarePost | null;
+  comments: SquareComment[];
+  commentPage: number;
+  hasMoreComments: boolean;
+}
 
 const COIN_FILTER_CHIPS = ['全部', 'BTC', 'ETH', 'SOL', 'BNB', 'DOGE', 'XRP'] as const;
 
@@ -26,6 +45,8 @@ interface SquareViewProps {
   bookmarks: SquarePost[];
   cachedPosts: SquarePost[];
   liveNewPosts: SquarePost[];
+  initialContext?: Partial<SquareViewContext>;
+  onContextChange?: (ctx: SquareViewContext) => void;
   onRefreshWatchedCreators: (list: WatchedSquareCreatorRecord[]) => void;
   onRefreshBookmarks: (list: SquarePost[]) => void;
   onCachePosts?: (posts: SquarePost[]) => void;
@@ -114,27 +135,51 @@ export const SquareView = memo(function SquareView({
   bookmarks,
   cachedPosts,
   liveNewPosts,
+  initialContext,
+  onContextChange,
   onRefreshWatchedCreators,
   onRefreshBookmarks,
   onCachePosts,
   onJumpToFuturesChart,
 }: SquareViewProps) {
-  const [leftTab, setLeftTab] = useState<SquareLeftTab>('discover');
-  const [selectedCoin, setSelectedCoin] = useState<string>('全部');
+  const [leftTab, setLeftTab] = useState<SquareLeftTab>(
+    () => initialContext?.leftTab ?? 'discover',
+  );
+  const [selectedCoin, setSelectedCoin] = useState<string>(
+    () => initialContext?.selectedCoin ?? '全部',
+  );
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState<boolean>(false);
-  const [keywordFilter, setKeywordFilter] = useState<string>('');
-  const [selectedCreatorFilter, setSelectedCreatorFilter] = useState<string | null>(null);
+  const [keywordFilter, setKeywordFilter] = useState<string>(
+    () => initialContext?.keywordFilter ?? '',
+  );
+  const [selectedCreatorFilter, setSelectedCreatorFilter] = useState<string | null>(
+    () => initialContext?.selectedCreatorFilter ?? null,
+  );
 
-  const [feedPosts, setFeedPosts] = useState<SquarePost[]>([]);
-  const [pageIndex, setPageIndex] = useState<number>(1);
-  const [hasMoreFeed, setHasMoreFeed] = useState<boolean>(false);
+  const [feedPosts, setFeedPosts] = useState<SquarePost[]>(
+    () => initialContext?.feedPosts ?? [],
+  );
+  const [pageIndex, setPageIndex] = useState<number>(
+    () => initialContext?.pageIndex ?? 1,
+  );
+  const [hasMoreFeed, setHasMoreFeed] = useState<boolean>(
+    () => initialContext?.hasMoreFeed ?? false,
+  );
   const [loadingFeed, setLoadingFeed] = useState<boolean>(false);
   const [feedError, setFeedError] = useState<string | null>(null);
 
-  const [detailPost, setDetailPost] = useState<SquarePost | null>(null);
-  const [comments, setComments] = useState<SquareComment[]>([]);
-  const [commentPage, setCommentPage] = useState<number>(1);
-  const [hasMoreComments, setHasMoreComments] = useState<boolean>(false);
+  const [detailPost, setDetailPost] = useState<SquarePost | null>(
+    () => initialContext?.detailPost ?? null,
+  );
+  const [comments, setComments] = useState<SquareComment[]>(
+    () => initialContext?.comments ?? [],
+  );
+  const [commentPage, setCommentPage] = useState<number>(
+    () => initialContext?.commentPage ?? 1,
+  );
+  const [hasMoreComments, setHasMoreComments] = useState<boolean>(
+    () => initialContext?.hasMoreComments ?? false,
+  );
   const [loadingComments, setLoadingComments] = useState<boolean>(false);
   const [commentsError, setCommentsError] = useState<string | null>(null);
 
@@ -150,6 +195,67 @@ export const SquareView = memo(function SquareView({
   const commentSeqRef = useRef<number>(0);
   const onCachePostsRef = useRef(onCachePosts);
   onCachePostsRef.current = onCachePosts;
+  const onContextChangeRef = useRef(onContextChange);
+  onContextChangeRef.current = onContextChange;
+  const contextSnapshotRef = useRef<SquareViewContext>({
+    leftTab,
+    selectedCoin,
+    keywordFilter,
+    selectedCreatorFilter,
+    feedPosts,
+    pageIndex,
+    hasMoreFeed,
+    detailPost,
+    comments,
+    commentPage,
+    hasMoreComments,
+  });
+  contextSnapshotRef.current = {
+    leftTab,
+    selectedCoin,
+    keywordFilter,
+    selectedCreatorFilter,
+    feedPosts,
+    pageIndex,
+    hasMoreFeed,
+    detailPost,
+    comments,
+    commentPage,
+    hasMoreComments,
+  };
+  const prevFeedKeyRef = useRef<string>(
+    `${leftTab}:${leftTab === 'discover' ? selectedCoin : ''}`,
+  );
+  const restoredSkipKeyRef = useRef<string | null>(
+    initialContext?.pageIndex &&
+      initialContext.pageIndex > 1 &&
+      initialContext.feedPosts &&
+      initialContext.feedPosts.length > 0
+      ? `${initialContext.leftTab ?? 'discover'}:${(initialContext.leftTab ?? 'discover') === 'discover' ? (initialContext.selectedCoin ?? '全部') : ''}`
+      : null,
+  );
+
+  useEffect(() => {
+    onContextChangeRef.current?.(contextSnapshotRef.current);
+  }, [
+    leftTab,
+    selectedCoin,
+    keywordFilter,
+    selectedCreatorFilter,
+    feedPosts,
+    pageIndex,
+    hasMoreFeed,
+    detailPost,
+    comments,
+    commentPage,
+    hasMoreComments,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      onContextChangeRef.current?.(contextSnapshotRef.current);
+    };
+  }, []);
 
   const loadFeed = useCallback(
     async (
@@ -196,6 +302,7 @@ export const SquareView = memo(function SquareView({
   );
 
   const refreshActiveFeed = useCallback(() => {
+    restoredSkipKeyRef.current = null;
     void loadFeed(
       leftTab === 'news' ? 'News' : 'Discover',
       1,
@@ -206,13 +313,28 @@ export const SquareView = memo(function SquareView({
   }, [leftTab, selectedCoin, loadFeed]);
 
   useEffect(() => {
+    const nextKey = `${leftTab}:${leftTab === 'discover' ? selectedCoin : ''}`;
+    const tabOrCoinChanged = prevFeedKeyRef.current !== nextKey;
+    prevFeedKeyRef.current = nextKey;
+    if (tabOrCoinChanged) {
+      restoredSkipKeyRef.current = null;
+    } else if (restoredSkipKeyRef.current === nextKey) {
+      return;
+    }
+
     if (leftTab === 'discover') {
-      setFeedPosts([]);
-      setHasMoreFeed(false);
+      if (tabOrCoinChanged) {
+        setFeedPosts([]);
+        setPageIndex(1);
+        setHasMoreFeed(false);
+      }
       void loadFeed('Discover', 1, selectedCoin, false);
     } else if (leftTab === 'news') {
-      setFeedPosts([]);
-      setHasMoreFeed(false);
+      if (tabOrCoinChanged) {
+        setFeedPosts([]);
+        setPageIndex(1);
+        setHasMoreFeed(false);
+      }
       void loadFeed('News', 1, '全部', false);
     } else {
       feedSeqRef.current += 1;
@@ -334,10 +456,13 @@ export const SquareView = memo(function SquareView({
         .sort((a, b) => b.published_at_sec - a.published_at_sec);
     } else {
       const merged = new Map<string, SquarePost>();
-      const useCachedFallback =
-        leftTab === 'discover' && selectedCoin === '全部' && feedPosts.length === 0;
-      const sourcePosts = useCachedFallback ? cachedPosts : feedPosts;
+      const activeCoin =
+        leftTab === 'discover' && selectedCoin !== '全部' ? selectedCoin : null;
+      const includeCached =
+        leftTab === 'discover' && (activeCoin !== null || feedPosts.length === 0);
+      const sourcePosts = includeCached ? [...feedPosts, ...cachedPosts] : feedPosts;
       for (const p of [...(leftTab === 'discover' ? liveNewPosts : []), ...sourcePosts]) {
+        if (activeCoin && !postMatchesSquareCoin(p, activeCoin)) continue;
         if (!merged.has(p.id)) merged.set(p.id, p);
       }
       base = Array.from(merged.values());
@@ -376,37 +501,22 @@ export const SquareView = memo(function SquareView({
     return Array.from(map.values());
   }, [liveNewPosts, feedPosts, cachedPosts]);
 
-  const hotCoinTags = useMemo(() => {
-    const counts = new Map<string, { code: string; futures_symbol: string; count: number }>();
-    for (const p of [...feedPosts, ...cachedPosts]) {
-      for (const t of p.coin_tags) {
-        const cur = counts.get(t.futures_symbol);
-        if (cur) {
-          cur.count += 1;
-        } else {
-          counts.set(t.futures_symbol, {
-            code: t.code,
-            futures_symbol: t.futures_symbol,
-            count: 1,
-          });
-        }
-      }
-    }
-    return Array.from(counts.values())
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 8);
-  }, [feedPosts, cachedPosts]);
+  const hotCoinTags = useMemo(
+    () => aggregateHotCoinTags([...feedPosts, ...cachedPosts], 8),
+    [feedPosts, cachedPosts],
+  );
 
   const renderCoinTagsRow = (post: SquarePost) => {
-    if (post.coin_tags.length === 0) return null;
+    const uniqueTags = dedupePostCoinTags(post.coin_tags);
+    if (uniqueTags.length === 0) return null;
     return (
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 10 }} className="num">
-        {post.coin_tags.map((tag) => {
+        {uniqueTags.map((tag) => {
           const pct = tag.price_change_pct;
           const up = pct === null || pct >= 0;
           return (
             <button
-              key={tag.futures_symbol}
+              key={tag.code}
               type="button"
               className="micro-badge"
               title={`点击跳转 ${tag.futures_symbol} 合约 K 线`}
@@ -611,6 +721,7 @@ export const SquareView = memo(function SquareView({
           aria-label={`监控博主 (${watchedCreators.length})`}
           onClick={() => {
             setDetailPost(null);
+            setMobileFiltersOpen(false);
             setLeftTab('watched');
           }}
         >
@@ -621,6 +732,7 @@ export const SquareView = memo(function SquareView({
           className={`sq-mobile-tab ${leftTab === 'news' ? 'active' : ''}`}
           onClick={() => {
             setDetailPost(null);
+            setMobileFiltersOpen(false);
             setLeftTab('news');
           }}
         >
@@ -631,6 +743,7 @@ export const SquareView = memo(function SquareView({
           className={`sq-mobile-tab ${leftTab === 'bookmarks' ? 'active' : ''}`}
           onClick={() => {
             setDetailPost(null);
+            setMobileFiltersOpen(false);
             setLeftTab('bookmarks');
           }}
         >
@@ -666,23 +779,25 @@ export const SquareView = memo(function SquareView({
         </div>
       </div>
 
-      <div className={`sq-mobile-filters ${mobileFiltersOpen ? 'open' : ''}`}>
-        {COIN_FILTER_CHIPS.map((coin) => (
-          <button
-            key={`mob-${coin}`}
-            type="button"
-            className={`bn-pill-tab ${selectedCoin === coin ? 'active' : ''}`}
-            onClick={() => {
-              setDetailPost(null);
-              setSelectedCoin(coin);
-              setMobileFiltersOpen(false);
-              if (leftTab !== 'discover') setLeftTab('discover');
-            }}
-          >
-            {coin}
-          </button>
-        ))}
-      </div>
+      {leftTab === 'discover' && (
+        <div className={`sq-mobile-filters ${mobileFiltersOpen ? 'open' : ''}`}>
+          {COIN_FILTER_CHIPS.map((coin) => (
+            <button
+              key={`mob-${coin}`}
+              type="button"
+              className={`bn-pill-tab ${selectedCoin === coin ? 'active' : ''}`}
+              onClick={() => {
+                setDetailPost(null);
+                setSelectedCoin(coin);
+                setMobileFiltersOpen(false);
+                if (leftTab !== 'discover') setLeftTab('discover');
+              }}
+            >
+              {coin}
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className="sq-grid">
         {/* Left Navigation Column (Strictly Read-Only: NO Compose Post Input/Button) */}
@@ -1346,7 +1461,7 @@ export const SquareView = memo(function SquareView({
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 10 }} className="num">
                 {hotCoinTags.map((item) => (
                   <button
-                    key={item.futures_symbol}
+                    key={item.code}
                     type="button"
                     className="micro-badge"
                     style={{ height: 24, padding: '0 8px', cursor: 'pointer', border: '1px solid var(--color-Line)' }}

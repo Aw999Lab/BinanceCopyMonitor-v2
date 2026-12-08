@@ -238,21 +238,129 @@ pub fn validate_post_id(raw: &str) -> Result<String, BinanceNetError> {
     Ok(trimmed.to_string())
 }
 
+const QUOTE_SUFFIXES: [&str; 5] = ["USDT", "USDC", "BUSD", "FDUSD", "TUSD"];
+
+fn strip_quote_suffix_str(up: &str) -> &str {
+    for quote in QUOTE_SUFFIXES {
+        if let Some(base) = up.strip_suffix(quote) {
+            if !base.is_empty() {
+                return base;
+            }
+        }
+    }
+    up
+}
+
 pub fn normalize_coin_filter(raw: Option<&str>) -> Option<String> {
-    let cleaned = raw?.trim().trim_start_matches('$').to_ascii_uppercase();
+    let cleaned = raw?
+        .trim()
+        .trim_start_matches(['$', '#'])
+        .replace('/', "")
+        .to_ascii_uppercase();
     if cleaned.is_empty()
         || cleaned.len() > 16
         || !cleaned.chars().all(|c| c.is_ascii_alphanumeric())
     {
         return None;
     }
-    Some(
-        cleaned
-            .strip_suffix("USDT")
-            .filter(|base| !base.is_empty())
-            .unwrap_or(&cleaned)
-            .to_string(),
-    )
+    Some(strip_quote_suffix_str(&cleaned).to_string())
+}
+
+fn normalize_coin_code_key(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches(['$', '#'])
+        .replace('/', "")
+        .to_ascii_uppercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(strip_quote_suffix_str(&cleaned).to_string())
+}
+
+fn strip_symbol_quote_suffix(raw: &str) -> String {
+    let up = raw
+        .trim()
+        .trim_start_matches(['$', '#'])
+        .replace('/', "")
+        .to_ascii_uppercase();
+    strip_quote_suffix_str(&up).to_string()
+}
+
+fn symbol_matches_coin(symbol: &str, target: &str) -> bool {
+    let base = strip_symbol_quote_suffix(symbol);
+    !base.is_empty()
+        && (base == target
+            || base.strip_prefix("1000") == Some(target)
+            || target.strip_prefix("1000") == Some(base.as_str()))
+}
+
+fn text_contains_coin_token(text: &str, target: &str) -> bool {
+    let bytes = text.as_bytes();
+    let tbytes = target.as_bytes();
+    if tbytes.is_empty() || bytes.len() < tbytes.len() {
+        return false;
+    }
+    for i in 0..=bytes.len() - tbytes.len() {
+        if !bytes[i..i + tbytes.len()].eq_ignore_ascii_case(tbytes) {
+            continue;
+        }
+        let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if !left_ok {
+            continue;
+        }
+        let j = i + tbytes.len();
+        if j == bytes.len() || !bytes[j].is_ascii_alphanumeric() {
+            return true;
+        }
+        for quote in QUOTE_SUFFIXES {
+            let qb = quote.as_bytes();
+            let end = j + qb.len();
+            if bytes.len() >= end
+                && bytes[j..end].eq_ignore_ascii_case(qb)
+                && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if a Square post explicitly references `coin` via coin tags, shared futures position,
+/// hashtags, or ticker tokens in title/body.
+pub fn post_matches_coin(post: &SquarePost, coin: &str) -> bool {
+    let trimmed = coin.trim();
+    if trimmed.is_empty() || trimmed == "全部" {
+        return true;
+    }
+    let Some(target) = normalize_coin_filter(Some(trimmed)) else {
+        return false;
+    };
+    if post.coin_tags.iter().any(|t| {
+        normalize_coin_filter(Some(&t.code)).as_deref() == Some(target.as_str())
+            || symbol_matches_coin(&t.futures_symbol, &target)
+    }) {
+        return true;
+    }
+    if post
+        .futures_share
+        .as_ref()
+        .is_some_and(|fs| symbol_matches_coin(&fs.symbol, &target))
+    {
+        return true;
+    }
+    if post
+        .hashtags
+        .iter()
+        .any(|h| text_contains_coin_token(h, &target))
+    {
+        return true;
+    }
+    post.title
+        .as_deref()
+        .is_some_and(|t| text_contains_coin_token(t, &target))
+        || text_contains_coin_token(&post.body, &target)
 }
 
 pub fn to_futures_symbol(code_or_symbol: &str) -> String {
@@ -322,11 +430,7 @@ pub fn extract_coin_tags_from_text(text: &str) -> Vec<SquareCoinTag> {
                     && !raw_code.chars().all(|c| c.is_ascii_digit())
                 {
                     let up = raw_code.to_ascii_uppercase();
-                    let code = up
-                        .strip_suffix("USDT")
-                        .filter(|b| !b.is_empty())
-                        .unwrap_or(&up)
-                        .to_string();
+                    let code = strip_quote_suffix_str(&up).to_string();
                     let is_quote_only = matches!(
                         code.as_str(),
                         "USDT" | "USDC" | "FDUSD" | "BUSD" | "TUSD" | "USD"
@@ -352,15 +456,26 @@ pub fn extract_coin_tags_from_text(text: &str) -> Vec<SquareCoinTag> {
     out
 }
 
-fn parse_coin_tags(item: &Value, fallback_text: &str) -> Vec<SquareCoinTag> {
-    let mut seen = HashSet::new();
-    let mut tags = Vec::new();
+fn coin_tag_priority(tag: &SquareCoinTag) -> u8 {
+    let market_bonus = u8::from(tag.price.is_some() || tag.price_change_pct.is_some()) * 4;
+    let usdt_bonus = u8::from(tag.futures_symbol.ends_with("USDT")) * 2;
+    let multiplier_bonus = u8::from(
+        tag.futures_symbol != format!("{}USDT", tag.code) && tag.futures_symbol.ends_with("USDT"),
+    );
+    market_bonus + usdt_bonus + multiplier_bonus
+}
 
-    let push_pair = |pair: &Value, seen: &mut HashSet<String>, tags: &mut Vec<SquareCoinTag>| {
-        let code = non_empty_str(pair.get("displayCode"))
-            .or_else(|| non_empty_str(pair.get("code")))
-            .map(|c| c.to_ascii_uppercase());
-        let Some(code) = code else {
+fn parse_coin_tags(item: &Value, fallback_text: &str) -> Vec<SquareCoinTag> {
+    let mut seen_symbols = HashSet::new();
+    let mut seen_codes: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut tags: Vec<SquareCoinTag> = Vec::new();
+
+    let push_pair = |pair: &Value,
+                     seen_symbols: &mut HashSet<String>,
+                     seen_codes: &mut std::collections::HashMap<String, usize>,
+                     tags: &mut Vec<SquareCoinTag>| {
+        let raw_code = non_empty_str(pair.get("displayCode")).or_else(|| non_empty_str(pair.get("code")));
+        let Some(code) = raw_code.and_then(|c| normalize_coin_code_key(&c)) else {
             return;
         };
         let futures_symbol = non_empty_str(pair.get("futuresSymbol"))
@@ -368,32 +483,50 @@ fn parse_coin_tags(item: &Value, fallback_text: &str) -> Vec<SquareCoinTag> {
             .map(|s| to_futures_symbol(&s))
             .unwrap_or_else(|| to_futures_symbol(&code));
 
-        if seen.insert(futures_symbol.clone()) {
-            tags.push(SquareCoinTag {
-                code,
-                futures_symbol,
-                price: non_empty_str(pair.get("price")),
-                price_change_pct: num_f64_opt(pair.get("priceChange")),
-                logo_url: non_empty_str(pair.get("logoUrl")),
-            });
+        let candidate = SquareCoinTag {
+            code: code.clone(),
+            futures_symbol: futures_symbol.clone(),
+            price: non_empty_str(pair.get("price")),
+            price_change_pct: num_f64_opt(pair.get("priceChange")),
+            logo_url: non_empty_str(pair.get("logoUrl")),
+        };
+
+        if let Some(&idx) = seen_codes.get(&code) {
+            if coin_tag_priority(&candidate) > coin_tag_priority(&tags[idx])
+                && (futures_symbol == tags[idx].futures_symbol
+                    || !seen_symbols.contains(&futures_symbol))
+            {
+                seen_symbols.remove(&tags[idx].futures_symbol);
+                seen_symbols.insert(futures_symbol);
+                tags[idx] = candidate;
+            }
+            return;
+        }
+
+        if seen_symbols.insert(futures_symbol) {
+            seen_codes.insert(code, tags.len());
+            tags.push(candidate);
         }
     };
 
     if let Some(arr) = item.get("tradingPairsV2").and_then(|v| v.as_array()) {
         for pair in arr {
-            push_pair(pair, &mut seen, &mut tags);
+            push_pair(pair, &mut seen_symbols, &mut seen_codes, &mut tags);
         }
     }
     if tags.is_empty() {
         if let Some(arr) = item.get("tradingPairs").and_then(|v| v.as_array()) {
             for pair in arr {
-                push_pair(pair, &mut seen, &mut tags);
+                push_pair(pair, &mut seen_symbols, &mut seen_codes, &mut tags);
             }
         }
     }
 
     for text_tag in extract_coin_tags_from_text(fallback_text) {
-        if seen.insert(text_tag.futures_symbol.clone()) {
+        if !seen_codes.contains_key(&text_tag.code)
+            && seen_symbols.insert(text_tag.futures_symbol.clone())
+        {
+            seen_codes.insert(text_tag.code.clone(), tags.len());
             tags.push(text_tag);
         }
     }
@@ -675,18 +808,29 @@ impl SquareClient {
         let page_size = query.page_size.clamp(5, 40);
         match query.tab {
             SquareFeedTab::Discover => {
+                let coin_filter = normalize_coin_filter(query.coin.as_deref());
+                // Binance's /community/list ignores `coin` server-side; request a full page window
+                // when filtering by coin so local strict filtering keeps as many matching posts as possible.
+                let request_size = if coin_filter.is_some() { 40 } else { page_size };
                 let mut body = json!({
                     "pageIndex": page_index,
-                    "pageSize": page_size,
+                    "pageSize": request_size,
                 });
-                if let Some(coin) = normalize_coin_filter(query.coin.as_deref()) {
-                    body["coin"] = Value::String(coin);
+                if let Some(ref coin) = coin_filter {
+                    body["coin"] = Value::String(coin.clone());
                 }
                 let json = self
                     .pool
                     .post_json("/bapi/composite/v2/friendly/pgc/feed/community/list", &body)
                     .await?;
-                parse_community_feed_response(&json, page_size)
+                let mut page = parse_community_feed_response(&json, request_size)?;
+                if let Some(ref coin) = coin_filter {
+                    page.posts.retain(|p| post_matches_coin(p, coin));
+                    if page.posts.is_empty() {
+                        page.has_more = false;
+                    }
+                }
+                Ok(page)
             }
             SquareFeedTab::News => {
                 let path = format!(
@@ -922,6 +1066,14 @@ mod tests {
                         "contentType": 2,
                         "title": "长文复盘",
                         "subTitle": "完整长文正文内容",
+                        "tradingPairsV2": [
+                            {
+                                "displayCode": "BTC",
+                                "code": "BTC",
+                                "symbol": "BTCUSDT",
+                                "futuresSymbol": "BTCUSDT"
+                            }
+                        ],
                         "authorName": "鎏渊",
                         "squareAuthorId": "UID_LY",
                         "username": "liuyuan",
@@ -1127,5 +1279,112 @@ mod tests {
                 .expect("live Square 0-comment post must succeed without missing data.data error");
             assert!(cmts.comments.is_empty());
         }
+    }
+
+    #[test]
+    fn test_parse_coin_tags_deduplicates_by_code_across_trading_pairs_and_cashtags() {
+        let sample = json!({
+            "code": "000000",
+            "data": {
+                "contents": [
+                    {
+                        "id": "p-lunc-1",
+                        "content": "$LUNC 放量异动，同时关注 $lunc 合约情绪",
+                        "authorName": "观测员",
+                        "tradingPairsV2": [
+                            {
+                                "displayCode": "LUNC",
+                                "code": "LUNC",
+                                "symbol": "LUNCUSDT",
+                                "futuresSymbol": "1000LUNCUSDT",
+                                "price": "0.00012",
+                                "priceChange": "4.5"
+                            },
+                            {
+                                "displayCode": "LUNC",
+                                "code": "LUNC",
+                                "symbol": "LUNCUSDC",
+                                "futuresSymbol": "LUNCUSDC"
+                            }
+                        ]
+                    }
+                ]
+            },
+            "success": true
+        });
+        let page = parse_community_feed_response(&sample, 20).expect("parse");
+        assert_eq!(page.posts.len(), 1);
+        assert_eq!(
+            page.posts[0].coin_tags.len(),
+            1,
+            "same coin code must be deduplicated across tradingPairsV2 variants and $cashtags"
+        );
+        assert_eq!(page.posts[0].coin_tags[0].code, "LUNC");
+        assert_eq!(page.posts[0].coin_tags[0].futures_symbol, "1000LUNCUSDT");
+
+        // Parity checks: USDC, BTC/USDT, #$BTC, malformed input, and 1000-multiplier priority
+        assert_eq!(normalize_coin_filter(Some("LUNCUSDC")), Some("LUNC".into()));
+        assert_eq!(normalize_coin_filter(Some("BTC/USDT")), Some("BTC".into()));
+        assert_eq!(normalize_coin_filter(Some("#$btc")), Some("BTC".into()));
+        assert!(post_matches_coin(&page.posts[0], "LUNCUSDC"));
+        assert!(post_matches_coin(&page.posts[0], "#$lunc"));
+        assert!(!post_matches_coin(&page.posts[0], "BTC/USDT"));
+        assert!(!post_matches_coin(&page.posts[0], "invalid!!"));
+    }
+
+    #[tokio::test]
+    async fn test_square_client_filters_discover_feed_strictly_by_coin() {
+        // Simulates Binance /community/list ignoring the `coin` parameter and returning mixed altcoins.
+        let body = json!({
+            "code": "000000",
+            "data": {
+                "contents": [
+                    {
+                        "id": "p-zeta",
+                        "content": "#ZETA/USDT breakout setup",
+                        "authorName": "AlphaA",
+                        "tradingPairsV2": [{ "displayCode": "ZETA", "symbol": "ZETAUSDT", "futuresSymbol": "ZETAUSDT" }]
+                    },
+                    {
+                        "id": "p-ant",
+                        "content": "1 ant",
+                        "authorName": "AlphaB",
+                        "tradingPairsV2": [{ "displayCode": "ANT", "symbol": "ANTUSDT", "futuresSymbol": "ANTUSDT" }]
+                    },
+                    {
+                        "id": "p-evaa",
+                        "content": "Bought 100 of EVAA.",
+                        "authorName": "AlphaC",
+                        "tradingPairsV2": [{ "displayCode": "EVAA", "symbol": "EVAAUSDT", "futuresSymbol": "EVAAUSDT" }]
+                    },
+                    {
+                        "id": "p-btc",
+                        "content": "$BTC 关键位突破",
+                        "authorName": "AlphaBTC",
+                        "tradingPairsV2": [{ "displayCode": "BTC", "symbol": "BTCUSDT", "futuresSymbol": "BTCUSDT" }]
+                    }
+                ]
+            },
+            "success": true
+        })
+        .to_string();
+        let stub = spawn_square_stub("200 OK", body).await;
+        let pool = Arc::new(
+            EndpointPool::new(vec![stub], ProxyMode::DirectFirstAuto, Duration::from_secs(2))
+                .expect("pool"),
+        );
+        let client = SquareClient::new(pool);
+
+        let page = client
+            .fetch_feed(&SquareFeedQuery {
+                tab: SquareFeedTab::Discover,
+                page_index: 1,
+                page_size: 12,
+                coin: Some("BTC".into()),
+            })
+            .await
+            .expect("filtered feed");
+        let ids: Vec<&str> = page.posts.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["p-btc"]);
     }
 }
