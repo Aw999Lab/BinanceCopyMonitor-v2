@@ -4652,6 +4652,101 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
   }, 15000);
 
+  it('syncs active Futures symbol to 数据与异动 when clicking 交易数据 or 全部异动 (#197)', async () => {
+    const user = userEvent.setup();
+    const baseBridge = createMockBridge();
+    const btcOv = await baseBridge.getDerivativesOverview('BTCUSDT', '5m');
+    const getDerivativesOverview = vi.fn().mockImplementation(async (sym: string, per: string) => {
+      const symNorm = sym.toUpperCase();
+      if (symNorm === 'ETHUSDT') {
+        return {
+          ...btcOv,
+          symbol: 'ETHUSDT',
+          period: per,
+          mark_price: 3420.5,
+          index_price: 3419.8,
+          current_oi_usdt: 1_850_000_000,
+        };
+      }
+      if (symNorm === 'SOLUSDT') {
+        return {
+          ...btcOv,
+          symbol: 'SOLUSDT',
+          period: per,
+          mark_price: 185.2,
+          index_price: 185.1,
+          current_oi_usdt: 640_000_000,
+        };
+      }
+      if (symNorm === 'XRPUSDT') {
+        return {
+          ...btcOv,
+          symbol: 'XRPUSDT',
+          period: per,
+          mark_price: 2.35,
+          index_price: 2.34,
+          current_oi_usdt: 410_000_000,
+        };
+      }
+      return { ...btcOv, symbol: symNorm, period: per };
+    });
+
+    const bridge = createMockBridge({ getDerivativesOverview });
+    render(<App bridge={bridge} />);
+
+    // 1) Visit 数据与异动 first while BTCUSDT is active
+    await user.click(await screen.findByRole('button', { name: '数据与异动' }));
+    expect(await screen.findByText('BTCUSDT 合约持仓量 (OI)')).toBeInTheDocument();
+    const radarInitial = document.querySelector('.ar-container') as HTMLElement;
+    expect(within(radarInitial).getByRole('button', { name: 'BTCUSDT' })).toHaveClass('active');
+
+    // 2) Return to 合约, switch to ETHUSDT, and click 交易数据
+    await user.click(screen.getByRole('button', { name: '合约' }));
+    await user.click(await screen.findByRole('button', { name: /ETHUSDT/ }));
+    await user.click(await screen.findByRole('button', { name: '交易数据' }));
+
+    expect(await screen.findByText('ETHUSDT 合约持仓量 (OI)')).toBeInTheDocument();
+    expect((await screen.findAllByText('$1.85B')).length).toBeGreaterThanOrEqual(1);
+    const radarAfterEth = document.querySelector('.ar-container') as HTMLElement;
+    expect(within(radarAfterEth).getByRole('button', { name: 'ETHUSDT' })).toHaveClass('active');
+    expect(within(radarAfterEth).getByRole('button', { name: 'BTCUSDT' })).not.toHaveClass('active');
+    expect(bridge.getDerivativesOverview).toHaveBeenCalledWith('ETHUSDT', '5m');
+
+    // Rule symbol form input also syncs to ETHUSDT
+    await user.click(screen.getByRole('button', { name: /电话预警与异动阈值/ }));
+    expect(screen.getByPlaceholderText('BTCUSDT')).toHaveValue('ETHUSDT');
+    await user.click(screen.getByRole('button', { name: '衍生品与短线精灵同屏' }));
+
+    // 3) Return to 合约, switch to SOLUSDT, and click sibling 全部异动
+    await user.click(screen.getByRole('button', { name: '合约' }));
+    await user.click(await screen.findByRole('button', { name: /SOLUSDT/ }));
+    await user.click(await screen.findByRole('button', { name: '全部异动' }));
+
+    expect(await screen.findByText('SOLUSDT 合约持仓量 (OI)')).toBeInTheDocument();
+    expect((await screen.findAllByText('$640.00M')).length).toBeGreaterThanOrEqual(1);
+    const radarAfterSol = document.querySelector('.ar-container') as HTMLElement;
+    expect(within(radarAfterSol).getByRole('button', { name: 'SOLUSDT' })).toHaveClass('active');
+    expect(bridge.getDerivativesOverview).toHaveBeenCalledWith('SOLUSDT', '5m');
+
+    // 4) Switching symbol inside 数据与异动 (DOGEUSDT) persists across top-nav visit to 跟单交易 -> 数据与异动
+    await user.click(within(radarAfterSol).getByRole('button', { name: 'DOGEUSDT' }));
+    expect(await screen.findByText('DOGEUSDT 合约持仓量 (OI)')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '跟单交易' }));
+    expect(await screen.findByText('合约跟单交易')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '数据与异动' }));
+    expect(await screen.findByText('DOGEUSDT 合约持仓量 (OI)')).toBeInTheDocument();
+
+    // 5) Non-quick symbol (XRPUSDT) on 合约 also syncs when clicking 交易数据
+    await user.click(screen.getByRole('button', { name: '合约' }));
+    await user.click(await screen.findByRole('button', { name: /XRPUSDT/ }));
+    await user.click(await screen.findByRole('button', { name: '交易数据' }));
+    expect(await screen.findByText('XRPUSDT 合约持仓量 (OI)')).toBeInTheDocument();
+    expect((await screen.findAllByText('$410.00M')).length).toBeGreaterThanOrEqual(1);
+    const radarAfterXrp = document.querySelector('.ar-container') as HTMLElement;
+    expect(within(radarAfterXrp).getByRole('button', { name: 'BTCUSDT' })).not.toHaveClass('active');
+    expect(bridge.getDerivativesOverview).toHaveBeenCalledWith('XRPUSDT', '5m');
+  }, 15000);
+
   it('switches directly between Futures ? jargon HelpTips without closing the previous popover first (#195)', async () => {
     const user = userEvent.setup();
     const bridge = createMockBridge();

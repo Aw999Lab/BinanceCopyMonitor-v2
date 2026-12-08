@@ -27,6 +27,8 @@ import {
 
 interface AnomalyRadarProps {
   bridge: BcmBridge;
+  activeSymbol?: string;
+  onChangeSymbol?: (symbol: string) => void;
   elfItems: ElfAnomalyItem[];
   liveLiqs: LiquidationOrderTick[];
   rules: PriceAlertRule[];
@@ -183,6 +185,8 @@ function OiMiniAreaChart({ points }: { points: OiSeriesPoint[] }) {
 
 export const AnomalyRadarView = memo(function AnomalyRadarView({
   bridge,
+  activeSymbol,
+  onChangeSymbol,
   elfItems,
   liveLiqs,
   rules,
@@ -194,7 +198,11 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   onOverviewLoaded,
   initialBtcOverview,
 }: AnomalyRadarProps) {
-  const [symbol, setSymbol] = useState('BTCUSDT');
+  const propSymbolNorm = useMemo(
+    () => (activeSymbol ? (parseFuturesSymbolInput(activeSymbol) ?? 'BTCUSDT') : undefined),
+    [activeSymbol],
+  );
+  const [symbol, setSymbol] = useState<string>(() => propSymbolNorm ?? 'BTCUSDT');
   const [customSymbol, setCustomSymbol] = useState('');
   const [period, setPeriod] = useState<string>('5m');
   const [subTab, setSubTab] = useState<'dashboard' | 'rules'>('dashboard');
@@ -205,7 +213,9 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     period: string;
     data: DerivativesOverview;
   } | null>(() =>
-    initialBtcOverview && initialBtcOverview.period === '5m'
+    (propSymbolNorm ?? 'BTCUSDT') === 'BTCUSDT' &&
+    initialBtcOverview &&
+    initialBtcOverview.period === '5m'
       ? { symbol: 'BTCUSDT', period: '5m', data: initialBtcOverview }
       : null,
   );
@@ -226,7 +236,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
         : null;
 
   // Price rule creator form
-  const [ruleSym, setRuleSym] = useState('BTCUSDT');
+  const [ruleSym, setRuleSym] = useState<string>(() => propSymbolNorm ?? 'BTCUSDT');
   const [ruleCond, setRuleCond] = useState<PriceCondition>('CrossAbove');
   const [rulePrice, setRulePrice] = useState('');
   const [ruleNote, setRuleNote] = useState('');
@@ -239,6 +249,13 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const [cfgText, setCfgText] = useState<Record<AnomalyNumericFieldKey, string>>(() =>
     configToTextDraft(ruleConfig),
   );
+
+  useEffect(() => {
+    if (!propSymbolNorm) return;
+    setSymbolInputError(null);
+    setSymbol(propSymbolNorm);
+    setRuleSym(propSymbolNorm);
+  }, [propSymbolNorm]);
 
   useEffect(() => {
     setCfgDraft(ruleConfig);
@@ -346,6 +363,14 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     [overview],
   );
 
+  const selectSymbol = (nextSym: string) => {
+    const symNorm = nextSym.trim().toUpperCase();
+    setSymbolInputError(null);
+    setSymbol(symNorm);
+    setRuleSym(symNorm);
+    onChangeSymbol?.(symNorm);
+  };
+
   const handleApplyCustomSymbol = () => {
     const trimmed = customSymbol.trim();
     if (!trimmed) return;
@@ -354,9 +379,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       setSymbolInputError(FUTURES_SYMBOL_FORMAT_ERROR);
       return;
     }
-    setSymbolInputError(null);
-    setSymbol(valid);
-    setRuleSym(valid);
+    selectSymbol(valid);
     setCustomSymbol('');
   };
 
@@ -448,11 +471,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               key={sym}
               type="button"
               className={`bn-pill-tab num ${symbol === sym ? 'active' : ''}`}
-              onClick={() => {
-                setSymbolInputError(null);
-                setSymbol(sym);
-                setRuleSym(sym);
-              }}
+              onClick={() => selectSymbol(sym)}
             >
               {sym}
             </button>
@@ -870,11 +889,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                         <tr
                           key={item.symbol}
                           style={{ cursor: 'pointer' }}
-                          onClick={() => {
-                            setSymbolInputError(null);
-                            setSymbol(item.symbol.toUpperCase());
-                            setRuleSym(item.symbol.toUpperCase());
-                          }}
+                          onClick={() => selectSymbol(item.symbol)}
                         >
                           <td><b>{item.symbol}</b></td>
                           <td>
@@ -919,11 +934,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                         <tr
                           key={item.symbol}
                           style={{ cursor: 'pointer' }}
-                          onClick={() => {
-                            setSymbolInputError(null);
-                            setSymbol(item.symbol.toUpperCase());
-                            setRuleSym(item.symbol.toUpperCase());
-                          }}
+                          onClick={() => selectSymbol(item.symbol)}
                         >
                           <td><b>{item.symbol}</b></td>
                           <td>
