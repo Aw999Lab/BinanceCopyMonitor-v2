@@ -71,7 +71,7 @@ fn validate_custom_proxy_url(raw: &str) -> Result<String, BinanceNetError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(BinanceNetError::Transport(
-            "custom proxy url must not be empty".into(),
+            "自定义代理地址不能为空，请填写 http://、https:// 或 socks5:// 开头的代理地址".into(),
         ));
     }
     let has_scheme = trimmed.starts_with("http://")
@@ -80,7 +80,7 @@ fn validate_custom_proxy_url(raw: &str) -> Result<String, BinanceNetError> {
         || trimmed.starts_with("socks5h://");
     if !has_scheme {
         return Err(BinanceNetError::Transport(
-            "custom proxy url must start with http://, https://, or socks5://".into(),
+            "自定义代理地址必须以 http://、https:// 或 socks5:// 开头".into(),
         ));
     }
     Ok(trimmed.to_string())
@@ -88,8 +88,23 @@ fn validate_custom_proxy_url(raw: &str) -> Result<String, BinanceNetError> {
 
 fn parse_custom_proxy(raw: &str) -> Result<reqwest::Proxy, BinanceNetError> {
     let valid = validate_custom_proxy_url(raw)?;
-    reqwest::Proxy::all(&valid)
-        .map_err(|e| BinanceNetError::Transport(format!("invalid custom proxy url: {e}")))
+    reqwest::Proxy::all(&valid).map_err(|e| {
+        BinanceNetError::Transport(format!("自定义代理地址格式无效（{e}），请核对端口与协议格式"))
+    })
+}
+
+fn summarize_reqwest_error(e: reqwest::Error) -> String {
+    if e.is_timeout() {
+        "连接超时，请检查本机网络或开启代理".to_string()
+    } else if e.is_connect() {
+        "无法建立网络连接，可能被防火墙拦截或代理未启动".to_string()
+    } else if e.is_decode() || e.is_body() {
+        "响应数据读取中断，请稍后重试".to_string()
+    } else if e.is_request() {
+        "网络请求发送失败，请检查代理配置".to_string()
+    } else {
+        e.without_url().to_string()
+    }
 }
 
 /// Validates proxy configuration without allocating full TLS/HTTP client pools.
@@ -125,7 +140,7 @@ fn build_client(
 
     builder
         .build()
-        .map_err(|e| BinanceNetError::Transport(format!("build http client failed: {e}")))
+        .map_err(|e| BinanceNetError::Transport(format!("初始化网络客户端失败（{e}），请检查代理配置")))
 }
 
 fn sort_health_entries(entries: &mut [EndpointHealth]) {
@@ -148,7 +163,7 @@ impl EndpointPool {
     ) -> Result<Self, BinanceNetError> {
         if endpoints.is_empty() {
             return Err(BinanceNetError::InvalidPayload(
-                "endpoint list must not be empty".into(),
+                "节点域名列表不能为空".into(),
             ));
         }
 
@@ -317,14 +332,14 @@ impl EndpointPool {
         let resp = req
             .send()
             .await
-            .map_err(|e| BinanceNetError::Transport(e.without_url().to_string()))?;
+            .map_err(|e| BinanceNetError::Transport(summarize_reqwest_error(e)))?;
 
         let status = resp.status();
         let code_u16 = status.as_u16();
         if code_u16 == 418 {
             let cooldown_secs = Self::parse_retry_after_secs(resp.headers());
             return Err(BinanceNetError::IpBanned(format!(
-                "HTTP 418 (cooldown {cooldown_secs}s)"
+                "HTTP 418（冷却 {cooldown_secs} 秒）"
             )));
         }
         if code_u16 == 429 {
@@ -340,43 +355,43 @@ impl EndpointPool {
                     let msg = err_json
                         .get("msg")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("API error");
+                        .unwrap_or("接口返回异常");
                     if matches!(api_code, -2014 | -2015 | -1022 | -1021 | -1002)
                         || code_u16 == 401
                     {
                         return Err(BinanceNetError::AuthOrPermission(format!(
-                            "code {api_code}: {msg}"
+                            "错误码 {api_code}: {msg}"
                         )));
                     }
                     return Err(BinanceNetError::InvalidPayload(format!(
-                        "HTTP {code_u16} (code {api_code}): {msg}"
+                        "HTTP {code_u16}（错误码 {api_code}）：{msg}"
                     )));
                 }
             }
             if code_u16 == 401 {
-                return Err(BinanceNetError::AuthOrPermission("HTTP 401 Unauthorized".into()));
+                return Err(BinanceNetError::AuthOrPermission("HTTP 401 未授权".into()));
             }
             if code_u16 == 403 {
                 return Err(BinanceNetError::RegionBlocked(code_u16));
             }
-            return Err(BinanceNetError::Transport(format!("HTTP {code_u16}")));
+            return Err(BinanceNetError::Transport(format!("HTTP {code_u16} 响应异常")));
         }
         if !status.is_success() {
-            return Err(BinanceNetError::Transport(format!("HTTP {code_u16}")));
+            return Err(BinanceNetError::Transport(format!("HTTP {code_u16} 响应异常")));
         }
 
         let text = resp
             .text()
             .await
-            .map_err(|e| BinanceNetError::Transport(e.without_url().to_string()))?;
+            .map_err(|e| BinanceNetError::Transport(summarize_reqwest_error(e)))?;
         let json: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| BinanceNetError::InvalidPayload(format!("invalid JSON: {e}")))?;
+            .map_err(|e| BinanceNetError::InvalidPayload(format!("响应格式不是合法 JSON：{e}")))?;
 
         if let Some(code) = json.get("code").and_then(|v| v.as_str()) {
             let msg = json
                 .get("message")
                 .and_then(|v| v.as_str())
-                .unwrap_or("system busy");
+                .unwrap_or("系统繁忙");
             if code == "11012005" {
                 return Err(BinanceNetError::BusinessBusy(format!("11012005: {msg}")));
             }
@@ -401,9 +416,14 @@ impl EndpointPool {
     async fn set_cooldown_from_error(&self, base_url: &str, via_proxy: bool, err: &BinanceNetError) {
         if let BinanceNetError::IpBanned(msg) = err {
             let secs = msg
-                .split("cooldown ")
+                .split("冷却 ")
                 .nth(1)
-                .and_then(|s| s.strip_suffix('s').or_else(|| s.split('s').next()))
+                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+                .or_else(|| {
+                    msg.split("cooldown ")
+                        .nth(1)
+                        .and_then(|s| s.strip_suffix('s').or_else(|| s.split('s').next()))
+                })
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(DEFAULT_IP_BAN_COOLDOWN_SECS);
             let mut guard = self.cooldowns.write().await;
@@ -613,7 +633,7 @@ impl EndpointPool {
                     .max(1);
                 any_non_transport = true;
                 errors.push(format!(
-                    "{base_url} -> ip banned: HTTP 418 (cooldown {rem_secs}s remaining)"
+                    "{base_url} -> 当前出口 IP 冷却中（HTTP 418，剩余 {rem_secs} 秒）"
                 ));
                 continue;
             }
@@ -625,7 +645,7 @@ impl EndpointPool {
                         // window to flush its status before cancelling a stalled direct request.
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     } => {
-                        errors.push(format!("{base_url} -> aborted direct pass after proxy became preferred"));
+                        errors.push(format!("{base_url} -> 直连通道响应过慢，已切换至代理通道"));
                         break;
                     }
                     res = Self::fetch_checked_with_headers(
@@ -711,7 +731,7 @@ impl EndpointPool {
                         biased;
                         _ = self.wait_for_proxy_preferred() => {
                             return Err(ClientPassFailure::Endpoints {
-                                errors: vec!["aborted direct pass after proxy became preferred".into()],
+                                errors: vec!["直连通道响应过慢，已切换至代理通道".into()],
                                 any_non_transport: false,
                                 any_throttle: false,
                             });

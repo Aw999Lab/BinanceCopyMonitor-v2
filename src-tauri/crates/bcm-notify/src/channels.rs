@@ -2,10 +2,24 @@ use crate::{ChannelKind, ChannelSecrets, NotifyEndpointOverrides, NotifyError};
 use bcm_core::{AlertEvent, AlertSeverity};
 use serde_json::json;
 
+fn field_label_zh(name: &str) -> &str {
+    match name {
+        "feishu_webhook_url" => "飞书 Webhook 地址",
+        "pushplus_token" => "PushPlus Token",
+        "wxpusher_app_token" => "WxPusher AppToken",
+        "wxpusher_uid" => "WxPusher UID",
+        "miaotixing_id" => "喵提醒 ID",
+        other => other,
+    }
+}
+
 fn require_non_blank<'a>(val: Option<&'a String>, name: &str) -> Result<&'a str, NotifyError> {
     let trimmed = val.map(|s| s.trim()).unwrap_or("");
     if trimmed.is_empty() {
-        return Err(NotifyError::InvalidConfig(format!("{name} must not be empty")));
+        let label = field_label_zh(name);
+        return Err(NotifyError::InvalidConfig(format!(
+            "{label} 不能为空，请先填写并保存配置"
+        )));
     }
     Ok(trimmed)
 }
@@ -15,7 +29,17 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 fn map_reqwest_err(e: reqwest::Error) -> NotifyError {
-    NotifyError::HttpFailed(e.without_url().to_string())
+    // Strip the target URL so webhook secrets are never exposed in user-visible errors.
+    let detail = if e.is_timeout() {
+        "请求超时，请检查本机网络或代理连通性".to_string()
+    } else if e.is_connect() {
+        "无法连接到通知服务器，请检查网络或代理设置".to_string()
+    } else if e.is_decode() || e.is_body() {
+        "通知服务响应读取异常，请稍后重试".to_string()
+    } else {
+        format!("网络请求失败（{}），请检查网络或代理设置", e.without_url())
+    };
+    NotifyError::HttpFailed(detail)
 }
 
 /// Validates a Feishu webhook URL, requiring `https://` for non-loopback hosts.
@@ -23,16 +47,19 @@ pub fn validate_feishu_webhook_url(raw: &str) -> Result<String, NotifyError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(NotifyError::InvalidConfig(
-            "feishu_webhook_url must not be empty".into(),
+            "飞书 Webhook 地址不能为空，请先填写并保存配置".into(),
         ));
     }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|e| NotifyError::InvalidConfig(format!("feishu_webhook_url 格式无效: {e}")))?;
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
+        NotifyError::InvalidConfig(format!(
+            "飞书 Webhook 地址格式无效（{e}），请核对完整 https:// 地址"
+        ))
+    })?;
     bcm_core::validate_https_or_loopback_parts(
         parsed.scheme(),
         parsed.host_str(),
         !parsed.username().is_empty() || parsed.password().is_some(),
-        "feishu_webhook_url",
+        "飞书 Webhook 地址",
     )
     .map_err(NotifyError::InvalidConfig)?;
     Ok(trimmed.to_string())
@@ -196,27 +223,27 @@ async fn verify_provider_response(
 ) -> Result<(), NotifyError> {
     let status = resp.status();
     if !status.is_success() {
-        return Err(NotifyError::HttpFailed(format!("HTTP {}", status.as_u16())));
+        return Err(NotifyError::HttpFailed(format!(
+            "通知服务返回异常状态（HTTP {}），请核对通道密钥或网络连通性",
+            status.as_u16()
+        )));
     }
 
-    let text = resp
-        .text()
-        .await
-        .map_err(map_reqwest_err)?;
+    let text = resp.text().await.map_err(map_reqwest_err)?;
     if text.trim().is_empty() {
         return Err(NotifyError::HttpFailed(
-            "empty response body from notification provider".into(),
+            "通知服务返回空响应，请稍后重试或核对密钥是否有效".into(),
         ));
     }
 
     let json: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| NotifyError::HttpFailed(format!("invalid JSON response: {e}")))?;
+        .map_err(|e| NotifyError::HttpFailed(format!("通知服务返回了无法解析的 JSON 响应：{e}")))?;
 
     for field in code_fields {
         if let Some(raw_val) = json.get(*field) {
             let Some(code_num) = extract_code_as_i64(raw_val) else {
                 return Err(NotifyError::HttpFailed(format!(
-                    "non-numeric status field '{field}'"
+                    "通知服务返回的状态字段 '{field}' 格式异常"
                 )));
             };
             if accepted_codes.contains(&code_num) {
@@ -226,12 +253,16 @@ async fn verify_provider_response(
                 .get("msg")
                 .or_else(|| json.get("message"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("provider rejected request");
-            return Err(NotifyError::HttpFailed(format!("code {code_num}: {msg}")));
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("请核对密钥、额度或参数配置");
+            return Err(NotifyError::HttpFailed(format!(
+                "服务商拒绝请求（状态码 {code_num}）：{msg}"
+            )));
         }
     }
 
     Err(NotifyError::HttpFailed(
-        "provider response missing expected status code field".into(),
+        "通知服务响应缺少状态码字段，请核对接口地址或密钥配置".into(),
     ))
 }

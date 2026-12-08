@@ -5,9 +5,17 @@ interface SignalToastProps {
   event: AlertEvent;
   onDismiss?: () => void;
   standalone?: boolean;
+  hint?: string;
+  onOpenSettings?: () => void;
 }
 
-export function SignalToast({ event, onDismiss, standalone = false }: SignalToastProps) {
+export function SignalToast({
+  event,
+  onDismiss,
+  standalone = false,
+  hint,
+  onOpenSettings,
+}: SignalToastProps) {
   const accentColor =
     event.severity === 'CriticalPhone'
       ? 'var(--color-Sell)'
@@ -76,6 +84,40 @@ export function SignalToast({ event, onDismiss, standalone = false }: SignalToas
       <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', lineHeight: '18px' }}>
         {event.summary}
       </div>
+      {hint && !standalone && (
+        <div
+          style={{
+            marginTop: 4,
+            padding: '6px 8px',
+            borderRadius: 4,
+            background: 'rgba(252, 213, 53, 0.1)',
+            border: '1px solid rgba(252, 213, 53, 0.28)',
+            color: 'var(--color-SecondaryText)',
+            fontSize: 11,
+            lineHeight: '16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <span>{hint}</span>
+          {onOpenSettings && (
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              style={{
+                flexShrink: 0,
+                color: 'var(--color-PrimaryYellow)',
+                borderColor: 'var(--color-PrimaryYellow)',
+              }}
+              onClick={onOpenSettings}
+            >
+              去设置开启
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

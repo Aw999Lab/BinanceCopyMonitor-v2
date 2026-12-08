@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react';
+import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import type {
   AppSettings,
@@ -130,7 +131,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       const st = await refreshSecrets();
       setFeedbackMsg(formatSuccess(st));
     } catch (err) {
-      setFeedbackMsg(`${errorPrefix}：${String(err)}`);
+      setFeedbackMsg(`${errorPrefix}：${formatUserErrorZh(err)}`);
     }
   };
 
@@ -142,7 +143,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       await refreshSecrets();
       setFeedbackMsg(successText);
     } catch (err) {
-      setFeedbackMsg(`清除失败：${String(err)}`);
+      setFeedbackMsg(`清除失败：${formatUserErrorZh(err)}`);
     }
   };
 
@@ -205,7 +206,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       if (savedAny) {
         await refreshSecrets().catch(() => {});
       }
-      setFeedbackMsg(`保存 WxPusher 配置失败：${String(err)}`);
+      setFeedbackMsg(`保存 WxPusher 配置失败：${formatUserErrorZh(err)}`);
     }
   };
 
@@ -247,7 +248,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       if (savedAny) {
         await refreshSecrets().catch(() => {});
       }
-      setFeedbackMsg(`保存只读 API 密钥失败：${String(err)}`);
+      setFeedbackMsg(`保存只读 API 密钥失败：${formatUserErrorZh(err)}`);
     }
   };
 
@@ -262,7 +263,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       }
     } catch (err) {
       await refreshSecrets().catch(() => {});
-      setFeedbackMsg(`清除个人 API 密钥失败：${String(err)}`);
+      setFeedbackMsg(`清除个人 API 密钥失败：${formatUserErrorZh(err)}`);
     }
   };
 
@@ -274,7 +275,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         `只读连接成功：账户保证金余额 $${snap.margin_balance_usdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}，当前活跃仓位 ${snap.positions.length} 个`,
       );
     } catch (err) {
-      setFeedbackMsg(`只读 API 连接检查失败：${String(err)}`);
+      setFeedbackMsg(`只读 API 连接检查失败：${formatUserErrorZh(err)}`);
     } finally {
       setTestingPersonalApi(false);
     }
@@ -284,9 +285,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     setFeedbackMsg('正在请求通道测试...');
     try {
       const res = await bridge.testChannel(kind);
-      setFeedbackMsg(res.message);
+      setFeedbackMsg(formatUserErrorZh(res.message));
     } catch (err) {
-      setFeedbackMsg(`通道测试失败：${String(err)}`);
+      setFeedbackMsg(`通道测试失败：${formatUserErrorZh(err)}`);
     }
   };
 
@@ -298,7 +299,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       setEndpoints(report);
       setFeedbackMsg(null);
     } catch (err) {
-      setFeedbackMsg(`节点测速失败：${String(err)}`);
+      setFeedbackMsg(`节点测速失败：${formatUserErrorZh(err)}`);
     } finally {
       setProbing(false);
     }
@@ -314,7 +315,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       return true;
     } catch (err) {
       latestSettingsRef.current = prev;
-      setFeedbackMsg(`保存配置失败：${String(err)}`);
+      setFeedbackMsg(`保存配置失败：${formatUserErrorZh(err)}`);
       return false;
     }
   };
@@ -912,7 +913,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                           ? ep.via_proxy
                             ? '代理连通'
                             : '免梯直连'
-                          : ep.last_error ?? '不可达'}
+                          : ep.last_error
+                            ? formatUserErrorZh(ep.last_error)
+                            : '不可达'}
                       </td>
                       <td>{ep.latency_ms !== null ? `${ep.latency_ms} ms` : '--'}</td>
                     </tr>
@@ -1190,7 +1193,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     lineHeight: 1.5,
                   }}
                 >
-                  <div>{updateError}</div>
+                  <div>{formatUserErrorZh(updateError)}</div>
                   <div style={{ color: 'var(--color-TertiaryText)', marginTop: 4 }}>
                     兜底方案：若网络无法直连 GitHub，可在“免梯网络”配置自定义代理后重试，或直接前往 GitHub Releases 页面下载安装包覆盖安装。
                   </div>

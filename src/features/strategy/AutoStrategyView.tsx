@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import type {
   BacktestReport,
@@ -275,7 +276,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
       }
       setStatusMessage(`已完成 ${sym} (${btInterval}) 最近 240 根币安实盘 K 线的 4 套策略真实回测对比`);
     } catch (err) {
-      setErrorMessage(String(err));
+      setErrorMessage(formatUserErrorZh(err));
     } finally {
       setComparing(false);
     }
@@ -386,7 +387,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
           : '已保存风控与策略配置（托管暂停中）',
       );
     } catch (err) {
-      setErrorMessage(String(err));
+      setErrorMessage(formatUserErrorZh(err));
     }
   };
 
@@ -400,7 +401,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
       syncConfigDrafts(next.config);
       setStatusMessage('已触发紧急一键全平 (Kill Switch)，所有模拟/Testnet 仓位已清仓并停止托管');
     } catch (err) {
-      setErrorMessage(String(err));
+      setErrorMessage(formatUserErrorZh(err));
     }
   };
 
@@ -427,7 +428,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
       setResetCapitalInput(String(next.config.risk.initial_capital_usdt));
       setStatusMessage(`模拟盘资金已重置为 ${formatNum(next.config.risk.initial_capital_usdt)} USDT，熔断锁已解除`);
     } catch (err) {
-      setErrorMessage(String(err));
+      setErrorMessage(formatUserErrorZh(err));
     }
   };
 
@@ -454,7 +455,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
       setSecretStatus(refreshed);
       setStatusMessage('密钥已加密保存至本地密钥库');
     } catch (err) {
-      setErrorMessage(String(err));
+      setErrorMessage(formatUserErrorZh(err));
     }
   };
 
@@ -462,9 +463,9 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
     setErrorMessage(null);
     try {
       const res = await bridge.testTestnetConnection();
-      setTnTestResult(res.message);
+      setTnTestResult(formatUserErrorZh(res.message));
     } catch (err) {
-      setTnTestResult(`测试失败: ${String(err)}`);
+      setTnTestResult(`测试失败：${formatUserErrorZh(err)}`);
     }
   };
 

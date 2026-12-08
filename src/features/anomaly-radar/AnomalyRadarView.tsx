@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   AnomalyKind,
   AnomalyRuleConfig,
@@ -254,7 +255,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     } catch (err) {
       if (mySeq !== reqSeqRef.current) return;
       setOverviewState(null);
-      setLoadError(String(err));
+      setLoadError(formatUserErrorZh(err));
     } finally {
       if (mySeq === reqSeqRef.current) {
         setLoading(false);
@@ -381,7 +382,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           : `已添加 ${cleanSym} 点位预警（满足条件即刻弹窗${rulePhone ? '并拨打语音电话' : ''}）`,
       );
     } catch (err) {
-      setRuleStatusMsg(`保存失败：${String(err)}`);
+      setRuleStatusMsg(`保存失败：${formatUserErrorZh(err)}`);
     }
   };
 
@@ -405,7 +406,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       onRefreshConfig(saved);
       setRuleStatusMsg('短线精灵异动阈值与防骚扰冷却参数已生效并持久化');
     } catch (err) {
-      setRuleStatusMsg(`阈值保存失败：${String(err)}`);
+      setRuleStatusMsg(`阈值保存失败：${formatUserErrorZh(err)}`);
     }
   };
 

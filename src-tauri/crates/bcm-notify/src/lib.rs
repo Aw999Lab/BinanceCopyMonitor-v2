@@ -21,11 +21,11 @@ fn ensure_rustls_provider() {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum NotifyError {
-    #[error("invalid notification config: {0}")]
+    #[error("通知配置无效：{0}")]
     InvalidConfig(String),
-    #[error("phone alert cooldown active ({remaining_secs}s remaining)")]
+    #[error("语音电话防轰炸冷却中（剩余 {remaining_secs} 秒）")]
     CooldownActive { remaining_secs: u64 },
-    #[error("notification http delivery failed: {0}")]
+    #[error("通知通道投递失败：{0}")]
     HttpFailed(String),
 }
 
@@ -37,6 +37,19 @@ pub enum ChannelKind {
     WechatWxPusher,
     VoicePhonePushPlus,
     VoicePhoneMiaotixing,
+}
+
+impl ChannelKind {
+    /// Returns the human-readable Simplified Chinese display name for this channel.
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::FeishuWebhook => "飞书卡片",
+            Self::WechatPushPlus => "PushPlus 微信",
+            Self::WechatWxPusher => "WxPusher 微信",
+            Self::VoicePhonePushPlus => "PushPlus 语音电话",
+            Self::VoicePhoneMiaotixing => "喵提醒语音电话",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -592,6 +605,47 @@ mod tests {
         assert!(
             !msg.contains("feishu_secret_tok_999") && !msg.contains("/open-apis/bot/v2/hook"),
             "notification error must strip secret webhook URL, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_notify_errors_are_localized_zh_for_blank_config_and_empty_body() {
+        assert_eq!(ChannelKind::FeishuWebhook.label_zh(), "飞书卡片");
+        assert_eq!(ChannelKind::WechatPushPlus.label_zh(), "PushPlus 微信");
+        assert_eq!(ChannelKind::WechatWxPusher.label_zh(), "WxPusher 微信");
+        assert_eq!(ChannelKind::VoicePhonePushPlus.label_zh(), "PushPlus 语音电话");
+        assert_eq!(ChannelKind::VoicePhoneMiaotixing.label_zh(), "喵提醒语音电话");
+
+        let (empty_url, _, _) = spawn_capture_server("200 OK", "", Duration::ZERO).await;
+        let bus = NotificationBus::new_with_endpoints_no_proxy(NotifyEndpointOverrides {
+            pushplus_wechat_url: format!("{empty_url}/wechat"),
+            ..NotifyEndpointOverrides::default()
+        });
+
+        let blank_err = bus
+            .send_test(ChannelKind::FeishuWebhook, &ChannelSecrets::default())
+            .await
+            .expect_err("blank feishu webhook must fail")
+            .to_string();
+        assert!(
+            blank_err.contains("飞书 Webhook 地址") && blank_err.contains("不能为空"),
+            "got: {blank_err}"
+        );
+
+        let empty_err = bus
+            .send_test(
+                ChannelKind::WechatPushPlus,
+                &ChannelSecrets {
+                    pushplus_token: Some("pp_tok".into()),
+                    ..ChannelSecrets::default()
+                },
+            )
+            .await
+            .expect_err("empty body must fail")
+            .to_string();
+        assert!(
+            empty_err.contains("空响应") && !empty_err.contains("empty response body"),
+            "got: {empty_err}"
         );
     }
 }
