@@ -721,9 +721,7 @@ impl AppCoreState {
         };
 
         self.record_fresh_trader_snapshot(&snap, positions_ts).await;
-        if let Ok(raw) = serde_json::to_string(&snap) {
-            let _ = self.storage.save_trader_snapshot_json(&key.0, &raw);
-        }
+        crate::copy_poller::save_trader_snapshot_if_not_stale(&self.storage, &snap);
         Ok(snap)
     }
 

@@ -101,6 +101,47 @@ function speakAlertIfAvailable(ev: AlertEvent) {
   }
 }
 
+function mergeIncomingTraderSnapshot(
+  prev: Record<string, TraderFullSnapshot>,
+  snap: TraderFullSnapshot,
+  preserveDifferentRangeMetrics: boolean,
+): Record<string, TraderFullSnapshot> {
+  const existing = prev[snap.portfolio_id];
+  if (existing && snap.fetched_at_ms < existing.fetched_at_ms) {
+    if (preserveDifferentRangeMetrics || existing.time_range === snap.time_range) {
+      return prev;
+    }
+  }
+  if (
+    preserveDifferentRangeMetrics &&
+    existing &&
+    snap.status !== 'Closed' &&
+    existing.time_range &&
+    snap.time_range &&
+    existing.time_range !== snap.time_range
+  ) {
+    return {
+      ...prev,
+      [snap.portfolio_id]: {
+        ...existing,
+        status: snap.status,
+        current_copy_count: snap.current_copy_count,
+        max_copy_count: snap.max_copy_count,
+        aum_usdt: snap.aum_usdt,
+        copy_aum_usdt: snap.copy_aum_usdt,
+        margin_balance_usdt: snap.margin_balance_usdt,
+        leverage_summary: snap.leverage_summary,
+        positions: snap.positions,
+        timeline: snap.timeline,
+        recent_orders: snap.recent_orders,
+        position_history: snap.position_history,
+        fetched_at_ms: snap.fetched_at_ms,
+      },
+    };
+  }
+  return { ...prev, [snap.portfolio_id]: snap };
+}
+
 export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const isOverlayWindow =
     typeof window !== 'undefined' && window.location.hash === '#alert-overlay';
@@ -302,35 +343,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
 
     void bridge.onTraderSnapshotUpdated((snap) => {
       if (!mounted) return;
-      setTraderSnapshots((prev) => {
-        const existing = prev[snap.portfolio_id];
-        if (
-          existing &&
-          existing.time_range &&
-          snap.time_range &&
-          existing.time_range !== snap.time_range
-        ) {
-          return {
-            ...prev,
-            [snap.portfolio_id]: {
-              ...existing,
-              status: snap.status,
-              current_copy_count: snap.current_copy_count,
-              max_copy_count: snap.max_copy_count,
-              aum_usdt: snap.aum_usdt,
-              copy_aum_usdt: snap.copy_aum_usdt,
-              margin_balance_usdt: snap.margin_balance_usdt,
-              leverage_summary: snap.leverage_summary,
-              positions: snap.positions,
-              timeline: snap.timeline,
-              recent_orders: snap.recent_orders,
-              position_history: snap.position_history,
-              fetched_at_ms: snap.fetched_at_ms,
-            },
-          };
-        }
-        return { ...prev, [snap.portfolio_id]: snap };
-      });
+      setTraderSnapshots((prev) => mergeIncomingTraderSnapshot(prev, snap, true));
     }).then((fn) => {
       unlistenSnapshots = fn;
     });
@@ -725,7 +738,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
             }
           }}
           onCacheSnapshot={(snap) =>
-            setTraderSnapshots((prev) => ({ ...prev, [snap.portfolio_id]: snap }))
+            setTraderSnapshots((prev) => mergeIncomingTraderSnapshot(prev, snap, false))
           }
           onSelectTraderForFutures={(pid) => {
             setBenchmarkTraderId(pid);

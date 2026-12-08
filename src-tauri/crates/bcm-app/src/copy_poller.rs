@@ -1,7 +1,12 @@
 use crate::commands::{present_alert_on_host, AppCoreState};
-use bcm_binance::{BinanceNetError, TraderFullSnapshot};
-use bcm_core::{diff_positions_for_alerts, AlertEvent, TraderPosition, WatchTier};
-use bcm_storage::WatchedTraderRecord;
+use bcm_binance::{
+    merge_fast_orders_with_cached, BinanceNetError, TraderFullSnapshot, MAX_RETAINED_ORDERS,
+};
+use bcm_core::{
+    build_operation_timeline, diff_positions_for_alerts, AlertEvent, PortfolioStatus,
+    TraderPosition, WatchTier,
+};
+use bcm_storage::{Storage, WatchedTraderRecord};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -108,6 +113,62 @@ pub fn next_poll_anchor_after_error(now_ms: i64, err: &BinanceNetError) -> i64 {
     }
 }
 
+pub(crate) fn load_cached_snapshot(storage: &Storage, portfolio_id: &str) -> Option<TraderFullSnapshot> {
+    storage
+        .load_trader_snapshot_json(portfolio_id)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<TraderFullSnapshot>(&raw).ok())
+}
+
+pub(crate) fn reconcile_poller_snapshot(
+    mut curr: TraderFullSnapshot,
+    latest_db: Option<&TraderFullSnapshot>,
+) -> Option<TraderFullSnapshot> {
+    if let Some(db) = latest_db {
+        if db.fetched_at_ms > curr.fetched_at_ms {
+            return None;
+        }
+        if curr.status != PortfolioStatus::Closed && db.time_range != curr.time_range {
+            curr.time_range = db.time_range.clone();
+            curr.roi_30d = db.roi_30d;
+            curr.pnl_30d = db.pnl_30d;
+            curr.mdd_30d = db.mdd_30d;
+            curr.win_rate_30d = db.win_rate_30d;
+            curr.sharp_ratio = db.sharp_ratio;
+            curr.win_orders = db.win_orders;
+            curr.total_orders = db.total_orders;
+            curr.roi_curve = db.roi_curve.clone();
+            curr.coin_preferences = db.coin_preferences.clone();
+        }
+        if !curr.position_show
+            && db.recent_orders.len() > curr.recent_orders.len()
+            && curr.recent_orders.len() >= 100
+        {
+            let start_60d_ms = (curr.fetched_at_ms - 60_i64 * 86_400_000).max(0);
+            curr.recent_orders = merge_fast_orders_with_cached(
+                curr.recent_orders,
+                Some(db.recent_orders.as_slice()),
+                start_60d_ms,
+                MAX_RETAINED_ORDERS,
+            );
+            curr.timeline = build_operation_timeline(&curr.recent_orders, 300_000);
+        }
+    }
+    Some(curr)
+}
+
+pub(crate) fn save_trader_snapshot_if_not_stale(storage: &Storage, snap: &TraderFullSnapshot) {
+    if let Some(db) = load_cached_snapshot(storage, &snap.portfolio_id) {
+        if db.time_range == snap.time_range && db.fetched_at_ms > snap.fetched_at_ms {
+            return;
+        }
+    }
+    if let Ok(json_str) = serde_json::to_string(snap) {
+        let _ = storage.save_trader_snapshot_json(&snap.portfolio_id, &json_str);
+    }
+}
+
 fn current_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -156,12 +217,7 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 let poll_started = current_epoch_ms();
                 last_polled.insert(trader.portfolio_id.clone(), poll_started);
 
-                let cached_snap: Option<TraderFullSnapshot> = state
-                    .storage
-                    .load_trader_snapshot_json(&trader.portfolio_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|raw| serde_json::from_str(&raw).ok());
+                let cached_snap = load_cached_snapshot(&state.storage, &trader.portfolio_id);
 
                 let needs_full = cached_snap.is_none()
                     || last_full_hydration
@@ -203,11 +259,12 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                     curr_snap.nickname = trader.nickname.clone();
                 }
 
-                if let Ok(json_str) = serde_json::to_string(&curr_snap) {
-                    let _ = state
-                        .storage
-                        .save_trader_snapshot_json(&trader.portfolio_id, &json_str);
-                }
+                let latest_db = load_cached_snapshot(&state.storage, &trader.portfolio_id);
+                let Some(curr_snap) = reconcile_poller_snapshot(curr_snap, latest_db.as_ref())
+                else {
+                    continue;
+                };
+                save_trader_snapshot_if_not_stale(&state.storage, &curr_snap);
                 state
                     .record_fresh_trader_snapshot(&curr_snap, curr_snap.fetched_at_ms)
                     .await;
@@ -376,5 +433,78 @@ mod tests {
         let third = tracker.ingest_poll(&trader, &make_snap(100.8, 13_000));
         assert_eq!(third.len(), 1);
         assert!(!third[0].1, "Follow-up fill within 15s must be coalesced");
+    }
+
+    #[test]
+    fn test_reconcile_poller_snapshot_rejects_stale_and_preserves_range_and_orders() {
+        use bcm_core::{PortfolioStatus, RawOrderFill, ThreeTierLeverage};
+
+        let make_fill = |ts: i64| RawOrderFill {
+            symbol: "BTCUSDT".into(),
+            side: "BUY".into(),
+            position_side: "LONG".into(),
+            executed_qty: 1.0,
+            avg_price: 90_000.0,
+            total_pnl: 0.0,
+            order_time_ms: ts,
+            order_update_time_ms: ts,
+        };
+
+        let make_base = |ts: i64, range: &str, roi: f64, order_count: usize| TraderFullSnapshot {
+            portfolio_id: "p1".into(),
+            nickname: "小杰瑞jerry".into(),
+            avatar_url: None,
+            status: PortfolioStatus::Active,
+            position_show: false,
+            time_range: range.into(),
+            current_copy_count: 100,
+            max_copy_count: 500,
+            total_copy_count: 200,
+            close_lead_count: 0,
+            aum_usdt: 100_000.0,
+            copy_aum_usdt: 50_000.0,
+            margin_balance_usdt: 50_000.0,
+            copier_pnl_usdt: 0.0,
+            profit_sharing_rate: 10.0,
+            min_copy_usdt: 100.0,
+            roi_30d: roi,
+            pnl_30d: 10_000.0,
+            mdd_30d: 5.0,
+            win_rate_30d: 70.0,
+            sharp_ratio: Some(2.0),
+            win_orders: 7,
+            total_orders: 10,
+            tags: vec![],
+            roi_curve: vec![],
+            coin_preferences: vec![],
+            leverage_summary: ThreeTierLeverage {
+                static_wallet_usdt: 50_000.0,
+                dynamic_equity_usdt: 50_000.0,
+                total_notional_usdt: 0.0,
+                total_unrealized_pnl_usdt: 0.0,
+                nominal_leverage: Some(0.0),
+                effective_leverage: Some(0.0),
+            },
+            positions: vec![],
+            timeline: vec![],
+            recent_orders: (0..order_count)
+                .map(|i| make_fill(ts - (i as i64) * 600_000))
+                .collect(),
+            position_history: vec![],
+            fetched_at_ms: ts,
+        };
+
+        let db_snap = make_base(2_000_000_000_000, "90D", 888.88, 250);
+
+        let stale_poll = make_base(1_999_999_990_000, "30D", 105.0, 100);
+        assert!(reconcile_poller_snapshot(stale_poll, Some(&db_snap)).is_none());
+
+        let newer_poll = make_base(2_000_000_005_000, "30D", 105.0, 100);
+        let merged = reconcile_poller_snapshot(newer_poll, Some(&db_snap))
+            .expect("newer poll should reconcile");
+        assert_eq!(merged.time_range, "90D");
+        assert!((merged.roi_30d - 888.88).abs() < 1e-6);
+        assert!(merged.recent_orders.len() >= 250);
+        assert!(!merged.timeline.is_empty());
     }
 }
