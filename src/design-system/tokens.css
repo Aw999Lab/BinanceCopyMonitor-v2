@@ -280,10 +280,42 @@ select {
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: opacity 150ms linear;
 }
 
-.bn-btn-yellow:hover {
+.bn-btn-yellow:hover:not(:disabled) {
   opacity: 0.92;
+}
+
+.bn-btn-yellow:disabled,
+.bn-btn-gray:disabled,
+.bn-tiny-btn:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+@keyframes bn-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.bn-btn-spinner {
+  animation: bn-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bn-btn-yellow,
+  .bn-btn-spinner {
+    animation: none;
+    transition: none;
+  }
 }
 
 .bn-btn-gray {
@@ -552,6 +584,50 @@ table.bn-tbl th {
 table.bn-tbl td {
   padding: 10px 12px;
   border-bottom: 1px solid var(--color-LineSubtle);
+}
+
+table.bn-net-tbl th,
+table.bn-net-tbl td {
+  padding: 9px 8px;
+  vertical-align: middle;
+}
+
+.bn-net-col-host {
+  white-space: nowrap;
+}
+
+.bn-net-col-status {
+  width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.bn-net-col-latency {
+  white-space: nowrap;
+  text-align: right;
+  min-width: 82px;
+  font-variant-numeric: tabular-nums;
+}
+
+table.bn-net-tbl th.bn-net-col-latency {
+  text-align: right;
+}
+
+.bn-net-probe-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--color-Input);
+  border: 1px solid var(--color-PrimaryYellow);
+  color: var(--color-PrimaryText);
+  font-size: 12px;
+}
+
+.bn-net-probe-banner .bn-btn-spinner {
+  color: var(--color-PrimaryYellow);
 }
 
 .micro-badge {
