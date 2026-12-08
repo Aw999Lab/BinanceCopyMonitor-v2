@@ -1,7 +1,7 @@
-use crate::commands::{present_alert_on_host, AppCoreState};
+use crate::commands::{present_alert_on_host, AppCoreState, ThrottleSlot};
 use bcm_anomaly::{
     AnomalyEmission, AnomalyKind, DerivativesOverview, ElfAnomalyItem, FundingRateRankItem,
-    ShortTermElfEngine,
+    LiquidationOrderTick, ShortTermElfEngine,
 };
 use bcm_binance::{AnomalyWsEvent, BinanceNetError};
 use bcm_core::TickerTick;
@@ -290,10 +290,22 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
     // Sub-millisecond non-blocking stream coordinator task
     tauri::async_runtime::spawn(async move {
         let mut coord = AnomalyRuntimeCoordinator::new();
+        let mut liq_emit_slot = ThrottleSlot::<LiquidationOrderTick>::new(Duration::from_millis(200));
 
         loop {
+            let liq_deadline = liq_emit_slot.next_deadline();
             tokio::select! {
                 _ = state.shutdown.cancelled() => break,
+                _ = async {
+                    match liq_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if let Some(liq) = liq_emit_slot.drain_due(tokio::time::Instant::now()) {
+                        let _ = app.emit("liquidation-tick", &liq);
+                    }
+                }
                 tick_msg = tick_rx.recv() => {
                     match tick_msg {
                         Ok(batch) => {
@@ -315,7 +327,13 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                                 liqs.pop_front();
                             }
                         }
-                        let _ = app.emit("liquidation-tick", liq);
+                        if let Some(ready_liq) = liq_emit_slot.push_or_emit(
+                            liq.clone(),
+                            false,
+                            tokio::time::Instant::now(),
+                        ) {
+                            let _ = app.emit("liquidation-tick", &ready_liq);
+                        }
                     }
                     if let Some(em) = coord.process_ws_event(&state.storage, &ws_ev) {
                         emit_and_dispatch_nonblocking(&app, &state, vec![em]);
@@ -585,5 +603,31 @@ mod tests {
                 "Mid-range trade ticks must not trigger StageExtreme"
             );
         }
+    }
+
+    #[test]
+    fn test_liquidation_tick_throttle_slot_coalesces_cascade_bursts() {
+        let mut slot = ThrottleSlot::new(Duration::from_millis(200));
+        let t0 = tokio::time::Instant::now();
+        let make_liq = |idx: usize| LiquidationOrderTick {
+            symbol: "BTCUSDT".into(),
+            side: "SELL".into(),
+            price: 47_000.0 - idx as f64,
+            qty: 1.5,
+            notional_usdt: 70_000.0,
+            timestamp_ms: 1_796_554_000_000 + idx as i64,
+        };
+
+        assert!(slot.push_or_emit(make_liq(1), false, t0).is_some());
+        for i in 2..=50 {
+            assert!(slot
+                .push_or_emit(make_liq(i), false, t0 + Duration::from_millis(20))
+                .is_none());
+        }
+        assert!(slot.drain_due(t0 + Duration::from_millis(100)).is_none());
+        let flushed = slot
+            .drain_due(t0 + Duration::from_millis(200))
+            .expect("flushed liquidation");
+        assert_eq!(flushed.timestamp_ms, 1_796_554_000_050);
     }
 }

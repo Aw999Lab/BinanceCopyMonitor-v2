@@ -325,6 +325,7 @@ pub fn run() {
             commands::delete_price_alert_rule,
             commands::get_futures_market_snapshot,
             commands::subscribe_futures_market,
+            commands::unsubscribe_futures_market,
             commands::query_square_feed,
             commands::get_square_comments,
             commands::list_watched_square_creators,

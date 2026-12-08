@@ -165,11 +165,6 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   }, []);
 
   useEffect(() => {
-    if (isOverlayWindow || typeof document === 'undefined') return;
-    document.body.setAttribute('data-section', section);
-  }, [isOverlayWindow, section]);
-
-  useEffect(() => {
     let mounted = true;
     let unlistenTicks: (() => void) | undefined;
     let unlistenAlerts: (() => void) | undefined;

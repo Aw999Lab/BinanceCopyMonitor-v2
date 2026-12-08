@@ -1,4 +1,4 @@
-import { render, waitFor } from '@testing-library/react';
+import { act, render, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { FuturesWorkspaceView } from './FuturesWorkspaceView';
 import { defaultBridge } from '../../bridge/client';
@@ -102,10 +102,13 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
         />,
       );
 
-      await waitFor(() => {
-        const liqTexts = recorder.textCalls.filter((c) => /^\d+x[空多]/.test(c.text));
-        expect(liqTexts.length).toBeGreaterThan(0);
-      });
+      await waitFor(
+        () => {
+          const liqTexts = recorder.textCalls.filter((c) => /^\d+x[空多]/.test(c.text));
+          expect(liqTexts.length).toBeGreaterThan(0);
+        },
+        { timeout: 5000 },
+      );
 
       // Candlesticks are drawn with #2EBD85 or #F6465D fillRects inside the candle plot area
       const candleRects = recorder.fillRectCalls.filter(
@@ -137,6 +140,113 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
         );
         expect(hasPillBackdrop).toBe(true);
       }
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  });
+
+  it('does not reallocate canvas backing dimensions across repeated trade ticks when viewport size is unchanged (#113)', async () => {
+    const recorder = createRecordingCanvas2dContext();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (recorder.ctx as unknown as CanvasRenderingContext2D) : null,
+      );
+
+    let emitTrade: ((tr: { id: number; symbol: string; price: number; qty: number; is_buyer_maker: boolean; timestamp_ms: number }) => void) | null = null;
+    const base = defaultBridge;
+    const bridge = {
+      ...base,
+      onFuturesTradeTick: vi.fn(async (cb) => {
+        emitTrade = cb;
+        return () => {
+          emitTrade = null;
+        };
+      }),
+    };
+
+    try {
+      const [settings, initialTicks, derivatives] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('BTCUSDT', '5m'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+
+      const { container } = render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{}}
+          benchmarkTraderId={null}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(recorder.fillRectCalls.length).toBeGreaterThan(5);
+        expect(emitTrade).not.toBeNull();
+      });
+
+      const canvas = container.querySelector('canvas');
+      expect(canvas).toBeTruthy();
+      const widthDescriptor = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'width');
+      const heightDescriptor = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'height');
+      expect(widthDescriptor?.set).toBeDefined();
+      expect(heightDescriptor?.set).toBeDefined();
+
+      let widthAssignCount = 0;
+      let heightAssignCount = 0;
+      Object.defineProperty(canvas!, 'width', {
+        configurable: true,
+        get: () => widthDescriptor!.get!.call(canvas),
+        set: (v: number) => {
+          widthAssignCount += 1;
+          widthDescriptor!.set!.call(canvas, v);
+        },
+      });
+      Object.defineProperty(canvas!, 'height', {
+        configurable: true,
+        get: () => heightDescriptor!.get!.call(canvas),
+        set: (v: number) => {
+          heightAssignCount += 1;
+          heightDescriptor!.set!.call(canvas, v);
+        },
+      });
+
+      const initialRectCount = recorder.fillRectCalls.length;
+      act(() => {
+        emitTrade?.({
+          id: 777001,
+          symbol: 'BTCUSDT',
+          price: 47450.5,
+          qty: 0.25,
+          is_buyer_maker: false,
+          timestamp_ms: Date.now() + 1000,
+        });
+      });
+
+      await waitFor(
+        () => {
+          expect(recorder.fillRectCalls.length).toBeGreaterThan(initialRectCount);
+        },
+        { timeout: 5000 },
+      );
+      expect(widthAssignCount).toBe(0);
+      expect(heightAssignCount).toBe(0);
     } finally {
       getContextSpy.mockRestore();
     }

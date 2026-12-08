@@ -139,6 +139,18 @@ function aggregateOrderBookLevels(
   return result;
 }
 
+const bridgeSubChains = new WeakMap<BcmBridge, Promise<void>>();
+
+function enqueueBridgeFuturesSub(bridge: BcmBridge, op: () => Promise<void>): Promise<void> {
+  const prev = bridgeSubChains.get(bridge) ?? Promise.resolve();
+  const next = prev.then(op, op);
+  bridgeSubChains.set(
+    bridge,
+    next.catch(() => undefined),
+  );
+  return next;
+}
+
 export function FuturesWorkspaceView({
   bridge,
   settings,
@@ -259,6 +271,7 @@ export function FuturesWorkspaceView({
   const marketReqSeq = useRef(0);
   const derivReqSeq = useRef(0);
   const compareReqSeq = useRef(0);
+  const mountedRef = useRef(true);
 
   const loadMarketData = async (sym: string, tf: FuturesInterval) => {
     const symNorm = sym.trim().toUpperCase();
@@ -268,7 +281,10 @@ export function FuturesWorkspaceView({
     try {
       const [snap] = await Promise.all([
         bridge.getFuturesMarketSnapshot(symNorm, tf),
-        bridge.subscribeFuturesMarket(symNorm, tf).catch(() => undefined),
+        enqueueBridgeFuturesSub(bridge, async () => {
+          if (!mountedRef.current) return;
+          await bridge.subscribeFuturesMarket(symNorm, tf);
+        }).catch(() => undefined),
       ]);
       if (seq !== marketReqSeq.current) return;
       setMarketSnapState({ symbol: symNorm, interval: tf, snap });
@@ -288,6 +304,16 @@ export function FuturesWorkspaceView({
       }
     }
   };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      void enqueueBridgeFuturesSub(bridge, async () => {
+        await bridge.unsubscribeFuturesMarket?.();
+      }).catch(() => undefined);
+    };
+  }, [bridge]);
 
   useEffect(() => {
     const seq = ++derivReqSeq.current;
@@ -517,8 +543,8 @@ export function FuturesWorkspaceView({
 
     const width = cvs.clientWidth || 760;
     const height = cvs.clientHeight || 430;
-    cvs.width = width;
-    cvs.height = height;
+    if (cvs.width !== width) cvs.width = width;
+    if (cvs.height !== height) cvs.height = height;
 
     const isLight = settings.theme === 'Light';
     ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';

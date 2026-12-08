@@ -216,6 +216,7 @@ export interface BcmBridge {
 
   getFuturesMarketSnapshot(symbol: string, interval: string): Promise<FuturesMarketSnapshot>;
   subscribeFuturesMarket(symbol: string, interval: string): Promise<void>;
+  unsubscribeFuturesMarket?: () => Promise<void>;
   onFuturesKlineUpdate(cb: (upd: FuturesKlineUpdate) => void): Promise<() => void>;
   onFuturesDepthUpdate(cb: (ob: OrderBookSnapshot) => void): Promise<() => void>;
   onFuturesTradeTick(cb: (tr: PublicTradeTick) => void): Promise<() => void>;

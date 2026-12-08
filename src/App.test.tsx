@@ -395,6 +395,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       };
     }),
     subscribeFuturesMarket: vi.fn().mockResolvedValue(undefined),
+    unsubscribeFuturesMarket: vi.fn().mockResolvedValue(undefined),
     onFuturesKlineUpdate: vi.fn().mockResolvedValue(() => {}),
     onFuturesDepthUpdate: vi.fn().mockResolvedValue(() => {}),
     onFuturesTradeTick: vi.fn().mockResolvedValue(() => {}),
@@ -2585,4 +2586,76 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(ctField).toBeTruthy();
     expect(parseFloat(ctField?.style.width || '0')).toBeGreaterThanOrEqual(280);
   });
+
+  it('unsubscribes from per-symbol futures market WS stream when leaving Futures tab without disrupting symbol/timeframe switches (#113)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    await waitFor(() => {
+      expect(bridge.subscribeFuturesMarket).toHaveBeenCalledWith('BTCUSDT', '15m');
+    });
+    expect(bridge.unsubscribeFuturesMarket).not.toHaveBeenCalled();
+
+    // Switching timeframe inside Futures keeps subscription alive without unsubscribing
+    await user.click(screen.getByRole('button', { name: '1h' }));
+    await waitFor(() => {
+      expect(bridge.subscribeFuturesMarket).toHaveBeenCalledWith('BTCUSDT', '1h');
+    });
+    expect(bridge.unsubscribeFuturesMarket).not.toHaveBeenCalled();
+
+    // Leaving Futures tab for Academy must invoke unsubscribeFuturesMarket so background IPC doesn't flood WebView2
+    await user.click(screen.getByRole('button', { name: '学院' }));
+    await waitFor(() => {
+      expect(bridge.unsubscribeFuturesMarket).toHaveBeenCalledTimes(1);
+    });
+
+    // Returning to Futures re-subscribes cleanly
+    await user.click(screen.getByRole('button', { name: '合约' }));
+    await waitFor(() => {
+      expect(bridge.subscribeFuturesMarket).toHaveBeenCalledTimes(3);
+    });
+  }, 15000);
+
+  it('serializes async subscribe and unsubscribe on rapid tab unmount and remount (#113)', async () => {
+    const events: string[] = [];
+    let releaseFirstSub!: () => void;
+    const firstSubBlocked = new Promise<void>((resolve) => {
+      releaseFirstSub = resolve;
+    });
+    let subCall = 0;
+
+    const baseBridge = createMockBridge();
+    const bridge = createMockBridge({
+      ...baseBridge,
+      subscribeFuturesMarket: vi.fn(async (sym: string, tf: string) => {
+        subCall += 1;
+        const n = subCall;
+        if (n === 1) {
+          await firstSubBlocked;
+        }
+        events.push(`sub#${n}:${sym}:${tf}`);
+      }),
+      unsubscribeFuturesMarket: vi.fn(async () => {
+        events.push('unsub');
+      }),
+    });
+
+    const user = userEvent.setup();
+    render(<App bridge={bridge} />);
+    await waitFor(() => {
+      expect(bridge.subscribeFuturesMarket).toHaveBeenCalledTimes(1);
+    });
+
+    // Leave Futures while first subscribe is still in flight, then return immediately
+    await user.click(screen.getByRole('button', { name: '学院' }));
+    await user.click(screen.getByRole('button', { name: '合约' }));
+    expect(events).toEqual([]);
+
+    // Unblock first subscribe: queue must flush strictly in order: sub#1 -> unsub -> sub#2
+    releaseFirstSub();
+    await waitFor(() => {
+      expect(events).toEqual(['sub#1:BTCUSDT:15m', 'unsub', 'sub#2:BTCUSDT:15m']);
+    });
+  }, 15000);
 });

@@ -74,6 +74,14 @@ const FALLBACK_SETTINGS: AppSettings = {
 
 let localSettings: AppSettings = { ...FALLBACK_SETTINGS };
 
+let futuresSubQueue: Promise<void> = Promise.resolve();
+
+function enqueueFuturesSubOp(op: () => Promise<void>): Promise<void> {
+  const next = futuresSubQueue.then(op, op);
+  futuresSubQueue = next.catch(() => undefined);
+  return next;
+}
+
 export const defaultBridge: BcmBridge = {
   async getSettings() {
     if (isTauriRuntime()) {
@@ -393,7 +401,17 @@ export const defaultBridge: BcmBridge = {
 
   async subscribeFuturesMarket(symbol: string, interval: string) {
     if (isTauriRuntime()) {
-      await invoke('subscribe_futures_market', { symbol, interval });
+      await enqueueFuturesSubOp(async () => {
+        await invoke('subscribe_futures_market', { symbol, interval });
+      });
+    }
+  },
+
+  async unsubscribeFuturesMarket() {
+    if (isTauriRuntime()) {
+      await enqueueFuturesSubOp(async () => {
+        await invoke('unsubscribe_futures_market');
+      });
     }
   },
 

@@ -13,8 +13,9 @@ use bcm_binance::{
 };
 use bcm_core::{
     compare_personal_vs_trader, redact_secret, AlertCategory, AlertEvent, AlertSeverity,
-    AppSettings, EndpointHealth, KlineBar, PersonalAccountSnapshot, PositionComparisonReport,
-    ProxyMode, PublicTradeTick, SymbolTradeSpec, TickerTick, TraderComparisonInput,
+    AppSettings, EndpointHealth, KlineBar, OrderBookSnapshot, PersonalAccountSnapshot,
+    PositionComparisonReport, ProxyMode, PublicTradeTick, SymbolTradeSpec, TickerTick,
+    TraderComparisonInput,
 };
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
 use bcm_storage::{
@@ -202,7 +203,9 @@ pub struct AppCoreState {
     pub trader_snapshot_inflight: tokio::sync::Mutex<TraderInflightLockMap>,
     pub recent_liquidations: RwLock<VecDeque<LiquidationOrderTick>>,
     pub futures_specs_cache: Arc<RwLock<HashMap<String, SymbolTradeSpec>>>,
+    pub futures_ws_lock: Mutex<()>,
     pub futures_ws_cancel: Mutex<Option<CancellationToken>>,
+    pub futures_ws_active: AtomicBool,
     pub futures_app_handle: Mutex<Option<AppHandle>>,
     pub active_futures_sub: Mutex<(String, String)>,
     pub last_ws_mini_ticker_ms: Arc<AtomicI64>,
@@ -305,7 +308,9 @@ impl AppCoreState {
             trader_snapshot_inflight: tokio::sync::Mutex::new(HashMap::new()),
             recent_liquidations: RwLock::new(VecDeque::new()),
             futures_specs_cache: Arc::new(RwLock::new(HashMap::new())),
+            futures_ws_lock: Mutex::new(()),
             futures_ws_cancel: Mutex::new(None),
+            futures_ws_active: AtomicBool::new(false),
             futures_app_handle: Mutex::new(None),
             active_futures_sub: Mutex::new(("BTCUSDT".to_string(), "15m".to_string())),
             last_ws_mini_ticker_ms: Arc::new(AtomicI64::new(0)),
@@ -770,6 +775,14 @@ impl AppCoreState {
     pub fn subscribe_futures_stream(&self, symbol: &str, interval: &str) -> Result<(), String> {
         let sym = validate_futures_symbol(symbol).map_err(|e| e.to_string())?;
         let int = normalize_kline_interval(interval).map_err(|e| e.to_string())?;
+        let proxy = self
+            .get_settings_sync()
+            .map(|s| s.proxy_mode)
+            .unwrap_or_default();
+        let _lifecycle = self
+            .futures_ws_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         {
             let mut sub = self
                 .active_futures_sub
@@ -777,15 +790,45 @@ impl AppCoreState {
                 .unwrap_or_else(|p| p.into_inner());
             *sub = (sym, int.to_string());
         }
-        let proxy = self
-            .get_settings_sync()
-            .map(|s| s.proxy_mode)
-            .unwrap_or_default();
-        self.restart_futures_ws_stream(proxy);
+        self.futures_ws_active.store(true, Ordering::SeqCst);
+        self.restart_futures_ws_stream_locked(proxy);
         Ok(())
     }
 
+    pub fn unsubscribe_futures_stream(&self) {
+        let _lifecycle = self
+            .futures_ws_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.futures_ws_active.store(false, Ordering::SeqCst);
+        let mut guard = self
+            .futures_ws_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = guard.take() {
+            prev.cancel();
+        }
+    }
+
     pub fn restart_futures_ws_stream(&self, proxy_mode: ProxyMode) {
+        let _lifecycle = self
+            .futures_ws_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.restart_futures_ws_stream_locked(proxy_mode);
+    }
+
+    fn restart_futures_ws_stream_locked(&self, proxy_mode: ProxyMode) {
+        if !self.futures_ws_active.load(Ordering::SeqCst) {
+            let mut guard = self
+                .futures_ws_cancel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = guard.take() {
+                prev.cancel();
+            }
+            return;
+        }
         let rt = tauri::async_runtime::handle();
         let _rt_guard = rt.inner().enter();
         let (symbol, interval) = {
@@ -817,7 +860,7 @@ impl AppCoreState {
         };
 
         let ws_urls = build_futures_market_ws_urls(&symbol, &interval);
-        let (tx, mut rx) = mpsc::channel::<FuturesWsEvent>(256);
+        let (tx, rx) = mpsc::channel::<FuturesWsEvent>(256);
         std::mem::drop(spawn_futures_market_ws_stream(
             ws_urls,
             proxy_mode,
@@ -827,65 +870,29 @@ impl AppCoreState {
 
         let ticker_tx = self.ticker_tx.clone();
         tauri::async_runtime::spawn(async move {
-            let mut last_tick_forward = Instant::now() - Duration::from_secs(1);
-            let mut clock_offset_ms: Option<i64> = None;
-            loop {
-                tokio::select! {
-                    _ = child_cancel.cancelled() => break,
-                    ev_opt = rx.recv() => {
-                        let Some(ev) = ev_opt else {
-                            break;
-                        };
-                        match ev {
-                            FuturesWsEvent::Kline { symbol, interval, bar } => {
-                                let now_ms = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as i64)
-                                    .unwrap_or(0);
-                                let aligned_ms = now_ms.saturating_add(clock_offset_ms.unwrap_or(0));
-                                if last_tick_forward.elapsed() >= Duration::from_millis(200)
-                                    && bar.close.is_finite()
-                                    && bar.close > 0.0
-                                {
-                                    last_tick_forward = Instant::now();
-                                    let _ = ticker_tx.send(vec![TickerTick {
-                                        symbol: symbol.clone(),
-                                        last_price: bar.close,
-                                        open_price: 0.0,
-                                        high_price: 0.0,
-                                        low_price: 0.0,
-                                        quote_volume: 0.0,
-                                        event_time_ms: aligned_ms,
-                                    }]);
-                                }
-                                let _ = app.emit(
-                                    "futures-kline-update",
-                                    FuturesKlineUpdate { symbol, interval, bar },
-                                );
-                            }
-                            FuturesWsEvent::Depth(ob) => {
-                                let _ = app.emit("futures-depth-update", ob);
-                            }
-                            FuturesWsEvent::Trade(tr) => {
-                                let now_ms = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as i64)
-                                    .unwrap_or(tr.timestamp_ms);
-                                if tr.timestamp_ms > 0 {
-                                    clock_offset_ms = Some(tr.timestamp_ms - now_ms);
-                                }
-                                if last_tick_forward.elapsed() >= Duration::from_millis(200) {
-                                    if let Some(tick) = trade_tick_to_ticker_update(&tr, now_ms) {
-                                        last_tick_forward = Instant::now();
-                                        let _ = ticker_tx.send(vec![tick]);
-                                    }
-                                }
-                                let _ = app.emit("futures-trade-tick", &tr);
-                            }
-                        }
-                    }
+            forward_futures_ws_events(rx, ticker_tx, child_cancel, move |ev| match ev {
+                FuturesWsEvent::Kline {
+                    symbol,
+                    interval,
+                    bar,
+                } => {
+                    let _ = app.emit(
+                        "futures-kline-update",
+                        FuturesKlineUpdate {
+                            symbol,
+                            interval,
+                            bar,
+                        },
+                    );
                 }
-            }
+                FuturesWsEvent::Depth(ob) => {
+                    let _ = app.emit("futures-depth-update", ob);
+                }
+                FuturesWsEvent::Trade(tr) => {
+                    let _ = app.emit("futures-trade-tick", &tr);
+                }
+            })
+            .await;
         });
     }
 
@@ -1346,6 +1353,221 @@ pub async fn list_alerts(
     state.list_alerts_sync(limit)
 }
 
+pub const FUTURES_KLINE_EMIT_INTERVAL: Duration = Duration::from_millis(200);
+pub const FUTURES_DEPTH_EMIT_INTERVAL: Duration = Duration::from_millis(200);
+pub const FUTURES_TRADE_EMIT_INTERVAL: Duration = Duration::from_millis(120);
+
+/// Rate-limiting coalescer that emits the first item immediately and collapses bursts to the latest pending item.
+pub(crate) struct ThrottleSlot<T> {
+    min_gap: Duration,
+    last_emit: Option<tokio::time::Instant>,
+    pending: Option<T>,
+}
+
+impl<T> ThrottleSlot<T> {
+    pub(crate) fn new(min_gap: Duration) -> Self {
+        Self {
+            min_gap,
+            last_emit: None,
+            pending: None,
+        }
+    }
+
+    fn is_due(&self, now: tokio::time::Instant) -> bool {
+        self.last_emit
+            .is_none_or(|t| now.saturating_duration_since(t) >= self.min_gap)
+    }
+
+    pub(crate) fn push_or_emit(
+        &mut self,
+        item: T,
+        force_now: bool,
+        now: tokio::time::Instant,
+    ) -> Option<T> {
+        if force_now || self.is_due(now) {
+            self.last_emit = Some(now);
+            self.pending = None;
+            Some(item)
+        } else {
+            self.pending = Some(item);
+            None
+        }
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        self.pending
+            .as_ref()
+            .and(self.last_emit)
+            .map(|t| t + self.min_gap)
+    }
+
+    pub(crate) fn drain_due(&mut self, now: tokio::time::Instant) -> Option<T> {
+        if self.pending.is_some() && self.is_due(now) {
+            self.last_emit = Some(now);
+            self.pending.take()
+        } else {
+            None
+        }
+    }
+}
+
+/// Coalesces high-frequency futures WebSocket frames so Tauri IPC never floods the WebView2 UI thread.
+pub(crate) struct FuturesWsCoalescer {
+    kline: ThrottleSlot<(String, String, KlineBar)>,
+    depth: ThrottleSlot<OrderBookSnapshot>,
+    trade: ThrottleSlot<PublicTradeTick>,
+}
+
+impl Default for FuturesWsCoalescer {
+    fn default() -> Self {
+        Self {
+            kline: ThrottleSlot::new(FUTURES_KLINE_EMIT_INTERVAL),
+            depth: ThrottleSlot::new(FUTURES_DEPTH_EMIT_INTERVAL),
+            trade: ThrottleSlot::new(FUTURES_TRADE_EMIT_INTERVAL),
+        }
+    }
+}
+
+impl FuturesWsCoalescer {
+    pub(crate) fn push_or_emit(
+        &mut self,
+        ev: FuturesWsEvent,
+        now: tokio::time::Instant,
+    ) -> Option<FuturesWsEvent> {
+        match ev {
+            FuturesWsEvent::Kline {
+                symbol,
+                interval,
+                bar,
+            } => {
+                let is_closed = bar.is_closed;
+                self.kline
+                    .push_or_emit((symbol, interval, bar), is_closed, now)
+                    .map(|(s, i, b)| FuturesWsEvent::Kline {
+                        symbol: s,
+                        interval: i,
+                        bar: b,
+                    })
+            }
+            FuturesWsEvent::Depth(ob) => self
+                .depth
+                .push_or_emit(ob, false, now)
+                .map(FuturesWsEvent::Depth),
+            FuturesWsEvent::Trade(tr) => self
+                .trade
+                .push_or_emit(tr, false, now)
+                .map(FuturesWsEvent::Trade),
+        }
+    }
+
+    pub(crate) fn next_flush_deadline(&self) -> Option<tokio::time::Instant> {
+        [
+            self.kline.next_deadline(),
+            self.depth.next_deadline(),
+            self.trade.next_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub(crate) fn drain_due(&mut self, now: tokio::time::Instant) -> Vec<FuturesWsEvent> {
+        let mut out = Vec::new();
+        if let Some((symbol, interval, bar)) = self.kline.drain_due(now) {
+            out.push(FuturesWsEvent::Kline {
+                symbol,
+                interval,
+                bar,
+            });
+        }
+        if let Some(ob) = self.depth.drain_due(now) {
+            out.push(FuturesWsEvent::Depth(ob));
+        }
+        if let Some(tr) = self.trade.drain_due(now) {
+            out.push(FuturesWsEvent::Trade(tr));
+        }
+        out
+    }
+}
+
+pub(crate) async fn forward_futures_ws_events<F>(
+    mut rx: mpsc::Receiver<FuturesWsEvent>,
+    ticker_tx: broadcast::Sender<Vec<TickerTick>>,
+    cancel: CancellationToken,
+    mut emit_fn: F,
+) where
+    F: FnMut(FuturesWsEvent),
+{
+    let mut last_tick_forward = Instant::now() - Duration::from_secs(1);
+    let mut clock_offset_ms: Option<i64> = None;
+    let mut coalescer = FuturesWsCoalescer::default();
+
+    loop {
+        let next_deadline = coalescer.next_flush_deadline();
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = async {
+                match next_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                for ready_ev in coalescer.drain_due(tokio::time::Instant::now()) {
+                    emit_fn(ready_ev);
+                }
+            }
+            ev_opt = rx.recv() => {
+                let Some(ev) = ev_opt else {
+                    break;
+                };
+                match &ev {
+                    FuturesWsEvent::Kline { symbol, bar, .. } => {
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        let aligned_ms = now_ms.saturating_add(clock_offset_ms.unwrap_or(0));
+                        if last_tick_forward.elapsed() >= Duration::from_millis(200)
+                            && bar.close.is_finite()
+                            && bar.close > 0.0
+                        {
+                            last_tick_forward = Instant::now();
+                            let _ = ticker_tx.send(vec![TickerTick {
+                                symbol: symbol.clone(),
+                                last_price: bar.close,
+                                open_price: 0.0,
+                                high_price: 0.0,
+                                low_price: 0.0,
+                                quote_volume: 0.0,
+                                event_time_ms: aligned_ms,
+                            }]);
+                        }
+                    }
+                    FuturesWsEvent::Depth(_) => {}
+                    FuturesWsEvent::Trade(tr) => {
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(tr.timestamp_ms);
+                        if tr.timestamp_ms > 0 {
+                            clock_offset_ms = Some(tr.timestamp_ms - now_ms);
+                        }
+                        if last_tick_forward.elapsed() >= Duration::from_millis(200) {
+                            if let Some(tick) = trade_tick_to_ticker_update(tr, now_ms) {
+                                last_tick_forward = Instant::now();
+                                let _ = ticker_tx.send(vec![tick]);
+                            }
+                        }
+                    }
+                }
+                if let Some(ready_ev) = coalescer.push_or_emit(ev, tokio::time::Instant::now()) {
+                    emit_fn(ready_ev);
+                }
+            }
+        }
+    }
+}
+
 pub fn trade_tick_to_ticker_update(tr: &PublicTradeTick, now_ms: i64) -> Option<TickerTick> {
     if !tr.price.is_finite() || tr.price <= 0.0 || tr.symbol.trim().is_empty() {
         return None;
@@ -1698,6 +1920,12 @@ pub async fn subscribe_futures_market(
 ) -> Result<(), String> {
     state.set_futures_app_handle(app);
     state.subscribe_futures_stream(&symbol, &interval)
+}
+
+#[tauri::command]
+pub async fn unsubscribe_futures_market(state: State<'_, Arc<AppCoreState>>) -> Result<(), String> {
+    state.unsubscribe_futures_stream();
+    Ok(())
 }
 
 #[tauri::command]
@@ -3159,5 +3387,256 @@ mod tests {
         assert_eq!(s90d.time_range, "90D");
         assert_eq!(detail_hits.load(Ordering::SeqCst), 2);
         assert_eq!(orders_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_futures_ws_coalescer_unit_throttles_and_flushes_closed_bars() {
+        let mut coalescer = FuturesWsCoalescer::default();
+        let t0 = tokio::time::Instant::now();
+
+        // First trade emits immediately; subsequent burst within 120ms coalesces to latest
+        assert!(coalescer
+            .push_or_emit(
+                FuturesWsEvent::Trade(PublicTradeTick {
+                    id: 1,
+                    symbol: "BTCUSDT".into(),
+                    price: 50_000.0,
+                    qty: 0.1,
+                    is_buyer_maker: false,
+                    timestamp_ms: 1_796_554_000_001,
+                }),
+                t0,
+            )
+            .is_some());
+        for i in 2..=100 {
+            assert!(coalescer
+                .push_or_emit(
+                    FuturesWsEvent::Trade(PublicTradeTick {
+                        id: i,
+                        symbol: "BTCUSDT".into(),
+                        price: 50_000.0 + i as f64,
+                        qty: 0.1,
+                        is_buyer_maker: false,
+                        timestamp_ms: 1_796_554_000_000 + i,
+                    }),
+                    t0 + Duration::from_millis(10),
+                )
+                .is_none());
+        }
+        assert!(coalescer.drain_due(t0 + Duration::from_millis(50)).is_empty());
+        let flushed = coalescer.drain_due(t0 + FUTURES_TRADE_EMIT_INTERVAL);
+        assert_eq!(flushed.len(), 1);
+        match &flushed[0] {
+            FuturesWsEvent::Trade(tr) => assert_eq!(tr.id, 100),
+            other => panic!("expected coalesced Trade, got {other:?}"),
+        }
+
+        // Closed kline bar bypasses 200ms throttle immediately
+        assert!(coalescer
+            .push_or_emit(
+                FuturesWsEvent::Kline {
+                    symbol: "BTCUSDT".into(),
+                    interval: "15m".into(),
+                    bar: KlineBar {
+                        open_time_ms: 1_796_553_900_000,
+                        open: 50_000.0,
+                        high: 50_100.0,
+                        low: 49_900.0,
+                        close: 50_010.0,
+                        volume: 10.0,
+                        close_time_ms: 1_796_554_799_999,
+                        quote_volume: 500_000.0,
+                        is_closed: false,
+                    },
+                },
+                t0,
+            )
+            .is_some());
+        let closed_out = coalescer.push_or_emit(
+            FuturesWsEvent::Kline {
+                symbol: "BTCUSDT".into(),
+                interval: "15m".into(),
+                bar: KlineBar {
+                    open_time_ms: 1_796_553_900_000,
+                    open: 50_000.0,
+                    high: 50_150.0,
+                    low: 49_900.0,
+                    close: 50_120.0,
+                    volume: 25.0,
+                    close_time_ms: 1_796_554_799_999,
+                    quote_volume: 1_250_000.0,
+                    is_closed: true,
+                },
+            },
+            t0 + Duration::from_millis(5),
+        );
+        assert!(matches!(
+            closed_out,
+            Some(FuturesWsEvent::Kline { bar, .. }) if bar.is_closed
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_futures_ws_coalescer_throttles_bursts_and_flushes_closed_bars() {
+        let (tx, rx) = mpsc::channel(256);
+        let (ticker_tx, _ticker_rx) = broadcast::channel(16);
+        let cancel = CancellationToken::new();
+        let emitted = Arc::new(Mutex::new(Vec::<FuturesWsEvent>::new()));
+        let emitted_clone = emitted.clone();
+        let cancel_clone = cancel.clone();
+
+        let handle = tokio::spawn(async move {
+            forward_futures_ws_events(rx, ticker_tx, cancel_clone, move |ev| {
+                emitted_clone.lock().unwrap().push(ev);
+            })
+            .await;
+        });
+
+        // Flood 100 trade ticks + 10 depth snapshots + 5 unclosed klines in a single burst.
+        for i in 0..100 {
+            tx.send(FuturesWsEvent::Trade(PublicTradeTick {
+                id: i + 1,
+                symbol: "BTCUSDT".into(),
+                price: 50_000.0 + i as f64,
+                qty: 0.1,
+                is_buyer_maker: false,
+                timestamp_ms: 1_796_554_000_000 + i,
+            }))
+            .await
+            .unwrap();
+        }
+        for i in 0..10 {
+            tx.send(FuturesWsEvent::Depth(OrderBookSnapshot {
+                symbol: "BTCUSDT".into(),
+                bids: vec![],
+                asks: vec![],
+                updated_at_ms: 1_796_554_000_000 + i,
+            }))
+            .await
+            .unwrap();
+        }
+        for i in 0..5 {
+            tx.send(FuturesWsEvent::Kline {
+                symbol: "BTCUSDT".into(),
+                interval: "15m".into(),
+                bar: KlineBar {
+                    open_time_ms: 1_796_553_900_000,
+                    open: 50_000.0,
+                    high: 50_100.0,
+                    low: 49_900.0,
+                    close: 50_000.0 + i as f64,
+                    volume: 10.0 + i as f64,
+                    close_time_ms: 1_796_554_799_999,
+                    quote_volume: 500_000.0,
+                    is_closed: false,
+                },
+            })
+            .await
+            .unwrap();
+        }
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        {
+            let guard = emitted.lock().unwrap();
+            assert_eq!(
+                guard.len(),
+                3,
+                "burst within <120ms must emit only 1 initial trade + 1 depth + 1 kline, got {}",
+                guard.len()
+            );
+        }
+
+        // Wait past both 120ms and 200ms coalescing intervals; only the latest pending item per stream flushes.
+        tokio::time::sleep(Duration::from_millis(230)).await;
+        {
+            let guard = emitted.lock().unwrap();
+            assert_eq!(
+                guard.len(),
+                6,
+                "coalescer must flush exactly 3 latest updates after interval, got {}",
+                guard.len()
+            );
+            let last_trade = guard
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    FuturesWsEvent::Trade(tr) => Some(tr.clone()),
+                    _ => None,
+                })
+                .expect("flushed trade");
+            assert_eq!(last_trade.id, 100);
+            let last_depth = guard
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    FuturesWsEvent::Depth(ob) => Some(ob.clone()),
+                    _ => None,
+                })
+                .expect("flushed depth");
+            assert_eq!(last_depth.updated_at_ms, 1_796_554_000_009);
+        }
+
+        // Closed kline bar must bypass throttle and emit immediately even within 1ms.
+        tx.send(FuturesWsEvent::Kline {
+            symbol: "BTCUSDT".into(),
+            interval: "15m".into(),
+            bar: KlineBar {
+                open_time_ms: 1_796_553_900_000,
+                open: 50_000.0,
+                high: 50_150.0,
+                low: 49_900.0,
+                close: 50_120.0,
+                volume: 25.0,
+                close_time_ms: 1_796_554_799_999,
+                quote_volume: 1_250_000.0,
+                is_closed: true,
+            },
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        {
+            let guard = emitted.lock().unwrap();
+            assert_eq!(guard.len(), 7, "closed kline must emit immediately without waiting 200ms");
+            assert!(matches!(
+                guard.last(),
+                Some(FuturesWsEvent::Kline { bar, .. }) if bar.is_closed
+            ));
+        }
+
+        cancel.cancel();
+        let _ = handle.await;
+    }
+
+    #[test]
+    fn test_unsubscribe_futures_stream_cancels_active_stream_and_blocks_restart() {
+        let state = AppCoreState::new_in_memory().expect("state");
+        assert!(!state.futures_ws_active.load(Ordering::SeqCst));
+
+        // Simulate an active subscription cancel token.
+        let tok = CancellationToken::new();
+        {
+            let mut guard = state.futures_ws_cancel.lock().unwrap();
+            *guard = Some(tok.clone());
+        }
+        state.futures_ws_active.store(true, Ordering::SeqCst);
+
+        state.unsubscribe_futures_stream();
+        assert!(!state.futures_ws_active.load(Ordering::SeqCst));
+        assert!(tok.is_cancelled(), "unsubscribe must cancel active futures WS token");
+        assert!(state.futures_ws_cancel.lock().unwrap().is_none());
+
+        // Calling restart_ws_stream while unsubscribed must NOT re-activate futures WS stream.
+        state.restart_ws_stream(ProxyMode::default());
+        assert!(!state.futures_ws_active.load(Ordering::SeqCst));
+        assert!(state.futures_ws_cancel.lock().unwrap().is_none());
+
+        // Re-subscribing activates futures_ws_active again.
+        state
+            .subscribe_futures_stream("BTCUSDT", "15m")
+            .expect("resubscribe");
+        assert!(state.futures_ws_active.load(Ordering::SeqCst));
+        assert!(state.futures_ws_cancel.lock().unwrap().is_some());
+        state.shutdown.cancel();
     }
 }
