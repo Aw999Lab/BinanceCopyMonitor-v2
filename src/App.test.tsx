@@ -1,4 +1,5 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { StrictMode } from 'react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
@@ -3826,5 +3827,175 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(await screen.findByLabelText(/开启桌面信号弹窗/));
     await user.click(screen.getByRole('button', { name: '关闭' }));
     expect(await screen.findByText('本机置顶弹窗')).toBeInTheDocument();
+  }, 15000);
+
+  it('strictly filters Square feed by selected coin, deduplicates hot coin tags, and preserves filter context across K-line jump (#149)', async () => {
+    const user = userEvent.setup();
+    let livePostHandler: ((post: Awaited<ReturnType<BcmBridge['querySquareFeed']>>['posts'][number]) => void) | null = null;
+
+    const zetaPost = {
+      id: 'sq-zeta-149',
+      card_type: 'BUZZ_SHORT',
+      is_long_article: false,
+      title: null,
+      body: '#ZETA/USDT 短线放量，关注 $LUNC 联动',
+      author_id: 'UID_ZETA',
+      username: 'ZetaUser',
+      author_name: 'Zeta作者',
+      author_avatar: null,
+      author_verified: false,
+      author_verification_type: 0,
+      published_at_sec: 1796539100,
+      images: [],
+      coin_tags: [
+        { code: 'ZETA', futures_symbol: 'ZETAUSDT', price: '1.2', price_change_pct: 4.0, logo_url: null },
+        { code: 'LUNC', futures_symbol: '1000LUNCUSDT', price: '0.00012', price_change_pct: 2.0, logo_url: null },
+        { code: 'LUNC', futures_symbol: 'LUNCUSDT', price: null, price_change_pct: null, logo_url: null },
+      ],
+      hashtags: [],
+      futures_share: null,
+      quote_post: null,
+      like_count: 10,
+      comment_count: 2,
+      quote_count: 0,
+      share_count: 0,
+      view_count: 100,
+      web_link: null,
+    };
+
+    const btcPost = {
+      ...zetaPost,
+      id: 'sq-btc-149',
+      body: '$BTC 突破关键阻力位',
+      author_id: 'UID_BTC',
+      username: 'BtcUser',
+      author_name: 'BTC作者',
+      published_at_sec: 1796539000,
+      coin_tags: [
+        { code: 'BTC', futures_symbol: 'BTCUSDT', price: '96500', price_change_pct: 2.5, logo_url: null },
+      ],
+    };
+
+    const ethLivePost = {
+      ...zetaPost,
+      id: 'sq-eth-live-149',
+      body: '$ETH 实时推送测试',
+      author_id: 'UID_ETH',
+      username: 'EthUser',
+      author_name: 'ETH实时作者',
+      published_at_sec: 1796539200,
+      coin_tags: [
+        { code: 'ETH', futures_symbol: 'ETHUSDT', price: '3600', price_change_pct: 1.5, logo_url: null },
+      ],
+    };
+
+    const bridge = createMockBridge({
+      listCachedSquarePosts: vi.fn().mockResolvedValue([zetaPost]),
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [zetaPost, btcPost],
+        has_more: false,
+        fetched_at_ms: 1796539150000,
+      }),
+      onSquareNewPost: vi.fn().mockImplementation(async (cb) => {
+        livePostHandler = cb;
+        return () => {};
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '广场' }));
+    expect(await screen.findByText(/#ZETA\/USDT/)).toBeInTheDocument();
+
+    // Right sidebar "广场热议合约标的" must deduplicate $LUNC and not double-count feedPosts + cachedPosts
+    const hotCard = screen.getByText('广场热议合约标的').closest('.ar-card');
+    expect(hotCard).toBeTruthy();
+    const luncButtons = Array.from(hotCard!.querySelectorAll('button')).filter((b) =>
+      b.textContent?.includes('$LUNC'),
+    );
+    expect(luncButtons).toHaveLength(1);
+    expect(luncButtons[0].textContent).toContain('(1)');
+
+    // Select BTC coin filter from left sidebar: even if backend/liveNewPosts contain non-BTC posts, only BTC shows
+    const leftNav = screen.getByRole('complementary', { name: '广场导航栏' });
+    await user.click(within(leftNav).getByRole('button', { name: 'BTC' }));
+    await act(async () => {
+      livePostHandler?.(ethLivePost);
+    });
+
+    expect(await screen.findByText('发现广场 · $BTC')).toBeInTheDocument();
+    expect(screen.getByText(/\$BTC 突破关键阻力位/)).toBeInTheDocument();
+    expect(screen.queryByText(/#ZETA\/USDT/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\$ETH 实时推送测试/)).not.toBeInTheDocument();
+
+    // Jump to Futures K-line from the filtered BTC post, then return to 广场: BTC filter must remain intact
+    await user.click(screen.getByRole('button', { name: /\$BTC.*K线→/ }));
+    await waitFor(() => {
+      expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('BTCUSDT', '15m');
+    });
+
+    await user.click(screen.getByRole('button', { name: '广场' }));
+    expect(await screen.findByText('发现广场 · $BTC')).toBeInTheDocument();
+    expect(screen.getByText(/\$BTC 突破关键阻力位/)).toBeInTheDocument();
+    expect(screen.queryByText(/#ZETA\/USDT/)).not.toBeInTheDocument();
+  }, 15000);
+
+  it('preserves multi-page Square context under StrictMode and closes mobile coin filters on tab switch (#149)', async () => {
+    const user = userEvent.setup();
+    const p1 = {
+      id: 'sq-p1',
+      card_type: 'BUZZ_SHORT',
+      is_long_article: false,
+      title: null,
+      body: '$BTC 第一页动态',
+      author_id: 'UID_1',
+      username: 'u1',
+      author_name: '作者1',
+      author_avatar: null,
+      author_verified: false,
+      author_verification_type: 0,
+      published_at_sec: 1796539000,
+      images: [],
+      coin_tags: [{ code: 'BTC', futures_symbol: 'BTCUSDT', price: '96000', price_change_pct: 1.2, logo_url: null }],
+      hashtags: [],
+      futures_share: null,
+      quote_post: null,
+      like_count: 1,
+      comment_count: 0,
+      quote_count: 0,
+      share_count: 0,
+      view_count: 10,
+      web_link: null,
+    };
+    const p2 = { ...p1, id: 'sq-p2', body: '$BTC 第二页动态', author_name: '作者2' };
+    const bridge = createMockBridge({
+      querySquareFeed: vi
+        .fn()
+        .mockResolvedValueOnce({ posts: [p1], has_more: true, fetched_at_ms: 1 })
+        .mockResolvedValueOnce({ posts: [p1], has_more: true, fetched_at_ms: 2 })
+        .mockResolvedValueOnce({ posts: [p2], has_more: false, fetched_at_ms: 3 }),
+    });
+
+    render(
+      <StrictMode>
+        <App bridge={bridge} />
+      </StrictMode>,
+    );
+    await user.click(await screen.findByRole('button', { name: '广场' }));
+    expect(await screen.findByText(/\$BTC 第一页动态/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '加载更多动态' }));
+    expect(await screen.findByText(/\$BTC 第二页动态/)).toBeInTheDocument();
+
+    // Jump to Futures K-line and return to 广场 under StrictMode: page 2 must remain preserved
+    await user.click(screen.getAllByRole('button', { name: /\$BTC.*K线→/ })[0]);
+    await user.click(screen.getByRole('button', { name: '广场' }));
+    expect(await screen.findByText(/\$BTC 第二页动态/)).toBeInTheDocument();
+    expect(screen.getByText(/\$BTC 第一页动态/)).toBeInTheDocument();
+
+    // Opening mobile filters and switching to 新闻 must hide the filter drawer
+    await user.click(screen.getByRole('button', { name: '展开币种筛选' }));
+    expect(document.querySelector('.sq-mobile-filters.open')).toBeInTheDocument();
+    await user.click(screen.getAllByRole('button', { name: '新闻' })[0]);
+    expect(document.querySelector('.sq-mobile-filters.open')).not.toBeInTheDocument();
   }, 15000);
 });

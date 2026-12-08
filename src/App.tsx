@@ -37,6 +37,7 @@ import {
   FuturesWorkspaceView,
 } from './features/futures/FuturesWorkspaceView';
 import type { DrawerTabKind } from './features/settings/NotificationAndNetDrawer';
+import type { SquareViewContext } from './features/square/SquareView';
 import type { StrategyViewCache } from './features/strategy/AutoStrategyView';
 import { createTickerStore, type TickerStore, useTicker } from './stores/tickerStore';
 import { parseFuturesSymbolInput } from './utils/symbolInput';
@@ -356,6 +357,19 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const [squareBookmarks, setSquareBookmarks] = useState<SquarePost[]>([]);
   const [cachedSquarePosts, setCachedSquarePosts] = useState<SquarePost[]>([]);
   const [liveSquarePosts, setLiveSquarePosts] = useState<SquarePost[]>([]);
+  const squareContextRef = useRef<SquareViewContext>({
+    leftTab: 'discover',
+    selectedCoin: '全部',
+    keywordFilter: '',
+    selectedCreatorFilter: null,
+    feedPosts: [],
+    pageIndex: 1,
+    hasMoreFeed: false,
+    detailPost: null,
+    comments: [],
+    commentPage: 1,
+    hasMoreComments: false,
+  });
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(max-width: 767px)').matches
@@ -828,6 +842,9 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const handleCacheStrategyUpdate = useCallback((next: StrategyViewCache) => {
     strategyCacheRef.current = next;
   }, []);
+  const handleSquareContextChange = useCallback((next: SquareViewContext) => {
+    squareContextRef.current = next;
+  }, []);
   const handleDismissToast = useCallback(() => setActiveToast(null), []);
 
   const bestHealthyEndpoint = useMemo(() => {
@@ -1046,6 +1063,8 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             bookmarks={squareBookmarks}
             cachedPosts={cachedSquarePosts}
             liveNewPosts={liveSquarePosts}
+            initialContext={squareContextRef.current}
+            onContextChange={handleSquareContextChange}
             onRefreshWatchedCreators={setWatchedSquareCreators}
             onRefreshBookmarks={setSquareBookmarks}
             onCachePosts={handleCachePosts}
