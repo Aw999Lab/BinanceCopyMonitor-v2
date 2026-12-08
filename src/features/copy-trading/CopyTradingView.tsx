@@ -199,7 +199,7 @@ export function CopyTradingView({
     if (loadingDetail && !activeSnap) {
       return (
         <div className="ct-container">
-          <button type="button" className="bn-btn-gray" onClick={handleBackToLobby}>
+          <button type="button" data-testid="ct-back-to-list" className="bn-btn-gray" onClick={handleBackToLobby}>
             ← 返回大厅
           </button>
           <div style={{ marginTop: 24, color: 'var(--color-SecondaryText)' }}>
@@ -212,7 +212,7 @@ export function CopyTradingView({
     if (detailError && !activeSnap) {
       return (
         <div className="ct-container">
-          <button type="button" className="bn-btn-gray" onClick={handleBackToLobby}>
+          <button type="button" data-testid="ct-back-to-list" className="bn-btn-gray" onClick={handleBackToLobby}>
             ← 返回大厅
           </button>
           <div style={{ marginTop: 24, color: 'var(--color-Sell)' }}>
@@ -275,7 +275,7 @@ export function CopyTradingView({
     // Keep detail container mounted if selectedId is active without a cached snapshot yet.
     return (
       <div className="ct-container">
-        <button type="button" className="bn-btn-gray" onClick={handleBackToLobby}>
+        <button type="button" data-testid="ct-back-to-list" className="bn-btn-gray" onClick={handleBackToLobby}>
           ← 返回大厅
         </button>
         <div style={{ marginTop: 24, color: 'var(--color-SecondaryText)' }}>

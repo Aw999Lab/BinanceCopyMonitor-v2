@@ -1,5 +1,27 @@
 export const name = 'copy-trading';
 
+const BACK_TO_LOBBY_NAME_RE = /^←\s*(?:返回带单列表|项目的列表|返回大厅)$/;
+
+export function getBackToLobbyButton(page) {
+  const testIdBtn = page.locator('button[data-testid="ct-back-to-list"]');
+  const roleBtn = page.getByRole('button', { name: BACK_TO_LOBBY_NAME_RE });
+  return typeof testIdBtn.or === 'function' ? testIdBtn.or(roleBtn).first() : roleBtn.first();
+}
+
+export async function ensureCopyLobbyReady(page) {
+  const lobbyTabBtn = page.getByRole('button', { name: '全部公域项目' });
+  const backBtn = getBackToLobbyButton(page);
+  if (typeof lobbyTabBtn.or === 'function') {
+    await lobbyTabBtn.or(backBtn).first().waitFor({ state: 'visible', timeout: 10000 });
+  }
+  if (!(await lobbyTabBtn.isVisible().catch(() => false))) {
+    if (await backBtn.isVisible().catch(() => false)) {
+      await backBtn.click();
+    }
+  }
+  await lobbyTabBtn.click();
+}
+
 export async function run(page, ctx) {
   await page.bringToFront().catch(() => {});
   const copyNavBtn = page.getByRole('button', { name: '跟单交易', exact: true });
@@ -7,8 +29,8 @@ export async function run(page, ctx) {
   await copyNavBtn.click();
   await page.locator('.ct-container').waitFor({ state: 'visible', timeout: 10000 });
 
-  // Ensure we're on the public lobby tab
-  await page.getByRole('button', { name: '全部公域项目' }).click();
+  // Ensure we're on the public lobby tab (recovering if a prior failure left detail view open)
+  await ensureCopyLobbyReady(page);
   await page.locator('.ct-card').first().waitFor({ state: 'visible', timeout: 15000 });
 
   // Pick a trader that is NOT already watched by the user so we can clean up safely
@@ -59,7 +81,7 @@ export async function run(page, ctx) {
     await ctx.screenshot('02-copy-trading-detail');
 
     // Return to lobby and confirm trader appears in "我的监控"
-    await page.getByRole('button', { name: /^← (返回带单列表|项目的列表|返回大厅)/ }).click();
+    await getBackToLobbyButton(page).click();
     await page.getByRole('button', { name: /我的监控/ }).click();
     await page.locator('.ct-container table tbody tr', { hasText: targetNickname }).first().waitFor({
       state: 'visible',
@@ -81,7 +103,7 @@ export async function run(page, ctx) {
         await removeBtn.click();
         await page.getByRole('button', { name: '观察池', exact: true }).waitFor({ state: 'visible', timeout: 8000 });
       }
-      const backBtn = page.getByRole('button', { name: /^← (返回带单列表|项目的列表|返回大厅)/ });
+      const backBtn = getBackToLobbyButton(page);
       if (await backBtn.isVisible().catch(() => false)) {
         await backBtn.click();
       }
