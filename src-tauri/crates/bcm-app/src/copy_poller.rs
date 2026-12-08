@@ -208,6 +208,9 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                         .storage
                         .save_trader_snapshot_json(&trader.portfolio_id, &json_str);
                 }
+                state
+                    .record_fresh_trader_snapshot(&curr_snap, curr_snap.fetched_at_ms)
+                    .await;
                 let _ = app.emit("trader-snapshot-updated", &curr_snap);
 
                 for (ev, first_in_burst) in alert_tracker.ingest_poll(&trader, &curr_snap) {

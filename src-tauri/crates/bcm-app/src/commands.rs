@@ -180,6 +180,7 @@ const GITHUB_RELEASES_LATEST_URL: &str =
 type InflightLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 type SquareFeedCacheKey = (u8, u32, u32, Option<String>);
 type SquareInflightLockMap = HashMap<SquareFeedCacheKey, Arc<tokio::sync::Mutex<()>>>;
+type TraderInflightLockMap = HashMap<String, Arc<tokio::sync::Mutex<()>>>;
 
 pub const BAPI_POOL_TIMEOUT_SECS: u64 = 10;
 
@@ -197,6 +198,8 @@ pub struct AppCoreState {
     pub derivatives_inflight: tokio::sync::Mutex<InflightLockMap>,
     pub square_feed_cache: RwLock<HashMap<SquareFeedCacheKey, SquareFeedPage>>,
     pub square_feed_inflight: tokio::sync::Mutex<SquareInflightLockMap>,
+    pub trader_snapshot_cache: RwLock<HashMap<(String, String), (i64, TraderFullSnapshot)>>,
+    pub trader_snapshot_inflight: tokio::sync::Mutex<TraderInflightLockMap>,
     pub recent_liquidations: RwLock<VecDeque<LiquidationOrderTick>>,
     pub futures_specs_cache: Arc<RwLock<HashMap<String, SymbolTradeSpec>>>,
     pub futures_ws_cancel: Mutex<Option<CancellationToken>>,
@@ -298,6 +301,8 @@ impl AppCoreState {
             derivatives_inflight: tokio::sync::Mutex::new(HashMap::new()),
             square_feed_cache: RwLock::new(HashMap::new()),
             square_feed_inflight: tokio::sync::Mutex::new(HashMap::new()),
+            trader_snapshot_cache: RwLock::new(HashMap::new()),
+            trader_snapshot_inflight: tokio::sync::Mutex::new(HashMap::new()),
             recent_liquidations: RwLock::new(VecDeque::new()),
             futures_specs_cache: Arc::new(RwLock::new(HashMap::new())),
             futures_ws_cancel: Mutex::new(None),
@@ -567,6 +572,159 @@ impl AppCoreState {
             w.insert(key, ov.clone());
         }
         Ok(ov)
+    }
+
+    pub const TRADER_SNAPSHOT_CACHE_TTL_MS: i64 = 15_000;
+    pub const TRADER_SNAPSHOT_POSITIONS_REUSE_TTL_MS: i64 = 30_000;
+
+    fn normalize_trader_snapshot_key(portfolio_id: &str, time_range: &str) -> (String, String) {
+        let pid = portfolio_id.trim().to_string();
+        let range = match time_range.trim().to_ascii_uppercase().as_str() {
+            "7D" => "7D",
+            "90D" => "90D",
+            "180D" => "180D",
+            _ => "30D",
+        }
+        .to_string();
+        (pid, range)
+    }
+
+    fn fresh_cached_snapshot_from_map(
+        cache: &HashMap<(String, String), (i64, TraderFullSnapshot)>,
+        key: &(String, String),
+        now_ms: i64,
+        max_age_ms: i64,
+    ) -> Option<TraderFullSnapshot> {
+        if max_age_ms <= 0 {
+            return None;
+        }
+        cache
+            .get(key)
+            .filter(|(_, snap)| now_ms.saturating_sub(snap.fetched_at_ms) <= max_age_ms)
+            .map(|(_, snap)| snap.clone())
+    }
+
+    fn fresh_positions_base_from_map(
+        cache: &HashMap<(String, String), (i64, TraderFullSnapshot)>,
+        pid: &str,
+        now_ms: i64,
+    ) -> Option<(i64, TraderFullSnapshot)> {
+        cache
+            .values()
+            .filter(|(pos_ts, snap)| {
+                snap.portfolio_id == pid
+                    && snap.status == bcm_core::PortfolioStatus::Active
+                    && now_ms.saturating_sub(*pos_ts)
+                        <= Self::TRADER_SNAPSHOT_POSITIONS_REUSE_TTL_MS
+            })
+            .max_by_key(|(pos_ts, _)| *pos_ts)
+            .cloned()
+    }
+
+    pub async fn record_fresh_trader_snapshot(&self, snap: &TraderFullSnapshot, positions_ts: i64) {
+        let key = Self::normalize_trader_snapshot_key(&snap.portfolio_id, &snap.time_range);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(snap.fetched_at_ms);
+        let mut w = self.trader_snapshot_cache.write().await;
+        let max_keep = Self::TRADER_SNAPSHOT_POSITIONS_REUSE_TTL_MS.max(Self::TRADER_SNAPSHOT_CACHE_TTL_MS);
+        w.retain(|_, (pts, s)| {
+            now_ms.saturating_sub(*pts) <= max_keep
+                || now_ms.saturating_sub(s.fetched_at_ms) <= Self::TRADER_SNAPSHOT_CACHE_TTL_MS
+        });
+        if w.len() >= 64 {
+            w.clear();
+        }
+        w.insert(key, (positions_ts, snap.clone()));
+    }
+
+    pub async fn get_or_fetch_trader_snapshot_with_client(
+        &self,
+        client: &CopyTradeClient,
+        portfolio_id: &str,
+        time_range: &str,
+        max_age_ms: i64,
+    ) -> Result<TraderFullSnapshot, BinanceNetError> {
+        let key = Self::normalize_trader_snapshot_key(portfolio_id, time_range);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        if let Some(hit) = {
+            let guard = self.trader_snapshot_cache.read().await;
+            Self::fresh_cached_snapshot_from_map(&guard, &key, now_ms, max_age_ms)
+        } {
+            return Ok(hit);
+        }
+
+        if max_age_ms > 0 {
+            if let Ok(Some(raw)) = self.storage.load_trader_snapshot_json(&key.0) {
+                if let Ok(persisted) = serde_json::from_str::<TraderFullSnapshot>(&raw) {
+                    if persisted.time_range == key.1
+                        && now_ms.saturating_sub(persisted.fetched_at_ms) <= max_age_ms
+                    {
+                        self.record_fresh_trader_snapshot(&persisted, persisted.fetched_at_ms)
+                            .await;
+                        return Ok(persisted);
+                    }
+                }
+            }
+        }
+
+        let pid_lock = {
+            let mut inflight = self.trader_snapshot_inflight.lock().await;
+            inflight.retain(|k, lock| k == &key.0 || Arc::strong_count(lock) > 1);
+            inflight
+                .entry(key.0.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _permit = pid_lock.lock().await;
+
+        let now_after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if let Some(hit) = {
+            let guard = self.trader_snapshot_cache.read().await;
+            Self::fresh_cached_snapshot_from_map(&guard, &key, now_after, max_age_ms)
+        } {
+            return Ok(hit);
+        }
+
+        let base_for_range_switch = {
+            let guard = self.trader_snapshot_cache.read().await;
+            Self::fresh_positions_base_from_map(&guard, &key.0, now_after)
+        };
+
+        let (snap, positions_ts) = if let Some((base_pos_ts, mut base)) = base_for_range_switch {
+            let stats = client.fetch_trader_range_stats(&key.0, &key.1).await?;
+            base.time_range = stats.time_range;
+            base.roi_30d = stats.roi_30d;
+            base.pnl_30d = stats.pnl_30d;
+            base.mdd_30d = stats.mdd_30d;
+            base.win_rate_30d = stats.win_rate_30d;
+            base.sharp_ratio = stats.sharp_ratio.or(base.sharp_ratio);
+            base.win_orders = stats.win_orders;
+            base.total_orders = stats.total_orders;
+            base.roi_curve = stats.roi_curve;
+            base.coin_preferences = stats.coin_preferences;
+            base.fetched_at_ms = stats.fetched_at_ms;
+            (base, base_pos_ts)
+        } else {
+            let marks = self.snapshot_mark_prices().await;
+            let fetched = client.fetch_trader_snapshot(&key.0, &key.1, &marks).await?;
+            let pos_ts = fetched.fetched_at_ms;
+            (fetched, pos_ts)
+        };
+
+        self.record_fresh_trader_snapshot(&snap, positions_ts).await;
+        if let Ok(raw) = serde_json::to_string(&snap) {
+            let _ = self.storage.save_trader_snapshot_json(&key.0, &raw);
+        }
+        Ok(snap)
     }
 
     pub async fn futures_client(&self) -> FuturesMarketClient {
@@ -1311,16 +1469,16 @@ pub async fn get_trader_snapshot(
     time_range: String,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<TraderFullSnapshot, String> {
-    let marks = state.snapshot_mark_prices().await;
     let client = state.copy_client().await;
-    let snap = client
-        .fetch_trader_snapshot(&portfolio_id, &time_range, &marks)
+    state
+        .get_or_fetch_trader_snapshot_with_client(
+            &client,
+            &portfolio_id,
+            &time_range,
+            AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
+        )
         .await
-        .map_err(|e| e.to_string())?;
-    if let Ok(raw) = serde_json::to_string(&snap) {
-        let _ = state.storage.save_trader_snapshot_json(&portfolio_id, &raw);
-    }
-    Ok(snap)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1690,22 +1848,21 @@ pub async fn compare_personal_with_trader(
         return Err("请选择要对照的带单员".into());
     }
     let range = time_range.unwrap_or_else(|| "30D".to_string());
-    let marks = state.snapshot_mark_prices().await;
     let personal_client = state.personal_client().await;
     let copy_client = state.copy_client().await;
 
     let (personal_res, trader_res) = tokio::join!(
         personal_client.fetch_personal_account(&api_key, &api_secret),
-        copy_client.fetch_trader_snapshot(&pid, &range, &marks)
+        state.get_or_fetch_trader_snapshot_with_client(
+            &copy_client,
+            &pid,
+            &range,
+            AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
+        )
     );
     let personal = personal_res.map_err(|e| e.to_string())?;
     let trader_snap = match trader_res {
-        Ok(sn) => {
-            if let Ok(raw) = serde_json::to_string(&sn) {
-                let _ = state.storage.save_trader_snapshot_json(&pid, &raw);
-            }
-            sn
-        }
+        Ok(sn) => sn,
         Err(live_err) => state
             .storage
             .load_trader_snapshot_json(&pid)
@@ -2857,5 +3014,150 @@ mod tests {
             .await
             .expect("reset neg");
         assert!((neg_res.config.risk.initial_capital_usdt - 10.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn test_get_or_fetch_trader_snapshot_coalesces_concurrent_and_reuses_cache_and_range_stats() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let detail_hits = Arc::new(AtomicUsize::new(0));
+        let orders_hits = Arc::new(AtomicUsize::new(0));
+        let perf_hits = Arc::new(AtomicUsize::new(0));
+
+        let dh = detail_hits.clone();
+        let oh = orders_hits.clone();
+        let ph = perf_hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let d = dh.clone();
+                let o = oh.clone();
+                let p = ph.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("lead-portfolio/detail?") {
+                        d.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        r#"{"code":"000000","data":{"leadPortfolioId":"5108371059752839168","nickname":"鎏渊","status":"ACTIVE","marginBalance":"100000.0","positionShow":false},"success":true}"#.to_string()
+                    } else if first.contains("order-history") {
+                        o.fetch_add(1, Ordering::SeqCst);
+                        r#"{"code":"000000","data":{"total":1,"list":[{"symbol":"BTCUSDT","side":"BUY","positionSide":"LONG","executedQty":0.5,"avgPrice":90000.0,"totalPnl":0.0,"orderTime":1796000000000,"orderUpdateTime":1796000000000}]},"success":true}"#.to_string()
+                    } else if first.contains("lead-portfolio/performance?") {
+                        p.fetch_add(1, Ordering::SeqCst);
+                        let roi = if first.contains("timeRange=7D") { 12.5 } else { 90.0 };
+                        format!(r#"{{"code":"000000","data":{{"roi":{roi},"pnl":1000.0,"mdd":5.0,"winRate":60.0,"winOrders":3,"totalOrder":5}},"success":true}}"#)
+                    } else if first.contains("lead-portfolio/chart-data?") {
+                        r#"{"code":"000000","data":[{"dateTime":1796000000000,"value":10.0}],"success":true}"#.to_string()
+                    } else if first.contains("lead-portfolio/performance/coin?") {
+                        r#"{"code":"000000","data":{"data":[{"asset":"BTC","volume":100.0}]},"success":true}"#.to_string()
+                    } else {
+                        r#"{"code":"000000","data":{"total":0,"list":[]},"success":true}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+        let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
+
+        // Concurrent 30D + 30D + 7D requests for the same pid serialize via per-pid inflight lock:
+        // only 1 full snapshot fetch (detail_hits=1, orders_hits=1), and 7D reuses positions + fetches range stats.
+        let (r1, r2, r3, r_7d_concurrent) = tokio::join!(
+            state.get_or_fetch_trader_snapshot_with_client(
+                &client,
+                "5108371059752839168",
+                "30D",
+                AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
+            ),
+            state.get_or_fetch_trader_snapshot_with_client(
+                &client,
+                "5108371059752839168",
+                "30D",
+                AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
+            ),
+            state.get_or_fetch_trader_snapshot_with_client(
+                &client,
+                "5108371059752839168",
+                "30D",
+                AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
+            ),
+            state.get_or_fetch_trader_snapshot_with_client(
+                &client,
+                "5108371059752839168",
+                "7D",
+                AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
+            ),
+        );
+        let s1 = r1.expect("s1");
+        let s2 = r2.expect("s2");
+        let s3 = r3.expect("s3");
+        let s7d = r_7d_concurrent.expect("7D concurrent stats switch");
+        let s4 = state
+            .get_or_fetch_trader_snapshot_with_client(
+                &client,
+                "5108371059752839168",
+                "30D",
+                AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
+            )
+            .await
+            .expect("s4 cached");
+
+        assert_eq!(s1.nickname, "鎏渊");
+        assert_eq!(s2.nickname, "鎏渊");
+        assert_eq!(s3.nickname, "鎏渊");
+        assert_eq!(s4.nickname, "鎏渊");
+        assert_eq!(s7d.time_range, "7D");
+        assert!((s7d.roi_30d - 12.5).abs() < 1e-6);
+        assert_eq!(s7d.positions.len(), s1.positions.len());
+        assert_eq!(detail_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(orders_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(perf_hits.load(Ordering::SeqCst), 2);
+
+        // Anti-daisy-chain check: even if fetched_at_ms is fresh, an aged positions_fetched_at_ms (>30s)
+        // must trigger a full fetch rather than reusing stale positions indefinitely.
+        {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let mut w = state.trader_snapshot_cache.write().await;
+            let stale_pos_ts = now_ms - AppCoreState::TRADER_SNAPSHOT_POSITIONS_REUSE_TTL_MS - 5_000;
+            for (_, (pts, snap)) in w.iter_mut() {
+                *pts = stale_pos_ts;
+                snap.fetched_at_ms = now_ms;
+            }
+        }
+        let s90d = state
+            .get_or_fetch_trader_snapshot_with_client(
+                &client,
+                "5108371059752839168",
+                "90D",
+                AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
+            )
+            .await
+            .expect("90D with stale positions must full-refetch");
+        assert_eq!(s90d.time_range, "90D");
+        assert_eq!(detail_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(orders_hits.load(Ordering::SeqCst), 2);
     }
 }
