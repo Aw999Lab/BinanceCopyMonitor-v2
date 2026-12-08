@@ -136,7 +136,7 @@
 
 ```mermaid
 flowchart TB
-    UI["React 19 + TypeScript 前端 (PC / Android 自适应)<br/>合约K线 · 跟单穿透 · 异动雷达 · 广场 · 学院"]
+    UI["React 19 + TypeScript 前端 (PC / Android 自适应)<br/>合约K线 · 跟单穿透 · 异动雷达 · AI 策略 · 广场 · 学院"]
     IPC["Tauri 2 强类型 IPC 桥接层 (bcm-app)"]
     CORE["bcm-core<br/>隐藏仓位回放 · 三口径杠杆 · 15s拆单 · 等比算仓"]
     ANOM["bcm-anomaly<br/>短线精灵 · 8档清算磁吸带 · 价格预警"]

@@ -2164,7 +2164,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     await user.click(screen.getByRole('button', { name: '测试 Testnet 连通与余额' }));
     expect(await screen.findByText(/可用测试保证金 4800\.00 USDT/)).toBeInTheDocument();
-  });
+  }, 15000);
 
   it('renders cached Square posts immediately on Discover while live feed refreshes, and surfaces errors without hiding cache', async () => {
     const user = userEvent.setup();

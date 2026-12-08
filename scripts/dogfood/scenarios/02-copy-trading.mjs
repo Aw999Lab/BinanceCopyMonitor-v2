@@ -59,7 +59,7 @@ export async function run(page, ctx) {
     await ctx.screenshot('02-copy-trading-detail');
 
     // Return to lobby and confirm trader appears in "我的监控"
-    await page.getByRole('button', { name: '← 返回带单列表' }).click();
+    await page.getByRole('button', { name: /^← (返回带单列表|项目的列表|返回大厅)/ }).click();
     await page.getByRole('button', { name: /我的监控/ }).click();
     await page.locator('.ct-container table tbody tr', { hasText: targetNickname }).first().waitFor({
       state: 'visible',
@@ -81,7 +81,7 @@ export async function run(page, ctx) {
         await removeBtn.click();
         await page.getByRole('button', { name: '观察池', exact: true }).waitFor({ state: 'visible', timeout: 8000 });
       }
-      const backBtn = page.getByRole('button', { name: '← 返回带单列表' });
+      const backBtn = page.getByRole('button', { name: /^← (返回带单列表|项目的列表|返回大厅)/ });
       if (await backBtn.isVisible().catch(() => false)) {
         await backBtn.click();
       }
