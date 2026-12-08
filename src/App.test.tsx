@@ -2199,7 +2199,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // Switching to News when News rejects must NOT leak stale Discover posts into News
     vi.mocked(bridge.querySquareFeed).mockRejectedValueOnce(new Error('News failed'));
-    await user.click(screen.getByRole('button', { name: '新闻' }));
+    await user.click(screen.getAllByRole('button', { name: '新闻' })[0]);
     expect(await screen.findByText(/拉取广场动态失败：.*News failed/)).toBeInTheDocument();
     expect(screen.queryByText(/最新广场快讯 \$ETH/)).not.toBeInTheDocument();
   });
