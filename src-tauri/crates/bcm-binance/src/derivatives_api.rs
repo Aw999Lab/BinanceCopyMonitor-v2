@@ -50,9 +50,13 @@ fn normalize_period(raw: &str) -> &'static str {
     }
 }
 
-type CoinGlassCache = Arc<RwLock<Option<(i64, HashMap<String, (f64, f64)>)>>>;
+pub type CoinGlassCache = Arc<RwLock<Option<(i64, HashMap<String, (f64, f64)>)>>>;
 
-fn build_cg_http_client(proxy_mode: &ProxyMode) -> reqwest::Client {
+pub fn new_cg_cache() -> CoinGlassCache {
+    Arc::new(RwLock::new(None))
+}
+
+pub fn build_cg_http_client(proxy_mode: &ProxyMode) -> reqwest::Client {
     ensure_rustls_provider();
     let mut b = reqwest::Client::builder().timeout(Duration::from_millis(2_500));
     match proxy_mode {
@@ -65,6 +69,51 @@ fn build_cg_http_client(proxy_mode: &ProxyMode) -> reqwest::Client {
         }
     }
     b.build().unwrap_or_default()
+}
+
+#[derive(Debug, Clone)]
+pub struct DerivativesHttpPool {
+    proxy_mode: ProxyMode,
+    cg_client: reqwest::Client,
+    cg_cache: CoinGlassCache,
+}
+
+impl DerivativesHttpPool {
+    pub fn new(proxy_mode: &ProxyMode) -> Self {
+        Self {
+            proxy_mode: proxy_mode.clone(),
+            cg_client: build_cg_http_client(proxy_mode),
+            cg_cache: new_cg_cache(),
+        }
+    }
+
+    pub fn update_proxy(&mut self, proxy_mode: &ProxyMode) {
+        if &self.proxy_mode != proxy_mode {
+            self.proxy_mode = proxy_mode.clone();
+            self.cg_client = build_cg_http_client(proxy_mode);
+        }
+    }
+
+    pub fn client_for(
+        &mut self,
+        pool: Arc<EndpointPool>,
+        proxy_mode: &ProxyMode,
+    ) -> DerivativesClient {
+        self.update_proxy(proxy_mode);
+        DerivativesClient::with_shared(pool, self.cg_client.clone(), self.cg_cache.clone())
+    }
+
+    pub fn matches_proxy(&self, proxy_mode: &ProxyMode) -> bool {
+        &self.proxy_mode == proxy_mode
+    }
+
+    pub fn build_client(&self, pool: Arc<EndpointPool>) -> DerivativesClient {
+        DerivativesClient::with_shared(pool, self.cg_client.clone(), self.cg_cache.clone())
+    }
+
+    pub fn cg_cache(&self) -> &CoinGlassCache {
+        &self.cg_cache
+    }
 }
 
 fn parse_oi_series_json(oi_root: &Value) -> Vec<OiSeriesPoint> {
@@ -106,15 +155,27 @@ impl DerivativesClient {
     }
 
     pub fn with_proxy(pool: Arc<EndpointPool>, proxy_mode: &ProxyMode) -> Self {
+        Self::with_shared(pool, build_cg_http_client(proxy_mode), new_cg_cache())
+    }
+
+    pub fn with_shared(
+        pool: Arc<EndpointPool>,
+        cg_client: reqwest::Client,
+        cg_cache: CoinGlassCache,
+    ) -> Self {
         Self {
             pool,
-            cg_client: build_cg_http_client(proxy_mode),
-            cg_cache: Arc::new(RwLock::new(None)),
+            cg_client,
+            cg_cache,
         }
     }
 
     pub fn pool(&self) -> Arc<EndpointPool> {
         self.pool.clone()
+    }
+
+    pub fn cg_cache(&self) -> &CoinGlassCache {
+        &self.cg_cache
     }
 
     pub async fn fetch_perpetual_funding_rates(

@@ -43,7 +43,7 @@ pub struct PriceAlertRule {
     pub created_at_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
 #[serde(default)]
 #[ts(export)]
 pub struct AnomalyRuleConfig {
@@ -131,6 +131,11 @@ struct SymbolWindow {
 }
 
 const STAGE_EXTREME_MIN_BREAKOUT_RATIO: f64 = 0.0001;
+const MAX_ELF_WINDOWS: usize = 128;
+const MAX_ELF_COOLDOWNS: usize = 2048;
+const ELF_WINDOW_IDLE_EVICT_MS: i64 = 3_600_000;
+const ELF_LIQ_CASCADE_WINDOW_MS: i64 = 60_000;
+const ELF_PRUNE_INTERVAL_MS: i64 = 60_000;
 
 fn is_full_24h_ticker(tick: &TickerTick) -> bool {
     tick.open_price.is_finite()
@@ -147,6 +152,7 @@ pub struct ShortTermElfEngine {
     windows: HashMap<String, SymbolWindow>,
     liq_cascades: HashMap<(String, bool), VecDeque<(i64, f64)>>,
     cooldowns: HashMap<String, i64>,
+    last_prune_ms: i64,
     seq: u64,
 }
 
@@ -176,6 +182,96 @@ fn major_integer_step(symbol: &str, price: f64) -> Option<f64> {
 impl ShortTermElfEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn windows_len(&self) -> usize {
+        self.windows.len()
+    }
+
+    pub fn liq_cascades_len(&self) -> usize {
+        self.liq_cascades.len()
+    }
+
+    pub fn cooldowns_len(&self) -> usize {
+        self.cooldowns.len()
+    }
+
+    pub fn prune_stale(&mut self, now_ms: i64, max_cooldown_ms: i64) {
+        if now_ms <= 0 {
+            return;
+        }
+        self.last_prune_ms = now_ms;
+
+        self.liq_cascades.retain(|_, dq| {
+            while let Some(&(old_ts, _)) = dq.front() {
+                if now_ms.saturating_sub(old_ts) > ELF_LIQ_CASCADE_WINDOW_MS {
+                    dq.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !dq.is_empty()
+        });
+
+        let keep_cd_ms = max_cooldown_ms.max(60_000);
+        self.cooldowns
+            .retain(|_, &mut last_ms| now_ms.saturating_sub(last_ms) < keep_cd_ms);
+        while self.cooldowns.len() > MAX_ELF_COOLDOWNS {
+            if let Some(oldest_key) = self
+                .cooldowns
+                .iter()
+                .min_by_key(|(_, &last_ms)| last_ms)
+                .map(|(k, _)| k.clone())
+            {
+                self.cooldowns.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+
+        self.windows.retain(|_, win| {
+            let last_ts = match (win.last_price_ts, win.last_full_24h_ts) {
+                (Some(a), Some(b)) => a.max(b),
+                (Some(a), None) | (None, Some(a)) => a,
+                (None, None) => return false,
+            };
+            now_ms.saturating_sub(last_ts) <= ELF_WINDOW_IDLE_EVICT_MS
+        });
+        while self.windows.len() > MAX_ELF_WINDOWS {
+            if let Some(oldest_sym) = self
+                .windows
+                .iter()
+                .min_by_key(|(_, win)| {
+                    win.last_price_ts
+                        .or(win.last_full_24h_ts)
+                        .unwrap_or(i64::MIN)
+                })
+                .map(|(k, _)| k.clone())
+            {
+                self.windows.remove(&oldest_sym);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn maybe_prune(&mut self, now_ms: i64, config: &AnomalyRuleConfig) {
+        if now_ms <= 0 {
+            return;
+        }
+        let need_periodic = now_ms.saturating_sub(self.last_prune_ms) >= ELF_PRUNE_INTERVAL_MS;
+        let over_soft_cap = now_ms != self.last_prune_ms
+            && (self.cooldowns.len() > 512
+                || self.liq_cascades.len() > 256
+                || self.windows.len() > MAX_ELF_WINDOWS);
+        if need_periodic
+            || over_soft_cap
+            || self.cooldowns.len() > MAX_ELF_COOLDOWNS
+            || self.windows.len() > MAX_ELF_WINDOWS
+        {
+            let cd_ms = (config.symbol_cooldown_secs.max(5) as i64) * 1_000;
+            self.prune_stale(now_ms, cd_ms);
+        }
     }
 
     fn next_id(&mut self, prefix: &str, sym: &str, ts: i64) -> String {
@@ -460,6 +556,7 @@ impl ShortTermElfEngine {
             return out;
         }
         let Some(prev_p) = prev_price else {
+            self.maybe_prune(ts, config);
             return out;
         };
 
@@ -678,6 +775,7 @@ impl ShortTermElfEngine {
             }
         }
 
+        self.maybe_prune(ts, config);
         out
     }
 
@@ -688,6 +786,7 @@ impl ShortTermElfEngine {
     ) -> Option<AnomalyEmission> {
         let notional = trade.price * trade.qty;
         if !notional.is_finite() || notional < config.whale_trade_usdt {
+            self.maybe_prune(trade.timestamp_ms, config);
             return None;
         }
         let sym = trade.symbol.trim().to_ascii_uppercase();
@@ -695,6 +794,7 @@ impl ShortTermElfEngine {
         let is_taker_buy = !trade.is_buyer_maker;
         let key = format!("elf:{sym}:whale:{is_taker_buy}");
         if !self.try_claim_cooldown(&key, trade.timestamp_ms, 30_000) {
+            self.maybe_prune(trade.timestamp_ms, config);
             return None;
         }
         let act = if is_taker_buy {
@@ -702,7 +802,7 @@ impl ShortTermElfEngine {
         } else {
             "主力大笔主动砸盘卖出"
         };
-        Some(self.build_emission(
+        let em = self.build_emission(
             AnomalyKind::WhaleTrade,
             &sym,
             is_taker_buy,
@@ -718,7 +818,9 @@ impl ShortTermElfEngine {
             key,
             trade.timestamp_ms,
             None,
-        ))
+        );
+        self.maybe_prune(trade.timestamp_ms, config);
+        Some(em)
     }
 
     pub fn ingest_liquidation(
@@ -754,10 +856,11 @@ impl ShortTermElfEngine {
         let side_cn = if is_long_liquidated { "多单" } else { "空单" };
         let cd_ms = (config.symbol_cooldown_secs.max(5) as i64) * 1_000;
 
+        let mut emission = None;
         if sum_60s >= config.cascade_liq_60s_usdt {
             let key = format!("elf:{sym}:liq_cascade:{is_long_liquidated}");
             if self.try_claim_cooldown(&key, ts, cd_ms) {
-                return Some(self.build_emission(
+                emission = Some(self.build_emission(
                     AnomalyKind::LargeLiquidation,
                     &sym,
                     is_bullish,
@@ -777,10 +880,10 @@ impl ShortTermElfEngine {
             }
         }
 
-        if liq.notional_usdt >= config.single_liq_usdt {
+        if emission.is_none() && liq.notional_usdt >= config.single_liq_usdt {
             let key = format!("elf:{sym}:liq_single:{is_long_liquidated}");
             if self.try_claim_cooldown(&key, ts, 15_000) {
-                return Some(self.build_emission(
+                emission = Some(self.build_emission(
                     AnomalyKind::LargeLiquidation,
                     &sym,
                     is_bullish,
@@ -800,7 +903,8 @@ impl ShortTermElfEngine {
             }
         }
 
-        None
+        self.maybe_prune(ts, config);
+        emission
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -869,6 +973,7 @@ impl ShortTermElfEngine {
             }
         }
 
+        self.maybe_prune(now_ms, config);
         out
     }
 }
@@ -1455,5 +1560,67 @@ mod tests {
         assert!(neg_em.item.is_bullish);
         assert!(neg_em.item.headline.contains("-0.3022%"));
         assert!(neg_em.item.detail.contains("负费率极值"));
+    }
+
+    #[test]
+    fn test_elf_engine_prunes_expired_cooldowns_liquidations_and_idle_windows() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![];
+
+        // Seed 200 distinct symbols in windows & liquidations & funding cooldowns at t0 = 100_000
+        let t0 = 100_000_i64;
+        for i in 0..200 {
+            let sym = format!("ALT{i}USDT");
+            let _ = engine.ingest_ticker(
+                &mk_tick(&sym, 100.0, 105.0, 95.0, 1e6, t0 + (i as i64)),
+                &cfg,
+                &mut rules,
+            );
+            let _ = engine.ingest_liquidation(
+                &LiquidationOrderTick {
+                    symbol: sym.clone(),
+                    side: "SELL".into(),
+                    price: 100.0,
+                    qty: 1500.0,
+                    notional_usdt: 150_000.0,
+                    timestamp_ms: t0 + (i as i64),
+                },
+                &cfg,
+            );
+            let _ = engine.ingest_funding_and_oi(&sym, 100.0, 0.25, 0.0, 0.0, t0, &cfg);
+        }
+
+        assert!(
+            engine.windows_len() <= MAX_ELF_WINDOWS,
+            "windows must remain capped at {MAX_ELF_WINDOWS}, got {}",
+            engine.windows_len()
+        );
+        assert!(engine.liq_cascades_len() > 0);
+        assert!(engine.cooldowns_len() >= 200);
+
+        // Advance past liquidation 60s window and 300s symbol cooldown (plus 1h window idle)
+        let t_later = t0 + 4_000_000;
+        let _ = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 50_000.0, 50_500.0, 49_500.0, 1e9, t_later),
+            &cfg,
+            &mut rules,
+        );
+
+        assert_eq!(
+            engine.liq_cascades_len(),
+            0,
+            "expired >60s liquidation queues must be evicted"
+        );
+        assert_eq!(
+            engine.cooldowns_len(),
+            0,
+            "expired cooldown entries must be evicted"
+        );
+        assert_eq!(
+            engine.windows_len(),
+            1,
+            "idle symbol windows (>1h) must be evicted leaving only active BTCUSDT"
+        );
     }
 }
