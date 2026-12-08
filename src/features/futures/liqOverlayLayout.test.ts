@@ -112,4 +112,43 @@ describe('liqOverlayLayout', () => {
     expect(pills[0].x).toBeGreaterThanOrEqual(candlePlotW + 4);
     expect(pills[0].bgColor).toContain('255, 255, 255');
   });
+
+  it('shifts liquidation band pills away from the live price avoidY line when free slots exist', () => {
+    const plotW = 688;
+    const { candlePlotW } = computeChartPlotGeometry(plotW);
+    const priceToY = () => 180;
+    const bands = [makeBand(100, false, 46800, 46950, 166_190_000)];
+
+    const { pills } = layoutLiquidationBandOverlays({
+      bands,
+      candlePlotW,
+      plotW,
+      topPad: 42,
+      plotBot: 342,
+      priceToY,
+      hoverY: null,
+      avoidY: 180,
+      isLight: false,
+      formatCompactUsd: formatUsd,
+    });
+
+    expect(pills).toHaveLength(1);
+    expect(pills[0].y + pills[0].h < 179 || pills[0].y > 181).toBe(true);
+  });
+
+  it('skips bands whose priceToY projection returns non-finite values', () => {
+    const { bandRects, pills } = layoutLiquidationBandOverlays({
+      bands: [makeBand(100, false, 46800, 46950, 166_190_000)],
+      candlePlotW: 578,
+      plotW: 688,
+      topPad: 42,
+      plotBot: 342,
+      priceToY: () => Number.NaN,
+      hoverY: null,
+      isLight: false,
+      formatCompactUsd: formatUsd,
+    });
+    expect(bandRects).toHaveLength(0);
+    expect(pills).toHaveLength(0);
+  });
 });

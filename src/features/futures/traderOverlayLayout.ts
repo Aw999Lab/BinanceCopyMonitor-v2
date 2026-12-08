@@ -1,0 +1,340 @@
+export interface ChartObstacleBox {
+  x1: number;
+  x2: number;
+  y1: number;
+  y2: number;
+}
+
+export interface TraderOverlayPillInput {
+  id: string;
+  kind: 'entry' | 'liq';
+  isBenchmark: boolean;
+  lineY: number;
+  text: string;
+  priceText: string;
+  textColor: string;
+  bgColor: string;
+  borderColor: string;
+  preferSide: 'above' | 'below';
+}
+
+export interface TraderOverlayPillLayout {
+  id: string;
+  kind: 'entry' | 'liq';
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text: string;
+  textX: number;
+  textY: number;
+  textColor: string;
+  bgColor: string;
+  borderColor: string;
+  lineY: number;
+  leaderX: number | null;
+  leaderFromY: number;
+  leaderToY: number;
+}
+
+export interface TraderAxisTagLayout {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  text: string;
+  textX: number;
+  textY: number;
+  textColor: string;
+  bgColor: string;
+  borderColor: string;
+}
+
+export interface TraderOverlayLayoutInput {
+  items: TraderOverlayPillInput[];
+  obstacles: ChartObstacleBox[];
+  candlePlotW: number;
+  plotW: number;
+  axisW: number;
+  topPad: number;
+  plotBot: number;
+  isLight: boolean;
+  measureTextWidth?: (text: string) => number;
+  measureAxisTextWidth?: (text: string) => number;
+}
+
+export interface TraderOverlayLayoutResult {
+  pills: TraderOverlayPillLayout[];
+  axisTags: TraderAxisTagLayout[];
+}
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, val));
+}
+
+function rectIntersectionArea(
+  ax1: number,
+  ay1: number,
+  ax2: number,
+  ay2: number,
+  bx1: number,
+  by1: number,
+  bx2: number,
+  by2: number,
+): number {
+  const ix = Math.min(ax2, bx2) - Math.max(ax1, bx1);
+  if (ix <= 0) return 0;
+  const iy = Math.min(ay2, by2) - Math.max(ay1, by1);
+  if (iy <= 0) return 0;
+  return ix * iy;
+}
+
+function fitTextToWidth(
+  text: string,
+  maxTextW: number,
+  measureTextWidth: (text: string) => number,
+): string {
+  if (measureTextWidth(text) <= maxTextW || text.length <= 2) return text;
+  let end = text.length - 1;
+  while (end > 1 && measureTextWidth(`${text.slice(0, end)}…`) > maxTextW) {
+    end -= 1;
+  }
+  return `${text.slice(0, end)}…`;
+}
+
+/**
+ * Computes non-overlapping translucent pill badges for watched-trader entry and
+ * liquidation lines inside the candlestick plot area (clearing candlesticks, MAs,
+ * and sibling trader pills) plus de-overlapped price badges on the right axis.
+ */
+export function layoutTraderOverlayPills({
+  items,
+  obstacles,
+  candlePlotW,
+  plotW,
+  axisW,
+  topPad,
+  plotBot,
+  isLight,
+  measureTextWidth = (text) => text.length * 6,
+  measureAxisTextWidth = (text) => text.length * 5.5,
+}: TraderOverlayLayoutInput): TraderOverlayLayoutResult {
+  if (items.length === 0 || !Number.isFinite(candlePlotW) || candlePlotW < 36) {
+    return { pills: [], axisTags: [] };
+  }
+
+  const finiteItems = items.filter((item) => Number.isFinite(item.lineY));
+  if (finiteItems.length === 0) {
+    return { pills: [], axisTags: [] };
+  }
+
+  // Prioritize benchmark trader labels first while preserving original order within ties
+  const ordered = finiteItems
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => {
+      if (a.item.isBenchmark !== b.item.isBenchmark) {
+        return a.item.isBenchmark ? -1 : 1;
+      }
+      return a.index - b.index;
+    });
+
+  const pillH = 18;
+  const padX = 6;
+  const minX = 6;
+  const maxAllowedW = Math.max(24, candlePlotW - minX * 2);
+  const minY = topPad + 2;
+  const maxY = Math.max(minY, plotBot - pillH - 2);
+  const pills: TraderOverlayPillLayout[] = [];
+
+  for (const { item } of ordered) {
+    const fittedText = fitTextToWidth(item.text, Math.max(24, maxAllowedW - padX * 2), measureTextWidth);
+    const pillW = Math.min(maxAllowedW, Math.ceil(measureTextWidth(fittedText)) + padX * 2);
+    const maxX = Math.max(minX, candlePlotW - pillW - 6);
+    const leftAnchorX = clamp(8, minX, maxX);
+
+    const rawXs: number[] = [leftAnchorX];
+    if (maxX > minX) {
+      const xStep = Math.max(24, Math.floor((maxX - minX) / 8));
+      for (let x = minX; x <= maxX; x += xStep) {
+        rawXs.push(Math.round(x));
+      }
+      rawXs.push(Math.round(maxX));
+    }
+    const candidateXs = Array.from(new Set(rawXs));
+
+    const yStep = pillH + 3;
+    const aboveY = clamp(Math.round(item.lineY - pillH - 3), minY, maxY);
+    const belowY = clamp(Math.round(item.lineY + 3), minY, maxY);
+    const primaryY = item.preferSide === 'above' ? aboveY : belowY;
+    const secondaryY = item.preferSide === 'above' ? belowY : aboveY;
+    const rawYs: number[] = [primaryY, secondaryY];
+    for (let k = 1; k <= 8; k += 1) {
+      rawYs.push(clamp(primaryY - yStep * k, minY, maxY));
+      rawYs.push(clamp(primaryY + yStep * k, minY, maxY));
+    }
+    for (let y = minY; y <= maxY; y += yStep) {
+      rawYs.push(Math.round(y));
+    }
+    rawYs.push(Math.round(maxY));
+    const candidateYs = Array.from(new Set(rawYs));
+
+    interface ScoredCandidate {
+      x: number;
+      y: number;
+      pillOverlapArea: number;
+      obstacleHits: number;
+      obstacleArea: number;
+      straddlesLine: number;
+      dy: number;
+      dx: number;
+      sameSidePenalty: number;
+    }
+
+    const candidates: ScoredCandidate[] = [];
+    for (const cy of candidateYs) {
+      for (const cx of candidateXs) {
+        let pillOverlapArea = 0;
+        for (const placed of pills) {
+          pillOverlapArea += rectIntersectionArea(
+            cx - 2,
+            cy - 1,
+            cx + pillW + 2,
+            cy + pillH + 2,
+            placed.x - 2,
+            placed.y - 1,
+            placed.x + placed.w + 2,
+            placed.y + placed.h + 2,
+          );
+        }
+
+        let obstacleHits = 0;
+        let obstacleArea = 0;
+        for (const obs of obstacles) {
+          const area = rectIntersectionArea(
+            cx - 2,
+            cy - 2,
+            cx + pillW + 2,
+            cy + pillH + 2,
+            obs.x1,
+            obs.y1,
+            obs.x2,
+            obs.y2,
+          );
+          if (area > 0) {
+            obstacleHits += 1;
+            obstacleArea += area;
+          }
+        }
+
+        const pillCenterY = cy + pillH / 2;
+        const straddlesLine = cy < item.lineY && cy + pillH > item.lineY ? 1 : 0;
+        const dy = Math.abs(cy - primaryY) + straddlesLine * 14;
+        const isPreferredSide =
+          item.preferSide === 'above' ? pillCenterY <= item.lineY : pillCenterY >= item.lineY;
+        const sameSidePenalty = isPreferredSide && dy <= pillH + 6 ? 0 : 1;
+
+        candidates.push({
+          x: cx,
+          y: cy,
+          pillOverlapArea,
+          obstacleHits,
+          obstacleArea,
+          straddlesLine,
+          dy,
+          dx: Math.abs(cx - leftAnchorX),
+          sameSidePenalty,
+        });
+      }
+    }
+
+    const freeCandidates = candidates.filter((c) => c.pillOverlapArea === 0);
+    const pool = freeCandidates.length > 0 ? freeCandidates : candidates;
+    pool.sort((a, b) => {
+      if (freeCandidates.length === 0 && a.pillOverlapArea !== b.pillOverlapArea) {
+        return a.pillOverlapArea - b.pillOverlapArea;
+      }
+      const aClear = a.obstacleHits === 0;
+      const bClear = b.obstacleHits === 0;
+      if (aClear !== bClear) return aClear ? -1 : 1;
+      if (!aClear && !bClear) {
+        const aAreaBucket = Math.round(a.obstacleArea / 40);
+        const bAreaBucket = Math.round(b.obstacleArea / 40);
+        if (aAreaBucket !== bAreaBucket) return aAreaBucket - bAreaBucket;
+      }
+      const aDyBucket = Math.round(a.dy / 6);
+      const bDyBucket = Math.round(b.dy / 6);
+      if (aDyBucket !== bDyBucket) return aDyBucket - bDyBucket;
+      if (a.straddlesLine !== b.straddlesLine) return a.straddlesLine - b.straddlesLine;
+      if (a.sameSidePenalty !== b.sameSidePenalty) return a.sameSidePenalty - b.sameSidePenalty;
+      if (a.dy !== b.dy) return a.dy - b.dy;
+      return a.dx - b.dx;
+    });
+
+    const best = pool[0];
+    const needsLeader = best.y > item.lineY + 6 || best.y + pillH < item.lineY - 6;
+    const leaderX = needsLeader ? Math.min(best.x + pillW - 4, best.x + 12) : null;
+    const leaderToY = best.y > item.lineY ? best.y : best.y + pillH;
+
+    pills.push({
+      id: item.id,
+      kind: item.kind,
+      x: best.x,
+      y: best.y,
+      w: pillW,
+      h: pillH,
+      text: fittedText,
+      textX: best.x + padX,
+      textY: best.y + 13,
+      textColor: item.textColor,
+      bgColor: item.bgColor,
+      borderColor: item.borderColor,
+      lineY: item.lineY,
+      leaderX,
+      leaderFromY: item.lineY,
+      leaderToY,
+    });
+  }
+
+  // Compact price tags in the right price axis (de-overlapped vertically)
+  const axisTags: TraderAxisTagLayout[] = [];
+  const tagW = Math.max(24, axisW - 4);
+  const tagH = 15;
+  const tagX = plotW + 2;
+  const axisMinY = topPad;
+  const axisMaxY = Math.max(axisMinY, plotBot - tagH);
+  const axisBg = isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(24, 26, 32, 0.94)';
+
+  for (const { item } of ordered) {
+    const idealTagY = clamp(Math.round(item.lineY - tagH / 2), axisMinY, axisMaxY);
+    const axisCandidates = [idealTagY];
+    for (let k = 1; k <= 8; k += 1) {
+      axisCandidates.push(clamp(idealTagY - (tagH + 2) * k, axisMinY, axisMaxY));
+      axisCandidates.push(clamp(idealTagY + (tagH + 2) * k, axisMinY, axisMaxY));
+    }
+    const chosenTagY = Array.from(new Set(axisCandidates)).find(
+      (cy) => !axisTags.some((placed) => Math.abs(cy - placed.y) < tagH + 1),
+    );
+    if (chosenTagY === undefined) continue;
+    const fittedAxisText = fitTextToWidth(
+      item.priceText,
+      Math.max(16, tagW - 6),
+      measureAxisTextWidth,
+    );
+    axisTags.push({
+      id: item.id,
+      x: tagX,
+      y: chosenTagY,
+      w: tagW,
+      h: tagH,
+      text: fittedAxisText,
+      textX: tagX + 4,
+      textY: chosenTagY + 11,
+      textColor: item.textColor,
+      bgColor: axisBg,
+      borderColor: item.borderColor,
+    });
+  }
+
+  return { pills, axisTags };
+}

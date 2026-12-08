@@ -34,6 +34,11 @@ import {
   computeChartPlotGeometry,
   layoutLiquidationBandOverlays,
 } from './liqOverlayLayout';
+import {
+  type ChartObstacleBox,
+  layoutTraderOverlayPills,
+  type TraderOverlayPillInput,
+} from './traderOverlayLayout';
 import { isElfItemBullish, sortElfAnomaliesDesc } from '../anomaly-radar/elfFeed';
 import { sanitizeFundingIntervalHours } from '../anomaly-radar/fundingMath';
 import { type TickerStore, useTicker } from '../../stores/tickerStore';
@@ -183,6 +188,42 @@ function syncCanvasSize(cvs: HTMLCanvasElement, width: number, height: number) {
   if (cvs.height !== height) cvs.height = height;
 }
 
+function drawRoundedPillFrame(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+  bg: string,
+  border: string,
+) {
+  ctx.fillStyle = bg;
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 1;
+  if (typeof ctx.roundRect === 'function') {
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+    ctx.fill();
+    ctx.stroke();
+  } else {
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeRect(x, y, w, h);
+  }
+}
+
+function computeChartFrame(width: number, height: number) {
+  const axisW = 72;
+  const plotW = Math.max(120, width - axisW);
+  const { candlePlotW } = computeChartPlotGeometry(plotW);
+  // Reserve extra top clearance on narrow mobile viewports where OHLC+MA HUD wraps to 3 rows
+  const topPad = width < 460 ? 66 : 42;
+  const volH = 68;
+  const plotH = Math.max(140, height - topPad - volH - 18);
+  const plotBot = topPad + plotH;
+  return { axisW, plotW, candlePlotW, topPad, volH, plotH, plotBot };
+}
+
 function computeChartScale({
   width,
   height,
@@ -204,13 +245,7 @@ function computeChartScale({
   fitAllLiqBands: boolean;
   liquidationBands: DerivativesOverview['liquidation_bands'];
 }) {
-  const axisW = 72;
-  const plotW = Math.max(120, width - axisW);
-  const { candlePlotW } = computeChartPlotGeometry(plotW);
-  const topPad = 42;
-  const volH = 68;
-  const plotH = Math.max(140, height - topPad - volH - 18);
-  const plotBot = topPad + plotH;
+  const { axisW, plotW, candlePlotW, topPad, volH, plotH, plotBot } = computeChartFrame(width, height);
 
   let minP = Math.min(...visibleBars.map((b) => b.low));
   let maxP = Math.max(...visibleBars.map((b) => b.high));
@@ -233,8 +268,12 @@ function computeChartScale({
 
   if (showLiqOverlay && fitAllLiqBands) {
     for (const band of liquidationBands) {
-      minP = Math.min(minP, band.band_low);
-      maxP = Math.max(maxP, band.band_high);
+      if (Number.isFinite(band.band_low)) {
+        minP = Math.min(minP, band.band_low);
+      }
+      if (Number.isFinite(band.band_high)) {
+        maxP = Math.max(maxP, band.band_high);
+      }
     }
   }
 
@@ -944,13 +983,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
       ctx.fillRect(0, 0, width, height);
 
-      const axisW = 72;
-      const plotW = Math.max(120, width - axisW);
-      const { candlePlotW } = computeChartPlotGeometry(plotW);
-      const topPad = 42;
-      const volH = 68;
-      const plotH = Math.max(140, height - topPad - volH - 18);
-      const plotBot = topPad + plotH;
+      const { axisW, plotW, candlePlotW, topPad, volH, plotH, plotBot } = computeChartFrame(
+        width,
+        height,
+      );
 
       // Grid lines
       ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(193,204,219,0.07)';
@@ -1043,7 +1079,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         ctx.fillRect(cx - bodyW / 2, height - 6 - vh, bodyW, vh);
       }
 
-      // Candlesticks
+      // Candlesticks & obstacle bounding boxes for overlay label avoidance
+      const obstacles: ChartObstacleBox[] = [];
       for (let i = 0; i < visibleBars.length; i += 1) {
         const b = visibleBars[i];
         const bull = b.close >= b.open;
@@ -1062,6 +1099,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         const top = Math.min(yOpen, yClose);
         const h = Math.max(1.5, Math.abs(yClose - yOpen));
         ctx.fillRect(cx - bodyW / 2, top, bodyW, h);
+        obstacles.push({
+          x1: cx - bodyW / 2 - 2,
+          x2: cx + bodyW / 2 + 2,
+          y1: Math.min(yHigh, yLow) - 2,
+          y2: Math.max(yHigh, yLow) + 2,
+        });
       }
 
       // MA(7 / 25 / 99) curves
@@ -1070,9 +1113,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         ctx.lineWidth = 1.25;
         ctx.beginPath();
         let started = false;
+        let prevCy: number | null = null;
         for (let i = 0; i < visibleBars.length; i += 1) {
           const v = series[startIdx + i];
-          if (v === null || v === undefined) continue;
+          if (v === null || v === undefined) {
+            prevCy = null;
+            continue;
+          }
           const cx = i * slotW + slotW * 0.5;
           const cy = priceToY(v);
           if (!started) {
@@ -1081,6 +1128,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           } else {
             ctx.lineTo(cx, cy);
           }
+          obstacles.push({
+            x1: cx - slotW * 0.5,
+            x2: cx + slotW * 0.5,
+            y1: (prevCy !== null ? Math.min(prevCy, cy) : cy) - 2,
+            y2: (prevCy !== null ? Math.max(prevCy, cy) : cy) + 2,
+          });
+          prevCy = cy;
         }
         if (started) ctx.stroke();
       };
@@ -1088,15 +1142,33 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       drawMa(ma25All, '#EB40B5');
       drawMa(ma99All, '#7358FF');
 
-      // Watched Trader Entry Avg + Liquidation Estimate Lines
+      // Watched Trader Entry Avg + Liquidation Estimate Lines & Pill Labels
       if (showTraderOverlay) {
+        const pillInputs: TraderOverlayPillInput[] = [];
+        const pillBg = isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(24, 26, 32, 0.92)';
+
         for (const line of traderOverlayLines) {
           const entryY = priceToY(line.pos.entry_price);
           if (entryY >= topPad - 6 && entryY <= plotBot + 6) {
             const clampedEntryY = Math.min(plotBot, Math.max(topPad, entryY));
+            const entryLineColor = line.isBenchmark
+              ? isLight
+                ? '#946200'
+                : '#FCD535'
+              : isLight
+                ? '#1565D8'
+                : '#4DA1FF';
+            const entryBorderColor = line.isBenchmark
+              ? isLight
+                ? 'rgba(148, 98, 0, 0.72)'
+                : 'rgba(252, 213, 53, 0.72)'
+              : isLight
+                ? 'rgba(21, 101, 216, 0.72)'
+                : 'rgba(77, 161, 255, 0.72)';
+
             ctx.save();
             ctx.setLineDash([6, 4]);
-            ctx.strokeStyle = line.isBenchmark ? '#FCD535' : '#1E80FF';
+            ctx.strokeStyle = entryLineColor;
             ctx.lineWidth = 1.5;
             ctx.beginPath();
             ctx.moveTo(0, clampedEntryY);
@@ -1108,36 +1180,103 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             const levTag = line.pos.leverage
               ? `${line.pos.leverage_inferred ? '~' : ''}${line.pos.leverage}x`
               : '全仓';
-            ctx.fillStyle = line.isBenchmark ? '#FCD535' : '#1E80FF';
-            ctx.font = '11px Arial';
-            ctx.fillText(
-              `[${line.nickname}] ${sideTag} ${levTag} 均价 ${formatByPrecision(line.pos.entry_price, symbolSpec.price_precision)}`,
-              10,
-              Math.max(topPad + 12, clampedEntryY - 4),
-            );
+            const entryPriceText = formatByPrecision(line.pos.entry_price, symbolSpec.price_precision);
+            pillInputs.push({
+              id: `${line.portfolioId}-${line.pos.symbol}-${line.pos.side}-entry`,
+              kind: 'entry',
+              isBenchmark: line.isBenchmark,
+              lineY: clampedEntryY,
+              text: `[${line.nickname}] ${sideTag} ${levTag} 均价 ${entryPriceText}`,
+              priceText: entryPriceText,
+              textColor: entryLineColor,
+              bgColor: pillBg,
+              borderColor: entryBorderColor,
+              preferSide: 'above',
+            });
           }
 
           if (line.liqPrice !== null) {
             const liqY = priceToY(line.liqPrice);
             if (liqY >= topPad - 6 && liqY <= plotBot + 6) {
               const clampedLiqY = Math.min(plotBot, Math.max(topPad, liqY));
+              const liqColor = isLight ? '#D9381E' : '#FF693D';
+              const liqBorderColor = isLight
+                ? 'rgba(217, 56, 30, 0.78)'
+                : 'rgba(255, 105, 61, 0.78)';
+
               ctx.save();
               ctx.setLineDash([3, 3]);
-              ctx.strokeStyle = '#FF693D';
+              ctx.strokeStyle = liqColor;
               ctx.lineWidth = 1.25;
               ctx.beginPath();
               ctx.moveTo(0, clampedLiqY);
               ctx.lineTo(plotW, clampedLiqY);
               ctx.stroke();
               ctx.restore();
-              ctx.fillStyle = '#FF693D';
-              ctx.font = '11px Arial';
-              ctx.fillText(
-                `[${line.nickname}] 强平估算 ${formatByPrecision(line.liqPrice, symbolSpec.price_precision)}`,
-                10,
-                Math.min(plotBot - 4, clampedLiqY + 12),
-              );
+
+              const liqPriceText = formatByPrecision(line.liqPrice, symbolSpec.price_precision);
+              pillInputs.push({
+                id: `${line.portfolioId}-${line.pos.symbol}-${line.pos.side}-liq`,
+                kind: 'liq',
+                isBenchmark: line.isBenchmark,
+                lineY: clampedLiqY,
+                text: `[${line.nickname}] 强平估算 ${liqPriceText}`,
+                priceText: liqPriceText,
+                textColor: liqColor,
+                bgColor: pillBg,
+                borderColor: liqBorderColor,
+                preferSide: 'below',
+              });
             }
+          }
+        }
+
+        if (pillInputs.length > 0) {
+          const { pills, axisTags } = layoutTraderOverlayPills({
+            items: pillInputs,
+            obstacles,
+            candlePlotW,
+            plotW,
+            axisW,
+            topPad,
+            plotBot,
+            isLight,
+            measureTextWidth: (text) => {
+              ctx.font = '11px Arial';
+              return ctx.measureText(text).width;
+            },
+            measureAxisTextWidth: (text) => {
+              ctx.font = '10px Arial';
+              return ctx.measureText(text).width;
+            },
+          });
+
+          for (const pill of pills) {
+            ctx.save();
+            if (pill.leaderX !== null) {
+              ctx.setLineDash([2, 2]);
+              ctx.strokeStyle = pill.borderColor;
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              ctx.moveTo(pill.leaderX, pill.leaderFromY);
+              ctx.lineTo(pill.leaderX, pill.leaderToY);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+            drawRoundedPillFrame(ctx, pill.x, pill.y, pill.w, pill.h, 4, pill.bgColor, pill.borderColor);
+            ctx.font = '11px Arial';
+            ctx.fillStyle = pill.textColor;
+            ctx.fillText(pill.text, pill.textX, pill.textY);
+            ctx.restore();
+          }
+
+          for (const tag of axisTags) {
+            ctx.save();
+            drawRoundedPillFrame(ctx, tag.x, tag.y, tag.w, tag.h, 3, tag.bgColor, tag.borderColor);
+            ctx.font = '10px Arial';
+            ctx.fillStyle = tag.textColor;
+            ctx.fillText(tag.text, tag.textX, tag.textY);
+            ctx.restore();
           }
         }
       }
@@ -1199,6 +1338,21 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         liquidationBands,
       });
 
+      const livePriceY =
+        refPrice > 0 ? Math.min(plotBot, Math.max(topPad, priceToY(refPrice))) : null;
+
+      // Draw last price reference dashed line before right-gutter pills so pills cleanly mask it
+      if (livePriceY !== null) {
+        ctx.save();
+        ctx.setLineDash([2, 3]);
+        ctx.strokeStyle = latestBar && latestBar.close >= latestBar.open ? '#2EBD85' : '#F6465D';
+        ctx.beginPath();
+        ctx.moveTo(0, livePriceY);
+        ctx.lineTo(plotW, livePriceY);
+        ctx.stroke();
+        ctx.restore();
+      }
+
       if (showLiqOverlay && liquidationBands.length > 0) {
         ctx.font = '10px Arial';
         const overlayLiq = layoutLiquidationBandOverlays({
@@ -1209,6 +1363,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           plotBot,
           priceToY,
           hoverY,
+          avoidY: livePriceY,
           isLight,
           formatCompactUsd,
           measureTextWidth: (text) => ctx.measureText(text).width,
@@ -1238,38 +1393,20 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           ctx.lineTo(pill.x, pill.y + pill.h / 2);
           ctx.stroke();
 
-          ctx.fillStyle = pill.bgColor;
-          if (typeof ctx.roundRect === 'function') {
-            ctx.beginPath();
-            ctx.roundRect(pill.x, pill.y, pill.w, pill.h, 4);
-            ctx.fill();
-            ctx.stroke();
-          } else {
-            ctx.fillRect(pill.x, pill.y, pill.w, pill.h);
-            ctx.strokeRect(pill.x, pill.y, pill.w, pill.h);
-          }
+          drawRoundedPillFrame(ctx, pill.x, pill.y, pill.w, pill.h, 4, pill.bgColor, pill.borderColor);
           ctx.fillStyle = pill.textColor;
           ctx.fillText(pill.text, pill.textX, pill.textY);
           ctx.restore();
         }
       }
 
-      // Last price reference dashed line
-      if (refPrice > 0) {
-        const ly = Math.min(plotBot, Math.max(topPad, priceToY(refPrice)));
-        ctx.save();
-        ctx.setLineDash([2, 3]);
-        ctx.strokeStyle = latestBar && latestBar.close >= latestBar.open ? '#2EBD85' : '#F6465D';
-        ctx.beginPath();
-        ctx.moveTo(0, ly);
-        ctx.lineTo(plotW, ly);
-        ctx.stroke();
-        ctx.restore();
+      // Last price right-axis badge
+      if (livePriceY !== null) {
         ctx.fillStyle = latestBar && latestBar.close >= latestBar.open ? '#2EBD85' : '#F6465D';
-        ctx.fillRect(plotW + 2, ly - 9, axisW - 4, 18);
+        ctx.fillRect(plotW + 2, livePriceY - 9, axisW - 4, 18);
         ctx.fillStyle = '#FFFFFF';
         ctx.font = 'bold 10px Arial';
-        ctx.fillText(formatByPrecision(refPrice, symbolSpec.price_precision), plotW + 6, ly + 4);
+        ctx.fillText(formatByPrecision(refPrice, symbolSpec.price_precision), plotW + 6, livePriceY + 4);
       }
 
       // Crosshair
@@ -1839,7 +1976,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     </span>
                     <span>量 {inspectedBar.volume.toFixed(1)}</span>
                   </div>
-                  <div style={{ display: 'flex', gap: 12 }}>
+                  <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
                     {inspectedMa7 !== null && (
                       <span style={{ color: '#F0B90B' }}>
                         MA(7) {formatByPrecision(inspectedMa7, symbolSpec.price_precision)}
