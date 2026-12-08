@@ -193,15 +193,28 @@ fn num_f64_opt(v: Option<&Value>) -> Option<f64> {
 }
 
 fn ensure_pgc_ok(root: &Value, ctx: &str) -> Result<(), BinanceNetError> {
-    if let Some(code) = root.get("code").and_then(|v| v.as_str()) {
-        if code != "000000" {
-            let msg = root
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("non-zero business code");
-            return Err(BinanceNetError::InvalidPayload(format!(
-                "{ctx} failed ({code}): {msg}"
-            )));
+    if let Some(code_val) = root.get("code") {
+        if let Some(code) = code_val.as_str() {
+            if code != "000000" {
+                let msg = root
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("non-zero business code");
+                return Err(BinanceNetError::InvalidPayload(format!(
+                    "{ctx} failed ({code}): {msg}"
+                )));
+            }
+        } else if let Some(code_num) = code_val.as_i64() {
+            if code_num != 0 {
+                let msg = root
+                    .get("message")
+                    .or_else(|| root.get("msg"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("non-zero business code");
+                return Err(BinanceNetError::InvalidPayload(format!(
+                    "{ctx} failed ({code_num}): {msg}"
+                )));
+            }
         }
     }
     if root.get("success").and_then(|v| v.as_bool()) == Some(false) {
@@ -493,18 +506,38 @@ fn parse_square_post(item: &Value) -> Option<SquarePost> {
     })
 }
 
+fn extract_pgc_rows<'a>(
+    root: &'a Value,
+    field: &str,
+    ctx: &str,
+) -> Result<&'a [Value], BinanceNetError> {
+    let data = root
+        .get("data")
+        .and_then(|d| d.as_object())
+        .ok_or_else(|| BinanceNetError::InvalidPayload(format!("{ctx} missing data.{field}")))?;
+    match data.get(field) {
+        Some(Value::Array(arr)) => Ok(arr.as_slice()),
+        // Binance Square returns `"data": null` (with `total: -1`, `code: "000000"`, `success: true`)
+        // when a post has 0 comments or a feed page is empty. Only treat explicit null as empty
+        // when the outer PGC envelope explicitly confirms success.
+        Some(Value::Null)
+            if root.get("code").and_then(|v| v.as_str()) == Some("000000")
+                || root.get("success").and_then(|v| v.as_bool()) == Some(true) =>
+        {
+            Ok(&[])
+        }
+        _ => Err(BinanceNetError::InvalidPayload(format!(
+            "{ctx} missing data.{field}"
+        ))),
+    }
+}
+
 pub fn parse_community_feed_response(
     root: &Value,
     requested_size: u32,
 ) -> Result<SquareFeedPage, BinanceNetError> {
     ensure_pgc_ok(root, "square community feed")?;
-    let contents = root
-        .get("data")
-        .and_then(|d| d.get("contents"))
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            BinanceNetError::InvalidPayload("square community feed missing data.contents".into())
-        })?;
+    let contents = extract_pgc_rows(root, "contents", "square community feed")?;
 
     let posts: Vec<SquarePost> = contents.iter().filter_map(parse_square_post).collect();
     let has_more = !posts.is_empty() && contents.len() >= (requested_size.max(1) as usize / 2).max(1);
@@ -520,16 +553,10 @@ pub fn parse_news_feed_response(
     requested_size: u32,
 ) -> Result<SquareFeedPage, BinanceNetError> {
     ensure_pgc_ok(root, "square news feed")?;
-    let vos = root
-        .get("data")
-        .and_then(|d| d.get("vos"))
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            BinanceNetError::InvalidPayload("square news feed missing data.vos".into())
-        })?;
+    let vos = extract_pgc_rows(root, "vos", "square news feed")?;
 
     let posts: Vec<SquarePost> = vos.iter().filter_map(parse_square_post).collect();
-    let has_more = vos.len() >= requested_size.max(1) as usize;
+    let has_more = !posts.is_empty() && vos.len() >= requested_size.max(1) as usize;
     Ok(SquareFeedPage {
         posts,
         has_more,
@@ -544,13 +571,7 @@ pub fn parse_comments_response(
     requested_size: u32,
 ) -> Result<SquareCommentsPage, BinanceNetError> {
     ensure_pgc_ok(root, "square comment list")?;
-    let rows = root
-        .get("data")
-        .and_then(|d| d.get("data"))
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            BinanceNetError::InvalidPayload("square comment list missing data.data".into())
-        })?;
+    let rows = extract_pgc_rows(root, "data", "square comment list")?;
 
     let comments: Vec<SquareComment> = rows
         .iter()
@@ -594,7 +615,7 @@ pub fn parse_comments_response(
         })
         .collect();
 
-    let has_more = rows.len() >= requested_size.max(1) as usize;
+    let has_more = !comments.is_empty() && rows.len() >= requested_size.max(1) as usize;
     Ok(SquareCommentsPage {
         post_id: post_id.to_string(),
         comments,
@@ -907,6 +928,69 @@ mod tests {
         assert_eq!(cmts.comments[0].avatar_url, None);
     }
 
+    #[test]
+    fn test_parse_square_responses_allow_null_list_inside_ok_envelope_and_reject_missing_envelope() {
+        let zero_comments_live = serde_json::json!({
+            "code": "000000",
+            "message": null,
+            "messageDetail": null,
+            "data": {
+                "pageIndex": 1,
+                "pageSize": 20,
+                "data": null,
+                "total": -1,
+                "isBlock": false,
+                "offset": 0
+            },
+            "success": true
+        });
+        let cmts = parse_comments_response(&zero_comments_live, "396631987394339", 1, 20)
+            .expect("0-comment response with data.data=null must parse as empty list");
+        assert!(cmts.comments.is_empty());
+        assert!(!cmts.has_more);
+        assert_eq!(cmts.page_index, 1);
+
+        let empty_community = serde_json::json!({
+            "code": "000000",
+            "data": { "contents": null },
+            "success": true
+        });
+        let comm = parse_community_feed_response(&empty_community, 12)
+            .expect("community feed with data.contents=null must parse as empty list");
+        assert!(comm.posts.is_empty());
+        assert!(!comm.has_more);
+
+        let empty_news = serde_json::json!({
+            "code": "000000",
+            "data": { "vos": null },
+            "success": true
+        });
+        let news = parse_news_feed_response(&empty_news, 12)
+            .expect("news feed with data.vos=null must parse as empty list");
+        assert!(news.posts.is_empty());
+        assert!(!news.has_more);
+
+        // Missing/null top-level data object or missing list key must still fail ("unknown", never empty)
+        let null_root_data = serde_json::json!({ "code": "000000", "data": null, "success": true });
+        assert!(parse_comments_response(&null_root_data, "p-1", 1, 20).is_err());
+        assert!(parse_community_feed_response(&null_root_data, 12).is_err());
+        assert!(parse_news_feed_response(&null_root_data, 12).is_err());
+
+        let missing_key = serde_json::json!({ "code": "000000", "data": {}, "success": true });
+        assert!(parse_comments_response(&missing_key, "p-1", 1, 20).is_err());
+        assert!(parse_community_feed_response(&missing_key, 12).is_err());
+        assert!(parse_news_feed_response(&missing_key, 12).is_err());
+
+        let bad_type = serde_json::json!({ "code": "000000", "data": { "data": "bad" }, "success": true });
+        assert!(parse_comments_response(&bad_type, "p-1", 1, 20).is_err());
+
+        let unconfirmed_null = serde_json::json!({ "data": { "data": null } });
+        assert!(parse_comments_response(&unconfirmed_null, "p-1", 1, 20).is_err());
+
+        let numeric_err = serde_json::json!({ "code": 429, "data": { "data": null } });
+        assert!(parse_comments_response(&numeric_err, "p-1", 1, 20).is_err());
+    }
+
     #[tokio::test]
     #[ignore = "hits live Binance Square endpoints; run manually for real surface verification"]
     async fn test_live_binance_square_feed_and_comments() {
@@ -956,6 +1040,14 @@ mod tests {
                 post_with_cmts.id,
                 post_with_cmts.comment_count
             );
+        }
+
+        if let Some(post_zero_cmts) = discover.posts.iter().find(|p| p.comment_count == 0) {
+            let cmts = client
+                .fetch_comments(&post_zero_cmts.id, 1, 20)
+                .await
+                .expect("live Square 0-comment post must succeed without missing data.data error");
+            assert!(cmts.comments.is_empty());
         }
     }
 }
