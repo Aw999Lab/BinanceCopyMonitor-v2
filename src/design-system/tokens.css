@@ -1780,7 +1780,7 @@ html.bn-drawer-open body {
   white-space: normal;
   text-align: left;
   z-index: 95;
-  pointer-events: auto;
+  pointer-events: none;
 }
 
 .bn-help-tip-title {

@@ -4746,4 +4746,41 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(within(radarAfterXrp).getByRole('button', { name: 'BTCUSDT' })).not.toHaveClass('active');
     expect(bridge.getDerivativesOverview).toHaveBeenCalledWith('XRPUSDT', '5m');
   }, 15000);
+
+  it('switches directly between Futures ? jargon HelpTips without closing the previous popover first (#195)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    const phoneBtn = await screen.findByRole('button', { name: '解释：语音电话防骚扰锁' });
+    const coinglassBtn = screen.getByRole('button', { name: '解释：CoinGlass 8档清算磁吸带' });
+    const sizerBtn = screen.getByRole('button', { name: '解释：纯算仓辅助' });
+    const levBtn = screen.getByRole('button', { name: '解释：对标实际动态杠杆' });
+    const liqCheckbox = screen.getByRole('checkbox', { name: /CoinGlass 8档清算磁吸带/ }) as HTMLInputElement;
+    const initialLiqChecked = liqCheckbox.checked;
+
+    // 1. Open 语音电话防骚扰锁
+    await user.click(phoneBtn);
+    expect(screen.getAllByRole('tooltip')).toHaveLength(1);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('语音电话防骚扰锁');
+
+    // 2. Directly click CoinGlass 8档清算磁吸带 without dismissing the first popover
+    await user.click(coinglassBtn);
+    expect(screen.getAllByRole('tooltip')).toHaveLength(1);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('CoinGlass 8档清算磁吸带');
+    expect(phoneBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(coinglassBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(liqCheckbox.checked).toBe(initialLiqChecked);
+
+    // 3. Switch via direct click / keyboard activation without mousedown to 纯算仓辅助 and 对标实际动态杠杆
+    fireEvent.click(sizerBtn);
+    expect(screen.getAllByRole('tooltip')).toHaveLength(1);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('纯算仓辅助');
+    expect(coinglassBtn).toHaveAttribute('aria-expanded', 'false');
+
+    await user.click(levBtn);
+    expect(screen.getAllByRole('tooltip')).toHaveLength(1);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('对标实际动态杠杆');
+    expect(sizerBtn).toHaveAttribute('aria-expanded', 'false');
+  }, 15000);
 });
