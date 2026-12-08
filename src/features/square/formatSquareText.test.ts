@@ -68,4 +68,29 @@ describe('formatSquareText', () => {
     expect(truncated).toBe(true);
     expect(segments.map((s) => s.text).join('')).toBe('Lead @Ivan Labrie AA…');
   });
+
+  it('strips Binance Square {alpha}(...) and standalone {future}/{spot} widget tags cleanly', () => {
+    const alphaPost =
+      'do you believe $EVAA will hit again 30$ #EVAA \n{alpha}(560xaa036928c9c0df07d525b55ea8ee690bb5a628c1)';
+    expect(formatSquareText(alphaPost)).toBe(
+      'do you believe $EVAA will hit again 30$ #EVAA',
+    );
+
+    const multiFuturePost =
+      'Which coin will dominate?\n\n{future}(EDENUSDT)\n\n{future}(ZETAUSDT)\n\n{spot}(XRPUSDT)';
+    expect(formatSquareText(multiFuturePost)).toBe('Which coin will dominate?');
+
+    const middleSpotPost = 'Final TP: $14.60\n\n{spot}(SNXXBUSDT)\n\nStop Loss: $16.35';
+    expect(formatSquareText(middleSpotPost)).toBe('Final TP: $14.60\n\nStop Loss: $16.35');
+
+    const inlinePost =
+      'Watch {alpha}(560xaa036928c9c0df07d525b55ea8ee690bb5a628c1) and long {future}(EDENUSDT) now.';
+    expect(formatSquareText(inlinePost)).toBe('Watch and long $EDEN now.');
+
+    const leadingWidgetPost =
+      '{alpha}(560xaa036928c9c0df07d525b55ea8ee690bb5a628c1)\n\nBullish on $EVAA';
+    expect(parseSquareTextSegments(leadingWidgetPost)).toEqual([
+      { kind: 'text', text: 'Bullish on $EVAA' },
+    ]);
+  });
 });
