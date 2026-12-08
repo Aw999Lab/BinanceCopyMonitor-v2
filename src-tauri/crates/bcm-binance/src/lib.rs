@@ -620,4 +620,79 @@ mod tests {
             .expect("proxy recovery must succeed without direct delay");
         assert_eq!(ok["code"], "000000");
     }
+
+    #[tokio::test]
+    async fn test_rate_limited_90801003_does_not_amplify_across_mirrors() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind a");
+        let addr_a = listener_a.local_addr().expect("addr a");
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_a_c = hits_a.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener_a.accept().await {
+                let h = hits_a_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let n = h.fetch_add(1, Ordering::SeqCst) + 1;
+                    let body = if n == 1 {
+                        r#"{"code":"90801003","message":"Too many requests. Please use WebSocket for updates.","success":false}"#
+                    } else {
+                        r#"{"code":"000000","data":{"ok":true},"success":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind b");
+        let addr_b = listener_b.local_addr().expect("addr b");
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let hits_b_c = hits_b.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener_b.accept().await {
+                let h = hits_b_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"code":"90801003","message":"Too many requests. Please use WebSocket for updates.","success":false}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = EndpointPool::new(
+            vec![format!("http://{addr_a}"), format!("http://{addr_b}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+
+        let res = pool
+            .post_json(
+                "/bapi/futures/v1/friendly/future/copy-trade/lead-portfolio/order-history",
+                &serde_json::json!({}),
+            )
+            .await
+            .expect("should recover on retry");
+        assert_eq!(res["data"]["ok"], true);
+        assert_eq!(
+            hits_b.load(Ordering::SeqCst),
+            0,
+            "HTTP 200 90801003 IP rate-limit must NOT immediately hammer sibling mirror B in the same pass"
+        );
+    }
 }

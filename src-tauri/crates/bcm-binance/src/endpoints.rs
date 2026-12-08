@@ -40,7 +40,7 @@ struct ClientTarget<'a> {
     record_failures: bool,
 }
 
-const THROTTLE_RETRY_BACKOFF_MS: &[u64] = &[600, 1500, 3000];
+const THROTTLE_RETRY_BACKOFF_MS: &[u64] = &[750, 1600, 3200];
 const DEFAULT_IP_BAN_COOLDOWN_SECS: u64 = 60;
 const MIN_IP_BAN_COOLDOWN_SECS: u64 = 5;
 const MAX_IP_BAN_COOLDOWN_SECS: u64 = 300;
@@ -53,6 +53,7 @@ pub struct EndpointPool {
     prefer_fallback_proxy: AtomicBool,
     state: RwLock<Vec<EndpointHealth>>,
     cooldowns: RwLock<HashMap<(String, bool), Instant>>,
+    rate_limit_until: RwLock<Option<Instant>>,
 }
 
 fn default_headers() -> HeaderMap {
@@ -163,6 +164,7 @@ impl EndpointPool {
             prefer_fallback_proxy: AtomicBool::new(false),
             state: RwLock::new(initial_state),
             cooldowns: RwLock::new(HashMap::new()),
+            rate_limit_until: RwLock::new(None),
         })
     }
 
@@ -198,6 +200,7 @@ impl EndpointPool {
             prefer_fallback_proxy: AtomicBool::new(prefer_fallback),
             state: RwLock::new(initial_state),
             cooldowns: RwLock::new(HashMap::new()),
+            rate_limit_until: RwLock::new(None),
         })
     }
 
@@ -348,6 +351,25 @@ impl EndpointPool {
     async fn clear_cooldown(&self, base_url: &str, via_proxy: bool) {
         let mut guard = self.cooldowns.write().await;
         guard.remove(&(base_url.to_string(), via_proxy));
+    }
+
+    async fn wait_rate_limit_gate(&self) {
+        let until = { *self.rate_limit_until.read().await };
+        if let Some(deadline) = until {
+            let now = Instant::now();
+            if deadline > now {
+                tokio::time::sleep(deadline.saturating_duration_since(now)).await;
+            }
+        }
+    }
+
+    async fn set_rate_limit_gate(&self, duration: Duration) {
+        let candidate = Instant::now() + duration;
+        let mut guard = self.rate_limit_until.write().await;
+        match *guard {
+            Some(existing) if existing >= candidate => {}
+            _ => *guard = Some(candidate),
+        }
     }
 
     pub async fn probe_all(&self, health_path: &str) -> Vec<EndpointHealth> {
@@ -504,12 +526,13 @@ impl EndpointPool {
                     if !matches!(err, BinanceNetError::Transport(_)) {
                         any_non_transport = true;
                     }
-                    if matches!(
-                        err,
-                        BinanceNetError::BusinessBusy(_) | BinanceNetError::RateLimited(_)
-                    ) {
+                    if matches!(err, BinanceNetError::RateLimited(_)) {
+                        any_throttle = true;
+                        self.set_rate_limit_gate(Duration::from_millis(600)).await;
+                    } else if matches!(err, BinanceNetError::BusinessBusy(_)) {
                         any_throttle = true;
                     }
+                    let is_rate_limited = matches!(err, BinanceNetError::RateLimited(_));
                     self.set_cooldown_from_error(base_url, target.via_proxy, &err)
                         .await;
                     if target.record_failures {
@@ -523,6 +546,11 @@ impl EndpointPool {
                         .await;
                     }
                     errors.push(format!("{base_url} -> {msg}"));
+                    // 429 / 90801003 rate limits share the same exit IP bucket across .com/.info mirrors;
+                    // stop immediately instead of hammering sibling mirrors in the same pass.
+                    if is_rate_limited {
+                        break;
+                    }
                 }
             }
         }
@@ -542,6 +570,9 @@ impl EndpointPool {
     ) -> Result<serde_json::Value, ClientPassFailure> {
         let mut attempt = 0usize;
         loop {
+            if attempt == 0 {
+                self.wait_rate_limit_gate().await;
+            }
             match self.try_client_pass(target, urls, req).await {
                 Ok(json) => return Ok(json),
                 Err(ClientPassFailure::Auth(e)) => return Err(ClientPassFailure::Auth(e)),
