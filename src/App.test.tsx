@@ -814,7 +814,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
 
-    const tokenInput = screen.getByPlaceholderText(/输入 PushPlus Token/);
+    const tokenInput = await screen.findByPlaceholderText(/输入 PushPlus Token/);
     await user.clear(tokenInput);
     await user.type(tokenInput, 'pp_live_secret_token_2026');
     await user.click(screen.getByRole('button', { name: '保存 PushPlus 密钥' }));
@@ -832,7 +832,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(screen.getByRole('button', { name: '网络测速诊断' }));
+    await user.click(await screen.findByRole('button', { name: '网络测速诊断' }));
 
     expect(bridge.probeEndpoints).toHaveBeenCalled();
     expect(await screen.findByText('https://fapi.binance.com')).toBeInTheDocument();
@@ -1403,9 +1403,11 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     await user.click(await screen.findByRole('button', { name: '广场' }));
-    expect(bridge.querySquareFeed).toHaveBeenCalledWith(
-      expect.objectContaining({ tab: 'Discover', page_index: 1 }),
-    );
+    await waitFor(() => {
+      expect(bridge.querySquareFeed).toHaveBeenCalledWith(
+        expect.objectContaining({ tab: 'Discover', page_index: 1 }),
+      );
+    });
     expect(await screen.findAllByText('首席操盘手')).not.toHaveLength(0);
     expect(screen.getByText(/93800 接多 \$SOL/)).toBeInTheDocument();
 
@@ -3195,7 +3197,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     // Drawer failure is surfaced in feedback banner instead of unhandled rejection
     bridge.saveSettings = vi.fn().mockRejectedValueOnce(new Error('invalid custom proxy url'));
     await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
-    await user.click(screen.getByLabelText('自然语音 TTS 实时念单'));
+    await user.click(await screen.findByLabelText('自然语音 TTS 实时念单'));
     expect(await screen.findByText(/保存配置失败/)).toBeInTheDocument();
   });
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AnomalyKind,
   AnomalyRuleConfig,
@@ -172,7 +172,7 @@ function OiMiniAreaChart({ points }: { points: OiSeriesPoint[] }) {
   );
 }
 
-export function AnomalyRadarView({
+export const AnomalyRadarView = memo(function AnomalyRadarView({
   bridge,
   elfItems,
   liveLiqs,
@@ -1327,4 +1327,4 @@ export function AnomalyRadarView({
       )}
     </div>
   );
-}
+});

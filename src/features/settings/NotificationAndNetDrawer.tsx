@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import type {
   AppSettings,
@@ -34,7 +34,7 @@ function formatBytesMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function NotificationAndNetDrawer({
+export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   open,
   initialTab = 'notify',
   onClose,
@@ -1013,4 +1013,4 @@ export function NotificationAndNetDrawer({
       </aside>
     </div>
   );
-}
+});

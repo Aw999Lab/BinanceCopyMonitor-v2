@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import type {
   BcmBridge,
   LobbyPage,
@@ -65,7 +65,7 @@ function MiniDualSparkline({ points }: { points: SparklinePoint[] }) {
   );
 }
 
-export function CopyTradingView({
+export const CopyTradingView = memo(function CopyTradingView({
   bridge,
   watched,
   cachedSnapshots,
@@ -755,4 +755,4 @@ export function CopyTradingView({
       )}
     </div>
   );
-}
+});

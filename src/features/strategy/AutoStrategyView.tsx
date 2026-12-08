@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import type {
   BacktestReport,
@@ -136,7 +136,7 @@ function buildEquityPolyline(report: BacktestReport): string {
     .join(' ');
 }
 
-export function AutoStrategyView({ bridge, initialCache, onCacheUpdate }: AutoStrategyViewProps) {
+export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initialCache, onCacheUpdate }: AutoStrategyViewProps) {
   const [state, setState] = useState<StrategyDashboardState | null>(
     () => initialCache?.state ?? null,
   );
@@ -1069,4 +1069,4 @@ export function AutoStrategyView({ bridge, initialCache, onCacheUpdate }: AutoSt
       </section>
     </div>
   );
-}
+});

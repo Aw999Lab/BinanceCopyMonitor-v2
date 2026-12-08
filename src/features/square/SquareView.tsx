@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BcmBridge,
   SquareComment,
@@ -107,7 +107,7 @@ function AuthorAvatar({ name, url, size = 40 }: { name: string; url: string | nu
   );
 }
 
-export function SquareView({
+export const SquareView = memo(function SquareView({
   bridge,
   watchedCreators,
   bookmarks,
@@ -1460,4 +1460,4 @@ export function SquareView({
       )}
     </div>
   );
-}
+});

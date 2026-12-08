@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   ACADEMY_LESSONS,
   ACADEMY_TRACK_LABELS,
@@ -33,7 +33,7 @@ function saveCompletedIds(ids: string[]) {
   }
 }
 
-export function AcademyView({ onNavigateTarget }: AcademyViewProps) {
+export const AcademyView = memo(function AcademyView({ onNavigateTarget }: AcademyViewProps) {
   const [trackFilter, setTrackFilter] = useState<'all' | AcademyTrack>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string>(ACADEMY_LESSONS[0].id);
@@ -351,4 +351,4 @@ export function AcademyView({ onNavigateTarget }: AcademyViewProps) {
       </div>
     </main>
   );
-}
+});

@@ -1,20 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { sortLobbyCards } from '../features/copy-trading/lobbySort';
-import {
-  buildDemoDerivativesOverview,
-  buildDemoFuturesSnapshot,
-  buildDemoLobbyPage,
-  buildDemoSquareComments,
-  buildDemoSquareFeed,
-  DEMO_ALERT_RECORDS,
-  DEMO_ELF_ANOMALIES,
-  DEMO_PRICE_RULES,
-  DEMO_TICKS,
-  DEMO_TRADER_SNAPSHOTS,
-  DEMO_WATCHED_CREATORS,
-  DEMO_WATCHED_TRADERS,
-} from './demoFixtures';
 import type {
   AlertEvent,
   AnomalyRuleConfig,
@@ -57,6 +42,14 @@ import type {
 
 function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+let demoFixturesPromise: Promise<typeof import('./demoFixtures')> | null = null;
+function loadDemoFixtures(): Promise<typeof import('./demoFixtures')> {
+  if (!demoFixturesPromise) {
+    demoFixturesPromise = import('./demoFixtures');
+  }
+  return demoFixturesPromise;
 }
 
 const FALLBACK_SETTINGS: AppSettings = {
@@ -180,6 +173,7 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<StoredAlertRecord[]>('list_alerts', { limit });
     }
+    const { DEMO_ALERT_RECORDS } = await loadDemoFixtures();
     return DEMO_ALERT_RECORDS.slice(0, limit);
   },
 
@@ -204,6 +198,7 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<TickerTick[]>('get_initial_ticks');
     }
+    const { DEMO_TICKS } = await loadDemoFixtures();
     return DEMO_TICKS;
   },
 
@@ -244,6 +239,10 @@ export const defaultBridge: BcmBridge = {
         force ? { query, force } : { query },
       );
     }
+    const [{ buildDemoLobbyPage }, { sortLobbyCards }] = await Promise.all([
+      loadDemoFixtures(),
+      import('../features/copy-trading/lobbySort'),
+    ]);
     const page = buildDemoLobbyPage();
     const kw = query.nickname?.trim().toLowerCase();
     let items = page.items;
@@ -273,6 +272,7 @@ export const defaultBridge: BcmBridge = {
         timeRange,
       });
     }
+    const { DEMO_TRADER_SNAPSHOTS } = await loadDemoFixtures();
     const base =
       DEMO_TRADER_SNAPSHOTS[portfolioId] ?? Object.values(DEMO_TRADER_SNAPSHOTS)[0];
     return { ...base, portfolio_id: portfolioId, time_range: timeRange };
@@ -282,6 +282,7 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<TraderFullSnapshot[]>('get_cached_trader_snapshots');
     }
+    const { DEMO_TRADER_SNAPSHOTS } = await loadDemoFixtures();
     return Object.values(DEMO_TRADER_SNAPSHOTS);
   },
 
@@ -289,6 +290,7 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<WatchedTraderRecord[]>('list_watched_traders');
     }
+    const { DEMO_WATCHED_TRADERS } = await loadDemoFixtures();
     return DEMO_WATCHED_TRADERS;
   },
 
@@ -320,6 +322,7 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<DerivativesOverview>('get_derivatives_overview', { symbol, period });
     }
+    const { buildDemoDerivativesOverview } = await loadDemoFixtures();
     return buildDemoDerivativesOverview(symbol, period);
   },
 
@@ -327,6 +330,7 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<ElfAnomalyItem[]>('list_elf_anomalies', { limit });
     }
+    const { DEMO_ELF_ANOMALIES } = await loadDemoFixtures();
     return DEMO_ELF_ANOMALIES.slice(0, limit);
   },
 
@@ -361,6 +365,7 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<PriceAlertRule[]>('list_price_alert_rules');
     }
+    const { DEMO_PRICE_RULES } = await loadDemoFixtures();
     return DEMO_PRICE_RULES;
   },
 
@@ -415,6 +420,7 @@ export const defaultBridge: BcmBridge = {
         interval,
       });
     }
+    const { buildDemoFuturesSnapshot } = await loadDemoFixtures();
     return buildDemoFuturesSnapshot(symbol, interval);
   },
 
@@ -463,6 +469,7 @@ export const defaultBridge: BcmBridge = {
     }
     void query;
     void force;
+    const { buildDemoSquareFeed } = await loadDemoFixtures();
     return buildDemoSquareFeed();
   },
 
@@ -476,6 +483,7 @@ export const defaultBridge: BcmBridge = {
     }
     void pageIndex;
     void pageSize;
+    const { buildDemoSquareComments } = await loadDemoFixtures();
     return buildDemoSquareComments(postId);
   },
 
@@ -483,6 +491,7 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<WatchedSquareCreatorRecord[]>('list_watched_square_creators');
     }
+    const { DEMO_WATCHED_CREATORS } = await loadDemoFixtures();
     return DEMO_WATCHED_CREATORS;
   },
 

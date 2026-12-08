@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { defaultBridge } from './bridge/client';
 import type {
   AlertEvent,
@@ -27,10 +27,7 @@ import {
   SettingsHexIcon,
   ThemeMoonIcon,
 } from './design-system/icons';
-import { AcademyView } from './features/academy/AcademyView';
-import { AnomalyRadarView } from './features/anomaly-radar/AnomalyRadarView';
 import { mergeElfAnomalies, mergeElfAnomaly } from './features/anomaly-radar/elfFeed';
-import { CopyTradingView } from './features/copy-trading/CopyTradingView';
 import {
   type FuturesDerivativesCacheEntry,
   type FuturesInterval,
@@ -38,17 +35,51 @@ import {
   type FuturesViewPrefs,
   FuturesWorkspaceView,
 } from './features/futures/FuturesWorkspaceView';
-import {
-  type DrawerTabKind,
-  NotificationAndNetDrawer,
-} from './features/settings/NotificationAndNetDrawer';
-import { SquareView } from './features/square/SquareView';
-import {
-  AutoStrategyView,
-  type StrategyViewCache,
-} from './features/strategy/AutoStrategyView';
-import { SignalToast } from './windows/alert-overlay/SignalToast';
+import type { DrawerTabKind } from './features/settings/NotificationAndNetDrawer';
+import type { StrategyViewCache } from './features/strategy/AutoStrategyView';
+import { createTickerStore, type TickerStore, useTicker } from './stores/tickerStore';
 import { parseFuturesSymbolInput } from './utils/symbolInput';
+
+const AlertOverlayApp = lazy(() =>
+  import('./windows/alert-overlay/AlertOverlayApp').then((m) => ({
+    default: m.AlertOverlayApp,
+  })),
+);
+const CopyTradingView = lazy(() =>
+  import('./features/copy-trading/CopyTradingView').then((m) => ({
+    default: m.CopyTradingView,
+  })),
+);
+const AnomalyRadarView = lazy(() =>
+  import('./features/anomaly-radar/AnomalyRadarView').then((m) => ({
+    default: m.AnomalyRadarView,
+  })),
+);
+const SquareView = lazy(() =>
+  import('./features/square/SquareView').then((m) => ({
+    default: m.SquareView,
+  })),
+);
+const AcademyView = lazy(() =>
+  import('./features/academy/AcademyView').then((m) => ({
+    default: m.AcademyView,
+  })),
+);
+const AutoStrategyView = lazy(() =>
+  import('./features/strategy/AutoStrategyView').then((m) => ({
+    default: m.AutoStrategyView,
+  })),
+);
+const NotificationAndNetDrawer = lazy(() =>
+  import('./features/settings/NotificationAndNetDrawer').then((m) => ({
+    default: m.NotificationAndNetDrawer,
+  })),
+);
+const SignalToast = lazy(() =>
+  import('./windows/alert-overlay/SignalToast').then((m) => ({
+    default: m.SignalToast,
+  })),
+);
 
 type NavSection = 'futures' | 'copy' | 'data' | 'square' | 'academy' | 'strategy';
 
@@ -164,10 +195,103 @@ function mergeIncomingTraderSnapshot(
   return { ...prev, [snap.portfolio_id]: snap };
 }
 
+const TickerTapeButton = memo(function TickerTapeButton({
+  store,
+  symbol,
+  isActive,
+  onSelect,
+}: {
+  store: TickerStore;
+  symbol: string;
+  isActive: boolean;
+  onSelect: (sym: string) => void;
+}) {
+  const item = useTicker(store, symbol);
+  if (!item) {
+    return (
+      <button
+        type="button"
+        className={`ticker-tape-btn ${isActive ? 'active' : ''}`}
+        style={{ color: 'var(--color-TertiaryText)' }}
+        onClick={() => onSelect(symbol)}
+      >
+        {symbol} --
+      </button>
+    );
+  }
+  const pct = calcChangePct(item);
+  const up = pct >= 0;
+  return (
+    <button
+      type="button"
+      className={`ticker-tape-btn ${isActive ? 'active' : ''}`}
+      onClick={() => onSelect(symbol)}
+    >
+      <b style={{ color: 'var(--color-SecondaryText)', marginRight: 4 }}>{symbol}</b>
+      <span style={{ color: up ? 'var(--color-Buy)' : 'var(--color-Sell)', marginRight: 4 }}>
+        {formatPrice(item.last_price)}
+      </span>
+      <span style={{ color: up ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+        {up ? '+' : ''}
+        {pct.toFixed(2)}%
+      </span>
+    </button>
+  );
+});
+
+const TickerTapeBar = memo(function TickerTapeBar({
+  store,
+  activeSymbol,
+  onSelectSymbol,
+}: {
+  store: TickerStore;
+  activeSymbol: string;
+  onSelectSymbol: (sym: string) => void;
+}) {
+  return (
+    <div className="ticker-tape num">
+      {TAPE_SYMBOLS.map((sym) => (
+        <TickerTapeButton
+          key={sym}
+          store={store}
+          symbol={sym}
+          isActive={activeSymbol === sym}
+          onSelect={onSelectSymbol}
+        />
+      ))}
+    </div>
+  );
+});
+
+const FooterBtcTicker = memo(function FooterBtcTicker({ store }: { store: TickerStore }) {
+  const btcTick = useTicker(store, 'BTCUSDT');
+  return (
+    <span>
+      BTCUSDT{' '}
+      <span style={{ color: btcTick ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
+        {btcTick ? formatPrice(btcTick.last_price) : '--'}
+      </span>
+    </span>
+  );
+});
+
 export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const isOverlayWindow =
     typeof window !== 'undefined' && window.location.hash === '#alert-overlay';
 
+  if (isOverlayWindow) {
+    return (
+      <Suspense fallback={null}>
+        <AlertOverlayApp bridge={bridge} />
+      </Suspense>
+    );
+  }
+
+  return <MainTerminalApp bridge={bridge} />;
+}
+
+function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
+  const [tickerStore] = useState(() => createTickerStore());
   const [settings, setSettings] = useState<AppSettings>(INITIAL_SETTINGS);
   const settingsRef = useRef<AppSettings>(INITIAL_SETTINGS);
   const settingsHydratedRef = useRef(false);
@@ -176,6 +300,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const settingsSaveSeqRef = useRef(0);
   const [section, setSection] = useState<NavSection>('futures');
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerMounted, setDrawerMounted] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTabKind>('notify');
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [runtimeProfile, setRuntimeProfile] = useState<RuntimeProfileInfo>({
@@ -192,13 +317,13 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
-  const [tickMap, setTickMap] = useState<Record<string, TickerTick>>({});
   const [activeToast, setActiveToast] = useState<AlertEvent | null>(null);
   const [alertHistory, setAlertHistory] = useState<StoredAlertRecord[]>([]);
   const [endpoints, setEndpoints] = useState<EndpointHealth[]>([]);
   const [watchedTraders, setWatchedTraders] = useState<WatchedTraderRecord[]>([]);
   const [traderSnapshots, setTraderSnapshots] = useState<Record<string, TraderFullSnapshot>>({});
   const [cachedCopyLobby, setCachedCopyLobby] = useState<LobbyPage | null>(null);
+  const traderSnapshotsRef = useRef<Record<string, TraderFullSnapshot>>({});
   const [benchmarkTraderId, setBenchmarkTraderId] = useState<string | null>(null);
   const [elfAnomalies, setElfAnomalies] = useState<ElfAnomalyItem[]>([]);
   const [liveLiqs, setLiveLiqs] = useState<LiquidationOrderTick[]>([]);
@@ -231,10 +356,12 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       : false,
   );
 
+  traderSnapshotsRef.current = traderSnapshots;
+
   useEffect(() => {
-    if (isOverlayWindow || typeof document === 'undefined') return;
+    if (typeof document === 'undefined') return;
     document.body.setAttribute('data-section', section);
-  }, [isOverlayWindow, section]);
+  }, [section]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -245,7 +372,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   }, []);
 
   useEffect(() => {
-    if (isOverlayWindow || section !== 'square') return;
+    if (section !== 'square') return;
     let active = true;
     void bridge
       .listCachedSquarePosts(60)
@@ -257,7 +384,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     return () => {
       active = false;
     };
-  }, [bridge, isOverlayWindow, section]);
+  }, [bridge, section]);
 
   useEffect(() => {
     let mounted = true;
@@ -270,53 +397,6 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     let unlistenDeriv: (() => void) | undefined;
     let unlistenSquarePost: (() => void) | undefined;
     let unlistenUpdateProgress: (() => void) | undefined;
-    let unlistenSettingsUpdated: (() => void) | undefined;
-
-    if (isOverlayWindow) {
-      void bridge
-        .getSettings()
-        .then((s) => {
-          if (!mounted) return;
-          document.documentElement.setAttribute(
-            'data-theme',
-            s.theme === 'Light' ? 'light' : 'dark',
-          );
-          settingsRef.current = s;
-          setSettings(s);
-        })
-        .catch(() => {});
-
-      void bridge.onSettingsUpdated?.((s) => {
-        if (!mounted) return;
-        document.documentElement.setAttribute(
-          'data-theme',
-          s.theme === 'Light' ? 'light' : 'dark',
-        );
-        settingsRef.current = s;
-        setSettings(s);
-      }).then((fn) => {
-        unlistenSettingsUpdated = fn;
-      });
-
-      void bridge.onAlertEvent((ev) => {
-        if (mounted) setActiveToast(ev);
-      }).then((fn) => {
-        unlistenAlerts = fn;
-      });
-
-      void bridge.onAlertToastSilentUpdate((ev) => {
-        if (mounted) setActiveToast(ev);
-      }).then((fn) => {
-        unlistenSilentAlerts = fn;
-      });
-
-      return () => {
-        mounted = false;
-        unlistenSettingsUpdated?.();
-        unlistenAlerts?.();
-        unlistenSilentAlerts?.();
-      };
-    }
 
     void bridge
       .getSettings()
@@ -361,32 +441,30 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       bridge.listSquareBookmarks(),
       bridge.listCachedSquarePosts(60),
       bridge.getCachedCopyLobby().catch(() => null),
-    ]).then(([initial, rows, eps, watched, snaps, elfs, pRules, aCfg, sqCreators, sqBookmarks, sqCached, cachedLobby]) => {
-      if (!mounted) return;
-      const nextTicks: Record<string, TickerTick> = {};
-      for (const t of initial) {
-        nextTicks[t.symbol] = t;
-      }
-      const nextSnaps: Record<string, TraderFullSnapshot> = {};
-      for (const sn of snaps) {
-        nextSnaps[sn.portfolio_id] = sn;
-      }
-      setTickMap((prev) => ({ ...nextTicks, ...prev }));
-      setAlertHistory(rows);
-      setEndpoints(eps);
-      setWatchedTraders(watched);
-      setTraderSnapshots((prev) => ({ ...nextSnaps, ...prev }));
-      setElfAnomalies((prev) => mergeElfAnomalies(elfs, prev, 120));
-      setPriceRules(pRules);
-      setAnomalyConfig(aCfg);
-      setWatchedSquareCreators(sqCreators);
-      setSquareBookmarks(sqBookmarks);
-      setCachedSquarePosts((prev) => mergeSquarePosts(prev, sqCached, 60));
-      if (cachedLobby) setCachedCopyLobby(cachedLobby);
-      if (watched.length > 0) {
-        setBenchmarkTraderId((prev) => prev ?? watched[0].portfolio_id);
-      }
-    }).catch(() => {});
+    ])
+      .then(([initial, rows, eps, watched, snaps, elfs, pRules, aCfg, sqCreators, sqBookmarks, sqCached, cachedLobby]) => {
+        if (!mounted) return;
+        const nextSnaps: Record<string, TraderFullSnapshot> = {};
+        for (const sn of snaps) {
+          nextSnaps[sn.portfolio_id] = sn;
+        }
+        tickerStore.setInitial(initial);
+        setAlertHistory(rows);
+        setEndpoints(eps);
+        setWatchedTraders(watched);
+        setTraderSnapshots((prev) => ({ ...nextSnaps, ...prev }));
+        setElfAnomalies((prev) => mergeElfAnomalies(elfs, prev, 120));
+        setPriceRules(pRules);
+        setAnomalyConfig(aCfg);
+        setWatchedSquareCreators(sqCreators);
+        setSquareBookmarks(sqBookmarks);
+        setCachedSquarePosts((prev) => mergeSquarePosts(prev, sqCached, 60));
+        if (cachedLobby) setCachedCopyLobby(cachedLobby);
+        if (watched.length > 0) {
+          setBenchmarkTraderId((prev) => prev ?? watched[0].portfolio_id);
+        }
+      })
+      .catch(() => {});
 
     // Fetch live BTC derivatives overview independently so slow network calls never block theme/settings hydration.
     void bridge
@@ -396,96 +474,117 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       })
       .catch(() => {});
 
-    void bridge.onTickerBatch((batch) => {
-      if (!mounted) return;
-      setTickMap((prev) => {
-        const copy = { ...prev };
-        for (const t of batch) {
-          copy[t.symbol] = t;
+    void bridge
+      .onTickerBatch((batch) => {
+        if (!mounted) return;
+        tickerStore.applyBatch(batch);
+      })
+      .then((fn) => {
+        if (!mounted) fn();
+        else unlistenTicks = fn;
+      });
+
+    void bridge
+      .onAlertEvent((ev) => {
+        if (!mounted) return;
+        if (settingsRef.current.popup_enabled && !runtimeProfileRef.current.has_alert_overlay) {
+          setActiveToast(ev);
         }
-        return copy;
-      });
-    }).then((fn) => {
-      unlistenTicks = fn;
-    });
-
-    void bridge.onAlertEvent((ev) => {
-      if (!mounted) return;
-      if (settingsRef.current.popup_enabled && !runtimeProfileRef.current.has_alert_overlay) {
-        setActiveToast(ev);
-      }
-      if (settingsRef.current.tts_enabled) {
-        speakAlertIfAvailable(ev);
-      }
-      void bridge.listAlerts(10).then((rows) => {
-        if (mounted) setAlertHistory(rows);
-      });
-    }).then((fn) => {
-      unlistenAlerts = fn;
-    });
-
-    void bridge.onAlertToastSilentUpdate((ev) => {
-      if (!mounted) return;
-      setActiveToast((prev) =>
-        prev && settingsRef.current.popup_enabled && !runtimeProfileRef.current.has_alert_overlay
-          ? ev
-          : null,
-      );
-      void bridge.listAlerts(10).then((rows) => {
-        if (mounted) setAlertHistory(rows);
-      });
-    }).then((fn) => {
-      unlistenSilentAlerts = fn;
-    });
-
-    void bridge.onTraderSnapshotUpdated((snap) => {
-      if (!mounted) return;
-      setTraderSnapshots((prev) => mergeIncomingTraderSnapshot(prev, snap, true));
-    }).then((fn) => {
-      unlistenSnapshots = fn;
-    });
-
-    void bridge.onElfAnomalyEvent((item) => {
-      if (!mounted) return;
-      setElfAnomalies((prev) => mergeElfAnomaly(prev, item, 120));
-      if (item.kind === 'PriceTargetHit') {
-        void bridge.listPriceAlertRules().then((nextRules) => {
-          if (mounted) setPriceRules(nextRules);
+        if (settingsRef.current.tts_enabled) {
+          speakAlertIfAvailable(ev);
+        }
+        void bridge.listAlerts(10).then((rows) => {
+          if (mounted) setAlertHistory(rows);
         });
-      }
-    }).then((fn) => {
-      unlistenElf = fn;
-    });
+      })
+      .then((fn) => {
+        if (!mounted) fn();
+        else unlistenAlerts = fn;
+      });
 
-    void bridge.onLiquidationTick((liq) => {
-      if (!mounted) return;
-      setLiveLiqs((prev) => [liq, ...prev].slice(0, 60));
-    }).then((fn) => {
-      unlistenLiq = fn;
-    });
+    void bridge
+      .onAlertToastSilentUpdate((ev) => {
+        if (!mounted) return;
+        setActiveToast((prev) =>
+          prev && settingsRef.current.popup_enabled && !runtimeProfileRef.current.has_alert_overlay
+            ? ev
+            : null,
+        );
+        void bridge.listAlerts(10).then((rows) => {
+          if (mounted) setAlertHistory(rows);
+        });
+      })
+      .then((fn) => {
+        if (!mounted) fn();
+        else unlistenSilentAlerts = fn;
+      });
 
-    void bridge.onDerivativesOverviewUpdated((ov) => {
-      if (!mounted) return;
-      if (ov.symbol === 'BTCUSDT') {
-        setBtcDerivatives(ov);
-      }
-    }).then((fn) => {
-      unlistenDeriv = fn;
-    });
+    void bridge
+      .onTraderSnapshotUpdated((snap) => {
+        if (!mounted) return;
+        setTraderSnapshots((prev) => mergeIncomingTraderSnapshot(prev, snap, true));
+      })
+      .then((fn) => {
+        if (!mounted) fn();
+        else unlistenSnapshots = fn;
+      });
 
-    void bridge.onSquareNewPost((post) => {
-      if (!mounted) return;
-      setLiveSquarePosts((prev) => [post, ...prev.filter((p) => p.id !== post.id)].slice(0, 60));
-    }).then((fn) => {
-      unlistenSquarePost = fn;
-    });
+    void bridge
+      .onElfAnomalyEvent((item) => {
+        if (!mounted) return;
+        setElfAnomalies((prev) => mergeElfAnomaly(prev, item, 120));
+        if (item.kind === 'PriceTargetHit') {
+          void bridge.listPriceAlertRules().then((nextRules) => {
+            if (mounted) setPriceRules(nextRules);
+          });
+        }
+      })
+      .then((fn) => {
+        if (!mounted) fn();
+        else unlistenElf = fn;
+      });
 
-    void bridge.onAppUpdateProgress((progress) => {
-      if (!mounted) return;
-      setUpdateProgress(progress);
-    }).then((fn) => {
-      unlistenUpdateProgress = fn;
-    });
+    void bridge
+      .onLiquidationTick((liq) => {
+        if (!mounted) return;
+        setLiveLiqs((prev) => [liq, ...prev].slice(0, 60));
+      })
+      .then((fn) => {
+        if (!mounted) fn();
+        else unlistenLiq = fn;
+      });
+
+    void bridge
+      .onDerivativesOverviewUpdated((ov) => {
+        if (!mounted) return;
+        if (ov.symbol === 'BTCUSDT') {
+          setBtcDerivatives(ov);
+        }
+      })
+      .then((fn) => {
+        if (!mounted) fn();
+        else unlistenDeriv = fn;
+      });
+
+    void bridge
+      .onSquareNewPost((post) => {
+        if (!mounted) return;
+        setLiveSquarePosts((prev) => [post, ...prev.filter((p) => p.id !== post.id)].slice(0, 60));
+      })
+      .then((fn) => {
+        if (!mounted) fn();
+        else unlistenSquarePost = fn;
+      });
+
+    void bridge
+      .onAppUpdateProgress((progress) => {
+        if (!mounted) return;
+        setUpdateProgress(progress);
+      })
+      .then((fn) => {
+        if (!mounted) fn();
+        else unlistenUpdateProgress = fn;
+      });
 
     void bridge
       .getRuntimeProfile()
@@ -530,12 +629,9 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       unlistenSquarePost?.();
       unlistenUpdateProgress?.();
     };
-  }, [bridge, isOverlayWindow]);
-
-  const btcTick: TickerTick | undefined = tickMap['BTCUSDT'];
+  }, [bridge, tickerStore]);
 
   useEffect(() => {
-    if (isOverlayWindow) return;
     if (!settings.popup_enabled || runtimeProfile.has_alert_overlay) {
       if (activeToast) setActiveToast(null);
       return;
@@ -545,33 +641,36 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       setActiveToast(null);
     }, 6000);
     return () => window.clearTimeout(timer);
-  }, [activeToast, isOverlayWindow, runtimeProfile.has_alert_overlay, settings.popup_enabled]);
+  }, [activeToast, runtimeProfile.has_alert_overlay, settings.popup_enabled]);
 
-  const applyThemeAttribute = (theme: AppSettings['theme']) => {
+  const applyThemeAttribute = useCallback((theme: AppSettings['theme']) => {
     document.documentElement.setAttribute(
       'data-theme',
       theme === 'Light' ? 'light' : 'dark',
     );
-  };
+  }, []);
 
-  const handleSaveSettings = async (next: AppSettings) => {
-    const seq = ++settingsSaveSeqRef.current;
-    await bridge.saveSettings(next);
-    settingsDirtyRef.current = true;
-    settingsHydratedRef.current = true;
-    pendingThemeOverrideRef.current = null;
-    if (seq === settingsSaveSeqRef.current) {
-      settingsRef.current = next;
-      setSettings(next);
-      applyThemeAttribute(next.theme);
-    } else {
-      const merged: AppSettings = { ...next, theme: settingsRef.current.theme };
-      settingsRef.current = merged;
-      setSettings(merged);
-      applyThemeAttribute(merged.theme);
-      void bridge.saveSettings(merged).catch(() => {});
-    }
-  };
+  const handleSaveSettings = useCallback(
+    async (next: AppSettings) => {
+      const seq = ++settingsSaveSeqRef.current;
+      await bridge.saveSettings(next);
+      settingsDirtyRef.current = true;
+      settingsHydratedRef.current = true;
+      pendingThemeOverrideRef.current = null;
+      if (seq === settingsSaveSeqRef.current) {
+        settingsRef.current = next;
+        setSettings(next);
+        applyThemeAttribute(next.theme);
+      } else {
+        const merged: AppSettings = { ...next, theme: settingsRef.current.theme };
+        settingsRef.current = merged;
+        setSettings(merged);
+        applyThemeAttribute(merged.theme);
+        void bridge.saveSettings(merged).catch(() => {});
+      }
+    },
+    [applyThemeAttribute, bridge],
+  );
 
   const handleToggleTheme = async () => {
     const current = settingsRef.current;
@@ -601,12 +700,21 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     setAlertHistory(rows);
   };
 
-  const openDrawer = (tab: DrawerTabKind = 'notify') => {
+  const openDrawer = useCallback((tab: DrawerTabKind = 'notify') => {
     setDrawerTab(tab);
+    setDrawerMounted(true);
     setDrawerOpen(true);
-  };
+  }, []);
 
-  const handleCheckUpdate = async () => {
+  const handleCloseDrawer = useCallback(() => {
+    setDrawerOpen(false);
+  }, []);
+
+  const handleOpenSettingsDrawer = useCallback(() => {
+    openDrawer('notify');
+  }, [openDrawer]);
+
+  const handleCheckUpdate = useCallback(async () => {
     setCheckingUpdate(true);
     setUpdateError(null);
     try {
@@ -617,9 +725,9 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
     } finally {
       setCheckingUpdate(false);
     }
-  };
+  }, [bridge]);
 
-  const handleInstallUpdate = async () => {
+  const handleInstallUpdate = useCallback(async () => {
     setInstallingUpdate(true);
     setUpdateError(null);
     setUpdateProgress({ downloaded_bytes: 0, total_bytes: null, percent: 0 });
@@ -629,7 +737,60 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       setUpdateError(String(err));
       setInstallingUpdate(false);
     }
-  };
+  }, [bridge]);
+
+  const handleSelectTapeSymbol = useCallback((sym: string) => {
+    setActiveSymbol(sym);
+    setSection('futures');
+  }, []);
+
+  const getCachedMarket = useCallback((key: string) => futuresMarketCacheRef.current[key], []);
+  const handleCacheMarket = useCallback((key: string, entry: FuturesMarketCacheEntry) => {
+    futuresMarketCacheRef.current[key] = entry;
+  }, []);
+  const getCachedDerivatives = useCallback((sym: string) => futuresDerivCacheRef.current[sym], []);
+  const handleCacheDerivatives = useCallback((sym: string, entry: FuturesDerivativesCacheEntry) => {
+    futuresDerivCacheRef.current[sym] = entry;
+  }, []);
+  const handleChangeViewPrefs = useCallback((prefs: FuturesViewPrefs) => {
+    futuresViewPrefsRef.current = prefs;
+  }, []);
+  const handleNavigateCopy = useCallback(() => setSection('copy'), []);
+  const handleNavigateData = useCallback(() => setSection('data'), []);
+  const handleOpenFuturesDrawer = useCallback(
+    (tab?: 'notify' | 'network' | 'api') => openDrawer(tab ?? 'notify'),
+    [openDrawer],
+  );
+  const handleRefreshWatched = useCallback((next: WatchedTraderRecord[]) => {
+    setWatchedTraders(next);
+    if (next.length > 0) {
+      setBenchmarkTraderId((prev) => prev ?? next[0].portfolio_id);
+    }
+  }, []);
+  const handleCacheSnapshot = useCallback((snap: TraderFullSnapshot) => {
+    setTraderSnapshots((prev) => mergeIncomingTraderSnapshot(prev, snap, false));
+  }, []);
+  const handleSelectTraderForFutures = useCallback((pid: string) => {
+    setBenchmarkTraderId(pid);
+    const firstPosSym = traderSnapshotsRef.current[pid]?.positions[0]?.symbol;
+    const validPosSym = firstPosSym ? parseFuturesSymbolInput(firstPosSym) : null;
+    if (validPosSym) {
+      setActiveSymbol(validPosSym);
+    }
+    setBottomTab('watched_positions');
+    setSection('futures');
+  }, []);
+  const handleCachePosts = useCallback((posts: SquarePost[]) => {
+    setCachedSquarePosts((prev) => mergeSquarePosts(posts, prev, 60));
+  }, []);
+  const handleJumpToFuturesChart = useCallback((sym: string) => {
+    setActiveSymbol(parseFuturesSymbolInput(sym) ?? 'BTCUSDT');
+    setSection('futures');
+  }, []);
+  const handleCacheStrategyUpdate = useCallback((next: StrategyViewCache) => {
+    strategyCacheRef.current = next;
+  }, []);
+  const handleDismissToast = useCallback(() => setActiveToast(null), []);
 
   const bestHealthyEndpoint = useMemo(() => {
     const healthy = endpoints.filter((e) => e.healthy);
@@ -640,26 +801,6 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   }, [endpoints]);
 
   const allEndpointsUnhealthy = endpoints.length > 0 && endpoints.every((e) => !e.healthy);
-
-  if (isOverlayWindow) {
-    const fallbackAlert: AlertEvent = activeToast ?? {
-      id: 'overlay-ready',
-      category: 'SystemTest',
-      severity: 'CriticalPhone',
-      cooldown_key: 'ready',
-      title: '置顶信号悬浮窗已就绪',
-      summary: '监控到带单员开平仓或短线精灵异动时将毫秒级置顶弹出。',
-      symbol: 'BTCUSDT',
-      timestamp_ms: Date.now(),
-    };
-    return (
-      <SignalToast
-        event={fallbackAlert}
-        standalone
-        onDismiss={() => void bridge.dismissOverlay()}
-      />
-    );
-  }
 
   return (
     <div>
@@ -788,49 +929,11 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       </header>
 
       {section === 'futures' && (
-        <div className="ticker-tape num">
-          {TAPE_SYMBOLS.map((sym) => {
-            const item = tickMap[sym];
-            if (!item) {
-              return (
-                <button
-                  key={sym}
-                  type="button"
-                  className={`ticker-tape-btn ${activeSymbol === sym ? 'active' : ''}`}
-                  style={{ color: 'var(--color-TertiaryText)' }}
-                  onClick={() => {
-                    setActiveSymbol(sym);
-                    setSection('futures');
-                  }}
-                >
-                  {sym} --
-                </button>
-              );
-            }
-            const pct = calcChangePct(item);
-            const up = pct >= 0;
-            return (
-              <button
-                key={sym}
-                type="button"
-                className={`ticker-tape-btn ${activeSymbol === sym ? 'active' : ''}`}
-                onClick={() => {
-                  setActiveSymbol(sym);
-                  setSection('futures');
-                }}
-              >
-                <b style={{ color: 'var(--color-SecondaryText)', marginRight: 4 }}>{sym}</b>
-                <span style={{ color: up ? 'var(--color-Buy)' : 'var(--color-Sell)', marginRight: 4 }}>
-                  {formatPrice(item.last_price)}
-                </span>
-                <span style={{ color: up ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                  {up ? '+' : ''}
-                  {pct.toFixed(2)}%
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        <TickerTapeBar
+          store={tickerStore}
+          activeSymbol={activeSymbol}
+          onSelectSymbol={handleSelectTapeSymbol}
+        />
       )}
 
       {section === 'futures' && (
@@ -841,19 +944,13 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           onChangeSymbol={setActiveSymbol}
           interval={futuresInterval}
           onChangeInterval={setFuturesInterval}
-          getCachedMarket={(key) => futuresMarketCacheRef.current[key]}
-          onCacheMarket={(key, entry) => {
-            futuresMarketCacheRef.current[key] = entry;
-          }}
-          getCachedDerivatives={(sym) => futuresDerivCacheRef.current[sym]}
-          onCacheDerivatives={(sym, entry) => {
-            futuresDerivCacheRef.current[sym] = entry;
-          }}
+          getCachedMarket={getCachedMarket}
+          onCacheMarket={handleCacheMarket}
+          getCachedDerivatives={getCachedDerivatives}
+          onCacheDerivatives={handleCacheDerivatives}
           initialViewPrefs={futuresViewPrefsRef.current}
-          onChangeViewPrefs={(prefs) => {
-            futuresViewPrefsRef.current = prefs;
-          }}
-          tickMap={tickMap}
+          onChangeViewPrefs={handleChangeViewPrefs}
+          tickerStore={tickerStore}
           alertHistory={alertHistory}
           watchedTraders={watchedTraders}
           traderSnapshots={traderSnapshots}
@@ -864,88 +961,75 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           onBtcDerivativesLoaded={setBtcDerivatives}
           bottomTab={bottomTab}
           onChangeBottomTab={setBottomTab}
-          onNavigateCopy={() => setSection('copy')}
-          onNavigateData={() => setSection('data')}
-          onOpenDrawer={(tab) => openDrawer(tab ?? 'notify')}
+          onNavigateCopy={handleNavigateCopy}
+          onNavigateData={handleNavigateData}
+          onOpenDrawer={handleOpenFuturesDrawer}
         />
       )}
 
       {section === 'copy' && (
-        <CopyTradingView
-          bridge={bridge}
-          watched={watchedTraders}
-          cachedSnapshots={traderSnapshots}
-          cachedLobby={cachedCopyLobby}
-          onCacheLobby={setCachedCopyLobby}
-          onRefreshWatched={(next) => {
-            setWatchedTraders(next);
-            if (next.length > 0 && !benchmarkTraderId) {
-              setBenchmarkTraderId(next[0].portfolio_id);
-            }
-          }}
-          onCacheSnapshot={(snap) =>
-            setTraderSnapshots((prev) => mergeIncomingTraderSnapshot(prev, snap, false))
-          }
-          onSelectTraderForFutures={(pid) => {
-            setBenchmarkTraderId(pid);
-            const firstPosSym = traderSnapshots[pid]?.positions[0]?.symbol;
-            const validPosSym = firstPosSym ? parseFuturesSymbolInput(firstPosSym) : null;
-            if (validPosSym) {
-              setActiveSymbol(validPosSym);
-            }
-            setBottomTab('watched_positions');
-            setSection('futures');
-          }}
-        />
+        <Suspense fallback={null}>
+          <CopyTradingView
+            bridge={bridge}
+            watched={watchedTraders}
+            cachedSnapshots={traderSnapshots}
+            cachedLobby={cachedCopyLobby}
+            onCacheLobby={setCachedCopyLobby}
+            onRefreshWatched={handleRefreshWatched}
+            onCacheSnapshot={handleCacheSnapshot}
+            onSelectTraderForFutures={handleSelectTraderForFutures}
+          />
+        </Suspense>
       )}
 
       {section === 'data' && (
-        <AnomalyRadarView
-          bridge={bridge}
-          elfItems={elfAnomalies}
-          liveLiqs={liveLiqs}
-          rules={priceRules}
-          ruleConfig={anomalyConfig}
-          voicePhoneEnabled={settings.voice_phone_enabled}
-          onOpenSettingsDrawer={() => setDrawerOpen(true)}
-          onRefreshRules={setPriceRules}
-          onRefreshConfig={setAnomalyConfig}
-          onOverviewLoaded={setBtcDerivatives}
-          initialBtcOverview={btcDerivatives}
-        />
+        <Suspense fallback={null}>
+          <AnomalyRadarView
+            bridge={bridge}
+            elfItems={elfAnomalies}
+            liveLiqs={liveLiqs}
+            rules={priceRules}
+            ruleConfig={anomalyConfig}
+            voicePhoneEnabled={settings.voice_phone_enabled}
+            onOpenSettingsDrawer={handleOpenSettingsDrawer}
+            onRefreshRules={setPriceRules}
+            onRefreshConfig={setAnomalyConfig}
+            onOverviewLoaded={setBtcDerivatives}
+            initialBtcOverview={btcDerivatives}
+          />
+        </Suspense>
       )}
 
       {section === 'square' && (
-        <SquareView
-          bridge={bridge}
-          watchedCreators={watchedSquareCreators}
-          bookmarks={squareBookmarks}
-          cachedPosts={cachedSquarePosts}
-          liveNewPosts={liveSquarePosts}
-          onRefreshWatchedCreators={setWatchedSquareCreators}
-          onRefreshBookmarks={setSquareBookmarks}
-          onCachePosts={(posts) =>
-            setCachedSquarePosts((prev) => mergeSquarePosts(posts, prev, 60))
-          }
-          onJumpToFuturesChart={(sym) => {
-            setActiveSymbol(parseFuturesSymbolInput(sym) ?? 'BTCUSDT');
-            setSection('futures');
-          }}
-        />
+        <Suspense fallback={null}>
+          <SquareView
+            bridge={bridge}
+            watchedCreators={watchedSquareCreators}
+            bookmarks={squareBookmarks}
+            cachedPosts={cachedSquarePosts}
+            liveNewPosts={liveSquarePosts}
+            onRefreshWatchedCreators={setWatchedSquareCreators}
+            onRefreshBookmarks={setSquareBookmarks}
+            onCachePosts={handleCachePosts}
+            onJumpToFuturesChart={handleJumpToFuturesChart}
+          />
+        </Suspense>
       )}
 
       {section === 'academy' && (
-        <AcademyView onNavigateTarget={(target) => setSection(target)} />
+        <Suspense fallback={null}>
+          <AcademyView onNavigateTarget={setSection} />
+        </Suspense>
       )}
 
       {section === 'strategy' && (
-        <AutoStrategyView
-          bridge={bridge}
-          initialCache={strategyCacheRef.current}
-          onCacheUpdate={(next) => {
-            strategyCacheRef.current = next;
-          }}
-        />
+        <Suspense fallback={null}>
+          <AutoStrategyView
+            bridge={bridge}
+            initialCache={strategyCacheRef.current}
+            onCacheUpdate={handleCacheStrategyUpdate}
+          />
+        </Suspense>
       )}
 
       {!isMobile ? (
@@ -962,12 +1046,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
                     : ''}
                 </span>
               )}
-              <span>
-                BTCUSDT{' '}
-                <span style={{ color: btcTick ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
-                  {btcTick ? formatPrice(btcTick.last_price) : '--'}
-                </span>
-              </span>
+              <FooterBtcTicker store={tickerStore} />
             </div>
             <div style={{ display: 'flex', gap: 16 }}>
               <span>
@@ -1028,24 +1107,30 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
       )}
 
       {activeToast && settings.popup_enabled && !runtimeProfile.has_alert_overlay && (
-        <SignalToast event={activeToast} onDismiss={() => setActiveToast(null)} />
+        <Suspense fallback={null}>
+          <SignalToast event={activeToast} onDismiss={handleDismissToast} />
+        </Suspense>
       )}
 
-      <NotificationAndNetDrawer
-        open={drawerOpen}
-        initialTab={drawerTab}
-        onClose={() => setDrawerOpen(false)}
-        settings={settings}
-        onSaveSettings={handleSaveSettings}
-        bridge={bridge}
-        updateInfo={runtimeProfile.sandbox ? null : updateInfo}
-        checkingUpdate={checkingUpdate}
-        installingUpdate={installingUpdate}
-        updateProgress={updateProgress}
-        updateError={updateError}
-        onCheckUpdate={handleCheckUpdate}
-        onInstallUpdate={handleInstallUpdate}
-      />
+      {drawerMounted && (
+        <Suspense fallback={null}>
+          <NotificationAndNetDrawer
+            open={drawerOpen}
+            initialTab={drawerTab}
+            onClose={handleCloseDrawer}
+            settings={settings}
+            onSaveSettings={handleSaveSettings}
+            bridge={bridge}
+            updateInfo={runtimeProfile.sandbox ? null : updateInfo}
+            checkingUpdate={checkingUpdate}
+            installingUpdate={installingUpdate}
+            updateProgress={updateProgress}
+            updateError={updateError}
+            onCheckUpdate={handleCheckUpdate}
+            onInstallUpdate={handleInstallUpdate}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
