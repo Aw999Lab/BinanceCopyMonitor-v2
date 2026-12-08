@@ -1,5 +1,11 @@
 # Notes for Coding Agents
 
+## 0. 北极星目标与主人翁原则（最高准则）
+
+- **北极星目标**：让陌生交易员看 GitHub 30 秒就想下载，打开客户端 10 秒就觉得比官网顺手，绝不让维护者肉眼抓到低级瑕疵（空转、中英文混杂、截图过时、死分支堆积）。
+- **对最终成品负责**：写完代码不等于完成。交付前必须站在真实用户视角看最终成品（GitHub 页面、标题与评论区、客户端实机画面），自问：**「如果这是我自己的创业产品，现在端出去哪里最丢人？」** 发现尾巴当场清干净。
+- **新陈代谢防冗余**：凡是能写成单测、Clippy 或脚本断言的教训，**硬化成代码后立刻从 `LESSONS.md` 活跃区删除/归档**；`LESSONS.md` 活跃区硬上限 **15 条**，超过 30 天未复现自动归档，绝不靠堆砌长文档稀释注意力。
+
 `BinanceCopyMonitor-v2` is maintained in a closed-loop workflow where user feedback enters via **GitHub Issues**, agents reproduce, test, review, merge, and cut **GitHub Releases**, and users install updates directly from GitHub Releases.
 
 ## 1. Subsystem Design & Source Map
