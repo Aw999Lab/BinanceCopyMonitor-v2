@@ -38,6 +38,7 @@ import {
 import { SquareView } from './features/square/SquareView';
 import { AutoStrategyView } from './features/strategy/AutoStrategyView';
 import { SignalToast } from './windows/alert-overlay/SignalToast';
+import { parseFuturesSymbolInput } from './utils/symbolInput';
 
 type NavSection = 'futures' | 'copy' | 'data' | 'square' | 'academy' | 'strategy';
 
@@ -728,9 +729,10 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
           }
           onSelectTraderForFutures={(pid) => {
             setBenchmarkTraderId(pid);
-            const firstPosSym = traderSnapshots[pid]?.positions[0]?.symbol?.toUpperCase();
-            if (firstPosSym) {
-              setActiveSymbol(firstPosSym);
+            const firstPosSym = traderSnapshots[pid]?.positions[0]?.symbol;
+            const validPosSym = firstPosSym ? parseFuturesSymbolInput(firstPosSym) : null;
+            if (validPosSym) {
+              setActiveSymbol(validPosSym);
             }
             setBottomTab('watched_positions');
             setSection('futures');
@@ -773,7 +775,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
             })
           }
           onJumpToFuturesChart={(sym) => {
-            setActiveSymbol(sym.trim().toUpperCase() || 'BTCUSDT');
+            setActiveSymbol(parseFuturesSymbolInput(sym) ?? 'BTCUSDT');
             setSection('futures');
           }}
         />

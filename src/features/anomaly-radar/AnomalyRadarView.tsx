@@ -11,6 +11,10 @@ import type {
   PriceCondition,
 } from '../../bridge/types';
 import { isElfItemBullish, sortElfAnomaliesDesc } from './elfFeed';
+import {
+  FUTURES_SYMBOL_FORMAT_ERROR,
+  parseFuturesSymbolInput,
+} from '../../utils/symbolInput';
 
 interface AnomalyRadarProps {
   bridge: BcmBridge;
@@ -187,12 +191,30 @@ export function AnomalyRadarView({
   const [subTab, setSubTab] = useState<'dashboard' | 'rules'>('dashboard');
   const [elfFilter, setElfFilter] = useState<ElfFilter>('ALL');
 
-  const [overview, setOverview] = useState<DerivativesOverview | null>(
-    () => initialBtcOverview ?? null,
+  const [overviewState, setOverviewState] = useState<{
+    symbol: string;
+    period: string;
+    data: DerivativesOverview;
+  } | null>(() =>
+    initialBtcOverview && initialBtcOverview.period === '5m'
+      ? { symbol: 'BTCUSDT', period: '5m', data: initialBtcOverview }
+      : null,
   );
+  const [symbolInputError, setSymbolInputError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const reqSeqRef = useRef(0);
+
+  const overview =
+    overviewState && overviewState.symbol === symbol && overviewState.period === period
+      ? overviewState.data
+      : !loadError &&
+          symbol === 'BTCUSDT' &&
+          period === '5m' &&
+          initialBtcOverview &&
+          initialBtcOverview.period === '5m'
+        ? initialBtcOverview
+        : null;
 
   // Price rule creator form
   const [ruleSym, setRuleSym] = useState('BTCUSDT');
@@ -215,18 +237,23 @@ export function AnomalyRadarView({
   }, [ruleConfig]);
 
   const fetchOverview = async (sym: string, per: string) => {
+    const symNorm = sym.trim().toUpperCase();
     const mySeq = ++reqSeqRef.current;
     setLoading(true);
     setLoadError(null);
+    setOverviewState((prev) =>
+      prev && prev.symbol === symNorm && prev.period === per ? prev : null,
+    );
     try {
-      const ov = await bridge.getDerivativesOverview(sym, per);
+      const ov = await bridge.getDerivativesOverview(symNorm, per);
       if (mySeq !== reqSeqRef.current) return;
-      setOverview(ov);
-      if (sym === 'BTCUSDT') {
+      setOverviewState({ symbol: symNorm, period: per, data: ov });
+      if (symNorm === 'BTCUSDT' && per === '5m') {
         onOverviewLoaded?.(ov);
       }
     } catch (err) {
       if (mySeq !== reqSeqRef.current) return;
+      setOverviewState(null);
       setLoadError(String(err));
     } finally {
       if (mySeq === reqSeqRef.current) {
@@ -236,10 +263,17 @@ export function AnomalyRadarView({
   };
 
   useEffect(() => {
-    if (!overview && initialBtcOverview && symbol === 'BTCUSDT' && period === '5m') {
-      setOverview(initialBtcOverview);
+    if (
+      !overviewState &&
+      !loadError &&
+      initialBtcOverview &&
+      initialBtcOverview.period === '5m' &&
+      symbol === 'BTCUSDT' &&
+      period === '5m'
+    ) {
+      setOverviewState({ symbol: 'BTCUSDT', period: '5m', data: initialBtcOverview });
     }
-  }, [overview, initialBtcOverview, symbol, period]);
+  }, [overviewState, loadError, initialBtcOverview, symbol, period]);
 
   useEffect(() => {
     void fetchOverview(symbol, period);
@@ -249,14 +283,21 @@ export function AnomalyRadarView({
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | undefined;
-    void bridge.onDerivativesOverviewUpdated((ov) => {
-      if (!active) return;
-      if (ov.symbol === symbol && ov.period === period) {
-        setOverview(ov);
-      }
-    }).then((fn) => {
-      unlisten = fn;
-    });
+    void bridge
+      .onDerivativesOverviewUpdated((ov) => {
+        if (!active) return;
+        if (ov.symbol.toUpperCase() === symbol && ov.period === period) {
+          setLoadError(null);
+          setOverviewState({ symbol, period, data: ov });
+        }
+      })
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      });
     return () => {
       active = false;
       unlisten?.();
@@ -293,13 +334,31 @@ export function AnomalyRadarView({
     [overview],
   );
 
+  const handleApplyCustomSymbol = () => {
+    const trimmed = customSymbol.trim();
+    if (!trimmed) return;
+    const valid = parseFuturesSymbolInput(trimmed);
+    if (!valid) {
+      setSymbolInputError(FUTURES_SYMBOL_FORMAT_ERROR);
+      return;
+    }
+    setSymbolInputError(null);
+    setSymbol(valid);
+    setRuleSym(valid);
+    setCustomSymbol('');
+  };
+
   const handleAddPriceRule = async () => {
     const target = Number(rulePrice.replace(/,/g, '').trim());
     if (!Number.isFinite(target) || target <= 0) {
       setRuleStatusMsg('请输入大于 0 的有效预警目标价格');
       return;
     }
-    const cleanSym = ruleSym.trim().toUpperCase() || symbol;
+    const cleanSym = parseFuturesSymbolInput(ruleSym.trim() || symbol);
+    if (!cleanSym) {
+      setRuleStatusMsg(FUTURES_SYMBOL_FORMAT_ERROR);
+      return;
+    }
     try {
       const next = await bridge.upsertPriceAlertRule({
         id: `prule-${cleanSym}-${Date.now()}`,
@@ -378,6 +437,7 @@ export function AnomalyRadarView({
               type="button"
               className={`bn-pill-tab num ${symbol === sym ? 'active' : ''}`}
               onClick={() => {
+                setSymbolInputError(null);
                 setSymbol(sym);
                 setRuleSym(sym);
               }}
@@ -391,13 +451,13 @@ export function AnomalyRadarView({
               <input
                 placeholder="合约如 XRPUSDT"
                 value={customSymbol}
-                onChange={(e) => setCustomSymbol(e.target.value)}
+                onChange={(e) => {
+                  setCustomSymbol(e.target.value);
+                  if (symbolInputError) setSymbolInputError(null);
+                }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && customSymbol.trim()) {
-                    const s = customSymbol.trim().toUpperCase();
-                    setSymbol(s);
-                    setRuleSym(s);
-                    setCustomSymbol('');
+                  if (e.key === 'Enter') {
+                    handleApplyCustomSymbol();
                   }
                 }}
               />
@@ -406,12 +466,7 @@ export function AnomalyRadarView({
               <button
                 type="button"
                 className="bn-tiny-btn"
-                onClick={() => {
-                  const s = customSymbol.trim().toUpperCase();
-                  setSymbol(s);
-                  setRuleSym(s);
-                  setCustomSymbol('');
-                }}
+                onClick={handleApplyCustomSymbol}
               >
                 切换
               </button>
@@ -458,6 +513,32 @@ export function AnomalyRadarView({
           </button>
         </div>
       </div>
+
+      {symbolInputError && (
+        <div
+          role="alert"
+          style={{
+            marginTop: 12,
+            padding: '10px 14px',
+            borderRadius: 8,
+            border: '1px solid var(--color-Sell)',
+            background: 'var(--color-DepthSellBg)',
+            color: 'var(--color-PrimaryText)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+          }}
+        >
+          <span>{symbolInputError}</span>
+          <button
+            type="button"
+            className="bn-tiny-btn"
+            onClick={() => setSymbolInputError(null)}
+          >
+            关闭
+          </button>
+        </div>
+      )}
 
       {loadError && (
         <div
@@ -768,8 +849,9 @@ export function AnomalyRadarView({
                           key={item.symbol}
                           style={{ cursor: 'pointer' }}
                           onClick={() => {
-                            setSymbol(item.symbol);
-                            setRuleSym(item.symbol);
+                            setSymbolInputError(null);
+                            setSymbol(item.symbol.toUpperCase());
+                            setRuleSym(item.symbol.toUpperCase());
                           }}
                         >
                           <td><b>{item.symbol}</b></td>
@@ -803,8 +885,9 @@ export function AnomalyRadarView({
                           key={item.symbol}
                           style={{ cursor: 'pointer' }}
                           onClick={() => {
-                            setSymbol(item.symbol);
-                            setRuleSym(item.symbol);
+                            setSymbolInputError(null);
+                            setSymbol(item.symbol.toUpperCase());
+                            setRuleSym(item.symbol.toUpperCase());
                           }}
                         >
                           <td><b>{item.symbol}</b></td>
