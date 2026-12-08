@@ -8,7 +8,9 @@
     [switch]$ForceRestart,
     [switch]$SkipIfUserRunning,
     [switch]$StopAfterRun,
-    [switch]$Installer
+    [switch]$Installer,
+    [int]$KeepPassedRuns = 20,
+    [int]$KeepFailedRuns = 20
 )
 
 $ErrorActionPreference = "Stop"
@@ -241,6 +243,34 @@ try {
     if ($StopAfterRun -and $startedFresh -and -not $sandboxUnsupported) {
         Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port
     }
+    try {
+        $timestampDirs = Get-ChildItem -LiteralPath $RunsRoot -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d{8}-\d{6}$' } |
+            Sort-Object Name -Descending
+        $passedKeep = 0
+        $otherKeep = 0
+        foreach ($dir in $timestampDirs) {
+            $repFile = Join-Path $dir.FullName "report.json"
+            $isPassed = $false
+            if (Test-Path -LiteralPath $repFile) {
+                try {
+                    $st = (Get-Content -LiteralPath $repFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).status
+                    $isPassed = ($st -eq "passed")
+                } catch {}
+            }
+            if ($isPassed) {
+                $passedKeep++
+                if ($passedKeep -gt $KeepPassedRuns) {
+                    Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            } else {
+                $otherKeep++
+                if ($otherKeep -gt $KeepFailedRuns) {
+                    Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    } catch {}
     if (Test-Path -LiteralPath $lockFile) {
         $owner = (Get-Content -LiteralPath $lockFile -Raw -ErrorAction SilentlyContinue)
         if ($owner -and $owner.Trim() -eq "$PID") {

@@ -1,0 +1,23 @@
+name: 功能建议（新需求）
+description: 提出新功能想法、体验优化或指标增强建议
+title: "[建议] "
+labels: ["proposal"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请统一使用**简体中文**描述你的使用场景与期望效果。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你遇到了什么交易或看盘痛点？
+      placeholder: 描述你现在使用时的不便或缺失的场景
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: 期望的解决方案
+      placeholder: 你希望客户端增加什么功能或如何改进交互？
+    validations:
+      required: true

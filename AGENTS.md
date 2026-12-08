@@ -24,6 +24,7 @@ Before changing code, read [LESSONS.md](LESSONS.md): what recent merged work got
 2. **Native Client Only**: Deliver standalone Windows `.exe` / NSIS Setup installer and Android `.apk` via Tauri 2. Never convert the app into a hosted web service.
 3. **GitHub Issue → Release Loop**: Every user-reported problem or feature request must be tracked in GitHub Issues (`gh issue`), closed with verified commits, and delivered to the user via a green-CI GitHub Release (`gh release`).
 4. **Public Privacy Redline**: Never post absolute local paths, OS usernames, hostnames, PIDs, IPs, tokens or screenshots containing personal data to GitHub (issues, PRs, comments, release notes, commits); use `%LOCALAPPDATA%`-style placeholders.
+5. **GitHub 全中文规范（硬红线）**: 发往 GitHub 的所有 Issue 标题与正文、PR 标题与正文、评论、周报与 Release Notes **一律使用简洁自然的简体中文**（专有技术名词如 `WebView2`、`SQLite`、`BTCUSDT` 除外），禁止提交纯英文 Issue/PR 标题或混用英文模板小节。
 
 ## 6. Continuous Dogfooding & Autonomous Development Policy
 

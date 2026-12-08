@@ -1,0 +1,40 @@
+name: 问题反馈（Bug 报告）
+description: 反馈软件崩溃、界面错位、数据偏差或交互异常
+title: "[问题] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请统一使用**简体中文**填写以下信息，并注意**不要粘贴个人 API Key、令牌或包含本机用户名的完整路径**。
+  - type: input
+    id: version
+    attributes:
+      label: 客户端版本与系统
+      placeholder: 例如：v0.5.0 / Windows 11 amd64（或 Android arm64）
+    validations:
+      required: true
+  - type: dropdown
+    id: module
+    attributes:
+      label: 所属功能模块
+      options:
+        - 合约 K 线与等比算仓
+        - 跟单交易与隐藏仓位穿透
+        - 数据与异动雷达 / 预警规则
+        - 量化与 AI 策略模拟盘
+        - 币安广场只读
+        - 交易学院
+        - 网络代理 / 主题 / 安装启动
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      placeholder: |
+        1. 打开哪个页面、点击了什么按钮
+        2. 实际发生了什么（可附脱敏截图）
+        3. 你期望的正常表现是什么
+    validations:
+      required: true

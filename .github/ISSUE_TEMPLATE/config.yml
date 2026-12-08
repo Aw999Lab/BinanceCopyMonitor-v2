@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 下载最新版本（GitHub Releases）
+    url: https://github.com/Aw999Lab/BinanceCopyMonitor-v2/releases/latest
+    about: 前往下载 Windows / macOS / Linux / Android 最新安装包

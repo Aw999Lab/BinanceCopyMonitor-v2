@@ -7,6 +7,21 @@ import { redact } from './lib/redact.mjs';
 
 const REPO = 'Aw999Lab/BinanceCopyMonitor-v2';
 
+const SCENARIO_ZH_LABELS = {
+  'launch-smoke': '启动冒烟',
+  'futures-kline': '合约K线',
+  'copy-trading': '跟单交易',
+  'anomaly-radar': '数据与异动',
+  square: '币安广场',
+  academy: '交易学院',
+  'theme-and-network': '主题与网络',
+  'app-alive-after-scenarios': '运行存活检查',
+};
+
+function scenarioLabel(name) {
+  return SCENARIO_ZH_LABELS[name] ? `${SCENARIO_ZH_LABELS[name]}（${name}）` : name;
+}
+
 function parseArgs(argv) {
   let reportPath = '';
   let dryRun = false;
@@ -169,17 +184,17 @@ for (const fail of failures) {
     const commentBody = redact([
       `### 持续试用复现：再次出现 ${count}×`,
       ``,
-      `- **Signature**: \`dogfood-sig:${sig}\``,
-      `- **Run ID**: \`${redact(report.runId)}\``,
-      `- **Version**: \`${redact(version)}\``,
-      `- **Scenario**: \`${redact(fail.name)}\``,
-      fail.screenshot ? `- **Screenshot**: \`${redact(fail.screenshot)}\`` : null,
+      `- **去重签名**：\`dogfood-sig:${sig}\``,
+      `- **运行编号**：\`${redact(report.runId)}\``,
+      `- **版本号**：\`${redact(version)}\``,
+      `- **测试场景**：${redact(scenarioLabel(fail.name))}`,
+      fail.screenshot ? `- **截图路径**：\`${redact(fail.screenshot)}\`` : null,
       ``,
       `#### 错误摘要`,
       '```text',
       redact(stripAnsi(fail.error)).slice(0, 2000),
       '```',
-      consoleSnippet ? `\n#### Console Errors\n${consoleSnippet}` : null,
+      consoleSnippet ? `\n#### 控制台报错\n${consoleSnippet}` : null,
     ]
       .filter(Boolean)
       .join('\n'));
@@ -196,7 +211,8 @@ for (const fail of failures) {
     }
   } else {
     const shortTitleErr = norm.slice(0, 64);
-    const title = redact(`[Dogfood] ${fail.name} 失败 (${version}): ${shortTitleErr}`);
+    const zhScene = SCENARIO_ZH_LABELS[fail.name] || fail.name;
+    const title = redact(`[自动巡检] ${zhScene}异常 (${version})：${shortTitleErr}`);
     const labels = fail.name === 'launch-smoke'
       ? 'agent-found,dogfood,bug,P0'
       : 'agent-found,dogfood,bug';
@@ -204,17 +220,17 @@ for (const fail of failures) {
       `<!-- dogfood-sig:${sig} -->`,
       `### 持续试用自动发现异常`,
       ``,
-      `- **Signature**: \`dogfood-sig:${sig}\``,
-      `- **Run ID**: \`${redact(report.runId)}\``,
-      `- **Version**: \`${redact(version)}\``,
-      `- **Scenario**: \`${redact(fail.name)}\``,
-      fail.screenshot ? `- **Screenshot**: \`${redact(fail.screenshot)}\`` : null,
+      `- **去重签名**：\`dogfood-sig:${sig}\``,
+      `- **运行编号**：\`${redact(report.runId)}\``,
+      `- **版本号**：\`${redact(version)}\``,
+      `- **测试场景**：${redact(scenarioLabel(fail.name))}`,
+      fail.screenshot ? `- **截图路径**：\`${redact(fail.screenshot)}\`` : null,
       ``,
       `#### 失败详情`,
       '```text',
       redact(stripAnsi(fail.error)).slice(0, 2500),
       '```',
-      consoleSnippet ? `\n#### Console Errors\n${consoleSnippet}` : null,
+      consoleSnippet ? `\n#### 控制台报错\n${consoleSnippet}` : null,
       ``,
       `#### 复现命令`,
       '```powershell',
