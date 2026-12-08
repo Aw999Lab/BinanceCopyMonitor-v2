@@ -296,10 +296,14 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const [tickerStore] = useState(() => createTickerStore());
   const [settings, setSettings] = useState<AppSettings>(INITIAL_SETTINGS);
   const settingsRef = useRef<AppSettings>(INITIAL_SETTINGS);
+  const lastPersistedSettingsRef = useRef<AppSettings>(INITIAL_SETTINGS);
+  const hasPersistedUserSaveRef = useRef(false);
+  const lastPersistedSeqRef = useRef(0);
   const settingsHydratedRef = useRef(false);
   const settingsDirtyRef = useRef(false);
   const pendingThemeOverrideRef = useRef<AppSettings['theme'] | null>(null);
   const settingsSaveSeqRef = useRef(0);
+  const endpointsUpdatedByUserRef = useRef(false);
   const [section, setSection] = useState<NavSection>('futures');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerMounted, setDrawerMounted] = useState(false);
@@ -426,7 +430,11 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         const pendingTheme = pendingThemeOverrideRef.current;
         if (pendingTheme !== null) {
           pendingThemeOverrideRef.current = null;
+          if (!hasPersistedUserSaveRef.current) {
+            lastPersistedSettingsRef.current = s;
+          }
           const merged: AppSettings = { ...s, theme: pendingTheme };
+          const seq = ++settingsSaveSeqRef.current;
           settingsDirtyRef.current = true;
           settingsRef.current = merged;
           setSettings(merged);
@@ -434,7 +442,16 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             'data-theme',
             merged.theme === 'Light' ? 'light' : 'dark',
           );
-          void bridge.saveSettings(merged).catch(() => {});
+          void bridge
+            .saveSettings(merged)
+            .then(() => {
+              hasPersistedUserSaveRef.current = true;
+              if (seq > lastPersistedSeqRef.current) {
+                lastPersistedSeqRef.current = seq;
+                lastPersistedSettingsRef.current = merged;
+              }
+            })
+            .catch(() => {});
           return;
         }
         if (!settingsDirtyRef.current) {
@@ -442,8 +459,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             'data-theme',
             s.theme === 'Light' ? 'light' : 'dark',
           );
+          if (!hasPersistedUserSaveRef.current) {
+            lastPersistedSettingsRef.current = s;
+          }
           settingsRef.current = s;
           setSettings(s);
+        } else if (!hasPersistedUserSaveRef.current) {
+          lastPersistedSettingsRef.current = s;
         }
       })
       .catch(() => {});
@@ -470,7 +492,9 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         }
         tickerStore.setInitial(initial);
         setAlertHistory(rows);
-        setEndpoints(eps);
+        if (!endpointsUpdatedByUserRef.current) {
+          setEndpoints(eps);
+        }
         setWatchedTraders(watched);
         setTraderSnapshots((prev) => ({ ...nextSnaps, ...prev }));
         setElfAnomalies((prev) => mergeElfAnomalies(elfs, prev, 120));
@@ -681,20 +705,27 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const handleSaveSettings = useCallback(
     async (next: AppSettings) => {
       const seq = ++settingsSaveSeqRef.current;
-      await bridge.saveSettings(next);
+      settingsRef.current = next;
+      setSettings(next);
+      applyThemeAttribute(next.theme);
       settingsDirtyRef.current = true;
       settingsHydratedRef.current = true;
       pendingThemeOverrideRef.current = null;
-      if (seq === settingsSaveSeqRef.current) {
-        settingsRef.current = next;
-        setSettings(next);
-        applyThemeAttribute(next.theme);
-      } else {
-        const merged: AppSettings = { ...next, theme: settingsRef.current.theme };
-        settingsRef.current = merged;
-        setSettings(merged);
-        applyThemeAttribute(merged.theme);
-        void bridge.saveSettings(merged).catch(() => {});
+      try {
+        await bridge.saveSettings(next);
+        hasPersistedUserSaveRef.current = true;
+        if (seq > lastPersistedSeqRef.current) {
+          lastPersistedSeqRef.current = seq;
+          lastPersistedSettingsRef.current = next;
+        }
+      } catch (err) {
+        if (seq === settingsSaveSeqRef.current) {
+          const rollback = lastPersistedSettingsRef.current;
+          settingsRef.current = rollback;
+          setSettings(rollback);
+          applyThemeAttribute(rollback.theme);
+        }
+        throw err;
       }
     },
     [applyThemeAttribute, bridge],
@@ -705,7 +736,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     const baseTheme = pendingThemeOverrideRef.current ?? current.theme;
     const nextTheme = baseTheme === 'Dark' ? 'Light' : 'Dark';
     const next: AppSettings = { ...current, theme: nextTheme };
-    ++settingsSaveSeqRef.current;
+    const seq = ++settingsSaveSeqRef.current;
     settingsRef.current = next;
     setSettings(next);
     applyThemeAttribute(nextTheme);
@@ -717,8 +748,32 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     settingsDirtyRef.current = true;
     try {
       await bridge.saveSettings(next);
+      hasPersistedUserSaveRef.current = true;
+      if (seq > lastPersistedSeqRef.current) {
+        lastPersistedSeqRef.current = seq;
+        lastPersistedSettingsRef.current = next;
+      }
     } catch {
-      // Keep immediate visual theme switch responsive even if backend persistence fails transiently.
+      // If an unpersisted invalid draft (e.g. pending custom proxy) rode along, fall back to
+      // persisting the theme change on top of the last known valid settings so invalid drafts don't stick.
+      if (seq === settingsSaveSeqRef.current) {
+        const fallback: AppSettings = { ...lastPersistedSettingsRef.current, theme: nextTheme };
+        try {
+          await bridge.saveSettings(fallback);
+          hasPersistedUserSaveRef.current = true;
+          if (seq > lastPersistedSeqRef.current) {
+            lastPersistedSeqRef.current = seq;
+            lastPersistedSettingsRef.current = fallback;
+          }
+          if (seq === settingsSaveSeqRef.current) {
+            settingsRef.current = fallback;
+            setSettings(fallback);
+            applyThemeAttribute(nextTheme);
+          }
+        } catch {
+          // Keep immediate visual theme switch responsive even if backend persistence fails transiently.
+        }
+      }
     }
   };
 
@@ -845,6 +900,11 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const handleSquareContextChange = useCallback((next: SquareViewContext) => {
     squareContextRef.current = next;
   }, []);
+  const handleEndpointsUpdated = useCallback((next: EndpointHealth[]) => {
+    endpointsUpdatedByUserRef.current = true;
+    setEndpoints(next);
+  }, []);
+
   const handleDismissToast = useCallback(() => setActiveToast(null), []);
 
   const bestHealthyEndpoint = useMemo(() => {
@@ -1196,6 +1256,8 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             settings={settings}
             onSaveSettings={handleSaveSettings}
             bridge={bridge}
+            initialEndpoints={endpoints}
+            onEndpointsUpdated={handleEndpointsUpdated}
             updateInfo={updateInfo}
             appVersion={runtimeProfile.app_version}
             checkingUpdate={checkingUpdate}

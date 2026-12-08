@@ -365,6 +365,7 @@ pub struct AppCoreState {
     pub futures_stream_lock: Mutex<()>,
     pub last_ws_mini_ticker_ms: Arc<AtomicI64>,
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
+    pub proxy_probe_cancel: Mutex<Option<CancellationToken>>,
     pub overlay_gen: Arc<OverlayGeneration>,
     pub last_popup_at_ms: Mutex<i64>,
     pub shutdown: CancellationToken,
@@ -488,6 +489,7 @@ impl AppCoreState {
             futures_stream_lock: Mutex::new(()),
             last_ws_mini_ticker_ms: Arc::new(AtomicI64::new(0)),
             ws_worker_cancel: Mutex::new(None),
+            proxy_probe_cancel: Mutex::new(None),
             overlay_gen: Arc::new(OverlayGeneration::default()),
             last_popup_at_ms: Mutex::new(0),
             shutdown: CancellationToken::new(),
@@ -1539,19 +1541,112 @@ impl AppCoreState {
         Ok(next)
     }
 
+    pub fn begin_proxy_probe_token(&self) -> CancellationToken {
+        let token = self.shutdown.child_token();
+        let mut guard = self
+            .proxy_probe_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = guard.take() {
+            prev.cancel();
+        }
+        *guard = Some(token.clone());
+        token
+    }
+
+    pub fn cancel_background_proxy_probe(&self) {
+        let mut guard = self
+            .proxy_probe_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = guard.take() {
+            prev.cancel();
+        }
+    }
+
     pub async fn apply_and_save_settings(
         &self,
         settings: AppSettings,
     ) -> Result<Option<(Arc<EndpointPool>, Arc<EndpointPool>)>, String> {
         let _save_guard = self.save_settings_lock.lock().await;
+        Ok(self
+            .apply_and_save_settings_locked(settings)
+            .await?
+            .map(|(fapi, bapi, _)| (fapi, bapi)))
+    }
+
+    pub async fn save_settings_with_host_effects(
+        &self,
+        settings: AppSettings,
+        app: &AppHandle,
+    ) -> Result<(), String> {
+        let popup_enabled = settings.popup_enabled;
+        let settings_for_emit = settings.clone();
+        let _save_guard = self.save_settings_lock.lock().await;
+        if let Some((new_fapi, new_bapi, probe_cancel)) =
+            self.apply_and_save_settings_locked(settings).await?
+        {
+            tauri::async_runtime::spawn(async move {
+                tokio::select! {
+                    _ = probe_cancel.cancelled() => {}
+                    _ = async {
+                        let _ = tokio::join!(
+                            new_fapi.probe_all(FAPI_HEALTH_PATH),
+                            new_bapi.probe_all(BAPI_HEALTH_PATH)
+                        );
+                    } => {}
+                }
+            });
+        }
+        let _ = app.emit("settings-updated", &settings_for_emit);
+        if !popup_enabled {
+            let _ = self.overlay_gen.bump();
+            #[cfg(desktop)]
+            if let Some(overlay) = app.get_webview_window("alert-overlay") {
+                let _ = overlay.hide();
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_and_save_settings_locked(
+        &self,
+        settings: AppSettings,
+    ) -> Result<Option<(Arc<EndpointPool>, Arc<EndpointPool>, CancellationToken)>, String> {
         let prev_proxy = self.get_settings_sync().map(|s| s.proxy_mode).ok();
         let proxy_changed = prev_proxy.as_ref() != Some(&settings.proxy_mode);
 
-        if proxy_changed {
-            let new_pool = Arc::new(Self::build_fapi_pool(settings.proxy_mode.clone())?);
-            let new_bapi = Arc::new(Self::build_bapi_pool(settings.proxy_mode.clone())?);
+        let storage = self.storage.clone();
+        let settings_for_io = settings.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            let built = if proxy_changed {
+                let new_pool = Arc::new(Self::build_fapi_pool(settings_for_io.proxy_mode.clone())?);
+                let new_bapi = Arc::new(Self::build_bapi_pool(settings_for_io.proxy_mode.clone())?);
+                let cg_prepared = DerivativesHttpPool::build_cg_client_for(&settings_for_io.proxy_mode);
+                Some((new_pool, new_bapi, cg_prepared))
+            } else {
+                bcm_binance::validate_proxy_mode(&settings_for_io.proxy_mode)
+                    .map_err(|e| e.to_string())?;
+                None
+            };
+            storage
+                .save_settings(&settings_for_io)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(built)
+        })
+        .await
+        .map_err(|e| format!("保存配置任务异常: {e}"))??;
+
+        {
+            let mut cache = self
+                .settings_cache
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            *cache = settings.clone();
+        }
+
+        if let Some((new_pool, new_bapi, (cg_sig, cg_client))) = prepared {
             let next_proxy = settings.proxy_mode.clone();
-            self.save_settings_sync(settings.clone())?;
             {
                 let mut guard = self.endpoint_pool.write().await;
                 *guard = new_pool.clone();
@@ -1562,7 +1657,7 @@ impl AppCoreState {
             }
             {
                 let mut cg_guard = self.derivatives_http_pool.write().await;
-                cg_guard.update_proxy(&next_proxy);
+                cg_guard.apply_prepared_proxy(&next_proxy, cg_sig, cg_client);
             }
             {
                 let mut dcache = self.derivatives_cache.write().await;
@@ -1577,12 +1672,11 @@ impl AppCoreState {
                 lcache.clear();
             }
             self.restart_ws_stream(settings.proxy_mode);
-            Ok(Some((new_pool, new_bapi)))
+            let probe_cancel = self.begin_proxy_probe_token();
+            Ok(Some((new_pool, new_bapi, probe_cancel)))
         } else {
-            bcm_binance::validate_proxy_mode(&settings.proxy_mode).map_err(|e| e.to_string())?;
-            let proxy_mode = settings.proxy_mode.clone();
-            self.save_settings_sync(settings)?;
-            self.refresh_runtime_system_proxy_pools(proxy_mode).await;
+            self.refresh_runtime_system_proxy_pools(settings.proxy_mode)
+                .await;
             Ok(None)
         }
     }
@@ -1704,7 +1798,25 @@ impl AppCoreState {
     }
 
     async fn refresh_runtime_system_proxy_pools(&self, proxy_mode: ProxyMode) {
-        let latest_sig = bcm_binance::current_system_proxy_signature();
+        let fapi_pool = self.endpoint_pool.read().await.clone();
+        let bapi_pool = self.bapi_pool.read().await.clone();
+        let cg_needs_refresh = {
+            let cg_guard = self.derivatives_http_pool.read().await;
+            !cg_guard.matches_proxy(&proxy_mode)
+        };
+        let proxy_for_blocking = proxy_mode.clone();
+        let (latest_sig, fapi_refreshed, bapi_refreshed, cg_prepared) =
+            tokio::task::spawn_blocking(move || {
+                let latest_sig = bcm_binance::current_system_proxy_signature();
+                let fapi_refreshed = fapi_pool.refresh_system_proxy_if_changed();
+                let bapi_refreshed = bapi_pool.refresh_system_proxy_if_changed();
+                let cg_prepared = cg_needs_refresh
+                    .then(|| DerivativesHttpPool::build_cg_client_for(&proxy_for_blocking));
+                (latest_sig, fapi_refreshed, bapi_refreshed, cg_prepared)
+            })
+            .await
+            .unwrap_or_else(|_| (None, false, false, None));
+
         let state_sig_changed = {
             let mut guard = self
                 .last_system_proxy_sig
@@ -1717,17 +1829,11 @@ impl AppCoreState {
                 false
             }
         };
-        let fapi_refreshed = {
-            let pool = self.endpoint_pool.read().await.clone();
-            pool.refresh_system_proxy_if_changed()
-        };
-        let bapi_refreshed = {
-            let pool = self.bapi_pool.read().await.clone();
-            pool.refresh_system_proxy_if_changed()
-        };
-        let cg_refreshed = {
+        let cg_refreshed = if let Some((cg_sig, cg_client)) = cg_prepared {
             let mut cg_guard = self.derivatives_http_pool.write().await;
-            cg_guard.update_proxy(&proxy_mode)
+            cg_guard.apply_prepared_proxy(&proxy_mode, cg_sig, cg_client)
+        } else {
+            false
         };
         let notify_refreshed = self.notify_bus.sync_system_proxy(latest_sig);
         if state_sig_changed || fapi_refreshed || bapi_refreshed || cg_refreshed || notify_refreshed {
@@ -1739,13 +1845,19 @@ impl AppCoreState {
     }
 
     pub async fn probe_all_endpoints(&self) -> Vec<EndpointHealth> {
-        let proxy_mode = self
-            .get_settings_sync()
-            .map(|s| s.proxy_mode)
-            .unwrap_or_default();
-        self.refresh_runtime_system_proxy_pools(proxy_mode).await;
-        let fapi_pool = self.endpoint_pool.read().await.clone();
-        let bapi_pool = self.bapi_pool.read().await.clone();
+        let (fapi_pool, bapi_pool) = {
+            let _save_guard = self.save_settings_lock.lock().await;
+            self.cancel_background_proxy_probe();
+            let proxy_mode = self
+                .get_settings_sync()
+                .map(|s| s.proxy_mode)
+                .unwrap_or_default();
+            self.refresh_runtime_system_proxy_pools(proxy_mode).await;
+            (
+                self.endpoint_pool.read().await.clone(),
+                self.bapi_pool.read().await.clone(),
+            )
+        };
         let (fapi, bapi) = tokio::join!(
             fapi_pool.probe_all(FAPI_HEALTH_PATH),
             bapi_pool.probe_all(BAPI_HEALTH_PATH)
@@ -1906,25 +2018,7 @@ pub async fn save_settings(
     app: AppHandle,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
-    let popup_enabled = settings.popup_enabled;
-    let settings_for_emit = settings.clone();
-    if let Some((new_fapi, new_bapi)) = state.apply_and_save_settings(settings).await? {
-        tauri::async_runtime::spawn(async move {
-            let _ = tokio::join!(
-                new_fapi.probe_all(FAPI_HEALTH_PATH),
-                new_bapi.probe_all(BAPI_HEALTH_PATH)
-            );
-        });
-    }
-    let _ = app.emit("settings-updated", &settings_for_emit);
-    if !popup_enabled {
-        let _ = state.overlay_gen.bump();
-        #[cfg(desktop)]
-        if let Some(overlay) = app.get_webview_window("alert-overlay") {
-            let _ = overlay.hide();
-        }
-    }
-    Ok(())
+    state.save_settings_with_host_effects(settings, &app).await
 }
 
 #[tauri::command]
@@ -4389,5 +4483,48 @@ mod tests {
         let logs = state.list_alerts_sync(10).expect("list alerts");
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].delivered_channels, vec!["飞书卡片".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_proxy_switch_cancels_stale_probe_token_and_preserves_latest_settings() {
+        let state = AppCoreState::new_in_memory().expect("in-memory state");
+
+        let t1 = state.begin_proxy_probe_token();
+        assert!(!t1.is_cancelled());
+
+        // Switching proxy again cancels previous background probe token immediately
+        let t2 = state.begin_proxy_probe_token();
+        assert!(t1.is_cancelled(), "stale proxy probe token must be cancelled");
+        assert!(!t2.is_cancelled());
+
+        // Explicit probe cancels pending background proxy probe token
+        state.cancel_background_proxy_probe();
+        assert!(t2.is_cancelled(), "explicit probe must cancel background proxy probe token");
+
+        // Rapid proxy switching updates both cache and SQLite cleanly
+        let s1 = AppSettings {
+            proxy_mode: ProxyMode::SystemProxy,
+            ..AppSettings::default()
+        };
+        let pools1 = state
+            .apply_and_save_settings(s1)
+            .await
+            .expect("switch to system_proxy");
+        assert!(pools1.is_some());
+
+        let s2 = AppSettings {
+            proxy_mode: ProxyMode::DirectFirstAuto,
+            ..AppSettings::default()
+        };
+        let pools2 = state
+            .apply_and_save_settings(s2)
+            .await
+            .expect("switch back to direct_first_auto");
+        assert!(pools2.is_some());
+
+        let cached = state.get_settings_sync().expect("cached settings");
+        let stored = state.storage.load_settings().expect("stored settings");
+        assert_eq!(cached.proxy_mode, ProxyMode::DirectFirstAuto);
+        assert_eq!(stored.proxy_mode, ProxyMode::DirectFirstAuto);
     }
 }

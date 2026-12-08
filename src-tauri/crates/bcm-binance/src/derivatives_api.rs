@@ -141,6 +141,33 @@ impl DerivativesHttpPool {
         Self::new_with_detector(proxy_mode, SystemProxyDetector::Mock(detector_fn))
     }
 
+    pub fn build_cg_client_for(proxy_mode: &ProxyMode) -> (Option<String>, reqwest::Client) {
+        let detector = SystemProxyDetector::Os;
+        let next_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            None
+        } else {
+            detector.current_signature()
+        };
+        let client = build_cg_http_client_with_sig(proxy_mode, next_sig.as_deref(), &detector);
+        (next_sig, client)
+    }
+
+    pub fn apply_prepared_proxy(
+        &mut self,
+        proxy_mode: &ProxyMode,
+        next_sig: Option<String>,
+        next_client: reqwest::Client,
+    ) -> bool {
+        if &self.proxy_mode != proxy_mode || self.system_proxy_sig != next_sig {
+            self.proxy_mode = proxy_mode.clone();
+            self.system_proxy_sig = next_sig;
+            self.cg_client = next_client;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn update_proxy(&mut self, proxy_mode: &ProxyMode) -> bool {
         let next_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
             None

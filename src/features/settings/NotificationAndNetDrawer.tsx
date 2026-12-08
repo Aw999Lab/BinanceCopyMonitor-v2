@@ -16,6 +16,56 @@ import type {
 
 export type DrawerTabKind = 'notify' | 'network' | 'api' | 'update';
 
+const CANONICAL_ENDPOINT_ORDER = [
+  'https://www.binance.com',
+  'https://www.binance.info',
+  'https://fapi.binance.com',
+] as const;
+
+function normalizeEndpointUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+export function sortEndpointsStable(list: EndpointHealth[]): EndpointHealth[] {
+  const deduped = new Map<string, EndpointHealth>();
+  for (const item of list) {
+    const key = normalizeEndpointUrl(item.base_url);
+    if (!deduped.has(key)) {
+      deduped.set(key, item);
+    }
+  }
+  return Array.from(deduped.values()).sort((a, b) => {
+    const aNorm = normalizeEndpointUrl(a.base_url);
+    const bNorm = normalizeEndpointUrl(b.base_url);
+    const aIdx = CANONICAL_ENDPOINT_ORDER.indexOf(
+      aNorm as (typeof CANONICAL_ENDPOINT_ORDER)[number],
+    );
+    const bIdx = CANONICAL_ENDPOINT_ORDER.indexOf(
+      bNorm as (typeof CANONICAL_ENDPOINT_ORDER)[number],
+    );
+    if (aIdx !== -1 && bIdx !== -1) return aIdx - bIdx;
+    if (aIdx !== -1) return -1;
+    if (bIdx !== -1) return 1;
+    return aNorm.localeCompare(bNorm);
+  });
+}
+
+function ProbeSpinnerSvg() {
+  return (
+    <svg
+      className="bn-btn-spinner"
+      width="12"
+      height="12"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+    >
+      <circle cx="8" cy="8" r="6" stroke="currentColor" strokeOpacity="0.28" strokeWidth="2" />
+      <path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 interface DrawerProps {
   open: boolean;
   initialTab?: DrawerTabKind;
@@ -23,6 +73,8 @@ interface DrawerProps {
   settings: AppSettings;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   bridge: BcmBridge;
+  initialEndpoints?: EndpointHealth[];
+  onEndpointsUpdated?: (next: EndpointHealth[]) => void;
   updateInfo?: AppUpdateInfo | null;
   appVersion?: string | null;
   checkingUpdate?: boolean;
@@ -44,6 +96,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   settings,
   onSaveSettings,
   bridge,
+  initialEndpoints,
+  onEndpointsUpdated,
   updateInfo = null,
   appVersion = null,
   checkingUpdate = false,
@@ -71,13 +125,39 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const [cooldownText, setCooldownText] = useState(String(settings.phone_cooldown_secs));
 
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
-  const [endpoints, setEndpoints] = useState<EndpointHealth[]>([]);
+  const [endpoints, setEndpoints] = useState<EndpointHealth[]>(() =>
+    sortEndpointsStable(initialEndpoints ?? []),
+  );
   const [probing, setProbing] = useState(false);
+  const [savingProxy, setSavingProxy] = useState(false);
   const latestSettingsRef = useRef(settings);
+  const probeSeqRef = useRef(0);
+  const settingsSaveSeqRef = useRef(0);
+  const proxySaveSeqRef = useRef(0);
+  const hasLocalProbeRef = useRef(false);
+  const lastSyncedCustomProxyUrlRef = useRef(
+    settings.proxy_mode.kind === 'custom_proxy' ? settings.proxy_mode.url : '',
+  );
 
   useEffect(() => {
     latestSettingsRef.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    if (
+      settings.proxy_mode.kind === 'custom_proxy' &&
+      settings.proxy_mode.url !== lastSyncedCustomProxyUrlRef.current
+    ) {
+      lastSyncedCustomProxyUrlRef.current = settings.proxy_mode.url;
+      setCustomProxyUrl(settings.proxy_mode.url);
+    }
+  }, [settings.proxy_mode]);
+
+  useEffect(() => {
+    if (!hasLocalProbeRef.current && initialEndpoints && initialEndpoints.length > 0) {
+      setEndpoints(sortEndpointsStable(initialEndpoints));
+    }
+  }, [initialEndpoints]);
 
   useEffect(() => {
     setCooldownText(String(settings.phone_cooldown_secs));
@@ -295,37 +375,66 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
   const handleProbe = async () => {
     if (probing) return;
+    const seq = ++probeSeqRef.current;
     setProbing(true);
     try {
       const report = await bridge.probeEndpoints();
-      setEndpoints(report);
+      if (seq !== probeSeqRef.current) return;
+      const sorted = sortEndpointsStable(report);
+      hasLocalProbeRef.current = true;
+      setEndpoints(sorted);
+      onEndpointsUpdated?.(sorted);
       setFeedbackMsg(null);
     } catch (err) {
+      if (seq !== probeSeqRef.current) return;
       setFeedbackMsg(`节点测速失败：${formatUserErrorZh(err)}`);
     } finally {
-      setProbing(false);
+      if (seq === probeSeqRef.current) {
+        setProbing(false);
+      }
     }
   };
 
   const applySettingsSafely = async (patch: Partial<AppSettings>): Promise<boolean> => {
+    const seq = ++settingsSaveSeqRef.current;
     const prev = latestSettingsRef.current;
     const next: AppSettings = { ...prev, ...patch };
     latestSettingsRef.current = next;
     try {
       await onSaveSettings(next);
-      setFeedbackMsg(null);
+      if (seq === settingsSaveSeqRef.current) {
+        setFeedbackMsg(null);
+      }
       return true;
     } catch (err) {
-      latestSettingsRef.current = prev;
-      setFeedbackMsg(`保存配置失败：${formatUserErrorZh(err)}`);
+      if (seq === settingsSaveSeqRef.current) {
+        latestSettingsRef.current = prev;
+        setFeedbackMsg(`保存配置失败：${formatUserErrorZh(err)}`);
+      }
       return false;
+    }
+  };
+
+  const applyProxyModeNonBlocking = async (nextProxy: ProxyMode) => {
+    // Invalidate any in-flight probe started under the previous proxy mode so stale
+    // responses never overwrite newer results or keep the re-probe button locked.
+    probeSeqRef.current += 1;
+    setProbing(false);
+    const saveSeq = ++proxySaveSeqRef.current;
+    setSavingProxy(true);
+    try {
+      await applySettingsSafely({ proxy_mode: nextProxy });
+    } finally {
+      if (saveSeq === proxySaveSeqRef.current) {
+        setSavingProxy(false);
+      }
     }
   };
 
   const updateProxyMode = async (kind: 'direct_first_auto' | 'system_proxy' | 'custom_proxy') => {
     const nextProxy: ProxyMode =
       kind === 'custom_proxy' ? { kind: 'custom_proxy', url: customProxyUrl } : { kind };
-    await applySettingsSafely({ proxy_mode: nextProxy });
+    await applyProxyModeNonBlocking(nextProxy);
   };
 
   const activeVoiceKind: ChannelKind =
@@ -875,8 +984,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     type="button"
                     className="bn-btn-gray"
                     onClick={() =>
-                      void applySettingsSafely({
-                        proxy_mode: { kind: 'custom_proxy', url: customProxyUrl },
+                      void applyProxyModeNonBlocking({
+                        kind: 'custom_proxy',
+                        url: customProxyUrl,
                       })
                     }
                   >
@@ -884,53 +994,104 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   </button>
                 </div>
               )}
+              {savingProxy && (
+                <div style={{ fontSize: 11, color: 'var(--color-SecondaryText)' }}>
+                  正在后台切换网络策略并重建连接池，抽屉操作可随时继续...
+                </div>
+              )}
             </div>
 
             <div style={{ background: 'var(--color-CardBg)', borderRadius: 8, padding: 14 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 10,
+                  marginBottom: 10,
+                }}
+              >
                 <span style={{ fontWeight: 700 }}>节点健康度与实时延迟</span>
                 <button
                   type="button"
                   className="bn-btn-yellow"
                   disabled={probing}
+                  aria-busy={probing}
                   onClick={() => void handleProbe()}
                 >
-                  {probing ? '测速中...' : '立即并发重测'}
+                  {probing ? (
+                    <>
+                      <ProbeSpinnerSvg />
+                      <span>测速中...</span>
+                    </>
+                  ) : (
+                    '立即并发重测'
+                  )}
                 </button>
               </div>
-              <table className="bn-tbl num">
-                <thead>
-                  <tr>
-                    <th>节点域名</th>
-                    <th>状态</th>
-                    <th>延迟</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {endpoints.map((ep) => (
-                    <tr key={ep.base_url}>
-                      <td>{ep.base_url}</td>
-                      <td style={{ color: ep.healthy ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                        {ep.healthy
-                          ? ep.via_proxy
-                            ? '代理连通'
-                            : '免梯直连'
-                          : ep.last_error
-                            ? formatUserErrorZh(ep.last_error)
-                            : '不可达'}
-                      </td>
-                      <td>{ep.latency_ms !== null ? `${ep.latency_ms} ms` : '--'}</td>
-                    </tr>
-                  ))}
-                  {endpoints.length === 0 && (
+              {probing && (
+                <div className="bn-net-probe-banner" role="status" aria-live="polite">
+                  <ProbeSpinnerSvg />
+                  <span>正在并发检测各节点直连与代理延迟，可随时切换策略或关闭抽屉...</span>
+                </div>
+              )}
+              <div className="bn-table-scroll">
+                <table className="bn-tbl num bn-net-tbl">
+                  <thead>
                     <tr>
-                      <td colSpan={3} style={{ color: 'var(--color-TertiaryText)' }}>
-                        点击上方“测速”并发测量全部主备节点延迟
-                      </td>
+                      <th className="bn-net-col-host">节点域名</th>
+                      <th className="bn-net-col-status">状态</th>
+                      <th
+                        className="bn-net-col-latency"
+                        style={{ whiteSpace: 'nowrap', textAlign: 'right', minWidth: 82 }}
+                      >
+                        延迟
+                      </th>
                     </tr>
-                  )}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {endpoints.map((ep) => (
+                      <tr key={ep.base_url}>
+                        <td className="bn-net-col-host" style={{ whiteSpace: 'nowrap' }}>
+                          {ep.base_url}
+                        </td>
+                        <td
+                          className="bn-net-col-status"
+                          style={{ color: ep.healthy ? 'var(--color-Buy)' : 'var(--color-Sell)' }}
+                        >
+                          {ep.healthy
+                            ? ep.via_proxy
+                              ? '代理连通'
+                              : '免梯直连'
+                            : ep.last_error
+                              ? formatUserErrorZh(ep.last_error)
+                              : '不可达'}
+                        </td>
+                        <td
+                          className="bn-net-col-latency"
+                          style={{
+                            whiteSpace: 'nowrap',
+                            textAlign: 'right',
+                            minWidth: 82,
+                            fontVariantNumeric: 'tabular-nums',
+                          }}
+                        >
+                          {ep.latency_ms !== null ? `${ep.latency_ms} ms` : '--'}
+                        </td>
+                      </tr>
+                    ))}
+                    {endpoints.length === 0 && (
+                      <tr>
+                        <td colSpan={3} style={{ color: 'var(--color-TertiaryText)' }}>
+                          {probing
+                            ? '正在并发检测全部主备节点延迟...'
+                            : '点击上方“立即并发重测”测量全部主备节点延迟'}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         )}

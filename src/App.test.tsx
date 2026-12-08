@@ -4097,4 +4097,138 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(screen.getByRole('button', { name: '关闭' }));
     expect(document.documentElement.classList.contains('bn-drawer-open')).toBe(false);
   }, 15000);
+
+  it('keeps network latency column nowrap, stabilizes endpoint row order across re-probes, switches proxy non-blockingly, and closes drawer immediately (#158)', async () => {
+    const user = userEvent.setup();
+    let resolveSave1!: () => void;
+    let resolveSave2!: () => void;
+    let resolveProbe1!: (v: Array<{ base_url: string; latency_ms: number | null; healthy: boolean; via_proxy: boolean; last_error: string | null }>) => void;
+    let resolveProbe2!: (v: Array<{ base_url: string; latency_ms: number | null; healthy: boolean; via_proxy: boolean; last_error: string | null }>) => void;
+    let resolveProbe3!: (v: Array<{ base_url: string; latency_ms: number | null; healthy: boolean; via_proxy: boolean; last_error: string | null }>) => void;
+
+    let saveCount = 0;
+    let probeCount = 0;
+    const bridge = createMockBridge({
+      getEndpointHealth: vi.fn().mockResolvedValue([]),
+      saveSettings: vi.fn().mockImplementation(() => {
+        saveCount += 1;
+        if (saveCount === 1) {
+          return new Promise<void>((resolve) => {
+            resolveSave1 = resolve;
+          });
+        }
+        return new Promise<void>((resolve) => {
+          resolveSave2 = resolve;
+        });
+      }),
+      probeEndpoints: vi.fn().mockImplementation(() => {
+        probeCount += 1;
+        if (probeCount === 1) {
+          return new Promise((resolve) => {
+            resolveProbe1 = resolve;
+          });
+        }
+        if (probeCount === 2) {
+          return new Promise((resolve) => {
+            resolveProbe2 = resolve;
+          });
+        }
+        return new Promise((resolve) => {
+          resolveProbe3 = resolve;
+        });
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+
+    const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
+    const table = drawer.querySelector('table.bn-tbl') as HTMLTableElement;
+    expect(table).not.toBeNull();
+    expect(table.classList.contains('bn-net-tbl')).toBe(true);
+
+    const latencyHeader = within(table).getByRole('columnheader', { name: '延迟' });
+    expect(latencyHeader.classList.contains('bn-net-col-latency')).toBe(true);
+    expect(latencyHeader.style.whiteSpace).toBe('nowrap');
+
+    // 1) Start first probe -> clear loading banner & disabled busy button
+    await user.click(within(drawer).getByRole('button', { name: '立即并发重测' }));
+    const probingBtn = within(drawer).getByRole('button', { name: '测速中...' });
+    expect(probingBtn).toBeDisabled();
+    expect(probingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(within(drawer).getByRole('status')).toHaveTextContent(/正在并发检测/);
+
+    // Resolve with scrambled order (fapi -> info -> com)
+    await act(async () => {
+      resolveProbe1([
+        { base_url: 'https://fapi.binance.com', latency_ms: 120, healthy: true, via_proxy: false, last_error: null },
+        { base_url: 'https://www.binance.info', latency_ms: 45, healthy: true, via_proxy: false, last_error: null },
+        { base_url: 'https://www.binance.com', latency_ms: 307, healthy: true, via_proxy: false, last_error: null },
+      ]);
+    });
+
+    const getRowUrls = () =>
+      Array.from(table.querySelectorAll('tbody tr')).map((tr) => tr.querySelector('td')?.textContent?.trim());
+
+    expect(getRowUrls()).toEqual([
+      'https://www.binance.com',
+      'https://www.binance.info',
+      'https://fapi.binance.com',
+    ]);
+
+    const firstLatencyCell = within(table).getByText('307 ms').closest('td') as HTMLTableCellElement;
+    expect(firstLatencyCell.classList.contains('bn-net-col-latency')).toBe(true);
+    expect(firstLatencyCell.style.whiteSpace).toBe('nowrap');
+
+    // 2) Switch to system_proxy with pending saveSettings -> radio updates immediately (non-blocking)
+    const systemProxyRadio = within(drawer).getByLabelText('跟随本机系统代理') as HTMLInputElement;
+    const directFirstRadio = within(drawer).getByLabelText(
+      '免梯子官方多域名并发测速直连优先（阻断自动故障转移）',
+    ) as HTMLInputElement;
+    await user.click(systemProxyRadio);
+    expect(systemProxyRadio.checked).toBe(true);
+    expect(directFirstRadio.checked).toBe(false);
+
+    // Re-probe with another scrambled latency order (info -> com -> fapi)
+    await user.click(within(drawer).getByRole('button', { name: '立即并发重测' }));
+    await act(async () => {
+      resolveProbe2([
+        { base_url: 'https://www.binance.info', latency_ms: 22, healthy: true, via_proxy: true, last_error: null },
+        { base_url: 'https://www.binance.com', latency_ms: 1638, healthy: true, via_proxy: true, last_error: null },
+        { base_url: 'https://fapi.binance.com', latency_ms: 90, healthy: true, via_proxy: true, last_error: null },
+      ]);
+    });
+    expect(getRowUrls()).toEqual([
+      'https://www.binance.com',
+      'https://www.binance.info',
+      'https://fapi.binance.com',
+    ]);
+
+    // 3) Start an in-flight probe #3, switch back to direct_first_auto (pending saveSettings #2),
+    //    verify stale probe #3 unlocks button & ignores late stale response, and clicking 关闭 closes immediately!
+    await user.click(within(drawer).getByRole('button', { name: '立即并发重测' }));
+    expect(within(drawer).getByRole('button', { name: '测速中...' })).toBeDisabled();
+
+    await user.click(directFirstRadio);
+    expect(directFirstRadio.checked).toBe(true);
+    expect(within(drawer).getByRole('button', { name: '立即并发重测' })).not.toBeDisabled();
+
+    await user.click(within(drawer).getByRole('button', { name: '关闭' }));
+    expect(screen.queryByRole('dialog', { name: '通知与网络配置抽屉' })).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveProbe3([
+        { base_url: 'https://www.binance.com', latency_ms: 9999, healthy: false, via_proxy: true, last_error: 'stale' },
+      ]);
+      resolveSave1();
+      resolveSave2();
+    });
+
+    // Re-open drawer -> stale probe #3 must NOT have overwritten the table
+    await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(screen.getByRole('button', { name: '免梯网络' }));
+    expect(screen.queryByText('9999 ms')).not.toBeInTheDocument();
+  }, 15000);
 });
