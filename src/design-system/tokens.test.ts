@@ -267,4 +267,49 @@ describe('Binance design-system layout tokens', () => {
     const mobile600Css = css.slice(mobile600Idx);
     expect(mobile600Css).toMatch(/\.ct-card-tags:empty\s*\{[^}]*display:\s*none;/s);
   });
+
+  it('prevents desktop sym-header-stats horizontal micro-scroll clipping of 标记价格 and separates price from stats (#194)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const mobileIdx = css.indexOf('@media (max-width: 767px)');
+    expect(mobileIdx).toBeGreaterThan(-1);
+    const desktopCss = css.slice(0, mobileIdx);
+    const mobileCss = css.slice(mobileIdx);
+
+    // Desktop sym-header keeps >= 58px height and expands cleanly if stats ever wrap
+    expect(desktopCss).toMatch(/\.sym-header\s*\{[^}]*min-height:\s*58px;[^}]*height:\s*auto;/s);
+
+    // Desktop sym-header-pair compacts select width so all 6 stats fit comfortably on 1440px
+    const selectMatch = desktopCss.match(/\.sym-header-pair\s+select\s*\{[^}]*max-width:\s*(\d+)px;/s);
+    expect(selectMatch).not.toBeNull();
+    expect(Number(selectMatch?.[1] ?? 0)).toBeLessThanOrEqual(116);
+
+    // Desktop sym-header-price has clear right separation before 标记价格
+    expect(desktopCss).toMatch(/\.sym-header-price\s*\{[^}]*padding-right:\s*(?:1\d|[89])px;[^}]*border-right:\s*1px\s+solid/s);
+
+    // Desktop sym-header-stats wraps instead of creating a horizontal scroll strip that clips 标记价格 on click
+    const statsEl = document.createElement('div');
+    statsEl.className = 'sym-header-stats';
+    document.body.append(statsEl);
+    try {
+      const st = getComputedStyle(statsEl);
+      expect(st.flexWrap).toBe('wrap');
+      expect(st.overflowX).toBe('visible');
+    } finally {
+      statsEl.remove();
+    }
+
+    // Narrow desktop/tablet (768px-960px) stacks pair row cleanly instead of squeezing stats to <112px
+    const tabletIdx = desktopCss.indexOf('@media (max-width: 960px)');
+    expect(tabletIdx).toBeGreaterThan(-1);
+    const tabletCss = desktopCss.slice(tabletIdx);
+    expect(tabletCss).toMatch(/\.sym-header\s*\{[^}]*flex-wrap:\s*wrap;/s);
+    expect(tabletCss).toMatch(/\.sym-header-pair\s*\{[^}]*flex:\s*1\s+1\s+100%/s);
+
+    // Mobile retains single-line horizontal swipeable stats strip and resets desktop right divider
+    expect(mobileCss).toMatch(/\.sym-header-price\s*\{[^}]*padding-right:\s*0;[^}]*border-right:\s*none;/s);
+    expect(mobileCss).toMatch(/\.sym-header-stats\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*auto;/s);
+  });
 });

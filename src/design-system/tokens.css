@@ -406,8 +406,9 @@ select {
 }
 
 .sym-header {
-  height: 58px;
-  padding: 0 12px;
+  min-height: 58px;
+  height: auto;
+  padding: 6px 12px;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -418,8 +419,16 @@ select {
 .sym-header-pair {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
+}
+
+.sym-header-pair select {
+  height: 30px;
+  font-size: 14px;
+  font-weight: 700;
+  padding: 0 4px 0 6px;
+  max-width: 112px;
 }
 
 .sym-header-search-form {
@@ -428,27 +437,30 @@ select {
 }
 
 .sym-header-search-input {
-  width: 112px;
+  width: 108px;
   height: 26px;
   background: var(--color-Input);
   border: 1px solid var(--color-Line);
   border-radius: 4px;
   color: var(--color-PrimaryText);
-  padding: 0 7px;
+  padding: 0 6px;
   font-size: 11px;
 }
 
 .sym-header-price {
   flex-shrink: 0;
+  padding-right: 10px;
+  border-right: 1px solid var(--color-LineSubtle);
 }
 
 .sym-header-stats {
   display: flex;
   align-items: center;
-  gap: 9px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   flex: 1 1 0%;
   min-width: 0;
-  overflow-x: auto;
+  overflow-x: visible;
   scrollbar-width: none;
   -ms-overflow-style: none;
 }
@@ -747,6 +759,21 @@ html.bn-drawer-open body {
   }
 }
 
+@media (max-width: 960px) {
+  .sym-header {
+    padding: 8px 12px;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+  }
+  .sym-header-pair {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .sym-header-pair select {
+    max-width: none;
+  }
+}
+
 @media (max-width: 767px) {
   .bn-header {
     height: calc(52px + env(safe-area-inset-top));
@@ -777,6 +804,7 @@ html.bn-drawer-open body {
   }
   .sym-header-pair select {
     flex-shrink: 0;
+    max-width: none;
   }
   .sym-header-search-form {
     flex: 1;
@@ -791,10 +819,13 @@ html.bn-drawer-open body {
   .sym-header-price {
     flex: 0 0 auto;
     flex-shrink: 0;
+    padding-right: 0;
+    border-right: none;
   }
   .sym-header-stats {
     flex: 1 1 0%;
     min-width: 0;
+    flex-wrap: nowrap;
     gap: 14px;
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
