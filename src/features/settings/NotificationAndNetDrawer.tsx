@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import type {
   AppSettings,
@@ -69,6 +69,11 @@ export function NotificationAndNetDrawer({
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [endpoints, setEndpoints] = useState<EndpointHealth[]>([]);
   const [probing, setProbing] = useState(false);
+  const latestSettingsRef = useRef(settings);
+
+  useEffect(() => {
+    latestSettingsRef.current = settings;
+  }, [settings]);
 
   useEffect(() => {
     setCooldownText(String(settings.phone_cooldown_secs));
@@ -166,7 +171,7 @@ export function NotificationAndNetDrawer({
   const handleClearPersonalReadOnlyApi = async () => {
     await bridge.saveSecret('binance_readonly_api_key', '');
     await bridge.saveSecret('binance_readonly_api_secret', '');
-    await applySettingsSafely({ ...settings, personal_readonly_api_enabled: false });
+    await applySettingsSafely({ personal_readonly_api_enabled: false });
     await refreshSecrets();
     setFeedbackMsg('已清除个人只读 API 密钥并关闭仓位对照开关');
   };
@@ -192,20 +197,28 @@ export function NotificationAndNetDrawer({
   };
 
   const handleProbe = async () => {
+    if (probing) return;
     setProbing(true);
     try {
       const report = await bridge.probeEndpoints();
       setEndpoints(report);
+      setFeedbackMsg(null);
+    } catch (err) {
+      setFeedbackMsg(`节点测速失败：${String(err)}`);
     } finally {
       setProbing(false);
     }
   };
 
-  const applySettingsSafely = async (next: AppSettings) => {
+  const applySettingsSafely = async (patch: Partial<AppSettings>) => {
+    const prev = latestSettingsRef.current;
+    const next: AppSettings = { ...prev, ...patch };
+    latestSettingsRef.current = next;
     try {
       await onSaveSettings(next);
       setFeedbackMsg(null);
     } catch (err) {
+      latestSettingsRef.current = prev;
       setFeedbackMsg(`保存配置失败：${String(err)}`);
     }
   };
@@ -213,7 +226,7 @@ export function NotificationAndNetDrawer({
   const updateProxyMode = async (kind: 'direct_first_auto' | 'system_proxy' | 'custom_proxy') => {
     const nextProxy: ProxyMode =
       kind === 'custom_proxy' ? { kind: 'custom_proxy', url: customProxyUrl } : { kind };
-    await applySettingsSafely({ ...settings, proxy_mode: nextProxy });
+    await applySettingsSafely({ proxy_mode: nextProxy });
   };
 
   const activeVoiceKind: ChannelKind =
@@ -288,6 +301,7 @@ export function NotificationAndNetDrawer({
             type="button"
             className="bn-tiny-btn"
             style={{ marginLeft: 'auto', flexShrink: 0 }}
+            disabled={probing}
             onClick={() => {
               setActiveTab('network');
               void handleProbe();
@@ -332,7 +346,7 @@ export function NotificationAndNetDrawer({
                   type="checkbox"
                   checked={settings.voice_phone_enabled}
                   onChange={(e) =>
-                    void onSaveSettings({ ...settings, voice_phone_enabled: e.target.checked })
+                    void applySettingsSafely({ voice_phone_enabled: e.target.checked })
                   }
                   style={{ accentColor: '#FCD535' }}
                 />
@@ -342,8 +356,7 @@ export function NotificationAndNetDrawer({
                 <select
                   value={settings.voice_phone_provider}
                   onChange={(e) =>
-                    void onSaveSettings({
-                      ...settings,
+                    void applySettingsSafely({
                       voice_phone_provider: e.target.value as VoicePhoneProvider,
                     })
                   }
@@ -376,7 +389,7 @@ export function NotificationAndNetDrawer({
                         : 300;
                     setCooldownText(String(nextSecs));
                     if (nextSecs !== settings.phone_cooldown_secs) {
-                      void applySettingsSafely({ ...settings, phone_cooldown_secs: nextSecs });
+                      void applySettingsSafely({ phone_cooldown_secs: nextSecs });
                     }
                   }}
                   onKeyDown={(e) => {
@@ -491,7 +504,7 @@ export function NotificationAndNetDrawer({
                   type="checkbox"
                   checked={settings.popup_enabled}
                   onChange={(e) =>
-                    void onSaveSettings({ ...settings, popup_enabled: e.target.checked })
+                    void applySettingsSafely({ popup_enabled: e.target.checked })
                   }
                   style={{ accentColor: '#FCD535' }}
                 />
@@ -502,7 +515,7 @@ export function NotificationAndNetDrawer({
                   type="checkbox"
                   checked={settings.tts_enabled}
                   onChange={(e) =>
-                    void onSaveSettings({ ...settings, tts_enabled: e.target.checked })
+                    void applySettingsSafely({ tts_enabled: e.target.checked })
                   }
                   style={{ accentColor: '#FCD535' }}
                 />
@@ -513,7 +526,7 @@ export function NotificationAndNetDrawer({
                   type="checkbox"
                   checked={settings.wechat_pushplus_enabled}
                   onChange={(e) =>
-                    void onSaveSettings({ ...settings, wechat_pushplus_enabled: e.target.checked })
+                    void applySettingsSafely({ wechat_pushplus_enabled: e.target.checked })
                   }
                   style={{ accentColor: '#FCD535' }}
                 />
@@ -524,7 +537,7 @@ export function NotificationAndNetDrawer({
                   type="checkbox"
                   checked={settings.feishu_enabled}
                   onChange={(e) =>
-                    void onSaveSettings({ ...settings, feishu_enabled: e.target.checked })
+                    void applySettingsSafely({ feishu_enabled: e.target.checked })
                   }
                   style={{ accentColor: '#FCD535' }}
                 />
@@ -563,7 +576,7 @@ export function NotificationAndNetDrawer({
                   type="checkbox"
                   checked={settings.wxpusher_enabled}
                   onChange={(e) =>
-                    void onSaveSettings({ ...settings, wxpusher_enabled: e.target.checked })
+                    void applySettingsSafely({ wxpusher_enabled: e.target.checked })
                   }
                   style={{ accentColor: '#FCD535' }}
                 />
@@ -668,7 +681,6 @@ export function NotificationAndNetDrawer({
                     className="bn-btn-gray"
                     onClick={() =>
                       void applySettingsSafely({
-                        ...settings,
                         proxy_mode: { kind: 'custom_proxy', url: customProxyUrl },
                       })
                     }
@@ -682,7 +694,12 @@ export function NotificationAndNetDrawer({
             <div style={{ background: 'var(--color-CardBg)', borderRadius: 8, padding: 14 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
                 <span style={{ fontWeight: 700 }}>节点健康度与实时延迟</span>
-                <button type="button" className="bn-btn-yellow" onClick={() => void handleProbe()}>
+                <button
+                  type="button"
+                  className="bn-btn-yellow"
+                  disabled={probing}
+                  onClick={() => void handleProbe()}
+                >
                   {probing ? '测速中...' : '立即并发重测'}
                 </button>
               </div>
@@ -762,7 +779,6 @@ export function NotificationAndNetDrawer({
                   checked={settings.personal_readonly_api_enabled}
                   onChange={(e) =>
                     void applySettingsSafely({
-                      ...settings,
                       personal_readonly_api_enabled: e.target.checked,
                     })
                   }

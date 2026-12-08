@@ -2936,4 +2936,187 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(presetSelect.value).toBe('TrendBreakout');
     expect(capInput.value).toBe('5000');
   }, 15000);
+
+  it('toggles theme immediately without waiting on slow saveSettings or slow startup derivatives overview, and prevents duplicate network probes', async () => {
+    const user = userEvent.setup();
+    let resolveSave!: () => void;
+    let resolveDeriv!: (v: never) => void;
+    let resolveProbe!: (v: Array<{ base_url: string; latency_ms: number | null; healthy: boolean; via_proxy: boolean; last_error: string | null }>) => void;
+
+    const bridge = createMockBridge({
+      getSettings: vi.fn().mockResolvedValue({
+        theme: 'Light',
+        proxy_mode: { kind: 'direct_first_auto' },
+        phone_cooldown_secs: 300,
+        tts_enabled: true,
+        popup_enabled: false,
+        feishu_enabled: false,
+        wechat_pushplus_enabled: false,
+        wxpusher_enabled: false,
+        voice_phone_provider: 'PushPlusVoice',
+        voice_phone_enabled: false,
+        personal_readonly_api_enabled: false,
+      }),
+      getDerivativesOverview: vi.fn().mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveDeriv = resolve as typeof resolveDeriv;
+          }),
+      ),
+      saveSettings: vi.fn().mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveSave = resolve;
+          }),
+      ),
+      probeEndpoints: vi.fn().mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveProbe = resolve;
+          }),
+      ),
+    });
+
+    document.documentElement.setAttribute('data-theme', 'dark');
+    render(<App bridge={bridge} />);
+
+    // 1) Startup getSettings() hydrates 'light' theme immediately even while getDerivativesOverview is still pending
+    await waitFor(() => {
+      expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    });
+
+    // 2) Clicking theme toggle flips data-theme immediately BEFORE saveSettings resolves,
+    //    and rapid second click toggles back cleanly using latest ref state
+    const themeBtn = screen.getByRole('button', { name: /切换主题/ });
+    await user.click(themeBtn);
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    expect(bridge.saveSettings).toHaveBeenCalledWith(expect.objectContaining({ theme: 'Dark' }));
+
+    await user.click(themeBtn);
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    expect(bridge.saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({ theme: 'Light' }));
+
+    resolveSave();
+    void resolveDeriv;
+
+    // 3) Network probe button disables while in-flight and ignores duplicate clicks
+    await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
+    await user.click(screen.getByRole('button', { name: '免梯网络' }));
+    const probeBtn = screen.getByRole('button', { name: '立即并发重测' });
+    await user.click(probeBtn);
+    const probingBtn = screen.getByRole('button', { name: '测速中...' });
+    expect(probingBtn).toBeDisabled();
+    await user.click(probingBtn);
+    expect(bridge.probeEndpoints).toHaveBeenCalledTimes(1);
+
+    resolveProbe([
+      {
+        base_url: 'https://fapi.binance.com',
+        latency_ms: 18,
+        healthy: true,
+        via_proxy: false,
+        last_error: null,
+      },
+    ]);
+    expect(await screen.findByText('18 ms')).toBeInTheDocument();
+  });
+
+  it('does not overwrite user theme toggle or saved settings when delayed startup getSettings resolves later, syncs #alert-overlay, and handles rapid drawer edits safely', async () => {
+    const user = userEvent.setup();
+    let resolveGetSettings!: (s: Awaited<ReturnType<BcmBridge['getSettings']>>) => void;
+
+    const bridge = createMockBridge({
+      getSettings: vi.fn().mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveGetSettings = resolve;
+          }),
+      ),
+    });
+
+    document.documentElement.setAttribute('data-theme', 'dark');
+    render(<App bridge={bridge} />);
+
+    // Toggle theme BEFORE getSettings() resolves: UI switches immediately, and saveSettings is NOT called with INITIAL_SETTINGS
+    const themeBtn = await screen.findByRole('button', { name: /切换主题/ });
+    await user.click(themeBtn);
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    expect(bridge.saveSettings).not.toHaveBeenCalled();
+
+    // Once real user settings hydrate, pending theme override merges with saved fields (preserving voice/feishu/cooldown/proxy)
+    await act(async () => {
+      resolveGetSettings({
+        theme: 'Dark',
+        proxy_mode: { kind: 'system_proxy' },
+        phone_cooldown_secs: 180,
+        tts_enabled: false,
+        popup_enabled: false,
+        feishu_enabled: true,
+        wechat_pushplus_enabled: false,
+        wxpusher_enabled: false,
+        voice_phone_provider: 'Miaotixing',
+        voice_phone_enabled: true,
+        personal_readonly_api_enabled: false,
+      });
+    });
+
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    expect(bridge.saveSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        theme: 'Light',
+        proxy_mode: { kind: 'system_proxy' },
+        phone_cooldown_secs: 180,
+        feishu_enabled: true,
+        voice_phone_enabled: true,
+        voice_phone_provider: 'Miaotixing',
+      }),
+    );
+
+    // Drawer failure is surfaced in feedback banner instead of unhandled rejection
+    bridge.saveSettings = vi.fn().mockRejectedValueOnce(new Error('invalid custom proxy url'));
+    await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
+    await user.click(screen.getByLabelText('自然语音 TTS 实时念单'));
+    expect(await screen.findByText(/保存配置失败/)).toBeInTheDocument();
+  });
+
+  it('syncs #alert-overlay theme on settings-updated event', async () => {
+    let settingsCb: ((s: Awaited<ReturnType<BcmBridge['getSettings']>>) => void) | undefined;
+    const origHash = window.location.hash;
+    window.location.hash = '#alert-overlay';
+
+    try {
+      const bridge = createMockBridge({
+        onSettingsUpdated: vi.fn().mockImplementation(async (cb) => {
+          settingsCb = cb;
+          return () => {};
+        }),
+      });
+      document.documentElement.setAttribute('data-theme', 'dark');
+      render(<App bridge={bridge} />);
+
+      await waitFor(() => {
+        expect(settingsCb).toBeDefined();
+      });
+
+      await act(async () => {
+        settingsCb?.({
+          theme: 'Light',
+          proxy_mode: { kind: 'direct_first_auto' },
+          phone_cooldown_secs: 300,
+          tts_enabled: true,
+          popup_enabled: true,
+          feishu_enabled: false,
+          wechat_pushplus_enabled: false,
+          wxpusher_enabled: false,
+          voice_phone_provider: 'PushPlusVoice',
+          voice_phone_enabled: false,
+          personal_readonly_api_enabled: false,
+        });
+      });
+
+      expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    } finally {
+      window.location.hash = origHash;
+    }
+  });
 });

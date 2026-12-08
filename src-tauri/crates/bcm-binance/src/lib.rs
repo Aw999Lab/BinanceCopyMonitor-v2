@@ -12,7 +12,9 @@ pub use futures_api::*;
 pub use personal_api::*;
 pub use square_api::*;
 
-pub use endpoints::{EndpointPool, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS};
+pub use endpoints::{
+    validate_proxy_mode, EndpointPool, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
+};
 pub use ws_ticker::{
     build_futures_market_ws_urls, parse_anomaly_ws_frame, parse_futures_market_ws_frame,
     parse_mini_ticker_frame, spawn_anomaly_ws_stream, spawn_futures_market_ws_stream,
@@ -714,6 +716,108 @@ mod tests {
             hits_b.load(Ordering::SeqCst),
             0,
             "HTTP 200 90801003 IP rate-limit must NOT immediately hammer sibling mirror B in the same pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_probe_all_bounds_slow_hanging_endpoint_to_probe_timeout() {
+        let fast_url = spawn_http_stub(
+            "200 OK",
+            r#"{"serverTime":1700000000123}"#,
+            Duration::from_millis(5),
+        )
+        .await;
+
+        let hang_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hang");
+        let hang_addr = hang_listener.local_addr().expect("hang addr");
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = hang_listener.accept().await {
+                tokio::spawn(async move {
+                    let _keep_open = socket;
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                });
+            }
+        });
+        let hang_url = format!("http://{hang_addr}");
+
+        // Pool configured with 10s request timeout (like BAPI pool), yet probe_all must stay bounded (~4s)
+        let pool = EndpointPool::new(
+            vec![hang_url.clone(), fast_url.clone()],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(10),
+        )
+        .expect("pool");
+
+        let started = std::time::Instant::now();
+        let report = pool.probe_all("/fapi/v1/time").await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "probe_all should bound hanging endpoints within ~4s instead of waiting full 10s pool timeout (took {elapsed:?})"
+        );
+        assert_eq!(report.len(), 2);
+        assert_eq!(report[0].base_url, fast_url);
+        assert!(report[0].healthy);
+        assert_eq!(report[1].base_url, hang_url);
+        assert!(!report[1].healthy);
+        assert!(report[1].last_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_probe_all_runs_primary_and_fallback_concurrently_and_surfaces_fallback_418() {
+        let hang_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hang");
+        let hang_addr = hang_listener.local_addr().expect("hang addr");
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = hang_listener.accept().await {
+                tokio::spawn(async move {
+                    let _keep_open = socket;
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                });
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    // Sleep 3s so serial execution (4s + 3s = 7s) would exceed the 6s assertion,
+                    // whereas concurrent primary + fallback finishes in ~4s.
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let resp = "HTTP/1.1 418 I'm a teapot\r\nRetry-After: 45\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let hang_url = format!("http://{hang_addr}");
+        let proxy_url = format!("http://{proxy_addr}");
+        let mut pool = EndpointPool::new_with_fallback_proxy_for_test(
+            vec![hang_url.clone()],
+            &proxy_url,
+            false,
+            Duration::from_secs(10),
+        )
+        .expect("pool");
+        pool.allow_loopback_fallback_for_test();
+
+        let started = std::time::Instant::now();
+        let report = pool.probe_all("/fapi/v1/time").await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "concurrent primary + fallback probe_all must finish in ~4s (took {elapsed:?})"
+        );
+        assert_eq!(report.len(), 1);
+        assert!(!report[0].healthy);
+        let err_text = report[0].last_error.as_deref().unwrap_or("");
+        assert!(
+            err_text.contains("418"),
+            "fallback HTTP 418 must not be swallowed by primary timeout: {err_text}"
         );
     }
 }

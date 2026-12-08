@@ -90,6 +90,16 @@ export const defaultBridge: BcmBridge = {
     localSettings = { ...settings };
   },
 
+  async onSettingsUpdated(cb: (settings: AppSettings) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<AppSettings>('settings-updated', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
   async saveSecret(key: SecretKey, value: string) {
     if (isTauriRuntime()) {
       await invoke('save_secret', { key, value });

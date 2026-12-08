@@ -316,6 +316,7 @@ pub struct AppCoreState {
     pub strategy_config: RwLock<StrategyConfig>,
     pub paper_portfolio: RwLock<PaperPortfolio>,
     pub strategy_logs: RwLock<VecDeque<StrategyLogEntry>>,
+    pub save_settings_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppCoreState {
@@ -420,6 +421,7 @@ impl AppCoreState {
             strategy_config: RwLock::new(hydrated_cfg),
             paper_portfolio: RwLock::new(hydrated_portfolio),
             strategy_logs: RwLock::new(VecDeque::new()),
+            save_settings_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -1137,6 +1139,7 @@ impl AppCoreState {
         &self,
         settings: AppSettings,
     ) -> Result<Option<(Arc<EndpointPool>, Arc<EndpointPool>)>, String> {
+        let _save_guard = self.save_settings_lock.lock().await;
         let prev_proxy = self.get_settings_sync().map(|s| s.proxy_mode).ok();
         let proxy_changed = prev_proxy.as_ref() != Some(&settings.proxy_mode);
 
@@ -1163,7 +1166,7 @@ impl AppCoreState {
             self.restart_ws_stream(settings.proxy_mode);
             Ok(Some((new_pool, new_bapi)))
         } else {
-            let _ = Self::build_fapi_pool(settings.proxy_mode.clone())?;
+            bcm_binance::validate_proxy_mode(&settings.proxy_mode).map_err(|e| e.to_string())?;
             self.save_settings_sync(settings)?;
             Ok(None)
         }
@@ -1438,6 +1441,7 @@ pub async fn save_settings(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
     let popup_enabled = settings.popup_enabled;
+    let settings_for_emit = settings.clone();
     if let Some((new_fapi, new_bapi)) = state.apply_and_save_settings(settings).await? {
         tauri::async_runtime::spawn(async move {
             let _ = tokio::join!(
@@ -1446,10 +1450,9 @@ pub async fn save_settings(
             );
         });
     }
+    let _ = app.emit("settings-updated", &settings_for_emit);
     if !popup_enabled {
         let _ = state.overlay_gen.bump();
-        #[cfg(not(desktop))]
-        let _ = app;
         #[cfg(desktop)]
         if let Some(overlay) = app.get_webview_window("alert-overlay") {
             let _ = overlay.hide();
@@ -2576,6 +2579,26 @@ mod tests {
             all_health.iter().any(|h| h.base_url == "https://www.binance.info"),
             "Combined endpoint health must include bapi_pool mirrors"
         );
+
+        // Non-proxy branch must still reject malformed custom proxy if forced on disk
+        let bad_custom = AppSettings {
+            proxy_mode: ProxyMode::CustomProxy {
+                url: "://invalid-proxy".into(),
+            },
+            ..AppSettings::default()
+        };
+        state
+            .storage
+            .save_settings(&bad_custom)
+            .expect("seed bad proxy");
+        let err = state
+            .apply_and_save_settings(AppSettings {
+                theme: bcm_core::ThemeMode::Light,
+                ..bad_custom
+            })
+            .await
+            .expect_err("non-proxy save must still validate custom proxy URL");
+        assert!(err.contains("proxy"));
     }
 
     #[test]
