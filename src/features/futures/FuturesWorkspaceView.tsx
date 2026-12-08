@@ -1687,8 +1687,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             <div className="sym-header-pair">
               <select
                 aria-label="切换合约交易对"
+                title={activeSymbolNorm}
                 className="ct-select"
-                style={{ height: 30, fontSize: 15, fontWeight: 700, padding: '0 8px' }}
                 value={
                   QUICK_FUTURES_SYMBOLS.includes(activeSymbolNorm as (typeof QUICK_FUTURES_SYMBOLS)[number])
                     ? activeSymbolNorm
@@ -1772,7 +1772,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
               <div className="sym-stat">
                 <span className="sym-stat-k dashed-lbl">
-                  资金费率{derivatives ? ` (${sanitizeFundingIntervalHours(derivatives.funding_interval_hours)}h)` : ''}
+                  资金费率{derivatives ? `(${sanitizeFundingIntervalHours(derivatives.funding_interval_hours)}h)` : ''}
                 </span>
                 <span
                   className="sym-stat-v"

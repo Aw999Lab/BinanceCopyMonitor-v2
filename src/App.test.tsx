@@ -4688,4 +4688,30 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByRole('tooltip')).toHaveTextContent('对标实际动态杠杆');
     expect(sizerBtn).toHaveAttribute('aria-expanded', 'false');
   }, 15000);
+
+  it('keeps futures sym-header full-symbol title fallback for custom symbols and compact 资金费率(8h) with HelpTip (#194)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    const selectEl = (await screen.findByRole('combobox', { name: '切换合约交易对' })) as HTMLSelectElement;
+    expect(selectEl).toHaveAttribute('title', 'BTCUSDT');
+
+    // Entering a long custom symbol updates the hover title fallback cleanly
+    const symInput = screen.getByPlaceholderText('搜合约 SUIUSDT');
+    await user.type(symInput, '1000PEPEUSDT{enter}');
+    await waitFor(() => {
+      expect(selectEl).toHaveAttribute('title', '1000PEPEUSDT');
+    });
+
+    const statsStrip = document.querySelector('.sym-header-stats') as HTMLElement | null;
+    expect(statsStrip).toBeTruthy();
+    expect(statsStrip?.querySelectorAll('.sym-stat').length).toBe(6);
+    expect(await screen.findByText('资金费率(8h)')).toBeInTheDocument();
+    expect(screen.getByText('标记价格')).toBeInTheDocument();
+
+    const tipBtn = screen.getByRole('button', { name: '解释：语音电话防骚扰锁' });
+    await user.click(tipBtn);
+    expect(await screen.findByRole('tooltip')).toBeInTheDocument();
+  }, 15000);
 });
