@@ -345,6 +345,8 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     'alerts',
   );
   const [activeSymbol, setActiveSymbol] = useState<string>('BTCUSDT');
+  const activeSymbolRef = useRef<string>('BTCUSDT');
+  const [dataSymbol, setDataSymbol] = useState<string>('BTCUSDT');
   const [futuresInterval, setFuturesInterval] = useState<FuturesInterval>('15m');
   const futuresMarketCacheRef = useRef<Record<string, FuturesMarketCacheEntry>>({});
   const futuresDerivCacheRef = useRef<Record<string, FuturesDerivativesCacheEntry>>({});
@@ -381,6 +383,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   );
 
   traderSnapshotsRef.current = traderSnapshots;
+  activeSymbolRef.current = activeSymbol;
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -865,7 +868,12 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     futuresViewPrefsRef.current = prefs;
   }, []);
   const handleNavigateCopy = useCallback(() => setSection('copy'), []);
-  const handleNavigateData = useCallback(() => setSection('data'), []);
+  const handleNavigateData = useCallback((sym?: string) => {
+    const parsed = sym ? parseFuturesSymbolInput(sym) : null;
+    const fallback = parseFuturesSymbolInput(activeSymbolRef.current) ?? 'BTCUSDT';
+    setDataSymbol(parsed ?? fallback);
+    setSection('data');
+  }, []);
   const handleOpenFuturesDrawer = useCallback(
     (tab?: 'notify' | 'network' | 'api') => openDrawer(tab ?? 'notify'),
     [openDrawer],
@@ -1103,6 +1111,8 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         <Suspense fallback={null}>
           <AnomalyRadarView
             bridge={bridge}
+            activeSymbol={dataSymbol}
+            onChangeSymbol={setDataSymbol}
             elfItems={elfAnomalies}
             liveLiqs={liveLiqs}
             rules={priceRules}

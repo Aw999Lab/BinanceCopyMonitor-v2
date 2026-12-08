@@ -127,7 +127,7 @@ interface FuturesWorkspaceProps {
   bottomTab: 'alerts' | 'watched_positions' | 'personal_compare';
   onChangeBottomTab: (tab: 'alerts' | 'watched_positions' | 'personal_compare') => void;
   onNavigateCopy: () => void;
-  onNavigateData: () => void;
+  onNavigateData: (symbol?: string) => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
 }
 
@@ -1848,7 +1848,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               <button type="button" className="bn-pill-tab active">
                 图表
               </button>
-              <button type="button" className="bn-pill-tab" onClick={onNavigateData}>
+              <button type="button" className="bn-pill-tab" onClick={() => onNavigateData(activeSymbolNorm)}>
                 交易数据
               </button>
             </div>
@@ -2841,7 +2841,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 最新成交
               </button>
             </div>
-            <button type="button" className="bn-tiny-btn" onClick={onNavigateData}>
+            <button type="button" className="bn-tiny-btn" onClick={() => onNavigateData(activeSymbolNorm)}>
               全部异动
             </button>
           </div>
