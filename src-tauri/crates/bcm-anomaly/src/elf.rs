@@ -1375,4 +1375,85 @@ mod tests {
         );
         assert!(!after_stale.iter().any(|e| e.item.kind == AnomalyKind::StageExtreme));
     }
+
+    #[test]
+    fn test_integer_breakout_and_extreme_funding_direction_semantics() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![];
+
+        // Seed SOLUSDT just above 60.0, then break down to 59.9800 -> bearish (is_bullish = false)
+        assert!(engine
+            .ingest_ticker(
+                &mk_tick("SOLUSDT", 60.02, 61.0, 59.5, 1e8, 10_000),
+                &cfg,
+                &mut rules
+            )
+            .is_empty());
+        let break_down = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 59.98, 61.0, 59.5, 1.01e8, 20_000),
+            &cfg,
+            &mut rules,
+        );
+        let down_em = break_down
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::IntegerBreakout)
+            .expect("SOLUSDT breaking below 60 must emit IntegerBreakout");
+        assert!(!down_em.item.is_bullish);
+        assert!(down_em.item.headline.contains("向下失守整数关口 60"));
+
+        // After cooldown, break up from 59.95 to 60.05 -> bullish (is_bullish = true)
+        let _ = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 59.95, 61.0, 59.5, 1.02e8, 400_000),
+            &cfg,
+            &mut rules,
+        );
+        let break_up = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 60.05, 61.0, 59.5, 1.03e8, 410_000),
+            &cfg,
+            &mut rules,
+        );
+        let up_em = break_up
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::IntegerBreakout)
+            .expect("SOLUSDT breaking above 60 after cooldown must emit IntegerBreakout");
+        assert!(up_em.item.is_bullish);
+        assert!(up_em.item.headline.contains("向上突破整数关口 60"));
+
+        // ExtremeFunding: positive funding (long-crowded washout risk) -> bearish (is_bullish = false)
+        let pos_fund = engine.ingest_funding_and_oi(
+            "DAMDUSDT",
+            10.0987,
+            0.2301,
+            0.0,
+            0.0,
+            10_000,
+            &cfg,
+        );
+        let pos_em = pos_fund
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::ExtremeFunding)
+            .expect("Positive extreme funding must emit ExtremeFunding");
+        assert!(!pos_em.item.is_bullish);
+        assert!(pos_em.item.headline.contains("+0.2301%"));
+        assert!(pos_em.item.detail.contains("正费率极值"));
+
+        // ExtremeFunding: negative funding (short-crowded squeeze risk) -> bullish (is_bullish = true)
+        let neg_fund = engine.ingest_funding_and_oi(
+            "SOMIUSDT",
+            0.1521,
+            -0.3022,
+            0.0,
+            0.0,
+            10_000,
+            &cfg,
+        );
+        let neg_em = neg_fund
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::ExtremeFunding)
+            .expect("Negative extreme funding must emit ExtremeFunding");
+        assert!(neg_em.item.is_bullish);
+        assert!(neg_em.item.headline.contains("-0.3022%"));
+        assert!(neg_em.item.detail.contains("负费率极值"));
+    }
 }

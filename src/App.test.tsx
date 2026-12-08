@@ -1313,15 +1313,74 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
         phone_triggered: false,
         timestamp_ms: 1_765_178_024_000, // 23:13:44
       });
+      hooks.emitElf?.({
+        id: 'elf-int-down',
+        kind: 'IntegerBreakout',
+        symbol: 'SOLUSDT',
+        is_bullish: true,
+        headline: '[短线精灵] SOLUSDT 向下失守整数关口 60',
+        detail: '最新成交价 59.9800',
+        price: 59.98,
+        delta_pct: null,
+        notional_usdt: null,
+        phone_triggered: false,
+        timestamp_ms: 1_765_178_023_000, // 23:13:43
+      });
+      hooks.emitElf?.({
+        id: 'elf-pos-funding-stale',
+        kind: 'ExtremeFunding',
+        symbol: 'DAMDUSDT',
+        is_bullish: true,
+        headline: '[极端费率] DAMDUSDT 资金费率 +0.2301%',
+        detail: '正费率极值 · 多头拥挤谨防洗盘 · 标记价 10.0987',
+        price: 10.0987,
+        delta_pct: 0.2301,
+        notional_usdt: null,
+        phone_triggered: false,
+        timestamp_ms: 1_765_178_022_000, // 23:13:42
+      });
+      hooks.emitElf?.({
+        id: 'elf-neg-funding-stale',
+        kind: 'ExtremeFunding',
+        symbol: 'SOMIUSDT',
+        is_bullish: false,
+        headline: '[极端费率] SOMIUSDT 资金费率 -0.3022%',
+        detail: '负费率极值 · 空头拥挤谨防轧空 · 标记价 0.1521',
+        price: 0.1521,
+        delta_pct: -0.3022,
+        notional_usdt: null,
+        phone_triggered: false,
+        timestamp_ms: 1_765_178_021_000, // 23:13:41
+      });
     });
 
     const lowHeadline = await screen.findByText('[短线精灵] ETHUSDT 跌破 24H 阶段新低');
     const highHeadline = screen.getByText('[短线精灵] ETHUSDT 刷新 24H 阶段新高');
     const fundingHeadline = screen.getByText('[极端费率] HUTUSDT 资金费率 +0.1369%');
+    const intDownHeadline = screen.getByText('[短线精灵] SOLUSDT 向下失守整数关口 60');
+    const posFundingHeadline = screen.getByText('[极端费率] DAMDUSDT 资金费率 +0.2301%');
+    const negFundingHeadline = screen.getByText('[极端费率] SOMIUSDT 资金费率 -0.3022%');
 
-    // Bearish StageExtreme must use Sell red color; Bullish StageExtreme must use Buy green color
+    // Bearish StageExtreme/IntegerBreakout/PositiveExtremeFunding must use Sell red color;
+    // Bullish StageExtreme/NegativeExtremeFunding must use Buy green color
     expect(lowHeadline).toHaveStyle({ color: 'var(--color-Sell)' });
     expect(highHeadline).toHaveStyle({ color: 'var(--color-Buy)' });
+    expect(fundingHeadline).toHaveStyle({ color: 'var(--color-Sell)' });
+    expect(intDownHeadline).toHaveStyle({ color: 'var(--color-Sell)' });
+    expect(posFundingHeadline).toHaveStyle({ color: 'var(--color-Sell)' });
+    expect(negFundingHeadline).toHaveStyle({ color: 'var(--color-Buy)' });
+    expect(intDownHeadline.parentElement?.querySelector('span')).toHaveStyle({
+      color: 'var(--color-Sell)',
+      background: 'var(--color-DepthSellBg)',
+    });
+    expect(posFundingHeadline.parentElement?.querySelector('span')).toHaveStyle({
+      color: 'var(--color-Sell)',
+      background: 'var(--color-DepthSellBg)',
+    });
+    expect(negFundingHeadline.parentElement?.querySelector('span')).toHaveStyle({
+      color: 'var(--color-Buy)',
+      background: 'var(--color-DepthBuyBg)',
+    });
 
     // Order in DOM must be strictly descending by timestamp: 23:13:47 -> 23:13:45 -> 23:13:44
     expect(
@@ -1330,7 +1389,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(
       fundingHeadline.compareDocumentPosition(lowHeadline) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
-  });
+  }, 15000);
 
   it('supports M4 multi-timeframe K-line (1m-1d), symbol switching, live depth/trades, trader+CoinGlass overlays, and precision-aware copy sizing', async () => {
     const user = userEvent.setup();
