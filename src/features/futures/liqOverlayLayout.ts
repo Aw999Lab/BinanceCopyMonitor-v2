@@ -10,6 +10,7 @@ export interface BandRectLayout {
   clampedTop: number;
   clampedBot: number;
   bandH: number;
+  rawCenterY: number;
   centerY: number;
   fillStyle: string;
   guideColor: string;
@@ -95,11 +96,11 @@ export function layoutLiquidationBandOverlays({
     const clampedTop = Math.max(topPad, yTop);
     const clampedBot = Math.min(plotBot, yBot);
     const bandH = Math.max(4, clampedBot - clampedTop);
-    const rawCenterY = priceToY(band.center_price);
-    const centerY = Math.min(
-      plotBot - 2,
-      Math.max(topPad + 2, Number.isFinite(rawCenterY) ? rawCenterY : (clampedTop + clampedBot) / 2),
-    );
+    const projectedCenterY = priceToY(band.center_price);
+    const rawCenterY = Number.isFinite(projectedCenterY)
+      ? projectedCenterY
+      : (clampedTop + clampedBot) / 2;
+    const centerY = Math.min(plotBot - 2, Math.max(topPad + 2, rawCenterY));
     const isHovered = hoverY !== null && hoverY >= clampedTop - 4 && hoverY <= clampedBot + 4;
     const alpha = (isHovered ? 0.14 : 0.06) + (band.intensity_pct / 100) * (isHovered ? 0.2 : 0.14);
     const fillStyle = band.is_short_liquidation
@@ -114,6 +115,7 @@ export function layoutLiquidationBandOverlays({
       clampedTop,
       clampedBot,
       bandH,
+      rawCenterY,
       centerY,
       fillStyle,
       guideColor,
@@ -128,25 +130,24 @@ export function layoutLiquidationBandOverlays({
     return { bandRects, pills: [] };
   }
 
-  // Prioritize hovered bands first, then higher-leverage (nearest price) and higher-intensity bands
-  const ordered = [...bandRects].sort((a, b) => {
-    if (a.isHovered !== b.isHovered) return a.isHovered ? -1 : 1;
-    if (a.band.leverage_tier !== b.band.leverage_tier) {
-      return b.band.leverage_tier - a.band.leverage_tier;
-    }
-    return b.band.intensity_usdt - a.band.intensity_usdt;
-  });
-
   const pillH = 15;
   const padX = 5;
-  const minY = topPad + 2;
-  const maxY = Math.max(minY, plotBot - pillH - 2);
-  const pills: BandPillLayout[] = [];
+  const step = pillH + 3;
+  const minY = Math.ceil(topPad + 2);
+  const maxY = Math.floor(Math.max(minY, plotBot - pillH - 2));
 
-  for (const item of ordered) {
-    const sideLabel = item.band.is_short_liquidation ? '空' : '多';
-    const fullText = `${item.band.leverage_tier}x${sideLabel} $${formatCompactUsd(item.band.intensity_usdt)}`;
-    const compactText = `${item.band.leverage_tier}x${sideLabel}`;
+  interface EligiblePill {
+    rect: BandRectLayout;
+    text: string;
+    pillW: number;
+    idealY: number;
+  }
+
+  const eligible: EligiblePill[] = [];
+  for (const rect of bandRects) {
+    const sideLabel = rect.band.is_short_liquidation ? '空' : '多';
+    const fullText = `${rect.band.leverage_tier}x${sideLabel} $${formatCompactUsd(rect.band.intensity_usdt)}`;
+    const compactText = `${rect.band.leverage_tier}x${sideLabel}`;
 
     const fullWidth = Math.ceil(measureTextWidth(fullText)) + padX * 2;
     const text = fullWidth <= maxPillW ? fullText : compactText;
@@ -155,27 +156,105 @@ export function layoutLiquidationBandOverlays({
       continue;
     }
 
-    const idealY = Math.min(maxY, Math.max(minY, Math.round(item.centerY - pillH / 2)));
-    const step = pillH + 3;
-    const rawCandidates = [idealY];
-    for (let k = 1; k <= 6; k += 1) {
-      rawCandidates.push(Math.max(minY, idealY - step * k));
-      rawCandidates.push(Math.min(maxY, idealY + step * k));
+    const idealY = Math.min(maxY, Math.max(minY, Math.round(rect.centerY - pillH / 2)));
+    eligible.push({ rect, text, pillW, idealY });
+  }
+
+  if (eligible.length === 0) {
+    return { bandRects, pills: [] };
+  }
+
+  // Sort strictly top-to-bottom by projected price Y (higher price = smaller Y = top)
+  // so collision avoidance never inverts short/long band order or crosses leader lines.
+  const sortedTopToBottom = [...eligible].sort((a, b) => {
+    if (a.rect.rawCenterY !== b.rect.rawCenterY) {
+      return a.rect.rawCenterY - b.rect.rawCenterY;
     }
-    const candidateYs = Array.from(new Set(rawCandidates));
+    if (a.rect.band.is_short_liquidation !== b.rect.band.is_short_liquidation) {
+      return a.rect.band.is_short_liquidation ? -1 : 1;
+    }
+    if (a.rect.band.center_price !== b.rect.band.center_price) {
+      return b.rect.band.center_price - a.rect.band.center_price;
+    }
+    if (a.rect.band.leverage_tier !== b.rect.band.leverage_tier) {
+      return a.rect.band.is_short_liquidation
+        ? a.rect.band.leverage_tier - b.rect.band.leverage_tier
+        : b.rect.band.leverage_tier - a.rect.band.leverage_tier;
+    }
+    return b.rect.band.intensity_usdt - a.rect.band.intensity_usdt;
+  });
 
-    const nonCollidingYs = candidateYs.filter(
-      (cy) => !pills.some((placed) => Math.abs(cy - placed.y) < pillH + 3),
+  const globalCap = 1 + Math.floor((maxY - minY) / step);
+  let kept = sortedTopToBottom;
+  if (sortedTopToBottom.length > globalCap) {
+    // Keep highest-priority bands (hovered > higher leverage > higher intensity) in monotonic order
+    const priorityIndices = sortedTopToBottom
+      .map((item, idx) => ({ item, idx }))
+      .sort((a, b) => {
+        if (a.item.rect.isHovered !== b.item.rect.isHovered) {
+          return a.item.rect.isHovered ? -1 : 1;
+        }
+        if (a.item.rect.band.leverage_tier !== b.item.rect.band.leverage_tier) {
+          return b.item.rect.band.leverage_tier - a.item.rect.band.leverage_tier;
+        }
+        return b.item.rect.band.intensity_usdt - a.item.rect.band.intensity_usdt;
+      })
+      .slice(0, globalCap)
+      .map((entry) => entry.idx);
+    const keepSet = new Set(priorityIndices);
+    kept = sortedTopToBottom.filter((_, idx) => keepSet.has(idx));
+  }
+
+  const hasAvoidY = avoidY !== null && Number.isFinite(avoidY);
+  const targets: number[] = [];
+  const weights: number[] = [];
+  const los: number[] = [];
+  const his: number[] = [];
+
+  if (hasAvoidY) {
+    const upperMaxY = Math.min(maxY, Math.floor(avoidY! - 2 - pillH));
+    const lowerMinY = Math.max(minY, Math.ceil(avoidY! + 2));
+    const isUpperFlags = kept.map((item) =>
+      item.rect.rawCenterY !== avoidY!
+        ? item.rect.rawCenterY < avoidY!
+        : item.rect.band.is_short_liquidation,
     );
-    const hasAvoidY = avoidY !== null && Number.isFinite(avoidY);
-    const chosenY =
-      (hasAvoidY
-        ? nonCollidingYs.find((cy) => avoidY! < cy - 2 || avoidY! > cy + pillH + 2)
-        : undefined) ?? nonCollidingYs[0];
-    if (chosenY === undefined) continue;
+    const upperCount = isUpperFlags.filter(Boolean).length;
+    const lowerCount = kept.length - upperCount;
+    const upperCap = upperMaxY >= minY ? 1 + Math.floor((upperMaxY - minY) / step) : 0;
+    const lowerCap = maxY >= lowerMinY ? 1 + Math.floor((maxY - lowerMinY) / step) : 0;
+    const upperFits = upperCount <= upperCap;
+    const lowerFits = lowerCount <= lowerCap;
 
-    const pillX = Math.max(gutterLeft, gutterRight - pillW);
-    const textColor = item.band.is_short_liquidation
+    for (let i = 0; i < kept.length; i += 1) {
+      const item = kept[i];
+      const isUpper = isUpperFlags[i];
+      weights.push(item.rect.isHovered ? 10000 : Math.max(1, item.rect.band.leverage_tier));
+      if (isUpper) {
+        los.push(minY);
+        his.push(upperFits ? upperMaxY : maxY);
+        targets.push(upperMaxY >= minY ? Math.min(item.idealY, upperMaxY) : item.idealY);
+      } else {
+        los.push(lowerFits ? lowerMinY : minY);
+        his.push(maxY);
+        targets.push(lowerMinY <= maxY ? Math.max(item.idealY, lowerMinY) : item.idealY);
+      }
+    }
+  } else {
+    for (const item of kept) {
+      weights.push(item.rect.isHovered ? 10000 : Math.max(1, item.rect.band.leverage_tier));
+      los.push(minY);
+      his.push(maxY);
+      targets.push(item.idealY);
+    }
+  }
+
+  const chosenYs = solveMonotonicYs(targets, weights, los, his, step);
+
+  const pills: BandPillLayout[] = kept.map((item, idx) => {
+    const chosenY = chosenYs[idx];
+    const pillX = Math.max(gutterLeft, gutterRight - item.pillW);
+    const textColor = item.rect.band.is_short_liquidation
       ? isLight
         ? '#0E9F6E'
         : '#2EBD85'
@@ -183,34 +262,100 @@ export function layoutLiquidationBandOverlays({
         ? '#CF304A'
         : '#F6465D';
     const bgColor = isLight
-      ? item.isHovered
+      ? item.rect.isHovered
         ? 'rgba(255, 255, 255, 0.96)'
         : 'rgba(255, 255, 255, 0.90)'
-      : item.isHovered
+      : item.rect.isHovered
         ? 'rgba(32, 38, 48, 0.96)'
         : 'rgba(24, 26, 32, 0.88)';
-    const borderColor = item.band.is_short_liquidation
-      ? `rgba(46, 189, 133, ${item.isHovered ? '0.85' : '0.45'})`
-      : `rgba(246, 70, 93, ${item.isHovered ? '0.85' : '0.45'})`;
+    const borderColor = item.rect.band.is_short_liquidation
+      ? `rgba(46, 189, 133, ${item.rect.isHovered ? '0.85' : '0.45'})`
+      : `rgba(246, 70, 93, ${item.rect.isHovered ? '0.85' : '0.45'})`;
 
-    pills.push({
-      band: item.band,
+    return {
+      band: item.rect.band,
       x: pillX,
       y: chosenY,
-      w: pillW,
+      w: item.pillW,
       h: pillH,
-      text,
+      text: item.text,
       textX: pillX + padX,
       textY: chosenY + 11,
       textColor,
       bgColor,
       borderColor,
-      guideY: item.centerY,
-      isHovered: item.isHovered,
-    });
-  }
+      guideY: item.rect.centerY,
+      isHovered: item.rect.isHovered,
+    };
+  });
 
   return { bandRects, pills };
+}
+
+/**
+ * Solves `y[i] + step <= y[i+1]` within integer `[los[i], his[i]]` minimizing
+ * weighted squared displacement from `targets[i]` via bounded Pool Adjacent Violators.
+ */
+function solveMonotonicYs(
+  targets: number[],
+  weights: number[],
+  los: number[],
+  his: number[],
+  step: number,
+): number[] {
+  const n = targets.length;
+  if (n === 0) return [];
+
+  interface PavaBlock {
+    start: number;
+    end: number;
+    sumW: number;
+    sumWT: number;
+    blockLo: number;
+    blockHi: number;
+    value: number;
+  }
+
+  const blocks: PavaBlock[] = [];
+  for (let i = 0; i < n; i += 1) {
+    const offset = i * step;
+    const zTarget = targets[i] - offset;
+    const blockLo = los[i] - offset;
+    const blockHi = Math.max(blockLo, his[i] - offset);
+    const w = weights[i];
+    const block: PavaBlock = {
+      start: i,
+      end: i,
+      sumW: w,
+      sumWT: w * zTarget,
+      blockLo,
+      blockHi,
+      value: Math.min(blockHi, Math.max(blockLo, zTarget)),
+    };
+    blocks.push(block);
+
+    while (blocks.length >= 2) {
+      const cur = blocks[blocks.length - 1];
+      const prev = blocks[blocks.length - 2];
+      if (prev.value <= cur.value) break;
+      prev.end = cur.end;
+      prev.sumW += cur.sumW;
+      prev.sumWT += cur.sumWT;
+      prev.blockLo = Math.max(prev.blockLo, cur.blockLo);
+      prev.blockHi = Math.max(prev.blockLo, Math.min(prev.blockHi, cur.blockHi));
+      prev.value = Math.min(prev.blockHi, Math.max(prev.blockLo, prev.sumWT / prev.sumW));
+      blocks.pop();
+    }
+  }
+
+  const ys = new Array<number>(n);
+  for (const b of blocks) {
+    const roundedZ = Math.round(b.value);
+    for (let i = b.start; i <= b.end; i += 1) {
+      ys[i] = roundedZ + i * step;
+    }
+  }
+  return ys;
 }
 
 /**
