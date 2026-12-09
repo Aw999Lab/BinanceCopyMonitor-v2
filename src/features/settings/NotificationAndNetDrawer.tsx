@@ -1,6 +1,10 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
+import {
+  analyzeNetworkHealth,
+  type NetworkQuickActionKind,
+} from './networkDiagnostics';
 import type {
   AppSettings,
   AppUpdateInfo,
@@ -142,6 +146,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const settingsSaveSeqRef = useRef(0);
   const proxySaveSeqRef = useRef(0);
   const hasLocalProbeRef = useRef(false);
+  const customProxyInputRef = useRef<HTMLInputElement | null>(null);
   const lastSyncedCustomProxyUrlRef = useRef(
     settings.proxy_mode.kind === 'custom_proxy' ? settings.proxy_mode.url : '',
   );
@@ -377,7 +382,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         `只读连接成功：账户保证金余额 $${snap.margin_balance_usdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}，当前活跃仓位 ${snap.positions.length} 个`,
       );
     } catch (err) {
-      setFeedbackMsg(`只读 API 连接检查失败：${formatUserErrorZh(err)}`);
+      setFeedbackMsg(
+        `只读 API 连接检查失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`,
+      );
     } finally {
       setTestingPersonalApi(false);
     }
@@ -387,9 +394,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     setFeedbackMsg('正在请求通道测试...');
     try {
       const res = await bridge.testChannel(kind);
-      setFeedbackMsg(formatUserErrorZh(res.message));
+      setFeedbackMsg(formatUserErrorZh(res.message, { proxyMode: latestSettingsRef.current.proxy_mode }));
     } catch (err) {
-      setFeedbackMsg(`通道测试失败：${formatUserErrorZh(err)}`);
+      setFeedbackMsg(
+        `通道测试失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`,
+      );
     }
   };
 
@@ -444,7 +453,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       const errPrefix = options?.successFeedback
         ? `${options.successFeedback}，但节点测速失败`
         : '节点测速失败';
-      setFeedbackMsg(`${errPrefix}：${formatUserErrorZh(err)}`);
+      setFeedbackMsg(
+        `${errPrefix}：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`,
+      );
     } finally {
       if (seq === probeSeqRef.current) {
         probingRef.current = false;
@@ -576,6 +587,21 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   );
   const readOnlyTestReady = settings.personal_readonly_api_enabled && readOnlyKeysConfigured;
   const displayVersion = (updateInfo?.current_version || appVersion || '').trim();
+  const netAnalysis = analyzeNetworkHealth(endpoints, settings.proxy_mode, {
+    probing,
+    proxySwitchPending,
+  });
+
+  const handleQuickNetworkAction = (kind: NetworkQuickActionKind) => {
+    if (kind === 'switch_direct') {
+      void selectNonCustomProxyMode('direct_first_auto');
+    } else if (kind === 'switch_system') {
+      void selectNonCustomProxyMode('system_proxy');
+    } else {
+      setCustomProxyDraftSelected(true);
+      requestAnimationFrame(() => customProxyInputRef.current?.focus());
+    }
+  };
 
   return (
     <div className="bn-drawer-backdrop" onClick={onClose}>
@@ -632,18 +658,6 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
             onClick={() => setActiveTab('update')}
           >
             版本更新
-          </button>
-          <button
-            type="button"
-            className="bn-tiny-btn"
-            style={{ marginLeft: 'auto', flexShrink: 0 }}
-            disabled={probing}
-            onClick={() => {
-              setActiveTab('network');
-              void handleProbe();
-            }}
-          >
-            网络测速诊断
           </button>
         </div>
 
@@ -959,50 +973,54 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   style={{ accentColor: '#FCD535' }}
                 />
               </label>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                <div className="bn-field" style={{ flex: 1, minWidth: 100, height: 32 }}>
-                  <input
-                    type="password"
-                    placeholder="AppToken"
-                    value={wxAppTokenInput}
-                    onChange={(e) => setWxAppTokenInput(e.target.value)}
-                  />
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div className="bn-wxpusher-inputs">
+                  <div className="bn-field" style={{ height: 34 }}>
+                    <input
+                      type="password"
+                      placeholder="AppToken"
+                      value={wxAppTokenInput}
+                      onChange={(e) => setWxAppTokenInput(e.target.value)}
+                    />
+                  </div>
+                  <div className="bn-field" style={{ height: 34 }}>
+                    <input
+                      placeholder="WxPusher UID"
+                      value={wxUidInput}
+                      onChange={(e) => setWxUidInput(e.target.value)}
+                    />
+                  </div>
                 </div>
-                <div className="bn-field" style={{ flex: 1, minWidth: 100, height: 32 }}>
-                  <input
-                    placeholder="WxPusher UID"
-                    value={wxUidInput}
-                    onChange={(e) => setWxUidInput(e.target.value)}
-                  />
-                </div>
-                <button type="button" className="bn-btn-gray" onClick={() => void handleSaveWxPusher()}>
-                  保存
-                </button>
-                {wxpusherAnyConfigured && (
+                <div className="bn-wxpusher-actions">
+                  <button type="button" className="bn-btn-gray" onClick={() => void handleSaveWxPusher()}>
+                    保存
+                  </button>
+                  {wxpusherAnyConfigured && (
+                    <button
+                      type="button"
+                      className="bn-btn-gray"
+                      aria-label="清除 WxPusher 配置"
+                      onClick={() =>
+                        void clearSecrets(['wxpusher_app_token', 'wxpusher_uid'], '已清除 WxPusher 配置')
+                      }
+                    >
+                      清除
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="bn-btn-gray"
-                    aria-label="清除 WxPusher 配置"
-                    onClick={() =>
-                      void clearSecrets(['wxpusher_app_token', 'wxpusher_uid'], '已清除 WxPusher 配置')
-                    }
+                    disabled={!wxpusherConfigured}
+                    title={!wxpusherConfigured ? '请先保存 WxPusher AppToken 与 UID' : undefined}
+                    style={{
+                      opacity: wxpusherConfigured ? 1 : 0.55,
+                      cursor: wxpusherConfigured ? 'pointer' : 'not-allowed',
+                    }}
+                    onClick={() => void handleTestChannel('WechatWxPusher')}
                   >
-                    清除
+                    测 WxPusher
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="bn-btn-gray"
-                  disabled={!wxpusherConfigured}
-                  title={!wxpusherConfigured ? '请先保存 WxPusher AppToken 与 UID' : undefined}
-                  style={{
-                    opacity: wxpusherConfigured ? 1 : 0.55,
-                    cursor: wxpusherConfigured ? 'pointer' : 'not-allowed',
-                  }}
-                  onClick={() => void handleTestChannel('WechatWxPusher')}
-                >
-                  测 WxPusher
-                </button>
+                </div>
               </div>
               <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
                 获取方式：WxPusher 后台创建应用获得 AppToken，关注对应公众号后复制个人 UID。
@@ -1090,6 +1108,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <div style={{ display: 'flex', gap: 8 }}>
                     <div className="bn-field" style={{ flex: 1, height: 34 }}>
                       <input
+                        ref={customProxyInputRef}
                         aria-label="自定义代理地址"
                         value={customProxyUrl}
                         onChange={(e) => setCustomProxyUrl(e.target.value)}
@@ -1158,6 +1177,32 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <span>正在并发检测各节点直连与代理延迟，可随时切换策略或关闭抽屉...</span>
                 </div>
               )}
+              {!probing && !proxySwitchPending && endpoints.length > 0 && (
+                <div
+                  className={`bn-net-advice is-${netAnalysis.status}`}
+                  role="status"
+                  aria-live="polite"
+                >
+                  <div className="bn-net-advice-head">{netAnalysis.headline}</div>
+                  {netAnalysis.guidance && (
+                    <div className="bn-net-advice-body">{netAnalysis.guidance}</div>
+                  )}
+                  {netAnalysis.quickActions.length > 0 && (
+                    <div className="bn-net-advice-actions">
+                      {netAnalysis.quickActions.map((act) => (
+                        <button
+                          key={act.kind}
+                          type="button"
+                          className="bn-tiny-btn"
+                          onClick={() => handleQuickNetworkAction(act.kind)}
+                        >
+                          {act.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="bn-table-scroll">
                 <table className="bn-tbl num bn-net-tbl">
                   <thead>
@@ -1195,7 +1240,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                                 ? '代理连通'
                                 : '免梯直连'
                               : ep.last_error
-                                ? formatUserErrorZh(ep.last_error)
+                                ? formatUserErrorZh(ep.last_error, {
+                                    proxyMode: settings.proxy_mode,
+                                  })
                                 : '不可达'}
                         </td>
                         <td
@@ -1493,7 +1540,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     lineHeight: 1.5,
                   }}
                 >
-                  <div>{formatUserErrorZh(updateError)}</div>
+                  <div>{formatUserErrorZh(updateError, { proxyMode: settings.proxy_mode })}</div>
                   <div style={{ color: 'var(--color-TertiaryText)', marginTop: 4 }}>
                     兜底方案：若网络无法直连 GitHub，可在“免梯网络”配置自定义代理后重试，或直接前往 GitHub Releases 页面下载安装包覆盖安装。
                   </div>

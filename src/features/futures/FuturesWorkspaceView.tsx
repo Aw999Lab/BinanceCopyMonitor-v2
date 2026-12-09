@@ -611,7 +611,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     } catch (err) {
       if (seq !== marketReqSeq.current) return;
       if (!cached) {
-        setChartErrorState({ symbol: symNorm, interval: tf, message: formatUserErrorZh(err) });
+        setChartErrorState({
+          symbol: symNorm,
+          interval: tf,
+          message: formatUserErrorZh(err, { proxyMode: settings.proxy_mode }),
+        });
       }
     } finally {
       if (seq === marketReqSeq.current) {
@@ -1681,7 +1685,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       setComparisonState({ pid: targetComparePid, report });
     } catch (err) {
       if (seq !== compareReqSeq.current) return;
-      setCompareError(formatUserErrorZh(err));
+      setCompareError(formatUserErrorZh(err, { proxyMode: settings.proxy_mode }));
     } finally {
       if (seq === compareReqSeq.current) {
         setComparingPersonal(false);

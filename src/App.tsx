@@ -37,6 +37,7 @@ import {
   FuturesWorkspaceView,
 } from './features/futures/FuturesWorkspaceView';
 import type { DrawerTabKind } from './features/settings/NotificationAndNetDrawer';
+import { analyzeNetworkHealth } from './features/settings/networkDiagnostics';
 import type { SquareViewContext } from './features/square/SquareView';
 import type { StrategyViewCache } from './features/strategy/AutoStrategyView';
 import { createTickerStore, type TickerStore, useTicker } from './stores/tickerStore';
@@ -269,7 +270,7 @@ const TickerTapeBar = memo(function TickerTapeBar({
 const FooterBtcTicker = memo(function FooterBtcTicker({ store }: { store: TickerStore }) {
   const btcTick = useTicker(store, 'BTCUSDT');
   return (
-    <span>
+    <span style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
       BTCUSDT{' '}
       <span style={{ color: btcTick ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
         {btcTick ? formatPrice(btcTick.last_price) : '--'}
@@ -433,6 +434,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     let unlistenDeriv: (() => void) | undefined;
     let unlistenSquarePost: (() => void) | undefined;
     let unlistenUpdateProgress: (() => void) | undefined;
+    let endpointRefreshTimer: number | undefined;
 
     void bridge
       .getSettings()
@@ -506,6 +508,19 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         setAlertHistory(rows);
         if (!endpointsUpdatedByUserRef.current && !proxySwitchingRef.current) {
           setEndpoints(eps);
+          if (eps.length === 0 || eps.some((e) => e.latency_ms === null)) {
+            endpointRefreshTimer = window.setTimeout(() => {
+              if (!mounted || endpointsUpdatedByUserRef.current || proxySwitchingRef.current) return;
+              void bridge
+                .getEndpointHealth()
+                .then((fresh) => {
+                  if (mounted && !endpointsUpdatedByUserRef.current && !proxySwitchingRef.current) {
+                    setEndpoints(fresh);
+                  }
+                })
+                .catch(() => {});
+            }, 3500);
+          }
         }
         setWatchedTraders(watched);
         setTraderSnapshots((prev) => ({ ...nextSnaps, ...prev }));
@@ -684,6 +699,9 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
 
     return () => {
       mounted = false;
+      if (endpointRefreshTimer !== undefined) {
+        window.clearTimeout(endpointRefreshTimer);
+      }
       unlistenTicks?.();
       unlistenAlerts?.();
       unlistenSilentAlerts?.();
@@ -842,7 +860,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       const info = await bridge.checkAppUpdate();
       setUpdateInfo(info);
     } catch (err) {
-      setUpdateError(formatUserErrorZh(err));
+      setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode }));
     } finally {
       setCheckingUpdate(false);
     }
@@ -855,7 +873,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     try {
       await bridge.installAppUpdate();
     } catch (err) {
-      setUpdateError(formatUserErrorZh(err));
+      setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode }));
       setInstallingUpdate(false);
     }
   }, [bridge]);
@@ -930,15 +948,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
 
   const handleDismissToast = useCallback(() => setActiveToast(null), []);
 
-  const bestHealthyEndpoint = useMemo(() => {
-    const healthy = endpoints.filter((e) => e.healthy);
-    if (healthy.length === 0) return null;
-    return [...healthy].sort(
-      (a, b) => (a.latency_ms ?? Number.MAX_SAFE_INTEGER) - (b.latency_ms ?? Number.MAX_SAFE_INTEGER),
-    )[0];
-  }, [endpoints]);
-
-  const allEndpointsUnhealthy = endpoints.length > 0 && endpoints.every((e) => !e.healthy);
+  const netSummary = useMemo(
+    () =>
+      analyzeNetworkHealth(endpoints, settings.proxy_mode, {
+        proxySwitchPending: proxySwitching,
+      }),
+    [endpoints, settings.proxy_mode, proxySwitching],
+  );
 
   return (
     <div>
@@ -1116,6 +1132,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             onRefreshWatched={handleRefreshWatched}
             onCacheSnapshot={handleCacheSnapshot}
             onSelectTraderForFutures={handleSelectTraderForFutures}
+            proxyMode={settings.proxy_mode}
           />
         </Suspense>
       )}
@@ -1136,6 +1153,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             onRefreshConfig={setAnomalyConfig}
             onOverviewLoaded={setBtcDerivatives}
             initialBtcOverview={btcDerivatives}
+            proxyMode={settings.proxy_mode}
           />
         </Suspense>
       )}
@@ -1154,6 +1172,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             onRefreshBookmarks={setSquareBookmarks}
             onCachePosts={handleCachePosts}
             onJumpToFuturesChart={handleJumpToFuturesChart}
+            proxyMode={settings.proxy_mode}
           />
         </Suspense>
       )}
@@ -1170,6 +1189,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             bridge={bridge}
             initialCache={strategyCacheRef.current}
             onCacheUpdate={handleCacheStrategyUpdate}
+            proxyMode={settings.proxy_mode}
           />
         </Suspense>
       )}
@@ -1177,22 +1197,47 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       {!isMobile ? (
         section === 'futures' && (
           <footer className="bn-footer num">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-              {proxySwitching ? (
-                <span style={{ color: 'var(--color-PrimaryYellow)' }}>● 网络策略切换重测中...</span>
-              ) : allEndpointsUnhealthy ? (
-                <span style={{ color: 'var(--color-Sell)' }}>● 网络连接异常 (点击右上角诊断节点)</span>
-              ) : (
-                <span style={{ color: 'var(--color-Buy)' }}>
-                  ● 系统连接稳定
-                  {bestHealthyEndpoint && bestHealthyEndpoint.latency_ms !== null
-                    ? ` (${bestHealthyEndpoint.via_proxy ? '代理连通' : '免梯直连'} ${bestHealthyEndpoint.latency_ms}ms)`
-                    : ''}
-                </span>
-              )}
+            <div className="bn-footer-left">
+              <button
+                type="button"
+                className="bn-footer-btn"
+                title={`当前网络策略：${netSummary.proxyModeDetail}，点击打开免梯网络配置与诊断`}
+                onClick={() => openDrawer('network')}
+              >
+                <span className="bn-footer-mode-pill">网络模式: {netSummary.proxyModeLabel}</span>
+              </button>
+              <button
+                type="button"
+                className="bn-footer-btn bn-footer-status-btn"
+                title="点击打开免梯网络诊断节点健康度"
+                onClick={() => openDrawer('network')}
+              >
+                {netSummary.status === 'switching' ? (
+                  <span className="bn-footer-status-text" style={{ color: 'var(--color-PrimaryYellow)' }}>
+                    ● 网络策略切换重测中...
+                  </span>
+                ) : netSummary.status === 'down' ? (
+                  <span className="bn-footer-status-text" style={{ color: 'var(--color-Sell)' }}>
+                    ● 网络连接异常 ({netSummary.unhealthyCount}/{netSummary.totalCount} 节点不可用 · 点击诊断)
+                  </span>
+                ) : (
+                  <span className="bn-footer-status-text" style={{ color: 'var(--color-Buy)' }}>
+                    ● 系统连接稳定
+                    {netSummary.bestHealthy && netSummary.bestHealthy.latency_ms !== null
+                      ? ` (${netSummary.bestHealthy.via_proxy ? '代理连通' : '免梯直连'} ${netSummary.bestHealthy.latency_ms}ms)`
+                      : ''}
+                  </span>
+                )}
+                {netSummary.status === 'fallback' && (
+                  <span className="bn-footer-alert">
+                    节点告警: {netSummary.unhealthyCount}/{netSummary.totalCount}{' '}
+                    {netSummary.hasRegionRestriction ? '受限' : '异常'}(已自动回落)
+                  </span>
+                )}
+              </button>
               <FooterBtcTicker store={tickerStore} />
             </div>
-            <div style={{ display: 'flex', gap: 16 }}>
+            <div style={{ display: 'flex', gap: 16, flexShrink: 0 }}>
               <span>
                 语音电话直呼: {settings.voice_phone_enabled ? '已开启' : '待启用'}
               </span>
