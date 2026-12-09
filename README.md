@@ -132,14 +132,14 @@
 
 ## 全平台下载
 
-前往 **[GitHub Releases](https://github.com/Aw999Lab/bcm-terminal/releases/latest)** 下载对应系统安装包（每次发版均通过 Windows / macOS / Linux 三端 CI 质量门禁并附带 `SHA256SUMS` 校验文件）：
+前往 **[GitHub Releases](https://github.com/Aw999Lab/bcm-terminal/releases/latest)** 下载对应系统安装包（每次发版均通过 Windows / macOS / Linux / Android 四端 CI 质量门禁并附带 `SHA256SUMS` 校验文件）：
 
 | 操作系统 | 架构 | 推荐产物 |
 | --- | --- | --- |
 | **Windows 10 / 11** | `amd64` / `arm64` | `*-windows-amd64-setup.exe` / `*-windows-arm64-setup.exe`（安装包）或 `*-windows-amd64.exe` / `*-windows-arm64.exe`（免安装便携版） |
 | **macOS** | Apple Silicon / Intel | `*-darwin-arm64.dmg` / `*-darwin-amd64.dmg` |
 | **Linux** | `amd64` / `arm64` | `*-linux-amd64.deb` / `*-linux-arm64.deb` |
-| **Android** | `arm64` | `*-android-arm64.apk`（已签名，手机直接安装） |
+| **Android** | `arm64` | `*-android-arm64.apk`（已签名可直装；若当次发布未配置持久签名密钥则使用临时签名，跨版覆盖前建议先备份或卸载旧版） |
 
 ---
 

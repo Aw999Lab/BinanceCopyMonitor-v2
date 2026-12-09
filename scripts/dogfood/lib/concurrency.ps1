@@ -339,7 +339,9 @@ function Test-AiUserLockActive {
         $convId = [string]$info.conversationId
         if ($env:ANTIGRAVITY_LS_ADDRESS -and $env:ANTIGRAVITY_CSRF_TOKEN -and ($convId -notlike "pid-*")) {
             try {
-                $baseUrl = "http://$($env:ANTIGRAVITY_LS_ADDRESS)/product.v1.ConversationService"
+                $addr = [string]$env:ANTIGRAVITY_LS_ADDRESS
+                $baseOrigin = if ($addr -match '^https?://') { $addr.TrimEnd('/') } else { "http://$addr" }
+                $baseUrl = "$baseOrigin/product.v1.ConversationService"
                 $headers = @{
                     "Content-Type"             = "application/json"
                     "Connect-Protocol-Version" = "1"
@@ -347,8 +349,40 @@ function Test-AiUserLockActive {
                 }
                 $body = @{ conversationId = $convId } | ConvertTo-Json -Compress
                 $conv = Invoke-RestMethod -Method Post -Uri "$baseUrl/GetConversation" -Headers $headers -Body $body -TimeoutSec 3
-                if ($conv.conversation -and $conv.conversation.state.runState -ne "RUN_STATE_RUNNING") {
-                    return $false
+                $hasNested = ($null -ne $conv) -and ($conv.PSObject.Properties.Name -contains "conversation") -and ($null -ne $conv.conversation)
+                $convObj = if ($hasNested) { $conv.conversation } else { $conv }
+                $hasState = ($null -ne $convObj) -and ($convObj.PSObject.Properties.Name -contains "state") -and ($null -ne $convObj.state)
+                if ($hasState) {
+                    $runState = if ($convObj.state.PSObject.Properties.Name -contains "runState") { [string]$convObj.state.runState } else { "" }
+                    if (-not [string]::IsNullOrWhiteSpace($runState) -and $runState -ne "RUN_STATE_RUNNING") {
+                        $waitingBg = $false
+                        if ($runState -eq "RUN_STATE_IDLE") {
+                            $brainRoot = if ($env:BCM_BRAIN_ROOT) { $env:BCM_BRAIN_ROOT } else { Join-Path $env:USERPROFILE ".gemini\antigravity\brain" }
+                            $tp = Join-Path $brainRoot "$convId\.system_generated\logs\transcript.jsonl"
+                            if (Test-Path -LiteralPath $tp) {
+                                $lines = @(Get-Content -LiteralPath $tp -Tail 30 -ErrorAction SilentlyContinue)
+                                $runningTasks = [System.Collections.Generic.HashSet[string]]::new()
+                                $aborted = $false
+                                foreach ($line in $lines) {
+                                    if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                                    try { $step = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+                                    $src = [string]$step.source; $typ = [string]$step.type; $st = [string]$step.status; $cnt = [string]$step.content
+                                    if ($src -eq "SYSTEM" -and $typ -eq "SYSTEM_MESSAGE") {
+                                        if ($cnt -match 'stopped due to server restart|CANCELED') { $aborted = $true; $runningTasks.Clear(); continue }
+                                        if ($cnt -match 'sender=[^\s]+/(task-\d+)' -and $cnt -notmatch 'still running') { [void]$runningTasks.Remove($matches[1]) }
+                                        continue
+                                    }
+                                    if ($st -eq "RUNNING" -and $cnt -match 'task id:\s*"?[^"/\s]+/(task-\d+)"?') {
+                                        $aborted = $false; [void]$runningTasks.Add($matches[1])
+                                    }
+                                }
+                                if (-not $aborted -and $runningTasks.Count -gt 0) { $waitingBg = $true }
+                            }
+                        }
+                        if (-not $waitingBg -and ($runState -ne "RUN_STATE_IDLE" -or $ageMin -ge 3)) {
+                            return $false
+                        }
+                    }
                 }
             } catch {}
         }

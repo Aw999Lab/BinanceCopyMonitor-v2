@@ -196,6 +196,88 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
     }
   });
 
+  it('evaluates Test-AiUserLockActive across top-level, nested, grace-window, background-task, and empty-state GetConversation responses', async () => {
+    const http = await import('node:http');
+    const { spawn } = await import('node:child_process');
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-ai-lock-api-'));
+    const brainRoot = path.join(tmpRepo, 'brain');
+    let nextPayload = { id: 'conv-idle', state: { runState: 'RUN_STATE_IDLE' } };
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(nextPayload));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const runCheck = (convId, ageMin) =>
+      new Promise((resolve, reject) => {
+        const aiDir = path.join(tmpRepo, 'dogfood-runs', 'ai-user');
+        fs.mkdirSync(aiDir, { recursive: true });
+        const lockFile = path.join(aiDir, '.ai-user.lock');
+        const tsIso = new Date(Date.now() - ageMin * 60 * 1000).toISOString();
+        fs.writeFileSync(lockFile, JSON.stringify({ conversationId: convId, acquiredAtUtc: tsIso }), 'utf8');
+        const psCmd = `. '${scriptPath}'; Test-AiUserLockActive -RepoRoot '${tmpRepo}' -MaxAgeMinutes 20`;
+        const child = spawn(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
+          env: {
+            ...process.env,
+            ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${server.address().port}`,
+            ANTIGRAVITY_CSRF_TOKEN: 'test-token',
+            BCM_BRAIN_ROOT: brainRoot,
+          },
+        });
+        let stdout = '';
+        let stderr = '';
+        const timer = setTimeout(() => {
+          child.kill();
+          reject(new Error('pwsh timed out'));
+        }, 15000);
+        child.stdout.on('data', (d) => { stdout += d.toString(); });
+        child.stderr.on('data', (d) => { stderr += d.toString(); });
+        child.on('error', (err) => { clearTimeout(timer); reject(err); });
+        child.on('close', (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+      });
+
+    try {
+      // 1. Top-level RUN_STATE_IDLE after 3m grace -> False
+      nextPayload = { id: 'conv-idle', state: { runState: 'RUN_STATE_IDLE' } };
+      let res = await runCheck('conv-idle', 5);
+      expect(res.status).toBe(0);
+      expect(res.stdout.trim()).toBe('False');
+
+      // 2. Nested conversation RUN_STATE_IDLE after 3m grace -> False
+      nextPayload = { conversation: { id: 'conv-nested', state: { runState: 'RUN_STATE_IDLE' } } };
+      res = await runCheck('conv-nested', 5);
+      expect(res.stdout.trim()).toBe('False');
+
+      // 3. RUN_STATE_IDLE within <3m startup grace -> True
+      res = await runCheck('conv-grace', 1);
+      expect(res.stdout.trim()).toBe('True');
+
+      // 4. RUN_STATE_IDLE >=3m but waiting on RUNNING background task in transcript -> True
+      const tpDir = path.join(brainRoot, 'conv-bg', '.system_generated', 'logs');
+      fs.mkdirSync(tpDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(tpDir, 'transcript.jsonl'),
+        JSON.stringify({ source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'task id: conv-bg/task-1' }) + '\n',
+        'utf8',
+      );
+      res = await runCheck('conv-bg', 6);
+      expect(res.stdout.trim()).toBe('True');
+
+      // 5. RUN_STATE_RUNNING >=3m -> True
+      nextPayload = { id: 'conv-run', state: { runState: 'RUN_STATE_RUNNING' } };
+      res = await runCheck('conv-run', 8);
+      expect(res.stdout.trim()).toBe('True');
+
+      // 6. Empty state {} without runState -> conservative True (do not clear unknown state)
+      nextPayload = { id: 'conv-empty', state: {} };
+      res = await runCheck('conv-empty', 5);
+      expect(res.stdout.trim()).toBe('True');
+    } finally {
+      server.close();
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  }, 45000);
+
   it('causes run.ps1 to exit 2 (BLOCKED) when .ai-user.lock is actively held', () => {
     const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-run-ailock-'));
     try {
