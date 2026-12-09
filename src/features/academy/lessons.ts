@@ -1,6 +1,6 @@
 export type AcademyTrack = 'risk' | 'leverage' | 'orderbook';
 
-export type AcademyJumpTarget = 'futures' | 'copy' | 'data';
+export type AcademyJumpTarget = 'futures' | 'futures_personal_compare' | 'copy' | 'data';
 
 export interface AcademyLesson {
   id: string;
@@ -466,6 +466,6 @@ export const ACADEMY_LESSONS: AcademyLesson[] = [
       explanation: '仓位对照仅需要只读账户与持仓信息，严格限制为 Read-Only 并在本机加密存储是最安全实践。',
     },
     practiceLabel: '去合约台底部查看个人仓位对照',
-    practiceTarget: 'futures',
+    practiceTarget: 'futures_personal_compare',
   },
 ];

@@ -359,9 +359,9 @@ describe('Binance design-system layout tokens', () => {
     }
 
     expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*max-height:\s*clamp\(320px,\s*calc\(100vh - 280px\),\s*760px\);/s);
-    expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*scrollbar-color:\s*var\(--color-Line\)\s*transparent;/s);
+    expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*scrollbar-color:\s*var\(--color-ScrollThumb\)\s*transparent;/s);
     expect(css).toMatch(/\.ac-syllabus::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/s);
-    expect(css).toMatch(/\.ac-syllabus::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-Line\);/s);
+    expect(css).toMatch(/\.ac-syllabus::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-ScrollThumb\);/s);
 
     const tabletIdx = css.indexOf('@media (max-width: 960px)');
     expect(tabletIdx).toBeGreaterThan(-1);
@@ -447,5 +447,39 @@ describe('Binance design-system layout tokens', () => {
         `light --color-Buy (${lightVars['--color-Buy']}) on ${surfaceName} contrast=${buyRatio.toFixed(2)}`,
       ).toBeGreaterThanOrEqual(4.5);
     }
+  });
+
+  it('configures theme-aware slim page-level and container scrollbars across dark and light themes (#188)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    expect(css).toMatch(/\[data-theme='dark'\][\s\S]*?--color-ScrollThumb:\s*[^;]+;/);
+    expect(css).toMatch(/\[data-theme='light'\][\s\S]*?--color-ScrollThumb:\s*[^;]+;/);
+    expect(css).toMatch(/\[data-theme='light'\][\s\S]*?--color-ScrollThumbHover:\s*[^;]+;/);
+
+    const htmlStyle = getComputedStyle(document.documentElement);
+    expect(htmlStyle.scrollbarWidth).toBe('thin');
+
+    expect(css).toMatch(/html,\s*body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--color-Line\)\s*transparent;/s);
+    expect(css).toMatch(/\*::-webkit-scrollbar[\s\S]*?width:\s*6px;/s);
+    expect(css).toMatch(/\*::-webkit-scrollbar-track[\s\S]*?background:\s*transparent;/s);
+    expect(css).toMatch(/\*::-webkit-scrollbar-thumb[\s\S]*?background:\s*var\(--color-ScrollThumb\);/s);
+
+    // Ensure horizontal strip scrollbars remain hidden
+    const tape = document.createElement('div');
+    tape.className = 'ticker-tape';
+    document.body.append(tape);
+    try {
+      expect(getComputedStyle(tape).scrollbarWidth).toBe('none');
+    } finally {
+      tape.remove();
+    }
+
+    // Ensure mobile sticky header does not cover scrolled bottom panel (#212)
+    const mobileIdx = css.indexOf('@media (max-width: 767px)');
+    expect(mobileIdx).toBeGreaterThan(-1);
+    const mobileCss = css.slice(mobileIdx);
+    expect(mobileCss).toMatch(/\.f-bottom-panel\s*\{[^}]*scroll-margin-top:\s*calc\(58px \+ env\(safe-area-inset-top\)\);/s);
   });
 });

@@ -28,6 +28,7 @@ import {
   SettingsHexIcon,
   ThemeMoonIcon,
 } from './design-system/icons';
+import type { AcademyJumpTarget } from './features/academy/lessons';
 import { mergeElfAnomalies, mergeElfAnomaly } from './features/anomaly-radar/elfFeed';
 import {
   type FuturesDerivativesCacheEntry,
@@ -349,6 +350,8 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const [bottomTab, setBottomTab] = useState<'alerts' | 'watched_positions' | 'personal_compare'>(
     'alerts',
   );
+  const [futuresBottomJumpSeq, setFuturesBottomJumpSeq] = useState(0);
+  const skipNextSectionScrollResetRef = useRef(false);
   const [activeSymbol, setActiveSymbol] = useState<string>('BTCUSDT');
   const activeSymbolRef = useRef<string>('BTCUSDT');
   const [dataSymbol, setDataSymbol] = useState<string>('BTCUSDT');
@@ -396,7 +399,14 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     }
     if (prevSectionRef.current !== section) {
       prevSectionRef.current = section;
-      resetWindowScrollTop();
+      if (skipNextSectionScrollResetRef.current) {
+        skipNextSectionScrollResetRef.current = false;
+      } else {
+        resetWindowScrollTop();
+      }
+    }
+    if (section !== 'futures') {
+      setFuturesBottomJumpSeq(0);
     }
   }, [section]);
 
@@ -931,6 +941,16 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     setActiveSymbol(parseFuturesSymbolInput(sym) ?? 'BTCUSDT');
     setSection('futures');
   }, []);
+  const handleNavigateFromAcademy = useCallback((target: AcademyJumpTarget) => {
+    if (target === 'futures_personal_compare') {
+      setBottomTab('personal_compare');
+      skipNextSectionScrollResetRef.current = true;
+      setFuturesBottomJumpSeq((n) => n + 1);
+      setSection('futures');
+      return;
+    }
+    setSection(target);
+  }, []);
   const handleCacheStrategyUpdate = useCallback((next: StrategyViewCache) => {
     strategyCacheRef.current = next;
   }, []);
@@ -1115,6 +1135,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
           onBtcDerivativesLoaded={setBtcDerivatives}
           bottomTab={bottomTab}
           onChangeBottomTab={setBottomTab}
+          scrollToBottomSeq={futuresBottomJumpSeq}
           onNavigateCopy={handleNavigateCopy}
           onNavigateData={handleNavigateData}
           onOpenDrawer={handleOpenFuturesDrawer}
@@ -1179,7 +1200,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
 
       {section === 'academy' && (
         <Suspense fallback={null}>
-          <AcademyView onNavigateTarget={setSection} />
+          <AcademyView onNavigateTarget={handleNavigateFromAcademy} />
         </Suspense>
       )}
 

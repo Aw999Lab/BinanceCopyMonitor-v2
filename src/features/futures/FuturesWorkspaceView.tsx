@@ -135,6 +135,7 @@ interface FuturesWorkspaceProps {
   onBtcDerivativesLoaded: (ov: DerivativesOverview) => void;
   bottomTab: 'alerts' | 'watched_positions' | 'personal_compare';
   onChangeBottomTab: (tab: 'alerts' | 'watched_positions' | 'personal_compare') => void;
+  scrollToBottomSeq?: number;
   onNavigateCopy: () => void;
   onNavigateData: (symbol?: string) => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
@@ -334,6 +335,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   onBtcDerivativesLoaded,
   bottomTab,
   onChangeBottomTab,
+  scrollToBottomSeq = 0,
   onNavigateCopy,
   onNavigateData,
   onOpenDrawer,
@@ -356,6 +358,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   const [customSymInput, setCustomSymInput] = useState('');
   const [symbolInputError, setSymbolInputError] = useState<string | null>(null);
+  const bottomPanelRef = useRef<HTMLDivElement | null>(null);
   const [marketSnapState, setMarketSnapState] = useState<{
     symbol: string;
     interval: FuturesInterval;
@@ -1702,6 +1705,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   };
 
   useEffect(() => {
+    if (!scrollToBottomSeq) return;
+    bottomPanelRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+  }, [scrollToBottomSeq]);
+
+  useEffect(() => {
     if (
       bottomTab === 'personal_compare' &&
       settings.personal_readonly_api_enabled &&
@@ -2258,7 +2266,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         </div>
 
         {/* Bottom Panel */}
-        <div className="f-panel" style={{ minHeight: 150 }}>
+        <div ref={bottomPanelRef} className="f-panel f-bottom-panel" style={{ minHeight: 150 }}>
           <div
             style={{
               minHeight: 36,

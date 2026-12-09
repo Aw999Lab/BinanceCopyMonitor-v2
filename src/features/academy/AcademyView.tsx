@@ -4,6 +4,7 @@ import {
   ACADEMY_LESSONS,
   ACADEMY_TRACK_LABELS,
   type AcademyJumpTarget,
+  type AcademyLesson,
   type AcademyTrack,
 } from './lessons';
 
@@ -12,6 +13,25 @@ interface AcademyViewProps {
 }
 
 const STORAGE_KEY = 'bcm_academy_completed_v1';
+
+function filterAcademyLessons(
+  track: 'all' | AcademyTrack,
+  query: string,
+): AcademyLesson[] {
+  const q = query.trim().toLowerCase();
+  return ACADEMY_LESSONS.filter((lesson) => {
+    if (track !== 'all' && lesson.track !== track) return false;
+    if (!q) return true;
+    return (
+      lesson.title.toLowerCase().includes(q) ||
+      lesson.subtitle.toLowerCase().includes(q) ||
+      lesson.formulaExpr.toLowerCase().includes(q) ||
+      lesson.sections.some(
+        (s) => s.heading.toLowerCase().includes(q) || s.body.toLowerCase().includes(q),
+      )
+    );
+  });
+}
 
 function loadCompletedIds(): string[] {
   if (typeof window === 'undefined' || !window.localStorage) return [];
@@ -48,21 +68,10 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
     saveCompletedIds(completedIds);
   }, [completedIds]);
 
-  const filteredLessons = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return ACADEMY_LESSONS.filter((lesson) => {
-      if (trackFilter !== 'all' && lesson.track !== trackFilter) return false;
-      if (!q) return true;
-      return (
-        lesson.title.toLowerCase().includes(q) ||
-        lesson.subtitle.toLowerCase().includes(q) ||
-        lesson.formulaExpr.toLowerCase().includes(q) ||
-        lesson.sections.some(
-          (s) => s.heading.toLowerCase().includes(q) || s.body.toLowerCase().includes(q),
-        )
-      );
-    });
-  }, [trackFilter, searchQuery]);
+  const filteredLessons = useMemo(
+    () => filterAcademyLessons(trackFilter, searchQuery),
+    [trackFilter, searchQuery],
+  );
 
   const activeLesson = useMemo(() => {
     return (
@@ -88,10 +97,40 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
     resetWindowScrollTop();
   };
 
+  const handleSelectTrack = (nextTrack: 'all' | AcademyTrack) => {
+    setTrackFilter(nextTrack);
+    const nextFiltered = filterAcademyLessons(nextTrack, searchQuery);
+    if (nextFiltered.length > 0) {
+      if (!nextFiltered.some((l) => l.id === selectedId)) {
+        setSelectedId(nextFiltered[0].id);
+        resetWindowScrollTop();
+      }
+    } else if (nextTrack !== 'all' && activeLesson.track !== nextTrack) {
+      const fallbackInTrack =
+        ACADEMY_LESSONS.find((l) => l.track === nextTrack) ?? ACADEMY_LESSONS[0];
+      if (fallbackInTrack.id !== selectedId) {
+        setSelectedId(fallbackInTrack.id);
+        resetWindowScrollTop();
+      }
+    }
+  };
+
+  const handleResetFilters = () => {
+    setTrackFilter('all');
+    setSearchQuery('');
+  };
+
   const isCompleted = completedIds.includes(activeLesson.id);
   const completedCount = completedIds.length;
   const progressPct = Math.round((completedCount / ACADEMY_LESSONS.length) * 100);
   const selectedQuizIdx = quizSelection[activeLesson.id];
+  const trackLessonCount = useMemo(
+    () =>
+      trackFilter === 'all'
+        ? ACADEMY_LESSONS.length
+        : ACADEMY_LESSONS.filter((l) => l.track === trackFilter).length,
+    [trackFilter],
+  );
 
   const toggleCompleted = (id: string) => {
     setCompletedIds((prev) =>
@@ -99,11 +138,23 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
     );
   };
 
-  const activeIdxInAll = ACADEMY_LESSONS.findIndex((l) => l.id === activeLesson.id);
-  const prevLesson = activeIdxInAll > 0 ? ACADEMY_LESSONS[activeIdxInAll - 1] : null;
+  const markCompletedAndNext = (currentId: string, nextId: string) => {
+    setCompletedIds((prev) => (prev.includes(currentId) ? prev : [...prev, currentId]));
+    selectLesson(nextId);
+  };
+
+  const navLessons = useMemo(
+    () =>
+      filteredLessons.some((l) => l.id === activeLesson.id)
+        ? filteredLessons
+        : ACADEMY_LESSONS,
+    [filteredLessons, activeLesson.id],
+  );
+  const activeIdxInNav = navLessons.findIndex((l) => l.id === activeLesson.id);
+  const prevLesson = activeIdxInNav > 0 ? navLessons[activeIdxInNav - 1] : null;
   const nextLesson =
-    activeIdxInAll >= 0 && activeIdxInAll < ACADEMY_LESSONS.length - 1
-      ? ACADEMY_LESSONS[activeIdxInAll + 1]
+    activeIdxInNav >= 0 && activeIdxInNav < navLessons.length - 1
+      ? navLessons[activeIdxInNav + 1]
       : null;
 
   return (
@@ -159,19 +210,37 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
               key={tr}
               type="button"
               className={`bn-pill-tab ${trackFilter === tr ? 'active' : ''}`}
-              onClick={() => setTrackFilter(tr)}
+              onClick={() => handleSelectTrack(tr)}
             >
               {ACADEMY_TRACK_LABELS[tr]}
             </button>
           ))}
         </div>
-        <div className="bn-field ac-search-field" style={{ height: 34 }}>
+        <div className="bn-field ac-search-field" style={{ height: 34, gap: 6 }}>
           <input
             aria-label="离线搜索交易学院课程"
             placeholder="搜索课程关键词（如 强平 / 马丁 / OI）"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
+          {searchQuery.length > 0 && (
+            <button
+              type="button"
+              className="ac-search-clear-btn"
+              aria-label="清空搜索关键词"
+              title="清空搜索关键词"
+              onClick={() => setSearchQuery('')}
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path
+                  d="M4.5 4.5l7 7M11.5 4.5l-7 7"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+          )}
         </div>
       </section>
 
@@ -214,8 +283,32 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
             );
           })}
           {filteredLessons.length === 0 && (
-            <div style={{ padding: 16, color: 'var(--color-TertiaryText)', fontSize: 12 }}>
-              未找到匹配课程，可清空关键词恢复全部 12 节课程。
+            <div className="ac-empty-state">
+              <p>
+                {trackFilter !== 'all'
+                  ? `在「${ACADEMY_TRACK_LABELS[trackFilter]}」赛道下未找到匹配课程，可清空关键词恢复本赛道 ${trackLessonCount} 节课程，或重置筛选查看全部 ${ACADEMY_LESSONS.length} 课。`
+                  : `未找到匹配课程，可清空关键词恢复全部 ${ACADEMY_LESSONS.length} 节课程。`}
+              </p>
+              <div className="ac-empty-actions">
+                <button
+                  type="button"
+                  className="bn-btn-yellow"
+                  style={{ height: 28, fontSize: 12, padding: '0 10px' }}
+                  onClick={handleResetFilters}
+                >
+                  重置筛选并查看全部 {ACADEMY_LESSONS.length} 课
+                </button>
+                {trackFilter !== 'all' && searchQuery.length > 0 && (
+                  <button
+                    type="button"
+                    className="bn-btn-gray"
+                    style={{ height: 28, fontSize: 12, padding: '0 10px' }}
+                    onClick={() => setSearchQuery('')}
+                  >
+                    仅清空关键词
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </aside>
@@ -334,16 +427,33 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
                       ? 'var(--color-Buy)'
                       : 'var(--color-PrimaryYellow)',
                   lineHeight: '18px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
                 }}
               >
-                {selectedQuizIdx === activeLesson.quiz.correctIndex ? '回答正确：' : '解析提示：'}
-                {activeLesson.quiz.explanation}
+                <div>
+                  {selectedQuizIdx === activeLesson.quiz.correctIndex ? '回答正确：' : '解析提示：'}
+                  {activeLesson.quiz.explanation}
+                </div>
+                {selectedQuizIdx === activeLesson.quiz.correctIndex && !isCompleted && nextLesson && (
+                  <div>
+                    <button
+                      type="button"
+                      className="bn-btn-yellow"
+                      style={{ height: 28, fontSize: 12, padding: '0 10px' }}
+                      onClick={() => markCompletedAndNext(activeLesson.id, nextLesson.id)}
+                    >
+                      标记已学完并进入下一课
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
 
-          {/* Practice Action + Prev/Next Navigation */}
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', paddingTop: 6 }}>
+          {/* Practice Action + Bottom Completion & Prev/Next Navigation */}
+          <div className="ac-reader-footer">
             <button
               type="button"
               className="bn-btn-yellow"
@@ -351,7 +461,15 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
             >
               {activeLesson.practiceLabel}
             </button>
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <button
+                type="button"
+                className={`ac-complete-btn ${isCompleted ? 'done' : ''}`}
+                title={isCompleted ? '点击取消已学完状态' : '标记本课已学完'}
+                onClick={() => toggleCompleted(activeLesson.id)}
+              >
+                {isCompleted ? '已学完' : '标记已学完'}
+              </button>
               <button
                 type="button"
                 className="bn-btn-gray"

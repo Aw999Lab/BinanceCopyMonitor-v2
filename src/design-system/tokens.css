@@ -46,6 +46,8 @@
   --color-Sell: #f6465d;
   --color-DepthSellBg: #35141d;
   --color-EmphasizeText: #ff693d;
+  --color-ScrollThumb: #333b47;
+  --color-ScrollThumbHover: #475262;
 }
 
 [data-theme='light'] {
@@ -70,12 +72,34 @@
   --color-Sell: #c92a42;
   --color-DepthSellBg: #feecef;
   --color-EmphasizeText: #b83f18;
+  --color-ScrollThumb: #d0d5dd;
+  --color-ScrollThumbHover: #b7bdc6;
 }
 
 * {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-ScrollThumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--color-ScrollThumb);
+  border-radius: 3px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--color-ScrollThumbHover);
 }
 
 html,
@@ -863,7 +887,7 @@ html.bn-drawer-open body {
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
-  scrollbar-color: var(--color-Line) transparent;
+  scrollbar-color: var(--color-ScrollThumb) transparent;
 }
 
 .bn-drawer-body::-webkit-scrollbar {
@@ -875,12 +899,12 @@ html.bn-drawer-open body {
 }
 
 .bn-drawer-body::-webkit-scrollbar-thumb {
-  background: var(--color-Line);
+  background: var(--color-ScrollThumb);
   border-radius: 3px;
 }
 
 .bn-drawer-body::-webkit-scrollbar-thumb:hover {
-  background: var(--color-InputLine);
+  background: var(--color-ScrollThumbHover);
 }
 
 .bn-drawer-handle {
@@ -938,6 +962,9 @@ html.bn-drawer-open body {
   .futures-workspace {
     grid-template-columns: 1fr;
     padding-bottom: calc(74px + env(safe-area-inset-bottom));
+  }
+  .f-bottom-panel {
+    scroll-margin-top: calc(58px + env(safe-area-inset-top));
   }
   .ticker-tape {
     gap: 14px;
@@ -1460,7 +1487,7 @@ html.bn-drawer-open body {
   min-height: 0;
   overflow-y: auto;
   scrollbar-width: thin;
-  scrollbar-color: var(--color-Input) transparent;
+  scrollbar-color: var(--color-ScrollThumb) transparent;
 }
 
 @media (max-width: 1080px) {
@@ -1881,6 +1908,77 @@ html.bn-drawer-open body {
   max-width: 100%;
 }
 
+.ac-search-clear-btn {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-TertiaryText);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 0;
+}
+
+.ac-search-clear-btn:hover {
+  color: var(--color-PrimaryText);
+  background: var(--color-CardBg);
+}
+
+.ac-empty-state {
+  padding: 16px;
+  color: var(--color-SecondaryText);
+  font-size: 12px;
+  line-height: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ac-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ac-reader-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+}
+
+.ac-complete-btn {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid var(--color-PrimaryYellow);
+  background: transparent;
+  color: var(--color-PrimaryYellow);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.ac-complete-btn:hover {
+  background: var(--color-Input);
+}
+
+.ac-complete-btn.done {
+  border-color: rgba(46, 189, 133, 0.35);
+  background: var(--color-DepthBuyBg);
+  color: var(--color-Buy);
+}
+
 .ac-grid {
   display: grid;
   grid-template-columns: 330px minmax(0, 1fr);
@@ -1902,7 +2000,7 @@ html.bn-drawer-open body {
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
-  scrollbar-color: var(--color-Line) transparent;
+  scrollbar-color: var(--color-ScrollThumb) transparent;
 }
 
 .ac-syllabus::-webkit-scrollbar {
@@ -1914,12 +2012,12 @@ html.bn-drawer-open body {
 }
 
 .ac-syllabus::-webkit-scrollbar-thumb {
-  background: var(--color-Line);
+  background: var(--color-ScrollThumb);
   border-radius: 3px;
 }
 
 .ac-syllabus::-webkit-scrollbar-thumb:hover {
-  background: var(--color-InputLine);
+  background: var(--color-ScrollThumbHover);
 }
 
 .ac-lesson-item {

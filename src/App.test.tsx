@@ -1640,12 +1640,12 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
     expect(syllabus.querySelectorAll('button').length).toBe(12);
 
-    // Filter by 杠杆三口径 (4 lessons)
+    // Filter by 杠杆三口径 (4 lessons) -> auto-switches reader to lesson 5, answer quiz option B, mark completed
     await user.click(screen.getByRole('button', { name: '杠杆三口径' }));
     expect(syllabus.querySelectorAll('button').length).toBe(4);
+    expect(screen.getByRole('heading', { level: 2, name: /杠杆第一口径/ })).toBeInTheDocument();
 
-    // Open lesson 5, answer quiz option B, mark completed
-    await user.click(screen.getByText(/杠杆第一口径/));
+    await user.click(within(syllabus).getByText(/杠杆第一口径/));
     await user.click(screen.getByRole('button', { name: /B\. 3x/ }));
     expect(await screen.findByText(/回答正确：/)).toBeInTheDocument();
 
@@ -5466,5 +5466,46 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(inputsRow).not.toBe(actionsRow);
     expect(inputsRow.contains(wxUidInput)).toBe(true);
     expect(inputsRow.contains(wxTestBtn)).toBe(false);
+  }, 15000);
+
+  it('auto-activates 个人仓位对照 bottom tab and scrolls to it when jumping from Academy Lesson 12 (#212)', async () => {
+    window.localStorage?.removeItem('bcm_academy_completed_v1');
+    const scrollToSpy = vi.fn();
+    const originalScrollTo = window.scrollTo;
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    const scrollIntoViewSpy = vi.fn();
+    window.scrollTo = scrollToSpy as unknown as typeof window.scrollTo;
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewSpy;
+
+    try {
+      const user = userEvent.setup();
+      const bridge = createMockBridge();
+      render(<App bridge={bridge} />);
+
+      await user.click(await screen.findByRole('button', { name: '学院' }));
+      expect(await screen.findByText('币安合约跟单实战交易学院')).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /第 12 课/ }));
+      expect(screen.getByRole('heading', { level: 2, name: /实盘个人仓位对照/ })).toBeInTheDocument();
+
+      scrollToSpy.mockClear();
+      scrollIntoViewSpy.mockClear();
+      await user.click(screen.getByRole('button', { name: '去合约台底部查看个人仓位对照' }));
+
+      const compareTab = await screen.findByRole('button', { name: /个人仓位对照/ });
+      expect(compareTab).toHaveClass('active');
+      expect(await screen.findByText(/个人只读 API 仓位对照默认关闭/)).toBeInTheDocument();
+      expect(scrollIntoViewSpy).toHaveBeenCalled();
+      expect(scrollToSpy).not.toHaveBeenCalledWith(0, 0);
+
+      // Navigating away and back via top nav should not re-trigger scrollIntoView to bottom
+      await user.click(screen.getByRole('button', { name: '跟单交易' }));
+      scrollIntoViewSpy.mockClear();
+      await user.click(screen.getByRole('button', { name: '合约' }));
+      expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+    } finally {
+      window.scrollTo = originalScrollTo;
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
   }, 15000);
 });

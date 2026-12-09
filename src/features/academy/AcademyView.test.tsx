@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AcademyView } from './AcademyView';
@@ -111,5 +111,122 @@ describe('AcademyView scroll and syllabus positioning (#154)', () => {
     // Select 第 01 课 while scrolled down -> scrolls syllabus back up toward 0
     await user.click(screen.getByRole('button', { name: /第 01 课/ }));
     expect(currentScrollTop).toBe(0);
+  });
+});
+
+describe('AcademyView track sync, empty search reset, bottom completion, and Lesson 12 target (#184, #185, #212)', () => {
+  afterEach(() => {
+    window.localStorage?.removeItem('bcm_academy_completed_v1');
+    vi.restoreAllMocks();
+  });
+
+  it('auto-switches right reader to first matching lesson on track switch and preserves active lesson when still matched (#184)', async () => {
+    const user = userEvent.setup();
+    render(<AcademyView onNavigateTarget={vi.fn()} />);
+
+    // Initially on 第 01 课
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('等比跟单精度陷阱');
+
+    // Switch to 杠杆三口径 -> 第 01 课 is filtered out, reader must switch to 第 05 课
+    await user.click(screen.getByRole('button', { name: '杠杆三口径' }));
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('杠杆第一口径');
+    const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
+    expect(syllabus.querySelector('button.ac-lesson-item.active')?.textContent).toContain('第 05 课');
+
+    // Pick 第 06 课, then switch to 全部 12 课 -> 第 06 课 remains active
+    await user.click(within(syllabus).getByRole('button', { name: /第 06 课/ }));
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('杠杆第二与第三口径');
+    await user.click(screen.getByRole('button', { name: '全部 12 课' }));
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('杠杆第二与第三口径');
+
+    // With 0-hit search active while on 第 06 课 (leverage), switching back to 杠杆三口径 preserves 第 06 课
+    const searchInput = screen.getByLabelText('离线搜索交易学院课程');
+    await user.type(searchInput, '不存在XYZ');
+    await user.click(screen.getByRole('button', { name: '杠杆三口径' }));
+    await user.click(screen.getByRole('button', { name: '清空搜索关键词' }));
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('杠杆第二与第三口径');
+
+    // On last lesson of 杠杆三口径 (第 08 课), 下一课 stays scoped within filtered track
+    await user.click(within(syllabus).getByRole('button', { name: /第 08 课/ }));
+    expect(screen.getByRole('button', { name: '下一课' })).toBeDisabled();
+  });
+
+  it('shows inline clear × button, accurate track-scoped empty message, and one-click reset button (#184)', async () => {
+    const user = userEvent.setup();
+    render(<AcademyView onNavigateTarget={vi.fn()} />);
+
+    const searchInput = screen.getByLabelText('离线搜索交易学院课程') as HTMLInputElement;
+    expect(screen.queryByRole('button', { name: '清空搜索关键词' })).not.toBeInTheDocument();
+
+    // Filter to 杠杆三口径 and search non-existent keyword
+    await user.click(screen.getByRole('button', { name: '杠杆三口径' }));
+    await user.type(searchInput, '不存在XYZ');
+
+    // Inline clear × button appears
+    const clearBtn = screen.getByRole('button', { name: '清空搜索关键词' });
+    expect(clearBtn).toBeInTheDocument();
+
+    // Track-scoped empty state distinguishes current track (4 lessons) vs all (12 lessons)
+    const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
+    expect(within(syllabus).getByText(/在「杠杆三口径」赛道下未找到匹配课程/)).toBeInTheDocument();
+    expect(within(syllabus).getByText(/本赛道 4 节课程/)).toBeInTheDocument();
+
+    // Clicking 清空搜索关键词 clears query and restores the 4 lessons of 杠杆三口径
+    await user.click(clearBtn);
+    expect(searchInput.value).toBe('');
+    expect(syllabus.querySelectorAll('button.ac-lesson-item')).toHaveLength(4);
+
+    // Search again and click one-click reset -> restores all 12 lessons and clears search
+    await user.type(searchInput, '不存在XYZ');
+    await user.click(within(syllabus).getByRole('button', { name: '重置筛选并查看全部 12 课' }));
+    expect(searchInput.value).toBe('');
+    expect(syllabus.querySelectorAll('button.ac-lesson-item')).toHaveLength(12);
+    expect(screen.getByRole('button', { name: '全部 12 课' })).toHaveClass('active');
+
+    // Full-catalog empty state when trackFilter is 'all'
+    await user.type(searchInput, '不存在XYZ');
+    expect(within(syllabus).getByText(/未找到匹配课程，可清空关键词恢复全部 12 节课程/)).toBeInTheDocument();
+    await user.click(within(syllabus).getByRole('button', { name: '重置筛选并查看全部 12 课' }));
+    expect(syllabus.querySelectorAll('button.ac-lesson-item')).toHaveLength(12);
+  });
+
+  it('provides synchronized bottom completion toggle and one-click complete-and-next after correct quiz (#185)', async () => {
+    window.localStorage?.removeItem('bcm_academy_completed_v1');
+    const user = userEvent.setup();
+    render(<AcademyView onNavigateTarget={vi.fn()} />);
+
+    const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
+    await user.click(within(syllabus).getByRole('button', { name: /第 08 课/ }));
+    expect(screen.getByText(/已完成 0 \/ 12 课/)).toBeInTheDocument();
+
+    // Bottom completion button toggles completion in sync with top button
+    const bottomToggle = screen.getByRole('button', { name: '标记已学完' });
+    await user.click(bottomToggle);
+    expect(screen.getByText(/已完成 1 \/ 12 课/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '已学完（点击取消）' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '已学完' })).toBeInTheDocument();
+
+    // Toggle back off from bottom
+    await user.click(screen.getByRole('button', { name: '已学完' }));
+    expect(screen.getByText(/已完成 0 \/ 12 课/)).toBeInTheDocument();
+
+    // Answer quiz correctly -> offers one-click 标记已学完并进入下一课
+    await user.click(screen.getByRole('button', { name: /B\. 约 3\.6%/ }));
+    expect(screen.getByText(/回答正确：/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '标记已学完并进入下一课' }));
+
+    expect(screen.getByText(/已完成 1 \/ 12 课/)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('短线精灵 8 大异动信号');
+  });
+
+  it('passes futures_personal_compare target for Lesson 12 practice button (#212)', async () => {
+    const user = userEvent.setup();
+    const onNavigateTarget = vi.fn();
+    render(<AcademyView onNavigateTarget={onNavigateTarget} />);
+
+    const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
+    await user.click(within(syllabus).getByRole('button', { name: /第 12 课/ }));
+    await user.click(screen.getByRole('button', { name: '去合约台底部查看个人仓位对照' }));
+    expect(onNavigateTarget).toHaveBeenCalledWith('futures_personal_compare');
   });
 });
