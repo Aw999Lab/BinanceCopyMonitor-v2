@@ -57,7 +57,7 @@ function MiniDualSparkline({ points }: { points: SparklinePoint[] }) {
             y1={toY(pt.value)}
             x2={toX(idx + 1)}
             y2={toY(nxt.value)}
-            stroke={up ? '#2EBD85' : '#F6465D'}
+            stroke={up ? 'var(--color-Buy)' : 'var(--color-Sell)'}
             strokeWidth="1.8"
           />
         );

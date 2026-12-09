@@ -368,4 +368,84 @@ describe('Binance design-system layout tokens', () => {
     const tabletCss = css.slice(tabletIdx);
     expect(tabletCss).toMatch(/\.ac-syllabus\s*\{[^}]*position:\s*static;[^}]*max-height:\s*280px;/s);
   });
+
+  it('enforces >= 4.5:1 WCAG AA contrast for light-theme PrimaryYellow and Buy text across light surfaces (#156)', () => {
+    const parseCssVars = (blockBody: string): Record<string, string> => {
+      const vars: Record<string, string> = {};
+      for (const m of blockBody.matchAll(/(--color-[A-Za-z0-9_-]+)\s*:\s*([^;]+);/g)) {
+        vars[m[1]] = m[2].trim();
+      }
+      return vars;
+    };
+    const linearChannel = (v255: number) => {
+      const s = v255 / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    const hexToRgb = (hex: string): [number, number, number] => {
+      const clean = hex.trim().replace(/^#/, '');
+      expect(clean).toMatch(/^[0-9a-fA-F]{6}$/);
+      const n = parseInt(clean, 16);
+      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    };
+    const luminance = (rgb: [number, number, number]) =>
+      0.2126 * linearChannel(rgb[0]) +
+      0.7152 * linearChannel(rgb[1]) +
+      0.0722 * linearChannel(rgb[2]);
+    const contrastRatio = (fgHex: string, bgRgb: [number, number, number]) => {
+      const l1 = luminance(hexToRgb(fgHex));
+      const l2 = luminance(bgRgb);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const blendRgba = (fgHex: string, alpha: number, bgHex: string): [number, number, number] => {
+      const fg = hexToRgb(fgHex);
+      const bg = hexToRgb(bgHex);
+      return [
+        Math.round(fg[0] * alpha + bg[0] * (1 - alpha)),
+        Math.round(fg[1] * alpha + bg[1] * (1 - alpha)),
+        Math.round(fg[2] * alpha + bg[2] * (1 - alpha)),
+      ];
+    };
+
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const darkMatch = css.match(/:root,\s*\[data-theme='dark'\]\s*\{([^}]*)\}/s);
+    const lightMatch = css.match(/\[data-theme='light'\]\s*\{([^}]*)\}/s);
+    expect(darkMatch).not.toBeNull();
+    expect(lightMatch).not.toBeNull();
+
+    const darkVars = parseCssVars(darkMatch![1]);
+    const lightVars = parseCssVars(lightMatch![1]);
+
+    // Dark mode brand tokens must remain untouched
+    expect(darkVars['--color-BasicBg'].toLowerCase()).toBe('#181a20');
+    expect(darkVars['--color-PrimaryYellow'].toLowerCase()).toBe('#f0b90b');
+    expect(darkVars['--color-Buy'].toLowerCase()).toBe('#2ebd85');
+    expect(darkVars['--color-BtnBg'].toLowerCase()).toBe('#fcd535');
+
+    // Light mode text-safe yellow & green tokens must clear >= 4.5:1 on every text backdrop
+    const lightSurfaces: Record<string, [number, number, number]> = {
+      BasicBg: hexToRgb(lightVars['--color-BasicBg']),
+      CardBg: hexToRgb(lightVars['--color-CardBg']),
+      SecondaryBg: hexToRgb(lightVars['--color-SecondaryBg']),
+      InputMicroBadge: hexToRgb(lightVars['--color-Input']),
+      DepthBuyBg: hexToRgb(lightVars['--color-DepthBuyBg']),
+      MagnetShortBand: blendRgba(lightVars['--color-BtnBg'], 0.14, lightVars['--color-CardBg']),
+      StrategyGreenBadge: blendRgba('#2ebd85', 0.16, lightVars['--color-CardBg']),
+    };
+
+    for (const [surfaceName, bgRgb] of Object.entries(lightSurfaces)) {
+      const yellowRatio = contrastRatio(lightVars['--color-PrimaryYellow'], bgRgb);
+      const buyRatio = contrastRatio(lightVars['--color-Buy'], bgRgb);
+      expect(
+        yellowRatio,
+        `light --color-PrimaryYellow (${lightVars['--color-PrimaryYellow']}) on ${surfaceName} contrast=${yellowRatio.toFixed(2)}`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        buyRatio,
+        `light --color-Buy (${lightVars['--color-Buy']}) on ${surfaceName} contrast=${buyRatio.toFixed(2)}`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+  });
 });

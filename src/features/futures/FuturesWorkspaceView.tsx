@@ -1274,7 +1274,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         }
         if (started) ctx.stroke();
       };
-      drawMa(ma7All, '#F0B90B');
+      drawMa(ma7All, isLight ? '#8A6100' : '#F0B90B');
       drawMa(ma25All, '#EB40B5');
       drawMa(ma99All, '#7358FF');
 
@@ -1290,14 +1290,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             const clampedEntryY = Math.min(plotBot, Math.max(topPad, entryY));
             const entryLineColor = line.isBenchmark
               ? isLight
-                ? '#946200'
+                ? '#8A6100'
                 : '#FCD535'
               : isLight
                 ? '#1565D8'
                 : '#4DA1FF';
             const entryBorderColor = line.isBenchmark
               ? isLight
-                ? 'rgba(148, 98, 0, 0.72)'
+                ? 'rgba(138, 97, 0, 0.72)'
                 : 'rgba(252, 213, 53, 0.72)'
               : isLight
                 ? 'rgba(21, 101, 216, 0.72)'
@@ -1471,12 +1471,20 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       const livePriceY =
         refPrice > 0 ? Math.min(plotBot, Math.max(topPad, priceToY(refPrice))) : null;
+      const isLiveBullish = Boolean(latestBar && latestBar.close >= latestBar.open);
+      const livePriceColor = isLight
+        ? isLiveBullish
+          ? '#09794D'
+          : '#CF304A'
+        : isLiveBullish
+          ? '#2EBD85'
+          : '#F6465D';
 
       // Draw last price reference dashed line before right-gutter pills so pills cleanly mask it
       if (livePriceY !== null) {
         ctx.save();
         ctx.setLineDash([2, 3]);
-        ctx.strokeStyle = latestBar && latestBar.close >= latestBar.open ? '#2EBD85' : '#F6465D';
+        ctx.strokeStyle = livePriceColor;
         ctx.beginPath();
         ctx.moveTo(0, livePriceY);
         ctx.lineTo(plotW, livePriceY);
@@ -1570,7 +1578,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       // Last price right-axis badge
       if (livePriceY !== null) {
-        ctx.fillStyle = latestBar && latestBar.close >= latestBar.open ? '#2EBD85' : '#F6465D';
+        ctx.fillStyle = livePriceColor;
         ctx.fillRect(plotW + 2, livePriceY - 9, axisW - 4, 18);
         ctx.fillStyle = '#FFFFFF';
         ctx.font = 'bold 10px Arial';
@@ -2147,7 +2155,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   </div>
                   <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
                     {inspectedMa7 !== null && (
-                      <span style={{ color: '#F0B90B' }}>
+                      <span style={{ color: 'var(--color-PrimaryYellow)' }}>
                         MA(7) {formatByPrecision(inspectedMa7, symbolSpec.price_precision)}
                       </span>
                     )}
@@ -3171,7 +3179,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           )}
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
             <span style={{ color: 'var(--color-TertiaryText)' }}>建议开仓数量</span>
-            <b style={{ color: 'var(--color-BtnBg)', fontSize: 13 }}>
+            <b style={{ color: 'var(--color-PrimaryYellow)', fontSize: 13 }}>
               {refPrice > 0
                 ? `${sizingResult.suggested_qty.toFixed(symbolSpec.quantity_precision)} ${symbolSpec.base_asset}`
                 : '--'}

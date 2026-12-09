@@ -23,10 +23,13 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
   const textCalls: RecordedTextCall[] = [];
   const fillRectCalls: RecordedRectCall[] = [];
   const roundRectCalls: RecordedRectCall[] = [];
+  const strokeStyles: string[] = [];
   let currentFillStyle = '#000000';
+  let currentStrokeStyle = '#000000';
   let lastClearTextIdx = 0;
   let lastClearFillIdx = 0;
   let lastClearRoundIdx = 0;
+  let lastClearStrokeIdx = 0;
 
   const ctx = {
     get fillStyle() {
@@ -35,7 +38,12 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
     set fillStyle(val: string) {
       currentFillStyle = val;
     },
-    strokeStyle: '#000000',
+    get strokeStyle() {
+      return currentStrokeStyle;
+    },
+    set strokeStyle(val: string) {
+      currentStrokeStyle = val;
+    },
     lineWidth: 1,
     font: '11px Arial',
     textBaseline: 'alphabetic',
@@ -43,6 +51,7 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
       lastClearTextIdx = textCalls.length;
       lastClearFillIdx = fillRectCalls.length;
       lastClearRoundIdx = roundRectCalls.length;
+      lastClearStrokeIdx = strokeStyles.length;
     },
     fillRect(x: number, y: number, w: number, h: number) {
       fillRectCalls.push({ x, y, w, h, fillStyle: currentFillStyle });
@@ -51,7 +60,9 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
     beginPath: vi.fn(),
     moveTo: vi.fn(),
     lineTo: vi.fn(),
-    stroke: vi.fn(),
+    stroke() {
+      strokeStyles.push(currentStrokeStyle);
+    },
     fill: vi.fn(),
     save: vi.fn(),
     restore: vi.fn(),
@@ -77,6 +88,8 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
     getLatestFrameTextCalls: () => textCalls.slice(lastClearTextIdx),
     getLatestFrameFillRectCalls: () => fillRectCalls.slice(lastClearFillIdx),
     getLatestFrameRoundRectCalls: () => roundRectCalls.slice(lastClearRoundIdx),
+    getLatestFrameStrokeStyles: () => strokeStyles.slice(lastClearStrokeIdx),
+    allStrokeStyles: strokeStyles,
   };
 }
 
@@ -641,6 +654,76 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
           expect(tickBot < badge.y || tickTop > badge.y + badge.h).toBe(true);
         }
       }
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  });
+
+  it('uses text-safe --color-PrimaryYellow (not --color-BtnBg or #F0B90B) for sizing qty and MA(7) HUD in light mode (#156)', async () => {
+    const recorder = createRecordingCanvas2dContext();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (recorder.ctx as unknown as CanvasRenderingContext2D) : null,
+      );
+
+    try {
+      const bridge = defaultBridge;
+      const [baseSettings, initialTicks, derivatives] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('BTCUSDT', '5m'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+
+      render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={{ ...baseSettings, theme: 'Light' }}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{}}
+          benchmarkTraderId={null}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      const qtyRowLabel = await screen.findByText('建议开仓数量');
+      const qtyValueEl = qtyRowLabel.parentElement?.querySelector('b');
+      expect(qtyValueEl).not.toBeNull();
+      expect(qtyValueEl).toHaveStyle({ color: 'var(--color-PrimaryYellow)' });
+
+      const ma7El = await screen.findByText(/^MA\(7\)/);
+      expect(ma7El).toHaveStyle({ color: 'var(--color-PrimaryYellow)' });
+
+      await waitFor(() => {
+        expect(recorder.allStrokeStyles).toContain('#8A6100');
+        expect(recorder.allStrokeStyles).not.toContain('#F0B90B');
+        // Light-mode live price dashed line & right-axis badge must use high-contrast #09794D / #CF304A
+        const lightLiveBadge = recorder.fillRectCalls.find(
+          (r) =>
+            r.x === 690 &&
+            r.w === 68 &&
+            r.h === 18 &&
+            (r.fillStyle === '#09794D' || r.fillStyle === '#CF304A'),
+        );
+        expect(lightLiveBadge).toBeDefined();
+        expect(
+          recorder.allStrokeStyles.includes('#09794D') ||
+            recorder.allStrokeStyles.includes('#CF304A'),
+        ).toBe(true);
+      });
     } finally {
       getContextSpy.mockRestore();
     }

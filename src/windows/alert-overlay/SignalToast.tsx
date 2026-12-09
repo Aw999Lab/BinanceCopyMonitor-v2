@@ -50,7 +50,7 @@ export function SignalToast({
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           {event.severity === 'CriticalPhone' && (
-            <span style={{ color: 'var(--color-BtnBg)', display: 'inline-flex' }}>
+            <span style={{ color: 'var(--color-PrimaryYellow)', display: 'inline-flex' }}>
               <PhoneWaveIcon size={14} />
             </span>
           )}

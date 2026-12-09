@@ -26,7 +26,7 @@ interface LeadDetailProps {
   onJumpToFuturesChart: () => void;
 }
 
-const DONUT_COLORS = ['#1E80FF', '#FCD535', '#2EBD85', '#F6465D', '#8C62FF', '#FF693D'];
+const DONUT_COLORS = ['#1E80FF', 'var(--color-PrimaryYellow)', 'var(--color-Buy)', 'var(--color-Sell)', '#8C62FF', 'var(--color-EmphasizeText)'];
 
 function formatUsd(n: number): string {
   return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -102,7 +102,7 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
       </text>
       {points.slice(0, -1).map((pt, idx) => {
         const next = points[idx + 1];
-        const color = (pt.value + next.value) / 2 >= 0 ? '#2EBD85' : '#F6465D';
+        const color = (pt.value + next.value) / 2 >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)';
         return (
           <line
             key={pt.timestamp_ms + '-' + idx}

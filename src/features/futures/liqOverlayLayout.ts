@@ -256,7 +256,7 @@ export function layoutLiquidationBandOverlays({
     const pillX = Math.max(gutterLeft, gutterRight - item.pillW);
     const textColor = item.rect.band.is_short_liquidation
       ? isLight
-        ? '#0E9F6E'
+        ? '#09794D'
         : '#2EBD85'
       : isLight
         ? '#CF304A'
