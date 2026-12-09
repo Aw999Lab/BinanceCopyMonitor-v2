@@ -1647,11 +1647,11 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByRole('heading', { level: 2, name: /杠杆第一口径/ })).toBeInTheDocument();
 
     await user.click(within(syllabus).getByText(/杠杆第一口径/));
-    await user.click(screen.getByRole('button', { name: /B\. 3x/ }));
-    expect(await screen.findByText(/回答正确：/)).toBeInTheDocument();
-
     await user.click(screen.getByRole('button', { name: '标记本课已学完' }));
     expect(screen.getByText(/已完成 1 \/ 12 课/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /B\. 3x/ }));
+    expect(await screen.findByText(/回答正确：/)).toBeInTheDocument();
 
     // Jump to practice target
     await user.click(screen.getByRole('button', { name: '去跟单详情看真实有效杠杆' }));

@@ -156,6 +156,12 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
     activeIdxInNav >= 0 && activeIdxInNav < navLessons.length - 1
       ? navLessons[activeIdxInNav + 1]
       : null;
+  const showQuizCompleteAndNext = Boolean(
+    selectedQuizIdx !== undefined &&
+      selectedQuizIdx === activeLesson.quiz.correctIndex &&
+      !isCompleted &&
+      nextLesson,
+  );
 
   return (
     <main className="ac-container">
@@ -328,13 +334,7 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
                 {activeLesson.subtitle}
               </p>
             </div>
-            <button
-              type="button"
-              className={isCompleted ? 'bn-btn-gray' : 'bn-btn-yellow'}
-              onClick={() => toggleCompleted(activeLesson.id)}
-            >
-              {isCompleted ? '已学完（点击取消）' : '标记本课已学完'}
-            </button>
+            {isCompleted && <span className="ac-done-badge">已学完</span>}
           </div>
 
           {/* Core Formula Box */}
@@ -436,7 +436,7 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
                   {selectedQuizIdx === activeLesson.quiz.correctIndex ? '回答正确：' : '解析提示：'}
                   {activeLesson.quiz.explanation}
                 </div>
-                {selectedQuizIdx === activeLesson.quiz.correctIndex && !isCompleted && nextLesson && (
+                {showQuizCompleteAndNext && nextLesson && (
                   <div>
                     <button
                       type="button"
@@ -452,7 +452,7 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
             )}
           </div>
 
-          {/* Practice Action + Bottom Completion & Prev/Next Navigation */}
+          {/* Practice Action + Single Completion & Prev/Next Navigation */}
           <div className="ac-reader-footer">
             <button
               type="button"
@@ -462,14 +462,16 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
               {activeLesson.practiceLabel}
             </button>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <button
-                type="button"
-                className={`ac-complete-btn ${isCompleted ? 'done' : ''}`}
-                title={isCompleted ? '点击取消已学完状态' : '标记本课已学完'}
-                onClick={() => toggleCompleted(activeLesson.id)}
-              >
-                {isCompleted ? '已学完' : '标记已学完'}
-              </button>
+              {!showQuizCompleteAndNext && (
+                <button
+                  type="button"
+                  className={`ac-complete-btn ${isCompleted ? 'done' : ''}`}
+                  title={isCompleted ? '点击取消已学完状态' : '标记本课已学完'}
+                  onClick={() => toggleCompleted(activeLesson.id)}
+                >
+                  {isCompleted ? '已学完（点击取消）' : '标记本课已学完'}
+                </button>
+              )}
               <button
                 type="button"
                 className="bn-btn-gray"

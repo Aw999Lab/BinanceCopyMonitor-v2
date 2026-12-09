@@ -197,7 +197,7 @@ describe('AcademyView track sync, empty search reset, bottom completion, and Les
     expect(syllabus.querySelectorAll('button.ac-lesson-item')).toHaveLength(12);
   });
 
-  it('provides synchronized bottom completion toggle and one-click complete-and-next after correct quiz (#185)', async () => {
+  it('renders at most one completion CTA per lesson card and swaps to complete-and-next after correct quiz (#185, #249)', async () => {
     window.localStorage?.removeItem('bcm_academy_completed_v1');
     const user = userEvent.setup();
     render(<AcademyView onNavigateTarget={vi.fn()} />);
@@ -206,24 +206,48 @@ describe('AcademyView track sync, empty search reset, bottom completion, and Les
     await user.click(within(syllabus).getByRole('button', { name: /第 08 课/ }));
     expect(screen.getByText(/已完成 0 \/ 12 课/)).toBeInTheDocument();
 
-    // Bottom completion button toggles completion in sync with top button
-    const bottomToggle = screen.getByRole('button', { name: '标记已学完' });
-    await user.click(bottomToggle);
+    const reader = screen.getByRole('article', { name: '课程正文' });
+    const countCompletionButtons = () =>
+      within(reader)
+        .queryAllByRole('button')
+        .filter((btn) => /已学完/.test(btn.textContent ?? ''));
+
+    // Initially exactly 1 completion toggle button in footer (no duplicate header button)
+    expect(countCompletionButtons()).toHaveLength(1);
+    const footerToggle = within(reader).getByRole('button', { name: '标记本课已学完' });
+    await user.click(footerToggle);
     expect(screen.getByText(/已完成 1 \/ 12 课/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '已学完（点击取消）' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '已学完' })).toBeInTheDocument();
+    expect(countCompletionButtons()).toHaveLength(1);
+    expect(within(reader).getByRole('button', { name: '已学完（点击取消）' })).toBeInTheDocument();
+    expect(reader.querySelector('.ac-done-badge')?.textContent).toBe('已学完');
 
-    // Toggle back off from bottom
-    await user.click(screen.getByRole('button', { name: '已学完' }));
+    // Toggle back off from footer
+    await user.click(within(reader).getByRole('button', { name: '已学完（点击取消）' }));
     expect(screen.getByText(/已完成 0 \/ 12 课/)).toBeInTheDocument();
+    expect(reader.querySelector('.ac-done-badge')).toBeNull();
 
-    // Answer quiz correctly -> offers one-click 标记已学完并进入下一课
+    // Wrong quiz answer keeps single footer completion button
+    await user.click(screen.getByRole('button', { name: /A\. 约 4\.0%/ }));
+    expect(screen.getByText(/解析提示：/)).toBeInTheDocument();
+    expect(countCompletionButtons()).toHaveLength(1);
+    expect(within(reader).getByRole('button', { name: '标记本课已学完' })).toBeInTheDocument();
+
+    // Answer quiz correctly -> replaces footer toggle with single 标记已学完并进入下一课 CTA
     await user.click(screen.getByRole('button', { name: /B\. 约 3\.6%/ }));
     expect(screen.getByText(/回答正确：/)).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '标记已学完并进入下一课' }));
+    expect(countCompletionButtons()).toHaveLength(1);
+    expect(within(reader).queryByRole('button', { name: '标记本课已学完' })).not.toBeInTheDocument();
+    await user.click(within(reader).getByRole('button', { name: '标记已学完并进入下一课' }));
 
     expect(screen.getByText(/已完成 1 \/ 12 课/)).toBeInTheDocument();
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('短线精灵 8 大异动信号');
+
+    // On final lesson (第 12 课, no nextLesson), answering correctly still leaves the single footer toggle visible
+    await user.click(within(syllabus).getByRole('button', { name: /第 12 课/ }));
+    await user.click(screen.getByRole('button', { name: /B\. 仅开启“只读权限（Read-Only）”/ }));
+    expect(screen.getByText(/回答正确：/)).toBeInTheDocument();
+    expect(countCompletionButtons()).toHaveLength(1);
+    expect(within(reader).getByRole('button', { name: '标记本课已学完' })).toBeInTheDocument();
   });
 
   it('passes futures_personal_compare target for Lesson 12 practice button (#212)', async () => {

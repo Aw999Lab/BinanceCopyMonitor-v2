@@ -523,6 +523,10 @@ select {
   border-radius: 2px;
 }
 
+.f-bottom-panel {
+  scroll-margin-top: 68px;
+}
+
 .sym-header {
   min-height: 58px;
   height: auto;
@@ -990,12 +994,6 @@ html.bn-drawer-open body {
 
 .m-tabbar {
   display: none;
-}
-
-@media (min-width: 768px) {
-  body[data-section='futures'] .bn-header {
-    position: static;
-  }
 }
 
 @media (max-width: 1180px) {
@@ -2067,6 +2065,27 @@ table.bn-tbl.ar-compact-tbl td {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  position: sticky;
+  top: 64px;
+  z-index: 30;
+  background: var(--color-BasicBg);
+  padding: 8px 0;
+  border-bottom: 1px solid var(--color-LineSubtle);
+}
+
+.ac-done-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(46, 189, 133, 0.35);
+  background: var(--color-DepthBuyBg);
+  color: var(--color-Buy);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ac-search-field {
@@ -2161,8 +2180,8 @@ table.bn-tbl.ar-compact-tbl td {
   flex-direction: column;
   gap: 6px;
   position: sticky;
-  top: 76px;
-  max-height: clamp(320px, calc(100vh - 280px), 760px);
+  top: 128px;
+  max-height: clamp(320px, calc(100vh - 152px), 760px);
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -2257,6 +2276,9 @@ table.bn-tbl.ar-compact-tbl td {
 @media (max-width: 767px) {
   .ac-container {
     padding: 12px 12px calc(76px + env(safe-area-inset-bottom));
+  }
+  .ac-toolbar {
+    top: calc(52px + env(safe-area-inset-top));
   }
   .ac-search-field {
     width: 100%;

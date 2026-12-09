@@ -89,7 +89,7 @@ describe('Binance design-system layout tokens', () => {
     expect(mobileCss).toMatch(/\.sym-header-stats::-webkit-scrollbar[\s\S]*display:\s*none;/);
   });
 
-  it('prevents desktop 1440px sym-header scrollbar overflow, sets dark color-scheme, and avoids sticky header clipping on futures (#82)', () => {
+  it('prevents desktop 1440px sym-header scrollbar overflow, sets dark color-scheme, keeps .bn-header sticky on futures, and reserves desktop bottom-panel scroll-margin-top (#82, #250)', () => {
     const css = Array.from(document.querySelectorAll('style'))
       .map((s) => s.textContent ?? '')
       .join('\n');
@@ -98,7 +98,25 @@ describe('Binance design-system layout tokens', () => {
     expect(css).toMatch(/\.sym-header\s*\{[^}]*overflow:\s*hidden;/s);
     expect(css).toMatch(/\.sym-header-stats\s*\{[^}]*min-width:\s*0;[^}]*scrollbar-width:\s*none;/s);
     expect(css).toMatch(/\.sym-header-stats::-webkit-scrollbar[\s\S]*display:\s*none;/);
-    expect(css).toMatch(/body\[data-section='futures'\]\s+\.bn-header\s*\{[^}]*position:\s*static;/s);
+    expect(css).toMatch(/\.bn-header\s*\{[^}]*position:\s*sticky;[^}]*top:\s*0;/s);
+    expect(css).not.toMatch(/body\[data-section='futures'\]\s+\.bn-header\s*\{[^}]*position:\s*static;/s);
+    expect(css).toMatch(/\.f-bottom-panel\s*\{[^}]*scroll-margin-top:\s*68px;/s);
+
+    document.body.setAttribute('data-section', 'futures');
+    const headerEl = document.createElement('header');
+    headerEl.className = 'bn-header';
+    const bottomPanelEl = document.createElement('div');
+    bottomPanelEl.className = 'f-bottom-panel';
+    document.body.append(headerEl, bottomPanelEl);
+    try {
+      expect(getComputedStyle(headerEl).position).toBe('sticky');
+      expect(getComputedStyle(headerEl).top).toBe('0px');
+      expect(getComputedStyle(bottomPanelEl).scrollMarginTop).toBe('68px');
+    } finally {
+      headerEl.remove();
+      bottomPanelEl.remove();
+      document.body.removeAttribute('data-section');
+    }
   });
 
   it('prevents sym-stat help-tip overlap and widens desktop search inputs so placeholders are never clipped (#100)', () => {
@@ -349,7 +367,7 @@ describe('Binance design-system layout tokens', () => {
       const syllabusStyle = getComputedStyle(syllabus);
       const itemStyle = getComputedStyle(item);
       expect(syllabusStyle.position).toBe('sticky');
-      expect(syllabusStyle.top).toBe('76px');
+      expect(syllabusStyle.top).toBe('128px');
       expect(syllabusStyle.overflowY).toBe('auto');
       expect(syllabusStyle.overscrollBehavior).toBe('contain');
       expect(syllabusStyle.scrollbarWidth).toBe('thin');
@@ -358,7 +376,7 @@ describe('Binance design-system layout tokens', () => {
       syllabus.remove();
     }
 
-    expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*max-height:\s*clamp\(320px,\s*calc\(100vh - 280px\),\s*760px\);/s);
+    expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*max-height:\s*clamp\(320px,\s*calc\(100vh - 152px\),\s*760px\);/s);
     expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*scrollbar-color:\s*var\(--color-ScrollThumb\)\s*transparent;/s);
     expect(css).toMatch(/\.ac-syllabus::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/s);
     expect(css).toMatch(/\.ac-syllabus::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-ScrollThumb\);/s);
@@ -572,5 +590,42 @@ describe('Binance design-system layout tokens', () => {
     // .bn-field highlights via :focus-within while inner input suppresses duplicate ring
     expect(css).toMatch(/\.bn-field:focus-within\s*\{[^}]*border-color:\s*var\(--color-PrimaryYellow\)/s);
     expect(css).toMatch(/\.bn-field input:focus-visible\s*\{\s*outline:\s*none;\s*\}/s);
+  });
+
+  it('pins .ac-toolbar cleanly below .bn-header and offsets .ac-syllabus so scrolling never half-clips the academy filter bar (#249)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const toolbarMatch = css.match(/\.ac-toolbar\s*\{([^}]*)\}/s);
+    expect(toolbarMatch).not.toBeNull();
+    const toolbarBody = toolbarMatch?.[1] ?? '';
+    expect(toolbarBody).toMatch(/position:\s*sticky;/);
+    expect(toolbarBody).toMatch(/top:\s*64px;/);
+    expect(toolbarBody).toMatch(/background:\s*var\(--color-BasicBg\);/);
+    const zMatch = toolbarBody.match(/z-index:\s*(\d+);/);
+    expect(Number(zMatch?.[1] ?? 0)).toBeGreaterThan(0);
+    expect(Number(zMatch?.[1] ?? 999)).toBeLessThan(60);
+
+    const syllabusMatch = css.match(/\.ac-syllabus\s*\{([^}]*)\}/s);
+    expect(syllabusMatch).not.toBeNull();
+    const syllabusTop = syllabusMatch?.[1]?.match(/top:\s*(\d+)px;/);
+    expect(Number(syllabusTop?.[1] ?? 0)).toBeGreaterThanOrEqual(120);
+
+    const toolbar = document.createElement('section');
+    toolbar.className = 'ac-toolbar';
+    document.body.append(toolbar);
+    try {
+      const st = getComputedStyle(toolbar);
+      expect(st.position).toBe('sticky');
+      expect(st.top).toBe('64px');
+    } finally {
+      toolbar.remove();
+    }
+
+    const mobileIdx = css.indexOf('@media (max-width: 767px)');
+    expect(mobileIdx).toBeGreaterThan(-1);
+    const mobileCss = css.slice(mobileIdx);
+    expect(mobileCss).toMatch(/\.ac-toolbar\s*\{[^}]*top:\s*calc\(52px \+ env\(safe-area-inset-top\)\);/s);
   });
 });
