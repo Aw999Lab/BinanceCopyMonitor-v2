@@ -113,6 +113,41 @@ pub fn apply_fill_slippage(raw_price: f64, is_buy: bool) -> f64 {
     }
 }
 
+pub(crate) fn compute_2r_target(
+    side: PositionSideLabel,
+    entry_price: f64,
+    initial_stop: f64,
+) -> f64 {
+    let r_dist = (entry_price - initial_stop).abs().max(1e-8);
+    match side {
+        PositionSideLabel::Long => entry_price + 2.0 * r_dist,
+        PositionSideLabel::Short => entry_price - 2.0 * r_dist,
+    }
+}
+
+pub(crate) fn compute_partial_2r_split(qty: f64, spec: &SymbolTradeSpec) -> Option<(f64, f64)> {
+    let half_qty = quantize_to_step(qty * 0.5, spec.step_size, spec.quantity_precision);
+    let factor = 10_f64.powi(spec.quantity_precision.min(10) as i32);
+    let exact_rem = ((qty - half_qty).max(0.0) * factor).round() / factor;
+    let remaining_qty = quantize_to_step(exact_rem, spec.step_size, spec.quantity_precision);
+    if half_qty >= spec.min_qty && remaining_qty >= spec.min_qty {
+        Some((half_qty, remaining_qty))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn ratchet_breakeven_stop(
+    side: PositionSideLabel,
+    current_stop: f64,
+    entry_price: f64,
+) -> f64 {
+    match side {
+        PositionSideLabel::Long => current_stop.max(entry_price),
+        PositionSideLabel::Short => current_stop.min(entry_price),
+    }
+}
+
 pub fn compute_trade_settlement(
     side: PositionSideLabel,
     entry_price: f64,
@@ -278,53 +313,55 @@ pub fn run_backtest_with_spec(
                     closed_reason = Some((exit_px, "止损离场", false));
                 } else {
                     // Check partial 2R take profit & breakeven ratchet before full TP
-                    let r_dist = (pos.entry_price - pos.initial_stop).abs().max(1e-8);
-                    let target_2r = match pos.side {
-                        PositionSideLabel::Long => pos.entry_price + 2.0 * r_dist,
-                        PositionSideLabel::Short => pos.entry_price - 2.0 * r_dist,
-                    };
+                    let target_2r = compute_2r_target(pos.side, pos.entry_price, pos.initial_stop);
                     let hit_2r = !pos.partial_taken
                         && match pos.side {
                             PositionSideLabel::Long => bar.high >= target_2r,
                             PositionSideLabel::Short => bar.low <= target_2r,
                         };
-                    let half_qty =
-                        quantize_to_step(pos.qty * 0.5, spec.step_size, spec.quantity_precision);
-                    let remaining_qty = quantize_to_step(
-                        (pos.qty - half_qty).max(0.0),
-                        spec.step_size,
-                        spec.quantity_precision,
-                    );
-                    if hit_2r && half_qty >= spec.min_qty && remaining_qty >= spec.min_qty {
-                        let half_frac = (half_qty / pos.qty).clamp(0.0, 1.0);
-                        let half_margin = pos.margin_used * half_frac;
-                        let half_entry_fee = pos.entry_fee_usdt * half_frac;
-                        let exit_px = apply_fill_slippage(
-                            target_2r,
-                            pos.side == PositionSideLabel::Short,
-                        );
-                        settle_backtest_trade(
-                            &mut trades,
-                            &mut trade_seq,
-                            &mut cash,
-                            &sym,
-                            risk.max_leverage,
-                            pos.side,
-                            pos.entry_price,
-                            exit_px,
-                            half_qty,
-                            half_margin,
-                            half_entry_fee,
-                            pos.opened_at_ms,
-                            bar.close_time_ms,
-                            "2R 减半保本",
-                            false,
-                        );
-                        pos.qty = remaining_qty;
-                        pos.margin_used -= half_margin;
-                        pos.entry_fee_usdt -= half_entry_fee;
-                        pos.partial_taken = true;
-                        pos.stop_price = pos.entry_price;
+                    if hit_2r {
+                        if let Some((half_qty, remaining_qty)) =
+                            compute_partial_2r_split(pos.qty, &spec)
+                        {
+                            let half_frac = (half_qty / pos.qty).clamp(0.0, 1.0);
+                            let half_margin = pos.margin_used * half_frac;
+                            let half_entry_fee = pos.entry_fee_usdt * half_frac;
+                            let exit_px = apply_fill_slippage(
+                                target_2r,
+                                pos.side == PositionSideLabel::Short,
+                            );
+                            settle_backtest_trade(
+                                &mut trades,
+                                &mut trade_seq,
+                                &mut cash,
+                                &sym,
+                                risk.max_leverage,
+                                pos.side,
+                                pos.entry_price,
+                                exit_px,
+                                half_qty,
+                                half_margin,
+                                half_entry_fee,
+                                pos.opened_at_ms,
+                                bar.close_time_ms,
+                                "2R 减半保本",
+                                false,
+                            );
+                            pos.qty = remaining_qty;
+                            pos.margin_used -= half_margin;
+                            pos.entry_fee_usdt -= half_entry_fee;
+                            pos.partial_taken = true;
+                            pos.stop_price =
+                                ratchet_breakeven_stop(pos.side, pos.stop_price, pos.entry_price);
+                            pos.liq_price = RiskGuard::estimate_liq_price(
+                                &sym,
+                                pos.side,
+                                pos.qty,
+                                pos.entry_price,
+                                risk.max_leverage,
+                            )
+                            .unwrap_or(pos.liq_price);
+                        }
                     }
                     if let Some(tp) = pos.take_profit {
                         let hit_tp = match pos.side {
@@ -633,7 +670,7 @@ pub fn run_backtest_with_spec(
         .map(|t| -t.pnl_usdt)
         .sum();
     let profit_factor = if gross_loss > 1e-6 {
-        gross_profit / gross_loss
+        (gross_profit / gross_loss).min(98.99)
     } else if gross_profit > 0.0 {
         99.0
     } else {
@@ -969,5 +1006,38 @@ mod tests {
                 tr.qty
             );
         }
+    }
+
+    #[test]
+    fn test_compute_partial_2r_split_preserves_total_qty_for_large_step_counts() {
+        let spec_milli = SymbolTradeSpec {
+            symbol: "BTCUSDT".into(),
+            base_asset: "BTC".into(),
+            quote_asset: "USDT".into(),
+            tick_size: 0.1,
+            step_size: 0.001,
+            min_qty: 0.001,
+            min_notional: 5.0,
+            price_precision: 1,
+            quantity_precision: 3,
+        };
+        let (half, rem) = compute_partial_2r_split(16.005, &spec_milli).expect("split");
+        assert!((half - 8.002).abs() < 1e-9, "got half={half}");
+        assert!((rem - 8.003).abs() < 1e-9, "got rem={rem}");
+        assert!(((half + rem) - 16.005).abs() < 1e-9);
+
+        let spec_centi = SymbolTradeSpec {
+            symbol: "SOLUSDT".into(),
+            base_asset: "SOL".into(),
+            quote_asset: "USDT".into(),
+            tick_size: 0.01,
+            step_size: 0.01,
+            min_qty: 0.01,
+            min_notional: 5.0,
+            price_precision: 2,
+            quantity_precision: 2,
+        };
+        let (half2, rem2) = compute_partial_2r_split(327.71, &spec_centi).expect("split");
+        assert!(((half2 + rem2) - 327.71).abs() < 1e-9, "half2={half2}, rem2={rem2}");
     }
 }

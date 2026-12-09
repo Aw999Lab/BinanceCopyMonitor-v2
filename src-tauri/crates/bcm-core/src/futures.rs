@@ -273,7 +273,8 @@ pub fn quantize_to_step(value: f64, step: f64, precision: u32) -> f64 {
     if !step.is_finite() || step <= 0.0 {
         return ((value * factor).floor()) / factor;
     }
-    let steps = ((value / step) + 1e-12).floor();
+    let ratio = value / step;
+    let steps = (ratio + (ratio * 1e-11).max(1e-12)).floor();
     let quantized = steps * step;
     (quantized * factor).round() / factor
 }

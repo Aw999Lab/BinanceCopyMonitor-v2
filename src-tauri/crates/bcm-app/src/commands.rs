@@ -3195,7 +3195,7 @@ pub async fn run_strategy_backtest(
 ) -> Result<BacktestReport, String> {
     let sym = validate_futures_symbol(&symbol).map_err(|e| e.to_string())?;
     let int = normalize_kline_interval(&interval).map_err(|e| e.to_string())?;
-    let lim = limit.unwrap_or(240).clamp(80, 500);
+    let lim = limit.unwrap_or(500).clamp(80, 1500);
     let client = state.futures_client().await;
     let (bars_res, spec) = tokio::join!(
         client.fetch_klines(&sym, int, lim),
@@ -3215,7 +3215,7 @@ pub async fn compare_strategy_presets(
 ) -> Result<Vec<BacktestReport>, String> {
     let sym = validate_futures_symbol(&symbol).map_err(|e| e.to_string())?;
     let int = normalize_kline_interval(&interval).map_err(|e| e.to_string())?;
-    let lim = limit.unwrap_or(240).clamp(80, 500);
+    let lim = limit.unwrap_or(500).clamp(80, 1500);
     let client = state.futures_client().await;
     let (bars_res, spec) = tokio::join!(
         client.fetch_klines(&sym, int, lim),

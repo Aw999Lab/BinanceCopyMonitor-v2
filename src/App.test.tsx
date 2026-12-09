@@ -2466,7 +2466,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // 1) Run 4-preset backtest comparison
     await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
-    expect(bridge.compareStrategyPresets).toHaveBeenCalledWith('BTCUSDT', '15m', 240);
+    expect(bridge.compareStrategyPresets).toHaveBeenCalledWith('BTCUSDT', '15m', 500);
     expect(await screen.findByText('高爆仓风险')).toBeInTheDocument();
     expect(screen.getByText('+14.80%')).toBeInTheDocument();
     expect(screen.getByText('-38.40%')).toBeInTheDocument();

@@ -300,7 +300,7 @@ impl FuturesMarketClient {
     ) -> Result<Vec<KlineBar>, BinanceNetError> {
         let sym = validate_futures_symbol(symbol)?;
         let int = normalize_kline_interval(interval)?;
-        let lim = limit.clamp(10, 500);
+        let lim = limit.clamp(10, 1500);
         let path = format!("/fapi/v1/klines?symbol={sym}&interval={int}&limit={lim}");
         let root = self.pool.get_json(&path).await?;
         let Some(rows) = root.as_array() else {

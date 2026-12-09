@@ -173,6 +173,10 @@ pub(crate) async fn process_symbol_bars(
     let last_bar_ts = closed_bars.last().map(|b| b.open_time_ms).unwrap_or(0);
     let latest_price = bars.last().map(|b| b.close).unwrap_or(0.0);
 
+    let spec = futures_client.get_or_fetch_spec(sym).await;
+    let bar_failed_testnet = cfg.mode == ExecutionMode::BinanceTestnet
+        && !state.is_sandbox()
+        && should_skip_failed_testnet_bar(state, sym, last_bar_ts).await;
     let (existing_pos, prev_available_margin, prev_day_bucket, already_processed, rt_msg_if_processed) =
         {
             let mut paper = state.paper_portfolio.write().await;
@@ -185,7 +189,14 @@ pub(crate) async fn process_symbol_bars(
             let day_before = paper.last_day_bucket;
             let processed = paper.has_processed_bar(sym, last_bar_ts);
             let rt_msg = if processed {
-                paper.check_realtime_risk(sym, latest_price, cfg, now_ms)
+                paper.check_realtime_risk_with_spec_opts(
+                    sym,
+                    latest_price,
+                    cfg,
+                    Some(&spec),
+                    !bar_failed_testnet,
+                    now_ms,
+                )
             } else {
                 None
             };
@@ -215,11 +226,7 @@ pub(crate) async fn process_symbol_bars(
     }
 
     // Prevent 30s retry storms on the same closed candle after a Testnet open/stop failure
-    if cfg.mode == ExecutionMode::BinanceTestnet
-        && !state.is_sandbox()
-        && should_skip_failed_testnet_bar(state, sym, last_bar_ts).await
-        && existing_pos.is_none()
-    {
+    if bar_failed_testnet && existing_pos.is_none() {
         return false;
     }
 
@@ -274,7 +281,6 @@ pub(crate) async fn process_symbol_bars(
         }
     }
 
-    let spec = futures_client.get_or_fetch_spec(sym).await;
     let mut state_dirty = true;
     let step_msg = {
         let mut paper = state.paper_portfolio.write().await;
@@ -299,6 +305,9 @@ pub(crate) async fn process_symbol_bars(
     }
 
     if !state.paper_portfolio.read().await.kill_switch_triggered {
+        let allow_rt_2r = !(cfg.mode == ExecutionMode::BinanceTestnet
+            && !state.is_sandbox()
+            && should_skip_failed_testnet_bar(state, sym, last_bar_ts).await);
         let (mid_pos, mid_avail, rt_msg) = {
             let mut paper = state.paper_portfolio.write().await;
             let pos = paper
@@ -307,7 +316,14 @@ pub(crate) async fn process_symbol_bars(
                 .find(|p| p.symbol.eq_ignore_ascii_case(sym))
                 .cloned();
             let avail = paper.available_margin_usdt;
-            let rt_msg = paper.check_realtime_risk(sym, latest_price, cfg, now_ms);
+            let rt_msg = paper.check_realtime_risk_with_spec_opts(
+                sym,
+                latest_price,
+                cfg,
+                Some(&spec),
+                allow_rt_2r,
+                now_ms,
+            );
             (pos, avail, rt_msg)
         };
         if let Some(msg) = rt_msg {
@@ -372,7 +388,7 @@ async fn handle_testnet_order_failure(
             {
                 let mut paper = state.paper_portfolio.write().await;
                 if let Some(prev) = prev_pos {
-                    paper.restore_position_snapshot(prev, prev_available_margin);
+                    paper.restore_position_snapshot_at(prev, prev_available_margin, now_ms);
                 } else {
                     paper.rollback_unfilled_open(sym);
                 }
@@ -497,7 +513,7 @@ pub(crate) async fn sync_paper_action_to_testnet(
             }
         }
         (Some(prev), Some(after)) if after.qty > prev.qty + 1e-9 => {
-            let add_qty = after.qty - prev.qty;
+            let add_qty = ((after.qty - prev.qty).max(0.0) * 1e10).round() / 1e10;
             let cid = format!("bcm_pyr_{}_{}", sym.to_lowercase(), now_ms);
             match exec
                 .place_pyramid_add_with_stop(
@@ -523,6 +539,96 @@ pub(crate) async fn sync_paper_action_to_testnet(
                             format!(
                                 "Testnet 加码成交并更新硬止损: orderId={}, stopId={:?}, addQty={}",
                                 r.entry_order_id, r.stop_order_id, r.executed_qty
+                            ),
+                        )
+                        .await;
+                }
+                Err(err) => {
+                    handle_testnet_order_failure(
+                        state,
+                        sym,
+                        err,
+                        Some(prev),
+                        prev_available_margin,
+                        &after,
+                        bar_open_time_ms,
+                        now_ms,
+                    )
+                    .await;
+                }
+            }
+        }
+        (Some(prev), Some(after)) if after.qty + 1e-9 < prev.qty => {
+            let reduce_qty = ((prev.qty - after.qty).max(0.0) * 1e10).round() / 1e10;
+            let cid = format!("bcm_2r_{}_{}", sym.to_lowercase(), now_ms);
+            match exec
+                .reduce_position_with_stop(
+                    api_key,
+                    api_secret,
+                    &TestnetOrderRequest {
+                        symbol: sym,
+                        side: after.side,
+                        qty: reduce_qty,
+                        stop_price: after.stop_price,
+                        client_order_id: &cid,
+                        spec: Some(spec),
+                    },
+                    after.qty,
+                )
+                .await
+            {
+                Ok(r) => {
+                    state
+                        .append_strategy_log(
+                            "INFO",
+                            sym,
+                            format!(
+                                "Testnet 2R 减半平仓并更新保本止损: orderId={}, stopId={:?}, reduceQty={}",
+                                r.entry_order_id, r.stop_order_id, r.executed_qty
+                            ),
+                        )
+                        .await;
+                }
+                Err(err) => {
+                    handle_testnet_order_failure(
+                        state,
+                        sym,
+                        err,
+                        Some(prev),
+                        prev_available_margin,
+                        &after,
+                        bar_open_time_ms,
+                        now_ms,
+                    )
+                    .await;
+                }
+            }
+        }
+        (Some(prev), Some(after)) if (after.stop_price - prev.stop_price).abs() > 1e-9 => {
+            let cid = format!("bcm_sl_{}_{}", sym.to_lowercase(), now_ms);
+            match exec
+                .replace_protective_stop(
+                    api_key,
+                    api_secret,
+                    &TestnetOrderRequest {
+                        symbol: sym,
+                        side: after.side,
+                        qty: after.qty,
+                        stop_price: after.stop_price,
+                        client_order_id: &cid,
+                        spec: Some(spec),
+                    },
+                )
+                .await
+            {
+                Ok(stop_id) => {
+                    state
+                        .append_strategy_log(
+                            "INFO",
+                            sym,
+                            format!(
+                                "Testnet 保护止损已更新: stopId={stop_id}, stopPrice={:.2}",
+                                after.stop_price
                             ),
                         )
                         .await;
@@ -584,6 +690,7 @@ mod tests {
             qty: 0.05,
             entry_price: 50_000.0,
             mark_price: 50_100.0,
+            initial_stop: 49_000.0,
             stop_price: 49_000.0,
             take_profit_price: None,
             liquidation_price: 40_000.0,
@@ -591,6 +698,7 @@ mod tests {
             margin_used_usdt: 500.0,
             unrealized_pnl_usdt: 5.0,
             pyramid_count: 0,
+            partial_taken: false,
             opened_at_ms: 1_000,
             entry_fee_usdt: 0.0,
             opened_bar_open_time_ms: None,
@@ -1012,5 +1120,267 @@ mod tests {
         assert!(paper.open_positions.is_empty());
         assert_eq!(paper.closed_trades.len(), 1);
         assert!(paper.closed_trades[0].close_reason.contains("实时触发硬止损"));
+    }
+
+    #[tokio::test]
+    async fn test_worker_2r_partial_reduce_syncs_testnet_and_rolls_back_on_rejection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let (status, body) = if line.contains("newClientOrderId=bcm_2r_btcusdt_9000") {
+                        ("400 Bad Request", r#"{"code":-2022,"msg":"ReduceOnly Order is rejected."}"#)
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        ("200 OK", r#"{"code":200,"msg":"success"}"#)
+                    } else if line.contains("type=STOP_MARKET") {
+                        ("200 OK", r#"{"orderId":9002}"#)
+                    } else {
+                        ("200 OK", r#"{"orderId":9001,"status":"FILLED","executedQty":"0.025","avgPrice":"52000"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        let prev = sample_position("BTCUSDT");
+        let mut after = prev.clone();
+        after.qty = 0.025;
+        after.stop_price = 50_000.0;
+        after.margin_used_usdt = 250.0;
+        after.partial_taken = true;
+
+        let partial_trade = bcm_strategy::SimulatedTrade {
+            id: "paper-8000-1".into(),
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            entry_price: 50_000.0,
+            exit_price: 51_984.4,
+            qty: 0.025,
+            leverage: 5,
+            pnl_usdt: 48.3,
+            pnl_pct: 19.3,
+            fee_usdt: 1.3,
+            close_reason: "2R 减半保本".into(),
+            opened_at_ms: 1_000,
+            closed_at_ms: 8_000,
+        };
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.available_margin_usdt = 797.0;
+            paper.open_positions.push(after.clone());
+            paper.closed_trades.insert(0, partial_trade);
+            paper.refresh_equity();
+        }
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let spec = default_symbol_trade_spec("BTCUSDT");
+
+        // 1. 2R partial reduce succeeds -> sends reduceOnly=true 0.025 + replaces STOP_MARKET @ 50000
+        sync_paper_action_to_testnet(
+            &state, &exec, "k", "s", "BTCUSDT", Some(&prev), 498.75, &spec, 900_000, 8_000,
+        )
+        .await;
+        {
+            let recorded = requests.lock().unwrap();
+            assert!(recorded.iter().any(|l| l.contains("quantity=0.025") && l.contains("reduceOnly=true")));
+            assert!(recorded.iter().any(|l| l.contains("DELETE /fapi/v1/allOpenOrders")));
+            assert!(recorded.iter().any(|l| l.contains("type=STOP_MARKET") && l.contains("stopPrice=50000.0")));
+        }
+
+        // 2. If 2R reduceOnly is rejected on Testnet -> rolls back open_positions, margin, AND drops phantom 2R closed trade
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.closed_trades[0].closed_at_ms = 9_000;
+        }
+        sync_paper_action_to_testnet(
+            &state, &exec, "k", "s", "BTCUSDT", Some(&prev), 498.75, &spec, 1_800_000, 9_000,
+        )
+        .await;
+        let paper = state.paper_portfolio.read().await;
+        assert_eq!(paper.open_positions.len(), 1);
+        assert!((paper.open_positions[0].qty - 0.05).abs() < 1e-9);
+        assert!(!paper.open_positions[0].partial_taken);
+        assert!((paper.available_margin_usdt - 498.75).abs() < 1e-6);
+        assert!(paper.closed_trades.is_empty(), "rejected Testnet 2R reduce must drop phantom closed_trade");
+    }
+
+    #[tokio::test]
+    async fn test_worker_2r_large_qty_precision_and_no_retry_storm_after_rejection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let (status, body) = if line.contains("symbol=SOLUSDT") && line.contains("reduceOnly=true") {
+                        ("400 Bad Request", r#"{"code":-2022,"msg":"ReduceOnly Order is rejected."}"#)
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        ("200 OK", r#"{"code":200,"msg":"success"}"#)
+                    } else if line.contains("type=STOP_MARKET") {
+                        ("200 OK", r#"{"orderId":9102}"#)
+                    } else {
+                        ("200 OK", r#"{"orderId":9101,"status":"FILLED","executedQty":"64.00","avgPrice":"180"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        // 1. Exact IEEE-754 subtraction: 128.01 - 64.01 must send quantity=64.00 (not 63.99)
+        let mut prev = sample_position("ETHUSDT");
+        prev.qty = 128.01;
+        let mut after = prev.clone();
+        after.qty = 64.01;
+        after.stop_price = 50_000.0;
+        after.partial_taken = true;
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.open_positions.push(after);
+        }
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let centi_spec = SymbolTradeSpec {
+            symbol: "ETHUSDT".into(),
+            base_asset: "ETH".into(),
+            quote_asset: "USDT".into(),
+            tick_size: 0.01,
+            step_size: 0.01,
+            min_qty: 0.01,
+            min_notional: 5.0,
+            price_precision: 2,
+            quantity_precision: 2,
+        };
+        sync_paper_action_to_testnet(
+            &state, &exec, "k", "s", "ETHUSDT", Some(&prev), 500.0, &centi_spec, 900_000, 10_000,
+        )
+        .await;
+        {
+            let recorded = requests.lock().unwrap();
+            assert!(
+                recorded.iter().any(|l| l.contains("symbol=ETHUSDT") && l.contains("quantity=64.00")),
+                "128.01 - 64.01 must send exact quantity=64.00 without IEEE-754 step loss: {recorded:?}"
+            );
+        }
+
+        // 2. When 2R reduceOnly fails on Testnet, process_symbol_bars must NOT double-attempt in the same cycle
+        //    and must NOT retry 2R on the next 30s tick for the same bar
+        requests.lock().unwrap().clear();
+        let fc = state.futures_client().await;
+        let mut cfg = StrategyConfig {
+            auto_enabled: true,
+            mode: ExecutionMode::BinanceTestnet,
+            preset: bcm_strategy::StrategyPreset::MeanReversion,
+            risk: bcm_strategy::StrategyRiskConfig {
+                daily_max_drawdown_pct: 25.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.symbols = vec!["SOLUSDT".into()];
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let p = 100.0 + ((i % 4) as f64) * 0.15;
+            bars.push(make_bar(i * 900_000, p - 0.1, p + 0.3, p - 0.3, p));
+        }
+        bars.push(make_bar(55 * 900_000, 100.2, 100.3, 96.0, 96.2));
+        bars.push(make_bar(56 * 900_000, 96.2, 96.4, 93.0, 93.2));
+        bars.push(make_bar(57 * 900_000, 93.2, 95.6, 92.8, 95.4));
+        // Seed open position directly as of bar 57 (skipping Testnet open)
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.open_positions.clear();
+            paper.closed_trades.clear();
+            paper.available_margin_usdt = 800.0;
+            paper.open_positions.push(AutoPosition {
+                symbol: "SOLUSDT".into(),
+                side: PositionSideLabel::Long,
+                qty: 10.0,
+                entry_price: 95.4,
+                mark_price: 95.4,
+                initial_stop: 92.0,
+                stop_price: 92.0,
+                take_profit_price: Some(110.0),
+                liquidation_price: 75.0,
+                leverage: 5,
+                margin_used_usdt: 190.8,
+                unrealized_pnl_usdt: 0.0,
+                pyramid_count: 0,
+                partial_taken: false,
+                opened_at_ms: 57 * 900_000 + 1_000,
+                entry_fee_usdt: 0.48,
+                opened_bar_open_time_ms: Some(57 * 900_000),
+            });
+            paper.mark_bar_processed("SOLUSDT", 57 * 900_000);
+            paper.refresh_equity();
+        }
+        // Bar 58 closed hits 2R (target_2r = 95.4 + 2 * 3.4 = 102.2); forming bar 59 also above 2R
+        bars.push(make_bar(58 * 900_000, 95.4, 102.5, 95.0, 102.3));
+        bars.push(make_bar(59 * 900_000, 102.3, 102.6, 102.0, 102.4));
+
+        let base_url = format!("http://{addr}");
+        let _ = process_symbol_bars(
+            &state,
+            &fc,
+            "SOLUSDT",
+            &bars,
+            &cfg,
+            None,
+            Some(("k", "s")),
+            Some(&base_url),
+            59 * 900_000 + 1_000,
+        )
+        .await;
+        // Subsequent 30s tick on the same bar 58 (forming bar 59 still > 2R)
+        let _ = process_symbol_bars(
+            &state,
+            &fc,
+            "SOLUSDT",
+            &bars,
+            &cfg,
+            None,
+            Some(("k", "s")),
+            Some(&base_url),
+            59 * 900_000 + 31_000,
+        )
+        .await;
+
+        let sol_attempts = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("symbol=SOLUSDT") && l.contains("reduceOnly=true"))
+            .count();
+        assert_eq!(
+            sol_attempts, 1,
+            "rejected 2R reduceOnly must attempt Testnet at most ONCE per bar (no same-cycle double attempt or 30s retry storm)"
+        );
     }
 }
