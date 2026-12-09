@@ -503,7 +503,7 @@ impl ShortTermElfEngine {
         config: &AnomalyRuleConfig,
         rules: &mut [PriceAlertRule],
     ) -> Vec<AnomalyEmission> {
-        if !tick.last_price.is_finite() || tick.last_price <= 0.0 {
+        if !tick.last_price.is_finite() || tick.last_price <= 0.0 || tick.event_time_ms <= 0 {
             return Vec::new();
         }
         let sym = tick.symbol.trim().to_ascii_uppercase();
@@ -696,12 +696,21 @@ impl ShortTermElfEngine {
                 }
             }
             if accept_24h {
-                win.prev_high = tick.high_price;
-                win.prev_low = tick.low_price;
+                if tick.high_price.is_finite() && tick.high_price > 0.0 {
+                    win.prev_high = tick.high_price;
+                }
+                if tick.low_price.is_finite() && tick.low_price > 0.0 {
+                    win.prev_low = tick.low_price;
+                }
                 if ts > 0 {
                     win.last_full_24h_ts = Some(ts);
                 }
-            } else if !is_stale_price && win.prev_high > 0.0 && win.prev_low > 0.0 {
+            } else if !is_stale_price
+                && win.prev_high.is_finite()
+                && win.prev_low.is_finite()
+                && win.prev_high > 0.0
+                && win.prev_low > 0.0
+            {
                 win.prev_high = win.prev_high.max(price);
                 win.prev_low = win.prev_low.min(price);
             }
@@ -1023,6 +1032,14 @@ impl ShortTermElfEngine {
         trade: &AggTradeSample,
         config: &AnomalyRuleConfig,
     ) -> Option<AnomalyEmission> {
+        if trade.timestamp_ms <= 0
+            || !trade.price.is_finite()
+            || trade.price <= 0.0
+            || !trade.qty.is_finite()
+            || trade.qty <= 0.0
+        {
+            return None;
+        }
         let notional = trade.price * trade.qty;
         if !notional.is_finite() || notional < config.whale_trade_usdt {
             self.maybe_prune(trade.timestamp_ms, config);
@@ -1071,7 +1088,12 @@ impl ShortTermElfEngine {
         liq: &LiquidationOrderTick,
         config: &AnomalyRuleConfig,
     ) -> Option<AnomalyEmission> {
-        if !liq.notional_usdt.is_finite() || liq.notional_usdt <= 0.0 {
+        if liq.timestamp_ms <= 0
+            || !liq.price.is_finite()
+            || liq.price <= 0.0
+            || !liq.notional_usdt.is_finite()
+            || liq.notional_usdt <= 0.0
+        {
             return None;
         }
         let sym = liq.symbol.trim().to_ascii_uppercase();
@@ -1170,6 +1192,9 @@ impl ShortTermElfEngine {
         now_ms: i64,
         config: &AnomalyRuleConfig,
     ) -> Vec<AnomalyEmission> {
+        if now_ms <= 0 || !mark_price.is_finite() || mark_price <= 0.0 {
+            return Vec::new();
+        }
         let sym = symbol.trim().to_ascii_uppercase();
         let cd_ms = (config.symbol_cooldown_secs.max(5) as i64) * 1_000;
         let mut out = Vec::new();
@@ -1244,6 +1269,7 @@ impl ShortTermElfEngine {
 
         if oi_change_5m_pct.is_finite()
             && oi_change_5m_pct.abs() >= config.oi_surge_5m_pct
+            && current_oi_usdt.is_finite()
             && current_oi_usdt >= 5_000_000.0
         {
             let key = format!("elf:{sym}:oi_surge");
@@ -2477,5 +2503,48 @@ mod tests {
         assert_eq!(item.id, "legacy-elf-1");
         assert_eq!(item.symbol, "ETHUSDT");
         assert!((item.price - 3500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_non_positive_timestamp_ticks_are_dropped_without_tainting_cooldowns() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![PriceAlertRule {
+            id: "r1".into(),
+            symbol: "BTCUSDT".into(),
+            condition: PriceCondition::CrossAbove,
+            target_price: 50_000.0,
+            one_shot: false,
+            enabled: true,
+            note: String::new(),
+            phone_call_enabled: false,
+            created_at_ms: 1_000,
+            triggered_at_ms: None,
+        }];
+
+        // Ticks with event_time_ms <= 0 must be ignored completely and not write a 0 cooldown anchor
+        assert!(engine
+            .ingest_ticker(&mk_tick("BTCUSDT", 50_100.0, 50_200.0, 49_900.0, 1e9, 0), &cfg, &mut rules)
+            .is_empty());
+        assert!(engine
+            .ingest_ticker(&mk_tick("BTCUSDT", 50_100.0, 50_200.0, 49_900.0, 1e9, -100), &cfg, &mut rules)
+            .is_empty());
+
+        // Subsequent valid positive-timestamp tick must still trigger the alert normally
+        let hits = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 50_100.0, 50_200.0, 49_900.0, 1e9, 10_000),
+            &cfg,
+            &mut rules,
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].item.kind, AnomalyKind::PriceTargetHit);
+
+        // Non-finite mark_price or current_oi_usdt must never produce NaN/Inf ElfAnomalyItem
+        assert!(engine
+            .ingest_funding_and_oi("BTCUSDT", f64::INFINITY, 0.25, 8, 5.0, 1e8, 20_000, &cfg)
+            .is_empty());
+        assert!(engine
+            .ingest_funding_and_oi("BTCUSDT", 90_000.0, 0.01, 8, 5.0, f64::INFINITY, 20_000, &cfg)
+            .is_empty());
     }
 }

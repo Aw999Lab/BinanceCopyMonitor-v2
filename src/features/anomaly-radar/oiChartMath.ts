@@ -59,6 +59,9 @@ export function formatOiAxisLabels(
   midV: number,
   minV: number,
 ): [string, string, string] {
+  if (!Number.isFinite(maxV) || !Number.isFinite(midV) || !Number.isFinite(minV)) {
+    return ['--', '--', '--'];
+  }
   const ref = Math.max(Math.abs(maxV), Math.abs(minV), 1);
   let divisor = 1;
   let suffix = '';
@@ -75,6 +78,7 @@ export function formatOiAxisLabels(
 
   let decimals = divisor === 1 ? 0 : 2;
   const fmt = (v: number, d: number) => {
+    if (!Number.isFinite(v)) return '--';
     const scaled = Math.abs(v) / divisor;
     const formatted = scaled.toFixed(d);
     const isZero = Number(formatted) === 0;
@@ -138,25 +142,32 @@ export function buildOiChartModel(rawPoints: OiSeriesPoint[]): OiChartModel | nu
   );
   if (valid.length < 2) return null;
 
-  const vals = valid.map((p) => p.open_interest_usdt);
-  const startUsdt = vals[0];
-  const endUsdt = vals[vals.length - 1];
-  const minUsdt = Math.min(...vals);
-  const maxUsdt = Math.max(...vals);
+  const startUsdt = valid[0].open_interest_usdt;
+  const endUsdt = valid[valid.length - 1].open_interest_usdt;
+  let minUsdt = startUsdt;
+  let maxUsdt = startUsdt;
+  for (let i = 1; i < valid.length; i += 1) {
+    const v = valid[i].open_interest_usdt;
+    if (v < minUsdt) minUsdt = v;
+    if (v > maxUsdt) maxUsdt = v;
+  }
 
   const deltaUsd = endUsdt - startUsdt;
-  const deltaPct = startUsdt > 1e-6 ? (deltaUsd / startUsdt) * 100 : 0;
-  const amplitudePct = minUsdt > 1e-6 ? ((maxUsdt - minUsdt) / minUsdt) * 100 : 0;
+  const deltaPct = startUsdt > 1e-6 && Number.isFinite(deltaUsd) ? (deltaUsd / startUsdt) * 100 : 0;
+  const rangeSpan = maxUsdt - minUsdt;
+  const amplitudePct =
+    minUsdt > 1e-6 && Number.isFinite(rangeSpan) ? (rangeSpan / minUsdt) * 100 : 0;
 
   let axisMinUsdt = minUsdt;
   let axisMaxUsdt = maxUsdt;
   if (maxUsdt === minUsdt) {
     const halfPad = Math.max(maxUsdt * 0.001, 1e-6);
     axisMinUsdt = Math.max(0, minUsdt - halfPad);
-    axisMaxUsdt = maxUsdt + halfPad;
+    axisMaxUsdt = Number.isFinite(maxUsdt + halfPad) ? maxUsdt + halfPad : maxUsdt;
   }
-  const axisMidUsdt = (axisMinUsdt + axisMaxUsdt) / 2;
-  const axisSpan = Math.max(axisMaxUsdt - axisMinUsdt, 1e-9);
+  const rawDiff = axisMaxUsdt - axisMinUsdt;
+  const axisSpan = Number.isFinite(rawDiff) ? Math.max(rawDiff, 1e-9) : Number.MAX_VALUE;
+  const axisMidUsdt = axisMinUsdt / 2 + axisMaxUsdt / 2;
 
   const points: OiChartPoint[] = valid.map((pt, idx) => {
     const cumUsd = pt.open_interest_usdt - startUsdt;

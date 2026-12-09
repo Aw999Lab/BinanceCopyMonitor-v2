@@ -782,8 +782,10 @@ impl Storage {
         let Some(raw) = existing else {
             return Ok(false);
         };
-        let mut parsed: PriceAlertRule =
-            serde_json::from_str(&raw).map_err(|e| StorageError::Json(e.to_string()))?;
+        let Ok(mut parsed) = serde_json::from_str::<PriceAlertRule>(&raw) else {
+            eprintln!("[bcm-storage] skipping malformed price_alert_rules row");
+            return Ok(false);
+        };
         if disable {
             parsed.enabled = false;
         }
@@ -1895,6 +1897,11 @@ mod tests {
             .expect("list_price_alert_rules must skip corrupt row");
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].id, "rule-ok");
+
+        let marked_corrupt = store
+            .mark_price_alert_rule_triggered("rule-bad", true, 3_000)
+            .expect("mark_price_alert_rule_triggered must skip corrupt row instead of failing");
+        assert!(!marked_corrupt);
 
         let elfs = store
             .list_elf_anomalies(10)

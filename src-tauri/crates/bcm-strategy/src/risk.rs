@@ -306,8 +306,13 @@ impl RiskGuard {
         let qty = quantize_to_step(raw_qty, input.spec.step_size, input.spec.quantity_precision);
         let actual_notional = qty * input.entry_price;
         let margin_used = actual_notional / (input.risk.max_leverage as f64);
-        if !qty.is_finite() || !actual_notional.is_finite() || !margin_used.is_finite() {
-            return Err("取整后仓位或保证金超出数值安全上限".into());
+        if !qty.is_finite()
+            || qty <= 0.0
+            || !actual_notional.is_finite()
+            || actual_notional <= 0.0
+            || !margin_used.is_finite()
+        {
+            return Err("取整后仓位或保证金超出数值安全上限或为零".into());
         }
         if qty < input.spec.min_qty || actual_notional < input.spec.min_notional {
             return Err(format!(

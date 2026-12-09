@@ -1,9 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
+  clampPrecision,
   formatByPrecision,
+  formatCompactUsd,
+  formatFixed,
+  formatLocaleNumber,
+  formatPct,
+  formatSignedPct,
   formatSmartPrice,
   formatSymbolPrice,
+  isFiniteNumber,
   smartPriceDecimals,
+  toFiniteNumber,
 } from './priceFormat';
 
 describe('priceFormat', () => {
@@ -37,5 +45,33 @@ describe('priceFormat', () => {
     expect(formatByPrecision(123.4, Number.POSITIVE_INFINITY)).toBe('123.40');
     expect(formatSmartPrice(Number.POSITIVE_INFINITY)).toBe('--');
     expect(formatSmartPrice(123.4, Number.NaN)).toBe('123.40');
+  });
+
+  it('guards formatFixed, formatPct, formatSignedPct, formatLocaleNumber, formatCompactUsd against null/undefined/NaN/Infinity (#266)', () => {
+    expect(isFiniteNumber(0)).toBe(true);
+    expect(isFiniteNumber(Number.NaN)).toBe(false);
+    expect(isFiniteNumber(undefined)).toBe(false);
+    expect(isFiniteNumber(null)).toBe(false);
+    expect(toFiniteNumber(Number.POSITIVE_INFINITY, 42)).toBe(42);
+    expect(clampPrecision(-3, 2, 20)).toBe(0);
+    expect(clampPrecision(150, 2, 20)).toBe(20);
+    expect(clampPrecision(Number.NaN, 3, 20)).toBe(3);
+
+    expect(formatFixed(undefined, 2)).toBe('--');
+    expect(formatFixed(null, 2)).toBe('--');
+    expect(formatFixed(Number.NaN, 2)).toBe('--');
+    expect(formatFixed(Number.NEGATIVE_INFINITY, 2)).toBe('--');
+    expect(formatFixed(1.2345, 99)).toBe((1.2345).toFixed(20));
+
+    expect(formatPct(undefined, 1)).toBe('--');
+    expect(formatPct(12.345, 1)).toBe('12.3%');
+    expect(formatSignedPct(Number.NaN, 2)).toBe('--');
+    expect(formatSignedPct(1.5, 2)).toBe('+1.50%');
+    expect(formatSignedPct(-1.5, 2)).toBe('-1.50%');
+
+    expect(formatLocaleNumber(undefined, { maximumFractionDigits: 2 })).toBe('--');
+    expect(formatLocaleNumber(1234.567, { minimumFractionDigits: 2, maximumFractionDigits: 2 })).toBe('1,234.57');
+    expect(formatCompactUsd(Number.NaN)).toBe('--');
+    expect(formatCompactUsd(1_500_000)).toBe('1.50M');
   });
 });

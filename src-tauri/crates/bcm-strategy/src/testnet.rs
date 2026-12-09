@@ -323,7 +323,7 @@ impl TestnetExecutor {
         let mut out = Vec::new();
         for row in arr {
             let amt = row.get("positionAmt").and_then(parse_num).unwrap_or(0.0);
-            if amt.abs() <= 1e-9 {
+            if !amt.is_finite() || amt.abs() <= 1e-9 {
                 continue;
             }
             let sym = row
@@ -339,6 +339,12 @@ impl TestnetExecutor {
             } else {
                 PositionSideLabel::Short
             };
+            let leverage = row
+                .get("leverage")
+                .and_then(parse_num)
+                .filter(|v| v.is_finite() && *v >= 1.0)
+                .map(|v| v.round().clamp(1.0, 125.0) as u32)
+                .unwrap_or(1);
             out.push(TestnetPosition {
                 symbol: sym,
                 side,
@@ -346,7 +352,7 @@ impl TestnetExecutor {
                 entry_price: row.get("entryPrice").and_then(parse_num).unwrap_or(0.0),
                 mark_price: row.get("markPrice").and_then(parse_num).unwrap_or(0.0),
                 unrealized_pnl_usdt: row.get("unRealizedProfit").and_then(parse_num).unwrap_or(0.0),
-                leverage: row.get("leverage").and_then(parse_num).unwrap_or(1.0) as u32,
+                leverage,
             });
         }
         Ok(out)
@@ -892,10 +898,16 @@ fn effective_precision(step: f64, declared_precision: u32) -> u32 {
 }
 
 fn format_with_precision(val: f64, precision: u32) -> String {
+    if !val.is_finite() {
+        return "0".to_string();
+    }
     format!("{val:.prec$}", prec = precision.min(8) as usize)
 }
 
 fn format_raw_trimmed(val: f64) -> String {
+    if !val.is_finite() {
+        return "0".to_string();
+    }
     let s = format!("{val:.8}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
@@ -939,8 +951,8 @@ fn quantize_stop_price(stop_price: f64, side: PositionSideLabel, spec: &SymbolTr
 
 fn parse_num(v: &Value) -> Option<f64> {
     match v {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
         _ => None,
     }
 }
@@ -1551,5 +1563,54 @@ mod tests {
                 && l.contains("leverage=7")
                 && l.contains("signature=")
         }));
+    }
+
+    #[tokio::test]
+    async fn test_parse_num_and_fetch_open_positions_reject_nan_and_infinity() {
+        assert_eq!(parse_num(&serde_json::json!("NaN")), None);
+        assert_eq!(parse_num(&serde_json::json!("Infinity")), None);
+        assert_eq!(parse_num(&serde_json::json!("-Infinity")), None);
+        assert_eq!(parse_num(&serde_json::json!("0.25")), Some(0.25));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let body = if line.contains("/fapi/v2/positionRisk") {
+                        r#"[{"symbol":"BTCUSDT","positionAmt":"NaN","entryPrice":"50000","markPrice":"50000","unRealizedProfit":"NaN","leverage":"5"},{"symbol":"ETHUSDT","positionAmt":"-Infinity","entryPrice":"2500","markPrice":"2500","unRealizedProfit":"0","leverage":"5"}]"#
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        r#"{"code":200,"msg":"success"}"#
+                    } else {
+                        r#"{"orderId":1}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let positions = exec
+            .fetch_open_positions("tn_key", "tn_sec")
+            .await
+            .expect("fetch_open_positions");
+        assert!(
+            positions.is_empty(),
+            "NaN/Infinity positionAmt must be rejected instead of emitted: {positions:?}"
+        );
     }
 }

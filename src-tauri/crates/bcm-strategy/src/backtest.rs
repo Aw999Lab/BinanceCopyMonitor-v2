@@ -183,6 +183,30 @@ pub fn compute_trade_pnl_and_fee(
     (s.net_pnl_usdt, s.total_fee_usdt)
 }
 
+fn compute_pyramid_fill_totals(
+    prev_entry: f64,
+    prev_qty: f64,
+    add_price: f64,
+    add_qty: f64,
+    step_size: f64,
+    quantity_precision: u32,
+) -> Option<(f64, f64)> {
+    let tot = quantize_to_step(prev_qty + add_qty, step_size, quantity_precision);
+    let total_qty = if tot > 0.0 && tot.is_finite() {
+        tot
+    } else {
+        prev_qty + add_qty
+    };
+    if !total_qty.is_finite() || total_qty <= 0.0 {
+        return None;
+    }
+    let next_entry = (prev_entry * prev_qty + add_price * add_qty) / total_qty;
+    if !next_entry.is_finite() || next_entry <= 0.0 {
+        return None;
+    }
+    Some((total_qty, next_entry))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn settle_backtest_trade(
     trades: &mut Vec<SimulatedTrade>,
@@ -499,32 +523,35 @@ pub fn run_backtest_with_spec(
                             }) {
                                 let open_fee = entry_px * add_qty * TAKER_FEE_RATE;
                                 if cash >= add_margin + open_fee {
-                                    let total_qty = quantize_to_step(
-                                        pos.qty + add_qty,
+                                    if let Some((total_qty, next_entry)) = compute_pyramid_fill_totals(
+                                        pos.entry_price,
+                                        pos.qty,
+                                        entry_px,
+                                        add_qty,
                                         spec.step_size,
                                         spec.quantity_precision,
-                                    );
-                                    pos.entry_price =
-                                        (pos.entry_price * pos.qty + entry_px * add_qty) / total_qty;
-                                    pos.qty = total_qty;
-                                    pos.margin_used += add_margin;
-                                    pos.entry_fee_usdt += open_fee;
-                                    pos.stop_price = match pos.side {
-                                        PositionSideLabel::Long => pos.stop_price.max(new_stop),
-                                        PositionSideLabel::Short => pos.stop_price.min(new_stop),
-                                    };
-                                    // Clear/update fixed take-profit cap on pyramid add-on so compounded trend runs via trailing stop / MA exit
-                                    pos.take_profit = sig.take_profit_price;
-                                    pos.liq_price = RiskGuard::estimate_liq_price(
-                                        &sym,
-                                        pos.side,
-                                        pos.qty,
-                                        pos.entry_price,
-                                        risk.max_leverage,
-                                    )
-                                    .unwrap_or(pos.liq_price);
-                                    pos.pyramid_count += 1;
-                                    cash -= add_margin + open_fee;
+                                    ) {
+                                        pos.entry_price = next_entry;
+                                        pos.qty = total_qty;
+                                        pos.margin_used += add_margin;
+                                        pos.entry_fee_usdt += open_fee;
+                                        pos.stop_price = match pos.side {
+                                            PositionSideLabel::Long => pos.stop_price.max(new_stop),
+                                            PositionSideLabel::Short => pos.stop_price.min(new_stop),
+                                        };
+                                        // Clear/update fixed take-profit cap on pyramid add-on so compounded trend runs via trailing stop / MA exit
+                                        pos.take_profit = sig.take_profit_price;
+                                        pos.liq_price = RiskGuard::estimate_liq_price(
+                                            &sym,
+                                            pos.side,
+                                            pos.qty,
+                                            pos.entry_price,
+                                            risk.max_leverage,
+                                        )
+                                        .unwrap_or(pos.liq_price);
+                                        pos.pyramid_count += 1;
+                                        cash -= add_margin + open_fee;
+                                    }
                                 }
                             }
                         }
@@ -1154,5 +1181,64 @@ mod tests {
         );
         assert!((ratchet_breakeven_stop(PositionSideLabel::Long, 126.0, 123.0) - 126.0).abs() < 1e-9);
         assert!((ratchet_breakeven_stop(PositionSideLabel::Short, 120.0, 123.0) - 120.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_add_pyramid_zero_quantized_total_qty_never_divides_by_zero() {
+        // Direct guard check: even if quantize_to_step floors fractional sum to 0.0, helper never divides by zero
+        assert_eq!(
+            compute_pyramid_fill_totals(100.0, 0.0, 105.0, 0.0, 1.0, 0),
+            None
+        );
+        let (qty_fallback, entry_fallback) =
+            compute_pyramid_fill_totals(100.0, 0.2, 110.0, 0.2, 1.0, 0)
+                .expect("positive unquantized sum should fall back cleanly");
+        assert!((qty_fallback - 0.4).abs() < 1e-9);
+        assert!((entry_fallback - 105.0).abs() < 1e-9);
+
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        bars.push(make_bar(55 * 900_000, 114.5, 121.5, 114.2, 121.0));
+        bars.push(make_bar(56 * 900_000, 121.0, 127.8, 120.8, 127.6));
+        bars.push(make_bar(57 * 900_000, 127.6, 136.2, 127.0, 136.0));
+
+        // Coercing quantity_precision=0 with fractional step_size=0.0001 and zero min thresholds
+        // must cleanly reject 0-qty orders in RiskGuard and never emit NaN/Inf in backtest.
+        let degenerate_spec = SymbolTradeSpec {
+            symbol: "SOLUSDT".into(),
+            base_asset: "SOL".into(),
+            quote_asset: "USDT".into(),
+            price_precision: 2,
+            quantity_precision: 0,
+            tick_size: 0.01,
+            step_size: 0.0001,
+            min_qty: 0.0,
+            min_notional: 0.0,
+        };
+        let report = run_backtest_with_spec(
+            "SOLUSDT",
+            "15m",
+            StrategyPreset::CompoundRollingExp,
+            &bars,
+            &StrategyRiskConfig {
+                initial_capital_usdt: 100.0,
+                risk_per_trade_pct: 1.0,
+                max_leverage: 10,
+                daily_max_drawdown_pct: 25.0,
+                ..Default::default()
+            },
+            Some(&degenerate_spec),
+        );
+        assert!(report.final_equity_usdt.is_finite());
+        assert!(report.total_return_pct.is_finite());
+        for t in &report.trades {
+            assert!(t.entry_price.is_finite(), "trade entry_price must stay finite: {t:?}");
+            assert!(t.exit_price.is_finite(), "trade exit_price must stay finite: {t:?}");
+            assert!(t.pnl_usdt.is_finite(), "trade pnl_usdt must stay finite: {t:?}");
+        }
     }
 }

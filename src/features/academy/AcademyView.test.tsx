@@ -260,4 +260,28 @@ describe('AcademyView track sync, empty search reset, bottom completion, and Les
     await user.click(screen.getByRole('button', { name: '去合约台底部查看个人仓位对照' }));
     expect(onNavigateTarget).toHaveBeenCalledWith('futures_personal_compare');
   });
+
+  it('deduplicates and filters invalid cached completed IDs so progress never exceeds 100% (#266)', () => {
+    window.localStorage.setItem(
+      'bcm_academy_completed_v1',
+      JSON.stringify([
+        'lesson-01',
+        'lesson-01',
+        'stale-removed-1',
+        'stale-removed-2',
+        'stale-removed-3',
+        'stale-removed-4',
+        'stale-removed-5',
+        'stale-removed-6',
+        'stale-removed-7',
+        'stale-removed-8',
+        'stale-removed-9',
+        'stale-removed-10',
+        'stale-removed-11',
+        'stale-removed-12',
+      ]),
+    );
+    render(<AcademyView onNavigateTarget={vi.fn()} />);
+    expect(screen.getByText(/已完成 1 \/ 12 课 \(8%\)/)).toBeInTheDocument();
+  });
 });

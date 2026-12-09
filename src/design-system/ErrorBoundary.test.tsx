@@ -1,0 +1,76 @@
+import { useState } from 'react';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ErrorBoundary } from './ErrorBoundary';
+
+function Bomb({ explode }: { explode: boolean }) {
+  if (explode) {
+    throw new Error('模拟 NaN 渲染崩溃');
+  }
+  return <div>正常内容</div>;
+}
+
+describe('ErrorBoundary (#266)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('catches child render errors and recovers on retry button click', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    function Wrapper() {
+      const [shouldExplode, setShouldExplode] = useState(true);
+      return (
+        <ErrorBoundary
+          scope="page"
+          pageLabel="合约图表工作台"
+          onReset={() => setShouldExplode(false)}
+        >
+          <Bomb explode={shouldExplode} />
+        </ErrorBoundary>
+      );
+    }
+
+    render(<Wrapper />);
+    expect(screen.getByTestId('page-error-boundary')).toBeInTheDocument();
+    expect(screen.getByText('合约图表工作台加载异常')).toBeInTheDocument();
+    expect(screen.getByText(/模拟 NaN 渲染崩溃/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '重试恢复' }));
+    expect(screen.getByText('正常内容')).toBeInTheDocument();
+  });
+
+  it('automatically clears error state when resetKey changes', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { rerender } = render(
+      <ErrorBoundary scope="page" pageLabel="带单监控大厅" resetKey="copy">
+        <Bomb explode={true} />
+      </ErrorBoundary>,
+    );
+    expect(screen.getByText('带单监控大厅加载异常')).toBeInTheDocument();
+
+    rerender(
+      <ErrorBoundary scope="page" pageLabel="合约图表工作台" resetKey="futures">
+        <Bomb explode={false} />
+      </ErrorBoundary>,
+    );
+    expect(screen.getByText('正常内容')).toBeInTheDocument();
+  });
+
+  it('clears known UI localStorage keys in global scope fallback action', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    window.localStorage.setItem('bcm_academy_completed_v1', '["bad"]');
+    const onReset = vi.fn();
+
+    render(
+      <ErrorBoundary scope="global" onReset={onReset}>
+        <Bomb explode={true} />
+      </ErrorBoundary>,
+    );
+
+    expect(screen.getByTestId('global-error-boundary')).toBeInTheDocument();
+    expect(screen.getByText('客户端界面运行异常')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '清理视图缓存并刷新' }));
+    expect(window.localStorage.getItem('bcm_academy_completed_v1')).toBeNull();
+    expect(onReset).toHaveBeenCalledTimes(1);
+  });
+});

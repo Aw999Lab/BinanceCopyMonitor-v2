@@ -372,4 +372,40 @@ describe('liqOverlayLayout', () => {
       expect(ratio, `light pill ${pill.textColor} contrast=${ratio.toFixed(2)}`).toBeGreaterThanOrEqual(4.5);
     }
   });
+
+  it('filters out NaN/non-finite leverage_tier and intensity_pct bands without producing NaN coordinates (#266)', () => {
+    const plotW = 688;
+    const { candlePlotW } = computeChartPlotGeometry(plotW);
+    const priceToY = (p: number) => 42 + ((49000 - p) / 4000) * 300;
+    const bands = [
+      makeBand(Number.NaN, true, 47700, 47850, 68_720_000),
+      { ...makeBand(50, false, 47000, 47150, 50_000_000), intensity_pct: Number.NaN },
+      makeBand(25, false, 46500, 46650, 40_000_000),
+    ];
+
+    const res = layoutLiquidationBandOverlays({
+      bands,
+      candlePlotW,
+      plotW,
+      topPad: 42,
+      plotBot: 342,
+      priceToY,
+      hoverY: null,
+      isLight: false,
+      formatCompactUsd: formatUsd,
+    });
+
+    for (const r of res.bandRects) {
+      expect(Number.isFinite(r.clampedTop)).toBe(true);
+      expect(Number.isFinite(r.clampedBot)).toBe(true);
+      expect(Number.isFinite(r.centerY)).toBe(true);
+      expect(r.fillStyle).not.toContain('NaN');
+    }
+    expect(res.pills.length).toBeGreaterThanOrEqual(1);
+    for (const p of res.pills) {
+      expect(Number.isFinite(p.x)).toBe(true);
+      expect(Number.isFinite(p.y)).toBe(true);
+      expect(p.text).not.toContain('NaN');
+    }
+  });
 });

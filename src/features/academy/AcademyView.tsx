@@ -13,6 +13,19 @@ interface AcademyViewProps {
 }
 
 const STORAGE_KEY = 'bcm_academy_completed_v1';
+const VALID_LESSON_IDS = new Set(ACADEMY_LESSONS.map((lesson) => lesson.id));
+
+function sanitizeCompletedIds(rawList: unknown[]): string[] {
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  for (const item of rawList) {
+    if (typeof item === 'string' && VALID_LESSON_IDS.has(item) && !seen.has(item)) {
+      seen.add(item);
+      valid.push(item);
+    }
+  }
+  return valid;
+}
 
 function filterAcademyLessons(
   track: 'all' | AcademyTrack,
@@ -39,7 +52,7 @@ function loadCompletedIds(): string[] {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    return Array.isArray(parsed) ? sanitizeCompletedIds(parsed) : [];
   } catch {
     return [];
   }
@@ -122,7 +135,7 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
 
   const isCompleted = completedIds.includes(activeLesson.id);
   const completedCount = completedIds.length;
-  const progressPct = Math.round((completedCount / ACADEMY_LESSONS.length) * 100);
+  const progressPct = Math.min(100, Math.round((completedCount / ACADEMY_LESSONS.length) * 100));
   const selectedQuizIdx = quizSelection[activeLesson.id];
   const trackLessonCount = useMemo(
     () =>

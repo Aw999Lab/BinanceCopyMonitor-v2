@@ -22,6 +22,7 @@ import type {
   WatchedSquareCreatorRecord,
   WatchedTraderRecord,
 } from './bridge/types';
+import { ErrorBoundary } from './design-system/ErrorBoundary';
 import {
   BinanceLogoSvg,
   MobileTabIcon,
@@ -42,7 +43,7 @@ import { analyzeNetworkHealth } from './features/settings/networkDiagnostics';
 import type { SquareViewContext } from './features/square/SquareView';
 import type { StrategyViewCache } from './features/strategy/AutoStrategyView';
 import { createTickerStore, type TickerStore, useTicker } from './stores/tickerStore';
-import { formatSymbolPrice } from './utils/priceFormat';
+import { formatFixed, formatSymbolPrice } from './utils/priceFormat';
 import { resetWindowScrollTop } from './utils/scroll';
 import { parseFuturesSymbolInput } from './utils/symbolInput';
 
@@ -133,8 +134,15 @@ const INITIAL_SETTINGS: AppSettings = {
 const TAPE_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT', 'XRPUSDT', 'SUIUSDT'];
 
 function calcChangePct(tick: TickerTick): number {
-  if (!tick.open_price || tick.open_price <= 0) return 0;
-  return ((tick.last_price - tick.open_price) / tick.open_price) * 100;
+  if (
+    !Number.isFinite(tick.last_price) ||
+    !Number.isFinite(tick.open_price) ||
+    tick.open_price <= 0
+  ) {
+    return 0;
+  }
+  const pct = ((tick.last_price - tick.open_price) / tick.open_price) * 100;
+  return Number.isFinite(pct) ? pct : 0;
 }
 
 function speakAlertIfAvailable(ev: AlertEvent) {
@@ -229,7 +237,7 @@ const TickerTapeButton = memo(function TickerTapeButton({
       </span>
       <span style={{ color: up ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
         {up ? '+' : ''}
-        {pct.toFixed(2)}%
+        {formatFixed(pct, 2)}%
       </span>
     </button>
   );
@@ -1196,119 +1204,158 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       </header>
 
       {section === 'futures' && (
-        <TickerTapeBar
-          store={tickerStore}
-          activeSymbol={activeSymbol}
-          onSelectSymbol={handleSelectTapeSymbol}
-        />
+        <ErrorBoundary scope="page" pageLabel="行情走马灯" resetKey={`${section}:${activeSymbol}`}>
+          <TickerTapeBar
+            store={tickerStore}
+            activeSymbol={activeSymbol}
+            onSelectSymbol={handleSelectTapeSymbol}
+          />
+        </ErrorBoundary>
       )}
 
       {section === 'futures' && (
-        <FuturesWorkspaceView
-          bridge={bridge}
-          settings={settings}
-          activeSymbol={activeSymbol}
-          onChangeSymbol={setActiveSymbol}
-          interval={futuresInterval}
-          onChangeInterval={setFuturesInterval}
-          getCachedMarket={getCachedMarket}
-          onCacheMarket={handleCacheMarket}
-          getCachedDerivatives={getCachedDerivatives}
-          onCacheDerivatives={handleCacheDerivatives}
-          initialViewPrefs={futuresViewPrefsRef.current}
-          onChangeViewPrefs={handleChangeViewPrefs}
-          tickerStore={tickerStore}
-          alertHistory={alertHistory}
-          watchedTraders={watchedTraders}
-          traderSnapshots={traderSnapshots}
-          benchmarkTraderId={benchmarkTraderId}
-          onChangeBenchmarkTrader={setBenchmarkTraderId}
-          elfAnomalies={elfAnomalies}
-          btcDerivatives={btcDerivatives}
-          onBtcDerivativesLoaded={setBtcDerivatives}
-          bottomTab={bottomTab}
-          onChangeBottomTab={setBottomTab}
-          scrollToBottomSeq={futuresBottomJumpSeq}
-          onNavigateCopy={handleNavigateCopy}
-          onNavigateData={handleNavigateData}
-          onOpenDrawer={handleOpenFuturesDrawer}
-        />
+        <ErrorBoundary scope="page" pageLabel="合约图表工作台" resetKey={`${section}:${activeSymbol}:${futuresInterval}`}>
+          <FuturesWorkspaceView
+            bridge={bridge}
+            settings={settings}
+            activeSymbol={activeSymbol}
+            onChangeSymbol={setActiveSymbol}
+            interval={futuresInterval}
+            onChangeInterval={setFuturesInterval}
+            getCachedMarket={getCachedMarket}
+            onCacheMarket={handleCacheMarket}
+            getCachedDerivatives={getCachedDerivatives}
+            onCacheDerivatives={handleCacheDerivatives}
+            initialViewPrefs={futuresViewPrefsRef.current}
+            onChangeViewPrefs={handleChangeViewPrefs}
+            tickerStore={tickerStore}
+            alertHistory={alertHistory}
+            watchedTraders={watchedTraders}
+            traderSnapshots={traderSnapshots}
+            benchmarkTraderId={benchmarkTraderId}
+            onChangeBenchmarkTrader={setBenchmarkTraderId}
+            elfAnomalies={elfAnomalies}
+            btcDerivatives={btcDerivatives}
+            onBtcDerivativesLoaded={setBtcDerivatives}
+            bottomTab={bottomTab}
+            onChangeBottomTab={setBottomTab}
+            scrollToBottomSeq={futuresBottomJumpSeq}
+            onNavigateCopy={handleNavigateCopy}
+            onNavigateData={handleNavigateData}
+            onOpenDrawer={handleOpenFuturesDrawer}
+          />
+        </ErrorBoundary>
       )}
 
       {section === 'copy' && (
-        <Suspense fallback={null}>
-          <CopyTradingView
-            bridge={bridge}
-            watched={watchedTraders}
-            cachedSnapshots={traderSnapshots}
-            cachedLobby={cachedCopyLobby}
-            onCacheLobby={setCachedCopyLobby}
-            onRefreshWatched={handleRefreshWatched}
-            onCacheSnapshot={handleCacheSnapshot}
-            onSelectTraderForFutures={handleSelectTraderForFutures}
-            proxyMode={settings.proxy_mode}
-          />
-        </Suspense>
+        <ErrorBoundary
+          scope="page"
+          pageLabel="带单监控大厅"
+          resetKey={section}
+          onBackHome={() => setSection('futures')}
+        >
+          <Suspense fallback={null}>
+            <CopyTradingView
+              bridge={bridge}
+              watched={watchedTraders}
+              cachedSnapshots={traderSnapshots}
+              cachedLobby={cachedCopyLobby}
+              onCacheLobby={setCachedCopyLobby}
+              onRefreshWatched={handleRefreshWatched}
+              onCacheSnapshot={handleCacheSnapshot}
+              onSelectTraderForFutures={handleSelectTraderForFutures}
+              proxyMode={settings.proxy_mode}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {section === 'data' && (
-        <Suspense fallback={null}>
-          <AnomalyRadarView
-            bridge={bridge}
-            activeSymbol={dataSymbol}
-            onChangeSymbol={setDataSymbol}
-            onJumpToFuturesChart={handleJumpToFuturesChart}
-            elfItems={elfAnomalies}
-            liveLiqs={liveLiqs}
-            anomalyWsStatus={anomalyWsStatus}
-            rules={priceRules}
-            ruleConfig={anomalyConfig}
-            voicePhoneEnabled={settings.voice_phone_enabled}
-            onOpenSettingsDrawer={handleOpenSettingsDrawer}
-            onRefreshRules={setPriceRules}
-            onRefreshConfig={setAnomalyConfig}
-            onOverviewLoaded={setBtcDerivatives}
-            initialBtcOverview={btcDerivatives}
-            proxyMode={settings.proxy_mode}
-          />
-        </Suspense>
+        <ErrorBoundary
+          scope="page"
+          pageLabel="衍生品筹码与短线精灵"
+          resetKey={section}
+          onBackHome={() => setSection('futures')}
+        >
+          <Suspense fallback={null}>
+            <AnomalyRadarView
+              bridge={bridge}
+              activeSymbol={dataSymbol}
+              onChangeSymbol={setDataSymbol}
+              onJumpToFuturesChart={handleJumpToFuturesChart}
+              elfItems={elfAnomalies}
+              liveLiqs={liveLiqs}
+              anomalyWsStatus={anomalyWsStatus}
+              rules={priceRules}
+              ruleConfig={anomalyConfig}
+              voicePhoneEnabled={settings.voice_phone_enabled}
+              onOpenSettingsDrawer={handleOpenSettingsDrawer}
+              onRefreshRules={setPriceRules}
+              onRefreshConfig={setAnomalyConfig}
+              onOverviewLoaded={setBtcDerivatives}
+              initialBtcOverview={btcDerivatives}
+              proxyMode={settings.proxy_mode}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {section === 'square' && (
-        <Suspense fallback={null}>
-          <SquareView
-            bridge={bridge}
-            watchedCreators={watchedSquareCreators}
-            bookmarks={squareBookmarks}
-            cachedPosts={cachedSquarePosts}
-            liveNewPosts={liveSquarePosts}
-            initialContext={squareContextRef.current}
-            onContextChange={handleSquareContextChange}
-            onRefreshWatchedCreators={setWatchedSquareCreators}
-            onRefreshBookmarks={setSquareBookmarks}
-            onCachePosts={handleCachePosts}
-            onJumpToFuturesChart={handleJumpToFuturesChart}
-            proxyMode={settings.proxy_mode}
-            resetToFeedSeq={squareResetSeq}
-          />
-        </Suspense>
+        <ErrorBoundary
+          scope="page"
+          pageLabel="币安广场"
+          resetKey={section}
+          onBackHome={() => setSection('futures')}
+        >
+          <Suspense fallback={null}>
+            <SquareView
+              bridge={bridge}
+              watchedCreators={watchedSquareCreators}
+              bookmarks={squareBookmarks}
+              cachedPosts={cachedSquarePosts}
+              liveNewPosts={liveSquarePosts}
+              initialContext={squareContextRef.current}
+              onContextChange={handleSquareContextChange}
+              onRefreshWatchedCreators={setWatchedSquareCreators}
+              onRefreshBookmarks={setSquareBookmarks}
+              onCachePosts={handleCachePosts}
+              onJumpToFuturesChart={handleJumpToFuturesChart}
+              proxyMode={settings.proxy_mode}
+              resetToFeedSeq={squareResetSeq}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {section === 'academy' && (
-        <Suspense fallback={null}>
-          <AcademyView onNavigateTarget={handleNavigateFromAcademy} />
-        </Suspense>
+        <ErrorBoundary
+          scope="page"
+          pageLabel="交易学院"
+          resetKey={section}
+          onBackHome={() => setSection('futures')}
+        >
+          <Suspense fallback={null}>
+            <AcademyView onNavigateTarget={handleNavigateFromAcademy} />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {section === 'strategy' && (
-        <Suspense fallback={null}>
-          <AutoStrategyView
-            bridge={bridge}
-            initialCache={strategyCacheRef.current}
-            onCacheUpdate={handleCacheStrategyUpdate}
-            proxyMode={settings.proxy_mode}
-          />
-        </Suspense>
+        <ErrorBoundary
+          scope="page"
+          pageLabel="AI 策略与回测"
+          resetKey={section}
+          onBackHome={() => setSection('futures')}
+        >
+          <Suspense fallback={null}>
+            <AutoStrategyView
+              bridge={bridge}
+              initialCache={strategyCacheRef.current}
+              onCacheUpdate={handleCacheStrategyUpdate}
+              proxyMode={settings.proxy_mode}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {!isMobile ? (

@@ -59,7 +59,19 @@ import {
   sanitizeFundingIntervalHours,
 } from '../anomaly-radar/fundingMath';
 import { type TickerStore, useTicker } from '../../stores/tickerStore';
-import { formatByPrecision, formatSymbolPrice } from '../../utils/priceFormat';
+import {
+  clampPrecision,
+  formatByPrecision,
+  formatCompactUsd,
+  formatDateTimeZh,
+  formatFixed,
+  formatLocaleNumber,
+  formatPct,
+  formatSignedPct,
+  formatSymbolPrice,
+  formatTimeZh,
+  isFiniteNumber,
+} from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
   parseFuturesSymbolInput,
@@ -149,23 +161,62 @@ interface FuturesWorkspaceProps {
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
 }
 
-function formatCompactUsd(val: number): string {
-  const abs = Math.abs(val);
-  if (abs >= 1_000_000_000) return `${(val / 1_000_000_000).toFixed(2)}B`;
-  if (abs >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
-  if (abs >= 1_000) return `${(val / 1_000).toFixed(1)}K`;
-  return val.toFixed(0);
+function isValidKlineBar(bar: KlineBar | null | undefined): bar is KlineBar {
+  return (
+    bar !== null &&
+    bar !== undefined &&
+    Number.isFinite(bar.open_time_ms) &&
+    Number.isFinite(bar.open) &&
+    Number.isFinite(bar.high) &&
+    Number.isFinite(bar.low) &&
+    Number.isFinite(bar.close) &&
+    bar.open > 0 &&
+    bar.high > 0 &&
+    bar.low > 0 &&
+    bar.close > 0
+  );
+}
+
+function sanitizeKlineBars(bars: KlineBar[]): KlineBar[] {
+  if (!Array.isArray(bars) || bars.length === 0) return [];
+  const out: KlineBar[] = [];
+  for (const bar of bars) {
+    if (!isValidKlineBar(bar)) continue;
+    out.push({
+      ...bar,
+      volume: Number.isFinite(bar.volume) && bar.volume >= 0 ? bar.volume : 0,
+    });
+  }
+  return out;
+}
+
+function sanitizeVisibleCount(val: unknown): number {
+  if (!isFiniteNumber(val) || val <= 0) return 80;
+  return Math.min(200, Math.max(12, Math.round(val)));
 }
 
 function computeSmaSeries(bars: KlineBar[], period: number): (number | null)[] {
   const out: (number | null)[] = [];
   let sum = 0;
+  let validRun = 0;
   for (let i = 0; i < bars.length; i += 1) {
-    sum += bars[i].close;
-    if (i >= period) {
-      sum -= bars[i - period].close;
+    const close = bars[i].close;
+    if (!Number.isFinite(close)) {
+      sum = 0;
+      validRun = 0;
+      out.push(null);
+      continue;
     }
-    out.push(i >= period - 1 ? sum / period : null);
+    sum += close;
+    validRun += 1;
+    if (validRun > period) {
+      const dropVal = bars[i - period].close;
+      if (Number.isFinite(dropVal)) {
+        sum -= dropVal;
+      }
+      validRun = period;
+    }
+    out.push(validRun === period ? sum / period : null);
   }
   return out;
 }
@@ -176,13 +227,17 @@ function aggregateOrderBookLevels(
   isAsk: boolean,
   maxRows: number,
 ): OrderBookLevel[] {
-  if (levels.length === 0) return [];
+  if (!Array.isArray(levels) || levels.length === 0) return [];
   const step = Number.isFinite(tickStep) && tickStep > 0 ? tickStep : 0.1;
   const buckets = new Map<number, number>();
   for (const lvl of levels) {
+    if (!Number.isFinite(lvl.price) || lvl.price <= 0 || !Number.isFinite(lvl.qty) || lvl.qty <= 0) {
+      continue;
+    }
     const bucketPrice = isAsk
       ? Math.ceil(lvl.price / step - 1e-9) * step
       : Math.floor(lvl.price / step + 1e-9) * step;
+    if (!Number.isFinite(bucketPrice) || bucketPrice <= 0) continue;
     const key = Number(bucketPrice.toFixed(8));
     buckets.set(key, (buckets.get(key) ?? 0) + lvl.qty);
   }
@@ -298,8 +353,17 @@ function computeChartScale({
 }) {
   const { axisW, plotW, candlePlotW, topPad, volH, plotH, plotBot } = computeChartFrame(width, height);
 
-  let minP = Math.min(...visibleBars.map((b) => b.low));
-  let maxP = Math.max(...visibleBars.map((b) => b.high));
+  let minP = Number.POSITIVE_INFINITY;
+  let maxP = Number.NEGATIVE_INFINITY;
+  for (const bar of visibleBars) {
+    if (Number.isFinite(bar.low) && bar.low > 0 && bar.low < minP) minP = bar.low;
+    if (Number.isFinite(bar.high) && bar.high > 0 && bar.high > maxP) maxP = bar.high;
+  }
+  if (!Number.isFinite(minP) || !Number.isFinite(maxP) || minP <= 0 || maxP <= 0) {
+    const anchor = Number.isFinite(scaleAnchorPrice) && scaleAnchorPrice > 0 ? scaleAnchorPrice : 1;
+    minP = anchor * 0.99;
+    maxP = anchor * 1.01;
+  }
 
   if (showTraderOverlay) {
     for (const line of traderOverlayLines) {
@@ -488,7 +552,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   );
   const [tickMult, setTickMult] = useState<number>(initialViewPrefs?.tickMult ?? 1);
 
-  const [visibleCount, setVisibleCount] = useState<number>(initialViewPrefs?.visibleCount ?? 80);
+  const [visibleCount, setVisibleCount] = useState<number>(() =>
+    sanitizeVisibleCount(initialViewPrefs?.visibleCount),
+  );
   const [panOffset, setPanOffset] = useState<number>(0);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [hoverY, setHoverY] = useState<number | null>(null);
@@ -645,7 +711,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
     if (cached) {
       setMarketSnapState({ symbol: symNorm, interval: tf, snap: cached.snap });
-      setKlineState({ symbol: symNorm, interval: tf, bars: cached.snap.klines });
+      setKlineState({ symbol: symNorm, interval: tf, bars: sanitizeKlineBars(cached.snap.klines) });
       setDepthState({ symbol: symNorm, depth: cached.snap.depth });
       setTradesState({ symbol: symNorm, trades: cached.snap.recent_trades });
       setSpecState({ symbol: symNorm, spec: cached.snap.spec });
@@ -666,7 +732,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const now = Date.now();
       latestMarketRef.current.fetchedAtMs = now;
       setMarketSnapState({ symbol: symNorm, interval: tf, snap });
-      setKlineState({ symbol: symNorm, interval: tf, bars: snap.klines });
+      setKlineState({ symbol: symNorm, interval: tf, bars: sanitizeKlineBars(snap.klines) });
       setDepthState({ symbol: symNorm, depth: snap.depth });
       setTradesState({ symbol: symNorm, trades: snap.recent_trades });
       setSpecState({ symbol: symNorm, spec: snap.spec });
@@ -851,8 +917,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     const flushPendingTrades = () => {
       tradeFlushTimerRef.current = null;
       if (!mounted || pendingTradesRef.current.length === 0) return;
-      const batch = pendingTradesRef.current;
+      const batch = pendingTradesRef.current.filter(
+        (t) =>
+          Number.isFinite(t.price) &&
+          t.price > 0 &&
+          Number.isFinite(t.qty) &&
+          t.qty > 0 &&
+          Number.isFinite(t.timestamp_ms),
+      );
       pendingTradesRef.current = [];
+      if (batch.length === 0) return;
       lastTradeFlushAtRef.current = Date.now();
       const latest = batch[batch.length - 1];
 
@@ -901,21 +975,30 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
     void bridge
       .onFuturesKlineUpdate((upd) => {
-        if (!mounted || upd.symbol.toUpperCase() !== activeSymbolNorm || upd.interval !== interval) {
+        if (
+          !mounted ||
+          upd.symbol.toUpperCase() !== activeSymbolNorm ||
+          upd.interval !== interval ||
+          !isValidKlineBar(upd.bar)
+        ) {
           return;
         }
+        const safeBar: KlineBar = {
+          ...upd.bar,
+          volume: Number.isFinite(upd.bar.volume) && upd.bar.volume >= 0 ? upd.bar.volume : 0,
+        };
         setKlineState((prev) => {
           if (prev.symbol !== activeSymbolNorm || prev.interval !== interval || prev.bars.length === 0) {
-            return { symbol: activeSymbolNorm, interval, bars: [upd.bar] };
+            return { symbol: activeSymbolNorm, interval, bars: [safeBar] };
           }
           const last = prev.bars[prev.bars.length - 1];
-          if (upd.bar.open_time_ms === last.open_time_ms) {
+          if (safeBar.open_time_ms === last.open_time_ms) {
             const copy = prev.bars.slice();
-            copy[copy.length - 1] = upd.bar;
+            copy[copy.length - 1] = safeBar;
             return { ...prev, bars: copy };
           }
-          if (upd.bar.open_time_ms > last.open_time_ms) {
-            return { ...prev, bars: [...prev.bars, upd.bar].slice(-200) };
+          if (safeBar.open_time_ms > last.open_time_ms) {
+            return { ...prev, bars: [...prev.bars, safeBar].slice(-200) };
           }
           return prev;
         });
@@ -1002,17 +1085,30 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const latestBar = klines.length > 0 ? klines[klines.length - 1] : null;
   const activeTradeTick =
     liveTradeTick && liveTradeTick.symbol.toUpperCase() === activeSymbolNorm ? liveTradeTick : null;
+  const finitePositive = (val: unknown): number | null =>
+    isFiniteNumber(val) && val > 0 ? val : null;
   const refPrice =
-    activeTradeTick && (!activeTick || activeTradeTick.timestamp_ms >= activeTick.event_time_ms)
+    activeTradeTick &&
+    (!activeTick || activeTradeTick.timestamp_ms >= activeTick.event_time_ms) &&
+    finitePositive(activeTradeTick.price) !== null
       ? activeTradeTick.price
-      : (activeTick?.last_price ?? latestBar?.close ?? activeMarkPrice ?? 0);
-  const priceChangePct = activeTick
-    ? activeTick.open_price > 0
+      : (finitePositive(activeTick?.last_price) ??
+        finitePositive(latestBar?.close) ??
+        finitePositive(activeMarkPrice) ??
+        0);
+  const rawChangePct = activeTick
+    ? isFiniteNumber(activeTick.last_price) &&
+      isFiniteNumber(activeTick.open_price) &&
+      activeTick.open_price > 0
       ? ((activeTick.last_price - activeTick.open_price) / activeTick.open_price) * 100
       : 0
-    : klines.length >= 2 && klines[0].open > 0
+    : klines.length >= 2 &&
+        isFiniteNumber(klines[klines.length - 1].close) &&
+        isFiniteNumber(klines[0].open) &&
+        klines[0].open > 0
       ? ((klines[klines.length - 1].close - klines[0].open) / klines[0].open) * 100
       : 0;
+  const priceChangePct = isFiniteNumber(rawChangePct) ? rawChangePct : 0;
 
   const watchedIdSet = useMemo(
     () => new Set(watchedTraders.map((w) => w.portfolio_id)),
@@ -1133,9 +1229,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   const { visibleBars, startIdx } = useMemo(() => {
     if (klines.length === 0) return { visibleBars: [] as KlineBar[], startIdx: 0 };
-    const count = Math.min(klines.length, Math.max(12, visibleCount));
+    const count = Math.min(klines.length, sanitizeVisibleCount(visibleCount));
+    const safeOffset = isFiniteNumber(panOffset) && panOffset >= 0 ? panOffset : 0;
     const maxOffset = Math.max(0, klines.length - count);
-    const clampedOffset = Math.min(maxOffset, Math.max(0, panOffset));
+    const clampedOffset = Math.min(maxOffset, safeOffset);
     const end = klines.length - clampedOffset;
     const start = Math.max(0, end - count);
     return { visibleBars: klines.slice(start, end), startIdx: start };
@@ -1277,9 +1374,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   }, []);
 
   useEffect(() => {
-    const count = Math.min(klines.length, Math.max(12, visibleCount));
+    const count = Math.min(klines.length, sanitizeVisibleCount(visibleCount));
     const maxOffset = Math.max(0, klines.length - count);
-    setPanOffset((prev) => (prev > maxOffset ? maxOffset : prev));
+    setPanOffset((prev) => (!isFiniteNumber(prev) || prev < 0 ? 0 : prev > maxOffset ? maxOffset : prev));
   }, [klines.length, visibleCount]);
 
   useEffect(() => {
@@ -1449,7 +1546,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       }
 
       // Volume bars
-      const maxVol = Math.max(1e-9, ...visibleBars.map((b) => b.volume));
+      let maxVol = 1e-9;
+      for (const b of visibleBars) {
+        if (Number.isFinite(b.volume) && b.volume > maxVol) {
+          maxVol = b.volume;
+        }
+      }
       const slotW = candlePlotW / visibleBars.length;
       const bodyW = Math.max(2, Math.min(14, slotW * 0.68));
       for (let i = 0; i < visibleBars.length; i += 1) {
@@ -1988,11 +2090,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       ),
     [depth, aggTickStep, depthMode],
   );
-  const maxObTotal = Math.max(
-    1e-9,
-    ...askRows.map((r) => r.total),
-    ...bidRows.map((r) => r.total),
-  );
+  const maxObTotal = useMemo(() => {
+    let maxVal = 1e-9;
+    for (const r of askRows) {
+      if (Number.isFinite(r.total) && r.total > maxVal) maxVal = r.total;
+    }
+    for (const r of bidRows) {
+      if (Number.isFinite(r.total) && r.total > maxVal) maxVal = r.total;
+    }
+    return maxVal;
+  }, [askRows, bidRows]);
 
   const handleSymbolSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -2092,7 +2199,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 }}
               >
                 {refPrice > 0
-                  ? `${priceChangePct >= 0 ? '+' : ''}${priceChangePct.toFixed(2)}%`
+                  ? formatSignedPct(priceChangePct, 2)
                   : '等待实时行情'}
               </div>
             </div>
@@ -2101,7 +2208,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               <div className="sym-stat">
                 <span className="sym-stat-k">标记价格</span>
                 <span className="sym-stat-v">
-                  {activeMarkPrice !== null && activeMarkPrice > 0
+                  {isFiniteNumber(activeMarkPrice) && activeMarkPrice > 0
                     ? formatByPrecision(activeMarkPrice, symbolSpec.price_precision)
                     : refPrice > 0
                       ? formatByPrecision(refPrice, symbolSpec.price_precision)
@@ -2120,8 +2227,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     color: getFundingRateVisualMeta(activeFundingRatePct).color,
                   }}
                 >
-                  {activeFundingRatePct !== null
-                    ? `${activeFundingRatePct >= 0 ? '+' : ''}${activeFundingRatePct.toFixed(4)}%`
+                  {isFiniteNumber(activeFundingRatePct)
+                    ? `${activeFundingRatePct >= 0 ? '+' : ''}${formatFixed(activeFundingRatePct, 4)}%`
                     : '--'}
                 </span>
               </div>
@@ -2129,7 +2236,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               <div className="sym-stat">
                 <span className="sym-stat-k">24h最高价</span>
                 <span className="sym-stat-v">
-                  {activeTick && activeTick.high_price > 0
+                  {activeTick && isFiniteNumber(activeTick.high_price) && activeTick.high_price > 0
                     ? formatByPrecision(activeTick.high_price, symbolSpec.price_precision)
                     : '--'}
                 </span>
@@ -2138,7 +2245,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               <div className="sym-stat">
                 <span className="sym-stat-k">24h最低价</span>
                 <span className="sym-stat-v">
-                  {activeTick && activeTick.low_price > 0
+                  {activeTick && isFiniteNumber(activeTick.low_price) && activeTick.low_price > 0
                     ? formatByPrecision(activeTick.low_price, symbolSpec.price_precision)
                     : '--'}
                 </span>
@@ -2394,7 +2501,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 <div className="ohlc-overlay num">
                   <div style={{ color: 'var(--color-TertiaryText)', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <span>
-                      {new Date(inspectedBar.open_time_ms).toLocaleString('zh-CN', {
+                      {formatDateTimeZh(inspectedBar.open_time_ms, {
                         month: '2-digit',
                         day: '2-digit',
                         hour: '2-digit',
@@ -2426,7 +2533,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                         {formatByPrecision(inspectedBar.close, symbolSpec.price_precision)}
                       </b>
                     </span>
-                    <span>量 {inspectedBar.volume.toFixed(1)}</span>
+                    <span>量 {formatFixed(inspectedBar.volume, 1)}</span>
                   </div>
                   <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontWeight: 600 }}>
                     {inspectedMa7 !== null && (
@@ -2704,9 +2811,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     {alertHistory.map((item) => (
                       <tr key={item.event.id}>
                         <td>
-                          {new Date(item.event.timestamp_ms).toLocaleTimeString('zh-CN', {
-                            hour12: false,
-                          })}
+                          {formatTimeZh(item.event.timestamp_ms)}
                         </td>
                         <td>
                           <b>{item.event.symbol ?? 'SYS'}</b>
@@ -2811,7 +2916,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                           }}
                         >
                           {row.pos.side === 'Long' ? '+' : '-'}
-                          {row.pos.qty.toLocaleString('en-US', {
+                          {formatLocaleNumber(row.pos.qty, {
                             minimumFractionDigits: 3,
                             maximumFractionDigits: 4,
                           })}
@@ -2825,17 +2930,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                         <td
                           style={{
                             color:
-                              row.pos.unrealized_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                              isFiniteNumber(row.pos.unrealized_pnl) && row.pos.unrealized_pnl >= 0
+                                ? 'var(--color-Buy)'
+                                : 'var(--color-Sell)',
                             fontWeight: 600,
                           }}
                         >
-                          {row.pos.unrealized_pnl >= 0 ? '+' : ''}
-                          {row.pos.unrealized_pnl.toLocaleString('en-US', {
+                          {isFiniteNumber(row.pos.unrealized_pnl) && row.pos.unrealized_pnl >= 0 ? '+' : ''}
+                          {formatLocaleNumber(row.pos.unrealized_pnl, {
                             minimumFractionDigits: 2,
                             maximumFractionDigits: 2,
                           })}{' '}
-                          USDT ({row.pos.roe_pct >= 0 ? '+' : ''}
-                          {row.pos.roe_pct.toFixed(2)}%)
+                          USDT ({formatSignedPct(row.pos.roe_pct, 2)})
                         </td>
                       </tr>
                     ))}
@@ -2900,7 +3006,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                             个人权益 / 杠杆：
                             <b>
                               ${formatCompactUsd(comparisonReport.personal_margin_balance_usdt)} ·{' '}
-                              {comparisonReport.personal_effective_leverage !== null
+                              {isFiniteNumber(comparisonReport.personal_effective_leverage)
                                 ? `${comparisonReport.personal_effective_leverage.toFixed(2)}x`
                                 : '--'}
                             </b>
@@ -2909,7 +3015,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                             带单权益 / 杠杆：
                             <b>
                               ${formatCompactUsd(comparisonReport.trader_margin_balance_usdt)} ·{' '}
-                              {comparisonReport.trader_effective_leverage !== null
+                              {isFiniteNumber(comparisonReport.trader_effective_leverage)
                                 ? `${comparisonReport.trader_effective_leverage.toFixed(2)}x`
                                 : '--'}
                             </b>
@@ -3015,31 +3121,28 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                                 </span>
                               </td>
                               <td>
-                                {row.trader_qty > 0
-                                  ? `${row.trader_qty.toFixed(3)} (${row.trader_weight_pct.toFixed(1)}%)`
+                                {isFiniteNumber(row.trader_qty) && row.trader_qty > 0
+                                  ? `${row.trader_qty.toFixed(3)} (${formatPct(row.trader_weight_pct, 1)})`
                                   : '--'}
                               </td>
                               <td>
-                                {row.personal_qty > 0
-                                  ? `${row.personal_qty.toFixed(3)} (${row.personal_weight_pct.toFixed(1)}%)`
+                                {isFiniteNumber(row.personal_qty) && row.personal_qty > 0
+                                  ? `${row.personal_qty.toFixed(3)} (${formatPct(row.personal_weight_pct, 1)})`
                                   : '--'}
                               </td>
                               <td
                                 style={{
                                   color:
-                                    Math.abs(row.weight_diff_pct) <= 3
+                                    isFiniteNumber(row.weight_diff_pct) && Math.abs(row.weight_diff_pct) <= 3
                                       ? 'var(--color-Buy)'
                                       : 'var(--color-Sell)',
                                   fontWeight: 600,
                                 }}
                               >
-                                {row.weight_diff_pct >= 0 ? '+' : ''}
-                                {row.weight_diff_pct.toFixed(1)}%
+                                {formatSignedPct(row.weight_diff_pct, 1)}
                               </td>
                               <td>
-                                {row.entry_slippage_pct !== null
-                                  ? `${row.entry_slippage_pct >= 0 ? '+' : ''}${row.entry_slippage_pct.toFixed(2)}%`
-                                  : '--'}
+                                {formatSignedPct(row.entry_slippage_pct, 2)}
                               </td>
                               <td style={{ color: 'var(--color-SecondaryText)', maxWidth: 260 }}>
                                 {row.summary}
@@ -3146,8 +3249,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             >
               {[1, 10, 100].map((m) => (
                 <option key={m} value={m} style={{ background: 'var(--color-BasicBg)' }}>
-                  {(symbolSpec.tick_size * m).toFixed(
-                    Math.max(0, symbolSpec.price_precision - Math.log10(m)),
+                  {formatFixed(
+                    symbolSpec.tick_size * m,
+                    clampPrecision(symbolSpec.price_precision - Math.log10(m), 1, 20),
                   )}
                 </option>
               ))}
@@ -3166,7 +3270,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   <div
                     className="ob-bar"
                     style={{
-                      width: `${Math.min(100, (row.total / maxObTotal) * 100)}%`,
+                      width: `${Math.min(100, Math.max(0, (row.total / maxObTotal) * 100))}%`,
                       background: 'var(--color-DepthSellBg)',
                     }}
                   />
@@ -3174,10 +3278,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     {formatByPrecision(row.price, symbolSpec.price_precision)}
                   </span>
                   <span style={{ textAlign: 'right', zIndex: 1 }}>
-                    {row.qty.toFixed(symbolSpec.quantity_precision)}
+                    {formatFixed(row.qty, clampPrecision(symbolSpec.quantity_precision, 3, 20))}
                   </span>
                   <span style={{ textAlign: 'right', zIndex: 1 }}>
-                    {row.total.toFixed(Math.min(2, symbolSpec.quantity_precision))}
+                    {formatFixed(row.total, clampPrecision(Math.min(2, symbolSpec.quantity_precision), 2, 20))}
                   </span>
                 </div>
               ))}
@@ -3212,7 +3316,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   <div
                     className="ob-bar"
                     style={{
-                      width: `${Math.min(100, (row.total / maxObTotal) * 100)}%`,
+                      width: `${Math.min(100, Math.max(0, (row.total / maxObTotal) * 100))}%`,
                       background: 'var(--color-DepthBuyBg)',
                     }}
                   />
@@ -3220,10 +3324,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     {formatByPrecision(row.price, symbolSpec.price_precision)}
                   </span>
                   <span style={{ textAlign: 'right', zIndex: 1 }}>
-                    {row.qty.toFixed(symbolSpec.quantity_precision)}
+                    {formatFixed(row.qty, clampPrecision(symbolSpec.quantity_precision, 3, 20))}
                   </span>
                   <span style={{ textAlign: 'right', zIndex: 1 }}>
-                    {row.total.toFixed(Math.min(2, symbolSpec.quantity_precision))}
+                    {formatFixed(row.total, clampPrecision(Math.min(2, symbolSpec.quantity_precision), 2, 20))}
                   </span>
                 </div>
               ))}
@@ -3298,7 +3402,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                           {item.symbol}
                         </b>
                         <span style={{ color: 'var(--color-TertiaryText)' }}>
-                          {new Date(item.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
+                          {formatTimeZh(item.timestamp_ms)}
                         </span>
                       </div>
                       <div
@@ -3360,10 +3464,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     {formatByPrecision(tr.price, symbolSpec.price_precision)}
                   </span>
                   <span style={{ textAlign: 'right' }}>
-                    {tr.qty.toFixed(symbolSpec.quantity_precision)}
+                    {formatFixed(tr.qty, clampPrecision(symbolSpec.quantity_precision, 3, 20))}
                   </span>
                   <span style={{ textAlign: 'right', color: 'var(--color-TertiaryText)' }}>
-                    {new Date(tr.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
+                    {formatTimeZh(tr.timestamp_ms)}
                   </span>
                 </div>
               ))}
@@ -3506,8 +3610,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           <div className="f-sizer-row">
             <span className="f-sizer-label">带单员保证金余额</span>
             <span style={{ marginLeft: 'auto', textAlign: 'right' }}>
-              {activeBenchSnap
-                ? `${activeBenchSnap.margin_balance_usdt.toLocaleString('en-US', { maximumFractionDigits: 2 })} USDT`
+              {activeBenchSnap && isFiniteNumber(activeBenchSnap.margin_balance_usdt)
+                ? `${formatLocaleNumber(activeBenchSnap.margin_balance_usdt, { maximumFractionDigits: 2 })} USDT`
                 : '--'}
             </span>
           </div>
@@ -3520,7 +3624,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               />
             </span>
             {activeBenchSnap ? (
-              benchmarkEffLev > 0 ? (
+              isFiniteNumber(benchmarkEffLev) && benchmarkEffLev > 0 ? (
                 <b style={{ color: 'var(--color-Buy)', flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto' }}>~{benchmarkEffLev.toFixed(2)}x</b>
               ) : (
                 <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>0.00x (按 1.00x 估算)</span>
@@ -3529,7 +3633,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>未选带单员 (按 1.00x 估算)</span>
             )}
           </div>
-          {activeBenchSymPos && symbolEffLev !== null && symbolEffLev > 0 && (
+          {activeBenchSymPos && isFiniteNumber(symbolEffLev) && symbolEffLev > 0 && (
             <div className="f-sizer-row">
               <span className="f-sizer-label">
                 <span>本币等效杠杆</span>
@@ -3542,7 +3646,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 <b style={{ color: 'var(--color-PrimaryYellow)' }}>{symbolEffLev.toFixed(2)}x</b>
                 {capitalNum > 0 && (
                   <span style={{ color: 'var(--color-SecondaryText)', marginLeft: 4 }}>
-                    (实开 {sizingResult.effective_ratio_leverage.toFixed(2)}x)
+                    (实开 {formatFixed(sizingResult.effective_ratio_leverage, 2)}x)
                   </span>
                 )}
               </span>
@@ -3597,14 +3701,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             <span className="f-sizer-label">建议开仓数量</span>
             <b style={{ color: 'var(--color-PrimaryYellow)', fontSize: 13, marginLeft: 'auto', textAlign: 'right' }}>
               {refPrice > 0
-                ? `${sizingResult.suggested_qty.toFixed(symbolSpec.quantity_precision)} ${symbolSpec.base_asset}`
+                ? `${formatFixed(sizingResult.suggested_qty, clampPrecision(symbolSpec.quantity_precision, 3, 20))} ${symbolSpec.base_asset}`
                 : '--'}
             </b>
           </div>
           <div className="f-sizer-row">
             <span className="f-sizer-label">折合名义价值</span>
             <span style={{ marginLeft: 'auto', textAlign: 'right' }}>
-              {sizingResult.suggested_notional_usdt.toLocaleString('en-US', {
+              {formatLocaleNumber(sizingResult.suggested_notional_usdt, {
                 maximumFractionDigits: 2,
               })}{' '}
               USDT
@@ -3613,18 +3717,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           <div className="f-sizer-row">
             <span className="f-sizer-label">止损风险额</span>
             <b style={{ color: 'var(--color-Sell)', marginLeft: 'auto', textAlign: 'right' }}>
-              -{sizingResult.stop_loss_risk_usdt.toLocaleString('en-US', { maximumFractionDigits: 2 })} USDT (占本金{' '}
-              {sizingResult.stop_loss_capital_pct.toFixed(2)}%)
+              -{formatLocaleNumber(sizingResult.stop_loss_risk_usdt, { maximumFractionDigits: 2 })} USDT (占本金{' '}
+              {formatFixed(sizingResult.stop_loss_capital_pct, 2)}%)
             </b>
           </div>
-          {entryDiffPct !== null && activeBenchSymPos && (
+          {isFiniteNumber(entryDiffPct) && activeBenchSymPos && (
             <div className="f-sizer-row">
               <span className="f-sizer-label">
                 距带单均价 ({formatByPrecision(activeBenchSymPos.entry_price, symbolSpec.price_precision)})
               </span>
               <span style={{ color: entryDiffPct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)', marginLeft: 'auto', textAlign: 'right' }}>
-                {entryDiffPct >= 0 ? '+' : ''}
-                {entryDiffPct.toFixed(2)}%
+                {formatSignedPct(entryDiffPct, 2)}
               </span>
             </div>
           )}

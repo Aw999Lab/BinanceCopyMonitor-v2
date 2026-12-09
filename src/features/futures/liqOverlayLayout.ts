@@ -89,6 +89,15 @@ export function layoutLiquidationBandOverlays({
 }: LiquidationOverlayLayoutInput): LiquidationOverlayLayoutResult {
   const bandRects: BandRectLayout[] = [];
   for (const band of bands) {
+    if (
+      !Number.isFinite(band.band_high) ||
+      !Number.isFinite(band.band_low) ||
+      !Number.isFinite(band.intensity_usdt) ||
+      !Number.isFinite(band.leverage_tier) ||
+      band.leverage_tier <= 0
+    ) {
+      continue;
+    }
     const yTop = priceToY(band.band_high);
     const yBot = priceToY(band.band_low);
     if (!Number.isFinite(yTop) || !Number.isFinite(yBot)) continue;
@@ -102,7 +111,10 @@ export function layoutLiquidationBandOverlays({
       : (clampedTop + clampedBot) / 2;
     const centerY = Math.min(plotBot - 2, Math.max(topPad + 2, rawCenterY));
     const isHovered = hoverY !== null && hoverY >= clampedTop - 4 && hoverY <= clampedBot + 4;
-    const alpha = (isHovered ? 0.14 : 0.06) + (band.intensity_pct / 100) * (isHovered ? 0.2 : 0.14);
+    const safeIntensityPct = Number.isFinite(band.intensity_pct)
+      ? Math.min(100, Math.max(0, band.intensity_pct))
+      : 0;
+    const alpha = (isHovered ? 0.14 : 0.06) + (safeIntensityPct / 100) * (isHovered ? 0.2 : 0.14);
     const fillStyle = band.is_short_liquidation
       ? `rgba(46, 189, 133, ${alpha.toFixed(2)})`
       : `rgba(246, 70, 93, ${alpha.toFixed(2)})`;
@@ -229,7 +241,11 @@ export function layoutLiquidationBandOverlays({
     for (let i = 0; i < kept.length; i += 1) {
       const item = kept[i];
       const isUpper = isUpperFlags[i];
-      weights.push(item.rect.isHovered ? 10000 : Math.max(1, item.rect.band.leverage_tier));
+      const safeTier =
+        Number.isFinite(item.rect.band.leverage_tier) && item.rect.band.leverage_tier > 0
+          ? item.rect.band.leverage_tier
+          : 1;
+      weights.push(item.rect.isHovered ? 10000 : Math.max(1, safeTier));
       if (isUpper) {
         los.push(minY);
         his.push(upperFits ? upperMaxY : maxY);
@@ -242,7 +258,11 @@ export function layoutLiquidationBandOverlays({
     }
   } else {
     for (const item of kept) {
-      weights.push(item.rect.isHovered ? 10000 : Math.max(1, item.rect.band.leverage_tier));
+      const safeTier =
+        Number.isFinite(item.rect.band.leverage_tier) && item.rect.band.leverage_tier > 0
+          ? item.rect.band.leverage_tier
+          : 1;
+      weights.push(item.rect.isHovered ? 10000 : Math.max(1, safeTier));
       los.push(minY);
       his.push(maxY);
       targets.push(item.idealY);
@@ -319,18 +339,18 @@ function solveMonotonicYs(
   const blocks: PavaBlock[] = [];
   for (let i = 0; i < n; i += 1) {
     const offset = i * step;
-    const zTarget = targets[i] - offset;
-    const blockLo = los[i] - offset;
-    const blockHi = Math.max(blockLo, his[i] - offset);
-    const w = weights[i];
+    const blockLo = Number.isFinite(los[i]) ? los[i] - offset : -offset;
+    const blockHi = Number.isFinite(his[i]) ? Math.max(blockLo, his[i] - offset) : blockLo;
+    const rawTarget = Number.isFinite(targets[i]) ? targets[i] - offset : blockLo;
+    const w = Number.isFinite(weights[i]) && weights[i] > 0 ? weights[i] : 1;
     const block: PavaBlock = {
       start: i,
       end: i,
       sumW: w,
-      sumWT: w * zTarget,
+      sumWT: w * rawTarget,
       blockLo,
       blockHi,
-      value: Math.min(blockHi, Math.max(blockLo, zTarget)),
+      value: Math.min(blockHi, Math.max(blockLo, rawTarget)),
     };
     blocks.push(block);
 
@@ -343,7 +363,8 @@ function solveMonotonicYs(
       prev.sumWT += cur.sumWT;
       prev.blockLo = Math.max(prev.blockLo, cur.blockLo);
       prev.blockHi = Math.max(prev.blockLo, Math.min(prev.blockHi, cur.blockHi));
-      prev.value = Math.min(prev.blockHi, Math.max(prev.blockLo, prev.sumWT / prev.sumW));
+      const weightedAvg = prev.sumW > 0 ? prev.sumWT / prev.sumW : prev.blockLo;
+      prev.value = Math.min(prev.blockHi, Math.max(prev.blockLo, weightedAvg));
       blocks.pop();
     }
   }

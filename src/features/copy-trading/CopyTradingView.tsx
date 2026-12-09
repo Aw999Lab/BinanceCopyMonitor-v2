@@ -1,5 +1,12 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
+import {
+  formatFixed,
+  formatLocaleNumber,
+  formatPct,
+  formatSignedPct,
+  isFiniteNumber,
+} from '../../utils/priceFormat';
 import { getWindowScrollTop, resetWindowScrollTop, setWindowScrollTop } from '../../utils/scroll';
 import type {
   BcmBridge,
@@ -37,22 +44,26 @@ const PRESET_TRADERS = [
 ];
 
 function MiniDualSparkline({ points }: { points: SparklinePoint[] }) {
-  if (points.length < 2) {
+  const finitePoints = points.filter((p) => Number.isFinite(p.value));
+  if (finitePoints.length < 2) {
     return <div style={{ width: 92, height: 48 }} />;
   }
-  const vals = points.map((p) => p.value);
-  const minV = Math.min(0, ...vals);
-  const maxV = Math.max(0, ...vals);
+  let minV = 0;
+  let maxV = 0;
+  for (const pt of finitePoints) {
+    if (pt.value < minV) minV = pt.value;
+    if (pt.value > maxV) maxV = pt.value;
+  }
   const span = Math.max(1e-4, maxV - minV);
-  const toX = (i: number) => 2 + (i / (points.length - 1)) * 88;
+  const toX = (i: number) => 2 + (i / (finitePoints.length - 1)) * 88;
   const toY = (v: number) => 44 - ((v - minV) / span) * 40;
   const zeroY = toY(0);
 
   return (
     <svg width="92" height="48" viewBox="0 0 92 48">
       <line x1="0" y1={zeroY} x2="92" y2={zeroY} stroke="#434C5A" strokeDasharray="2,2" strokeWidth="1" />
-      {points.slice(0, -1).map((pt, idx) => {
-        const nxt = points[idx + 1];
+      {finitePoints.slice(0, -1).map((pt, idx) => {
+        const nxt = finitePoints[idx + 1];
         const up = (pt.value + nxt.value) / 2 >= 0;
         return (
           <line
@@ -412,14 +423,12 @@ export const CopyTradingView = memo(function CopyTradingView({
   const renderTraderCard = (card: LobbyTraderCard, cardTimeRange: string) => {
     const isWatched = watched.some((w) => w.portfolio_id === card.portfolio_id);
     const localizedTags = formatTraderTagEntries(card.tags);
-    const roiText = Number.isFinite(card.roi)
-      ? `${card.roi >= 0 ? '+' : ''}${card.roi.toFixed(2)}%`
+    const roiText = formatSignedPct(card.roi, 2);
+    const pnlText = isFiniteNumber(card.pnl)
+      ? `${card.pnl >= 0 ? '+' : ''}${formatLocaleNumber(card.pnl, { maximumFractionDigits: 0 })} U`
       : '--';
-    const pnlText = Number.isFinite(card.pnl)
-      ? `${card.pnl >= 0 ? '+' : ''}${card.pnl.toLocaleString('en-US', { maximumFractionDigits: 0 })} U`
-      : '--';
-    const aumText = Number.isFinite(card.aum) ? `${(card.aum / 10000).toFixed(1)}万U` : '--';
-    const mddText = Number.isFinite(card.mdd) ? `${card.mdd.toFixed(1)}%` : '--';
+    const aumText = isFiniteNumber(card.aum) ? `${formatFixed(card.aum / 10000, 1)}万U` : '--';
+    const mddText = formatPct(card.mdd, 1);
     return (
       <div
         key={card.portfolio_id}
@@ -487,7 +496,11 @@ export const CopyTradingView = memo(function CopyTradingView({
                 style={{
                   fontSize: 20,
                   fontWeight: 700,
-                  color: card.roi >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                  color: isFiniteNumber(card.roi)
+                    ? card.roi >= 0
+                      ? 'var(--color-Buy)'
+                      : 'var(--color-Sell)'
+                    : 'var(--color-SecondaryText)',
                   lineHeight: '24px',
                 }}
               >
@@ -520,7 +533,7 @@ export const CopyTradingView = memo(function CopyTradingView({
             </div>
             <div style={{ textAlign: 'right' }}>
               <div style={{ color: 'var(--color-TertiaryText)' }}>夏普</div>
-              <b>{card.sharp_ratio !== null ? card.sharp_ratio.toFixed(2) : '--'}</b>
+              <b>{formatFixed(card.sharp_ratio, 2)}</b>
             </div>
           </div>
 
@@ -843,9 +856,9 @@ export const CopyTradingView = memo(function CopyTradingView({
                       </td>
                       <td>{snap ? `${snap.positions.length} 个仓位` : '待同步'}</td>
                       <td>
-                        {nom !== undefined && nom !== null ? `${nom.toFixed(2)}x` : '--'} /{' '}
+                        {isFiniteNumber(nom) ? `${nom.toFixed(2)}x` : '--'} /{' '}
                         <b style={{ color: 'var(--color-Buy)' }}>
-                          {eff !== undefined && eff !== null ? `${eff.toFixed(2)}x` : '--'}
+                          {isFiniteNumber(eff) ? `${eff.toFixed(2)}x` : '--'}
                         </b>
                       </td>
                       <td>{w.phone_call_enabled ? '已开启' : '关闭'}</td>

@@ -1,6 +1,8 @@
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 
+const isInsideWorktree = /[\\/]\.worktrees[\\/]/.test(import.meta.url);
+
 export default defineConfig({
   plugins: [react()],
   clearScreen: false,
@@ -28,6 +30,6 @@ export default defineConfig({
     setupFiles: './src/setupTests.ts',
     css: true,
     testTimeout: 15000,
-    exclude: ['**/node_modules/**', '**/dist/**', '**/.worktrees/**'],
+    exclude: ['**/node_modules/**', '**/dist/**', ...(isInsideWorktree ? [] : ['**/.worktrees/**'])],
   },
 });

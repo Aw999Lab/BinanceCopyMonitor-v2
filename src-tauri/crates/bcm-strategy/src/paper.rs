@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use ts_rs::TS;
 
 const TAKER_FEE_RATE: f64 = 0.0005;
+const MAX_CLOSED_TRADES: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(default)]
@@ -180,7 +181,20 @@ impl PaperPortfolio {
                 && p.entry_fee_usdt.is_finite()
                 && p.entry_fee_usdt >= 0.0
         });
-        scalars_ok && positions_ok
+        let closed_trades_ok = self.closed_trades.len() <= MAX_CLOSED_TRADES
+            && self.closed_trades.iter().all(|t| {
+                t.entry_price.is_finite()
+                    && t.entry_price >= 0.0
+                    && t.exit_price.is_finite()
+                    && t.exit_price >= 0.0
+                    && t.qty.is_finite()
+                    && t.qty >= 0.0
+                    && t.pnl_usdt.is_finite()
+                    && t.pnl_pct.is_finite()
+                    && t.fee_usdt.is_finite()
+                    && t.fee_usdt >= 0.0
+            });
+        scalars_ok && positions_ok && closed_trades_ok
     }
 
     pub fn has_processed_bar(&self, symbol: &str, bar_open_time_ms: i64) -> bool {
@@ -943,8 +957,8 @@ impl PaperPortfolio {
 
     fn record_closed_trade(&mut self, trade: SimulatedTrade) {
         self.closed_trades.insert(0, trade);
-        if self.closed_trades.len() > 200 {
-            self.closed_trades.truncate(200);
+        if self.closed_trades.len() > MAX_CLOSED_TRADES {
+            self.closed_trades.truncate(MAX_CLOSED_TRADES);
         }
         self.refresh_equity();
     }
@@ -2436,5 +2450,46 @@ mod tests {
             "sync with negative wallet-minus-locked must keep equity = wallet + crossUnPnl, got {}",
             paper.equity_usdt
         );
+    }
+
+    #[test]
+    fn test_is_sane_rejects_corrupted_or_oversized_closed_trades() {
+        let mut bad_nan_trade = PaperPortfolio::new(1_000.0, 0);
+        bad_nan_trade.closed_trades.push(SimulatedTrade {
+            id: "t1".into(),
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            entry_price: 50_000.0,
+            exit_price: 51_000.0,
+            qty: 0.1,
+            leverage: 5,
+            pnl_usdt: f64::NAN,
+            pnl_pct: 2.0,
+            fee_usdt: 1.0,
+            close_reason: "test".into(),
+            opened_at_ms: 1_000,
+            closed_at_ms: 2_000,
+        });
+        assert!(!bad_nan_trade.is_sane(), "closed_trades with NaN pnl_usdt must fail is_sane");
+
+        let mut oversized = PaperPortfolio::new(1_000.0, 0);
+        for i in 0..205 {
+            oversized.closed_trades.push(SimulatedTrade {
+                id: format!("t-{i}"),
+                symbol: "BTCUSDT".into(),
+                side: PositionSideLabel::Long,
+                entry_price: 50_000.0,
+                exit_price: 50_100.0,
+                qty: 0.01,
+                leverage: 5,
+                pnl_usdt: 1.0,
+                pnl_pct: 0.2,
+                fee_usdt: 0.1,
+                close_reason: "test".into(),
+                opened_at_ms: 1_000,
+                closed_at_ms: 2_000,
+            });
+        }
+        assert!(!oversized.is_sane(), "closed_trades > 200 must fail is_sane");
     }
 }

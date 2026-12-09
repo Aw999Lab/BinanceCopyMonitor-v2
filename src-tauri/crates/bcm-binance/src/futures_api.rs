@@ -220,7 +220,11 @@ impl FuturesMarketClient {
                     match ftype {
                         "PRICE_FILTER" => {
                             if let Some(ts_str) = f.get("tickSize").and_then(|v| v.as_str()) {
-                                if let Some(ts) = ts_str.parse::<f64>().ok().filter(|&x| x > 0.0) {
+                                if let Some(ts) = ts_str
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|&x| x.is_finite() && x > 0.0)
+                                {
                                     tick_size = ts;
                                     if let Some(d) = decimals_from_step_str(ts_str) {
                                         price_precision = d;
@@ -230,7 +234,11 @@ impl FuturesMarketClient {
                         }
                         "LOT_SIZE" => {
                             if let Some(ss_str) = f.get("stepSize").and_then(|v| v.as_str()) {
-                                if let Some(ss) = ss_str.parse::<f64>().ok().filter(|&x| x > 0.0) {
+                                if let Some(ss) = ss_str
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|&x| x.is_finite() && x > 0.0)
+                                {
                                     step_size = ss;
                                     quantity_precision = decimals_from_step_str(ss_str).unwrap_or(0);
                                 }
@@ -639,5 +647,13 @@ mod tests {
             btc.last_price,
             eth.last_price
         );
+    }
+
+    #[test]
+    fn test_exchange_info_filter_rejects_non_finite_tick_and_step() {
+        let tick_inf = "Infinity".parse::<f64>().ok().filter(|&x| x.is_finite() && x > 0.0);
+        let step_nan = "NaN".parse::<f64>().ok().filter(|&x| x.is_finite() && x > 0.0);
+        assert_eq!(tick_inf, None);
+        assert_eq!(step_nan, None);
     }
 }

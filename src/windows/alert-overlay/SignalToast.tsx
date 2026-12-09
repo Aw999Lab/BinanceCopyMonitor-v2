@@ -1,5 +1,6 @@
 import type { AlertEvent } from '../../bridge/types';
 import { PhoneWaveIcon } from '../../design-system/icons';
+import { formatTimeZh } from '../../utils/priceFormat';
 
 interface SignalToastProps {
   event: AlertEvent;
@@ -23,9 +24,7 @@ export function SignalToast({
         ? 'var(--color-PrimaryYellow)'
         : 'var(--color-Buy)';
 
-  const timeStr = new Date(event.timestamp_ms).toLocaleTimeString('zh-CN', {
-    hour12: false,
-  });
+  const timeStr = formatTimeZh(event.timestamp_ms);
 
   return (
     <div

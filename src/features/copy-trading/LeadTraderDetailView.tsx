@@ -9,6 +9,13 @@ import type {
 import { Avatar } from '../../design-system/Avatar';
 import { handleTablistKeyDown } from '../../design-system/a11y';
 import {
+  formatFixed,
+  formatLocaleNumber,
+  formatPct,
+  formatSignedPct,
+  isFiniteNumber,
+} from '../../utils/priceFormat';
+import {
   formatOrderDirection,
   formatPositionSide,
   formatPositionStatus,
@@ -29,8 +36,8 @@ interface LeadDetailProps {
 
 const DONUT_COLORS = ['#1E80FF', 'var(--color-PrimaryYellow)', 'var(--color-Buy)', 'var(--color-Sell)', '#8C62FF', 'var(--color-EmphasizeText)'];
 
-function formatUsd(n: number): string {
-  return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function formatUsd(n: unknown): string {
+  return formatLocaleNumber(n, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 function actionLabelAndColor(action: TimelineActionKind, side: 'Long' | 'Short'): { text: string; color: string } {
@@ -50,7 +57,8 @@ function actionLabelAndColor(action: TimelineActionKind, side: 'Long' | 'Short')
 }
 
 function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
-  if (points.length < 2) {
+  const finitePoints = points.filter((p) => Number.isFinite(p.value));
+  if (finitePoints.length < 2) {
     return (
       <div
         style={{
@@ -66,16 +74,19 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
     );
   }
 
-  const values = points.map((p) => p.value);
-  const minVal = Math.min(0, ...values);
-  const maxVal = Math.max(0, ...values);
+  let minVal = 0;
+  let maxVal = 0;
+  for (const pt of finitePoints) {
+    if (pt.value < minVal) minVal = pt.value;
+    if (pt.value > maxVal) maxVal = pt.value;
+  }
   const span = Math.max(1e-4, maxVal - minVal);
   const x0 = 46;
   const x1 = 700;
   const yTop = 24;
   const yBot = 192;
 
-  const toX = (i: number) => x0 + (i / (points.length - 1)) * (x1 - x0);
+  const toX = (i: number) => x0 + (i / (finitePoints.length - 1)) * (x1 - x0);
   const toY = (v: number) => yBot - ((v - minVal) / span) * (yBot - yTop);
   const zeroY = toY(0);
 
@@ -101,8 +112,8 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
       <text x="4" y={yBot + 4} fill="#707A8A" fontSize="11">
         {minVal.toFixed(1)}%
       </text>
-      {points.slice(0, -1).map((pt, idx) => {
-        const next = points[idx + 1];
+      {finitePoints.slice(0, -1).map((pt, idx) => {
+        const next = finitePoints[idx + 1];
         const color = (pt.value + next.value) / 2 >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)';
         return (
           <line
@@ -139,7 +150,10 @@ export function LeadTraderDetailView({
   const levPrefix = snapshot.position_show ? '' : '~';
 
   const totalCoinWeight =
-    snapshot.coin_preferences.reduce((acc, c) => acc + c.ratio_pct, 0) || 100;
+    snapshot.coin_preferences.reduce(
+      (acc, c) => acc + (isFiniteNumber(c.ratio_pct) && c.ratio_pct > 0 ? c.ratio_pct : 0),
+      0,
+    ) || 100;
   let cumulativeDash = 0;
 
   const localizedTags = formatTraderTagEntries(snapshot.tags);
@@ -332,12 +346,15 @@ export function LeadTraderDetailView({
                 style={{
                   fontSize: 20,
                   fontWeight: 700,
-                  color: snapshot.roi_30d >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                  color: isFiniteNumber(snapshot.roi_30d)
+                    ? snapshot.roi_30d >= 0
+                      ? 'var(--color-Buy)'
+                      : 'var(--color-Sell)'
+                    : 'var(--color-SecondaryText)',
                   marginTop: 4,
                 }}
               >
-                {snapshot.roi_30d >= 0 ? '+' : ''}
-                {snapshot.roi_30d.toFixed(2)}%
+                {formatSignedPct(snapshot.roi_30d, 2)}
               </div>
             </div>
             <div style={{ textAlign: 'right' }}>
@@ -348,11 +365,15 @@ export function LeadTraderDetailView({
                 style={{
                   fontSize: 20,
                   fontWeight: 700,
-                  color: snapshot.pnl_30d >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                  color: isFiniteNumber(snapshot.pnl_30d)
+                    ? snapshot.pnl_30d >= 0
+                      ? 'var(--color-Buy)'
+                      : 'var(--color-Sell)'
+                    : 'var(--color-SecondaryText)',
                   marginTop: 4,
                 }}
               >
-                {snapshot.pnl_30d >= 0 ? '+' : ''}
+                {isFiniteNumber(snapshot.pnl_30d) && snapshot.pnl_30d >= 0 ? '+' : ''}
                 {formatUsd(snapshot.pnl_30d)}
               </div>
             </div>
@@ -360,22 +381,31 @@ export function LeadTraderDetailView({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 13, fontSize: 13 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span className="dashed-lbl">跟单者盈亏</span>
-              <b style={{ color: snapshot.copier_pnl_usdt >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                {snapshot.copier_pnl_usdt >= 0 ? '+' : ''}
-                {formatUsd(snapshot.copier_pnl_usdt)} USDT
+              <b
+                style={{
+                  color: isFiniteNumber(snapshot.copier_pnl_usdt)
+                    ? snapshot.copier_pnl_usdt >= 0
+                      ? 'var(--color-Buy)'
+                      : 'var(--color-Sell)'
+                    : 'var(--color-SecondaryText)',
+                }}
+              >
+                {isFiniteNumber(snapshot.copier_pnl_usdt)
+                  ? `${snapshot.copier_pnl_usdt >= 0 ? '+' : ''}${formatUsd(snapshot.copier_pnl_usdt)} USDT`
+                  : '--'}
               </b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span className="dashed-lbl">夏普比率</span>
-              <b>{snapshot.sharp_ratio !== null ? snapshot.sharp_ratio.toFixed(2) : '--'}</b>
+              <b>{formatFixed(snapshot.sharp_ratio, 2)}</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span className="dashed-lbl">最大回撤</span>
-              <b>{snapshot.mdd_30d.toFixed(2)}%</b>
+              <b>{formatPct(snapshot.mdd_30d, 2)}</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span className="dashed-lbl">胜率</span>
-              <b>{snapshot.win_rate_30d.toFixed(2)}%</b>
+              <b>{formatPct(snapshot.win_rate_30d, 2)}</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span className="dashed-lbl">获胜仓位</span>
@@ -416,7 +446,7 @@ export function LeadTraderDetailView({
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span className="dashed-lbl">名义杠杆 (总仓位÷静态本金)</span>
               <b style={{ color: 'var(--color-PrimaryYellow)' }}>
-                {nomLev !== null
+                {isFiniteNumber(nomLev)
                   ? `${levPrefix}${nomLev.toFixed(2)}x`
                   : snapshot.positions.length > 0
                     ? '纯浮盈 (∞)'
@@ -428,13 +458,13 @@ export function LeadTraderDetailView({
               <b
                 style={{
                   color:
-                    (effLev === null && snapshot.positions.length > 0) ||
-                    (effLev !== null && effLev >= 10)
+                    (!isFiniteNumber(effLev) && snapshot.positions.length > 0) ||
+                    (isFiniteNumber(effLev) && effLev >= 10)
                       ? 'var(--color-Sell)'
                       : 'var(--color-Buy)',
                 }}
               >
-                {effLev !== null
+                {isFiniteNumber(effLev)
                   ? `${levPrefix}${effLev.toFixed(2)}x`
                   : snapshot.positions.length > 0
                     ? '高危 (∞)'
@@ -443,11 +473,11 @@ export function LeadTraderDetailView({
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span className="dashed-lbl">分润比例</span>
-              <b>{snapshot.profit_sharing_rate.toFixed(2)}%</b>
+              <b>{formatPct(snapshot.profit_sharing_rate, 2)}</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <span className="dashed-lbl">最小跟单金额</span>
-              <b>{snapshot.min_copy_usdt.toFixed(0)} USDT</b>
+              <b>{isFiniteNumber(snapshot.min_copy_usdt) ? `${snapshot.min_copy_usdt.toFixed(0)} USDT` : '--'}</b>
             </div>
           </div>
         </div>
@@ -468,7 +498,8 @@ export function LeadTraderDetailView({
             <svg width="156" height="156" viewBox="0 0 42 42">
               <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="var(--color-Input)" strokeWidth="6" />
               {snapshot.coin_preferences.slice(0, 6).map((coin, idx) => {
-                const pct = (coin.ratio_pct / totalCoinWeight) * 100;
+                const safeRatio = isFiniteNumber(coin.ratio_pct) && coin.ratio_pct > 0 ? coin.ratio_pct : 0;
+                const pct = (safeRatio / totalCoinWeight) * 100;
                 const offset = 25 - cumulativeDash;
                 cumulativeDash += pct;
                 return (
@@ -498,7 +529,7 @@ export function LeadTraderDetailView({
                     }}
                   />
                   <b>
-                    {coin.asset} {coin.ratio_pct.toFixed(2)}%
+                    {coin.asset} {formatPct(coin.ratio_pct, 2)}
                   </b>
                 </div>
               ))}
@@ -589,25 +620,30 @@ export function LeadTraderDetailView({
                       {pos.side === 'Long' ? '做多' : '做空'}
                     </td>
                     <td>
-                      {pos.leverage !== null
+                      {isFiniteNumber(pos.leverage)
                         ? `${pos.leverage_inferred ? '~' : ''}${pos.leverage}x`
                         : '--'}
                     </td>
                     <td style={{ color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
                       {pos.side === 'Long' ? '+' : '-'}
-                      {pos.qty.toFixed(3)}
+                      {formatFixed(pos.qty, 3)}
                     </td>
                     <td>{formatUsd(pos.entry_price)}</td>
                     <td>{formatUsd(pos.mark_price)}</td>
                     <td
                       style={{
-                        color: pos.unrealized_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                        color: isFiniteNumber(pos.unrealized_pnl)
+                          ? pos.unrealized_pnl >= 0
+                            ? 'var(--color-Buy)'
+                            : 'var(--color-Sell)'
+                          : 'var(--color-SecondaryText)',
                         fontWeight: 600,
                       }}
                     >
-                      {pos.unrealized_pnl >= 0 ? '+' : ''}
-                      {formatUsd(pos.unrealized_pnl)} USDT ({pos.roe_pct >= 0 ? '+' : ''}
-                      {pos.roe_pct.toFixed(1)}%)
+                      {isFiniteNumber(pos.unrealized_pnl)
+                        ? `${pos.unrealized_pnl >= 0 ? '+' : ''}${formatUsd(pos.unrealized_pnl)} USDT`
+                        : '--'}{' '}
+                      ({formatSignedPct(pos.roe_pct, 1)})
                     </td>
                   </tr>
                 ))}
@@ -627,7 +663,9 @@ export function LeadTraderDetailView({
           <div className="num" style={{ padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: 12 }}>
             {snapshot.timeline.map((node) => {
               const badge = actionLabelAndColor(node.action, node.side);
-              const timeStr = new Date(node.end_time_ms).toLocaleString('zh-CN', { hour12: false });
+              const timeStr = isFiniteNumber(node.end_time_ms) && node.end_time_ms > 0
+                ? new Date(node.end_time_ms).toLocaleString('zh-CN', { hour12: false })
+                : '--';
               return (
                 <div
                   key={node.id}
@@ -650,11 +688,11 @@ export function LeadTraderDetailView({
                     </span>
                     <b style={{ marginLeft: 8, fontSize: 14 }}>{node.symbol} 永续</b>
                     <div style={{ color: 'var(--color-SecondaryText)', marginTop: 5 }}>
-                      {timeStr} · 成交数量 {node.total_qty.toFixed(3)} @ 均价 {formatUsd(node.avg_price)}
+                      {timeStr} · 成交数量 {formatFixed(node.total_qty, 3)} @ 均价 {formatUsd(node.avg_price)}
                     </div>
                   </div>
                   <div style={{ textAlign: 'right' }}>
-                    {Math.abs(node.realized_pnl) > 1e-4 ? (
+                    {isFiniteNumber(node.realized_pnl) && Math.abs(node.realized_pnl) > 1e-4 ? (
                       <b
                         style={{
                           fontSize: 14,
@@ -665,11 +703,13 @@ export function LeadTraderDetailView({
                         {formatUsd(node.realized_pnl)} USDT
                       </b>
                     ) : (
-                      <b>持仓 {node.qty_before.toFixed(3)} → {node.qty_after.toFixed(3)}</b>
+                      <b>持仓 {formatFixed(node.qty_before, 3)} → {formatFixed(node.qty_after, 3)}</b>
                     )}
                     <div style={{ color: 'var(--color-TertiaryText)', marginTop: 3 }}>
-                      动作后仓位 {node.qty_after.toFixed(3)}
-                      {node.avg_cost_after > 0 ? ` · 持仓均价 ${formatUsd(node.avg_cost_after)}` : ''}
+                      动作后仓位 {formatFixed(node.qty_after, 3)}
+                      {isFiniteNumber(node.avg_cost_after) && node.avg_cost_after > 0
+                        ? ` · 持仓均价 ${formatUsd(node.avg_cost_after)}`
+                        : ''}
                     </div>
                   </div>
                 </div>
@@ -700,12 +740,21 @@ export function LeadTraderDetailView({
                   <tr key={ph.symbol + '-' + ph.opened_ms + '-' + idx}>
                     <td><b>{ph.symbol}</b></td>
                     <td>{formatPositionSide(ph.side)}</td>
-                    <td>{ph.leverage !== null ? `${ph.leverage}x` : '--'}</td>
+                    <td>{isFiniteNumber(ph.leverage) ? `${ph.leverage}x` : '--'}</td>
                     <td>{formatUsd(ph.avg_cost)}</td>
                     <td>{formatUsd(ph.avg_close_price)}</td>
-                    <td style={{ color: ph.closing_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                      {ph.closing_pnl >= 0 ? '+' : ''}
-                      {formatUsd(ph.closing_pnl)} USDT
+                    <td
+                      style={{
+                        color: isFiniteNumber(ph.closing_pnl)
+                          ? ph.closing_pnl >= 0
+                            ? 'var(--color-Buy)'
+                            : 'var(--color-Sell)'
+                          : 'var(--color-SecondaryText)',
+                      }}
+                    >
+                      {isFiniteNumber(ph.closing_pnl)
+                        ? `${ph.closing_pnl >= 0 ? '+' : ''}${formatUsd(ph.closing_pnl)} USDT`
+                        : '--'}
                     </td>
                     <td><span className="micro-badge">{formatPositionStatus(ph.status)}</span></td>
                   </tr>
@@ -731,13 +780,25 @@ export function LeadTraderDetailView({
               <tbody>
                 {snapshot.recent_orders.map((ord, idx) => (
                   <tr key={ord.symbol + '-' + ord.order_update_time_ms + '-' + idx}>
-                    <td>{new Date(ord.order_update_time_ms).toLocaleString('zh-CN', { hour12: false })}</td>
+                    <td>
+                      {isFiniteNumber(ord.order_update_time_ms) && ord.order_update_time_ms > 0
+                        ? new Date(ord.order_update_time_ms).toLocaleString('zh-CN', { hour12: false })
+                        : '--'}
+                    </td>
                     <td><b>{ord.symbol}</b></td>
                     <td>{formatOrderDirection(ord.side, ord.position_side)}</td>
-                    <td>{ord.executed_qty.toFixed(4)}</td>
+                    <td>{formatFixed(ord.executed_qty, 4)}</td>
                     <td>{formatUsd(ord.avg_price)}</td>
-                    <td style={{ color: ord.total_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                      {ord.total_pnl !== 0 ? `${ord.total_pnl >= 0 ? '+' : ''}${formatUsd(ord.total_pnl)}` : '--'}
+                    <td
+                      style={{
+                        color: isFiniteNumber(ord.total_pnl) && ord.total_pnl >= 0
+                          ? 'var(--color-Buy)'
+                          : 'var(--color-Sell)',
+                      }}
+                    >
+                      {isFiniteNumber(ord.total_pnl) && ord.total_pnl !== 0
+                        ? `${ord.total_pnl >= 0 ? '+' : ''}${formatUsd(ord.total_pnl)}`
+                        : '--'}
                     </td>
                   </tr>
                 ))}

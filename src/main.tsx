@@ -1,5 +1,6 @@
 import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
+import { ErrorBoundary } from './design-system/ErrorBoundary';
 import './design-system/tokens.css';
 
 const isOverlayWindow =
@@ -15,8 +16,10 @@ const RootEntry = isOverlayWindow
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <Suspense fallback={null}>
-      <RootEntry />
-    </Suspense>
+    <ErrorBoundary scope="global">
+      <Suspense fallback={null}>
+        <RootEntry />
+      </Suspense>
+    </ErrorBoundary>
   </StrictMode>,
 );

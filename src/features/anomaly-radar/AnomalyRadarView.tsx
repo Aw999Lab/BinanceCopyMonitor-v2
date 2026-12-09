@@ -33,7 +33,14 @@ import {
   getFundingRateVisualMeta,
   sanitizeFundingIntervalHours,
 } from './fundingMath';
-import { formatSmartPrice, smartPriceDecimals } from '../../utils/priceFormat';
+import {
+  formatFixed,
+  formatPct,
+  formatSmartPrice,
+  formatTimeZh,
+  isFiniteNumber,
+  smartPriceDecimals,
+} from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
   parseFuturesSymbolInput,
@@ -158,10 +165,11 @@ function FundingLeaderboardCard({
           </thead>
           <tbody>
             {items.map((item) => {
-              const annualized = computeAnnualizedFundingPct(
-                item.funding_rate_pct,
-                item.funding_interval_hours,
-              ).toFixed(1);
+              const hasRate = isFiniteNumber(item.funding_rate_pct);
+              const annualizedVal = hasRate
+                ? computeAnnualizedFundingPct(item.funding_rate_pct, item.funding_interval_hours)
+                : Number.NaN;
+              const annualized = formatFixed(annualizedVal, 1);
               return (
                 <tr
                   key={item.symbol}
@@ -193,12 +201,10 @@ function FundingLeaderboardCard({
                       fontWeight: 600,
                     }}
                   >
-                    {positive ? '+' : ''}
-                    {item.funding_rate_pct.toFixed(4)}%
+                    {hasRate ? `${positive ? '+' : ''}${formatFixed(item.funding_rate_pct, 4)}%` : '--'}
                   </td>
                   <td>
-                    {positive ? '+' : ''}
-                    {annualized}%
+                    {isFiniteNumber(annualizedVal) ? `${positive ? '+' : ''}${annualized}%` : '--'}
                   </td>
                   {onJumpToFuturesChart && (
                     <td>
@@ -462,11 +468,13 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
   const h = 112;
   const plotPad = 6;
   const plotSpan = h - plotPad * 2;
-  const coords = model.points.map((pt) => {
-    const x = (pt.xPct / 100) * w;
-    const y = plotPad + (pt.yPct / 100) * plotSpan;
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  });
+  const coords = model.points
+    .filter((pt) => Number.isFinite(pt.xPct) && Number.isFinite(pt.yPct))
+    .map((pt) => {
+      const x = (pt.xPct / 100) * w;
+      const y = plotPad + (pt.yPct / 100) * plotSpan;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
   const stroke = model.rising ? 'var(--color-Buy)' : 'var(--color-Sell)';
   const fill = model.rising ? 'rgba(46,189,133,0.14)' : 'rgba(246,70,93,0.14)';
   const poly = `0,${h - 2} ${coords.join(' ')} ${w},${h - 2}`;
@@ -1259,25 +1267,31 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               <div style={{ display: 'flex', gap: 8, fontSize: 11 }}>
                 <span
                   style={{
-                    color:
-                      (overview?.oi_change_5m_pct ?? 0) >= 0
+                    color: isFiniteNumber(overview?.oi_change_5m_pct)
+                      ? overview.oi_change_5m_pct >= 0
                         ? 'var(--color-Buy)'
-                        : 'var(--color-Sell)',
+                        : 'var(--color-Sell)'
+                      : 'var(--color-SecondaryText)',
                   }}
                 >
-                  5m {(overview?.oi_change_5m_pct ?? 0) >= 0 ? '+' : ''}
-                  {(overview?.oi_change_5m_pct ?? 0).toFixed(2)}%
+                  5m{' '}
+                  {isFiniteNumber(overview?.oi_change_5m_pct)
+                    ? `${overview.oi_change_5m_pct >= 0 ? '+' : ''}${formatFixed(overview.oi_change_5m_pct, 2)}%`
+                    : '--'}
                 </span>
                 <span
                   style={{
-                    color:
-                      (overview?.oi_change_1h_pct ?? 0) >= 0
+                    color: isFiniteNumber(overview?.oi_change_1h_pct)
+                      ? overview.oi_change_1h_pct >= 0
                         ? 'var(--color-Buy)'
-                        : 'var(--color-Sell)',
+                        : 'var(--color-Sell)'
+                      : 'var(--color-SecondaryText)',
                   }}
                 >
-                  1h {(overview?.oi_change_1h_pct ?? 0) >= 0 ? '+' : ''}
-                  {(overview?.oi_change_1h_pct ?? 0).toFixed(2)}%
+                  1h{' '}
+                  {isFiniteNumber(overview?.oi_change_1h_pct)
+                    ? `${overview.oi_change_1h_pct >= 0 ? '+' : ''}${formatFixed(overview.oi_change_1h_pct, 2)}%`
+                    : '--'}
                 </span>
               </div>
             </div>
@@ -1300,14 +1314,20 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   color: fundingMeta.color,
                 }}
               >
-                {overview
-                  ? `${overview.funding_rate_pct >= 0 ? '+' : ''}${overview.funding_rate_pct.toFixed(4)}%`
+                {overview && isFiniteNumber(overview.funding_rate_pct)
+                  ? `${overview.funding_rate_pct >= 0 ? '+' : ''}${formatFixed(overview.funding_rate_pct, 4)}%`
                   : '--'}
               </b>
               <span style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
                 折合年化{' '}
-                {overview
-                  ? `${computeAnnualizedFundingPct(overview.funding_rate_pct, overview.funding_interval_hours).toFixed(1)}%`
+                {overview && isFiniteNumber(overview.funding_rate_pct)
+                  ? formatPct(
+                      computeAnnualizedFundingPct(
+                        overview.funding_rate_pct,
+                        overview.funding_interval_hours,
+                      ),
+                      1,
+                    )
                   : '--'}
                 {overview && fundingMeta.label ? ` · ${fundingMeta.label}` : ''}
               </span>
@@ -1321,13 +1341,13 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 </span>
                 <span className="bn-badge-tag">持仓量口径</span>
               </div>
-              <b style={{ fontSize: 16 }}>{overview ? overview.top_trader_ls_ratio.toFixed(2) : '--'}</b>
+              <b style={{ fontSize: 16 }}>{formatFixed(overview?.top_trader_ls_ratio, 2)}</b>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
                 <span style={{ color: 'var(--color-Buy)' }}>
-                  多 {overview ? `${overview.top_trader_long_pct.toFixed(2)}%` : '--'}
+                  多 {formatPct(overview?.top_trader_long_pct, 2)}
                 </span>
                 <span style={{ color: 'var(--color-Sell)' }}>
-                  空 {overview ? `${overview.top_trader_short_pct.toFixed(2)}%` : '--'}
+                  空 {formatPct(overview?.top_trader_short_pct, 2)}
                 </span>
               </div>
             </div>
@@ -1337,13 +1357,13 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 <span>主动吃单买卖比</span>
                 <HelpTip label="主动吃单买卖比" text={TAKER_BS_HELP_TEXT} />
               </span>
-              <b style={{ fontSize: 16 }}>{overview ? overview.taker_bs_ratio.toFixed(2) : '--'}</b>
+              <b style={{ fontSize: 16 }}>{formatFixed(overview?.taker_bs_ratio, 2)}</b>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
                 <span style={{ color: 'var(--color-Buy)' }}>
-                  买 {overview ? `${overview.taker_buy_pct.toFixed(1)}%` : '--'}
+                  买 {formatPct(overview?.taker_buy_pct, 1)}
                 </span>
                 <span style={{ color: 'var(--color-Sell)' }}>
-                  卖 {overview ? `${overview.taker_sell_pct.toFixed(1)}%` : '--'}
+                  卖 {formatPct(overview?.taker_sell_pct, 1)}
                 </span>
               </div>
             </div>
@@ -1478,16 +1498,16 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   <div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: 12 }}>
                       <span style={{ color: 'var(--color-Buy)' }}>
-                        顶级大户多头 {overview ? `${overview.top_trader_long_pct.toFixed(2)}%` : '50.00%'}
+                        顶级大户多头 {isFiniteNumber(overview?.top_trader_long_pct) ? formatPct(overview.top_trader_long_pct, 2) : '50.00%'}
                       </span>
                       <span style={{ color: 'var(--color-Sell)' }}>
-                        顶级大户空头 {overview ? `${overview.top_trader_short_pct.toFixed(2)}%` : '50.00%'}
+                        顶级大户空头 {isFiniteNumber(overview?.top_trader_short_pct) ? formatPct(overview.top_trader_short_pct, 2) : '50.00%'}
                       </span>
                     </div>
                     <div style={{ height: 10, borderRadius: 5, background: 'var(--color-Sell)', overflow: 'hidden' }}>
                       <div
                         style={{
-                          width: `${overview?.top_trader_long_pct ?? 50}%`,
+                          width: `${isFiniteNumber(overview?.top_trader_long_pct) ? Math.min(100, Math.max(0, overview.top_trader_long_pct)) : 50}%`,
                           height: '100%',
                           background: 'var(--color-Buy)',
                         }}
@@ -1498,16 +1518,16 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   <div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: 12 }}>
                       <span style={{ color: 'var(--color-Buy)' }}>
-                        主动吃单买量 {overview ? `${overview.taker_buy_pct.toFixed(1)}%` : '50.0%'}
+                        主动吃单买量 {isFiniteNumber(overview?.taker_buy_pct) ? formatPct(overview.taker_buy_pct, 1) : '50.0%'}
                       </span>
                       <span style={{ color: 'var(--color-Sell)' }}>
-                        主动砸盘卖量 {overview ? `${overview.taker_sell_pct.toFixed(1)}%` : '50.0%'}
+                        主动砸盘卖量 {isFiniteNumber(overview?.taker_sell_pct) ? formatPct(overview.taker_sell_pct, 1) : '50.0%'}
                       </span>
                     </div>
                     <div style={{ height: 10, borderRadius: 5, background: 'var(--color-Sell)', overflow: 'hidden' }}>
                       <div
                         style={{
-                          width: `${overview?.taker_buy_pct ?? 50}%`,
+                          width: `${isFiniteNumber(overview?.taker_buy_pct) ? Math.min(100, Math.max(0, overview.taker_buy_pct)) : 50}%`,
                           height: '100%',
                           background: 'var(--color-Buy)',
                         }}
@@ -1582,7 +1602,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                             style={{ cursor: 'pointer' }}
                             onClick={() => selectSymbol(liq.symbol)}
                           >
-                            <td>{new Date(liq.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}</td>
+                            <td>{formatTimeZh(liq.timestamp_ms)}</td>
                             <td>
                               <button
                                 type="button"
@@ -1731,7 +1751,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                           </button>
                         )}
                         <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                          {new Date(item.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
+                          {formatTimeZh(item.timestamp_ms)}
                         </span>
                       </div>
                     </div>

@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import { interactiveRowProps } from '../../design-system/a11y';
+import { formatTimeZh } from '../../utils/priceFormat';
 import type {
   BacktestReport,
   BcmBridge,
@@ -183,11 +184,15 @@ function formatNum(n: number, digits = 2): string {
 }
 
 function buildEquityPolyline(report: BacktestReport): string {
-  const pts = report.equity_curve;
+  const pts = report.equity_curve.filter((p) => Number.isFinite(p.equity_usdt));
   if (pts.length === 0) return '0,40 320,40';
-  const vals = pts.map((p) => p.equity_usdt);
-  const min = Math.min(...vals);
-  const max = Math.max(...vals);
+  let min = pts[0].equity_usdt;
+  let max = pts[0].equity_usdt;
+  for (let i = 1; i < pts.length; i += 1) {
+    const v = pts[i].equity_usdt;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
   const span = Math.max(max - min, 1);
   return pts
     .map((p, idx) => {
@@ -1393,7 +1398,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
             state.logs.map((entry, idx) => (
               <div key={`${entry.timestamp_ms}-${idx}`} className="num" style={{ fontSize: 11, padding: '4px 0', borderBottom: '1px solid var(--color-Line)', overflowWrap: 'anywhere' }}>
                 <span style={{ color: 'var(--color-TertiaryText)', marginRight: 6 }}>
-                  {new Date(entry.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
+                  {formatTimeZh(entry.timestamp_ms)}
                 </span>
                 <span style={{ color: entry.level === 'ERROR' || entry.level === 'WARN' ? 'var(--color-Sell)' : 'var(--color-PrimaryYellow)', marginRight: 6 }}>
                   [{entry.symbol}]

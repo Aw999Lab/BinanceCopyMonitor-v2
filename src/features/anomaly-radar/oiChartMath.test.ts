@@ -88,4 +88,19 @@ describe('oiChartMath', () => {
     expect(pickNearestOiPointIndex(999, 0, 300, 24)).toBe(23);
     expect(pickNearestOiPointIndex(100, 0, 0, 24)).toBeNull();
   });
+
+  it('guards formatOiAxisLabels and buildOiChartModel against non-finite values and large arrays (#266)', () => {
+    expect(formatOiAxisLabels(Number.NaN, 100, 50)).toEqual(['--', '--', '--']);
+    const bigPoints = Array.from({ length: 150000 }, (_, i) => ({
+      timestamp_ms: 1_700_000_000_000 + i * 300_000,
+      open_interest_qty: 1000,
+      open_interest_usdt: 1_000_000_000 + (i % 100) * 100_000,
+      change_pct: 0.1,
+    }));
+    const model = buildOiChartModel(bigPoints);
+    expect(model).not.toBeNull();
+    expect(Number.isFinite(model!.axisMidUsdt)).toBe(true);
+    expect(Number.isFinite(model!.minUsdt)).toBe(true);
+    expect(Number.isFinite(model!.maxUsdt)).toBe(true);
+  });
 });

@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import { handleTablistKeyDown, trapFocusKeyDown } from '../../design-system/a11y';
+import { formatLocaleNumber, isFiniteNumber } from '../../utils/priceFormat';
 import {
   analyzeNetworkHealth,
   type NetworkQuickActionKind,
@@ -93,6 +94,7 @@ interface DrawerProps {
 }
 
 function formatBytesMb(bytes: number): string {
+  if (!isFiniteNumber(bytes) || bytes < 0) return '--';
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
@@ -412,7 +414,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     try {
       const snap = await bridge.getPersonalAccountSnapshot();
       setFeedbackMsg(
-        `只读连接成功：账户保证金余额 $${snap.margin_balance_usdt.toLocaleString('en-US', { maximumFractionDigits: 2 })}，当前活跃仓位 ${snap.positions.length} 个`,
+        `只读连接成功：账户保证金余额 $${formatLocaleNumber(snap.margin_balance_usdt, { maximumFractionDigits: 2 })}，当前活跃仓位 ${snap.positions.length} 个`,
       );
     } catch (err) {
       setFeedbackMsg(
