@@ -25,6 +25,10 @@
 
 <br>
 
+<img src="./docs/screenshots/promo-poster.jpg" width="100%" alt="BCM Terminal 官方宣传海报">
+
+<br><br>
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/hero-futures-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/hero-futures-light.png">
