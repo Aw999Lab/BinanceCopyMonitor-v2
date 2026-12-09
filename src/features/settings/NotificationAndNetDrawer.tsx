@@ -86,6 +86,7 @@ interface DrawerProps {
   installingUpdate?: boolean;
   updateProgress?: AppUpdateProgress | null;
   updateError?: string | null;
+  updateNotice?: string | null;
   onCheckUpdate?: () => Promise<void>;
   onInstallUpdate?: () => Promise<void>;
 }
@@ -110,6 +111,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   installingUpdate = false,
   updateProgress = null,
   updateError = null,
+  updateNotice = null,
   onCheckUpdate,
   onInstallUpdate,
 }: DrawerProps) {
@@ -1528,6 +1530,23 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 </div>
               )}
 
+              {updateNotice && !updateError && (
+                <div
+                  role="status"
+                  style={{
+                    background: 'var(--color-Input)',
+                    border: '1px solid var(--color-Line)',
+                    borderRadius: 8,
+                    padding: '8px 12px',
+                    color: 'var(--color-SecondaryText)',
+                    fontSize: 12,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  {updateNotice}
+                </div>
+              )}
+
               {updateError && (
                 <div
                   style={{
@@ -1561,7 +1580,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     type="button"
                     className="bn-btn-yellow"
                     style={{ flex: 1, minWidth: 160 }}
-                    disabled={installingUpdate}
+                    disabled={checkingUpdate || installingUpdate}
                     onClick={() => void onInstallUpdate?.()}
                   >
                     {installingUpdate ? '正在下载并安装...' : '立即在线更新并重启'}

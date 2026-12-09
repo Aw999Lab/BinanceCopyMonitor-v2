@@ -3891,6 +3891,44 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText(/下方“检查更新”/)).toBeInTheDocument();
   }, 15000);
 
+  it('resets installing state, clears progress, and shows Chinese notice when installAppUpdate returns false (#231)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge({
+      checkAppUpdate: vi.fn().mockResolvedValue({
+        supported: true,
+        update_available: true,
+        current_version: '0.5.4',
+        latest_version: '0.5.5',
+        release_notes: '修复代理更新链路',
+        published_at: '2026-12-08T12:00:00Z',
+        release_url: 'https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.5.5',
+      }),
+      installAppUpdate: vi.fn().mockResolvedValue(false),
+    });
+
+    render(<App bridge={bridge} />);
+
+    const updateBadge = await screen.findByRole('button', { name: '更新 v0.5.5' });
+    await user.click(updateBadge);
+    await user.click(await screen.findByRole('button', { name: '立即在线更新并重启' }));
+
+    await waitFor(() => {
+      expect(bridge.installAppUpdate).toHaveBeenCalledTimes(1);
+    });
+
+    expect(await screen.findByText(/当前暂无可安装的在线更新/)).toBeInTheDocument();
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '正在下载并安装...' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '检查更新' })).not.toBeDisabled();
+    expect(screen.queryByRole('button', { name: '更新 v0.5.5' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '检查更新' }));
+    await waitFor(() => {
+      expect(bridge.checkAppUpdate).toHaveBeenCalledTimes(2);
+    });
+    expect(screen.queryByText(/当前暂无可安装的在线更新/)).not.toBeInTheDocument();
+  }, 15000);
+
   it('keeps NotificationAndNetDrawer header and tab bar pinned with flex-shrink: 0 inside scrollable body (#160)', async () => {
     const user = userEvent.setup();
     const bridge = createMockBridge();
