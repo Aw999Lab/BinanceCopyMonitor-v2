@@ -145,9 +145,9 @@ impl Default for StrategyConfig {
             symbols: vec![
                 "BTCUSDT".into(),
                 "ETHUSDT".into(),
-                "MUUSDT".into(),
-                "SNDKUSDT".into(),
-                "CLUSDT".into(),
+                "SOLUSDT".into(),
+                "BNBUSDT".into(),
+                "DOGEUSDT".into(),
             ],
             interval: "15m".into(),
             risk: StrategyRiskConfig::default(),

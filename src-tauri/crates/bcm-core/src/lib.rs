@@ -212,6 +212,109 @@ pub fn validate_https_or_loopback_parts(
     }
 }
 
+/// Redacts embedded `user:pass@` credentials in a URL while preserving scheme, host, port, and path.
+pub fn redact_url_userinfo(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(scheme_idx) = trimmed.find("://") else {
+        return trimmed.to_string();
+    };
+    let after_scheme = &trimmed[scheme_idx + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some(at_idx) = authority.rfind('@') else {
+        return trimmed.to_string();
+    };
+    let prefix = &trimmed[..scheme_idx + 3];
+    let rest_of_authority = &authority[at_idx + 1..];
+    let suffix = &after_scheme[authority_end..];
+    format!("{prefix}***@{rest_of_authority}{suffix}")
+}
+
+/// Returns true when the URL authority carries the redacted `***@` userinfo placeholder.
+pub fn url_has_redacted_userinfo(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(scheme_idx) = trimmed.find("://") else {
+        return false;
+    };
+    let after_scheme = &trimmed[scheme_idx + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some(at_idx) = authority.rfind('@') else {
+        return false;
+    };
+    let userinfo = &authority[..at_idx];
+    userinfo == "***" || userinfo == "***:***"
+}
+
+/// Validates custom proxy URL scheme, host, and prohibits plaintext credentials over remote `http://`.
+pub fn validate_proxy_url_security(
+    scheme: &str,
+    host: Option<&str>,
+    has_userinfo: bool,
+) -> Result<(), String> {
+    let lower_scheme = scheme.to_ascii_lowercase();
+    if !matches!(
+        lower_scheme.as_str(),
+        "http" | "https" | "socks5" | "socks5h" | "socks"
+    ) {
+        return Err("自定义代理地址必须以 http://、https:// 或 socks5:// 开头".into());
+    }
+    let Some(host_str) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("自定义代理地址缺少有效主机名".into());
+    };
+    if lower_scheme == "http" && has_userinfo && !is_loopback_host(host_str) {
+        return Err(
+            "远程明文 http:// 代理不允许携带用户名或密码凭据，请改用 https:// 代理或移除凭据".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Sanitizes error strings before returning them to the UI so proxy credentials and local file paths never leak.
+pub fn sanitize_error_for_ui(raw: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    for token in raw.split_whitespace() {
+        let trimmed_token = token
+            .trim_start_matches(['"', '\'', '(', '[', '{'])
+            .trim_end_matches(['"', '\'', ')', ']', '}', ',', ';']);
+        let cleaned = if trimmed_token.contains("://") {
+            redact_url_userinfo(trimmed_token)
+        } else {
+            trimmed_token.to_string()
+        };
+        let lower = cleaned.to_ascii_lowercase();
+        let is_win_path = cleaned.len() >= 3
+            && cleaned.as_bytes()[0].is_ascii_alphabetic()
+            && cleaned.as_bytes()[1] == b':'
+            && (cleaned.as_bytes()[2] == b'\\' || cleaned.as_bytes()[2] == b'/');
+        let is_unix_path = lower.starts_with("/users/")
+            || lower.starts_with("/home/")
+            || lower.starts_with("/data/")
+            || lower.starts_with("/tmp/")
+            || lower.starts_with("/var/")
+            || lower.starts_with("/private/");
+        if is_win_path || is_unix_path {
+            tokens.push("[本地路径已脱敏]".to_string());
+        } else {
+            tokens.push(if token.contains("://") {
+                redact_url_userinfo(token)
+            } else {
+                token.to_string()
+            });
+        }
+    }
+    let joined = tokens.join(" ");
+    if joined.trim().is_empty() {
+        "请稍后重试或检查网络配置".to_string()
+    } else {
+        joined
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +378,43 @@ mod tests {
         assert!(validate_https_or_loopback_parts("ftp", Some("127.0.0.1"), false, "url").is_err());
         assert!(validate_https_or_loopback_parts("https", None, false, "url").is_err());
         assert!(validate_https_or_loopback_parts("https", Some("open.feishu.cn"), true, "url").is_err());
+    }
+
+    #[test]
+    fn test_redact_url_userinfo_and_proxy_security_and_error_sanitization() {
+        assert_eq!(
+            redact_url_userinfo("https://alice:s3cr3t@proxy.example.com:8443/path?x=1"),
+            "https://***@proxy.example.com:8443/path?x=1"
+        );
+        assert_eq!(
+            redact_url_userinfo("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            redact_url_userinfo("socks5://user%40name:p@ss@127.0.0.1:1080"),
+            "socks5://***@127.0.0.1:1080"
+        );
+
+        assert!(validate_proxy_url_security("http", Some("proxy.example.com"), true).is_err());
+        assert!(validate_proxy_url_security("http", Some("127.0.0.1"), true).is_ok());
+        assert!(validate_proxy_url_security("http", Some("proxy.example.com"), false).is_ok());
+        assert!(validate_proxy_url_security("https", Some("proxy.example.com"), true).is_ok());
+        assert!(validate_proxy_url_security("socks5", Some("proxy.example.com"), true).is_ok());
+
+        assert!(url_has_redacted_userinfo("https://***@proxy.example.com:8443"));
+        assert!(!url_has_redacted_userinfo("https://alice:pw@proxy.example.com:8443"));
+
+        let win_dir = "Users";
+        let unix_dir = "home";
+        let raw_msg = format!(
+            r#"io error at "C:\{win_dir}\alice\AppData\Local\bcm\file.tmp" via https://bob:pw@proxy.example.com:8443 and ('/{unix_dir}/alice/secret')"#
+        );
+        let sanitized = sanitize_error_for_ui(&raw_msg);
+        assert!(!sanitized.contains("alice"));
+        assert!(!sanitized.contains("bob"));
+        assert!(!sanitized.contains("pw"));
+        assert!(!sanitized.contains(win_dir));
+        assert!(!sanitized.contains(unix_dir));
+        assert!(sanitized.contains("https://***@proxy.example.com:8443"));
     }
 }

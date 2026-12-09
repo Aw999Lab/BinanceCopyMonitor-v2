@@ -811,8 +811,8 @@ struct ProxySpec {
     scheme: ProxyScheme,
     host: String,
     port: u16,
-    username: Option<String>,
-    password: Option<String>,
+    username: Option<zeroize::Zeroizing<String>>,
+    password: Option<zeroize::Zeroizing<String>>,
 }
 
 enum WsUnderlyingStream {
@@ -916,7 +916,12 @@ fn parse_proxy_url_spec(proxy_url: &str) -> Result<ProxySpec, String> {
     if trimmed.is_empty() {
         return Err("proxy url is empty".to_string());
     }
-    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid proxy url: {e}"))?;
+    if bcm_core::url_has_redacted_userinfo(trimmed) {
+        return Err("proxy credentials are redacted".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "invalid proxy url".to_string())?;
+    let has_userinfo = !parsed.username().is_empty() || parsed.password().is_some();
+    bcm_core::validate_proxy_url_security(parsed.scheme(), parsed.host_str(), has_userinfo)?;
     let scheme = match parsed.scheme().to_ascii_lowercase().as_str() {
         "http" => ProxyScheme::Http,
         "https" => ProxyScheme::Https,
@@ -935,8 +940,10 @@ fn parse_proxy_url_spec(proxy_url: &str) -> Result<ProxySpec, String> {
     });
     let (username, password) = if !parsed.username().is_empty() || parsed.password().is_some() {
         (
-            Some(percent_decode_str(parsed.username())),
-            Some(percent_decode_str(parsed.password().unwrap_or(""))),
+            Some(zeroize::Zeroizing::new(percent_decode_str(parsed.username()))),
+            Some(zeroize::Zeroizing::new(
+                percent_decode_str(parsed.password().unwrap_or("")),
+            )),
         )
     } else {
         (None, None)
@@ -1030,17 +1037,19 @@ async fn connect_ws_via_http_or_https_proxy(
     };
 
     let dst_authority = format_host_port(&dst_host, dst_port);
-    let mut connect_req = format!(
+    let mut connect_req = zeroize::Zeroizing::new(format!(
         "CONNECT {dst_authority} HTTP/1.1\r\nHost: {dst_authority}\r\nConnection: keep-alive\r\n"
-    );
+    ));
     if proxy.username.is_some() || proxy.password.is_some() {
-        let creds = format!(
+        let creds = zeroize::Zeroizing::new(format!(
             "{}:{}",
-            proxy.username.as_deref().unwrap_or(""),
-            proxy.password.as_deref().unwrap_or("")
-        );
-        let token = encode_base64(creds.as_bytes());
-        connect_req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+            proxy.username.as_deref().map(String::as_str).unwrap_or(""),
+            proxy.password.as_deref().map(String::as_str).unwrap_or("")
+        ));
+        let token = zeroize::Zeroizing::new(encode_base64(creds.as_bytes()));
+        connect_req.push_str("Proxy-Authorization: Basic ");
+        connect_req.push_str(&token);
+        connect_req.push_str("\r\n");
     }
     connect_req.push_str("\r\n");
 
@@ -1098,12 +1107,23 @@ async fn connect_ws_via_socks5_proxy(
             if !has_creds {
                 return Err("socks5 proxy requested auth without credentials".to_string());
             }
-            let u_bytes = proxy.username.as_deref().unwrap_or("").as_bytes();
-            let p_bytes = proxy.password.as_deref().unwrap_or("").as_bytes();
+            let u_bytes = proxy
+                .username
+                .as_deref()
+                .map(String::as_str)
+                .unwrap_or("")
+                .as_bytes();
+            let p_bytes = proxy
+                .password
+                .as_deref()
+                .map(String::as_str)
+                .unwrap_or("")
+                .as_bytes();
             if u_bytes.len() > 255 || p_bytes.len() > 255 {
                 return Err("socks5 credentials exceed 255 bytes".to_string());
             }
-            let mut auth_req = Vec::with_capacity(3 + u_bytes.len() + p_bytes.len());
+            let mut auth_req =
+                zeroize::Zeroizing::new(Vec::with_capacity(3 + u_bytes.len() + p_bytes.len()));
             auth_req.push(0x01);
             auth_req.push(u_bytes.len() as u8);
             auth_req.extend_from_slice(u_bytes);
@@ -2079,8 +2099,8 @@ mod tests {
                 scheme: ProxyScheme::Http,
                 host: "127.0.0.1".to_string(),
                 port: 7890,
-                username: Some("user".to_string()),
-                password: Some("p=1".to_string()),
+                username: Some(zeroize::Zeroizing::new("user".to_string())),
+                password: Some(zeroize::Zeroizing::new("p=1".to_string())),
             })
         );
         assert!(is_http_connect_200("HTTP/1.1 200 Connection Established\r\n\r\n"));

@@ -6,7 +6,9 @@ pub use dpapi::{
 };
 
 use bcm_anomaly::{AnomalyRuleConfig, ElfAnomalyItem, PriceAlertRule};
-use bcm_core::{AlertEvent, AppSettings, WatchTier};
+use bcm_core::{
+    redact_url_userinfo, url_has_redacted_userinfo, AlertEvent, AppSettings, ProxyMode, WatchTier,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -16,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use ts_rs::TS;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum StorageError {
@@ -31,7 +34,7 @@ pub enum StorageError {
 
 pub trait SecretCipher: Send + Sync {
     fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError>;
-    fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, StorageError>;
+    fn open(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StorageError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -484,28 +487,121 @@ impl Storage {
     }
 
     pub fn load_settings(&self) -> Result<AppSettings, StorageError> {
+        const CUSTOM_PROXY_URL_SECRET_KEY: &str = "custom_proxy_url";
         self.db_read_ops.fetch_add(1, Ordering::Relaxed);
-        let conn = self.lock_conn()?;
-        let row: Option<String> = conn
-            .query_row("SELECT json FROM kv_settings WHERE id = 1", [], |r| r.get(0))
-            .optional()
-            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        match row {
-            Some(raw) => serde_json::from_str(&raw).map_err(|e| StorageError::Json(e.to_string())),
-            None => Ok(AppSettings::default()),
+        let (row, sealed_proxy): (Option<String>, Option<Vec<u8>>) = {
+            let conn = self.lock_conn()?;
+            let row = conn
+                .query_row("SELECT json FROM kv_settings WHERE id = 1", [], |r| r.get(0))
+                .optional()
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            let sealed_proxy = conn
+                .query_row(
+                    "SELECT ciphertext FROM secrets WHERE key = ?1",
+                    params![CUSTOM_PROXY_URL_SECRET_KEY],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            (row, sealed_proxy)
+        };
+        let mut settings = match row {
+            Some(raw) => serde_json::from_str(&raw).map_err(|e| StorageError::Json(e.to_string()))?,
+            None => AppSettings::default(),
+        };
+        if let ProxyMode::CustomProxy { ref mut url } = settings.proxy_mode {
+            if url_has_redacted_userinfo(url) {
+                if let Some(cipher_bytes) = sealed_proxy {
+                    match self.cipher.open(&cipher_bytes) {
+                        Ok(plain) => match std::str::from_utf8(&plain) {
+                            Ok(restored) => {
+                                *url = restored.to_string();
+                            }
+                            Err(_) => {
+                                settings.proxy_mode = ProxyMode::DirectFirstAuto;
+                            }
+                        },
+                        Err(_) => {
+                            settings.proxy_mode = ProxyMode::DirectFirstAuto;
+                        }
+                    }
+                } else {
+                    settings.proxy_mode = ProxyMode::DirectFirstAuto;
+                }
+            }
         }
+        Ok(settings)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError> {
+        const CUSTOM_PROXY_URL_SECRET_KEY: &str = "custom_proxy_url";
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
-        let raw = serde_json::to_string(settings).map_err(|e| StorageError::Json(e.to_string()))?;
+
+        let mut preserve_existing_proxy_secret = false;
+        let (settings_for_kv, sealed_proxy_url) = match &settings.proxy_mode {
+            ProxyMode::CustomProxy { url } => {
+                let trimmed = url.trim();
+                let redacted = redact_url_userinfo(trimmed);
+                if url_has_redacted_userinfo(trimmed) {
+                    preserve_existing_proxy_secret = true;
+                    let mut sanitized = settings.clone();
+                    sanitized.proxy_mode = ProxyMode::CustomProxy {
+                        url: trimmed.to_string(),
+                    };
+                    (std::borrow::Cow::Owned(sanitized), None)
+                } else if redacted != trimmed {
+                    let sealed = self.cipher.seal(trimmed.as_bytes())?;
+                    let mut sanitized = settings.clone();
+                    sanitized.proxy_mode = ProxyMode::CustomProxy { url: redacted };
+                    (std::borrow::Cow::Owned(sanitized), Some(sealed))
+                } else {
+                    (std::borrow::Cow::Borrowed(settings), None)
+                }
+            }
+            _ => (std::borrow::Cow::Borrowed(settings), None),
+        };
+
+        let raw = serde_json::to_string(settings_for_kv.as_ref())
+            .map_err(|e| StorageError::Json(e.to_string()))?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         let conn = self.lock_conn()?;
+        if preserve_existing_proxy_secret {
+            let has_secret: bool = conn
+                .query_row(
+                    "SELECT 1 FROM secrets WHERE key = ?1",
+                    params![CUSTOM_PROXY_URL_SECRET_KEY],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?
+                .unwrap_or(false);
+            if !has_secret {
+                return Err(StorageError::SecretEncryptFailed);
+            }
+        }
         conn.execute(
             "INSERT INTO kv_settings (id, json) VALUES (1, ?1)
              ON CONFLICT(id) DO UPDATE SET json = excluded.json",
             params![raw],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        if let Some(sealed) = sealed_proxy_url {
+            conn.execute(
+                "INSERT INTO secrets (key, ciphertext, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
+                params![CUSTOM_PROXY_URL_SECRET_KEY, sealed, now_ms],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        } else if !preserve_existing_proxy_secret {
+            conn.execute(
+                "DELETE FROM secrets WHERE key = ?1",
+                params![CUSTOM_PROXY_URL_SECRET_KEY],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -593,7 +689,7 @@ impl Storage {
         Ok(())
     }
 
-    pub fn get_secret(&self, key: &str) -> Result<Option<String>, StorageError> {
+    pub fn get_secret(&self, key: &str) -> Result<Option<Zeroizing<String>>, StorageError> {
         let conn = self.lock_conn()?;
         let row: Option<Vec<u8>> = conn
             .query_row(
@@ -609,9 +705,9 @@ impl Storage {
             None => Ok(None),
             Some(cipher_bytes) => {
                 let plain_bytes = self.cipher.open(&cipher_bytes)?;
-                String::from_utf8(plain_bytes)
-                    .map(Some)
-                    .map_err(|_| StorageError::SecretDecryptFailed)
+                let plain_str = std::str::from_utf8(&plain_bytes)
+                    .map_err(|_| StorageError::SecretDecryptFailed)?;
+                Ok(Some(Zeroizing::new(plain_str.to_owned())))
             }
         }
     }
@@ -1318,8 +1414,8 @@ mod tests {
         );
 
         assert_eq!(
-            store.get_secret("feishu_webhook").expect("get secret"),
-            Some(secret_val.to_string())
+            store.get_secret("feishu_webhook").expect("get secret").as_deref().map(String::as_str),
+            Some(secret_val)
         );
 
         store.delete_secret("feishu_webhook").expect("delete secret");
@@ -1555,15 +1651,15 @@ mod tests {
         let cipher2 = Arc::new(LocalKeyAeadCipher::from_or_create_key_file(&key_path).expect("key2"));
         let store2 = Storage::open(&db_path, cipher2.clone()).expect("open store2");
         assert_eq!(
-            store2.get_secret("pushplus_token").expect("unseal secret"),
-            Some("pp-cross-platform-secret-999".to_string())
+            store2.get_secret("pushplus_token").expect("unseal secret").as_deref().map(String::as_str),
+            Some("pp-cross-platform-secret-999")
         );
 
         // Tampering any byte of ciphertext must fail closed with SecretDecryptFailed
         let mut sealed = cipher2.seal(b"sensitive-key").expect("seal");
         let last = sealed.len() - 1;
         sealed[last] ^= 0x55;
-        assert_eq!(cipher2.open(&sealed), Err(StorageError::SecretDecryptFailed));
+        assert_eq!(cipher2.open(&sealed).unwrap_err(), StorageError::SecretDecryptFailed);
     }
 
     #[test]
@@ -1690,8 +1786,8 @@ mod tests {
         assert_eq!(loaded_settings.phone_cooldown_secs, 420);
         assert!(loaded_settings.feishu_enabled);
         assert_eq!(
-            reopened.get_secret("pushplus_token").expect("load secret"),
-            Some("pp_upgrade_survive_8888".to_string())
+            reopened.get_secret("pushplus_token").expect("load secret").as_deref().map(String::as_str),
+            Some("pp_upgrade_survive_8888")
         );
         let traders = reopened.list_watched_traders().expect("list traders");
         assert_eq!(traders.len(), 1);
@@ -1928,7 +2024,7 @@ mod tests {
         let cipher_a = LocalKeyAeadCipher::from_or_create_key_file(&empty_key)
             .expect("0-byte key file must be quarantined and regenerated");
         let sealed_a = cipher_a.seal(b"hello-empty").expect("seal");
-        assert_eq!(cipher_a.open(&sealed_a).expect("open"), b"hello-empty");
+        assert_eq!(&*cipher_a.open(&sealed_a).expect("open"), b"hello-empty");
         assert_eq!(std::fs::read(&empty_key).expect("read").len(), 32);
 
         // Case B: truncated 11-byte key file
@@ -1937,7 +2033,7 @@ mod tests {
         let cipher_b = LocalKeyAeadCipher::from_or_create_key_file(&trunc_key)
             .expect("truncated key file must be quarantined and regenerated");
         let sealed_b = cipher_b.seal(b"hello-trunc").expect("seal");
-        assert_eq!(cipher_b.open(&sealed_b).expect("open"), b"hello-trunc");
+        assert_eq!(&*cipher_b.open(&sealed_b).expect("open"), b"hello-trunc");
         assert_eq!(std::fs::read(&trunc_key).expect("read").len(), 32);
 
         let backups: Vec<_> = std::fs::read_dir(dir.path())
@@ -2108,6 +2204,123 @@ mod tests {
             traders[0].tier,
             WatchTier::StandardSilent,
             "corrupted tier must fail safely to StandardSilent instead of promoting to VipSubSecond"
+        );
+    }
+
+    #[test]
+    fn test_master_key_read_failure_does_not_quarantine_or_overwrite_existing_key() {
+        let dir = tempdir().expect("tempdir");
+        let key_path = dir.path().join(".master.key");
+        let initial_bytes = [0x42u8; 32];
+        std::fs::write(&key_path, initial_bytes).expect("write valid key");
+
+        // Hold an exclusive lock (Windows) or remove read perms (Unix) so std::fs::read fails transiently
+        #[cfg(windows)]
+        let _locked_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&key_path)
+                .expect("open exclusive lock on key")
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+        }
+
+        let res = LocalKeyAeadCipher::from_or_create_key_file(&key_path);
+        assert!(
+            matches!(res, Err(StorageError::Sqlite(_))),
+            "transient read failure must return StorageError::Sqlite rather than regenerating or failing with decrypt error"
+        );
+
+        #[cfg(windows)]
+        drop(_locked_handle);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        // Original 32-byte key file must remain intact with zero .corrupt backups
+        assert_eq!(std::fs::read(&key_path).expect("read original key"), initial_bytes);
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert!(backups.is_empty(), "transient read error must never quarantine key");
+    }
+
+    #[test]
+    fn test_non_hardlink_fallback_uses_lock_and_preserves_existing_key() {
+        let dir = tempdir().expect("tempdir");
+        let key_path = dir.path().join("fallback.master.key");
+
+        let c1 = LocalKeyAeadCipher::from_or_create_key_file_with_options(&key_path, false)
+            .expect("create key via lock fallback");
+        let sealed = c1.seal(b"fallback-secret").expect("seal");
+
+        let c2 = LocalKeyAeadCipher::from_or_create_key_file_with_options(&key_path, false)
+            .expect("reopen existing key via lock fallback");
+        assert_eq!(&*c2.open(&sealed).expect("open"), b"fallback-secret");
+        assert!(!dir.path().join("fallback.master.key.lock").exists());
+
+        // Reject saving an unbacked redacted `***@` placeholder when no secret exists
+        let db_path = dir.path().join("unbacked_proxy.sqlite3");
+        let store = Storage::open(&db_path, platform_cipher_in_memory().expect("cipher"))
+            .expect("open store");
+        let err = store.save_settings(&AppSettings {
+            proxy_mode: ProxyMode::CustomProxy {
+                url: "https://***@proxy.example.com:8443".into(),
+            },
+            ..AppSettings::default()
+        });
+        assert!(
+            matches!(err, Err(StorageError::SecretEncryptFailed)),
+            "unbacked redacted proxy placeholder must be rejected: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_custom_proxy_credentials_are_sealed_out_of_kv_settings() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("proxy_secret.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher.clone()).expect("open");
+
+        let proxy_url = "https://alice:s3cr3t_pass@proxy.example.com:8443";
+        let settings = AppSettings {
+            proxy_mode: ProxyMode::CustomProxy {
+                url: proxy_url.to_string(),
+            },
+            ..AppSettings::default()
+        };
+        store.save_settings(&settings).expect("save settings");
+
+        // Raw kv_settings JSON on disk MUST NOT contain plaintext proxy username or password
+        let raw_conn = Connection::open(&db_path).expect("raw conn");
+        let raw_json: String = raw_conn
+            .query_row("SELECT json FROM kv_settings WHERE id = 1", [], |r| r.get(0))
+            .expect("read raw kv_settings");
+        assert!(
+            !raw_json.contains("alice") && !raw_json.contains("s3cr3t_pass"),
+            "kv_settings must not store plaintext proxy credentials: {raw_json}"
+        );
+        drop(store);
+
+        // Re-opening must restore full proxy URL cleanly via encrypted secrets table
+        let reopened = Storage::open(&db_path, cipher).expect("reopen");
+        let loaded = reopened.load_settings().expect("load settings");
+        assert_eq!(
+            loaded.proxy_mode,
+            ProxyMode::CustomProxy {
+                url: proxy_url.to_string(),
+            }
         );
     }
 }

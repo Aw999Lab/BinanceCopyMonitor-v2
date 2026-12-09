@@ -1,4 +1,5 @@
 use crate::{SecretCipher, StorageError};
+use zeroize::Zeroizing;
 
 pub struct DpapiCipher;
 
@@ -56,7 +57,7 @@ impl SecretCipher for DpapiCipher {
         Ok(out)
     }
 
-    fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+    fn open(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StorageError> {
         use std::ptr;
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Cryptography::{
@@ -94,9 +95,13 @@ impl SecretCipher for DpapiCipher {
 
         let out = unsafe {
             let bytes = if out_blob.cbData == 0 || out_blob.pbData.is_null() {
-                Vec::new()
+                Zeroizing::new(Vec::new())
             } else {
-                std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec()
+                let slice =
+                    std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+                let z = Zeroizing::new(slice.to_vec());
+                std::ptr::write_bytes(out_blob.pbData, 0, out_blob.cbData as usize);
+                z
             };
             if !out_blob.pbData.is_null() {
                 LocalFree(out_blob.pbData as _);
@@ -113,7 +118,7 @@ impl SecretCipher for DpapiCipher {
         Err(StorageError::SecretEncryptFailed)
     }
 
-    fn open(&self, _ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+    fn open(&self, _ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StorageError> {
         Err(StorageError::SecretDecryptFailed)
     }
 }
@@ -136,37 +141,74 @@ impl LocalKeyAeadCipher {
     pub fn ephemeral() -> Result<Self, StorageError> {
         use ring::rand::SecureRandom;
         let rng = ring::rand::SystemRandom::new();
-        let mut key_bytes = [0u8; 32];
-        rng.fill(&mut key_bytes)
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
+        rng.fill(key_bytes.as_mut_slice())
             .map_err(|_| StorageError::SecretEncryptFailed)?;
-        let res = Self::from_key_bytes(&key_bytes);
-        key_bytes.fill(0);
-        res
+        Self::from_key_bytes(&key_bytes)
     }
 
     pub fn from_or_create_key_file(key_path: &std::path::Path) -> Result<Self, StorageError> {
+        Self::from_or_create_key_file_with_options(key_path, true)
+    }
+
+    pub(crate) fn from_or_create_key_file_with_options(
+        key_path: &std::path::Path,
+        allow_hard_link: bool,
+    ) -> Result<Self, StorageError> {
         use ring::rand::SecureRandom;
         use std::io::Write;
 
-        if std::fs::symlink_metadata(key_path).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
-            }
-            if let Ok(mut raw) = std::fs::read(key_path) {
-                if raw.len() == 32 {
-                    let mut arr = [0u8; 32];
-                    arr.copy_from_slice(&raw);
-                    raw.fill(0);
-                    let res = Self::from_key_bytes(&arr);
-                    arr.fill(0);
-                    return res;
+        match std::fs::symlink_metadata(key_path) {
+            Ok(_meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = _meta.permissions().mode();
+                    // Only strip group/other/exec bits; never grant owner r/w on an intentionally locked (e.g. 0o000/0o400) key file.
+                    if (mode & 0o177) != 0 {
+                        let _ = std::fs::set_permissions(
+                            key_path,
+                            std::fs::Permissions::from_mode(mode & 0o600),
+                        );
+                    }
                 }
-                raw.fill(0);
+                match std::fs::read(key_path) {
+                    Ok(raw_vec) => {
+                        let raw = Zeroizing::new(raw_vec);
+                        if raw.len() == 32 {
+                            let mut arr = Zeroizing::new([0u8; 32]);
+                            arr.copy_from_slice(&raw);
+                            return Self::from_key_bytes(&arr);
+                        }
+                        drop(raw);
+                        if crate::quarantine_file_with_timestamp(
+                            key_path,
+                            crate::current_unix_ms(),
+                        )
+                        .is_none()
+                        {
+                            return Err(StorageError::Sqlite(
+                                "failed to quarantine corrupted master key".into(),
+                            ));
+                        }
+                        eprintln!(
+                            "[bcm-storage] quarantined corrupted .master.key and regenerating clean key"
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(StorageError::Sqlite(format!(
+                            "read existing master key failed: {e}"
+                        )));
+                    }
+                }
             }
-            let _ = crate::quarantine_file_with_timestamp(key_path, crate::current_unix_ms());
-            eprintln!("[bcm-storage] quarantined corrupted .master.key and regenerating clean key");
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(StorageError::Sqlite(format!(
+                    "stat existing master key failed: {e}"
+                )));
+            }
         }
 
         if let Some(parent) = key_path.parent() {
@@ -177,8 +219,8 @@ impl LocalKeyAeadCipher {
         }
 
         let rng = ring::rand::SystemRandom::new();
-        let mut key_bytes = [0u8; 32];
-        rng.fill(&mut key_bytes)
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
+        rng.fill(key_bytes.as_mut_slice())
             .map_err(|_| StorageError::SecretEncryptFailed)?;
 
         let tmp_seq = {
@@ -202,50 +244,94 @@ impl LocalKeyAeadCipher {
             let mut file = opts
                 .open(&tmp_path)
                 .map_err(|_| StorageError::SecretEncryptFailed)?;
-            file.write_all(&key_bytes)
+            file.write_all(key_bytes.as_slice())
                 .and_then(|_| file.sync_all())
                 .map_err(|_| StorageError::SecretEncryptFailed)?;
             drop(file);
 
-            match std::fs::hard_link(&tmp_path, key_path) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    Ok(())
+            if allow_hard_link {
+                match std::fs::hard_link(&tmp_path, key_path) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Ok(());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        won_existing_key = true;
+                        return Ok(());
+                    }
+                    Err(_) => {}
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            }
+
+            // Filesystem does not support hard_link (or fallback forced): guard rename via
+            // exclusive `.lock` creation so concurrent initializers never overwrite an active key.
+            let lock_path = crate::sqlite_sidecar_path(key_path, ".lock");
+            let mut lock_acquired = false;
+            for attempt in 0..20_u32 {
+                let mut lock_opts = std::fs::OpenOptions::new();
+                lock_opts.write(true).create_new(true);
+                match lock_opts.open(&lock_path) {
+                    Ok(_) => {
+                        lock_acquired = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let is_stale = std::fs::metadata(&lock_path)
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.elapsed().ok())
+                            .map(|age| age > std::time::Duration::from_secs(30))
+                            .unwrap_or(false);
+                        if is_stale {
+                            let _ = std::fs::remove_file(&lock_path);
+                            continue;
+                        }
+                        if attempt < 19 {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !lock_acquired {
+                return Err(StorageError::SecretEncryptFailed);
+            }
+            let res = match std::fs::symlink_metadata(key_path) {
+                Ok(_) => {
                     let _ = std::fs::remove_file(&tmp_path);
                     won_existing_key = true;
                     Ok(())
                 }
-                Err(_) => std::fs::rename(&tmp_path, key_path)
-                    .map_err(|_| StorageError::SecretEncryptFailed),
-            }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::rename(&tmp_path, key_path)
+                        .map_err(|_| StorageError::SecretEncryptFailed)
+                }
+                Err(_) => Err(StorageError::SecretEncryptFailed),
+            };
+            let _ = std::fs::remove_file(&lock_path);
+            res
         })();
         if let Err(err) = write_result {
             let _ = std::fs::remove_file(&tmp_path);
-            key_bytes.fill(0);
             return Err(err);
         }
 
         if won_existing_key {
-            key_bytes.fill(0);
-            if let Ok(mut raw) = std::fs::read(key_path) {
-                if raw.len() == 32 {
-                    let mut arr = [0u8; 32];
-                    arr.copy_from_slice(&raw);
-                    raw.fill(0);
-                    let res = Self::from_key_bytes(&arr);
-                    arr.fill(0);
-                    return res;
-                }
-                raw.fill(0);
+            drop(key_bytes);
+            let raw_vec = std::fs::read(key_path).map_err(|e| {
+                StorageError::Sqlite(format!("read winning master key failed: {e}"))
+            })?;
+            let raw = Zeroizing::new(raw_vec);
+            if raw.len() == 32 {
+                let mut arr = Zeroizing::new([0u8; 32]);
+                arr.copy_from_slice(&raw);
+                return Self::from_key_bytes(&arr);
             }
             return Err(StorageError::SecretDecryptFailed);
         }
 
-        let res = Self::from_key_bytes(&key_bytes);
-        key_bytes.fill(0);
-        res
+        Self::from_key_bytes(&key_bytes)
     }
 }
 
@@ -259,12 +345,12 @@ impl SecretCipher for LocalKeyAeadCipher {
             .fill(&mut nonce_bytes)
             .map_err(|_| StorageError::SecretEncryptFailed)?;
 
-        let mut in_out = plaintext.to_vec();
+        let mut in_out = Zeroizing::new(plaintext.to_vec());
         self.key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce_bytes),
                 Aad::from(b"bcm-v2-secret"),
-                &mut in_out,
+                &mut *in_out,
             )
             .map_err(|_| StorageError::SecretEncryptFailed)?;
 
@@ -274,7 +360,7 @@ impl SecretCipher for LocalKeyAeadCipher {
         Ok(out)
     }
 
-    fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+    fn open(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StorageError> {
         use ring::aead::{Aad, Nonce, CHACHA20_POLY1305, NONCE_LEN};
 
         if ciphertext.len() < NONCE_LEN + CHACHA20_POLY1305.tag_len() {
@@ -282,7 +368,7 @@ impl SecretCipher for LocalKeyAeadCipher {
         }
         let mut nonce_bytes = [0u8; NONCE_LEN];
         nonce_bytes.copy_from_slice(&ciphertext[..NONCE_LEN]);
-        let mut in_out = ciphertext[NONCE_LEN..].to_vec();
+        let mut in_out = Zeroizing::new(ciphertext[NONCE_LEN..].to_vec());
         let plain = self
             .key
             .open_in_place(
@@ -291,7 +377,7 @@ impl SecretCipher for LocalKeyAeadCipher {
                 &mut in_out,
             )
             .map_err(|_| StorageError::SecretDecryptFailed)?;
-        Ok(plain.to_vec())
+        Ok(Zeroizing::new(plain.to_vec()))
     }
 }
 
@@ -330,7 +416,7 @@ pub fn secret_storage_backend_name() -> &'static str {
     }
     #[cfg(target_os = "android")]
     {
-        "Android App Sandbox Keystore (ChaCha20-Poly1305)"
+        "Android App Sandbox 0600 KeyFile (ChaCha20-Poly1305)"
     }
     #[cfg(all(not(windows), not(target_os = "android")))]
     {

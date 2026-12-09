@@ -126,7 +126,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
 
     let mut changed = false;
     let mut untracked_tn_syms = HashSet::new();
-    let tn_creds: Option<(String, String)> =
+    let tn_creds: Option<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>)> =
         if cfg.mode == ExecutionMode::BinanceTestnet && !state.is_sandbox() {
             let (tn_key, tn_sec) = match (tn_key_res, tn_sec_res) {
                 (Ok(k), Ok(s)) => (k, s),
@@ -262,7 +262,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
             sym,
             &bars,
             &cfg,
-            ai_key.as_deref(),
+            ai_key.as_deref().map(String::as_str),
             tn_creds.as_ref().map(|(k, s)| (k.as_str(), s.as_str())),
             None,
             now_ms,
@@ -2331,7 +2331,7 @@ mod tests {
             fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
                 Ok(plaintext.to_vec())
             }
-            fn open(&self, _ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+            fn open(&self, _ciphertext: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
                 Err(StorageError::SecretDecryptFailed)
             }
         }

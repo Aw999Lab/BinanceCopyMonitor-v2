@@ -52,13 +52,15 @@ impl ChannelKind {
     }
 }
 
+use zeroize::Zeroizing;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChannelSecrets {
-    pub feishu_webhook_url: Option<String>,
-    pub pushplus_token: Option<String>,
-    pub wxpusher_app_token: Option<String>,
-    pub wxpusher_uid: Option<String>,
-    pub miaotixing_id: Option<String>,
+    pub feishu_webhook_url: Option<Zeroizing<String>>,
+    pub pushplus_token: Option<Zeroizing<String>>,
+    pub wxpusher_app_token: Option<Zeroizing<String>>,
+    pub wxpusher_uid: Option<Zeroizing<String>>,
+    pub miaotixing_id: Option<Zeroizing<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -366,8 +368,8 @@ mod tests {
             ..AppSettings::default()
         };
         let secrets = ChannelSecrets {
-            feishu_webhook_url: Some(format!("{feishu_url}/hook")),
-            pushplus_token: Some("pp_tok_123456".into()),
+            feishu_webhook_url: Some(Zeroizing::new(format!("{feishu_url}/hook"))),
+            pushplus_token: Some(Zeroizing::new("pp_tok_123456".into())),
             ..ChannelSecrets::default()
         };
 
@@ -425,7 +427,7 @@ mod tests {
             ..AppSettings::default()
         };
         let secrets = ChannelSecrets {
-            pushplus_token: Some("pp_voice_token_888".into()),
+            pushplus_token: Some(Zeroizing::new("pp_voice_token_888".into())),
             ..ChannelSecrets::default()
         };
 
@@ -481,7 +483,7 @@ mod tests {
             ..AppSettings::default()
         };
         let secrets = ChannelSecrets {
-            pushplus_token: Some("pp_voice_token_888".into()),
+            pushplus_token: Some(Zeroizing::new("pp_voice_token_888".into())),
             ..ChannelSecrets::default()
         };
 
@@ -518,7 +520,7 @@ mod tests {
             .send_test(
                 ChannelKind::VoicePhonePushPlus,
                 &ChannelSecrets {
-                    pushplus_token: Some("   ".into()),
+                    pushplus_token: Some(Zeroizing::new("   ".into())),
                     ..ChannelSecrets::default()
                 },
             )
@@ -566,8 +568,8 @@ mod tests {
         );
 
         let secrets = ChannelSecrets {
-            pushplus_token: Some("pp_tok_voice".into()),
-            miaotixing_id: Some("mtx_8888".into()),
+            pushplus_token: Some(Zeroizing::new("pp_tok_voice".into())),
+            miaotixing_id: Some(Zeroizing::new("mtx_8888".into())),
             ..ChannelSecrets::default()
         };
 
@@ -613,7 +615,9 @@ mod tests {
         assert!(validate_channel_credentials(
             ChannelKind::FeishuWebhook,
             &ChannelSecrets {
-                feishu_webhook_url: Some("http://open.feishu.cn/open-apis/bot/v2/hook/sec123".into()),
+                feishu_webhook_url: Some(Zeroizing::new(
+                    "http://open.feishu.cn/open-apis/bot/v2/hook/sec123".into(),
+                )),
                 ..ChannelSecrets::default()
             }
         )
@@ -621,7 +625,7 @@ mod tests {
         assert!(validate_channel_credentials(
             ChannelKind::FeishuWebhook,
             &ChannelSecrets {
-                feishu_webhook_url: Some("ftp://127.0.0.1/hook".into()),
+                feishu_webhook_url: Some(Zeroizing::new("ftp://127.0.0.1/hook".into())),
                 ..ChannelSecrets::default()
             }
         )
@@ -629,7 +633,9 @@ mod tests {
         assert!(validate_channel_credentials(
             ChannelKind::FeishuWebhook,
             &ChannelSecrets {
-                feishu_webhook_url: Some("https://open.feishu.cn/open-apis/bot/v2/hook/sec123".into()),
+                feishu_webhook_url: Some(Zeroizing::new(
+                    "https://open.feishu.cn/open-apis/bot/v2/hook/sec123".into(),
+                )),
                 ..ChannelSecrets::default()
             }
         )
@@ -649,9 +655,9 @@ mod tests {
             .send_test(
                 ChannelKind::FeishuWebhook,
                 &ChannelSecrets {
-                    feishu_webhook_url: Some(format!(
+                    feishu_webhook_url: Some(Zeroizing::new(format!(
                         "http://{addr}/open-apis/bot/v2/hook/feishu_secret_tok_999"
-                    )),
+                    ))),
                     ..ChannelSecrets::default()
                 },
             )
@@ -692,7 +698,7 @@ mod tests {
             .send_test(
                 ChannelKind::WechatPushPlus,
                 &ChannelSecrets {
-                    pushplus_token: Some("pp_tok".into()),
+                    pushplus_token: Some(Zeroizing::new("pp_tok".into())),
                     ..ChannelSecrets::default()
                 },
             )

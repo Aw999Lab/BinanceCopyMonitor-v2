@@ -58,5 +58,8 @@ describe('README screenshots, download matrix & AI strategy preview fixtures (#2
     const state = await defaultBridge.getStrategyState();
     expect(state.portfolio.open_positions.length).toBeGreaterThan(0);
     expect(state.logs.length).toBeGreaterThan(0);
+    for (const badSym of ['MUUSDT', 'SNDKUSDT', 'CLUSDT']) {
+      expect(state.config.symbols).not.toContain(badSym);
+    }
   });
 });

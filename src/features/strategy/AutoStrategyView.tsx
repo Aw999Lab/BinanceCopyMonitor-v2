@@ -84,7 +84,7 @@ const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
   },
 ];
 
-const QUICK_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'MUUSDT', 'SNDKUSDT', 'CLUSDT'];
+const QUICK_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT'];
 const MAX_MANAGED_SYMBOLS = 10;
 const SYMBOL_TOKEN_RE = /^[A-Z0-9]{1,24}$/;
 

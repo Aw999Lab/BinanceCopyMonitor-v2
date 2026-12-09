@@ -258,6 +258,46 @@ describe('Copy-Trading detail back label & localized trader tags (#103)', () => 
     expect(roiTexts).toContain('0.0%');
     expect(roiTexts).not.toContain('0%');
   });
+
+  it('omits overlapping 0% axis label when zero line sits within 14px of minVal (-4.2%) or maxVal (#262)', async () => {
+    const user = userEvent.setup();
+    const detailSnap = makeMockSnapshot([]);
+    detailSnap.roi_curve = [
+      { timestamp_ms: 1, value: -4.2 },
+      { timestamp_ms: 2, value: 42.0 },
+      { timestamp_ms: 3, value: 186.42 },
+    ];
+    const bridge = {
+      queryCopyLobby: vi.fn().mockResolvedValue({
+        total: 1,
+        items: [makeMockCard([])],
+      }),
+      getTraderSnapshot: vi.fn().mockResolvedValue(detailSnap),
+      upsertWatchedTrader: vi.fn().mockResolvedValue([]),
+      removeWatchedTrader: vi.fn().mockResolvedValue([]),
+    } as unknown as BcmBridge;
+
+    const { container } = render(<CopyTradingHarness bridge={bridge} />);
+    await screen.findByText('小杰瑞jerry');
+    await user.click(screen.getByRole('button', { name: '穿透详情' }));
+    await screen.findByRole('button', { name: '← 返回带单列表' });
+
+    const svg = container.querySelector('svg[viewBox="0 0 720 216"]');
+    expect(svg).not.toBeNull();
+    const texts = Array.from(svg!.querySelectorAll('text')).map((el) => ({
+      label: el.textContent?.trim(),
+      y: Number(el.getAttribute('y') ?? '0'),
+    }));
+    const minLabel = texts.find((t) => t.label === '-4.2%');
+    const maxLabel = texts.find((t) => t.label === '186.4%');
+    const zeroLabel = texts.find((t) => t.label === '0%');
+    expect(minLabel).toBeDefined();
+    expect(maxLabel).toBeDefined();
+    if (zeroLabel) {
+      expect(Math.abs(zeroLabel.y - minLabel!.y)).toBeGreaterThanOrEqual(14);
+      expect(Math.abs(zeroLabel.y - maxLabel!.y)).toBeGreaterThanOrEqual(14);
+    }
+  });
 });
 
 describe('Copy-Trading sub-cent precision, negative-zero, and ∞ leverage parity (#292)', () => {
