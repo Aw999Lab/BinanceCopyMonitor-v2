@@ -6017,4 +6017,129 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(await screen.findByRole('button', { name: /监控带单持仓/ }));
     expect(await screen.findByText(/已监控 1 位带单员/)).toBeInTheDocument();
   }, 15000);
+
+  it('scrolls LeadTraderDetailView to top on entry from scrolled lobby and restores lobby scroll on back (#233)', async () => {
+    const user = userEvent.setup();
+    const baseBridge = createMockBridge();
+    const basePage = await baseBridge.queryCopyLobby({
+      page_number: 1,
+      page_size: 20,
+      time_range: '30D',
+      data_type: 'PNL',
+      nickname: '',
+      hide_full: false,
+    });
+    const baseSnap = await baseBridge.getTraderSnapshot('5108371059752839168', '30D');
+    const secondCard = {
+      ...basePage.items[0],
+      portfolio_id: '5999000000000000233',
+      nickname: '滚动测试带单员',
+    };
+
+    const bridge = createMockBridge({
+      listWatchedTraders: vi.fn().mockResolvedValue([
+        {
+          portfolio_id: secondCard.portfolio_id,
+          nickname: secondCard.nickname,
+          avatar_url: null,
+          tier: 'StandardSilent',
+          alerts_enabled: true,
+          phone_call_enabled: false,
+          added_at_ms: 1796425200000,
+        },
+      ]),
+      queryCopyLobby: vi.fn().mockResolvedValue({
+        total: 2,
+        items: [basePage.items[0], secondCard],
+      }),
+      getTraderSnapshot: vi.fn().mockImplementation(async (id: string, range: string) => ({
+        ...baseSnap,
+        portfolio_id: id,
+        nickname: id === secondCard.portfolio_id ? secondCard.nickname : baseSnap.nickname,
+        time_range: range,
+      })),
+    });
+
+    const scrollToMock = vi.fn((xOrOpts?: number | ScrollToOptions, y?: number) => {
+      const nextY = xOrOpts !== null && typeof xOrOpts === 'object' ? (xOrOpts.top ?? 0) : (y ?? 0);
+      document.documentElement.scrollTop = nextY;
+      Object.defineProperty(window, 'scrollY', { value: nextY, configurable: true, writable: true });
+    });
+    const origScrollTo = window.scrollTo;
+    Object.defineProperty(window, 'scrollTo', { value: scrollToMock, configurable: true, writable: true });
+
+    try {
+      render(<App bridge={bridge} />);
+      await user.click(await screen.findByRole('button', { name: '跟单交易' }));
+      expect(await screen.findByText('滚动测试带单员')).toBeInTheDocument();
+
+      // 1) Scroll down lobby (even if window.scrollY lags at 0 while documentElement.scrollTop is 760)
+      document.documentElement.scrollTop = 760;
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true });
+      scrollToMock.mockClear();
+
+      const detailBtns = screen.getAllByRole('button', { name: '穿透详情' });
+      await user.click(detailBtns[0]);
+      expect(await screen.findByRole('button', { name: '← 返回带单列表' })).toBeInTheDocument();
+      expect(scrollToMock).toHaveBeenCalledWith(0, 0);
+      expect(document.documentElement.scrollTop).toBe(0);
+      expect(window.scrollY).toBe(0);
+
+      // 2) Scroll inside detail and switch time range -> must stay at detail scroll without overwriting saved lobby scroll
+      document.documentElement.scrollTop = 600;
+      Object.defineProperty(window, 'scrollY', { value: 600, configurable: true, writable: true });
+      scrollToMock.mockClear();
+      const detailRangeSelect = document.querySelector('.ld-card select.ct-select') as HTMLSelectElement | null;
+      expect(detailRangeSelect).toBeTruthy();
+      await user.selectOptions(detailRangeSelect!, '90D');
+      await waitFor(() => {
+        expect(bridge.getTraderSnapshot).toHaveBeenCalledWith(basePage.items[0].portfolio_id, '90D');
+      });
+      expect(scrollToMock).not.toHaveBeenCalledWith(0, 0);
+
+      // 3) Returning via ← 返回带单列表 restores the 760px lobby offset
+      scrollToMock.mockClear();
+      await user.click(screen.getByRole('button', { name: '← 返回带单列表' }));
+      expect(await screen.findByText('滚动测试带单员')).toBeInTheDocument();
+      expect(scrollToMock).toHaveBeenCalledWith(0, 760);
+      expect(document.documentElement.scrollTop).toBe(760);
+      expect(window.scrollY).toBe(760);
+
+      // 4) Entry from "我的监控" tab when scrolled (520px) resets to (0, 0) and restores 520px on back
+      await user.click(screen.getByRole('button', { name: /我的监控/ }));
+      document.documentElement.scrollTop = 520;
+      Object.defineProperty(window, 'scrollY', { value: 520, configurable: true, writable: true });
+      scrollToMock.mockClear();
+
+      await user.click((await screen.findAllByRole('button', { name: '穿透详情与时间线' }))[0]);
+      expect(await screen.findByRole('button', { name: '← 返回带单列表' })).toBeInTheDocument();
+      expect(scrollToMock).toHaveBeenCalledWith(0, 0);
+      expect(document.documentElement.scrollTop).toBe(0);
+      expect(window.scrollY).toBe(0);
+
+      scrollToMock.mockClear();
+      await user.click(screen.getByRole('button', { name: '← 返回带单列表' }));
+      expect(await screen.findByRole('button', { name: '穿透详情与时间线' })).toBeInTheDocument();
+      expect(scrollToMock).toHaveBeenCalledWith(0, 520);
+      expect(window.scrollY).toBe(520);
+
+      // 5) Opening detail at scrollY === 0, scrolling down inside detail, then returning resets back to (0, 0)
+      document.documentElement.scrollTop = 0;
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true });
+      await user.click(screen.getByRole('button', { name: '穿透详情与时间线' }));
+      expect(await screen.findByRole('button', { name: '← 返回带单列表' })).toBeInTheDocument();
+      document.documentElement.scrollTop = 900;
+      Object.defineProperty(window, 'scrollY', { value: 900, configurable: true, writable: true });
+      scrollToMock.mockClear();
+      await user.click(screen.getByRole('button', { name: '← 返回带单列表' }));
+      expect(await screen.findByRole('button', { name: '穿透详情与时间线' })).toBeInTheDocument();
+      expect(scrollToMock).toHaveBeenCalledWith(0, 0);
+      expect(window.scrollY).toBe(0);
+    } finally {
+      Object.defineProperty(window, 'scrollTo', { value: origScrollTo, configurable: true, writable: true });
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true });
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+    }
+  }, 15000);
 });

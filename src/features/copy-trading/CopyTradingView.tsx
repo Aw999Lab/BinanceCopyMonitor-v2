@@ -1,5 +1,6 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
+import { getWindowScrollTop, resetWindowScrollTop, setWindowScrollTop } from '../../utils/scroll';
 import type {
   BcmBridge,
   LobbyPage,
@@ -110,6 +111,11 @@ export const CopyTradingView = memo(function CopyTradingView({
 
   const lobbyReqSeqRef = useRef(0);
   const detailReqSeqRef = useRef(0);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+  const lobbyScrollYRef = useRef<number>(0);
+  const pendingDetailScrollResetRef = useRef<boolean>(false);
+  const pendingRestoreScrollYRef = useRef<number | null>(null);
   const onCacheLobbyRef = useRef(onCacheLobby);
   onCacheLobbyRef.current = onCacheLobby;
 
@@ -217,6 +223,9 @@ export const CopyTradingView = memo(function CopyTradingView({
   const handleBackToLobby = () => {
     // Invalidate any in-flight detail fetch so stale responses cannot mutate lobby/next detail state.
     detailReqSeqRef.current += 1;
+    pendingDetailScrollResetRef.current = false;
+    pendingRestoreScrollYRef.current = lobbyScrollYRef.current;
+    lobbyScrollYRef.current = 0;
     setSelectedId(null);
     setDetailRange('30D');
     setLoadingDetail(false);
@@ -225,6 +234,13 @@ export const CopyTradingView = memo(function CopyTradingView({
 
   const openTraderDetail = async (portfolioId: string, range = '30D') => {
     const seq = ++detailReqSeqRef.current;
+    if (selectedIdRef.current !== portfolioId) {
+      if (selectedIdRef.current === null) {
+        lobbyScrollYRef.current = getWindowScrollTop();
+      }
+      pendingRestoreScrollYRef.current = null;
+      pendingDetailScrollResetRef.current = true;
+    }
     setSelectedId(portfolioId);
     setDetailRange(range);
     setLoadingDetail(true);
@@ -246,6 +262,19 @@ export const CopyTradingView = memo(function CopyTradingView({
       }
     }
   };
+
+  useLayoutEffect(() => {
+    if (selectedId !== null) {
+      if (!pendingDetailScrollResetRef.current) return;
+      pendingDetailScrollResetRef.current = false;
+      resetWindowScrollTop();
+      return;
+    }
+    const savedY = pendingRestoreScrollYRef.current;
+    if (savedY === null) return;
+    pendingRestoreScrollYRef.current = null;
+    setWindowScrollTop(savedY);
+  }, [selectedId]);
 
   if (selectedId) {
     const activeSnap = cachedSnapshots[selectedId];
