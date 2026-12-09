@@ -95,8 +95,13 @@ try {
             if ($st.exe_path -and (Test-Path $st.exe_path -PathType Leaf)) { $exePath = [string]$st.exe_path }
         }
         if ([string]::IsNullOrWhiteSpace($exePath) -and -not $useSandbox) {
-            $fallback = Join-Path $env:LOCALAPPDATA "Binance\binance-copy-monitor.exe"
-            if (Test-Path $fallback) { $exePath = $fallback }
+            foreach ($dirName in @("BCM Terminal", "Binance")) {
+                $fallback = Join-Path $env:LOCALAPPDATA "$dirName\binance-copy-monitor.exe"
+                if (Test-Path $fallback) {
+                    $exePath = $fallback
+                    break
+                }
+            }
         }
     }
 

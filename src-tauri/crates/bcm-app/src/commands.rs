@@ -3559,13 +3559,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_invalid_custom_proxy_rejected_and_corrupt_proxy_preserves_disk_db() {
-        let tmp = std::env::temp_dir().join(format!(
-            "bcm_proxy_test_{}.sqlite3",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let tmp = temp_dir.path().join("bcm_proxy_test.sqlite3");
         let state = AppCoreState::open_at(&tmp).expect("open disk state");
         state
             .save_secret_sync("pushplus_token", "pp_disk_survives_9999")
@@ -3596,7 +3591,7 @@ mod tests {
             st.has_pushplus_token,
             "On-disk secrets must survive invalid proxy fallback"
         );
-        let _ = std::fs::remove_file(&tmp);
+        drop(reopened);
     }
 
     #[test]
@@ -3827,18 +3822,12 @@ mod tests {
 
     #[test]
     fn test_restart_ws_stream_without_tokio_reactor_succeeds() {
-        let tmp = std::env::temp_dir().join(format!(
-            "bcm_ws_reactor_test_{}.sqlite3",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let tmp = temp_dir.path().join("bcm_ws_reactor_test.sqlite3");
         let state = AppCoreState::open_at(&tmp).expect("open disk state");
         state.restart_ws_stream(ProxyMode::default());
         state.shutdown.cancel();
         drop(state);
-        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
@@ -5038,15 +5027,8 @@ mod tests {
 
     #[test]
     fn test_open_at_recovers_corrupt_db_and_preserves_clean_startup() {
-        let dir = std::env::temp_dir().join(format!(
-            "bcm_corrupt_open_at_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let db_path = dir.join("bcm_corrupt_open_at.sqlite3");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("bcm_corrupt_open_at.sqlite3");
         let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
         std::fs::write(&db_path, b"corrupt-db-bytes").expect("write corrupt db");
         std::fs::write(&wal_path, b"corrupt-wal-bytes").expect("write corrupt wal");
@@ -5056,7 +5038,6 @@ mod tests {
         let settings = state.get_settings_sync().expect("settings after recovery");
         assert_eq!(settings, AppSettings::default());
         drop(state);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -5706,6 +5687,83 @@ mod tests {
             report.trades.iter().all(|t| t.exit_price < 500.0 && t.leverage == 12),
             "backtest must exclude unclosed 999.0 candle and apply draft leverage=12: {:?}",
             report.trades
+        );
+    }
+
+    fn collect_rs_files_recursive(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_rs_files_recursive(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_temp_dir_raii_auto_cleans_sqlite_wal_files_on_drop_and_unwind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_path = dir.path().to_path_buf();
+        let db_path = dir_path.join("bcm_raii_cleanup_test.sqlite3");
+
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = dir;
+            let state = AppCoreState::open_at(&db_path).expect("open disk state");
+            state
+                .save_secret_sync("pushplus_token", "pp_raii_token_1234")
+                .expect("write secret to generate WAL/SHM files");
+            assert!(db_path.exists(), "sqlite db should exist before panic");
+            drop(state);
+            panic!("simulated early assertion failure");
+        }));
+
+        assert!(panic_res.is_err(), "simulated panic should be caught");
+        assert!(
+            !dir_path.exists(),
+            "TempDir must automatically clean up {} and SQLite WAL files after panic unwind",
+            dir_path.display()
+        );
+    }
+
+    #[test]
+    fn test_no_rust_unit_tests_write_raw_std_env_temp_dir() {
+        let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir");
+        let mut rs_files = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(crates_dir) {
+            for entry in entries.flatten() {
+                let src_dir = entry.path().join("src");
+                if src_dir.is_dir() {
+                    collect_rs_files_recursive(&src_dir, &mut rs_files);
+                }
+            }
+        }
+
+        let forbidden_call = concat!("std::env::", "temp_dir()");
+        let mut offenders = Vec::new();
+        for file in rs_files {
+            let content = std::fs::read_to_string(&file).expect("read rust source");
+            let mut in_test_section = false;
+            for (idx, line) in content.lines().enumerate() {
+                if line.contains("#[cfg(test)]") {
+                    in_test_section = true;
+                }
+                if in_test_section
+                    && line.contains(forbidden_call)
+                    && !line.trim_start().starts_with("//")
+                {
+                    offenders.push(format!("{}:{}", file.display(), idx + 1));
+                }
+            }
+        }
+
+        assert!(
+            offenders.is_empty(),
+            "Rust unit tests must use tempfile::TempDir instead of raw {forbidden_call}: {offenders:?}"
         );
     }
 }

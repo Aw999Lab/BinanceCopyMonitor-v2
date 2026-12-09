@@ -63,7 +63,7 @@ fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::Cancellation
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
-        .tooltip("Binance Futures & Copy Monitor")
+        .tooltip("BCM Terminal")
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -107,7 +107,7 @@ fn setup_desktop_alert_overlay(app: &tauri::App) {
         "alert-overlay",
         tauri::WebviewUrl::App("index.html#alert-overlay".into()),
     )
-    .title("Binance Signal")
+    .title("BCM Terminal Signal")
     .inner_size(
         commands::ALERT_OVERLAY_LOGICAL_WIDTH,
         commands::ALERT_OVERLAY_LOGICAL_HEIGHT,
@@ -185,7 +185,7 @@ pub fn run() {
             #[cfg(desktop)]
             if setup_profile.is_some() {
                 if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.set_title("Binance [试用分身]");
+                    let _ = win.set_title("BCM Terminal [试用分身]");
                     let _ = win.set_skip_taskbar(true);
                     let _ = win.set_always_on_bottom(true);
                 }

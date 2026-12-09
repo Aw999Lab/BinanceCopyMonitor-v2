@@ -39,6 +39,7 @@ describe('generate-release-notes', () => {
       expect(notes).toContain('持久化签名证书');
       expect(notes).toContain('BinanceCopyMonitor-v2-windows-amd64-setup.exe');
       expect(notes).toContain('BinanceCopyMonitor-v2-android-arm64.apk');
+      expect(notes).toContain('.apk.idsig');
       expect(notes).toContain('https://github.com/Aw999Lab/bcm-terminal/compare/v0.5.14...v0.5.15');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
