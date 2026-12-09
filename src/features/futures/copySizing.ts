@@ -117,6 +117,27 @@ export function quantizeToStep(value: number, step: number, precision: number): 
   return Math.round(quantized * factor) / factor;
 }
 
+/**
+ * Computes the benchmark trader's effective leverage for a single symbol
+ * (`position_notional / margin_balance`), returning `null` when position notional
+ * or margin balance is unavailable or non-positive.
+ */
+export function computeSymbolEffectiveLeverage(
+  positionNotionalUsdt: number | null,
+  marginBalanceUsdt: number,
+): number | null {
+  if (
+    positionNotionalUsdt === null ||
+    !Number.isFinite(positionNotionalUsdt) ||
+    positionNotionalUsdt <= 0 ||
+    !Number.isFinite(marginBalanceUsdt) ||
+    marginBalanceUsdt <= 0
+  ) {
+    return null;
+  }
+  return positionNotionalUsdt / marginBalanceUsdt;
+}
+
 export function calculateCopySizing(
   input: CopySizingInput,
   spec: SymbolTradeSpec,
@@ -140,15 +161,13 @@ export function calculateCopySizing(
     };
   }
 
+  const symbolEffLev = computeSymbolEffectiveLeverage(
+    input.trader_position_notional_usdt,
+    input.trader_margin_balance_usdt,
+  );
   let targetLeverage: number;
-  if (
-    input.trader_position_notional_usdt !== null &&
-    Number.isFinite(input.trader_position_notional_usdt) &&
-    input.trader_position_notional_usdt > 0 &&
-    Number.isFinite(input.trader_margin_balance_usdt) &&
-    input.trader_margin_balance_usdt > 0
-  ) {
-    targetLeverage = input.trader_position_notional_usdt / input.trader_margin_balance_usdt;
+  if (symbolEffLev !== null) {
+    targetLeverage = symbolEffLev;
   } else if (
     Number.isFinite(input.trader_effective_leverage) &&
     input.trader_effective_leverage > 0

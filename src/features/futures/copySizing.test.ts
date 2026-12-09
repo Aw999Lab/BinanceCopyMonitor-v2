@@ -3,6 +3,7 @@ import {
   COPY_SIZER_STORAGE_KEY,
   DEFAULT_COPY_SIZER_PREFS,
   calculateCopySizing,
+  computeSymbolEffectiveLeverage,
   defaultSymbolTradeSpec,
   loadCopySizerPrefs,
   saveCopySizerPrefs,
@@ -65,6 +66,33 @@ describe('defaultSymbolTradeSpec & calculateCopySizing (exchangeInfo alignment)'
     // target notional = 100 * 0.5 * 2 = 100 USDT -> raw qty = 100 / 2.4 = 41.666... -> 41.6 XRP
     expect(res.suggested_qty).toBeCloseTo(41.6, 6);
     expect(res.below_min_notional).toBe(false);
+  });
+
+  it('computes single-symbol effective leverage separately from account-wide leverage (#235)', () => {
+    expect(computeSymbolEffectiveLeverage(null, 1_148_538.02)).toBeNull();
+    expect(computeSymbolEffectiveLeverage(0, 1_148_538.02)).toBeNull();
+    expect(computeSymbolEffectiveLeverage(-100, 1_148_538.02)).toBeNull();
+    expect(computeSymbolEffectiveLeverage(1_765_000, 0)).toBeNull();
+    expect(computeSymbolEffectiveLeverage(Number.NaN, 1_000)).toBeNull();
+
+    const symLev = computeSymbolEffectiveLeverage(1_765_000, 1_148_538.02);
+    expect(symLev).not.toBeNull();
+    expect(symLev!).toBeCloseTo(1.5367, 3);
+
+    const ethSpec = defaultSymbolTradeSpec('ETHUSDT');
+    const res = calculateCopySizing(
+      {
+        user_capital_usdt: 2500.5,
+        trader_margin_balance_usdt: 1_148_538.02,
+        trader_position_notional_usdt: 1_765_000,
+        trader_effective_leverage: 8.07,
+        copy_ratio: 1,
+        ref_price: 3530,
+        stop_loss_pct: 3.5,
+      },
+      ethSpec,
+    );
+    expect(res.effective_ratio_leverage).toBeCloseTo(1.536, 2);
   });
 });
 

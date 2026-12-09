@@ -4877,7 +4877,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const phoneBtn = await screen.findByRole('button', { name: '解释：语音电话防骚扰锁' });
     const coinglassBtn = screen.getByRole('button', { name: '解释：CoinGlass 8档清算磁吸带' });
     const sizerBtn = screen.getByRole('button', { name: '解释：纯算仓辅助' });
-    const levBtn = screen.getByRole('button', { name: '解释：对标实际动态杠杆' });
+    const levBtn = screen.getByRole('button', { name: '解释：全账户动态杠杆' });
     const liqCheckbox = screen.getByRole('checkbox', { name: /CoinGlass 8档清算磁吸带/ }) as HTMLInputElement;
     const initialLiqChecked = liqCheckbox.checked;
 
@@ -4894,7 +4894,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(coinglassBtn).toHaveAttribute('aria-expanded', 'true');
     expect(liqCheckbox.checked).toBe(initialLiqChecked);
 
-    // 3. Switch via direct click / keyboard activation without mousedown to 纯算仓辅助 and 对标实际动态杠杆
+    // 3. Switch via direct click / keyboard activation without mousedown to 纯算仓辅助 and 全账户动态杠杆
     fireEvent.click(sizerBtn);
     expect(screen.getAllByRole('tooltip')).toHaveLength(1);
     expect(screen.getByRole('tooltip')).toHaveTextContent('纯算仓辅助');
@@ -4902,7 +4902,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     await user.click(levBtn);
     expect(screen.getAllByRole('tooltip')).toHaveLength(1);
-    expect(screen.getByRole('tooltip')).toHaveTextContent('对标实际动态杠杆');
+    expect(screen.getByRole('tooltip')).toHaveTextContent('全账户动态杠杆');
     expect(sizerBtn).toHaveAttribute('aria-expanded', 'false');
   }, 15000);
 
@@ -6141,5 +6141,111 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       document.documentElement.scrollTop = 0;
       document.body.scrollTop = 0;
     }
+  }, 15000);
+
+  it('distinguishes 面板杠杆, 全账户动态杠杆, and 本币等效杠杆 when benchmark trader holds a live position (#235)', async () => {
+    const user = userEvent.setup();
+    const baseBridge = createMockBridge();
+    const baseSnap = await baseBridge.getTraderSnapshot('5108371059752839168', '30D');
+    const customSnap = {
+      ...baseSnap,
+      margin_balance_usdt: 1148538.02,
+      leverage_summary: {
+        ...baseSnap.leverage_summary,
+        effective_leverage: 8.07,
+      },
+      positions: [
+        {
+          symbol: 'ETHUSDT',
+          side: 'Short' as const,
+          qty: 500,
+          entry_price: 3600,
+          mark_price: 3530,
+          unrealized_pnl: 35000,
+          roe_pct: 87.5,
+          leverage: 44,
+          leverage_inferred: false,
+          is_hidden_penetrated: false,
+        },
+      ],
+    };
+    const bridge = createMockBridge({
+      listWatchedTraders: vi.fn().mockResolvedValue([
+        {
+          portfolio_id: '5108371059752839168',
+          nickname: '鎏渊',
+          avatar_url: null,
+          tier: 'VipSubSecond',
+          alerts_enabled: true,
+          phone_call_enabled: true,
+          added_at_ms: 1000,
+        },
+      ]),
+      getCachedTraderSnapshots: vi.fn().mockResolvedValue([customSnap]),
+      getTraderSnapshot: vi.fn().mockResolvedValue(customSnap),
+      getInitialTicks: vi.fn().mockResolvedValue([
+        {
+          symbol: 'BTCUSDT',
+          last_price: 96420.5,
+          open_price: 93000.0,
+          high_price: 96880.0,
+          low_price: 93150.0,
+          quote_volume: 1_950_000_000,
+          event_time_ms: 1_700_000_000_000,
+        },
+        {
+          symbol: 'ETHUSDT',
+          last_price: 3530,
+          open_price: 3500.0,
+          high_price: 3660.0,
+          low_price: 3480.0,
+          quote_volume: 890_000_000,
+          event_time_ms: 1_700_000_000_000,
+        },
+      ]),
+      getFuturesMarketSnapshot: vi.fn().mockImplementation(async (symbol: string, interval: string) => {
+        const snap = await baseBridge.getFuturesMarketSnapshot(symbol, interval);
+        if (symbol === 'ETHUSDT') {
+          const price = 3530;
+          return {
+            ...snap,
+            klines: snap.klines.map((k, idx) =>
+              idx === snap.klines.length - 1 ? { ...k, close: price } : k,
+            ),
+            recent_trades: [{ ...snap.recent_trades[0], symbol, price }],
+          };
+        }
+        return snap;
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: /ETHUSDT/ }));
+    expect(await screen.findByText('ETHUSDT 等比跟单仓位计算器')).toBeInTheDocument();
+
+    const capitalInput = screen.getByLabelText('我的参考本金');
+    await user.clear(capitalInput);
+    await user.type(capitalInput, '2500.5');
+    await user.click(screen.getByRole('button', { name: '跟单比例 1' }));
+
+    expect(await screen.findByText('面板 44x')).toBeInTheDocument();
+    expect(screen.getByText('全账户动态杠杆')).toBeInTheDocument();
+    expect(screen.getByText('~8.07x')).toBeInTheDocument();
+    expect(screen.getByText('本币等效杠杆')).toBeInTheDocument();
+    expect(screen.getByText('1.54x')).toBeInTheDocument();
+    expect(screen.getByText('(实开 1.54x)')).toBeInTheDocument();
+
+    // Switching copy ratio to 50% updates user's actual opening leverage while keeping trader's symbol leverage
+    await user.click(screen.getByRole('button', { name: '跟单比例 0.5' }));
+    expect(screen.getByText('1.54x')).toBeInTheDocument();
+    expect(screen.getByText('(实开 0.77x)')).toBeInTheDocument();
+
+    // Switching to a symbol without a benchmark position hides 本币等效杠杆 and shows 动态
+    await user.click(screen.getByRole('button', { name: /SOLUSDT/ }));
+    expect(await screen.findByText('SOLUSDT 等比跟单仓位计算器')).toBeInTheDocument();
+    expect(screen.queryByText('面板 44x')).not.toBeInTheDocument();
+    expect(screen.getByText('动态')).toBeInTheDocument();
+    expect(screen.getByText('全账户动态杠杆')).toBeInTheDocument();
+    expect(screen.queryByText('本币等效杠杆')).not.toBeInTheDocument();
   }, 15000);
 });

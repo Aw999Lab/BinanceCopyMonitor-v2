@@ -29,6 +29,7 @@ import {
 import {
   type CopySizerPrefs,
   calculateCopySizing,
+  computeSymbolEffectiveLeverage,
   defaultSymbolTradeSpec,
   estimatePositionLiquidationPrice,
   loadCopySizerPrefs,
@@ -1708,6 +1709,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const stopLossPctNum = Math.max(0, Number(stopLossPctInput) || 0);
   const traderPosNotional =
     activeBenchSymPos && refPrice > 0 ? activeBenchSymPos.qty * refPrice : null;
+  const symbolEffLev = computeSymbolEffectiveLeverage(
+    traderPosNotional,
+    activeBenchSnap?.margin_balance_usdt ?? 0,
+  );
 
   const sizingResult = useMemo(
     () =>
@@ -3180,8 +3185,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           <span className="bn-tiny-btn" style={{ display: 'inline-flex', alignItems: 'center' }}>
             全仓
           </span>
-          <span className="bn-tiny-btn num" style={{ display: 'inline-flex', alignItems: 'center' }}>
-            {activeBenchSymPos?.leverage ? `${activeBenchSymPos.leverage}x` : '动态'}
+          <span
+            className="bn-tiny-btn num"
+            style={{ display: 'inline-flex', alignItems: 'center' }}
+            title={
+              activeBenchSymPos?.leverage
+                ? '带单员该币种面板杠杆（仅决定初始保证金占用，不等于真实账户风控杠杆）'
+                : '带单员当前无该币种固定面板杠杆，按动态净值比例估算'
+            }
+          >
+            {activeBenchSymPos?.leverage
+              ? `面板 ${activeBenchSymPos.leverage_inferred ? '~' : ''}${activeBenchSymPos.leverage}x`
+              : '动态'}
           </span>
           <span
             className="bn-tiny-btn"
@@ -3286,10 +3301,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
             <span style={{ color: 'var(--color-TertiaryText)', display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
-              <span>对标{activeBenchSnap ? ` (${activeBenchSnap.nickname})` : '实际动态杠杆'}</span>
+              <span>全账户动态杠杆</span>
               <HelpTip
-                label="对标实际动态杠杆"
-                text="带单员总持仓名义价值 ÷ 动态保证金权益，反映真实账户杠杆倍数；未选带单员时默认按 1.00x 本金比例估算。"
+                label="全账户动态杠杆"
+                text="带单员全账户所有持仓名义价值合计 ÷ 动态保证金权益；单币算仓以该币种实际持仓占比为准，未持仓该币时回退按此倍数估算。"
               />
             </span>
             {activeBenchSnap ? (
@@ -3302,6 +3317,25 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               <span style={{ color: 'var(--color-TertiaryText)', flexShrink: 0, whiteSpace: 'nowrap' }}>未选带单员 (按 1.00x 估算)</span>
             )}
           </div>
+          {activeBenchSymPos && symbolEffLev !== null && symbolEffLev > 0 && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+              <span style={{ color: 'var(--color-TertiaryText)', display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                <span>本币等效杠杆</span>
+                <HelpTip
+                  label="本币等效杠杆"
+                  text="当前单币持仓名义价值 ÷ 带单员保证金余额；右侧同时列出按跟单比例折算后的实际开仓倍数（折合名义价值 ÷ 我的参考本金）。"
+                />
+              </span>
+              <span style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
+                <b style={{ color: 'var(--color-PrimaryYellow)' }}>{symbolEffLev.toFixed(2)}x</b>
+                {capitalNum > 0 && (
+                  <span style={{ color: 'var(--color-SecondaryText)', marginLeft: 4 }}>
+                    (实开 {sizingResult.effective_ratio_leverage.toFixed(2)}x)
+                  </span>
+                )}
+              </span>
+            </div>
+          )}
           {!activeBenchSnap && (
             <div
               style={{
