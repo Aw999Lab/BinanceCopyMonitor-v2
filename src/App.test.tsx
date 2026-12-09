@@ -4857,4 +4857,183 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByRole('button', { name: '跟单比例 0.75' })).toHaveClass('active');
     expect(screen.getByRole('button', { name: '跟单比例 1' })).not.toHaveClass('active');
   }, 15000);
+
+  it('renders 展开全文与公开评论 as an explicit button, scopes lightbox to thumbnail button only, and resets scrollTo(0,0) on K-line jump (#151)', async () => {
+    const user = userEvent.setup();
+    const longBody = `${'多头趋势延续中，突破前高后回踩支撑位确认。'.repeat(18)} $BNB`;
+    const bridge = createMockBridge({
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [
+          {
+            id: '396800151001',
+            card_type: 'BUZZ_SHORT',
+            is_long_article: false,
+            title: null,
+            body: longBody,
+            author_id: 'Square-Creator-8d26435bce9b',
+            username: 'Square-Creator-8d26435bce9b',
+            author_name: 'crypto hold master',
+            author_avatar: null,
+            author_verified: false,
+            author_verification_type: 0,
+            published_at_sec: 1796540000,
+            images: ['https://img.example/bnb-kline.png'],
+            coin_tags: [
+              {
+                code: 'BNB',
+                futures_symbol: 'BNBUSDT',
+                price: '680.50',
+                price_change_pct: 3.12,
+                logo_url: null,
+              },
+            ],
+            hashtags: [],
+            futures_share: null,
+            quote_post: null,
+            like_count: 18,
+            comment_count: 4,
+            quote_count: 1,
+            share_count: 2,
+            view_count: 2100,
+            web_link: 'https://www.binance.com/zh-CN/square/post/396800151001',
+          },
+        ],
+        has_more: false,
+        fetched_at_ms: 1796540010000,
+      }),
+      getSquareComments: vi.fn().mockResolvedValue({
+        post_id: '396800151001',
+        comments: [
+          {
+            comment_id: 'c-151-1',
+            post_id: '396800151001',
+            square_uid: 'U151',
+            nickname: '看盘老哥',
+            username: 'kanpan',
+            avatar_url: null,
+            verified_type: 0,
+            comment: '这根日线放量很标准',
+            like_count: 3,
+            reply_count: 0,
+            is_author: false,
+            is_pinned: false,
+            is_ai_reply: false,
+            comment_time_label: '10分钟前',
+            comment_timestamp_ms: 1796539400000,
+            parent_comment_id: null,
+            parent_display_name: null,
+          },
+        ],
+        has_more: false,
+        page_index: 1,
+      }),
+    });
+
+    const scrollToMock = vi.fn((xOrOpts?: number | ScrollToOptions, y?: number) => {
+      const nextY = xOrOpts !== null && typeof xOrOpts === 'object' ? (xOrOpts.top ?? 0) : (y ?? 0);
+      document.documentElement.scrollTop = nextY;
+      Object.defineProperty(window, 'scrollY', { value: nextY, configurable: true, writable: true });
+    });
+    const origScrollTo = window.scrollTo;
+    Object.defineProperty(window, 'scrollTo', { value: scrollToMock, configurable: true, writable: true });
+
+    try {
+      render(<App bridge={bridge} />);
+      await user.click(await screen.findByRole('button', { name: '广场' }));
+
+      // 1) Explicit button for 展开全文与公开评论 (4) →
+      const expandBtn = await screen.findByRole('button', { name: /展开全文与公开评论 \(4\)/ });
+      expect(expandBtn).toBeInTheDocument();
+
+      // 2) Thumbnail itself is an explicit button; clicking blank grid area outside thumbnail opens detail instead of lightbox
+      const thumbBtn = screen.getByRole('button', { name: /查看大图 1/ });
+      expect(thumbBtn).toBeInTheDocument();
+      const imgGrid = thumbBtn.closest('.sq-img-grid') as HTMLElement | null;
+      expect(imgGrid).toBeTruthy();
+
+      await user.click(imgGrid!);
+      expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: '广场图片预览' })).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: '← 返回广场' }));
+
+      // 3) Clicking the explicit 展开全文与公开评论 button opens detail + comments
+      await user.click(await screen.findByRole('button', { name: /展开全文与公开评论 \(4\)/ }));
+      expect(await screen.findByText('这根日线放量很标准')).toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: '广场图片预览' })).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: '← 返回广场' }));
+
+      // 4) Clicking the thumbnail button itself opens the lightbox (1 / 1) without opening post detail
+      await user.click(await screen.findByRole('button', { name: /查看大图 1/ }));
+      expect(await screen.findByRole('dialog', { name: '广场图片预览' })).toBeInTheDocument();
+      expect(screen.getByText('1 / 1')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '← 返回广场' })).not.toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: '关闭' }));
+
+      // 5) Simulate scrolled Square page (2400px), open detail -> resets to (0,0), clicking detail comment button does not corrupt saved feed scroll, and ← 返回广场 restores 2400px
+      document.documentElement.scrollTop = 2400;
+      Object.defineProperty(window, 'scrollY', { value: 2400, configurable: true, writable: true });
+      scrollToMock.mockClear();
+
+      await user.click(screen.getByRole('button', { name: /展开全文与公开评论 \(4\)/ }));
+      expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+      expect(scrollToMock).toHaveBeenCalledWith(0, 0);
+
+      // Scroll inside detail and click engagement-bar comment button; must NOT overwrite saved feed scroll (2400)
+      document.documentElement.scrollTop = 700;
+      Object.defineProperty(window, 'scrollY', { value: 700, configurable: true, writable: true });
+      scrollToMock.mockClear();
+      await user.click(screen.getByRole('button', { name: /查看评论 \(4\)/ }));
+      expect(scrollToMock).not.toHaveBeenCalledWith(0, 0);
+
+      // Returning via ← 返回广场 restores original 2400px feed offset
+      await user.click(screen.getByRole('button', { name: '← 返回广场' }));
+      expect(scrollToMock).toHaveBeenCalledWith(0, 2400);
+      expect(window.scrollY).toBe(2400);
+
+      // 6) Opening detail from scrollY === 0, scrolling down inside detail, then returning via ← 返回广场 resets back to (0, 0)
+      document.documentElement.scrollTop = 0;
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true });
+      await user.click(screen.getByRole('button', { name: /展开全文与公开评论 \(4\)/ }));
+      expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+      document.documentElement.scrollTop = 900;
+      Object.defineProperty(window, 'scrollY', { value: 900, configurable: true, writable: true });
+      scrollToMock.mockClear();
+      await user.click(screen.getByRole('button', { name: '← 返回广场' }));
+      expect(scrollToMock).toHaveBeenCalledWith(0, 0);
+      expect(window.scrollY).toBe(0);
+
+      // 7) Switching Square tabs while scrolled inside detail resets scroll to (0, 0)
+      await user.click(screen.getByRole('button', { name: /展开全文与公开评论 \(4\)/ }));
+      expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+      document.documentElement.scrollTop = 1200;
+      Object.defineProperty(window, 'scrollY', { value: 1200, configurable: true, writable: true });
+      scrollToMock.mockClear();
+      const newsBtns = screen.getAllByRole('button', { name: '新闻' });
+      await user.click(newsBtns[newsBtns.length - 1]);
+      expect(scrollToMock).toHaveBeenCalledWith(0, 0);
+      expect(window.scrollY).toBe(0);
+
+      // 8) Re-open detail via 发现 tab, scroll down, jump to $BNB K线→ and confirm scroll resets to (0, 0)
+      const discoverBtns = screen.getAllByRole('button', { name: '发现' });
+      await user.click(discoverBtns[discoverBtns.length - 1]);
+      await user.click(await screen.findByRole('button', { name: /展开全文与公开评论 \(4\)/ }));
+      expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+
+      document.documentElement.scrollTop = 1800;
+      Object.defineProperty(window, 'scrollY', { value: 1800, configurable: true, writable: true });
+      scrollToMock.mockClear();
+
+      await user.click(screen.getByRole('button', { name: /\$BNB.*K线→/ }));
+      await waitFor(() => {
+        expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('BNBUSDT', '15m');
+        expect(scrollToMock).toHaveBeenCalledWith(0, 0);
+      });
+      expect(document.documentElement.scrollTop).toBe(0);
+      expect(window.scrollY).toBe(0);
+    } finally {
+      Object.defineProperty(window, 'scrollTo', { value: origScrollTo, configurable: true, writable: true });
+    }
+  }, 15000);
 });
