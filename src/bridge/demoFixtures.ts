@@ -1,5 +1,6 @@
 import { defaultSymbolTradeSpec } from '../features/futures/copySizing';
 import type {
+  BacktestReport,
   DerivativesOverview,
   ElfAnomalyItem,
   FuturesMarketSnapshot,
@@ -7,11 +8,14 @@ import type {
   LobbyPage,
   LobbyTraderCard,
   PriceAlertRule,
+  SimulatedTrade,
   SparklinePoint,
   SquareCommentsPage,
   SquareFeedPage,
   SquarePost,
   StoredAlertRecord,
+  StrategyDashboardState,
+  StrategyPreset,
   TickerTick,
   TraderFullSnapshot,
   WatchedSquareCreatorRecord,
@@ -1004,5 +1008,248 @@ export function buildDemoSquareComments(postId: string): SquareCommentsPage {
         parent_display_name: null,
       },
     ],
+  };
+}
+
+export function buildDemoStrategyState(): StrategyDashboardState {
+  return {
+    config: {
+      auto_enabled: true,
+      mode: 'Paper',
+      preset: 'RegimeAdaptive',
+      symbols: ['BTCUSDT', 'ETHUSDT', 'MUUSDT', 'SNDKUSDT', 'CLUSDT'],
+      interval: '15m',
+      risk: {
+        risk_per_trade_pct: 1.0,
+        max_leverage: 5,
+        daily_max_drawdown_pct: 3.0,
+        max_open_positions: 2,
+        initial_capital_usdt: 1000,
+      },
+      ai_filter: {
+        enabled: true,
+        endpoint_url: 'https://api.openai.com/v1/chat/completions',
+        model: 'gpt-4o-mini',
+        timeout_secs: 6,
+      },
+    },
+    portfolio: {
+      initial_capital_usdt: 1000,
+      available_margin_usdt: 720.5,
+      equity_usdt: 1148.6,
+      daily_anchor_equity_usdt: 1118.4,
+      last_day_bucket: 0,
+      circuit_breaker_reason: null,
+      kill_switch_triggered: false,
+      open_positions: [
+        {
+          symbol: 'BTCUSDT',
+          side: 'Long',
+          qty: 0.012,
+          entry_price: 95120.0,
+          mark_price: 96420.5,
+          stop_price: 93850.0,
+          take_profit_price: 98200.0,
+          liquidation_price: 76980.0,
+          leverage: 5,
+          margin_used_usdt: 228.29,
+          unrealized_pnl_usdt: 15.61,
+          pyramid_count: 0,
+          opened_at_ms: BASE_NOW - 5_400_000,
+        },
+        {
+          symbol: 'ETHUSDT',
+          side: 'Long',
+          qty: 0.28,
+          entry_price: 3568.0,
+          mark_price: 3620.25,
+          stop_price: 3495.0,
+          take_profit_price: 3740.0,
+          liquidation_price: 2912.0,
+          leverage: 5,
+          margin_used_usdt: 199.81,
+          unrealized_pnl_usdt: 14.63,
+          pyramid_count: 0,
+          opened_at_ms: BASE_NOW - 3_600_000,
+        },
+      ],
+      closed_trades: [],
+      last_regime: 'Trending',
+    },
+    logs: [
+      {
+        timestamp_ms: BASE_NOW - 180_000,
+        level: 'INFO',
+        symbol: 'BTCUSDT',
+        message: 'RegimeAdaptive 识别 Trending 多头趋势 (ADX 28.4)，开多 0.012 BTC @ 95,120.00，硬止损 93,850.00',
+      },
+      {
+        timestamp_ms: BASE_NOW - 120_000,
+        level: 'INFO',
+        symbol: 'ETHUSDT',
+        message: 'EMA20/50 顺势回踩确认，开多 0.28 ETH @ 3,568.00，单笔止损风险 0.92%',
+      },
+      {
+        timestamp_ms: BASE_NOW - 60_000,
+        level: 'INFO',
+        symbol: 'RISK',
+        message: 'AI 共振过滤通过（顺应多头结构），当前 2/2 仓位运行中，日内净值 +2.70%',
+      },
+      {
+        timestamp_ms: BASE_NOW - 15_000,
+        level: 'INFO',
+        symbol: 'SYSTEM',
+        message: '模拟盘引擎已同步 5 标的 15m 已收盘 K 线，RiskGuard 风控护栏正常',
+      },
+    ],
+  };
+}
+
+interface PresetFixtureSpec {
+  label: string;
+  retPct: number;
+  maxDdPct: number;
+  winRatePct: number;
+  profitFactor: number;
+  sharpe: number;
+  totalTrades: number;
+  liquidations: number;
+  equities: number[];
+  samplePnls: Array<{ side: 'Long' | 'Short'; reason: string; pnlUsdt: number; pnlPct: number }>;
+}
+
+const PRESET_FIXTURES: Record<StrategyPreset, PresetFixtureSpec> = {
+  RegimeAdaptive: {
+    label: 'AI 市场状态自适应 (推荐)',
+    retPct: 14.8,
+    maxDdPct: 4.2,
+    winRatePct: 56.2,
+    profitFactor: 2.18,
+    sharpe: 2.04,
+    totalTrades: 16,
+    liquidations: 0,
+    equities: [1000, 1012, 1004, 1028, 1046, 1039, 1068, 1084, 1072, 1098, 1114, 1129, 1148.0],
+    samplePnls: [
+      { side: 'Long', reason: '2R移动止盈', pnlUsdt: 42.5, pnlPct: 4.1 },
+      { side: 'Short', reason: 'ATR硬止损', pnlUsdt: -12.8, pnlPct: -1.1 },
+      { side: 'Long', reason: '趋势追踪平仓', pnlUsdt: 36.2, pnlPct: 3.3 },
+      { side: 'Long', reason: '布林上轨止盈', pnlUsdt: 28.4, pnlPct: 2.6 },
+      { side: 'Short', reason: '趋势反转平仓', pnlUsdt: 19.6, pnlPct: 1.8 },
+      { side: 'Long', reason: 'ATR硬止损', pnlUsdt: -11.4, pnlPct: -1.0 },
+    ],
+  },
+  TrendBreakout: {
+    label: '趋势突破跟踪 (低回撤)',
+    retPct: 11.2,
+    maxDdPct: 3.85,
+    winRatePct: 45.0,
+    profitFactor: 1.94,
+    sharpe: 1.76,
+    totalTrades: 20,
+    liquidations: 0,
+    equities: [1000, 994, 1011, 1005, 1034, 1029, 1052, 1044, 1071, 1086, 1095, 1104, 1112.0],
+    samplePnls: [
+      { side: 'Long', reason: '2R减半+追踪止盈', pnlUsdt: 48.2, pnlPct: 4.6 },
+      { side: 'Long', reason: '2 ATR硬止损', pnlUsdt: -11.9, pnlPct: -1.1 },
+      { side: 'Short', reason: '通道破位止盈', pnlUsdt: 33.4, pnlPct: 3.1 },
+      { side: 'Long', reason: '2 ATR硬止损', pnlUsdt: -10.5, pnlPct: -1.0 },
+      { side: 'Long', reason: '趋势追踪平仓', pnlUsdt: 39.8, pnlPct: 3.7 },
+      { side: 'Short', reason: '保本止损', pnlUsdt: 2.1, pnlPct: 0.2 },
+    ],
+  },
+  MeanReversion: {
+    label: '均值回归反打 (高胜率)',
+    retPct: 8.6,
+    maxDdPct: 3.4,
+    winRatePct: 66.7,
+    profitFactor: 1.72,
+    sharpe: 1.58,
+    totalTrades: 18,
+    liquidations: 0,
+    equities: [1000, 1008, 1016, 1011, 1025, 1034, 1029, 1046, 1058, 1054, 1069, 1078, 1086.0],
+    samplePnls: [
+      { side: 'Long', reason: '布林中轨止盈', pnlUsdt: 18.4, pnlPct: 1.8 },
+      { side: 'Short', reason: 'RSI回归止盈', pnlUsdt: 16.9, pnlPct: 1.6 },
+      { side: 'Long', reason: '单边暴跌硬止损', pnlUsdt: -14.2, pnlPct: -1.3 },
+      { side: 'Short', reason: '布林中轨止盈', pnlUsdt: 21.1, pnlPct: 2.0 },
+      { side: 'Long', reason: 'RSI超卖反弹止盈', pnlUsdt: 15.8, pnlPct: 1.5 },
+      { side: 'Long', reason: '布林中轨止盈', pnlUsdt: 14.3, pnlPct: 1.4 },
+    ],
+  },
+  CompoundRollingExp: {
+    label: '小资金浮盈滚仓实验 (高风险)',
+    retPct: -38.4,
+    maxDdPct: 49.5,
+    winRatePct: 28.0,
+    profitFactor: 0.62,
+    sharpe: -0.9,
+    totalTrades: 25,
+    liquidations: 1,
+    equities: [1000, 1068, 1142, 1095, 1218, 986, 892, 945, 782, 704, 658, 634, 616.0],
+    samplePnls: [
+      { side: 'Long', reason: '逆势插针强平', pnlUsdt: -214.5, pnlPct: -24.8 },
+      { side: 'Long', reason: '金字塔加仓止盈', pnlUsdt: 96.4, pnlPct: 9.2 },
+      { side: 'Short', reason: '滚仓回吐止损', pnlUsdt: -68.2, pnlPct: -7.1 },
+      { side: 'Long', reason: '高杠杆强平', pnlUsdt: -118.0, pnlPct: -14.5 },
+      { side: 'Short', reason: '滚仓止盈', pnlUsdt: 54.0, pnlPct: 6.4 },
+      { side: 'Long', reason: '硬止损', pnlUsdt: -49.5, pnlPct: -5.2 },
+    ],
+  },
+};
+
+export function buildDemoBacktestReport(
+  symbol: string,
+  interval: string,
+  preset: StrategyPreset,
+): BacktestReport {
+  const spec = PRESET_FIXTURES[preset];
+  let peak = spec.equities[0];
+  const equity_curve = spec.equities.map((eq, idx) => {
+    peak = Math.max(peak, eq);
+    const dd = peak > 0 ? Number((((peak - eq) / peak) * 100).toFixed(2)) : 0;
+    return {
+      timestamp_ms: BASE_NOW - (spec.equities.length - 1 - idx) * 3_600_000,
+      equity_usdt: eq,
+      drawdown_pct: dd,
+    };
+  });
+
+  const trades: SimulatedTrade[] = spec.samplePnls.map((item, idx) => {
+    const openedAt = BASE_NOW - (spec.samplePnls.length - idx) * 7_200_000;
+    return {
+      id: `${preset}-${idx + 1}`,
+      symbol,
+      side: item.side,
+      entry_price: 94800 + idx * 240,
+      exit_price: 94800 + idx * 240 + (item.pnlUsdt >= 0 ? 680 : -320),
+      qty: 0.025,
+      leverage: preset === 'CompoundRollingExp' ? 15 : 5,
+      pnl_usdt: item.pnlUsdt,
+      pnl_pct: item.pnlPct,
+      fee_usdt: 1.45,
+      close_reason: item.reason,
+      opened_at_ms: openedAt,
+      closed_at_ms: openedAt + 2_700_000,
+    };
+  });
+
+  return {
+    symbol,
+    interval,
+    preset,
+    preset_label: spec.label,
+    high_risk: preset === 'CompoundRollingExp',
+    bar_count: 240,
+    initial_capital_usdt: 1000,
+    final_equity_usdt: Number((1000 * (1 + spec.retPct / 100)).toFixed(2)),
+    total_return_pct: spec.retPct,
+    max_drawdown_pct: spec.maxDdPct,
+    win_rate_pct: spec.winRatePct,
+    profit_factor: spec.profitFactor,
+    sharpe_ratio: spec.sharpe,
+    total_trades: spec.totalTrades,
+    liquidation_count: spec.liquidations,
+    equity_curve,
+    trades,
   };
 }

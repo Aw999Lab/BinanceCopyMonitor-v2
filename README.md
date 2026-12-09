@@ -80,7 +80,16 @@
   <br><sub>▲ 衍生品筹码墙与短线精灵实时异动流</sub>
 </p>
 
-### 3. 纯净只读币安广场 & 离线交易学院
+### 3. 量化 + AI 策略引擎（历史回测 · 模拟盘 · Testnet 托管）
+
+支持 4 套策略预设基于币安实盘 K 线横向回测（含双边吃单费与滑点），提供本地 Paper 模拟盘与 `testnet.binancefuture.com` 自动托管、RiskGuard 硬风控底线、AI 行情共振二次过滤与紧急一键全平（Kill Switch）。
+
+<p align="center">
+  <img src="./docs/screenshots/ai-strategy.png" width="100%" alt="AI 策略回测对比与模拟盘托管">
+  <br><sub>▲ AI 策略工作台：4 套策略历史回测对比、资金曲线预览、RiskGuard 硬风控与模拟盘实时持仓</sub>
+</p>
+
+### 4. 纯净只读币安广场 & 离线交易学院
 
 <details>
 <summary>展开查看：币安广场只读终端 & 12 节离线实战学院截图</summary>
@@ -96,7 +105,7 @@
 </p>
 </details>
 
-### 4. Android 手机端原生竖屏适配（`.apk` 直装）
+### 5. Android 手机端原生竖屏适配（`.apk` 直装）
 
 同一套 Rust 引擎与 React 自适应界面原生编译，手机端同样保留 K 线清算带叠图、隐藏跟单穿透与短线精灵异动流。
 
@@ -123,7 +132,7 @@
 
 | 操作系统 | 架构 | 推荐产物 |
 | --- | --- | --- |
-| **Windows 10 / 11** | `amd64` / `arm64` | `*-windows-amd64-setup.exe`（安装包）或 `*-windows-amd64.exe`（免安装便携版） |
+| **Windows 10 / 11** | `amd64` / `arm64` | `*-windows-amd64-setup.exe` / `*-windows-arm64-setup.exe`（安装包）或 `*-windows-amd64.exe` / `*-windows-arm64.exe`（免安装便携版） |
 | **macOS** | Apple Silicon / Intel | `*-darwin-arm64.dmg` / `*-darwin-amd64.dmg` |
 | **Linux** | `amd64` / `arm64` | `*-linux-amd64.deb` / `*-linux-arm64.deb` |
 | **Android** | `arm64` | `*-android-arm64.apk`（已签名，手机直接安装） |

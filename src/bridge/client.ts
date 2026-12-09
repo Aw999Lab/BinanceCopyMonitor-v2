@@ -621,17 +621,26 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<StrategyDashboardState>('get_strategy_state');
     }
-    return { ...localStrategyState };
+    const st = await getOrInitLocalStrategyState();
+    return structuredClone(st);
   },
 
   async saveStrategyConfig(config: StrategyConfig) {
     if (isTauriRuntime()) {
       return invoke<StrategyDashboardState>('save_strategy_config', { config });
     }
+    const baseState = await getOrInitLocalStrategyState();
+    if (config.auto_enabled && baseState.portfolio.kill_switch_triggered) {
+      throw new Error('模拟盘已触发熔断/Kill Switch，请先重置模拟盘解除熔断后再开启自动托管');
+    }
     const clampNum = (v: number, min: number, max: number, fallback: number) =>
       Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+    const normalizedSymbols = config.symbols
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
     const safeConfig: StrategyConfig = {
-      ...config,
+      ...structuredClone(config),
+      symbols: normalizedSymbols.length > 0 ? normalizedSymbols : [...baseState.config.symbols],
       risk: {
         ...config.risk,
         risk_per_trade_pct: clampNum(config.risk.risk_per_trade_pct, 0.25, 5, 1),
@@ -642,7 +651,7 @@ export const defaultBridge: BcmBridge = {
       },
     };
     localStrategyState = {
-      ...localStrategyState,
+      ...baseState,
       config: safeConfig,
       logs: [
         {
@@ -651,10 +660,10 @@ export const defaultBridge: BcmBridge = {
           symbol: 'SYSTEM',
           message: `[浏览器预览] 已更新策略配置 (${safeConfig.preset})`,
         },
-        ...localStrategyState.logs,
+        ...baseState.logs,
       ],
     };
-    return { ...localStrategyState };
+    return structuredClone(localStrategyState);
   },
 
   async runStrategyBacktest(
@@ -671,7 +680,8 @@ export const defaultBridge: BcmBridge = {
         limit,
       });
     }
-    return buildMockBacktestReport(symbol, interval, preset);
+    const { buildDemoBacktestReport } = await loadDemoFixtures();
+    return buildDemoBacktestReport(symbol, interval, preset);
   },
 
   async compareStrategyPresets(symbol: string, interval: string, limit = 240) {
@@ -682,13 +692,14 @@ export const defaultBridge: BcmBridge = {
         limit,
       });
     }
+    const { buildDemoBacktestReport } = await loadDemoFixtures();
     const presets: StrategyPreset[] = [
       'RegimeAdaptive',
       'TrendBreakout',
       'MeanReversion',
       'CompoundRollingExp',
     ];
-    return presets.map((p) => buildMockBacktestReport(symbol, interval, p));
+    return presets.map((p) => buildDemoBacktestReport(symbol, interval, p));
   },
 
   async resetPaperPortfolio(initialCapitalUsdt: number) {
@@ -698,14 +709,15 @@ export const defaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<StrategyDashboardState>('reset_paper_portfolio', { initialCapitalUsdt: safeCap });
     }
+    const baseState = await getOrInitLocalStrategyState();
     localStrategyState = {
-      ...localStrategyState,
+      ...baseState,
       config: {
-        ...localStrategyState.config,
-        risk: { ...localStrategyState.config.risk, initial_capital_usdt: safeCap },
+        ...baseState.config,
+        risk: { ...baseState.config.risk, initial_capital_usdt: safeCap },
       },
       portfolio: {
-        ...localStrategyState.portfolio,
+        ...baseState.portfolio,
         initial_capital_usdt: safeCap,
         available_margin_usdt: safeCap,
         equity_usdt: safeCap,
@@ -713,25 +725,46 @@ export const defaultBridge: BcmBridge = {
         circuit_breaker_reason: null,
         kill_switch_triggered: false,
         open_positions: [],
+        closed_trades: [],
       },
+      logs: [
+        {
+          timestamp_ms: Date.now(),
+          level: 'INFO',
+          symbol: 'SYSTEM',
+          message: `[浏览器预览] 模拟盘本金已重置为 ${safeCap} USDT，熔断锁已解除`,
+        },
+        ...baseState.logs,
+      ],
     };
-    return { ...localStrategyState };
+    return structuredClone(localStrategyState);
   },
 
   async triggerStrategyKillSwitch() {
     if (isTauriRuntime()) {
       return invoke<StrategyDashboardState>('trigger_strategy_kill_switch');
     }
+    const baseState = await getOrInitLocalStrategyState();
     localStrategyState = {
-      ...localStrategyState,
-      config: { ...localStrategyState.config, auto_enabled: false },
+      ...baseState,
+      config: { ...baseState.config, auto_enabled: false },
       portfolio: {
-        ...localStrategyState.portfolio,
+        ...baseState.portfolio,
+        available_margin_usdt: baseState.portfolio.equity_usdt,
         kill_switch_triggered: true,
         open_positions: [],
       },
+      logs: [
+        {
+          timestamp_ms: Date.now(),
+          level: 'WARN',
+          symbol: 'RISK',
+          message: '[浏览器预览] 已触发 Kill Switch 紧急全平并暂停自动托管',
+        },
+        ...baseState.logs,
+      ],
     };
-    return { ...localStrategyState };
+    return structuredClone(localStrategyState);
   },
 
   async testTestnetConnection() {
@@ -755,76 +788,24 @@ export const defaultBridge: BcmBridge = {
   },
 };
 
-let localStrategyState: StrategyDashboardState = {
-  config: {
-    auto_enabled: false,
-    mode: 'Paper',
-    preset: 'RegimeAdaptive',
-    symbols: ['BTCUSDT', 'ETHUSDT', 'MUUSDT', 'SNDKUSDT', 'CLUSDT'],
-    interval: '15m',
-    risk: {
-      risk_per_trade_pct: 1.0,
-      max_leverage: 5,
-      daily_max_drawdown_pct: 3.0,
-      max_open_positions: 2,
-      initial_capital_usdt: 1000,
-    },
-    ai_filter: {
-      enabled: false,
-      endpoint_url: 'https://api.openai.com/v1/chat/completions',
-      model: 'gpt-4o-mini',
-      timeout_secs: 6,
-    },
-  },
-  portfolio: {
-    initial_capital_usdt: 1000,
-    available_margin_usdt: 1000,
-    equity_usdt: 1000,
-    daily_anchor_equity_usdt: 1000,
-    last_day_bucket: 0,
-    circuit_breaker_reason: null,
-    kill_switch_triggered: false,
-    open_positions: [],
-    closed_trades: [],
-    last_regime: 'Ranging',
-  },
-  logs: [],
-};
+let localStrategyState: StrategyDashboardState | null = null;
+let localStrategyInitPromise: Promise<StrategyDashboardState> | null = null;
 
-function buildMockBacktestReport(
-  symbol: string,
-  interval: string,
-  preset: StrategyPreset,
-): import('./types').BacktestReport {
-  const labels: Record<StrategyPreset, string> = {
-    RegimeAdaptive: 'AI 市场状态自适应 (推荐)',
-    TrendBreakout: '趋势突破跟踪 (低回撤)',
-    MeanReversion: '均值回归反打 (高胜率)',
-    CompoundRollingExp: '小资金浮盈滚仓实验 (高风险)',
-  };
-  const ret =
-    preset === 'RegimeAdaptive' ? 14.8 : preset === 'TrendBreakout' ? 11.2 : preset === 'MeanReversion' ? 8.6 : -38.4;
-  return {
-    symbol,
-    interval,
-    preset,
-    preset_label: labels[preset],
-    high_risk: preset === 'CompoundRollingExp',
-    bar_count: 240,
-    initial_capital_usdt: 1000,
-    final_equity_usdt: Number((1000 * (1 + ret / 100)).toFixed(2)),
-    total_return_pct: ret,
-    max_drawdown_pct: preset === 'CompoundRollingExp' ? 49.5 : preset === 'MeanReversion' ? 3.4 : 4.2,
-    win_rate_pct: preset === 'MeanReversion' ? 66.7 : preset === 'RegimeAdaptive' ? 56.2 : preset === 'TrendBreakout' ? 45.0 : 28.0,
-    profit_factor: preset === 'CompoundRollingExp' ? 0.62 : 2.15,
-    sharpe_ratio: preset === 'CompoundRollingExp' ? -0.9 : 2.04,
-    total_trades: 16,
-    liquidation_count: preset === 'CompoundRollingExp' ? 1 : 0,
-    equity_curve: [
-      { timestamp_ms: 1, equity_usdt: 1000, drawdown_pct: 0 },
-      { timestamp_ms: 2, equity_usdt: 1045, drawdown_pct: 0 },
-      { timestamp_ms: 3, equity_usdt: Number((1000 * (1 + ret / 100)).toFixed(2)), drawdown_pct: 2.1 },
-    ],
-    trades: [],
-  };
+async function getOrInitLocalStrategyState(): Promise<StrategyDashboardState> {
+  if (localStrategyState) {
+    return localStrategyState;
+  }
+  if (!localStrategyInitPromise) {
+    localStrategyInitPromise = loadDemoFixtures()
+      .then(({ buildDemoStrategyState }) => {
+        if (!localStrategyState) {
+          localStrategyState = buildDemoStrategyState();
+        }
+        return localStrategyState;
+      })
+      .finally(() => {
+        localStrategyInitPromise = null;
+      });
+  }
+  return localStrategyInitPromise;
 }
