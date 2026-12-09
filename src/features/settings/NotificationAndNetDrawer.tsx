@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
+import { handleTablistKeyDown, trapFocusKeyDown } from '../../design-system/a11y';
 import {
   analyzeNetworkHealth,
   type NetworkQuickActionKind,
@@ -149,6 +150,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const proxySaveSeqRef = useRef(0);
   const hasLocalProbeRef = useRef(false);
   const customProxyInputRef = useRef<HTMLInputElement | null>(null);
+  const drawerRef = useRef<HTMLElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
   const lastSyncedCustomProxyUrlRef = useRef(
     settings.proxy_mode.kind === 'custom_proxy' ? settings.proxy_mode.url : '',
   );
@@ -156,6 +161,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   useEffect(() => {
     latestSettingsRef.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     if (
@@ -198,20 +207,42 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    document.documentElement.classList.add('bn-drawer-open');
     void bridge.getSecretStatus().then((st) => {
       if (!cancelled) setSecretStatus(st);
     });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, bridge]);
+
+  useEffect(() => {
+    if (!open) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    document.documentElement.classList.add('bn-drawer-open');
+    if (drawerRef.current && !drawerRef.current.contains(document.activeElement)) {
+      (closeBtnRef.current ?? drawerRef.current).focus({ preventScroll: true });
+    }
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') onClose();
+      if (ev.key === 'Escape') {
+        onCloseRef.current();
+        return;
+      }
+      if (ev.key === 'Tab' && drawerRef.current) {
+        trapFocusKeyDown(ev, drawerRef.current);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      cancelled = true;
       document.documentElement.classList.remove('bn-drawer-open');
       window.removeEventListener('keydown', onKeyDown);
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus({ preventScroll: true });
+      }
     };
-  }, [open, bridge, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -608,6 +639,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   return (
     <div className="bn-drawer-backdrop" onClick={onClose}>
       <aside
+        ref={drawerRef}
+        tabIndex={-1}
         className="bn-drawer"
         role="dialog"
         aria-modal="true"
@@ -627,14 +660,23 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
           }}
         >
           <span style={{ fontSize: 16, fontWeight: 700 }}>通知电话与免梯网络中枢</span>
-          <button type="button" className="bn-tiny-btn" onClick={onClose}>
+          <button ref={closeBtnRef} type="button" className="bn-tiny-btn" onClick={onClose}>
             关闭
           </button>
         </div>
 
-        <div className="bn-line-tabs bn-drawer-tabs" style={{ flexShrink: 0 }}>
+        <div
+          className="bn-line-tabs bn-drawer-tabs"
+          role="tablist"
+          aria-label="设置与网络分类"
+          onKeyDown={handleTablistKeyDown}
+          style={{ flexShrink: 0 }}
+        >
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === 'notify'}
+            tabIndex={activeTab === 'notify' ? 0 : -1}
             className={`bn-line-tab ${activeTab === 'notify' ? 'active' : ''}`}
             onClick={() => setActiveTab('notify')}
           >
@@ -642,6 +684,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === 'network'}
+            tabIndex={activeTab === 'network' ? 0 : -1}
             className={`bn-line-tab ${activeTab === 'network' ? 'active' : ''}`}
             onClick={() => setActiveTab('network')}
           >
@@ -649,6 +694,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === 'api'}
+            tabIndex={activeTab === 'api' ? 0 : -1}
             className={`bn-line-tab ${activeTab === 'api' ? 'active' : ''}`}
             onClick={() => setActiveTab('api')}
           >
@@ -656,6 +704,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === 'update'}
+            tabIndex={activeTab === 'update' ? 0 : -1}
             className={`bn-line-tab ${activeTab === 'update' ? 'active' : ''}`}
             onClick={() => setActiveTab('update')}
           >

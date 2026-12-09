@@ -20,6 +20,7 @@ import type {
   WatchedTraderRecord,
 } from '../../bridge/types';
 import { HelpTip } from '../../design-system/HelpTip';
+import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
 import {
   DepthAskOnlyIcon,
   DepthBidOnlyIcon,
@@ -2596,6 +2597,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         {/* Bottom Panel */}
         <div ref={bottomPanelRef} className="f-panel f-bottom-panel" style={{ minHeight: 150 }}>
           <div
+            role="tablist"
+            aria-label="合约工作台底部面板"
+            onKeyDown={handleTablistKeyDown}
             style={{
               minHeight: 36,
               padding: '4px 12px',
@@ -2608,6 +2612,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           >
             <button
               type="button"
+              role="tab"
+              aria-selected={bottomTab === 'watched_positions'}
+              tabIndex={bottomTab === 'watched_positions' ? 0 : -1}
               className={`bn-pill-tab ${bottomTab === 'watched_positions' ? 'active' : ''}`}
               onClick={() => onChangeBottomTab('watched_positions')}
             >
@@ -2615,6 +2622,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={bottomTab === 'alerts'}
+              tabIndex={bottomTab === 'alerts' ? 0 : -1}
               className={`bn-pill-tab ${bottomTab === 'alerts' ? 'active' : ''}`}
               onClick={() => onChangeBottomTab('alerts')}
             >
@@ -2622,6 +2632,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={bottomTab === 'personal_compare'}
+              tabIndex={bottomTab === 'personal_compare' ? 0 : -1}
               className={`bn-pill-tab ${bottomTab === 'personal_compare' ? 'active' : ''}`}
               onClick={() => onChangeBottomTab('personal_compare')}
             >
@@ -2764,11 +2777,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     {allWatchedPositions.map((row) => (
                       <tr
                         key={`${row.portfolioId}-${row.pos.symbol}-${row.pos.side}`}
-                        style={{ cursor: 'pointer' }}
-                        onClick={() => {
-                          onChangeSymbol(row.pos.symbol.toUpperCase());
-                          onChangeBenchmarkTrader(row.portfolioId);
-                        }}
+                        {...interactiveRowProps(
+                          `切换至 ${row.pos.symbol} 并对标 ${row.nickname}`,
+                          () => {
+                            onChangeSymbol(row.pos.symbol.toUpperCase());
+                            onChangeBenchmarkTrader(row.portfolioId);
+                          },
+                        )}
                       >
                         <td style={{ fontWeight: 600 }}>{row.nickname}</td>
                         <td>
@@ -2968,8 +2983,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                           return (
                             <tr
                               key={`${row.symbol}-${row.side}`}
-                              style={{ cursor: 'pointer' }}
-                              onClick={() => onChangeSymbol(row.symbol.toUpperCase())}
+                              {...interactiveRowProps(`切换至 ${row.symbol} 合约图`, () =>
+                                onChangeSymbol(row.symbol.toUpperCase()),
+                              )}
                             >
                               <td>
                                 <b>{row.symbol}</b>
@@ -3230,9 +3246,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               gap: 4,
             }}
           >
-            <div style={{ display: 'flex', gap: 4 }}>
+            <div role="tablist" aria-label="盘口动态切换" onKeyDown={handleTablistKeyDown} style={{ display: 'flex', gap: 4 }}>
               <button
                 type="button"
+                role="tab"
+                aria-selected={midTab === 'anomaly'}
+                tabIndex={midTab === 'anomaly' ? 0 : -1}
                 className={`bn-pill-tab ${midTab === 'anomaly' ? 'active' : ''}`}
                 onClick={() => setMidTab('anomaly')}
               >
@@ -3240,6 +3259,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={midTab === 'trades'}
+                tabIndex={midTab === 'trades' ? 0 : -1}
                 className={`bn-pill-tab ${midTab === 'trades' ? 'active' : ''}`}
                 onClick={() => setMidTab('trades')}
               >

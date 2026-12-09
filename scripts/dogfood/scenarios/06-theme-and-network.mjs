@@ -47,7 +47,10 @@ export async function run(page, ctx) {
   const drawer = page.locator('aside[aria-label="通知与网络配置抽屉"]');
   await drawer.waitFor({ state: 'visible', timeout: 5000 });
 
-  await drawer.getByRole('button', { name: '免梯网络', exact: true }).click();
+  const netTabRole = drawer.getByRole('tab', { name: '免梯网络', exact: true });
+  const netBtnRole = drawer.getByRole('button', { name: '免梯网络', exact: true });
+  const netTab = typeof netTabRole.or === 'function' ? netTabRole.or(netBtnRole).first() : netBtnRole;
+  await netTab.click();
   await drawer.getByRole('button', { name: /立即并发重测|测速中/ }).click();
 
   await page.waitForFunction(

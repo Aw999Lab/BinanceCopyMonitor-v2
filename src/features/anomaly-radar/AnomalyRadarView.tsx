@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { HelpTip } from '../../design-system/HelpTip';
+import { handleTablistKeyDown } from '../../design-system/a11y';
 import type {
   AnomalyKind,
   AnomalyRuleConfig,
@@ -443,7 +444,10 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   useEffect(() => {
-    setHoverIdx(null);
+    setHoverIdx((prev) => {
+      if (!model || model.points.length === 0 || prev === null) return null;
+      return Math.min(prev, model.points.length - 1);
+    });
   }, [model]);
 
   if (!model) {
@@ -497,10 +501,34 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
 
       <div style={{ flex: 1, minWidth: 0 }}>
         <div
+          tabIndex={0}
+          className="ar-oi-chart-interactive"
           aria-label="合约持仓量 (OI) 趋势图"
+          aria-roledescription="交互式趋势图"
           style={{ position: 'relative', height: h, cursor: 'crosshair', touchAction: 'none' }}
           onMouseMove={(e) => updateHoverByClientX(e.clientX, e.currentTarget)}
           onMouseLeave={() => setHoverIdx(null)}
+          onBlur={() => setHoverIdx(null)}
+          onKeyDown={(e) => {
+            if (model.points.length === 0) return;
+            if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              setHoverIdx((prev) => (prev === null ? 0 : Math.min(model.points.length - 1, prev + 1)));
+            } else if (e.key === 'ArrowLeft') {
+              e.preventDefault();
+              setHoverIdx((prev) =>
+                prev === null ? model.points.length - 1 : Math.max(0, prev - 1),
+              );
+            } else if (e.key === 'Home') {
+              e.preventDefault();
+              setHoverIdx(0);
+            } else if (e.key === 'End') {
+              e.preventDefault();
+              setHoverIdx(model.points.length - 1);
+            } else if (e.key === 'Escape') {
+              setHoverIdx(null);
+            }
+          }}
           onTouchStart={(e) => {
             if (e.touches[0]) updateHoverByClientX(e.touches[0].clientX, e.currentTarget);
           }}
@@ -1118,22 +1146,35 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             ))}
           </div>
 
-          <button
-            type="button"
-            className={subTab === 'dashboard' ? 'bn-btn-yellow' : 'bn-btn-gray'}
-            style={{ height: 30, padding: '0 12px', fontSize: 12 }}
-            onClick={() => setSubTab('dashboard')}
+          <div
+            role="tablist"
+            aria-label="数据与异动视图切换"
+            onKeyDown={handleTablistKeyDown}
+            style={{ display: 'flex', gap: 8 }}
           >
-            衍生品与短线精灵同屏
-          </button>
-          <button
-            type="button"
-            className={subTab === 'rules' ? 'bn-btn-yellow' : 'bn-btn-gray'}
-            style={{ height: 30, padding: '0 12px', fontSize: 12 }}
-            onClick={() => setSubTab('rules')}
-          >
-            电话预警与异动阈值 ({rules.filter((r) => r.enabled).length})
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === 'dashboard'}
+              tabIndex={subTab === 'dashboard' ? 0 : -1}
+              className={subTab === 'dashboard' ? 'bn-btn-yellow' : 'bn-btn-gray'}
+              style={{ height: 30, padding: '0 12px', fontSize: 12 }}
+              onClick={() => setSubTab('dashboard')}
+            >
+              衍生品与短线精灵同屏
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === 'rules'}
+              tabIndex={subTab === 'rules' ? 0 : -1}
+              className={subTab === 'rules' ? 'bn-btn-yellow' : 'bn-btn-gray'}
+              style={{ height: 30, padding: '0 12px', fontSize: 12 }}
+              onClick={() => setSubTab('rules')}
+            >
+              电话预警与异动阈值 ({rules.filter((r) => r.enabled).length})
+            </button>
+          </div>
           <button
             type="button"
             className="bn-tiny-btn"

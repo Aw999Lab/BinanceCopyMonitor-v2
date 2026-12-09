@@ -841,7 +841,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     expect(screen.queryByRole('button', { name: '网络测速诊断' })).not.toBeInTheDocument();
     await user.click(await screen.findByRole('button', { name: '立即并发重测' }));
 
@@ -956,7 +956,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText(/\+14\.000/)).toBeInTheDocument();
 
     // Switch to visual Operation Timeline tab
-    await user.click(screen.getByRole('button', { name: /操作时间线/ }));
+    await user.click(screen.getByRole('tab', { name: /操作时间线/ }));
     expect(await screen.findByText(/合并4笔成交/)).toBeInTheDocument();
     expect(screen.getByText(/\+15,300\.00/)).toBeInTheDocument();
 
@@ -1047,11 +1047,11 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     // 1) Futures bottom panel has 监控带单持仓 tab showing live penetrated BTCUSDT position
-    await user.click(await screen.findByRole('button', { name: /监控带单持仓/ }));
+    await user.click(await screen.findByRole('tab', { name: /监控带单持仓/ }));
     expect(await screen.findByText(/\+14\.000/)).toBeInTheDocument();
 
     // 2) Switch back to alert log tab and verify incoming onAlertEvent refreshes listAlerts live
-    await user.click(screen.getByRole('button', { name: /最近信号与电话触发日志/ }));
+    await user.click(screen.getByRole('tab', { name: /最近信号与电话触发日志/ }));
     await act(async () => {
       hooks.emitAlert?.({
         id: 'live-alert-1',
@@ -1132,8 +1132,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(await screen.findByRole('button', { name: '跟单交易' }));
     await user.click(await screen.findByText('鎏渊'));
 
-    expect(await screen.findByRole('button', { name: /操作时间线 \(146\)/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /最新操作记录 \(300\)/ })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: /操作时间线 \(146\)/ })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /最新操作记录 \(300\)/ })).toBeInTheDocument();
 
     // Simulate a stale out-of-order background snapshot arriving with older fetched_at_ms & truncated arrays
     await act(async () => {
@@ -1145,9 +1145,9 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       });
     });
 
-    await user.click(screen.getByRole('button', { name: /操作时间线/ }));
-    expect(screen.getByRole('button', { name: /操作时间线 \(146\)/ })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /最新操作记录 \(300\)/ })).toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: /操作时间线/ }));
+    expect(screen.getByRole('tab', { name: /操作时间线 \(146\)/ })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /最新操作记录 \(300\)/ })).toBeInTheDocument();
   }, 15_000);
 
   it('renders 1:1 数据与异动 (CoinGlass derivatives + 短线精灵), creates custom price phone alert rule, saves anomaly thresholds, and syncs live 市场异动 in 合约 tab', async () => {
@@ -1169,7 +1169,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText('COMPUSDT')).toBeInTheDocument();
 
     // 3) Switch to 电话预警与异动阈值配置 tab, add a BTCUSDT CrossAbove 98000 phone alert rule, and save thresholds
-    await user.click(screen.getByRole('button', { name: /电话预警与异动阈值/ }));
+    await user.click(screen.getByRole('tab', { name: /电话预警与异动阈值/ }));
     const priceInput = screen.getByPlaceholderText(/输入预警目标价/);
     await user.clear(priceInput);
     await user.type(priceInput, '98000');
@@ -1243,7 +1243,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     render(<App bridge={bridge} />);
     await user.click(await screen.findByRole('button', { name: '数据与异动' }));
-    await user.click(await screen.findByRole('button', { name: /电话预警与异动阈值/ }));
+    await user.click(await screen.findByRole('tab', { name: /电话预警与异动阈值/ }));
 
     // Must warn user that global voice_phone_enabled is currently OFF
     expect(await screen.findByText(/全局语音电话直呼当前未开启/)).toBeInTheDocument();
@@ -1316,7 +1316,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     const { container } = render(<App bridge={bridge} />);
     await user.click(await screen.findByRole('button', { name: '数据与异动' }));
-    await user.click(await screen.findByRole('button', { name: /电话预警与异动阈值/ }));
+    await user.click(await screen.findByRole('tab', { name: /电话预警与异动阈值/ }));
 
     // Table exposes tactical note column, shows filled note, and shows concise placeholder '--' when note is blank
     const table = container.querySelector('.bn-table-scroll table.bn-tbl') as HTMLTableElement;
@@ -1560,7 +1560,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getAllByText(/50x 空单强平磁吸带/).length).toBeGreaterThan(0);
 
     // 3) Latest trades tab displays real recent_trades stream
-    await user.click(screen.getByRole('button', { name: '最新成交' }));
+    await user.click(screen.getByRole('tab', { name: '最新成交' }));
     expect(await screen.findByText(/0\.875/)).toBeInTheDocument();
 
     // 4) Precision-aware proportional copy sizer computes suggested qty & stop-loss risk, and warns below MIN_NOTIONAL
@@ -1680,7 +1680,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     // 1) Default OFF state in 个人仓位对照 bottom tab
-    await user.click(await screen.findByRole('button', { name: /个人仓位对照 \(未启用\)/ }));
+    await user.click(await screen.findByRole('tab', { name: /个人仓位对照 \(未启用\)/ }));
     expect(await screen.findByText('个人只读 API 仓位对照默认关闭')).toBeInTheDocument();
 
     // 2) Open drawer straight to 只读 API 对照 tab, enable toggle & save encrypted keys
@@ -1919,7 +1919,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     await user.click(screen.getByRole('button', { name: '数据与异动' }));
-    await user.click(await screen.findByRole('button', { name: /电话预警与异动阈值/ }));
+    await user.click(await screen.findByRole('tab', { name: /电话预警与异动阈值/ }));
 
     const rapidMove1mInput = screen.getByLabelText('1m 急涨急跌幅度 (%)');
     await user.clear(rapidMove1mInput);
@@ -2369,7 +2369,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       });
     });
 
-    await user.click(await screen.findByRole('button', { name: /最近信号与电话触发日志/ }));
+    await user.click(await screen.findByRole('tab', { name: /最近信号与电话触发日志/ }));
     expect(await screen.findByText(/默认不弹窗验证/)).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 
@@ -2590,18 +2590,18 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // Switching to News when News rejects must NOT leak stale Discover posts into News
     vi.mocked(bridge.querySquareFeed).mockRejectedValueOnce(new Error('News failed'));
-    await user.click(screen.getAllByRole('button', { name: '新闻' })[0]);
+    await user.click(screen.getAllByRole('tab', { name: '新闻' })[0]);
     expect(await screen.findByText(/拉取广场动态失败：.*News failed/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '重试加载' })).toBeInTheDocument();
     expect(screen.queryByText('当前筛选条件下暂无动态。')).not.toBeInTheDocument();
     expect(screen.queryByText(/最新广场快讯 \$ETH/)).not.toBeInTheDocument();
 
     // Switching from failed News to Bookmarks or Watched clears stale error and renders empty state
-    await user.click(screen.getAllByRole('button', { name: /书签 \(0\)/ })[0]);
+    await user.click(screen.getAllByRole('tab', { name: /书签 \(0\)/ })[0]);
     expect(screen.getByText(/暂无本地收藏的帖子/)).toBeInTheDocument();
     expect(screen.queryByText(/News failed/)).not.toBeInTheDocument();
 
-    await user.click(screen.getAllByRole('button', { name: /监控博主 \(0\)/ })[0]);
+    await user.click(screen.getAllByRole('tab', { name: /监控博主 \(0\)/ })[0]);
     expect(screen.getByText(/暂无已监控创作者的匹配动态/)).toBeInTheDocument();
     expect(screen.queryByText(/News failed/)).not.toBeInTheDocument();
   });
@@ -2846,7 +2846,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByRole('button', { name: '前往跟单交易添加监控' })).toBeInTheDocument();
 
     // 4) Empty-state alerts tab provides direct one-click CTAs instead of suggesting test calls first
-    await user.click(screen.getByRole('button', { name: /最近信号与电话触发日志 \(0\)/ }));
+    await user.click(screen.getByRole('tab', { name: /最近信号与电话触发日志 \(0\)/ }));
     expect(screen.getByRole('button', { name: '前往跟单大厅添加监控' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '打开通知配置' }));
     expect(await screen.findByRole('dialog', { name: '通知与网络配置抽屉' })).toBeInTheDocument();
@@ -2862,12 +2862,12 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByRole('button', { name: '测飞书' })).toBeDisabled();
 
     // Also verify 只读 API 对照 tab has no <empty>
-    await user.click(screen.getByRole('button', { name: '只读 API 对照' }));
+    await user.click(screen.getByRole('tab', { name: '只读 API 对照' }));
     expect(screen.queryByText(/<empty>/)).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '关闭' }));
 
     // 6) Empty-state watched_positions tab navigates to CopyTradingView
-    await user.click(screen.getByRole('button', { name: /监控带单持仓 \(0\)/ }));
+    await user.click(screen.getByRole('tab', { name: /监控带单持仓 \(0\)/ }));
     await user.click(screen.getByRole('button', { name: '前往跟单交易添加监控' }));
     expect(await screen.findByText('合约跟单交易')).toBeInTheDocument();
 
@@ -3120,12 +3120,12 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText('熬')).toBeInTheDocument();
 
     // 7) Position history & recent order enums in detail tabs are also localized
-    await user.click(screen.getByRole('button', { name: /仓位历史记录/ }));
+    await user.click(screen.getByRole('tab', { name: /仓位历史记录/ }));
     expect(screen.getByText('做多')).toBeInTheDocument();
     expect(screen.getByText('部分平仓')).toBeInTheDocument();
     expect(screen.queryByText('Partially Closed')).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /最新操作记录/ }));
+    await user.click(screen.getByRole('tab', { name: /最新操作记录/ }));
     expect(screen.getByText('买入 (做多)')).toBeInTheDocument();
     expect(screen.queryByText('BUY (LONG)')).not.toBeInTheDocument();
   });
@@ -3518,7 +3518,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // 3) Network probe button disables while in-flight and ignores duplicate clicks
     await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
-    await user.click(screen.getByRole('button', { name: '免梯网络' }));
+    await user.click(screen.getByRole('tab', { name: '免梯网络' }));
     const probeBtn = screen.getByRole('button', { name: '立即并发重测' });
     await user.click(probeBtn);
     const probingBtn = screen.getByRole('button', { name: '测速中...' });
@@ -3831,7 +3831,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(bridge.testChannel).toHaveBeenCalledWith('WechatWxPusher');
 
     // 4) Read-only API tab blocks empty submit, shows permissions hint & disabled reason for 测试只读连接
-    await user.click(screen.getByRole('button', { name: '只读 API 对照' }));
+    await user.click(screen.getByRole('tab', { name: '只读 API 对照' }));
     expect(screen.getByText(/切勿开启现货\/合约交易与提现权限/)).toBeInTheDocument();
     const saveCallsBeforeRo = vi.mocked(bridge.saveSecret).mock.calls.length;
     await user.click(screen.getByRole('button', { name: '保存只读 API 密钥' }));
@@ -3843,7 +3843,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText(/前置提示：请先在上方保存 Binance 只读 API/)).toBeInTheDocument();
 
     // 5) Explicit clear button clears WxPusher when configured
-    await user.click(screen.getByRole('button', { name: '通知与电话' }));
+    await user.click(screen.getByRole('tab', { name: '通知与电话' }));
     const clearWxBtn = screen.getByRole('button', { name: '清除 WxPusher 配置' });
     await user.click(clearWxBtn);
     await waitFor(() => {
@@ -3883,7 +3883,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(screen.getByRole('button', { name: '版本更新' }));
+    await user.click(screen.getByRole('tab', { name: '版本更新' }));
 
     expect(screen.getByText(/当前版本 v0\.5\.4/)).toBeInTheDocument();
     expect(screen.queryByText(/当前版本 v0\.1\.0/)).not.toBeInTheDocument();
@@ -3953,7 +3953,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(body).not.toBeNull();
     expect(body.parentElement).toBe(drawer);
 
-    await user.click(screen.getByRole('button', { name: '免梯网络' }));
+    await user.click(screen.getByRole('tab', { name: '免梯网络' }));
     expect(screen.getByText('币安免梯子智能多域名连接策略')).toBeInTheDocument();
   });
 
@@ -4025,7 +4025,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     // Existing alert log should localize legacy English channel enum names
-    await user.click(await screen.findByRole('button', { name: /最近信号与电话触发日志/ }));
+    await user.click(await screen.findByRole('tab', { name: /最近信号与电话触发日志/ }));
     expect(await screen.findByText('飞书卡片、PushPlus 语音电话')).toBeInTheDocument();
     expect(screen.queryByText(/FeishuWebhook/)).not.toBeInTheDocument();
 
@@ -4057,13 +4057,13 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // Network diagnostics must render actionable Chinese guidance instead of raw "region or firewall blocked: HTTP 451"
     await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
-    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     await user.click(await screen.findByRole('button', { name: '立即并发重测' }));
     expect(await screen.findByText(/当前节点受地区或防火墙限制（HTTP 451）/)).toBeInTheDocument();
     expect(screen.queryByText(/region or firewall blocked/)).not.toBeInTheDocument();
 
     // Toggling popup_enabled on switches empty delivered_channels fallback to "本机置顶弹窗"
-    await user.click(screen.getByRole('button', { name: '通知与电话' }));
+    await user.click(screen.getByRole('tab', { name: '通知与电话' }));
     await user.click(await screen.findByLabelText(/开启桌面信号弹窗/));
     await user.click(screen.getByRole('button', { name: '关闭' }));
     expect(await screen.findByText('本机置顶弹窗')).toBeInTheDocument();
@@ -4235,7 +4235,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     // Opening mobile filters and switching to 新闻 must hide the filter drawer
     await user.click(screen.getByRole('button', { name: '展开币种筛选' }));
     expect(document.querySelector('.sq-mobile-filters.open')).toBeInTheDocument();
-    await user.click(screen.getAllByRole('button', { name: '新闻' })[0]);
+    await user.click(screen.getAllByRole('tab', { name: '新闻' })[0]);
     expect(document.querySelector('.sq-mobile-filters.open')).not.toBeInTheDocument();
   }, 15000);
 
@@ -4256,11 +4256,11 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(document.documentElement.classList.contains('bn-drawer-open')).toBe(true);
 
     // Every sub-tab and probe button remains reachable
-    await user.click(screen.getByRole('button', { name: '免梯网络' }));
+    await user.click(screen.getByRole('tab', { name: '免梯网络' }));
     expect(screen.getByText('币安免梯子智能多域名连接策略')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '只读 API 对照' }));
+    await user.click(screen.getByRole('tab', { name: '只读 API 对照' }));
     expect(screen.getByText(/可选个人只读 Binance API 持仓对照/)).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '版本更新' }));
+    await user.click(screen.getByRole('tab', { name: '版本更新' }));
     expect(screen.getByText('应用内安全签名在线更新')).toBeInTheDocument();
 
     // Closing drawer unlocks background scroll
@@ -4312,7 +4312,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
 
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     const table = drawer.querySelector('table.bn-tbl') as HTMLTableElement;
@@ -4398,7 +4398,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // Re-open drawer -> stale probe #3 must NOT have overwritten the table
     await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     expect(screen.queryByText('9999 ms')).not.toBeInTheDocument();
   }, 15000);
 
@@ -4682,7 +4682,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     render(<App bridge={bridge} />);
     await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
 
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     const customRadio = within(drawer).getByLabelText('固定自定义代理地址') as HTMLInputElement;
@@ -4717,7 +4717,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(within(drawer).getByLabelText('固定自定义代理地址'));
     await user.click(within(drawer).getByRole('button', { name: '关闭' }));
     await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     const reopenedDrawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     expect(
       (within(reopenedDrawer).getByLabelText('免梯子官方多域名并发测速直连优先（阻断自动故障转移）') as HTMLInputElement).checked,
@@ -4781,7 +4781,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     render(<App bridge={bridge} />);
     await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
 
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     await user.click(within(drawer).getByLabelText('固定自定义代理地址'));
@@ -4881,9 +4881,9 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(bridge.getDerivativesOverview).toHaveBeenCalledWith('ETHUSDT', '5m');
 
     // Rule symbol form input also syncs to ETHUSDT
-    await user.click(screen.getByRole('button', { name: /电话预警与异动阈值/ }));
+    await user.click(screen.getByRole('tab', { name: /电话预警与异动阈值/ }));
     expect(screen.getByPlaceholderText('BTCUSDT')).toHaveValue('ETHUSDT');
-    await user.click(screen.getByRole('button', { name: '衍生品与短线精灵同屏' }));
+    await user.click(screen.getByRole('tab', { name: '衍生品与短线精灵同屏' }));
 
     // 3) Return to 合约, switch to SOLUSDT, and click sibling 全部异动
     await user.click(screen.getByRole('button', { name: '合约' }));
@@ -5226,13 +5226,13 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       document.documentElement.scrollTop = 1200;
       Object.defineProperty(window, 'scrollY', { value: 1200, configurable: true, writable: true });
       scrollToMock.mockClear();
-      const newsBtns = screen.getAllByRole('button', { name: '新闻' });
+      const newsBtns = screen.getAllByRole('tab', { name: '新闻' });
       await user.click(newsBtns[newsBtns.length - 1]);
       expect(scrollToMock).toHaveBeenCalledWith(0, 0);
       expect(window.scrollY).toBe(0);
 
       // 8) Re-open detail via 发现 tab, scroll down, jump to $BNB K线→ and confirm scroll resets to (0, 0)
-      const discoverBtns = screen.getAllByRole('button', { name: '发现' });
+      const discoverBtns = screen.getAllByRole('tab', { name: '发现' });
       await user.click(discoverBtns[discoverBtns.length - 1]);
       await user.click(await screen.findByRole('button', { name: /展开全文与公开评论 \(4\)/ }));
       expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
@@ -5649,7 +5649,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // Open drawer -> 免梯网络
     await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     expect(within(drawer).getAllByText('免梯直连').length).toBe(2);
 
@@ -5716,7 +5716,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // Reopen drawer -> table shows fresh 免梯直连 351 ms, never stale 代理连通
     await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     const reopened = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     expect(within(reopened).getAllByText('免梯直连').length).toBe(2);
     expect(within(reopened).getByText('351 ms')).toBeInTheDocument();
@@ -5739,7 +5739,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText(/系统连接稳定 \(免梯直连 410ms\)/)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
 
     await user.click(within(drawer).getByLabelText('跟随本机系统代理'));
@@ -5854,7 +5854,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await within(footer).findByText(/系统连接稳定 \(免梯直连 95ms\)/)).toBeInTheDocument();
 
     // 5) WxPusher inputs and action buttons are separated into two rows so UID placeholder is never truncated (#174)
-    await user.click(within(drawer).getByRole('button', { name: '通知与电话' }));
+    await user.click(within(drawer).getByRole('tab', { name: '通知与电话' }));
     const wxTokenInput = within(drawer).getByPlaceholderText('AppToken');
     const wxUidInput = within(drawer).getByPlaceholderText('WxPusher UID');
     const wxTestBtn = within(drawer).getByRole('button', { name: '测 WxPusher' });
@@ -5891,7 +5891,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       scrollIntoViewSpy.mockClear();
       await user.click(screen.getByRole('button', { name: '去合约台底部查看个人仓位对照' }));
 
-      const compareTab = await screen.findByRole('button', { name: /个人仓位对照/ });
+      const compareTab = await screen.findByRole('tab', { name: /个人仓位对照/ });
       expect(compareTab).toHaveClass('active');
       expect(await screen.findByText(/个人只读 API 仓位对照默认关闭/)).toBeInTheDocument();
       expect(scrollIntoViewSpy).toHaveBeenCalled();
@@ -6157,7 +6157,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await screen.findByText('合约');
 
     // Watched trader hydrated ONLY via startup Promise.allSettled must be present even when listAlerts rejects
-    await user.click(await screen.findByRole('button', { name: /监控带单持仓/ }));
+    await user.click(await screen.findByRole('tab', { name: /监控带单持仓/ }));
     expect(await screen.findByText(/已监控 1 位带单员/)).toBeInTheDocument();
   }, 15000);
 
@@ -6249,7 +6249,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       expect(window.scrollY).toBe(760);
 
       // 4) Entry from "我的监控" tab when scrolled (520px) resets to (0, 0) and restores 520px on back
-      await user.click(screen.getByRole('button', { name: /我的监控/ }));
+      await user.click(screen.getByRole('tab', { name: /我的监控/ }));
       document.documentElement.scrollTop = 520;
       Object.defineProperty(window, 'scrollY', { value: 520, configurable: true, writable: true });
       scrollToMock.mockClear();
@@ -6512,7 +6512,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     render(<App bridge={bridge} />);
     await user.click(await screen.findByRole('button', { name: '跟单交易' }));
-    await user.click(await screen.findByRole('button', { name: /我的监控 \(1\)/ }));
+    await user.click(await screen.findByRole('tab', { name: /我的监控 \(1\)/ }));
 
     expect(screen.getByRole('button', { name: '穿透详情与时间线' })).toBeInTheDocument();
     const quickUnwatchBtn = screen.getByRole('button', { name: '取消监控 鎏渊' });
@@ -6521,7 +6521,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await waitFor(() => {
       expect(removeWatchedTrader).toHaveBeenCalledWith('5108371059752839168');
     });
-    expect(await screen.findByRole('button', { name: /我的监控 \(0\)/ })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: /我的监控 \(0\)/ })).toBeInTheDocument();
     expect(screen.getByText(/尚未添加监控带单员/)).toBeInTheDocument();
   }, 15000);
 

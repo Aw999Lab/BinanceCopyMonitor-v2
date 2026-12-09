@@ -13,6 +13,7 @@ import type {
 } from '../../bridge/types';
 import { Avatar } from '../../design-system/Avatar';
 import { HelpTip } from '../../design-system/HelpTip';
+import { handleTablistKeyDown } from '../../design-system/a11y';
 import { LeadTraderDetailView } from './LeadTraderDetailView';
 import { formatTraderTagEntries, traderTagColor } from './traderDisplay';
 import { getLobbySectionTitle, sortLobbyCards } from './lobbySort';
@@ -606,9 +607,18 @@ export const CopyTradingView = memo(function CopyTradingView({
         </div>
       </div>
 
-      <div className="bn-line-tabs ct-tabs-bar" style={{ paddingLeft: 0, paddingRight: 0 }}>
+      <div
+        className="bn-line-tabs ct-tabs-bar"
+        role="tablist"
+        aria-label="跟单广场分类"
+        onKeyDown={handleTablistKeyDown}
+        style={{ paddingLeft: 0, paddingRight: 0 }}
+      >
         <button
           type="button"
+          role="tab"
+          aria-selected={lobbyTab === 'all'}
+          tabIndex={lobbyTab === 'all' ? 0 : -1}
           className={`bn-line-tab ${lobbyTab === 'all' ? 'active' : ''}`}
           onClick={() => {
             setWatchedActionError(null);
@@ -619,6 +629,9 @@ export const CopyTradingView = memo(function CopyTradingView({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={lobbyTab === 'watched'}
+          tabIndex={lobbyTab === 'watched' ? 0 : -1}
           className={`bn-line-tab ${lobbyTab === 'watched' ? 'active' : ''}`}
           onClick={() => {
             setWatchedActionError(null);
@@ -815,12 +828,13 @@ export const CopyTradingView = memo(function CopyTradingView({
                   return (
                     <tr key={w.portfolio_id}>
                       <td>
-                        <b
-                          style={{ color: 'var(--color-PrimaryYellow)', cursor: 'pointer' }}
+                        <button
+                          type="button"
+                          className="ct-trader-link-btn"
                           onClick={() => void openTraderDetail(w.portfolio_id)}
                         >
                           {w.nickname} →
-                        </b>
+                        </button>
                       </td>
                       <td>
                         <span className="micro-badge">
