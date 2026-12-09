@@ -2776,7 +2776,7 @@ pub async fn check_app_update(
     #[cfg(not(desktop))]
     {
         let _ = state;
-        return Ok(AppUpdateInfo {
+        Ok(AppUpdateInfo {
             supported: false,
             update_available: false,
             current_version,
@@ -2784,7 +2784,7 @@ pub async fn check_app_update(
             release_notes: None,
             published_at: None,
             release_url: GITHUB_RELEASES_LATEST_URL.to_string(),
-        });
+        })
     }
 
     #[cfg(desktop)]
@@ -2878,7 +2878,7 @@ pub async fn install_app_update(
     #[cfg(not(desktop))]
     {
         let _ = (app, state);
-        return Err("移动端请前往 GitHub Releases 下载最新 APK 覆盖安装（本地配置将完整保留）".into());
+        Err("移动端请前往 GitHub Releases 下载最新 APK 覆盖安装（本地配置将完整保留）".into())
     }
 
     #[cfg(desktop)]

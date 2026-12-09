@@ -1,0 +1,80 @@
+import { describe, expect, it } from 'vitest';
+import { classifyChangedFiles } from './ci-path-filter.mjs';
+
+describe('ci-path-filter', () => {
+  it('marks docs-only and markdown-only changes as docsOnly without triggering Rust or frontend builds', () => {
+    const res = classifyChangedFiles([
+      'README.md',
+      'docs/code-standards.md',
+      'docs\\subsystems\\README.md',
+      '.github/ISSUE_TEMPLATE/bug_report.yml',
+      '.github/pull_request_template.md',
+    ]);
+
+    expect(res).toEqual({
+      docsOnly: true,
+      runFrontend: false,
+      runRust: false,
+      runAndroid: false,
+      reason: 'docs-only',
+    });
+  });
+
+  it('runs frontend checks without Rust/Android builds for pure src/** or JS script changes', () => {
+    const srcOnly = classifyChangedFiles(['src/App.tsx', 'src/features/futures/FuturesWorkspaceView.tsx']);
+    expect(srcOnly).toEqual({
+      docsOnly: false,
+      runFrontend: true,
+      runRust: false,
+      runAndroid: false,
+      reason: 'frontend-only',
+    });
+
+    const jsScriptOnly = classifyChangedFiles(['scripts/generate-release-notes.mjs']);
+    expect(jsScriptOnly).toEqual({
+      docsOnly: false,
+      runFrontend: true,
+      runRust: false,
+      runAndroid: false,
+      reason: 'frontend-only',
+    });
+  });
+
+  it('triggers full Rust, desktop, and Android checks when src-tauri/**, workflows, manifests, or ps1 scripts change', () => {
+    for (const file of [
+      'src-tauri/crates/bcm-app/src/lib.rs',
+      '.github/workflows/ci.yml',
+      '.github/workflows/release.yml',
+      'scripts/check.ps1',
+      'package.json',
+      'src-tauri/Cargo.toml',
+    ]) {
+      const res = classifyChangedFiles([file, 'README.md']);
+      expect(res.docsOnly, file).toBe(false);
+      expect(res.runFrontend, file).toBe(true);
+      expect(res.runRust, file).toBe(true);
+      expect(res.runAndroid, file).toBe(true);
+    }
+  });
+
+  it('fails safe to full CI on empty diff, workflow_dispatch, or unknown files', () => {
+    expect(classifyChangedFiles([])).toMatchObject({
+      runRust: true,
+      runFrontend: true,
+      runAndroid: true,
+      docsOnly: false,
+    });
+    expect(classifyChangedFiles(['README.md'], { eventName: 'workflow_dispatch' })).toMatchObject({
+      runRust: true,
+      runFrontend: true,
+      runAndroid: true,
+      docsOnly: false,
+    });
+    expect(classifyChangedFiles(['unknown-root-config.toml'])).toMatchObject({
+      runRust: true,
+      runFrontend: true,
+      runAndroid: true,
+      docsOnly: false,
+    });
+  });
+});
