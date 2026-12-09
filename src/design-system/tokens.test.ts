@@ -519,4 +519,18 @@ describe('Binance design-system layout tokens', () => {
     expect(narrowCss).toMatch(/\.ar-split-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/s);
     expect(css).toMatch(/\.ar-container\s*\{[^}]*overflow-x:\s*clip;/s);
   });
+
+  it('spans .as-risk-symbols-field across all columns inside .as-risk-grid (#215)', () => {
+    const grid = document.createElement('div');
+    grid.className = 'as-risk-grid';
+    const field = document.createElement('label');
+    field.className = 'as-risk-symbols-field';
+    grid.append(field);
+    document.body.append(grid);
+    try {
+      expect(getComputedStyle(field).gridColumn).toBe('1 / -1');
+    } finally {
+      grid.remove();
+    }
+  });
 });
