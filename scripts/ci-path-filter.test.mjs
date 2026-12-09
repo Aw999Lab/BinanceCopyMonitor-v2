@@ -46,6 +46,8 @@ describe('ci-path-filter', () => {
       '.github/workflows/ci.yml',
       '.github/workflows/release.yml',
       'scripts/check.ps1',
+      'scripts/lib/check-env.ps1',
+      'scripts/check.test.mjs',
       'package.json',
       'src-tauri/Cargo.toml',
     ]) {

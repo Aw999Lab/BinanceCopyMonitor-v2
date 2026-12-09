@@ -8,6 +8,7 @@ const RUST_OR_INFRA_PATTERNS = [
   /^Cargo\.(toml|lock)$/,
   /^package(-lock)?\.json$/,
   /^scripts\/.*\.ps1$/,
+  /^scripts\/check\.test\.mjs$/,
   /^scripts\/sign-android-apk\.sh$/,
 ];
 

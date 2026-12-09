@@ -8,44 +8,44 @@ $ErrorActionPreference = "Stop"
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+$hadCargoTargetDir = Test-Path Env:CARGO_TARGET_DIR
+$prevCargoTargetDir = $env:CARGO_TARGET_DIR
 Push-Location $RepoRoot
 try {
     # Auto-reuse parent repo's src-tauri\target when running inside a git worktree
-    if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
-        $commonDirRaw = (& git rev-parse --git-common-dir 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $commonDirRaw) {
-            $commonDirPath = (Resolve-Path -LiteralPath $commonDirRaw.Trim()).Path
-            $expectedMainGit = (Resolve-Path -LiteralPath (Join-Path $RepoRoot ".git") -ErrorAction SilentlyContinue).Path
-            $commonParent = Split-Path -Parent $commonDirPath
-            if ($commonParent -and ($commonParent -ne $RepoRoot) -and (-not $expectedMainGit -or ($commonDirPath -ne $expectedMainGit))) {
-                $sharedTarget = Join-Path $commonParent "src-tauri\target"
-                $env:CARGO_TARGET_DIR = $sharedTarget
-                Write-Host ("==> [cache] Auto-reusing shared CARGO_TARGET_DIR: {0}" -f $sharedTarget) -ForegroundColor Cyan
-            }
-        }
-        $global:LASTEXITCODE = 0
+    . (Join-Path (Join-Path $PSScriptRoot "lib") "check-env.ps1")
+    $sharedTarget = Resolve-SharedCargoTargetDir -RepoRoot $RepoRoot -CurrentTargetDir $env:CARGO_TARGET_DIR
+    if ($sharedTarget) {
+        $env:CARGO_TARGET_DIR = $sharedTarget
+        Write-Host ("==> [cache] Auto-reusing shared CARGO_TARGET_DIR: {0}" -f $sharedTarget) -ForegroundColor Cyan
     }
 
     $rustScopeArgs = @("--workspace")
     if ($Fast -and -not $Full) {
         $changedFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        $diffRaw = @(& git diff --name-only origin/main...HEAD 2>$null)
-        if ($LASTEXITCODE -eq 0) {
-            foreach ($f in $diffRaw) {
-                if (-not [string]::IsNullOrWhiteSpace($f)) { [void]$changedFiles.Add($f.Trim()) }
-            }
-        }
-        $porcelainRaw = @(& git status --porcelain 2>$null)
-        if ($LASTEXITCODE -eq 0) {
-            foreach ($line in $porcelainRaw) {
-                if ($line.Length -ge 4) {
-                    $p = $line.Substring(3).Trim()
-                    if ($p -match ' -> (.+)$') { $p = $matches[1].Trim() }
-                    if ($p) { [void]$changedFiles.Add($p.Replace('\', '/')) }
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $diffRaw = @(& git diff --name-only origin/main...HEAD 2>$null)
+            if ($LASTEXITCODE -eq 0) {
+                foreach ($f in $diffRaw) {
+                    if (-not [string]::IsNullOrWhiteSpace($f)) { [void]$changedFiles.Add($f.Trim()) }
                 }
             }
+            $porcelainRaw = @(& git status --porcelain 2>$null)
+            if ($LASTEXITCODE -eq 0) {
+                foreach ($line in $porcelainRaw) {
+                    if ($line.Length -ge 4) {
+                        $p = $line.Substring(3).Trim()
+                        if ($p -match ' -> (.+)$') { $p = $matches[1].Trim() }
+                        if ($p) { [void]$changedFiles.Add($p.Replace('\', '/')) }
+                    }
+                }
+            }
+        } finally {
+            $ErrorActionPreference = $prevEap
+            $global:LASTEXITCODE = 0
         }
-        $global:LASTEXITCODE = 0
 
         if ($changedFiles.Count -gt 0) {
             $touchesRust = $false
@@ -130,5 +130,10 @@ try {
     Write-Host "ALL QUALITY GATES PASSED" -ForegroundColor Green
     exit 0
 } finally {
+    if ($hadCargoTargetDir) {
+        $env:CARGO_TARGET_DIR = $prevCargoTargetDir
+    } else {
+        Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+    }
     Pop-Location
 }
