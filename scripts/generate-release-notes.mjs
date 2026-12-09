@@ -156,7 +156,9 @@ export function buildReleaseNotes({
   lines.push(
     '- Windows 安装包（推荐）：`BinanceCopyMonitor-v2-windows-amd64-setup.exe`（便携单文件：`BinanceCopyMonitor-v2-windows-amd64.exe`）',
   );
-  lines.push('- Android 客户端（arm64）：`BinanceCopyMonitor-v2-android-arm64.apk`');
+  lines.push(
+    '- Android 客户端（arm64）：`BinanceCopyMonitor-v2-android-arm64.apk`（附带的 `.apk.idsig` 为 Android APK v4 增量安装签名侧车文件，日常手机直装仅需下载 `.apk`）',
+  );
 
   if (assets.length > 0) {
     lines.push(`- 本次随附构建产物（共 ${assets.length} 项）：${assets.map((a) => `\`${a}\``).join('、')}`);

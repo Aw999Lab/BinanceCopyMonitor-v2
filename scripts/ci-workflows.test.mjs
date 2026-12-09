@@ -47,4 +47,44 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
       'cargo clippy --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --workspace --lib -- -D warnings',
     );
   });
+
+  it('keeps package/Cargo/tauri metadata versions, BCM Terminal branding, and compatibility docs in sync (Issue #263)', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+    const cargoToml = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'Cargo.toml'), 'utf8');
+    const tauriConf = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'tauri.conf.json'), 'utf8'),
+    );
+    const indexHtml = fs.readFileSync(path.join(REPO_ROOT, 'index.html'), 'utf8');
+    const readme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
+    const subsystemsReadme = fs.readFileSync(
+      path.join(REPO_ROOT, 'docs', 'subsystems', 'README.md'),
+      'utf8',
+    );
+
+    const workspaceVersionMatch = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+    expect(workspaceVersionMatch).not.toBeNull();
+    const cargoVersion = workspaceVersionMatch[1];
+
+    expect(pkg.version).not.toBe('0.1.0');
+    expect(pkg.version).toBe(cargoVersion);
+    expect(tauriConf.version).toBe(cargoVersion);
+
+    expect(tauriConf.productName).toBe('BCM Terminal');
+    expect(tauriConf.app?.windows?.[0]?.title).toBe('BCM Terminal');
+    expect(tauriConf.identifier).toBe('com.bcm.terminal');
+    expect(indexHtml).toContain('<title>BCM Terminal</title>');
+
+    const hooksRel = tauriConf.bundle?.windows?.nsis?.installerHooks;
+    expect(hooksRel).toBeTruthy();
+    const hooksPath = path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', hooksRel);
+    expect(fs.existsSync(hooksPath)).toBe(true);
+    const hooksContent = fs.readFileSync(hooksPath, 'utf8');
+    expect(hooksContent).toContain('Software\\bcm\\Binance');
+    expect(hooksContent).not.toContain('BUNDLEID');
+
+    expect(readme).toContain('.apk.idsig');
+    expect(readme).toContain('BinanceCopyMonitor-v2-');
+    expect(subsystemsReadme).toContain('.apk.idsig');
+    expect(subsystemsReadme).toContain('com.bcm.terminal');
+  });
 });

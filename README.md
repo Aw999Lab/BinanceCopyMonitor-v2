@@ -139,7 +139,9 @@
 | **Windows 10 / 11** | `amd64` / `arm64` | `*-windows-amd64-setup.exe` / `*-windows-arm64-setup.exe`（安装包）或 `*-windows-amd64.exe` / `*-windows-arm64.exe`（免安装便携版） |
 | **macOS** | Apple Silicon / Intel | `*-darwin-arm64.dmg` / `*-darwin-amd64.dmg` |
 | **Linux** | `amd64` / `arm64` | `*-linux-amd64.deb` / `*-linux-arm64.deb` |
-| **Android** | `arm64` | `*-android-arm64.apk`（已签名可直装；若当次发布未配置持久签名密钥则使用临时签名，跨版覆盖前建议先备份或卸载旧版） |
+| **Android** | `arm64` | `*-android-arm64.apk`（已签名可直装；附带 `*-android-arm64.apk.idsig` 为 `apksigner` 生成的 APK Signature Scheme v4 增量安装校验侧车文件，仅 `adb install --incremental` 调试场景使用，手机端日常直装无需下载） |
+
+> **命名与数据目录兼容说明**：应用窗口标题与桌面品牌统一为 **BCM Terminal**，Release 下载产物沿用 `BinanceCopyMonitor-v2-*` 前缀（兼容历史版本与自动更新链接），安装与运行时数据目录统一绑定包标识符 `com.bcm.terminal`（Windows 位于 `%APPDATA%\com.bcm.terminal` 与 `%LOCALAPPDATA%\com.bcm.terminal`，Windows NSIS 安装器会自动迁移旧版 `Binance` 安装目录与快捷方式，不会破坏现有本地数据库或加密密钥）。
 
 ---
 
@@ -179,7 +181,8 @@ npm run tauri:dev
 # 3. 运行全量质量门禁（TypeScript + Vitest + Vite Build + Cargo Test + Clippy）
 ./scripts/check.ps1
 
-# 4. 打包当前平台正式版
+# 4. 打包当前平台正式版（本地默认读取 tauri.conf.json 中的基线版本号；CI 发版会通过 -c 注入 Git Tag 版本号）
+# 如需在本地构建时指定版本号，可传入：npm run tauri:build -- -c '{"version":"0.5.16"}'
 npm run tauri:build
 ```
 

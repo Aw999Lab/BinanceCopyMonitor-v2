@@ -91,7 +91,7 @@ if ($usePortable) {
 # Explicit -Installer mode (never used by default sandbox dogfooding)
 $StateFile = Join-Path $RunsDir "installed.json"
 $tauriConfPath = Join-Path $RepoRoot "src-tauri\crates\bcm-app\tauri.conf.json"
-$productName = "Binance"
+$productName = "BCM Terminal"
 if (Test-Path $tauriConfPath) {
     $tauriConf = Get-Content $tauriConfPath -Raw | ConvertFrom-Json
     if ($tauriConf.productName) {
@@ -101,13 +101,18 @@ if (Test-Path $tauriConfPath) {
 
 function Resolve-InstalledExe {
     param([string]$Product)
-    $candidates = @(
-        @(
-            (Join-Path $env:LOCALAPPDATA "$Product\binance-copy-monitor.exe"),
-            (Join-Path $env:ProgramFiles "$Product\binance-copy-monitor.exe"),
-            (Join-Path ${env:ProgramFiles(x86)} "$Product\binance-copy-monitor.exe")
+    $productNames = @($Product)
+    if ($Product -ne "Binance") {
+        $productNames += "Binance"
+    }
+    $candidates = @()
+    foreach ($p in $productNames) {
+        $candidates += @(
+            (Join-Path $env:LOCALAPPDATA "$p\binance-copy-monitor.exe"),
+            (Join-Path $env:ProgramFiles "$p\binance-copy-monitor.exe"),
+            (Join-Path ${env:ProgramFiles(x86)} "$p\binance-copy-monitor.exe")
         ) | Where-Object { $_ -and (Test-Path $_ -PathType Leaf) }
-    )
+    }
     if ($candidates.Count -gt 0) {
         return [string]$candidates[0]
     }

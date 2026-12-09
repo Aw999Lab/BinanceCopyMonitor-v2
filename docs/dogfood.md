@@ -9,7 +9,7 @@
 Launching `binance-copy-monitor.exe` with `BCM_PROFILE=dogfood` activates the built-in sandbox runtime:
 - **Isolated Data Directory**: Persists SQLite and DPAPI secrets under `%APPDATA%\com.bcm.terminal\profiles\dogfood\bcm_v2.sqlite3`, leaving the user's `bcm_v2.sqlite3`, watched lists, and API keys completely untouched.
 - **Dual-Instance Coexistence**: Skips `tauri_plugin_single_instance` so the sandbox runs side-by-side with the user's client.
-- **Unobtrusive Window & No Tray/Overlay**: Skips system tray and `#alert-overlay`, sets title to `Binance [试用分身]`, hides from taskbar (`set_skip_taskbar(true)`), keeps behind user windows (`set_always_on_bottom(true)`), and never calls `set_focus`.
+- **Unobtrusive Window & No Tray/Overlay**: Skips system tray and `#alert-overlay`, sets title to `BCM Terminal [试用分身]`, hides from taskbar (`set_skip_taskbar(true)`), keeps behind user windows (`set_always_on_bottom(true)`), and never calls `set_focus`.
 - **Hard-Blocked Outbound Channels**: `AppCoreState` still writes local `alert_logs`, but blocks all outbound HTTP notifications (Feishu, PushPlus, WxPusher, Miaotixing, voice calls); `test_channel` returns `试用分身已屏蔽外发通道`.
 - **No Update Prompts**: Frontend reads `get_runtime_profile`, shows the `试用分身` micro-badge in the header, and skips automatic update checks/badges.
 
