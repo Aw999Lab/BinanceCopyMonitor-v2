@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^v\d+\.\d+\.\d+$')]
     [string]$Tag
@@ -10,6 +10,9 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
 try {
     git fetch origin --tags
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to fetch origin and tags."
+    }
     $branch = (git branch --show-current).Trim()
     if ($branch -ne "main") {
         throw "Refusing to cut release tag '$Tag': current branch is '$branch' (must be 'main')."
@@ -23,7 +26,17 @@ try {
     $headSha = (git rev-parse HEAD).Trim()
     $originSha = (git rev-parse origin/main).Trim()
     if ($headSha -ne $originSha) {
-        throw "Refusing to cut release tag '$Tag': local HEAD ($headSha) differs from origin/main ($originSha)."
+        git merge-base --is-ancestor $headSha origin/main
+        if ($LASTEXITCODE -ne 0) {
+            throw "Refusing to cut release tag '$Tag': local HEAD ($headSha) is not an ancestor of origin/main ($originSha)."
+        }
+        $newerTags = @(git tag --contains $headSha --list "v*" | Where-Object { $_ -and ($_ -ne $Tag) })
+        if ($newerTags.Count -gt 0) {
+            throw "Refusing to cut release tag '$Tag': newer release tag(s) already exist after HEAD ($headSha): $($newerTags -join ', ')."
+        }
+        $skippedCommits = @(git log "$headSha..origin/main" --oneline)
+        Write-Host ("INFO: origin/main ($originSha) moved ahead by {0} commit(s) after snapshot ($headSha); tagging verified snapshot ancestor:" -f $skippedCommits.Count) -ForegroundColor Yellow
+        $skippedCommits | ForEach-Object { Write-Host ("  - {0}" -f $_) -ForegroundColor Yellow }
     }
 
     $existingTagsOnHead = (git tag --points-at HEAD)
@@ -84,7 +97,10 @@ try {
     }
 
     Write-Host "==> Verifying green CI Quality Gates on origin/main ($headSha)..." -ForegroundColor Cyan
-    $ciRun = gh run list --repo Aw999Lab/bcm-terminal --workflow "ci.yml" --commit $headSha --limit 1 --json status,conclusion,url | ConvertFrom-Json
+    $ciRun = gh run list --repo Aw999Lab/bcm-terminal --workflow "ci.yml" --branch main --commit $headSha --limit 1 --json status,conclusion,url | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) {
+        throw "Refusing to cut release tag '$Tag': gh run list failed for commit $headSha."
+    }
     if (-not $ciRun -or $ciRun.Count -eq 0) {
         throw "Refusing to cut release tag '$Tag': no completed CI Quality Gates run found for commit $headSha."
     }
@@ -94,7 +110,13 @@ try {
 
     Write-Host "==> CI is GREEN ($($ciRun[0].url)). Tagging and pushing $Tag..." -ForegroundColor Green
     git tag -a $Tag -m "Release $Tag"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to create tag '$Tag'."
+    }
     git push origin $Tag
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to push tag '$Tag' to origin."
+    }
     Write-Host "==> Tag $Tag pushed! Watch multi-platform release build via: gh run list --workflow release.yml" -ForegroundColor Green
 } finally {
     Pop-Location

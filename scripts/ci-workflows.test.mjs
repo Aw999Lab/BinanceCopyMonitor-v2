@@ -35,6 +35,9 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     );
 
     expect(ciYml).toContain('detect-changes:');
+    expect(ciYml).toContain('concurrency:');
+    expect(ciYml).toContain("group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}");
+    expect(ciYml).toContain("cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}");
     expect(ciYml).toContain('scripts/ci-path-filter.mjs');
     expect(ciYml).toContain('verify-privacy:');
     expect(ciYml).toContain("needs.detect-changes.outputs.run_rust == 'true'");
