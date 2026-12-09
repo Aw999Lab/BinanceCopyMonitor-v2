@@ -2,6 +2,7 @@ import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } fro
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   BcmBridge,
+  ProxyMode,
   SquareComment,
   SquareFeedTab,
   SquarePost,
@@ -53,6 +54,7 @@ interface SquareViewProps {
   onRefreshBookmarks: (list: SquarePost[]) => void;
   onCachePosts?: (posts: SquarePost[]) => void;
   onJumpToFuturesChart: (symbol: string) => void;
+  proxyMode?: ProxyMode;
 }
 
 function SquareRichText({ segments }: { segments: SquareTextSegment[] }) {
@@ -132,7 +134,10 @@ export const SquareView = memo(function SquareView({
   onRefreshBookmarks,
   onCachePosts,
   onJumpToFuturesChart,
+  proxyMode,
 }: SquareViewProps) {
+  const proxyModeRef = useRef(proxyMode);
+  proxyModeRef.current = proxyMode;
   const [leftTab, setLeftTab] = useState<SquareLeftTab>(
     () => initialContext?.leftTab ?? 'discover',
   );
@@ -285,7 +290,7 @@ export const SquareView = memo(function SquareView({
         });
       } catch (err) {
         if (reqId !== feedSeqRef.current) return;
-        setFeedError(formatUserErrorZh(err));
+        setFeedError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
       } finally {
         if (reqId === feedSeqRef.current) {
           setLoadingFeed(false);
@@ -354,7 +359,7 @@ export const SquareView = memo(function SquareView({
         });
       } catch (err) {
         if (reqId !== commentSeqRef.current) return;
-        setCommentsError(formatUserErrorZh(err));
+        setCommentsError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
       } finally {
         if (reqId === commentSeqRef.current) {
           setLoadingComments(false);

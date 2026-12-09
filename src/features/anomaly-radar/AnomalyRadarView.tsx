@@ -11,6 +11,7 @@ import type {
   PriceAlertRule,
   PriceCondition,
 } from '../../bridge/types';
+import type { ProxyMode } from '../../bridge/types';
 import {
   buildOiChartModel,
   formatCompactUsd,
@@ -48,6 +49,7 @@ interface AnomalyRadarProps {
   onRefreshConfig: (next: AnomalyRuleConfig) => void;
   onOverviewLoaded?: (ov: DerivativesOverview) => void;
   initialBtcOverview?: DerivativesOverview | null;
+  proxyMode?: ProxyMode;
 }
 
 type ElfFilter = 'ALL' | 'MOVE' | 'WHALE_VOL' | 'DERIV' | 'TARGET';
@@ -379,7 +381,10 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   onRefreshConfig,
   onOverviewLoaded,
   initialBtcOverview,
+  proxyMode,
 }: AnomalyRadarProps) {
+  const proxyModeRef = useRef(proxyMode);
+  proxyModeRef.current = proxyMode;
   const propSymbolNorm = useMemo(
     () => (activeSymbol ? (parseFuturesSymbolInput(activeSymbol) ?? 'BTCUSDT') : undefined),
     [activeSymbol],
@@ -463,7 +468,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     } catch (err) {
       if (mySeq !== reqSeqRef.current) return;
       setOverviewState(null);
-      setLoadError(formatUserErrorZh(err));
+      setLoadError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
       if (mySeq === reqSeqRef.current) {
         setLoading(false);

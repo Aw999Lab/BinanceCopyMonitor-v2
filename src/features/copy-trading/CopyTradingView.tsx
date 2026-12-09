@@ -4,6 +4,7 @@ import type {
   BcmBridge,
   LobbyPage,
   LobbyTraderCard,
+  ProxyMode,
   SparklinePoint,
   TraderFullSnapshot,
   WatchedTraderRecord,
@@ -24,6 +25,7 @@ interface CopyTradingProps {
   onRefreshWatched: (list: WatchedTraderRecord[]) => void;
   onCacheSnapshot: (snap: TraderFullSnapshot) => void;
   onSelectTraderForFutures: (portfolioId: string) => void;
+  proxyMode?: ProxyMode;
 }
 
 const PRESET_TRADERS = [
@@ -75,7 +77,10 @@ export const CopyTradingView = memo(function CopyTradingView({
   onRefreshWatched,
   onCacheSnapshot,
   onSelectTraderForFutures,
+  proxyMode,
 }: CopyTradingProps) {
+  const proxyModeRef = useRef(proxyMode);
+  proxyModeRef.current = proxyMode;
   const [lobbyTab, setLobbyTab] = useState<'all' | 'watched'>('all');
   const [timeRange, setTimeRange] = useState('30D');
   const [dataType, setDataType] = useState('PNL');
@@ -185,7 +190,7 @@ export const CopyTradingView = memo(function CopyTradingView({
           dataType,
           searchQuery: debouncedNickname,
         });
-        setLobbyError(formatUserErrorZh(err));
+        setLobbyError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
       } finally {
         if (reqSeq === lobbyReqSeqRef.current) {
           setLoadingLobby(false);
@@ -234,7 +239,7 @@ export const CopyTradingView = memo(function CopyTradingView({
       if (cached && cached.time_range && cached.time_range !== range) {
         setDetailRange(cached.time_range);
       }
-      setDetailError(formatUserErrorZh(err));
+      setDetailError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
       if (seq === detailReqSeqRef.current) {
         setLoadingDetail(false);

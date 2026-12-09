@@ -1,3 +1,5 @@
+import type { ProxyMode } from './types';
+
 const CHANNEL_LABEL_ZH: Record<string, string> = {
   FeishuWebhook: '飞书卡片',
   WechatPushPlus: 'PushPlus 微信',
@@ -49,7 +51,10 @@ function replaceChannelAndFieldTokens(text: string): string {
  * Translates raw English transport/endpoint/notification/updater errors into actionable
  * Simplified Chinese guidance while preserving already-localized Chinese messages.
  */
-export function formatUserErrorZh(err: unknown): string {
+export function formatUserErrorZh(
+  err: unknown,
+  options?: { proxyMode?: ProxyMode },
+): string {
   const raw = (err instanceof Error ? err.message : String(err ?? ''))
     .replace(/^Error:\s*/i, '')
     .trim();
@@ -59,10 +64,33 @@ export function formatUserErrorZh(err: unknown): string {
 
   const normalized = replaceChannelAndFieldTokens(raw);
   const lower = normalized.toLowerCase();
+  const usingProxy =
+    options?.proxyMode?.kind === 'system_proxy' ||
+    options?.proxyMode?.kind === 'custom_proxy';
 
-  const regionMatch = normalized.match(/region or firewall blocked:\s*HTTP\s*(\d+)/i);
+  if (lower.includes('all endpoints failed') || normalized.includes('全部币安节点均不可用')) {
+    const hasRegionRestriction =
+      /\b(?:451|403)\b|地区|防火墙|region or firewall blocked/i.test(normalized);
+    if (usingProxy) {
+      return hasRegionRestriction
+        ? '当前代理下全部币安节点均不可用（含地区限制 HTTP 451/403），请更换新加坡/日本/香港等非受限地区节点、检查代理端口，或切回「免梯直连优先」重试'
+        : '当前代理下全部币安节点均不可用，请更换非受限地区节点、检查代理端口，或切回「免梯直连优先」重试';
+    }
+    return hasRegionRestriction
+      ? '全部币安节点均不可用（含地区或防火墙限制 HTTP 451/403），请在「免梯网络」开启系统/自定义代理（建议新加坡/日本/香港等非受限节点）或稍后重试'
+      : '全部币安节点均不可用，请在「免梯网络」开启系统/自定义代理或稍后重试';
+  }
+
+  const regionMatch =
+    normalized.match(/region or firewall blocked:\s*HTTP\s*(\d+)/i) ??
+    normalized.match(/当前节点受地区或防火墙限制（HTTP\s*(\d+)）/) ??
+    normalized.match(/^HTTP\s*(451|403)\b/i);
   if (regionMatch) {
-    return `当前节点受地区或防火墙限制（HTTP ${regionMatch[1]}），系统将自动切换备用域名，或可在「免梯网络」开启系统/自定义代理`;
+    const code = regionMatch[1];
+    if (usingProxy) {
+      return `当前代理出口地区受币安合约限制（HTTP ${code}），请更换新加坡/日本/香港等非受限地区节点，或切回「免梯直连优先」重试`;
+    }
+    return `当前节点受地区或防火墙限制（HTTP ${code}）：出口所在地区受限，系统将自动切换备用域名，或可在「免梯网络」开启系统/自定义代理（建议新加坡/日本/香港等非受限节点）`;
   }
 
   if (lower.includes('ip banned') || /http\s*418\b/i.test(normalized)) {
@@ -104,10 +132,6 @@ export function formatUserErrorZh(err: unknown): string {
 
   if (lower.includes('invalid custom proxy url')) {
     return '自定义代理地址格式无效，请核对端口与协议格式';
-  }
-
-  if (lower.includes('all endpoints failed')) {
-    return '全部币安节点均不可用，请在「免梯网络」开启系统/自定义代理或稍后重试';
   }
 
   if (lower.includes('empty response body from notification provider')) {

@@ -840,7 +840,9 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(await screen.findByRole('button', { name: '网络测速诊断' }));
+    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    expect(screen.queryByRole('button', { name: '网络测速诊断' })).not.toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: '立即并发重测' }));
 
     expect(bridge.probeEndpoints).toHaveBeenCalled();
     expect(await screen.findByText('https://fapi.binance.com')).toBeInTheDocument();
@@ -4009,7 +4011,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // Network diagnostics must render actionable Chinese guidance instead of raw "region or firewall blocked: HTTP 451"
     await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
-    await user.click(await screen.findByRole('button', { name: '网络测速诊断' }));
+    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    await user.click(await screen.findByRole('button', { name: '立即并发重测' }));
     expect(await screen.findByText(/当前节点受地区或防火墙限制（HTTP 451）/)).toBeInTheDocument();
     expect(screen.queryByText(/region or firewall blocked/)).not.toBeInTheDocument();
 
@@ -4651,8 +4654,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(applyBtn).toBeInTheDocument();
     expect(saveSettings).not.toHaveBeenCalled();
 
-    // 2) Clicking 网络测速诊断 before clicking 应用 probes using previous active strategy (direct_first_auto), NOT 7890, and warns clearly
-    await user.click(within(drawer).getByRole('button', { name: '网络测速诊断' }));
+    // 2) Clicking 立即并发重测 before clicking 应用 probes using previous active strategy (direct_first_auto), NOT 7890, and warns clearly
+    await user.click(within(drawer).getByRole('button', { name: '立即并发重测' }));
     expect(saveSettings).not.toHaveBeenCalled();
     expect(probeEndpoints).toHaveBeenCalledTimes(1);
     expect(await within(drawer).findByText(/尚未点击「应用」/)).toBeInTheDocument();
@@ -5346,5 +5349,122 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(within(drawer).getByText('免梯直连')).toBeInTheDocument();
     expect(probeEndpoints).not.toHaveBeenCalled();
     expect(screen.getByText(/系统连接稳定 \(免梯直连 410ms\)/)).toBeInTheDocument();
+  }, 15000);
+
+  it('unifies probe entry, syncs footer network mode & node alerts, shows fallback & strategy switch suggestions, and stacks WxPusher row (#159 #174 #190)', async () => {
+    const user = userEvent.setup();
+    let currentProxyKind: 'direct_first_auto' | 'system_proxy' | 'custom_proxy' = 'system_proxy';
+    const saveSettings = vi.fn().mockImplementation(async (next) => {
+      currentProxyKind = next.proxy_mode.kind;
+    });
+    const probeEndpoints = vi.fn().mockImplementation(async () => {
+      if (currentProxyKind === 'direct_first_auto') {
+        return [
+          { base_url: 'https://www.binance.com', latency_ms: 120, healthy: true, via_proxy: false, last_error: null },
+          { base_url: 'https://www.binance.info', latency_ms: 95, healthy: true, via_proxy: false, last_error: null },
+          { base_url: 'https://fapi.binance.com', latency_ms: 140, healthy: true, via_proxy: false, last_error: null },
+        ];
+      }
+      return [
+        { base_url: 'https://www.binance.com', latency_ms: 305, healthy: true, via_proxy: true, last_error: null },
+        { base_url: 'https://www.binance.info', latency_ms: 316, healthy: true, via_proxy: true, last_error: null },
+        {
+          base_url: 'https://fapi.binance.com',
+          latency_ms: null,
+          healthy: false,
+          via_proxy: true,
+          last_error: '当前节点受地区或防火墙限制（HTTP 451），系统将自动切换备用域名，或可在「免梯网络」开启系统/自定义代理',
+        },
+      ];
+    });
+
+    const bridge = createMockBridge({
+      getSettings: vi.fn().mockResolvedValue({
+        theme: 'Dark',
+        proxy_mode: { kind: 'system_proxy' },
+        phone_cooldown_secs: 300,
+        tts_enabled: true,
+        popup_enabled: false,
+        feishu_enabled: false,
+        wechat_pushplus_enabled: false,
+        wxpusher_enabled: false,
+        voice_phone_provider: 'PushPlusVoice',
+        voice_phone_enabled: false,
+        personal_readonly_api_enabled: false,
+      }),
+      getEndpointHealth: vi.fn().mockResolvedValue([
+        { base_url: 'https://www.binance.com', latency_ms: 305, healthy: true, via_proxy: true, last_error: null },
+        { base_url: 'https://www.binance.info', latency_ms: 316, healthy: true, via_proxy: true, last_error: null },
+        {
+          base_url: 'https://fapi.binance.com',
+          latency_ms: null,
+          healthy: false,
+          via_proxy: true,
+          last_error: '当前节点受地区或防火墙限制（HTTP 451），系统将自动切换备用域名，或可在「免梯网络」开启系统/自定义代理',
+        },
+      ]),
+      saveSettings,
+      probeEndpoints,
+    });
+
+    render(<App bridge={bridge} />);
+
+    // 1) Footer syncs current proxy mode AND partial node alert (while preserving latency status) (#159)
+    const footer = document.querySelector('.bn-footer') as HTMLElement;
+    expect(await within(footer).findByText(/网络模式:\s*跟随系统代理/)).toBeInTheDocument();
+    expect(within(footer).getByText(/系统连接稳定 \(代理连通 305ms\)/)).toBeInTheDocument();
+    expect(within(footer).getByText(/节点告警:\s*1\/3 受限/)).toBeInTheDocument();
+
+    // Clicking footer node alert / mode button opens the drawer directly onto 免梯网络 tab (#159)
+    await user.click(within(footer).getByRole('button', { name: /网络模式:/ }));
+    const drawer = await screen.findByRole('dialog', { name: '通知与网络配置抽屉' });
+
+    // 2) Single probe entry: duplicate 网络测速诊断 button in drawer header tabs is removed (#159)
+    expect(within(drawer).queryByRole('button', { name: '网络测速诊断' })).not.toBeInTheDocument();
+    expect(within(drawer).getByRole('button', { name: '立即并发重测' })).toBeInTheDocument();
+
+    // 3) Under system_proxy + HTTP 451 on fapi + healthy mirrors (#190):
+    //    - Must NOT show contradictory "可在「免梯网络」开启系统/自定义代理"
+    //    - Must guide switching proxy exit region (新加坡/日本/香港) or switching back to 免梯直连优先
+    //    - Must clearly confirm primary/backup fallback succeeded and live market data is unaffected
+    expect(within(drawer).queryByText(/可在「免梯网络」开启系统\/自定义代理/)).not.toBeInTheDocument();
+    expect(within(drawer).getByText(/当前代理出口地区受币安合约限制（HTTP 451）/)).toBeInTheDocument();
+    expect(within(drawer).getByText(/主备链路已自动回落成功/)).toBeInTheDocument();
+    expect(within(drawer).getByText(/实时行情与数据不受影响/)).toBeInTheDocument();
+
+    // 4) When all endpoints fail under system_proxy, shows one-click strategy switch suggestion (#159)
+    probeEndpoints.mockResolvedValueOnce([
+      { base_url: 'https://www.binance.com', latency_ms: null, healthy: false, via_proxy: true, last_error: 'timeout' },
+      { base_url: 'https://www.binance.info', latency_ms: null, healthy: false, via_proxy: true, last_error: 'timeout' },
+      { base_url: 'https://fapi.binance.com', latency_ms: null, healthy: false, via_proxy: true, last_error: 'timeout' },
+    ]);
+    await user.click(within(drawer).getByRole('button', { name: '立即并发重测' }));
+    expect(await within(drawer).findByText(/全部节点不可达（0\/3 可用）/)).toBeInTheDocument();
+    const switchDirectBtn = within(drawer).getByRole('button', { name: '切回免梯直连优先' });
+    expect(within(drawer).getByRole('button', { name: '配置自定义代理' })).toBeInTheDocument();
+    expect(within(footer).getByText(/网络连接异常/)).toBeInTheDocument();
+
+    // Clicking one-click switch switches proxy_mode to direct_first_auto, re-probes, and syncs footer (#159)
+    await user.click(switchDirectBtn);
+    await waitFor(() => {
+      expect(saveSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ proxy_mode: { kind: 'direct_first_auto' } }),
+      );
+    });
+    expect(await within(footer).findByText(/网络模式:\s*免梯直连优先/)).toBeInTheDocument();
+    expect(await within(footer).findByText(/系统连接稳定 \(免梯直连 95ms\)/)).toBeInTheDocument();
+
+    // 5) WxPusher inputs and action buttons are separated into two rows so UID placeholder is never truncated (#174)
+    await user.click(within(drawer).getByRole('button', { name: '通知与电话' }));
+    const wxTokenInput = within(drawer).getByPlaceholderText('AppToken');
+    const wxUidInput = within(drawer).getByPlaceholderText('WxPusher UID');
+    const wxTestBtn = within(drawer).getByRole('button', { name: '测 WxPusher' });
+    const inputsRow = wxTokenInput.closest('.bn-wxpusher-inputs') as HTMLElement;
+    const actionsRow = wxTestBtn.closest('.bn-wxpusher-actions') as HTMLElement;
+    expect(inputsRow).not.toBeNull();
+    expect(actionsRow).not.toBeNull();
+    expect(inputsRow).not.toBe(actionsRow);
+    expect(inputsRow.contains(wxUidInput)).toBe(true);
+    expect(inputsRow.contains(wxTestBtn)).toBe(false);
   }, 15000);
 });

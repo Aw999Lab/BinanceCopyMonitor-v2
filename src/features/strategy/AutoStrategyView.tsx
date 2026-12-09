@@ -5,6 +5,7 @@ import type {
   BacktestReport,
   BcmBridge,
   ExecutionMode,
+  ProxyMode,
   SecretStatus,
   StrategyConfig,
   StrategyDashboardState,
@@ -24,6 +25,7 @@ interface AutoStrategyViewProps {
   bridge: BcmBridge;
   initialCache?: StrategyViewCache;
   onCacheUpdate?: (cache: StrategyViewCache) => void;
+  proxyMode?: ProxyMode;
 }
 
 const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
@@ -137,7 +139,9 @@ function buildEquityPolyline(report: BacktestReport): string {
     .join(' ');
 }
 
-export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initialCache, onCacheUpdate }: AutoStrategyViewProps) {
+export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initialCache, onCacheUpdate, proxyMode }: AutoStrategyViewProps) {
+  const proxyModeRef = useRef(proxyMode);
+  proxyModeRef.current = proxyMode;
   const [state, setState] = useState<StrategyDashboardState | null>(
     () => initialCache?.state ?? null,
   );
@@ -276,7 +280,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
       }
       setStatusMessage(`已完成 ${sym} (${btInterval}) 最近 240 根币安实盘 K 线的 4 套策略真实回测对比`);
     } catch (err) {
-      setErrorMessage(formatUserErrorZh(err));
+      setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
       setComparing(false);
     }
@@ -387,7 +391,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
           : '已保存风控与策略配置（托管暂停中）',
       );
     } catch (err) {
-      setErrorMessage(formatUserErrorZh(err));
+      setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     }
   };
 
@@ -401,7 +405,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
       syncConfigDrafts(next.config);
       setStatusMessage('已触发紧急一键全平 (Kill Switch)，所有模拟/Testnet 仓位已清仓并停止托管');
     } catch (err) {
-      setErrorMessage(formatUserErrorZh(err));
+      setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     }
   };
 
@@ -428,7 +432,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
       setResetCapitalInput(String(next.config.risk.initial_capital_usdt));
       setStatusMessage(`模拟盘资金已重置为 ${formatNum(next.config.risk.initial_capital_usdt)} USDT，熔断锁已解除`);
     } catch (err) {
-      setErrorMessage(formatUserErrorZh(err));
+      setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     }
   };
 
@@ -455,7 +459,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
       setSecretStatus(refreshed);
       setStatusMessage('密钥已加密保存至本地密钥库');
     } catch (err) {
-      setErrorMessage(formatUserErrorZh(err));
+      setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     }
   };
 
@@ -463,9 +467,9 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
     setErrorMessage(null);
     try {
       const res = await bridge.testTestnetConnection();
-      setTnTestResult(formatUserErrorZh(res.message));
+      setTnTestResult(formatUserErrorZh(res.message, { proxyMode: proxyModeRef.current }));
     } catch (err) {
-      setTnTestResult(`测试失败：${formatUserErrorZh(err)}`);
+      setTnTestResult(`测试失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     }
   };
 

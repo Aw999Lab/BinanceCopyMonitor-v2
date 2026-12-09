@@ -60,4 +60,52 @@ describe('formatZh localization helpers (#145)', () => {
     );
     expect(formatUserErrorZh('Lobby offline')).toBe('Lobby offline');
   });
+
+  it('adapts HTTP 451 / 403 and AllEndpointsFailed guidance to active proxyMode (#190)', () => {
+    const rustRegion451 =
+      '当前节点受地区或防火墙限制（HTTP 451），系统将自动切换备用域名，或可在「免梯网络」开启系统/自定义代理';
+
+    // Under direct_first_auto: preserves base phrase + explains region restriction & recommended proxy regions
+    const directMsg = formatUserErrorZh(rustRegion451, {
+      proxyMode: { kind: 'direct_first_auto' },
+    });
+    expect(directMsg).toContain('当前节点受地区或防火墙限制（HTTP 451）');
+    expect(directMsg).toContain('新加坡/日本/香港');
+
+    // Under system_proxy or custom_proxy: never tells user to "open proxy in 免梯网络", explains exit region & switching
+    for (const proxyMode of [
+      { kind: 'system_proxy' } as const,
+      { kind: 'custom_proxy', url: 'http://127.0.0.1:7890' } as const,
+    ]) {
+      for (const raw of ['region or firewall blocked: HTTP 451', rustRegion451, 'HTTP 451']) {
+        const msg = formatUserErrorZh(raw, { proxyMode });
+        expect(msg).toContain('HTTP 451');
+        expect(msg).toContain('代理出口地区受币安合约限制');
+        expect(msg).toContain('新加坡/日本/香港');
+        expect(msg).toContain('免梯直连优先');
+        expect(msg).not.toContain('可在「免梯网络」开启系统/自定义代理');
+      }
+
+      const allFailedMsg = formatUserErrorZh('All endpoints failed: timeout', { proxyMode });
+      expect(allFailedMsg).toContain('当前代理下全部币安节点均不可用');
+      expect(allFailedMsg).not.toContain('可在「免梯网络」开启');
+
+      const allFailedWith451 = formatUserErrorZh(
+        '全部币安节点均不可用，请在「免梯网络」开启系统/自定义代理或稍后重试（详情：当前节点受地区或防火墙限制（HTTP 451），系统将自动切换备用域名，或可在「免梯网络」开启系统/自定义代理）',
+        { proxyMode },
+      );
+      expect(allFailedWith451).toContain('当前代理下全部币安节点均不可用');
+      expect(allFailedWith451).toContain('HTTP 451/403');
+      expect(allFailedWith451).not.toContain('系统将自动切换备用域名');
+      expect(allFailedWith451).not.toContain('可在「免梯网络」开启');
+    }
+
+    const directAllFailedWith451 = formatUserErrorZh(
+      '全部币安节点均不可用，请在「免梯网络」开启系统/自定义代理或稍后重试（详情：当前节点受地区或防火墙限制（HTTP 451），系统将自动切换备用域名，或可在「免梯网络」开启系统/自定义代理）',
+      { proxyMode: { kind: 'direct_first_auto' } },
+    );
+    expect(directAllFailedWith451).toContain('全部币安节点均不可用');
+    expect(directAllFailedWith451).toContain('HTTP 451/403');
+    expect(directAllFailedWith451).not.toContain('系统将自动切换备用域名');
+  });
 });
