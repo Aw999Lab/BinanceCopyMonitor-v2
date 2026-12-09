@@ -1019,18 +1019,28 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
               {PRESET_OPTIONS.find((o) => o.id === draftConfig.preset)?.desc}
             </span>
             <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', maxWidth: '100%' }}>
-              <input
-                aria-label="重置模拟盘本金"
-                type="text"
-                inputMode="decimal"
-                value={resetCapitalInput}
-                onChange={(e) => {
-                  dirtyResetCapitalRef.current = true;
-                  setResetCapitalInput(e.target.value);
-                }}
-                onBlur={(e) => handleResetCapitalBlur(e.relatedTarget)}
-                style={{ width: 110, maxWidth: '100%', background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '4px 8px' }}
-              />
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }}>
+                <span style={{ color: 'var(--color-SecondaryText)', whiteSpace: 'nowrap' }}>
+                  模拟盘重置本金
+                </span>
+                <span className="bn-field num as-reset-capital-field">
+                  <input
+                    aria-label="重置模拟盘本金"
+                    type="text"
+                    inputMode="decimal"
+                    value={resetCapitalInput}
+                    onChange={(e) => {
+                      dirtyResetCapitalRef.current = true;
+                      setResetCapitalInput(e.target.value);
+                    }}
+                    onBlur={(e) => handleResetCapitalBlur(e.relatedTarget)}
+                    style={{ fontSize: 12 }}
+                  />
+                  <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0 }}>
+                    USDT
+                  </span>
+                </span>
+              </label>
               <button
                 type="button"
                 data-strategy-action="reset"

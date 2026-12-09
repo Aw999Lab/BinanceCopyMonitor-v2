@@ -2454,6 +2454,19 @@ table.bn-tbl.ar-compact-tbl td {
   grid-column: 1 / -1;
 }
 
+.as-reset-capital-field {
+  width: 142px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border-color: var(--color-Line);
+  gap: 6px;
+}
+
+.as-reset-capital-field:focus-within {
+  border-color: var(--color-PrimaryYellow);
+}
+
 .as-api-grid {
   margin-top: 6px;
   padding: 12px;
