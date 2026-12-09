@@ -2369,6 +2369,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       });
     });
 
+    await user.click(await screen.findByRole('button', { name: /最近信号与电话触发日志/ }));
     expect(await screen.findByText(/默认不弹窗验证/)).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 
@@ -2840,12 +2841,17 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       await user.click(tipBtn);
     }
 
-    // 3) Empty-state alerts tab provides direct one-click CTAs instead of suggesting test calls first
+    // 3) Empty-state watched_positions tab is active by default and provides one-click jump to CopyTradingView
+    expect(screen.getByText('暂未添加监控带单员')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '前往跟单交易添加监控' })).toBeInTheDocument();
+
+    // 4) Empty-state alerts tab provides direct one-click CTAs instead of suggesting test calls first
+    await user.click(screen.getByRole('button', { name: /最近信号与电话触发日志 \(0\)/ }));
     expect(screen.getByRole('button', { name: '前往跟单大厅添加监控' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '打开通知配置' }));
     expect(await screen.findByRole('dialog', { name: '通知与网络配置抽屉' })).toBeInTheDocument();
 
-    // 4) Settings drawer shows Chinese 未配置 instead of <empty>, and weakens unconfigured test phone CTA
+    // 5) Settings drawer shows Chinese 未配置 instead of <empty>, and weakens unconfigured test phone CTA
     expect(screen.queryByText(/<empty>/)).not.toBeInTheDocument();
     expect(screen.getAllByText(/未配置/).length).toBeGreaterThanOrEqual(4);
     const dialBtn = screen.getByRole('button', { name: '拨打测试电话' });
@@ -2860,17 +2866,17 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.queryByText(/<empty>/)).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '关闭' }));
 
-    // 5) Empty-state watched_positions tab provides one-click jump to CopyTradingView
+    // 6) Empty-state watched_positions tab navigates to CopyTradingView
     await user.click(screen.getByRole('button', { name: /监控带单持仓 \(0\)/ }));
     await user.click(screen.getByRole('button', { name: '前往跟单交易添加监控' }));
     expect(await screen.findByText('合约跟单交易')).toBeInTheDocument();
 
-    // 6) CopyTradingView exposes 三层真实杠杆 HelpTip
+    // 7) CopyTradingView exposes 三层真实杠杆 HelpTip
     const levTipBtn = screen.getByRole('button', { name: '解释：三层真实杠杆' });
     await user.click(levTipBtn);
     expect(await screen.findByRole('tooltip')).toHaveTextContent(/有效杠杆/);
 
-    // 7) Sibling AutoStrategyView API panel also displays 未配置 instead of <empty>
+    // 8) Sibling AutoStrategyView API panel also displays 未配置 instead of <empty>
     await user.click(screen.getByRole('button', { name: 'AI 策略' }));
     await user.click(await screen.findByRole('button', { name: '配置 Testnet API 与 AI 过滤' }));
     expect(screen.queryByText(/<empty>/)).not.toBeInTheDocument();
@@ -4019,6 +4025,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
 
     // Existing alert log should localize legacy English channel enum names
+    await user.click(await screen.findByRole('button', { name: /最近信号与电话触发日志/ }));
     expect(await screen.findByText('飞书卡片、PushPlus 语音电话')).toBeInTheDocument();
     expect(screen.queryByText(/FeishuWebhook/)).not.toBeInTheDocument();
 
@@ -6383,5 +6390,138 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText('动态')).toBeInTheDocument();
     expect(screen.getByText('全账户动态杠杆')).toBeInTheDocument();
     expect(screen.queryByText('本币等效杠杆')).not.toBeInTheDocument();
+  }, 15000);
+
+  it('prioritizes watched_positions onboarding, copy-trader primary CTA, compact liq strip, and capital pct label for newcomers (#167, #196)', async () => {
+    const bridge = createMockBridge({
+      listWatchedTraders: vi.fn().mockResolvedValue([]),
+      getCachedTraderSnapshots: vi.fn().mockResolvedValue([]),
+      listAlerts: vi.fn().mockResolvedValue([
+        {
+          event: {
+            id: 'old-alert-167',
+            category: 'SystemTest',
+            severity: 'Info',
+            cooldown_key: 'DEMO:BTCUSDT',
+            title: '历史测试信号',
+            summary: '旧日志记录',
+            symbol: 'BTCUSDT',
+            timestamp_ms: 1796425000000,
+          },
+          delivered_channels: ['DesktopPopup'],
+        },
+      ]),
+    });
+
+    render(<App bridge={bridge} />);
+
+    // 1) Even with historical alerts present, empty watched list defaults to 监控带单持仓 (0) onboarding card
+    expect(await screen.findByText('暂未添加监控带单员')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '前往跟单交易添加监控' })).toBeInTheDocument();
+    expect(screen.queryByText('历史测试信号')).not.toBeInTheDocument();
+
+    // 2) Right-hand copy sizer promotes picking a trader as primary yellow CTA and demotes notify setup
+    const copyPrimaryBtn = screen.getByRole('button', { name: '第一步：前往跟单交易添加监控' });
+    expect(copyPrimaryBtn).toHaveClass('bn-btn-yellow');
+    const notifySecondaryBtn = screen.getByRole('button', { name: '配置飞书 / 微信 / 语音电话直呼' });
+    expect(notifySecondaryBtn).not.toHaveClass('bn-btn-yellow');
+    expect(notifySecondaryBtn).toHaveClass('bn-btn-gray');
+
+    // 3) CoinGlass 8-band strip stays on a single horizontal scroll row instead of wrapping 3 lines
+    const liqLabel = await screen.findByText('CoinGlass 8档清算带:');
+    expect(liqLabel.parentElement).toHaveClass('liq-strip-row');
+
+    // 4) Stop-loss risk row clarifies percentage is "占本金"
+    expect(screen.getByText(/\(占本金 \d+\.\d{2}%\)/)).toBeInTheDocument();
+  }, 15000);
+
+  it('prevents unwatched snapshot auto-benchmarking and flags temporary benchmark or missing-symbol position (#168)', async () => {
+    const user = userEvent.setup();
+    const baseBridge = createMockBridge();
+    const baseSnap = await baseBridge.getTraderSnapshot('5108371059752839168', '30D');
+    const ethOnlySnap = {
+      ...baseSnap,
+      portfolio_id: '5108371059752839168',
+      nickname: '鎏渊',
+      leverage_summary: {
+        ...baseSnap.leverage_summary,
+        effective_leverage: 7.71,
+      },
+      positions: [
+        {
+          symbol: 'ETHUSDT',
+          side: 'Long' as const,
+          qty: 20,
+          entry_price: 3500,
+          mark_price: 3620.25,
+          unrealized_pnl: 2405,
+          roe_pct: 42.5,
+          leverage: 20,
+          leverage_inferred: true,
+          is_hidden_penetrated: false,
+        },
+      ],
+    };
+
+    const bridge = createMockBridge({
+      listWatchedTraders: vi.fn().mockResolvedValue([]),
+      getCachedTraderSnapshots: vi.fn().mockResolvedValue([]),
+      getTraderSnapshot: vi.fn().mockResolvedValue(ethOnlySnap),
+    });
+
+    render(<App bridge={bridge} />);
+    expect(await screen.findByText(/未选定对标带单员：当前仅按参考本金/)).toBeInTheDocument();
+
+    // Visit CopyTradingView detail for an unwatched trader, then go back to Futures without choosing benchmark
+    await user.click(screen.getByRole('button', { name: '跟单交易' }));
+    await user.click(await screen.findByRole('button', { name: '直达: 鎏渊' }));
+    expect(await screen.findByText('项目表现')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^合约$/ }));
+    expect(await screen.findByText(/未选定对标带单员：当前仅按参考本金/)).toBeInTheDocument();
+    expect(screen.queryByText(/对标 \(鎏渊\)/)).not.toBeInTheDocument();
+
+    // Explicitly jump from detail view ("在合约K线叠图与算仓查看") as a temporary unwatched benchmark (auto-switches to ETHUSDT)
+    await user.click(screen.getByRole('button', { name: '跟单交易' }));
+    await user.click(await screen.findByRole('button', { name: '直达: 鎏渊' }));
+    await user.click(await screen.findByRole('button', { name: '在合约K线叠图与算仓查看' }));
+    expect(await screen.findByText(/示例对标（未监控）/)).toBeInTheDocument();
+
+    // Switch to BTCUSDT where this trader has NO position: sizer clearly warns it falls back to account-wide ~7.71x leverage
+    await user.click(screen.getByRole('button', { name: /BTCUSDT/ }));
+    expect(await screen.findByText(/该带单员当前无 BTCUSDT 持仓；以下按其全账户总有效杠杆 \(~7\.71x\) 推算/)).toBeInTheDocument();
+  }, 15000);
+
+  it('supports one-click 取消监控 directly from 跟单交易 -> 我的监控 table row (#175)', async () => {
+    const user = userEvent.setup();
+    const removeWatchedTrader = vi.fn().mockResolvedValue([]);
+    const bridge = createMockBridge({
+      listWatchedTraders: vi.fn().mockResolvedValue([
+        {
+          portfolio_id: '5108371059752839168',
+          nickname: '鎏渊',
+          avatar_url: null,
+          tier: 'VipSubSecond',
+          alerts_enabled: true,
+          phone_call_enabled: false,
+          added_at_ms: 1000,
+        },
+      ]),
+      removeWatchedTrader,
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '跟单交易' }));
+    await user.click(await screen.findByRole('button', { name: /我的监控 \(1\)/ }));
+
+    expect(screen.getByRole('button', { name: '穿透详情与时间线' })).toBeInTheDocument();
+    const quickUnwatchBtn = screen.getByRole('button', { name: '取消监控 鎏渊' });
+    await user.click(quickUnwatchBtn);
+
+    await waitFor(() => {
+      expect(removeWatchedTrader).toHaveBeenCalledWith('5108371059752839168');
+    });
+    expect(await screen.findByRole('button', { name: /我的监控 \(0\)/ })).toBeInTheDocument();
+    expect(screen.getByText(/尚未添加监控带单员/)).toBeInTheDocument();
   }, 15000);
 });

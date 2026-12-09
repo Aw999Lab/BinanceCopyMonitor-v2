@@ -455,6 +455,26 @@ select {
   height: 0;
 }
 
+.liq-strip-row {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-Line) transparent;
+}
+
+.liq-strip-row::-webkit-scrollbar {
+  height: 4px;
+}
+
+.liq-strip-row::-webkit-scrollbar-thumb {
+  background: var(--color-Line);
+  border-radius: 2px;
+}
+
 .futures-workspace {
   display: grid;
   grid-template-columns: 1fr 260px 300px;

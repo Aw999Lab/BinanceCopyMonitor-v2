@@ -108,6 +108,8 @@ export const CopyTradingView = memo(function CopyTradingView({
   const [detailRange, setDetailRange] = useState('30D');
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [removingPids, setRemovingPids] = useState<Record<string, boolean>>({});
+  const [watchedActionError, setWatchedActionError] = useState<string | null>(null);
 
   const lobbyReqSeqRef = useRef(0);
   const detailReqSeqRef = useRef(0);
@@ -241,6 +243,7 @@ export const CopyTradingView = memo(function CopyTradingView({
       pendingRestoreScrollYRef.current = null;
       pendingDetailScrollResetRef.current = true;
     }
+    setWatchedActionError(null);
     setSelectedId(portfolioId);
     setDetailRange(range);
     setLoadingDetail(true);
@@ -370,18 +373,39 @@ export const CopyTradingView = memo(function CopyTradingView({
   }
 
   const handleToggleCardWatch = async (card: LobbyTraderCard, isWatched: boolean) => {
-    const nextList = isWatched
-      ? await bridge.removeWatchedTrader(card.portfolio_id)
-      : await bridge.upsertWatchedTrader({
-          portfolio_id: card.portfolio_id,
-          nickname: card.nickname,
-          avatar_url: card.avatar_url,
-          tier: 'StandardSilent',
-          alerts_enabled: true,
-          phone_call_enabled: false,
-          added_at_ms: Date.now(),
-        });
-    onRefreshWatched(nextList);
+    try {
+      const nextList = isWatched
+        ? await bridge.removeWatchedTrader(card.portfolio_id)
+        : await bridge.upsertWatchedTrader({
+            portfolio_id: card.portfolio_id,
+            nickname: card.nickname,
+            avatar_url: card.avatar_url,
+            tier: 'StandardSilent',
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            added_at_ms: Date.now(),
+          });
+      onRefreshWatched(nextList);
+    } catch (err) {
+      setLobbyError(formatUserErrorZh(err));
+    }
+  };
+
+  const handleQuickUnwatch = async (portfolioId: string) => {
+    setRemovingPids((prev) => ({ ...prev, [portfolioId]: true }));
+    setWatchedActionError(null);
+    try {
+      const nextList = await bridge.removeWatchedTrader(portfolioId);
+      onRefreshWatched(nextList);
+    } catch (err) {
+      setWatchedActionError(formatUserErrorZh(err));
+    } finally {
+      setRemovingPids((prev) => {
+        const next = { ...prev };
+        delete next[portfolioId];
+        return next;
+      });
+    }
   };
 
   const renderTraderCard = (card: LobbyTraderCard, cardTimeRange: string) => {
@@ -586,14 +610,20 @@ export const CopyTradingView = memo(function CopyTradingView({
         <button
           type="button"
           className={`bn-line-tab ${lobbyTab === 'all' ? 'active' : ''}`}
-          onClick={() => setLobbyTab('all')}
+          onClick={() => {
+            setWatchedActionError(null);
+            setLobbyTab('all');
+          }}
         >
           全部公域项目
         </button>
         <button
           type="button"
           className={`bn-line-tab ${lobbyTab === 'watched' ? 'active' : ''}`}
-          onClick={() => setLobbyTab('watched')}
+          onClick={() => {
+            setWatchedActionError(null);
+            setLobbyTab('watched');
+          }}
         >
           我的监控 ({watched.length})
         </button>
@@ -747,66 +777,98 @@ export const CopyTradingView = memo(function CopyTradingView({
         </>
       ) : (
         <div className="ct-table-wrap" style={{ marginTop: 16 }}>
-          <table className="bn-tbl num">
-            <thead>
-              <tr>
-                <th>带单员</th>
-                <th>监控档位</th>
-                <th>持仓数</th>
-                <th>名义 / 实际杠杆</th>
-                <th>电话叫醒</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {watched.map((w) => {
-                const snap = cachedSnapshots[w.portfolio_id];
-                const nom = snap?.leverage_summary.nominal_leverage;
-                const eff = snap?.leverage_summary.effective_leverage;
-                return (
-                  <tr key={w.portfolio_id}>
-                    <td>
-                      <b
-                        style={{ color: 'var(--color-PrimaryYellow)', cursor: 'pointer' }}
-                        onClick={() => void openTraderDetail(w.portfolio_id)}
-                      >
-                        {w.nickname} →
-                      </b>
-                    </td>
-                    <td>
-                      <span className="micro-badge">
-                        {w.tier === 'VipSubSecond' ? '重点 (1s)' : '观察池 (15s)'}
-                      </span>
-                    </td>
-                    <td>{snap ? `${snap.positions.length} 个仓位` : '待同步'}</td>
-                    <td>
-                      {nom !== undefined && nom !== null ? `${nom.toFixed(2)}x` : '--'} /{' '}
-                      <b style={{ color: 'var(--color-Buy)' }}>
-                        {eff !== undefined && eff !== null ? `${eff.toFixed(2)}x` : '--'}
-                      </b>
-                    </td>
-                    <td>{w.phone_call_enabled ? '已开启' : '关闭'}</td>
-                    <td>
-                      <button
-                        type="button"
-                        className="bn-tiny-btn"
-                        onClick={() => void openTraderDetail(w.portfolio_id)}
-                      >
-                        穿透详情与时间线
-                      </button>
+          {watchedActionError && (
+            <div
+              role="alert"
+              style={{
+                marginBottom: 10,
+                padding: '8px 12px',
+                borderRadius: 6,
+                background: 'var(--color-DepthSellBg)',
+                border: '1px solid var(--color-Sell)',
+                color: 'var(--color-Sell)',
+                fontSize: 12,
+              }}
+            >
+              取消监控失败：{watchedActionError}
+            </div>
+          )}
+          <div className="bn-table-scroll">
+            <table className="bn-tbl num">
+              <thead>
+                <tr>
+                  <th>带单员</th>
+                  <th>监控档位</th>
+                  <th>持仓数</th>
+                  <th>名义 / 实际杠杆</th>
+                  <th>电话叫醒</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {watched.map((w) => {
+                  const snap = cachedSnapshots[w.portfolio_id];
+                  const nom = snap?.leverage_summary.nominal_leverage;
+                  const eff = snap?.leverage_summary.effective_leverage;
+                  const unwatchLabel = `取消监控 ${w.nickname.trim() || w.portfolio_id}`;
+                  const isRemoving = Boolean(removingPids[w.portfolio_id]);
+                  return (
+                    <tr key={w.portfolio_id}>
+                      <td>
+                        <b
+                          style={{ color: 'var(--color-PrimaryYellow)', cursor: 'pointer' }}
+                          onClick={() => void openTraderDetail(w.portfolio_id)}
+                        >
+                          {w.nickname} →
+                        </b>
+                      </td>
+                      <td>
+                        <span className="micro-badge">
+                          {w.tier === 'VipSubSecond' ? '重点 (1s)' : '观察池 (15s)'}
+                        </span>
+                      </td>
+                      <td>{snap ? `${snap.positions.length} 个仓位` : '待同步'}</td>
+                      <td>
+                        {nom !== undefined && nom !== null ? `${nom.toFixed(2)}x` : '--'} /{' '}
+                        <b style={{ color: 'var(--color-Buy)' }}>
+                          {eff !== undefined && eff !== null ? `${eff.toFixed(2)}x` : '--'}
+                        </b>
+                      </td>
+                      <td>{w.phone_call_enabled ? '已开启' : '关闭'}</td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <button
+                            type="button"
+                            className="bn-tiny-btn"
+                            onClick={() => void openTraderDetail(w.portfolio_id)}
+                          >
+                            穿透详情与时间线
+                          </button>
+                          <button
+                            type="button"
+                            className="bn-tiny-btn"
+                            aria-label={unwatchLabel}
+                            style={{ color: 'var(--color-Sell)', border: '1px solid var(--color-Sell)' }}
+                            disabled={isRemoving}
+                            onClick={() => void handleQuickUnwatch(w.portfolio_id)}
+                          >
+                            {isRemoving ? '移除中...' : '取消监控'}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {watched.length === 0 && (
+                  <tr>
+                    <td colSpan={6} style={{ color: 'var(--color-TertiaryText)', padding: 24 }}>
+                      尚未添加监控带单员，可在大厅点击任意交易员或粘贴 Portfolio ID 加入重点监控。
                     </td>
                   </tr>
-                );
-              })}
-              {watched.length === 0 && (
-                <tr>
-                  <td colSpan={6} style={{ color: 'var(--color-TertiaryText)', padding: 24 }}>
-                    尚未添加监控带单员，可在大厅点击任意交易员或粘贴 Portfolio ID 加入重点监控。
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </div>
