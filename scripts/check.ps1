@@ -10,6 +10,11 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $hadCargoTargetDir = Test-Path Env:CARGO_TARGET_DIR
 $prevCargoTargetDir = $env:CARGO_TARGET_DIR
+$hadCargoBuildJobs = Test-Path Env:CARGO_BUILD_JOBS
+$prevCargoBuildJobs = $env:CARGO_BUILD_JOBS
+$hadVitestMaxWorkers = Test-Path Env:BCM_VITEST_MAX_WORKERS
+$prevVitestMaxWorkers = $env:BCM_VITEST_MAX_WORKERS
+$bgThrottle = ($env:BCM_BG_THROTTLE -eq "1") -or ($RepoRoot -match '[\\/]\.worktrees[\\/]')
 Push-Location $RepoRoot
 try {
     # Auto-reuse parent repo's src-tauri\target when running inside a git worktree
@@ -18,6 +23,12 @@ try {
     if ($sharedTarget) {
         $env:CARGO_TARGET_DIR = $sharedTarget
         Write-Host ("==> [cache] Auto-reusing shared CARGO_TARGET_DIR: {0}" -f $sharedTarget) -ForegroundColor Cyan
+    }
+    if ($bgThrottle -and -not $hadCargoBuildJobs) {
+        $env:CARGO_BUILD_JOBS = "2"
+    }
+    if ($bgThrottle -and -not $hadVitestMaxWorkers) {
+        $env:BCM_VITEST_MAX_WORKERS = "2"
     }
 
     $rustScopeArgs = @("--workspace")
@@ -112,7 +123,10 @@ try {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
-    Write-Host "==> [6/6] privacy & redaction gate" -ForegroundColor Cyan
+    Write-Host "==> [6/6] privacy, redaction & static invariants gate" -ForegroundColor Cyan
+    node scripts/check-invariants.mjs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
     node scripts/dogfood/lib/redact.test.mjs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -136,6 +150,16 @@ try {
         $env:CARGO_TARGET_DIR = $prevCargoTargetDir
     } else {
         Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+    }
+    if ($hadCargoBuildJobs) {
+        $env:CARGO_BUILD_JOBS = $prevCargoBuildJobs
+    } else {
+        Remove-Item Env:CARGO_BUILD_JOBS -ErrorAction SilentlyContinue
+    }
+    if ($hadVitestMaxWorkers) {
+        $env:BCM_VITEST_MAX_WORKERS = $prevVitestMaxWorkers
+    } else {
+        Remove-Item Env:BCM_VITEST_MAX_WORKERS -ErrorAction SilentlyContinue
     }
     Pop-Location
 }

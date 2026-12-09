@@ -102,7 +102,7 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     const limitSelect = screen.getByLabelText('回测样本K线数');
     await user.selectOptions(limitSelect, '1000');
 
-    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
 
     await waitFor(() => {
       expect(compareStrategyPresets).toHaveBeenCalledWith(
@@ -253,7 +253,7 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     await user.clear(levInput);
     await user.type(levInput, '12');
 
-    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
     await waitFor(() => {
       expect(compareStrategyPresets).toHaveBeenCalledWith(
         'BTCUSDT',
@@ -294,7 +294,7 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     const btInput = await screen.findByLabelText('回测合约标的');
     await user.clear(btInput);
     await user.type(btInput, 'BTCUSDT!!!');
-    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
 
     expect(await screen.findByText(/合约代码格式无效/)).toBeInTheDocument();
     expect(compareStrategyPresets).not.toHaveBeenCalled();

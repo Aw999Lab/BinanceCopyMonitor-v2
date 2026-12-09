@@ -1,0 +1,1559 @@
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+use ts_rs::TS;
+
+const DEFAULT_DEXSCREENER_BASE: &str = "https://api.dexscreener.com";
+const DEFAULT_RUGCHECK_BASE: &str = "https://api.rugcheck.xyz";
+const DEFAULT_GOPLUS_BASE: &str = "https://api.gopluslabs.io";
+
+const PAPER_SWAP_SLIPPAGE: f64 = 0.015;
+const PAPER_SWAP_GAS_USDT: f64 = 0.25;
+const MAX_CLOSED_MEME_TRADES: usize = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub enum OnchainChain {
+    #[default]
+    All,
+    Solana,
+    Bsc,
+    Base,
+}
+
+impl OnchainChain {
+    pub fn matches_chain_id(&self, chain_id: &str) -> bool {
+        let norm = chain_id.trim().to_ascii_lowercase();
+        match self {
+            Self::All => matches!(norm.as_str(), "solana" | "bsc" | "base"),
+            Self::Solana => norm == "solana",
+            Self::Bsc => norm == "bsc",
+            Self::Base => norm == "base",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct MemeSecurityAudit {
+    pub provider: String,
+    pub is_honeypot: bool,
+    pub mintable: bool,
+    pub freezable: bool,
+    pub buy_tax_pct: f64,
+    pub sell_tax_pct: f64,
+    pub risk_flags: Vec<String>,
+    pub passed: bool,
+}
+
+impl Default for MemeSecurityAudit {
+    fn default() -> Self {
+        Self {
+            provider: "未审计".into(),
+            is_honeypot: false,
+            mintable: false,
+            freezable: false,
+            buy_tax_pct: 0.0,
+            sell_tax_pct: 0.0,
+            risk_flags: Vec::new(),
+            passed: false,
+        }
+    }
+}
+
+fn unavailable_audit(provider: &str, reason: &str) -> MemeSecurityAudit {
+    MemeSecurityAudit {
+        provider: provider.into(),
+        is_honeypot: false,
+        mintable: false,
+        freezable: false,
+        buy_tax_pct: 0.0,
+        sell_tax_pct: 0.0,
+        risk_flags: vec![reason.into()],
+        passed: false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct GoldenDogCandidate {
+    pub chain: String,
+    pub token_address: String,
+    pub pair_address: String,
+    pub symbol: String,
+    pub name: String,
+    pub price_usd: f64,
+    pub liquidity_usd: f64,
+    pub fdv_usd: f64,
+    pub vol_h1_usd: f64,
+    pub vol_h24_usd: f64,
+    pub price_change_m5_pct: f64,
+    pub price_change_h1_pct: f64,
+    pub buys_m5: u32,
+    pub sells_m5: u32,
+    pub buys_h1: u32,
+    pub sells_h1: u32,
+    pub pair_age_hours: f64,
+    pub score: u32,
+    pub grade: String,
+    pub reasons: Vec<String>,
+    pub audit: MemeSecurityAudit,
+    pub dex_url: String,
+    #[ts(type = "number")]
+    pub scanned_at_ms: i64,
+}
+
+impl Default for GoldenDogCandidate {
+    fn default() -> Self {
+        Self {
+            chain: "solana".into(),
+            token_address: String::new(),
+            pair_address: String::new(),
+            symbol: String::new(),
+            name: String::new(),
+            price_usd: 0.0,
+            liquidity_usd: 0.0,
+            fdv_usd: 0.0,
+            vol_h1_usd: 0.0,
+            vol_h24_usd: 0.0,
+            price_change_m5_pct: 0.0,
+            price_change_h1_pct: 0.0,
+            buys_m5: 0,
+            sells_m5: 0,
+            buys_h1: 0,
+            sells_h1: 0,
+            pair_age_hours: 0.0,
+            score: 0,
+            grade: "低分观望".into(),
+            reasons: Vec::new(),
+            audit: MemeSecurityAudit::default(),
+            dex_url: String::new(),
+            scanned_at_ms: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct MemeSniperConfig {
+    pub auto_scan_enabled: bool,
+    pub auto_paper_snipe: bool,
+    pub chain: OnchainChain,
+    pub min_liquidity_usd: f64,
+    pub min_fdv_usd: f64,
+    pub max_fdv_usd: f64,
+    pub min_score: u32,
+    pub budget_per_snipe_usdt: f64,
+    pub double_take_half: bool,
+    pub stop_loss_pct: f64,
+    pub max_open_dogs: u32,
+    pub initial_capital_usdt: f64,
+}
+
+impl Default for MemeSniperConfig {
+    fn default() -> Self {
+        Self {
+            auto_scan_enabled: false,
+            auto_paper_snipe: false,
+            chain: OnchainChain::All,
+            min_liquidity_usd: 15_000.0,
+            min_fdv_usd: 30_000.0,
+            max_fdv_usd: 15_000_000.0,
+            min_score: 65,
+            budget_per_snipe_usdt: 50.0,
+            double_take_half: true,
+            stop_loss_pct: 35.0,
+            max_open_dogs: 5,
+            initial_capital_usdt: 500.0,
+        }
+    }
+}
+
+impl MemeSniperConfig {
+    pub fn sanitize(mut self) -> Self {
+        self.min_liquidity_usd = if self.min_liquidity_usd.is_finite() {
+            self.min_liquidity_usd.clamp(3_000.0, 5_000_000.0)
+        } else {
+            15_000.0
+        };
+        self.min_fdv_usd = if self.min_fdv_usd.is_finite() {
+            self.min_fdv_usd.clamp(5_000.0, 50_000_000.0)
+        } else {
+            30_000.0
+        };
+        self.max_fdv_usd = if self.max_fdv_usd.is_finite() {
+            self.max_fdv_usd.clamp(self.min_fdv_usd, 500_000_000.0)
+        } else {
+            15_000_000.0_f64.max(self.min_fdv_usd)
+        };
+        self.min_score = self.min_score.clamp(30, 95);
+        self.budget_per_snipe_usdt = if self.budget_per_snipe_usdt.is_finite() {
+            self.budget_per_snipe_usdt.clamp(5.0, 5_000.0)
+        } else {
+            50.0
+        };
+        self.stop_loss_pct = if self.stop_loss_pct.is_finite() {
+            self.stop_loss_pct.clamp(10.0, 80.0)
+        } else {
+            35.0
+        };
+        self.max_open_dogs = self.max_open_dogs.clamp(1, 10);
+        self.initial_capital_usdt = if self.initial_capital_usdt.is_finite() {
+            self.initial_capital_usdt.clamp(20.0, 1_000_000.0)
+        } else {
+            500.0
+        };
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct PaperMemePosition {
+    pub id: String,
+    pub chain: String,
+    pub token_address: String,
+    pub symbol: String,
+    pub name: String,
+    pub entry_price_usd: f64,
+    pub current_price_usd: f64,
+    pub qty: f64,
+    pub cost_usdt: f64,
+    pub realized_usdt: f64,
+    pub doubled_principal_out: bool,
+    pub stop_loss_price_usd: f64,
+    pub unrealized_pnl_usdt: f64,
+    pub unrealized_pnl_pct: f64,
+    pub dex_url: String,
+    #[ts(type = "number")]
+    pub opened_at_ms: i64,
+}
+
+impl Default for PaperMemePosition {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            chain: String::new(),
+            token_address: String::new(),
+            symbol: String::new(),
+            name: String::new(),
+            entry_price_usd: 0.0,
+            current_price_usd: 0.0,
+            qty: 0.0,
+            cost_usdt: 0.0,
+            realized_usdt: 0.0,
+            doubled_principal_out: false,
+            stop_loss_price_usd: 0.0,
+            unrealized_pnl_usdt: 0.0,
+            unrealized_pnl_pct: 0.0,
+            dex_url: String::new(),
+            opened_at_ms: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct ClosedMemeTrade {
+    pub id: String,
+    pub chain: String,
+    pub symbol: String,
+    pub entry_price_usd: f64,
+    pub exit_price_usd: f64,
+    pub cost_usdt: f64,
+    pub pnl_usdt: f64,
+    pub pnl_pct: f64,
+    pub close_reason: String,
+    #[ts(type = "number")]
+    pub opened_at_ms: i64,
+    #[ts(type = "number")]
+    pub closed_at_ms: i64,
+}
+
+impl Default for ClosedMemeTrade {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            chain: String::new(),
+            symbol: String::new(),
+            entry_price_usd: 0.0,
+            exit_price_usd: 0.0,
+            cost_usdt: 0.0,
+            pnl_usdt: 0.0,
+            pnl_pct: 0.0,
+            close_reason: String::new(),
+            opened_at_ms: 0,
+            closed_at_ms: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct MemeSniperPortfolio {
+    pub initial_capital_usdt: f64,
+    pub cash_usdt: f64,
+    pub equity_usdt: f64,
+    pub realized_pnl_usdt: f64,
+    pub open_positions: Vec<PaperMemePosition>,
+    pub closed_trades: Vec<ClosedMemeTrade>,
+}
+
+impl Default for MemeSniperPortfolio {
+    fn default() -> Self {
+        Self::new(500.0)
+    }
+}
+
+impl MemeSniperPortfolio {
+    pub fn new(initial_capital_usdt: f64) -> Self {
+        let cap = if initial_capital_usdt.is_finite() {
+            initial_capital_usdt.clamp(20.0, 1_000_000.0)
+        } else {
+            500.0
+        };
+        Self {
+            initial_capital_usdt: cap,
+            cash_usdt: cap,
+            equity_usdt: cap,
+            realized_pnl_usdt: 0.0,
+            open_positions: Vec::new(),
+            closed_trades: Vec::new(),
+        }
+    }
+
+    pub fn recompute_equity(&mut self) {
+        let mut total_pos_val = 0.0;
+        for p in &mut self.open_positions {
+            let val = (p.qty * p.current_price_usd).max(0.0);
+            p.unrealized_pnl_usdt = val + p.realized_usdt - p.cost_usdt;
+            p.unrealized_pnl_pct = if p.cost_usdt > 0.0 {
+                (p.unrealized_pnl_usdt / p.cost_usdt) * 100.0
+            } else {
+                0.0
+            };
+            total_pos_val += val;
+        }
+        self.equity_usdt = (self.cash_usdt + total_pos_val).max(0.0);
+    }
+
+    pub fn snipe_buy(
+        &mut self,
+        candidate: &GoldenDogCandidate,
+        cfg: &MemeSniperConfig,
+        now_ms: i64,
+    ) -> Result<PaperMemePosition, String> {
+        let clean = cfg.clone().sanitize();
+        if !candidate.audit.passed {
+            return Err(format!(
+                "{} 未通过链上安全审计，严禁模拟冲狗",
+                candidate.symbol
+            ));
+        }
+        if !candidate.price_usd.is_finite() || candidate.price_usd <= 0.0 {
+            return Err("代币价格无效，无法开仓".into());
+        }
+        if self.open_positions.len() >= clean.max_open_dogs as usize {
+            return Err(format!("已达最大同时持仓上限 ({} 只)", clean.max_open_dogs));
+        }
+        let target_norm = candidate.token_address.trim().to_ascii_lowercase();
+        if target_norm.is_empty() {
+            return Err("合约地址为空".into());
+        }
+        if self
+            .open_positions
+            .iter()
+            .any(|p| p.token_address.eq_ignore_ascii_case(&target_norm))
+        {
+            return Err(format!("{} 已在持仓中，跳过重复冲狗", candidate.symbol));
+        }
+
+        let spend = clean.budget_per_snipe_usdt;
+        let total_debit = spend + PAPER_SWAP_GAS_USDT;
+        if self.cash_usdt < total_debit {
+            return Err(format!(
+                "模拟可用资金不足 ({:.2}U < {:.2}U)",
+                self.cash_usdt, total_debit
+            ));
+        }
+
+        let fill_price = candidate.price_usd * (1.0 + PAPER_SWAP_SLIPPAGE);
+        let qty = spend / fill_price;
+        if !qty.is_finite() || qty <= 0.0 {
+            return Err("计算买入代币数量无效".into());
+        }
+
+        self.cash_usdt -= total_debit;
+        let sl_price = fill_price * (1.0 - clean.stop_loss_pct / 100.0);
+        let pos = PaperMemePosition {
+            id: format!("meme-{}-{}", now_ms, self.open_positions.len() + 1),
+            chain: candidate.chain.clone(),
+            token_address: candidate.token_address.clone(),
+            symbol: candidate.symbol.clone(),
+            name: candidate.name.clone(),
+            entry_price_usd: fill_price,
+            current_price_usd: candidate.price_usd,
+            qty,
+            cost_usdt: total_debit,
+            realized_usdt: 0.0,
+            doubled_principal_out: false,
+            stop_loss_price_usd: sl_price.max(0.0),
+            unrealized_pnl_usdt: 0.0,
+            unrealized_pnl_pct: 0.0,
+            dex_url: sanitize_https_url(&candidate.dex_url),
+            opened_at_ms: now_ms,
+        };
+        self.open_positions.push(pos.clone());
+        self.recompute_equity();
+        Ok(pos)
+    }
+
+    pub fn mark_to_market(
+        &mut self,
+        price_map: &HashMap<String, f64>,
+        cfg: &MemeSniperConfig,
+        now_ms: i64,
+    ) -> Vec<String> {
+        let clean = cfg.clone().sanitize();
+        let mut events = Vec::new();
+        let prev = std::mem::take(&mut self.open_positions);
+        for mut pos in prev {
+            let key = pos.token_address.to_ascii_lowercase();
+            let px = price_map
+                .get(&key)
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(pos.current_price_usd);
+            pos.current_price_usd = px;
+
+            // 1. 翻倍自动出本：价格 >= 2.0x 入场价，卖出一半筹码收回本金，止损抬升至 1.05x 保本利润
+            if clean.double_take_half
+                && !pos.doubled_principal_out
+                && px >= pos.entry_price_usd * 2.0
+            {
+                let sell_qty = pos.qty * 0.5;
+                let net_proceeds =
+                    (sell_qty * px * (1.0 - PAPER_SWAP_SLIPPAGE) - PAPER_SWAP_GAS_USDT).max(0.0);
+                pos.qty -= sell_qty;
+                pos.realized_usdt += net_proceeds;
+                self.cash_usdt += net_proceeds;
+                pos.doubled_principal_out = true;
+                pos.stop_loss_price_usd = pos.stop_loss_price_usd.max(pos.entry_price_usd * 1.05);
+                events.push(format!(
+                    "{} 翻倍出本！已自动卖出 50% 收回 {:.2}U，剩余零成本仓位止损上移至保本位",
+                    pos.symbol, net_proceeds
+                ));
+            }
+
+            // 2. 硬止损触发：跌破止损价无条件清仓
+            if px <= pos.stop_loss_price_usd {
+                let net_proceeds =
+                    (pos.qty * px * (1.0 - PAPER_SWAP_SLIPPAGE) - PAPER_SWAP_GAS_USDT).max(0.0);
+                self.cash_usdt += net_proceeds;
+                let total_out = pos.realized_usdt + net_proceeds;
+                let pnl = total_out - pos.cost_usdt;
+                let pnl_pct = if pos.cost_usdt > 0.0 {
+                    (pnl / pos.cost_usdt) * 100.0
+                } else {
+                    0.0
+                };
+                self.realized_pnl_usdt += pnl;
+                let reason = if pos.doubled_principal_out {
+                    "翻倍出本后移动保本离场"
+                } else {
+                    "触发硬止损无条件出局"
+                };
+                self.push_closed_trade(ClosedMemeTrade {
+                    id: pos.id.clone(),
+                    chain: pos.chain.clone(),
+                    symbol: pos.symbol.clone(),
+                    entry_price_usd: pos.entry_price_usd,
+                    exit_price_usd: px,
+                    cost_usdt: pos.cost_usdt,
+                    pnl_usdt: pnl,
+                    pnl_pct,
+                    close_reason: reason.into(),
+                    opened_at_ms: pos.opened_at_ms,
+                    closed_at_ms: now_ms,
+                });
+                events.push(format!(
+                    "{} {reason}，净盈亏 {:+.2}U ({:+.1}%)",
+                    pos.symbol, pnl, pnl_pct
+                ));
+                continue;
+            }
+
+            self.open_positions.push(pos);
+        }
+        self.recompute_equity();
+        events
+    }
+
+    pub fn close_position(&mut self, position_id: &str, now_ms: i64) -> Result<ClosedMemeTrade, String> {
+        let Some(idx) = self.open_positions.iter().position(|p| p.id == position_id) else {
+            return Err("未找到对应的模拟持仓".into());
+        };
+        let pos = self.open_positions.remove(idx);
+        let px = pos.current_price_usd.max(0.0);
+        let net_proceeds =
+            (pos.qty * px * (1.0 - PAPER_SWAP_SLIPPAGE) - PAPER_SWAP_GAS_USDT).max(0.0);
+        self.cash_usdt += net_proceeds;
+        let total_out = pos.realized_usdt + net_proceeds;
+        let pnl = total_out - pos.cost_usdt;
+        let pnl_pct = if pos.cost_usdt > 0.0 {
+            (pnl / pos.cost_usdt) * 100.0
+        } else {
+            0.0
+        };
+        self.realized_pnl_usdt += pnl;
+        let trade = ClosedMemeTrade {
+            id: pos.id,
+            chain: pos.chain,
+            symbol: pos.symbol,
+            entry_price_usd: pos.entry_price_usd,
+            exit_price_usd: px,
+            cost_usdt: pos.cost_usdt,
+            pnl_usdt: pnl,
+            pnl_pct,
+            close_reason: "手动卖出落袋".into(),
+            opened_at_ms: pos.opened_at_ms,
+            closed_at_ms: now_ms,
+        };
+        self.push_closed_trade(trade.clone());
+        self.recompute_equity();
+        Ok(trade)
+    }
+
+    fn push_closed_trade(&mut self, trade: ClosedMemeTrade) {
+        self.closed_trades.insert(0, trade);
+        if self.closed_trades.len() > MAX_CLOSED_MEME_TRADES {
+            self.closed_trades.truncate(MAX_CLOSED_MEME_TRADES);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn score_golden_dog(
+    liquidity_usd: f64,
+    fdv_usd: f64,
+    vol_h1_usd: f64,
+    buys_m5: u32,
+    sells_m5: u32,
+    buys_h1: u32,
+    sells_h1: u32,
+    price_change_h1_pct: f64,
+    pair_age_hours: f64,
+    audit: &mut MemeSecurityAudit,
+) -> (u32, String, Vec<String>) {
+    let mut flags = audit.risk_flags.clone();
+    let mut hard_fail = audit.is_honeypot || !audit.passed;
+    if !audit.passed && flags.is_empty() {
+        flags.push("未通过安全审计或审计服务不可用，禁止冲狗".into());
+    }
+    if audit.buy_tax_pct > 10.0 || audit.sell_tax_pct > 10.0 {
+        hard_fail = true;
+        flags.push(format!(
+            "高税率预警 (买{:.1}%/卖{:.1}%)",
+            audit.buy_tax_pct, audit.sell_tax_pct
+        ));
+    }
+    if buys_h1 >= 15 && sells_h1 == 0 {
+        hard_fail = true;
+        flags.push("1小时仅买无卖，疑似貔貅锁死".into());
+    }
+    if liquidity_usd < 3_000.0 {
+        hard_fail = true;
+        flags.push(format!("底池过浅 (${liquidity_usd:.0} < $3k)"));
+    }
+    if audit.mintable {
+        flags.push("合约存在增发权限".into());
+    }
+    if audit.freezable {
+        flags.push("存在冻结权限".into());
+    }
+    flags.dedup();
+    audit.risk_flags = flags;
+    audit.passed = !hard_fail;
+
+    if hard_fail {
+        let mut reasons = audit.risk_flags.clone();
+        if reasons.is_empty() {
+            reasons.push("触发安全红线，禁止模拟冲狗".into());
+        }
+        return (15, "高危避坑".into(), reasons);
+    }
+
+    let mut score: i32 = 25;
+    let mut reasons = Vec::new();
+
+    if (15_000.0..=500_000.0).contains(&liquidity_usd) {
+        score += 18;
+        reasons.push(format!("底池扎实 (${:.1}k)", liquidity_usd / 1_000.0));
+    } else if liquidity_usd > 500_000.0 {
+        score += 14;
+        reasons.push(format!("大池承接 (${:.1}k)", liquidity_usd / 1_000.0));
+    } else {
+        score += 6;
+    }
+
+    if (40_000.0..=2_500_000.0).contains(&fdv_usd) {
+        score += 16;
+        reasons.push(format!("早期黄金市值 (${:.0}k)", fdv_usd / 1_000.0));
+    } else if fdv_usd > 2_500_000.0 && fdv_usd <= 15_000_000.0 {
+        score += 9;
+        reasons.push("中盘接力市值".into());
+    }
+
+    let liq_turn = vol_h1_usd / liquidity_usd.max(1.0);
+    if liq_turn >= 1.5 {
+        score += 18;
+        reasons.push(format!("1h高换手 ({liq_turn:.1}x池)"));
+    } else if liq_turn >= 0.5 {
+        score += 10;
+        reasons.push(format!("活跃换手 ({liq_turn:.1}x池)"));
+    }
+
+    let flow_5m = buys_m5 as i32 - sells_m5 as i32;
+    if buys_m5 >= 8 && buys_m5 > sells_m5 && sells_h1 > 0 {
+        score += 14;
+        reasons.push(format!("5m净买+{flow_5m}笔 ({buys_m5}买/{sells_m5}卖)"));
+    } else if buys_h1 > sells_h1 && buys_h1 >= 20 {
+        score += 8;
+        reasons.push("1h买盘占优".into());
+    }
+
+    if (5.0..=250.0).contains(&price_change_h1_pct) {
+        score += 10;
+        reasons.push(format!("1h健康脉冲 (+{price_change_h1_pct:.0}%)"));
+    } else if price_change_h1_pct > 500.0 {
+        score -= 8;
+        reasons.push("短线拉幅过大防追高".into());
+    }
+
+    if (0.25..=72.0).contains(&pair_age_hours) {
+        score += 6;
+    }
+
+    if audit.mintable {
+        score -= 10;
+    }
+    if audit.freezable {
+        score -= 12;
+    }
+
+    let final_score = score.clamp(0, 100) as u32;
+    let grade = if final_score >= 80 {
+        "金狗 S"
+    } else if final_score >= 65 {
+        "潜力 A"
+    } else if final_score >= 45 {
+        "观察 B"
+    } else {
+        "低分观望"
+    }
+    .to_string();
+
+    if reasons.is_empty() {
+        reasons.push("常规链上热榜标的".into());
+    }
+    (final_score, grade, reasons)
+}
+
+fn sanitize_https_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn value_f64(v: &Value, path: &[&str]) -> f64 {
+    let mut cur = v;
+    for key in path {
+        let Some(next) = cur.get(*key) else {
+            return 0.0;
+        };
+        cur = next;
+    }
+    if let Some(n) = cur.as_f64() {
+        if n.is_finite() { n } else { 0.0 }
+    } else if let Some(s) = cur.as_str() {
+        s.trim().parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn value_u32(v: &Value, path: &[&str]) -> u32 {
+    let mut cur = v;
+    for key in path {
+        let Some(next) = cur.get(*key) else {
+            return 0;
+        };
+        cur = next;
+    }
+    cur.as_u64()
+        .map(|n| n.min(u32::MAX as u64) as u32)
+        .unwrap_or(0)
+}
+
+pub async fn scan_golden_dogs(
+    chain: OnchainChain,
+    cfg: &MemeSniperConfig,
+    now_ms: i64,
+) -> Result<Vec<GoldenDogCandidate>, String> {
+    scan_golden_dogs_with_base_urls(
+        chain,
+        cfg,
+        now_ms,
+        DEFAULT_DEXSCREENER_BASE,
+        DEFAULT_RUGCHECK_BASE,
+        DEFAULT_GOPLUS_BASE,
+    )
+    .await
+}
+
+pub async fn scan_golden_dogs_with_base_urls(
+    chain: OnchainChain,
+    cfg: &MemeSniperConfig,
+    now_ms: i64,
+    dex_base: &str,
+    rugcheck_base: &str,
+    goplus_base: &str,
+) -> Result<Vec<GoldenDogCandidate>, String> {
+    let clean = cfg.clone().sanitize();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(8))
+        .user_agent("BCM-Terminal/0.6")
+        .build()
+        .map_err(|e| format!("链上扫链 HTTP 客户端初始化失败: {e}"))?;
+
+    let boosts_url = format!("{dex_base}/token-boosts/latest/v1");
+    let profiles_url = format!("{dex_base}/token-profiles/latest/v1");
+    let (boost_res, prof_res) = tokio::join!(client.get(&boosts_url).send(), client.get(&profiles_url).send());
+
+    let mut by_chain: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut any_feed_ok = false;
+
+    for resp in [boost_res, prof_res].into_iter().flatten() {
+        if resp.status().is_success() {
+            if let Ok(arr) = resp.json::<Vec<Value>>().await {
+                any_feed_ok = true;
+                for item in arr {
+                    let ch = item
+                        .get("chainId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let addr = item
+                        .get("tokenAddress")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if chain.matches_chain_id(&ch) && !addr.is_empty() && addr.len() <= 64 {
+                        by_chain.entry(ch).or_default().insert(addr);
+                    }
+                }
+            }
+        }
+    }
+
+    if !any_feed_ok {
+        return Err("DexScreener 链上热榜拉取失败（网络超时或接口限流）".into());
+    }
+
+    // Deduplicate highest-liquidity pair per (chain, token_address)
+    let had_addresses = !by_chain.is_empty();
+    let mut any_tokens_ok = false;
+    let mut best_pairs: HashMap<(String, String), Value> = HashMap::new();
+    for (ch, addrs) in by_chain {
+        let addr_vec: Vec<String> = addrs.into_iter().take(50).collect();
+        for chunk in addr_vec.chunks(25) {
+            let joined = chunk.join(",");
+            let url = format!("{dex_base}/tokens/v1/{ch}/{joined}");
+            let Ok(resp) = client.get(&url).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(pairs) = resp.json::<Vec<Value>>().await else {
+                continue;
+            };
+            any_tokens_ok = true;
+            for pair in pairs {
+                let token_addr = pair
+                    .get("baseToken")
+                    .and_then(|b| b.get("address"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if token_addr.is_empty() {
+                    continue;
+                }
+                let liq = value_f64(&pair, &["liquidity", "usd"]);
+                let key = (ch.clone(), token_addr.to_ascii_lowercase());
+                let replace = best_pairs
+                    .get(&key)
+                    .map(|existing| liq > value_f64(existing, &["liquidity", "usd"]))
+                    .unwrap_or(true);
+                if replace {
+                    best_pairs.insert(key, pair);
+                }
+            }
+        }
+    }
+
+    if had_addresses && !any_tokens_ok {
+        return Err("DexScreener 代币详情接口请求失败（网络超时或接口限流）".into());
+    }
+
+    // Pre-filter and sort by hourly volume before running security audits (max 8 per chain family)
+    let mut pre_pairs: Vec<(String, Value)> = best_pairs
+        .into_iter()
+        .filter(|(_, p)| {
+            let price = value_f64(p, &["priceUsd"]);
+            let liq = value_f64(p, &["liquidity", "usd"]);
+            let fdv = value_f64(p, &["fdv"]);
+            price > 0.0
+                && liq >= (clean.min_liquidity_usd * 0.5).max(3_000.0)
+                && (fdv == 0.0 || fdv <= clean.max_fdv_usd * 1.5)
+        })
+        .map(|((ch, _), p)| (ch, p))
+        .collect();
+    pre_pairs.sort_by(|a, b| {
+        value_f64(&b.1, &["volume", "h1"])
+            .partial_cmp(&value_f64(&a.1, &["volume", "h1"]))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    pre_pairs.truncate(20);
+
+    let mut sol_audited = 0_usize;
+    let mut evm_audited = 0_usize;
+    let mut candidates = Vec::new();
+
+    for (ch, pair) in pre_pairs {
+        let base_token = pair.get("baseToken").unwrap_or(&Value::Null);
+        let token_address = base_token
+            .get("address")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let symbol = base_token
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNKNOWN")
+            .trim()
+            .to_string();
+        let name = base_token
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&symbol)
+            .trim()
+            .to_string();
+        let pair_address = pair
+            .get("pairAddress")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let price_usd = value_f64(&pair, &["priceUsd"]);
+        let liquidity_usd = value_f64(&pair, &["liquidity", "usd"]);
+        let fdv_usd = value_f64(&pair, &["fdv"]);
+        let vol_h1_usd = value_f64(&pair, &["volume", "h1"]);
+        let vol_h24_usd = value_f64(&pair, &["volume", "h24"]);
+        let price_change_m5_pct = value_f64(&pair, &["priceChange", "m5"]);
+        let price_change_h1_pct = value_f64(&pair, &["priceChange", "h1"]);
+        let buys_m5 = value_u32(&pair, &["txns", "m5", "buys"]);
+        let sells_m5 = value_u32(&pair, &["txns", "m5", "sells"]);
+        let buys_h1 = value_u32(&pair, &["txns", "h1", "buys"]);
+        let sells_h1 = value_u32(&pair, &["txns", "h1", "sells"]);
+        let created_ms = pair
+            .get("pairCreatedAt")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(now_ms);
+        let pair_age_hours = ((now_ms - created_ms).max(0) as f64) / 3_600_000.0;
+        let dex_url = sanitize_https_url(pair.get("url").and_then(|v| v.as_str()).unwrap_or(""));
+
+        let mut audit = if ch == "solana" && sol_audited < 8 {
+            sol_audited += 1;
+            fetch_rugcheck_audit(&client, rugcheck_base, &token_address).await
+        } else if (ch == "bsc" || ch == "base") && evm_audited < 8 {
+            evm_audited += 1;
+            let chain_num = if ch == "bsc" { "56" } else { "8453" };
+            fetch_goplus_audit(&client, goplus_base, chain_num, &token_address).await
+        } else {
+            unavailable_audit("未审计 (超出限额)", "单轮安全审计上限 8 只，超额未审计禁止冲狗")
+        };
+
+        let (score, grade, reasons) = score_golden_dog(
+            liquidity_usd,
+            fdv_usd,
+            vol_h1_usd,
+            buys_m5,
+            sells_m5,
+            buys_h1,
+            sells_h1,
+            price_change_h1_pct,
+            pair_age_hours,
+            &mut audit,
+        );
+
+        candidates.push(GoldenDogCandidate {
+            chain: ch,
+            token_address,
+            pair_address,
+            symbol,
+            name,
+            price_usd,
+            liquidity_usd,
+            fdv_usd,
+            vol_h1_usd,
+            vol_h24_usd,
+            price_change_m5_pct,
+            price_change_h1_pct,
+            buys_m5,
+            sells_m5,
+            buys_h1,
+            sells_h1,
+            pair_age_hours,
+            score,
+            grade,
+            reasons,
+            audit,
+            dex_url,
+            scanned_at_ms: now_ms,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        b.audit
+            .passed
+            .cmp(&a.audit.passed)
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| {
+                b.vol_h1_usd
+                    .partial_cmp(&a.vol_h1_usd)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    Ok(candidates)
+}
+
+async fn fetch_rugcheck_audit(
+    client: &Client,
+    rugcheck_base: &str,
+    mint: &str,
+) -> MemeSecurityAudit {
+    let url = format!("{rugcheck_base}/v1/tokens/{mint}/report/summary");
+    let Ok(resp) = client
+        .get(&url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    else {
+        return unavailable_audit("RugCheck (超时)", "RugCheck 接口超时，Fail-Closed 按高危拦截");
+    };
+    if !resp.status().is_success() {
+        return unavailable_audit(
+            "RugCheck (暂无报告)",
+            "RugCheck 返回异常或暂无审计记录，Fail-Closed 按高危拦截",
+        );
+    }
+    let Ok(json) = resp.json::<Value>().await else {
+        return unavailable_audit("RugCheck (解析异常)", "RugCheck 响应解析失败，按高危拦截");
+    };
+    let mut flags = Vec::new();
+    let mut mintable = false;
+    let mut freezable = false;
+    let mut honeypot = false;
+    if let Some(risks) = json.get("risks").and_then(|v| v.as_array()) {
+        for r in risks {
+            let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let level = r.get("level").and_then(|v| v.as_str()).unwrap_or("");
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("mint") {
+                mintable = true;
+            }
+            if lower.contains("freeze") {
+                freezable = true;
+            }
+            if level.eq_ignore_ascii_case("danger") && lower.contains("honeypot") {
+                honeypot = true;
+            }
+            if !name.is_empty() && flags.len() < 4 {
+                flags.push(name.to_string());
+            }
+        }
+    }
+    MemeSecurityAudit {
+        provider: "RugCheck".into(),
+        is_honeypot: honeypot,
+        mintable,
+        freezable,
+        buy_tax_pct: 0.0,
+        sell_tax_pct: 0.0,
+        risk_flags: flags,
+        passed: !honeypot,
+    }
+}
+
+async fn fetch_goplus_audit(
+    client: &Client,
+    goplus_base: &str,
+    chain_id: &str,
+    contract: &str,
+) -> MemeSecurityAudit {
+    let url = format!("{goplus_base}/api/v1/token_security/{chain_id}?contract_addresses={contract}");
+    let Ok(resp) = client
+        .get(&url)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    else {
+        return unavailable_audit("GoPlus (超时)", "GoPlus 接口超时，Fail-Closed 按高危拦截");
+    };
+    if !resp.status().is_success() {
+        return unavailable_audit(
+            "GoPlus (限流/异常)",
+            "GoPlus 返回非 2xx 状态，Fail-Closed 按高危拦截",
+        );
+    }
+    let Ok(json) = resp.json::<Value>().await else {
+        return unavailable_audit("GoPlus (解析异常)", "GoPlus 响应解析失败，按高危拦截");
+    };
+    let Some(entry) = json
+        .get("result")
+        .and_then(|r| r.as_object())
+        .and_then(|m| {
+            m.get(&contract.to_ascii_lowercase())
+                .or_else(|| m.values().next())
+        })
+    else {
+        return unavailable_audit("GoPlus (未收录)", "GoPlus 暂无该合约安全记录，Fail-Closed 拦截");
+    };
+
+    let flag_one = |k: &str| {
+        entry
+            .get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("0")
+            .trim()
+            == "1"
+    };
+    let pct_field = |k: &str| {
+        entry
+            .get(k)
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+            .map(|n| n * 100.0)
+            .unwrap_or(0.0)
+    };
+    let is_honeypot = flag_one("is_honeypot") || flag_one("cannot_sell_all");
+    let mintable = flag_one("is_mintable");
+    let freezable = flag_one("is_blacklisted");
+    let buy_tax_pct = pct_field("buy_tax");
+    let sell_tax_pct = pct_field("sell_tax");
+    let mut flags = Vec::new();
+    if is_honeypot {
+        flags.push("GoPlus 检测疑似貔貅/禁卖".into());
+    }
+    MemeSecurityAudit {
+        provider: "GoPlus".into(),
+        is_honeypot,
+        mintable,
+        freezable,
+        buy_tax_pct,
+        sell_tax_pct,
+        risk_flags: flags,
+        passed: !is_honeypot && buy_tax_pct <= 10.0 && sell_tax_pct <= 10.0,
+    }
+}
+
+pub async fn fetch_token_prices_usd(pairs: &[(String, String)]) -> HashMap<String, f64> {
+    fetch_token_prices_usd_with_base_url(pairs, DEFAULT_DEXSCREENER_BASE).await
+}
+
+pub async fn fetch_token_prices_usd_with_base_url(
+    pairs: &[(String, String)],
+    dex_base: &str,
+) -> HashMap<String, f64> {
+    let mut best_by_addr: HashMap<String, (f64, f64)> = HashMap::new();
+    if pairs.is_empty() {
+        return HashMap::new();
+    }
+    let Ok(client) = Client::builder()
+        .timeout(Duration::from_secs(6))
+        .user_agent("BCM-Terminal/0.6")
+        .build()
+    else {
+        return HashMap::new();
+    };
+    let dex_base = dex_base.trim_end_matches('/');
+    let mut by_chain: HashMap<String, Vec<String>> = HashMap::new();
+    for (ch, addr) in pairs {
+        by_chain
+            .entry(ch.trim().to_ascii_lowercase())
+            .or_default()
+            .push(addr.trim().to_string());
+    }
+    for (ch, addrs) in by_chain {
+        for chunk in addrs.chunks(25) {
+            let url = format!("{dex_base}/tokens/v1/{ch}/{}", chunk.join(","));
+            let Ok(resp) = client.get(&url).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(rows) = resp.json::<Vec<Value>>().await else {
+                continue;
+            };
+            for row in rows {
+                let addr = row
+                    .get("baseToken")
+                    .and_then(|b| b.get("address"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let px = value_f64(&row, &["priceUsd"]);
+                let liq = value_f64(&row, &["liquidity", "usd"]);
+                if !addr.is_empty() && px.is_finite() && px > 0.0 {
+                    let liq_clean = if liq.is_finite() && liq >= 0.0 {
+                        liq
+                    } else {
+                        0.0
+                    };
+                    let replace = best_by_addr
+                        .get(&addr)
+                        .map(|(best_liq, _)| liq_clean > *best_liq)
+                        .unwrap_or(true);
+                    if replace {
+                        best_by_addr.insert(addr, (liq_clean, px));
+                    }
+                }
+            }
+        }
+    }
+    best_by_addr
+        .into_iter()
+        .map(|(addr, (_, px))| (addr, px))
+        .collect()
+}
+
+/// Deterministic fixture candidates for isolated dogfood sandbox (zero outbound HTTP).
+pub fn sample_sandbox_candidates(now_ms: i64) -> Vec<GoldenDogCandidate> {
+    let mut audit_s = MemeSecurityAudit {
+        provider: "RugCheck".into(),
+        passed: true,
+        ..Default::default()
+    };
+    let (score_s, grade_s, reasons_s) = score_golden_dog(
+        82_000.0,
+        420_000.0,
+        195_000.0,
+        24,
+        11,
+        142,
+        78,
+        64.0,
+        3.5,
+        &mut audit_s,
+    );
+    let mut audit_a = MemeSecurityAudit {
+        provider: "GoPlus".into(),
+        buy_tax_pct: 1.0,
+        sell_tax_pct: 1.0,
+        passed: true,
+        ..Default::default()
+    };
+    let (score_a, grade_a, reasons_a) = score_golden_dog(
+        48_000.0,
+        610_000.0,
+        74_000.0,
+        12,
+        7,
+        68,
+        49,
+        28.0,
+        9.0,
+        &mut audit_a,
+    );
+    let mut audit_rug = MemeSecurityAudit {
+        provider: "GoPlus".into(),
+        is_honeypot: true,
+        buy_tax_pct: 5.0,
+        sell_tax_pct: 99.0,
+        risk_flags: vec!["GoPlus 检测高卖出税 99%".into()],
+        passed: false,
+        ..Default::default()
+    };
+    let (score_r, grade_r, reasons_r) = score_golden_dog(
+        18_000.0,
+        260_000.0,
+        45_000.0,
+        32,
+        0,
+        110,
+        0,
+        185.0,
+        1.0,
+        &mut audit_rug,
+    );
+
+    vec![
+        GoldenDogCandidate {
+            chain: "solana".into(),
+            token_address: "So1GoldenDogSample1111111111111111111111111".into(),
+            pair_address: "PairSolGolden111".into(),
+            symbol: "GOLDDOG".into(),
+            name: "Golden Dog Sandbox".into(),
+            price_usd: 0.0042,
+            liquidity_usd: 82_000.0,
+            fdv_usd: 420_000.0,
+            vol_h1_usd: 195_000.0,
+            vol_h24_usd: 680_000.0,
+            price_change_m5_pct: 14.5,
+            price_change_h1_pct: 64.0,
+            buys_m5: 24,
+            sells_m5: 11,
+            buys_h1: 142,
+            sells_h1: 78,
+            pair_age_hours: 3.5,
+            score: score_s,
+            grade: grade_s,
+            reasons: reasons_s,
+            audit: audit_s,
+            dex_url: "https://dexscreener.com/solana/PairSolGolden111".into(),
+            scanned_at_ms: now_ms,
+        },
+        GoldenDogCandidate {
+            chain: "bsc".into(),
+            token_address: "0xBscAlphaMemeSample2222222222222222222222".into(),
+            pair_address: "PairBscAlpha222".into(),
+            symbol: "ALPHA4".into(),
+            name: "Alpha Four Meme".into(),
+            price_usd: 0.015,
+            liquidity_usd: 48_000.0,
+            fdv_usd: 610_000.0,
+            vol_h1_usd: 74_000.0,
+            vol_h24_usd: 220_000.0,
+            price_change_m5_pct: 6.2,
+            price_change_h1_pct: 28.0,
+            buys_m5: 12,
+            sells_m5: 7,
+            buys_h1: 68,
+            sells_h1: 49,
+            pair_age_hours: 9.0,
+            score: score_a,
+            grade: grade_a,
+            reasons: reasons_a,
+            audit: audit_a,
+            dex_url: "https://dexscreener.com/bsc/PairBscAlpha222".into(),
+            scanned_at_ms: now_ms,
+        },
+        GoldenDogCandidate {
+            chain: "bsc".into(),
+            token_address: "0xHoneypotTrapSample333333333333333333333333".into(),
+            pair_address: "PairHoneypot333".into(),
+            symbol: "RUGTRAP".into(),
+            name: "Honeypot Trap Token".into(),
+            price_usd: 0.008,
+            liquidity_usd: 18_000.0,
+            fdv_usd: 260_000.0,
+            vol_h1_usd: 45_000.0,
+            vol_h24_usd: 45_000.0,
+            price_change_m5_pct: 40.0,
+            price_change_h1_pct: 185.0,
+            buys_m5: 32,
+            sells_m5: 0,
+            buys_h1: 110,
+            sells_h1: 0,
+            pair_age_hours: 1.0,
+            score: score_r,
+            grade: grade_r,
+            reasons: reasons_r,
+            audit: audit_rug,
+            dex_url: "https://dexscreener.com/bsc/PairHoneypot333".into(),
+            scanned_at_ms: now_ms,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_score_golden_dog_filters_honeypot_and_scores_clean_gem() {
+        let mut bad = MemeSecurityAudit::default();
+        let (bad_score, bad_grade, _) = score_golden_dog(
+            35_000.0,
+            180_000.0,
+            40_000.0,
+            18,
+            0,
+            45,
+            0, // 0 sells with 45 buys -> honeypot trap!
+            120.0,
+            1.5,
+            &mut bad,
+        );
+        assert!(!bad.passed);
+        assert_eq!(bad_grade, "高危避坑");
+        assert!(bad_score <= 25);
+
+        let mut good = MemeSecurityAudit {
+            provider: "RugCheck".into(),
+            passed: true,
+            ..Default::default()
+        };
+        let (good_score, good_grade, reasons) = score_golden_dog(
+            85_000.0,
+            420_000.0,
+            210_000.0,
+            25,
+            12,
+            140,
+            80,
+            65.0,
+            4.0,
+            &mut good,
+        );
+        assert!(good.passed);
+        assert_eq!(good_grade, "金狗 S");
+        assert!(good_score >= 80);
+        assert!(!reasons.is_empty());
+    }
+
+    #[test]
+    fn test_paper_meme_snipe_double_principal_out_and_stop_loss() {
+        let mut portfolio = MemeSniperPortfolio::new(500.0);
+        let cfg = MemeSniperConfig {
+            budget_per_snipe_usdt: 50.0,
+            double_take_half: true,
+            stop_loss_pct: 35.0,
+            ..Default::default()
+        };
+        let cands = sample_sandbox_candidates(1_000_000);
+        let good = &cands[0];
+        let trap = &cands[2];
+
+        // Honeypot candidate must be rejected
+        assert!(portfolio.snipe_buy(trap, &cfg, 1_000_000).is_err());
+
+        // Clean snipe succeeds and duplicate buy is rejected
+        let pos = portfolio.snipe_buy(good, &cfg, 1_000_000).expect("snipe");
+        assert!(portfolio.snipe_buy(good, &cfg, 1_000_500).is_err());
+        let entry = pos.entry_price_usd;
+
+        // 2x surge triggers auto "翻倍出本" (sells half, locks SL >= 1.05x)
+        let mut px_2x = HashMap::new();
+        px_2x.insert(good.token_address.to_ascii_lowercase(), entry * 2.05);
+        let ev1 = portfolio.mark_to_market(&px_2x, &cfg, 1_060_000);
+        assert_eq!(ev1.len(), 1);
+        assert!(ev1[0].contains("翻倍出本"));
+        assert_eq!(portfolio.open_positions.len(), 1);
+        assert!(portfolio.open_positions[0].doubled_principal_out);
+        assert!(portfolio.open_positions[0].stop_loss_price_usd >= entry * 1.049);
+
+        // Retrace to 1.02x hits raised trailing breakeven SL cleanly with net profit!
+        let mut px_be = HashMap::new();
+        px_be.insert(good.token_address.to_ascii_lowercase(), entry * 1.02);
+        let ev2 = portfolio.mark_to_market(&px_be, &cfg, 1_120_000);
+        assert_eq!(ev2.len(), 1);
+        assert!(portfolio.open_positions.is_empty());
+        assert_eq!(portfolio.closed_trades.len(), 1);
+        // 500 - 50.25 + ~50.23 (half @2.05x) + ~24.87 (half @1.02x) ~= 524.85
+        assert!(
+            portfolio.equity_usdt > 520.0 && portfolio.realized_pnl_usdt > 20.0,
+            "expected >520 equity and >20 profit, got equity={} pnl={}",
+            portfolio.equity_usdt,
+            portfolio.realized_pnl_usdt
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scan_golden_dogs_parses_mock_dexscreener_and_rugcheck() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mint = "MockMintSolana11111111111111111111111111111";
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/token-boosts/") {
+                    format!(r#"[{{"chainId":"solana","tokenAddress":"{mint}"}}]"#)
+                } else if first_line.contains("/token-profiles/") {
+                    "[]".to_string()
+                } else if first_line.contains("/tokens/v1/solana/") {
+                    format!(
+                        r#"[{{"chainId":"solana","pairAddress":"MockPair1","url":"https://dexscreener.com/solana/MockPair1","baseToken":{{"address":"{mint}","symbol":"MOCKDOG","name":"Mock Dog"}},"priceUsd":"0.0025","liquidity":{{"usd":75000}},"fdv":350000,"volume":{{"h1":160000,"h24":400000}},"priceChange":{{"m5":12.0,"h1":58.0}},"txns":{{"m5":{{"buys":20,"sells":8}},"h1":{{"buys":120,"sells":65}}}},"pairCreatedAt":1700000000000}}]"#
+                    )
+                } else if first_line.contains("/v1/tokens/") {
+                    r#"{"score":400,"risks":[]}"#.to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let cfg = MemeSniperConfig::default();
+        let res = scan_golden_dogs_with_base_urls(
+            OnchainChain::Solana,
+            &cfg,
+            1_700_010_000_000,
+            &base,
+            &base,
+            &base,
+        )
+        .await
+        .expect("scan ok");
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].symbol, "MOCKDOG");
+        assert_eq!(res[0].audit.provider, "RugCheck");
+        assert!(res[0].audit.passed);
+        assert_eq!(res[0].grade, "金狗 S");
+    }
+
+    #[tokio::test]
+    async fn test_failed_audit_and_tokens_endpoint_fail_closed_and_prefer_max_liq_price() {
+        let listener_fail_audit = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr_fail_audit = listener_fail_audit.local_addr().expect("addr");
+        let mint = "MockMintFailClosed11111111111111111111111111";
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener_fail_audit.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains("/token-boosts/") {
+                    ("200 OK", format!(r#"[{{"chainId":"solana","tokenAddress":"{mint}"}}]"#))
+                } else if first_line.contains("/token-profiles/") {
+                    ("200 OK", "[]".to_string())
+                } else if first_line.contains("/tokens/v1/solana/") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"[{{"chainId":"solana","pairAddress":"P1","url":"https://dexscreener.com/solana/P1","baseToken":{{"address":"{mint}","symbol":"UNAUD","name":"Unaudited"}},"priceUsd":"0.005","liquidity":{{"usd":90000}},"fdv":300000,"volume":{{"h1":180000,"h24":300000}},"priceChange":{{"m5":5.0,"h1":40.0}},"txns":{{"m5":{{"buys":15,"sells":5}},"h1":{{"buys":90,"sells":40}}}},"pairCreatedAt":1700000000000}}]"#
+                        ),
+                    )
+                } else {
+                    ("500 Internal Server Error", r#"{"error":"down"}"#.to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let base_fail = format!("http://{addr_fail_audit}");
+        let cands = scan_golden_dogs_with_base_urls(
+            OnchainChain::Solana,
+            &MemeSniperConfig::default(),
+            1_700_010_000_000,
+            &base_fail,
+            &base_fail,
+            &base_fail,
+        )
+        .await
+        .expect("scan returns candidate marked fail-closed");
+        assert_eq!(cands.len(), 1);
+        assert!(!cands[0].audit.passed, "unavailable audit must fail-closed");
+
+        let listener_tokens_err = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr_tokens_err = listener_tokens_err.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener_tokens_err.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains("/token-boosts/") {
+                    ("200 OK", format!(r#"[{{"chainId":"solana","tokenAddress":"{mint}"}}]"#))
+                } else if first_line.contains("/token-profiles/") {
+                    ("200 OK", "[]".to_string())
+                } else {
+                    ("503 Service Unavailable", "upstream error".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let base_err = format!("http://{addr_tokens_err}");
+        let err_res = scan_golden_dogs_with_base_urls(
+            OnchainChain::Solana,
+            &MemeSniperConfig::default(),
+            1_700_010_000_000,
+            &base_err,
+            &base_err,
+            &base_err,
+        )
+        .await;
+        assert!(err_res.is_err(), "all /tokens/v1 failing must return Err");
+
+        let listener_liq = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr_liq = listener_liq.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener_liq.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = format!(
+                    r#"[
+                        {{"baseToken":{{"address":"{mint}"}},"priceUsd":"99.0","liquidity":{{"usd":120.0}}}},
+                        {{"baseToken":{{"address":"{mint}"}},"priceUsd":"0.0042","liquidity":{{"usd":185000.0}}}}
+                    ]"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let price_map = fetch_token_prices_usd_with_base_url(
+            &[("solana".into(), mint.into())],
+            &format!("http://{addr_liq}"),
+        )
+        .await;
+        let px = price_map
+            .get(&mint.to_ascii_lowercase())
+            .copied()
+            .expect("price present");
+        assert!(
+            (px - 0.0042).abs() < 1e-9,
+            "expected highest-liq pool price 0.0042, got {px}"
+        );
+    }
+}

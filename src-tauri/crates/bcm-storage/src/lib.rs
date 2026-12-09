@@ -349,6 +349,13 @@ impl Storage {
                 updated_at_ms INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS meme_sniper_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                config_json TEXT NOT NULL,
+                portfolio_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS copy_lobby_cache (
                 cache_key TEXT PRIMARY KEY,
                 page_json TEXT NOT NULL,
@@ -476,6 +483,40 @@ impl Storage {
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO strategy_state (id, config_json, portfolio_json, updated_at_ms)
+             VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+                 config_json = excluded.config_json,
+                 portfolio_json = excluded.portfolio_json,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![config_json, portfolio_json, now_ms],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_meme_sniper_state(&self) -> Result<Option<(String, String)>, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT config_json, portfolio_json FROM meme_sniper_state WHERE id = 1",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|e| StorageError::Sqlite(e.to_string()))
+    }
+
+    pub fn save_meme_sniper_state(
+        &self,
+        config_json: &str,
+        portfolio_json: &str,
+    ) -> Result<(), StorageError> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO meme_sniper_state (id, config_json, portfolio_json, updated_at_ms)
              VALUES (1, ?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET
                  config_json = excluded.config_json,
@@ -1652,6 +1693,14 @@ mod tests {
         let loaded = store.load_strategy_state().expect("load").expect("present");
         assert!(loaded.0.contains("auto_enabled"));
         assert!(loaded.1.contains("1050.0"));
+
+        assert!(store.load_meme_sniper_state().expect("empty meme").is_none());
+        store
+            .save_meme_sniper_state(r#"{"min_score":70}"#, r#"{"equity_usdt":525.0}"#)
+            .expect("save meme state");
+        let meme_loaded = store.load_meme_sniper_state().expect("load meme").expect("present");
+        assert!(meme_loaded.0.contains("70"));
+        assert!(meme_loaded.1.contains("525.0"));
     }
 
     #[test]

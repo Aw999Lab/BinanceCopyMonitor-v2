@@ -1,4 +1,4 @@
-use crate::risk::{AiFilterConfig, StrategyPreset};
+use crate::risk::{AiFilterConfig, EventCatalystBias, EventCatalystConfig, StrategyPreset};
 use crate::strategies::StrategySignal;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,19 @@ pub async fn evaluate_with_ai(
     preset: StrategyPreset,
     signal: &StrategySignal,
     last_close: f64,
+) -> AiVerdict {
+    evaluate_with_ai_context(cfg, api_key, symbol, preset, signal, last_close, None).await
+}
+
+/// Optional AI signal filter with Aoying event-catalyst context.
+pub async fn evaluate_with_ai_context(
+    cfg: &AiFilterConfig,
+    api_key: Option<&str>,
+    symbol: &str,
+    preset: StrategyPreset,
+    signal: &StrategySignal,
+    last_close: f64,
+    event_cfg: Option<&EventCatalystConfig>,
 ) -> AiVerdict {
     if !cfg.enabled {
         return AiVerdict {
@@ -77,9 +90,21 @@ pub async fn evaluate_with_ai(
         }
     };
 
+    let event_note = event_cfg
+        .filter(|e| !e.catalyst_note.trim().is_empty())
+        .map(|e| {
+            let bias_tag = match e.bias {
+                EventCatalystBias::Bullish => "Bullish",
+                EventCatalystBias::Bearish => "Bearish",
+                EventCatalystBias::Neutral => "Neutral",
+            };
+            format!(" EventCatalyst({bias_tag}): {}", e.catalyst_note.trim())
+        })
+        .unwrap_or_default();
+
     let prompt = format!(
         "You are a conservative crypto futures risk filter. Respond ONLY with strict JSON {{\"decision\":\"Allow|ReduceHalf|Reject\",\"confidence\":0.0-1.0,\"reason\":\"short Chinese reason\"}}. \
-        Symbol={symbol}, Preset={}, Regime={:?}, Action={:?}, Price={last_close}, Stop={:?}, Target={:?}, Trigger={}",
+        Symbol={symbol}, Preset={}, Regime={:?}, Action={:?}, Price={last_close}, Stop={:?}, Target={:?}, Trigger={}{event_note}",
         preset.label_zh(),
         signal.regime,
         signal.action,

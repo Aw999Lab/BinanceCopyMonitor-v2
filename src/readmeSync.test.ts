@@ -43,10 +43,10 @@ describe('README screenshots, download matrix & AI strategy preview fixtures (#2
 
   it('provides consistent, rich browser-preview fixtures for AI 策略 backtest and paper portfolio', async () => {
     const reports = await defaultBridge.compareStrategyPresets('BTCUSDT', '15m', 240);
-    expect(reports).toHaveLength(4);
+    expect(reports).toHaveLength(5);
 
     const profitFactors = new Set(reports.map((r) => r.profit_factor));
-    expect(profitFactors.size).toBe(4);
+    expect(profitFactors.size).toBe(5);
 
     for (const rep of reports) {
       expect(rep.equity_curve.length).toBeGreaterThanOrEqual(10);

@@ -11,6 +11,7 @@ import {
 import type {
   BacktestReport,
   BcmBridge,
+  EventCatalystBias,
   ExecutionMode,
   ProxyMode,
   SecretStatus,
@@ -18,6 +19,7 @@ import type {
   StrategyDashboardState,
   StrategyPreset,
 } from '../../bridge/types';
+import { MemeRadarTab } from './MemeRadarTab';
 
 export interface StrategyViewCache {
   state: StrategyDashboardState | null;
@@ -57,6 +59,11 @@ const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
     id: 'CompoundRollingExp',
     name: '小资金浮盈滚仓实验 (高风险)',
     desc: '⚠️ 实验对比用：顺势浮盈 ≥ +1.5R 时分批金字塔加仓，实测高回撤/高爆仓率',
+  },
+  {
+    id: 'EventDrivenAoying',
+    name: '事件驱动 · 熬鹰预期差 (催化剂+极端情绪)',
+    desc: '融合重大催化预期发酵顺势埋伏 + 恐慌/FOMO 极端情绪接针反打 + >20% 逻辑破坏硬止损与宏观事件暂停',
   },
 ];
 
@@ -252,6 +259,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
   );
 
   const [showApiConfig, setShowApiConfig] = useState(false);
+  const [strategyTab, setStrategyTab] = useState<'quant' | 'meme'>('quant');
   const [tnKeyInput, setTnKeyInput] = useState('');
   const [tnSecInput, setTnSecInput] = useState('');
   const [aiKeyInput, setAiKeyInput] = useState('');
@@ -404,7 +412,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
         ? ` · ${effectiveRisk.max_leverage}x 杠杆 / 单笔 ${effectiveRisk.risk_per_trade_pct}%`
         : '';
       setStatusMessage(
-        `已完成 ${sym} (${btInterval}) 最近 ${btLimit} 根已收盘 K 线的 4 套策略真实回测对比${levText}`,
+        `已完成 ${sym} (${btInterval}) 最近 ${btLimit} 根已收盘 K 线的 5 套策略真实回测对比${levText}`,
       );
     } catch (err) {
       setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
@@ -633,7 +641,47 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
 
   return (
     <div className="as-container">
-      {/* Top Safety Banner & Kill Switch */}
+      {/* Top Sub-Tab Switcher: Quant/Event-Driven vs On-Chain Meme Radar */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+        <button
+          type="button"
+          onClick={() => setStrategyTab('quant')}
+          style={{
+            padding: '7px 14px',
+            borderRadius: 6,
+            fontSize: 13,
+            fontWeight: strategyTab === 'quant' ? 700 : 500,
+            cursor: 'pointer',
+            background: strategyTab === 'quant' ? 'rgba(252, 213, 53, 0.16)' : 'var(--color-CardBg)',
+            color: strategyTab === 'quant' ? 'var(--color-PrimaryYellow)' : 'var(--color-PrimaryText)',
+            border: `1px solid ${strategyTab === 'quant' ? 'var(--color-PrimaryYellow)' : 'var(--color-Line)'}`,
+          }}
+        >
+          合约量化 & 事件驱动
+        </button>
+        <button
+          type="button"
+          onClick={() => setStrategyTab('meme')}
+          style={{
+            padding: '7px 14px',
+            borderRadius: 6,
+            fontSize: 13,
+            fontWeight: strategyTab === 'meme' ? 700 : 500,
+            cursor: 'pointer',
+            background: strategyTab === 'meme' ? 'rgba(252, 213, 53, 0.16)' : 'var(--color-CardBg)',
+            color: strategyTab === 'meme' ? 'var(--color-PrimaryYellow)' : 'var(--color-PrimaryText)',
+            border: `1px solid ${strategyTab === 'meme' ? 'var(--color-PrimaryYellow)' : 'var(--color-Line)'}`,
+          }}
+        >
+          链上 P 小将 · 枯坐抓金狗
+        </button>
+      </div>
+
+      {strategyTab === 'meme' ? (
+        <MemeRadarTab bridge={bridge} />
+      ) : (
+        <>
+          {/* Top Safety Banner & Kill Switch */}
       <div
         style={{
           background: 'var(--color-CardBg)',
@@ -735,7 +783,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
       >
         <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
           <div>
-            <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>1. 四套策略历史回测横向对比（实盘 K 线 · 含双边手续费与滑点）</h2>
+            <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>1. 五套策略历史回测横向对比（实盘 K 线 · 含双边手续费与滑点）</h2>
             <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', marginTop: 2 }}>
               真实扣除双边 0.05% 吃单费与 0.03% 滑点（未计入永续合约资金费率），优先模拟强平/止损与 2R 减半保本，直观对比高收益滚仓实验与低回撤稳健方案的真实胜率与爆仓率。
             </div>
@@ -818,7 +866,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
               onClick={() => void handleCompareBacktest()}
               style={{ padding: '7px 14px', fontSize: 12, borderRadius: 4, fontWeight: 700 }}
             >
-              {comparing ? '回测计算中...' : '拉取币安实盘 K 线并对比 4 套策略'}
+              {comparing ? '回测计算中...' : '拉取币安实盘 K 线并对比 5 套策略'}
             </button>
           </div>
         </div>
@@ -984,7 +1032,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
           </>
         ) : (
           <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', padding: '12px 0' }}>
-            点击右上角按钮，实时拉取币安合约 K 线并对比 4 套策略的真实收益率、最大回撤与胜率。
+            点击右上角按钮，实时拉取币安合约 K 线并对比 5 套策略的真实收益率、最大回撤与胜率。
           </div>
         )}
       </section>
@@ -1158,6 +1206,90 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
                 style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               />
             </label>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              padding: '10px 12px',
+              borderRadius: 6,
+              border: '1px solid var(--color-Line)',
+              background: 'rgba(132, 142, 156, 0.05)',
+              fontSize: 12,
+              minWidth: 0,
+            }}
+          >
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <strong style={{ color: 'var(--color-PrimaryText)' }}>
+                事件催化与预期差配置（熬鹰事件驱动 + AI 共振上下文）
+              </strong>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  aria-label="宏观重磅数据/议息前禁止新开仓"
+                  type="checkbox"
+                  checked={draftConfig.event_catalyst.pause_before_macro_event}
+                  onChange={(e) => {
+                    dirtyDraftRef.current = true;
+                    setDraftConfig({
+                      ...draftConfig,
+                      event_catalyst: {
+                        ...draftConfig.event_catalyst,
+                        pause_before_macro_event: e.target.checked,
+                      },
+                    });
+                  }}
+                  style={{ accentColor: '#FCD535' }}
+                />
+                <span>宏观重磅数据/议息前暂停新开仓</span>
+              </label>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+                <span style={{ color: 'var(--color-SecondaryText)' }}>当前事件预期差方向</span>
+                <select
+                  aria-label="事件催化剂预期方向"
+                  value={draftConfig.event_catalyst.bias}
+                  onChange={(e) => {
+                    dirtyDraftRef.current = true;
+                    setDraftConfig({
+                      ...draftConfig,
+                      event_catalyst: {
+                        ...draftConfig.event_catalyst,
+                        bias: e.target.value as EventCatalystBias,
+                      },
+                    });
+                  }}
+                  style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                >
+                  <option value="Neutral">Neutral · 中性 (纯技术突破 + 极端情绪接针)</option>
+                  <option value="Bullish">Bullish · 看多预期发酵 (未落地前提前埋伏/回调接多)</option>
+                  <option value="Bearish">Bearish · 看空/利好兑现反打 (防高潮追多/顺势放空)</option>
+                </select>
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+                <span style={{ color: 'var(--color-SecondaryText)' }}>核心事件逻辑笔记 (最多 400 字，自动注入 AI 二次过滤)</span>
+                <input
+                  aria-label="核心事件催化剂笔记"
+                  type="text"
+                  maxLength={400}
+                  placeholder="例如：议息前资金预期降息，回踩只多不空；落地后防卖事实"
+                  value={draftConfig.event_catalyst.catalyst_note}
+                  onChange={(e) => {
+                    dirtyDraftRef.current = true;
+                    setDraftConfig({
+                      ...draftConfig,
+                      event_catalyst: {
+                        ...draftConfig.event_catalyst,
+                        catalyst_note: e.target.value,
+                      },
+                    });
+                  }}
+                  style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                />
+              </label>
+            </div>
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', fontSize: 12, paddingTop: 4 }}>
@@ -1444,6 +1576,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
           )}
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 });

@@ -52,7 +52,7 @@ function createCheckStubFiles() {
       name: 'bcm-check-test',
       private: true,
       scripts: {
-        typecheck: "node -e \"console.log('CHILD_TARGET=' + (process.env.CARGO_TARGET_DIR || '<EMPTY>'))\"",
+        typecheck: "node -e \"console.log('CHILD_TARGET=' + (process.env.CARGO_TARGET_DIR || '<EMPTY>') + ' CHILD_JOBS=' + (process.env.CARGO_BUILD_JOBS || '<EMPTY>'))\"",
         test: 'node -e "process.exit(0)"',
         build: 'node -e "process.exit(0)"',
       },
@@ -63,6 +63,7 @@ function createCheckStubFiles() {
   return {
     'package.json': pkgJson,
     'scripts/check.ps1': fs.readFileSync(CHECK_PS1, 'utf8'),
+    'scripts/check-invariants.mjs': fs.readFileSync(path.join(SCRIPTS_DIR, 'check-invariants.mjs'), 'utf8'),
     'scripts/lib/check-env.ps1': fs.readFileSync(CHECK_ENV_PS1, 'utf8'),
     'scripts/dogfood/lib/redact.test.mjs': 'process.exit(0);\n',
     'src-tauri/.gitkeep': '',
@@ -184,6 +185,9 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
 
       const cleanEnv = { ...process.env };
       delete cleanEnv.CARGO_TARGET_DIR;
+      delete cleanEnv.CARGO_BUILD_JOBS;
+      delete cleanEnv.BCM_VITEST_MAX_WORKERS;
+      delete cleanEnv.BCM_BG_THROTTLE;
 
       const res = spawnSync(
         resolvePwsh(),
@@ -212,6 +216,9 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
       const expectedShared = path.join(mainRepo, 'src-tauri', 'target');
       const cleanEnv = { ...process.env };
       delete cleanEnv.CARGO_TARGET_DIR;
+      delete cleanEnv.CARGO_BUILD_JOBS;
+      delete cleanEnv.BCM_VITEST_MAX_WORKERS;
+      delete cleanEnv.BCM_BG_THROTTLE;
 
       const mainRes = spawnSync(
         resolvePwsh(),
@@ -241,6 +248,7 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
       expect(wtRes.status, wtOut).toBe(0);
       expect(wtOut).toContain(`Auto-reusing shared CARGO_TARGET_DIR: ${expectedShared}`);
       expect(wtOut).toContain(`CHILD_TARGET=${expectedShared}`);
+      expect(wtOut).toContain('CHILD_JOBS=2');
       expect(wtOut).toContain('AFTER_EXISTS=False');
 
       const customTarget = path.join(tmpBase, 'custom-target');

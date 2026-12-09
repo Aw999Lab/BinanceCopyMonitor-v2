@@ -24,8 +24,10 @@ use bcm_storage::{
     StoredAlertRecord, WatchedSquareCreatorRecord, WatchedTraderRecord,
 };
 use bcm_strategy::{
-    run_backtest_with_spec, BacktestReport, ExecutionMode, PaperPortfolio, RiskGuard,
-    StrategyConfig, StrategyPreset, StrategyRiskConfig, TestnetExecutor,
+    fetch_token_prices_usd, run_backtest_with_spec_and_event, sample_sandbox_candidates,
+    scan_golden_dogs, BacktestReport, ExecutionMode, GoldenDogCandidate, MemeSniperConfig,
+    MemeSniperPortfolio, PaperPortfolio, RiskGuard, StrategyConfig, StrategyPreset,
+    StrategyRiskConfig, TestnetExecutor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -234,6 +236,18 @@ pub struct StrategyDashboardState {
     pub logs: Vec<StrategyLogEntry>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct MemeRadarDashboardState {
+    pub config: MemeSniperConfig,
+    pub portfolio: MemeSniperPortfolio,
+    pub candidates: Vec<GoldenDogCandidate>,
+    #[ts(type = "number")]
+    pub last_scan_ms: i64,
+    pub last_error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TestChannelResult {
@@ -386,6 +400,14 @@ pub struct AppCoreState {
     pub strategy_epoch: AtomicU64,
     pub strategy_cycle_lock: tokio::sync::Mutex<()>,
     pub strategy_op_lock: tokio::sync::Mutex<()>,
+    pub meme_sniper_config: RwLock<MemeSniperConfig>,
+    pub meme_sniper_portfolio: RwLock<MemeSniperPortfolio>,
+    pub meme_candidates: RwLock<Vec<GoldenDogCandidate>>,
+    pub meme_last_scan_ms: RwLock<i64>,
+    pub meme_last_error: RwLock<Option<String>>,
+    pub meme_epoch: AtomicU64,
+    pub meme_cycle_lock: tokio::sync::Mutex<()>,
+    pub meme_op_lock: tokio::sync::Mutex<()>,
     pub save_settings_lock: tokio::sync::Mutex<()>,
     pub settings_cache: StdRwLock<AppSettings>,
     pub anomaly_config_cache: StdRwLock<AnomalyRuleConfig>,
@@ -472,6 +494,23 @@ impl AppCoreState {
                 (c, p)
             }
         };
+        let (hydrated_meme_cfg, mut hydrated_meme_portfolio) =
+            match storage.load_meme_sniper_state() {
+                Ok(Some((cfg_json, port_json))) => {
+                    let c = serde_json::from_str::<MemeSniperConfig>(&cfg_json)
+                        .unwrap_or_default()
+                        .sanitize();
+                    let p = serde_json::from_str::<MemeSniperPortfolio>(&port_json)
+                        .unwrap_or_else(|_| MemeSniperPortfolio::new(c.initial_capital_usdt));
+                    (c, p)
+                }
+                _ => {
+                    let c = MemeSniperConfig::default();
+                    let p = MemeSniperPortfolio::new(c.initial_capital_usdt);
+                    (c, p)
+                }
+            };
+        hydrated_meme_portfolio.recompute_equity();
 
         Ok(Self {
             storage,
@@ -518,6 +557,14 @@ impl AppCoreState {
             strategy_epoch: AtomicU64::new(0),
             strategy_cycle_lock: tokio::sync::Mutex::new(()),
             strategy_op_lock: tokio::sync::Mutex::new(()),
+            meme_sniper_config: RwLock::new(hydrated_meme_cfg),
+            meme_sniper_portfolio: RwLock::new(hydrated_meme_portfolio),
+            meme_candidates: RwLock::new(Vec::new()),
+            meme_last_scan_ms: RwLock::new(0),
+            meme_last_error: RwLock::new(None),
+            meme_epoch: AtomicU64::new(0),
+            meme_cycle_lock: tokio::sync::Mutex::new(()),
+            meme_op_lock: tokio::sync::Mutex::new(()),
             save_settings_lock: tokio::sync::Mutex::new(()),
             settings_cache: StdRwLock::new(settings),
             anomaly_config_cache: StdRwLock::new(initial_anomaly_cfg),
@@ -3475,17 +3522,23 @@ impl AppCoreState {
     ) -> Result<BacktestReport, String> {
         let (sym, int, bars, spec) =
             fetch_closed_backtest_bars_and_spec(self, symbol, interval, limit).await?;
-        let effective_risk = match risk {
-            Some(draft) => draft,
-            None => self.strategy_config.read().await.risk.clone(),
+        let (effective_risk, mut event_cfg) = {
+            let guard = self.strategy_config.read().await;
+            (
+                risk.unwrap_or_else(|| guard.risk.clone()),
+                guard.event_catalyst.clone(),
+            )
         };
-        Ok(run_backtest_with_spec(
+        // Historical backtests replay past K-lines, so do not silence signals with live pause switch.
+        event_cfg.pause_before_macro_event = false;
+        Ok(run_backtest_with_spec_and_event(
             &sym,
             int,
             preset,
             &bars,
             &effective_risk,
             Some(&spec),
+            Some(&event_cfg),
         ))
     }
 
@@ -3498,16 +3551,320 @@ impl AppCoreState {
     ) -> Result<Vec<BacktestReport>, String> {
         let (sym, int, bars, spec) =
             fetch_closed_backtest_bars_and_spec(self, symbol, interval, limit).await?;
-        let effective_risk = match risk {
-            Some(draft) => draft,
-            None => self.strategy_config.read().await.risk.clone(),
+        let (effective_risk, mut event_cfg) = {
+            let guard = self.strategy_config.read().await;
+            (
+                risk.unwrap_or_else(|| guard.risk.clone()),
+                guard.event_catalyst.clone(),
+            )
         };
+        event_cfg.pause_before_macro_event = false;
         Ok(StrategyPreset::all()
             .iter()
             .map(|&preset| {
-                run_backtest_with_spec(&sym, int, preset, &bars, &effective_risk, Some(&spec))
+                run_backtest_with_spec_and_event(
+                    &sym,
+                    int,
+                    preset,
+                    &bars,
+                    &effective_risk,
+                    Some(&spec),
+                    Some(&event_cfg),
+                )
             })
             .collect())
+    }
+
+    pub async fn persist_meme_sniper_state(&self) -> Result<(), String> {
+        let cfg = self.meme_sniper_config.read().await.clone();
+        let port = self.meme_sniper_portfolio.read().await.clone();
+        let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+        let port_json = serde_json::to_string(&port).map_err(|e| e.to_string())?;
+        self.storage
+            .save_meme_sniper_state(&cfg_json, &port_json)
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn meme_open_price_pairs(&self) -> Vec<(String, String)> {
+        let port = self.meme_sniper_portfolio.read().await;
+        port.open_positions
+            .iter()
+            .map(|p| (p.chain.clone(), p.token_address.clone()))
+            .collect()
+    }
+
+    pub async fn get_meme_radar_dashboard_state(&self) -> MemeRadarDashboardState {
+        MemeRadarDashboardState {
+            config: self.meme_sniper_config.read().await.clone(),
+            portfolio: self.meme_sniper_portfolio.read().await.clone(),
+            candidates: self.meme_candidates.read().await.clone(),
+            last_scan_ms: *self.meme_last_scan_ms.read().await,
+            last_error: self.meme_last_error.read().await.clone(),
+        }
+    }
+
+    pub async fn save_meme_sniper_config_sync(
+        &self,
+        config: MemeSniperConfig,
+    ) -> Result<MemeRadarDashboardState, String> {
+        let clean = config.sanitize();
+        self.meme_epoch.fetch_add(1, Ordering::SeqCst);
+        let _op_guard = self.meme_op_lock.lock().await;
+        {
+            let mut cfg_guard = self.meme_sniper_config.write().await;
+            let mut port_guard = self.meme_sniper_portfolio.write().await;
+            if port_guard.open_positions.is_empty()
+                && port_guard.closed_trades.is_empty()
+                && (port_guard.initial_capital_usdt - clean.initial_capital_usdt).abs() > f64::EPSILON
+            {
+                *port_guard = MemeSniperPortfolio::new(clean.initial_capital_usdt);
+            }
+            *cfg_guard = clean.clone();
+        }
+        self.meme_epoch.fetch_add(1, Ordering::SeqCst);
+        self.append_strategy_log(
+            "INFO",
+            "MEME",
+            format!(
+                "已更新链上金狗配置: 自动扫链={} 自动模拟冲={} 单笔{:.0}U 最低分={}",
+                clean.auto_scan_enabled,
+                clean.auto_paper_snipe,
+                clean.budget_per_snipe_usdt,
+                clean.min_score
+            ),
+        )
+        .await;
+        self.persist_meme_sniper_state().await?;
+        Ok(self.get_meme_radar_dashboard_state().await)
+    }
+
+    pub async fn apply_meme_scan_outcome(
+        &self,
+        cfg: &MemeSniperConfig,
+        scan_res: Result<Vec<GoldenDogCandidate>, String>,
+        mut price_map: HashMap<String, f64>,
+        now_ms: i64,
+        expected_epoch: Option<u64>,
+    ) -> Result<(), String> {
+        let _op_guard = self.meme_op_lock.lock().await;
+        if expected_epoch.is_some_and(|exp| self.meme_epoch.load(Ordering::SeqCst) != exp) {
+            return Ok(());
+        }
+        let mut log_events = Vec::new();
+        let mut dirty = false;
+        let ret_err = match scan_res {
+            Ok(cands) => {
+                for cand in &cands {
+                    if cand.price_usd.is_finite() && cand.price_usd > 0.0 {
+                        price_map
+                            .entry(cand.token_address.to_ascii_lowercase())
+                            .or_insert(cand.price_usd);
+                    }
+                }
+                if expected_epoch.is_some_and(|exp| self.meme_epoch.load(Ordering::SeqCst) != exp) {
+                    return Ok(());
+                }
+                {
+                    *self.meme_candidates.write().await = cands.clone();
+                    *self.meme_last_scan_ms.write().await = now_ms;
+                    *self.meme_last_error.write().await = None;
+                }
+                let live_cfg = self.meme_sniper_config.read().await.clone().sanitize();
+                {
+                    let mut port = self.meme_sniper_portfolio.write().await;
+                    if expected_epoch
+                        .is_some_and(|exp| self.meme_epoch.load(Ordering::SeqCst) != exp)
+                    {
+                        return Ok(());
+                    }
+                    let mtm_events = port.mark_to_market(&price_map, &live_cfg, now_ms);
+                    if !mtm_events.is_empty() {
+                        dirty = true;
+                        log_events.extend(mtm_events);
+                    }
+                    if live_cfg.auto_paper_snipe {
+                        for cand in &cands {
+                            if port.open_positions.len() >= live_cfg.max_open_dogs as usize {
+                                break;
+                            }
+                            if !cand.audit.passed
+                                || cand.score < live_cfg.min_score
+                                || cand.liquidity_usd < live_cfg.min_liquidity_usd
+                                || cand.fdv_usd < live_cfg.min_fdv_usd
+                                || cand.fdv_usd > live_cfg.max_fdv_usd
+                            {
+                                continue;
+                            }
+                            if port
+                                .open_positions
+                                .iter()
+                                .any(|p| p.token_address.eq_ignore_ascii_case(&cand.token_address))
+                            {
+                                continue;
+                            }
+                            if let Ok(pos) = port.snipe_buy(cand, &live_cfg, now_ms) {
+                                dirty = true;
+                                log_events.push(format!(
+                                    "自动模拟冲狗 {} ({}) 评分={} 入场={:.8}",
+                                    pos.symbol, pos.chain, cand.score, pos.entry_price_usd
+                                ));
+                            }
+                        }
+                    }
+                }
+                let _ = cfg;
+                None
+            }
+            Err(err) => {
+                if expected_epoch.is_some_and(|exp| self.meme_epoch.load(Ordering::SeqCst) != exp) {
+                    return Ok(());
+                }
+                {
+                    *self.meme_last_error.write().await = Some(err.clone());
+                }
+                let live_cfg = self.meme_sniper_config.read().await.clone().sanitize();
+                if !price_map.is_empty() {
+                    let mut port = self.meme_sniper_portfolio.write().await;
+                    let mtm_events = port.mark_to_market(&price_map, &live_cfg, now_ms);
+                    if !mtm_events.is_empty() {
+                        dirty = true;
+                        log_events.extend(mtm_events);
+                    }
+                }
+                log_events.push(format!("链上扫链失败: {err}"));
+                Some(err)
+            }
+        };
+
+        for msg in log_events {
+            let level = if msg.starts_with("链上扫链失败") {
+                "WARN"
+            } else {
+                "INFO"
+            };
+            self.append_strategy_log(level, "MEME", msg).await;
+        }
+        if dirty {
+            self.persist_meme_sniper_state().await?;
+        }
+        if let Some(err) = ret_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn scan_golden_dogs_now_sync(&self) -> Result<MemeRadarDashboardState, String> {
+        let _cycle_guard = self.meme_cycle_lock.lock().await;
+        let cfg = self.meme_sniper_config.read().await.clone().sanitize();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let (scan_res, price_map) = if self.is_sandbox() {
+            (Ok(sample_sandbox_candidates(now_ms)), HashMap::new())
+        } else {
+            let price_pairs = self.meme_open_price_pairs().await;
+            let pm = if price_pairs.is_empty() {
+                HashMap::new()
+            } else {
+                fetch_token_prices_usd(&price_pairs).await
+            };
+            let res = scan_golden_dogs(cfg.chain, &cfg, now_ms).await;
+            (res, pm)
+        };
+        let apply_res = self
+            .apply_meme_scan_outcome(&cfg, scan_res, price_map, now_ms, None)
+            .await;
+        let snapshot = self.get_meme_radar_dashboard_state().await;
+        apply_res.map(|()| snapshot)
+    }
+
+    pub async fn paper_snipe_golden_dog_sync(
+        &self,
+        token_address: &str,
+    ) -> Result<MemeRadarDashboardState, String> {
+        let _op_guard = self.meme_op_lock.lock().await;
+        let target = token_address.trim();
+        let cand = {
+            let cands = self.meme_candidates.read().await;
+            cands
+                .iter()
+                .find(|c| c.token_address.eq_ignore_ascii_case(target))
+                .cloned()
+        }
+        .ok_or_else(|| "未在当前雷达列表中找到该代币，请先扫描".to_string())?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let pos = {
+            let cfg = self.meme_sniper_config.read().await.clone().sanitize();
+            let mut port = self.meme_sniper_portfolio.write().await;
+            port.snipe_buy(&cand, &cfg, now_ms)?
+        };
+        self.append_strategy_log(
+            "INFO",
+            "MEME",
+            format!(
+                "手动模拟冲狗 {} ({}) 评分={} 投入={:.2}U",
+                pos.symbol, pos.chain, cand.score, pos.cost_usdt
+            ),
+        )
+        .await;
+        self.persist_meme_sniper_state().await?;
+        Ok(self.get_meme_radar_dashboard_state().await)
+    }
+
+    pub async fn close_paper_meme_position_sync(
+        &self,
+        position_id: &str,
+    ) -> Result<MemeRadarDashboardState, String> {
+        let _op_guard = self.meme_op_lock.lock().await;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let trade = {
+            let mut port = self.meme_sniper_portfolio.write().await;
+            port.close_position(position_id.trim(), now_ms)?
+        };
+        self.append_strategy_log(
+            "INFO",
+            "MEME",
+            format!(
+                "手动平仓土狗 {} ({}) 净盈亏 {:+.2}U ({:+.1}%)",
+                trade.symbol, trade.chain, trade.pnl_usdt, trade.pnl_pct
+            ),
+        )
+        .await;
+        self.persist_meme_sniper_state().await?;
+        Ok(self.get_meme_radar_dashboard_state().await)
+    }
+
+    pub async fn reset_paper_meme_portfolio_sync(
+        &self,
+        initial_capital_usdt: f64,
+    ) -> Result<MemeRadarDashboardState, String> {
+        self.meme_epoch.fetch_add(1, Ordering::SeqCst);
+        let _op_guard = self.meme_op_lock.lock().await;
+        let applied_cap = {
+            let mut cfg = self.meme_sniper_config.write().await;
+            let mut port = self.meme_sniper_portfolio.write().await;
+            cfg.initial_capital_usdt = initial_capital_usdt;
+            *cfg = cfg.clone().sanitize();
+            *port = MemeSniperPortfolio::new(cfg.initial_capital_usdt);
+            cfg.initial_capital_usdt
+        };
+        self.meme_epoch.fetch_add(1, Ordering::SeqCst);
+        self.append_strategy_log(
+            "INFO",
+            "MEME",
+            format!("重置链上金狗模拟盘本金至 {:.2}U", applied_cap),
+        )
+        .await;
+        self.persist_meme_sniper_state().await?;
+        Ok(self.get_meme_radar_dashboard_state().await)
     }
 }
 
@@ -3643,6 +4000,52 @@ pub async fn test_testnet_connection(
             message: format!("Testnet 连通失败: {err}"),
         }),
     }
+}
+
+#[tauri::command]
+pub async fn get_meme_radar_state(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<MemeRadarDashboardState, String> {
+    Ok(state.get_meme_radar_dashboard_state().await)
+}
+
+#[tauri::command]
+pub async fn save_meme_sniper_config(
+    config: MemeSniperConfig,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<MemeRadarDashboardState, String> {
+    state.save_meme_sniper_config_sync(config).await
+}
+
+#[tauri::command]
+pub async fn scan_golden_dogs_now(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<MemeRadarDashboardState, String> {
+    state.scan_golden_dogs_now_sync().await
+}
+
+#[tauri::command]
+pub async fn paper_snipe_golden_dog(
+    token_address: String,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<MemeRadarDashboardState, String> {
+    state.paper_snipe_golden_dog_sync(&token_address).await
+}
+
+#[tauri::command]
+pub async fn close_paper_meme_position(
+    position_id: String,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<MemeRadarDashboardState, String> {
+    state.close_paper_meme_position_sync(&position_id).await
+}
+
+#[tauri::command]
+pub async fn reset_paper_meme_portfolio(
+    initial_capital_usdt: f64,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<MemeRadarDashboardState, String> {
+    state.reset_paper_meme_portfolio_sync(initial_capital_usdt).await
 }
 
 #[cfg(test)]
@@ -5992,5 +6395,106 @@ mod tests {
         // #300: Chinese mode labels never leak raw Rust enum formatting
         assert_eq!(bcm_strategy::ExecutionMode::Paper.label_zh(), "本地模拟盘 (Paper)");
         assert_eq!(bcm_strategy::ExecutionMode::BinanceTestnet.label_zh(), "币安测试网 (Testnet)");
+    }
+
+    #[tokio::test]
+    async fn test_event_driven_config_and_meme_sniper_sandbox_flow() {
+        let state = AppCoreState::new_in_memory().expect("in-memory state");
+        let mut strat_cfg = state.strategy_config.read().await.clone();
+        strat_cfg.preset = StrategyPreset::EventDrivenAoying;
+        strat_cfg.event_catalyst.bias = bcm_strategy::EventCatalystBias::Bullish;
+        strat_cfg.event_catalyst.pause_before_macro_event = false;
+        strat_cfg.event_catalyst.catalyst_note = "ETF 审批预期提前发酵".into();
+        let saved = state
+            .save_strategy_config_sync(strat_cfg)
+            .await
+            .expect("save strategy config");
+        assert_eq!(saved.config.preset, StrategyPreset::EventDrivenAoying);
+        assert_eq!(
+            saved.config.event_catalyst.bias,
+            bcm_strategy::EventCatalystBias::Bullish
+        );
+        assert_eq!(
+            saved.config.event_catalyst.catalyst_note,
+            "ETF 审批预期提前发酵"
+        );
+
+        let now_ms = 1_750_000_000_000;
+        let meme_cfg = MemeSniperConfig {
+            initial_capital_usdt: 600.0,
+            budget_per_snipe_usdt: 60.0,
+            ..Default::default()
+        };
+        let updated = state
+            .save_meme_sniper_config_sync(meme_cfg.clone())
+            .await
+            .expect("save meme config");
+        assert!((updated.portfolio.cash_usdt - 600.0).abs() < 1e-6);
+
+        let cands = sample_sandbox_candidates(now_ms);
+        state
+            .apply_meme_scan_outcome(&meme_cfg, Ok(cands.clone()), HashMap::new(), now_ms, None)
+            .await
+            .expect("apply sandbox candidates");
+
+        let safe_cand = cands
+            .iter()
+            .find(|c| c.audit.passed)
+            .expect("sandbox safe candidate");
+        let rug_cand = cands
+            .iter()
+            .find(|c| !c.audit.passed)
+            .expect("sandbox rug candidate");
+
+        // Rug/honeypot must be rejected
+        assert!(state
+            .paper_snipe_golden_dog_sync(&rug_cand.token_address)
+            .await
+            .is_err());
+
+        // Snipe safe golden dog
+        let after_buy = state
+            .paper_snipe_golden_dog_sync(&safe_cand.token_address)
+            .await
+            .expect("snipe safe golden dog");
+        assert_eq!(after_buy.portfolio.open_positions.len(), 1);
+        let pos_id = after_buy.portfolio.open_positions[0].id.clone();
+
+        // Mark 2.1x price -> triggers auto double-take-half principal out
+        let mut price_map = HashMap::new();
+        price_map.insert(
+            safe_cand.token_address.to_ascii_lowercase(),
+            safe_cand.price_usd * 2.1,
+        );
+        state
+            .apply_meme_scan_outcome(&meme_cfg, Ok(cands), price_map, now_ms + 30_000, None)
+            .await
+            .expect("mark 2.1x price");
+        let after_2x = state.get_meme_radar_dashboard_state().await;
+        assert!(after_2x.portfolio.open_positions[0].doubled_principal_out);
+
+        // Close position and reset portfolio
+        let after_close = state
+            .close_paper_meme_position_sync(&pos_id)
+            .await
+            .expect("close meme position");
+        assert!(after_close.portfolio.open_positions.is_empty());
+        assert_eq!(after_close.portfolio.closed_trades.len(), 1);
+
+        let after_reset = state
+            .reset_paper_meme_portfolio_sync(500.0)
+            .await
+            .expect("reset meme portfolio");
+        assert!((after_reset.portfolio.cash_usdt - 500.0).abs() < 1e-6);
+        assert!(after_reset.portfolio.closed_trades.is_empty());
+
+        // Non-finite reset capital sanitizes safely to 500.0 and meme_op_lock serializes concurrent reset
+        let op_guard = state.meme_op_lock.try_lock().expect("meme_op_lock free");
+        drop(op_guard);
+        let after_inf_reset = state
+            .reset_paper_meme_portfolio_sync(f64::INFINITY)
+            .await
+            .expect("sanitize non-finite meme reset");
+        assert!((after_inf_reset.portfolio.cash_usdt - 500.0).abs() < 1e-6);
     }
 }

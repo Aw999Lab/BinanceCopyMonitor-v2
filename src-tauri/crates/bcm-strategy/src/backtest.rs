@@ -1,5 +1,5 @@
-use crate::risk::{RiskGuard, StrategyPreset, StrategyRiskConfig};
-use crate::strategies::{evaluate_signal_at, SignalAction};
+use crate::risk::{EventCatalystConfig, RiskGuard, StrategyPreset, StrategyRiskConfig};
+use crate::strategies::{evaluate_signal_at_with_event, SignalAction};
 use bcm_core::{default_symbol_trade_spec, quantize_to_step, KlineBar, PositionSideLabel, SymbolTradeSpec};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -273,6 +273,26 @@ pub fn run_backtest_with_spec(
     raw_risk: &StrategyRiskConfig,
     authoritative_spec: Option<&SymbolTradeSpec>,
 ) -> BacktestReport {
+    run_backtest_with_spec_and_event(
+        symbol,
+        interval,
+        preset,
+        bars,
+        raw_risk,
+        authoritative_spec,
+        None,
+    )
+}
+
+pub fn run_backtest_with_spec_and_event(
+    symbol: &str,
+    interval: &str,
+    preset: StrategyPreset,
+    bars: &[KlineBar],
+    raw_risk: &StrategyRiskConfig,
+    authoritative_spec: Option<&SymbolTradeSpec>,
+    event_cfg: Option<&EventCatalystConfig>,
+) -> BacktestReport {
     let clean_cfg = RiskGuard::sanitize_config(crate::risk::StrategyConfig {
         preset,
         symbols: vec![symbol.to_string()],
@@ -471,13 +491,14 @@ pub fn run_backtest_with_spec(
                 })
                 .unwrap_or(0.0);
 
-            let sig = evaluate_signal_at(
+            let sig = evaluate_signal_at_with_event(
                 preset,
                 bars,
                 i,
                 open_pos.as_ref().map(|p| p.side),
                 unrealized_r,
                 open_pos.as_ref().map(|p| p.pyramid_count).unwrap_or(0),
+                event_cfg,
             );
 
             match sig.action {

@@ -23,7 +23,7 @@ Every change, PR review, and release in `BinanceCopyMonitor-v2` is checked again
 1. **Red Check (Regression Test Must Actually Fail)**
    - Write the test first (or stash the fix and run the new test). It must fail with a real behavioral `FAIL` assertion — a compile error or skipped test does not count. Restore the fix and confirm `PASS`.
 2. **Full 6-Stage Quality Gate (`./scripts/check.ps1`)**
-   - Always run the full workspace suite (`npm run typecheck`, `npm test`, `npm run build`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and privacy/redaction gate), never only the single crate you touched.
+   - Always run the full workspace suite (`npm run typecheck`, `npm test`, `npm run build`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, static invariants gate `node scripts/check-invariants.mjs`, and privacy/redaction gate), never only the single crate you touched.
 3. **Real Surface Verification**
    - Changes to Binance REST/WS clients must be verified against live endpoints (or explicitly state why live verification could not run). Changes affecting desktop packaging, windows, tray, or IPC must verify `npm run tauri:build` output (`WINDOWS_GUI` subsystem, embedded `dist/`).
 4. **Explicitly List `Not run`**

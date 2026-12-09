@@ -737,6 +737,7 @@ export const defaultBridge: BcmBridge = {
       'TrendBreakout',
       'MeanReversion',
       'CompoundRollingExp',
+      'EventDrivenAoying',
     ];
     return presets.map((p) => buildDemoBacktestReport(symbol, interval, p, limit));
   },
@@ -825,7 +826,209 @@ export const defaultBridge: BcmBridge = {
     }
     return () => {};
   },
+
+  async getMemeRadarState() {
+    if (isTauriRuntime()) {
+      return invoke<import('./types').MemeRadarDashboardState>('get_meme_radar_state');
+    }
+    const st = await getOrInitLocalMemeState();
+    return structuredClone(st);
+  },
+
+  async saveMemeSniperConfig(config: import('./types').MemeSniperConfig) {
+    if (isTauriRuntime()) {
+      return invoke<import('./types').MemeRadarDashboardState>('save_meme_sniper_config', {
+        config,
+      });
+    }
+    const base = await getOrInitLocalMemeState();
+    localMemeState = {
+      ...base,
+      config: structuredClone(config),
+    };
+    return structuredClone(localMemeState);
+  },
+
+  async scanGoldenDogsNow() {
+    if (isTauriRuntime()) {
+      return invoke<import('./types').MemeRadarDashboardState>('scan_golden_dogs_now');
+    }
+    const base = await getOrInitLocalMemeState();
+    localMemeState = {
+      ...base,
+      last_scan_ms: Date.now(),
+      last_error: null,
+    };
+    return structuredClone(localMemeState);
+  },
+
+  async paperSnipeGoldenDog(tokenAddress: string) {
+    if (isTauriRuntime()) {
+      return invoke<import('./types').MemeRadarDashboardState>('paper_snipe_golden_dog', {
+        tokenAddress,
+      });
+    }
+    const base = await getOrInitLocalMemeState();
+    const cand = base.candidates.find(
+      (c) => c.token_address.toLowerCase() === tokenAddress.trim().toLowerCase(),
+    );
+    if (!cand) {
+      throw new Error('未在当前雷达列表中找到该代币');
+    }
+    if (!cand.audit.passed) {
+      throw new Error(`${cand.symbol} 未通过链上安全审计，严禁模拟冲狗`);
+    }
+    if (
+      base.portfolio.open_positions.some(
+        (p) => p.token_address.toLowerCase() === cand.token_address.toLowerCase(),
+      )
+    ) {
+      throw new Error(`${cand.symbol} 已在持仓中，跳过重复冲狗`);
+    }
+    const spend = base.config.budget_per_snipe_usdt;
+    const totalDebit = spend + 0.25;
+    if (base.portfolio.cash_usdt < totalDebit) {
+      throw new Error('模拟可用资金不足');
+    }
+    const fillPrice = cand.price_usd * 1.015;
+    const qty = spend / fillPrice;
+    const pos: import('./types').PaperMemePosition = {
+      id: `meme-${Date.now()}`,
+      chain: cand.chain,
+      token_address: cand.token_address,
+      symbol: cand.symbol,
+      name: cand.name,
+      entry_price_usd: fillPrice,
+      current_price_usd: cand.price_usd,
+      qty,
+      cost_usdt: totalDebit,
+      realized_usdt: 0,
+      doubled_principal_out: false,
+      stop_loss_price_usd: fillPrice * (1 - base.config.stop_loss_pct / 100),
+      unrealized_pnl_usdt: qty * cand.price_usd - totalDebit,
+      unrealized_pnl_pct: ((qty * cand.price_usd - totalDebit) / totalDebit) * 100,
+      dex_url: cand.dex_url,
+      opened_at_ms: Date.now(),
+    };
+    const nextPositions = [...base.portfolio.open_positions, pos];
+    const nextCash = base.portfolio.cash_usdt - totalDebit;
+    const openVal = nextPositions.reduce((sum, p) => sum + p.qty * p.current_price_usd, 0);
+    localMemeState = {
+      ...base,
+      portfolio: {
+        ...base.portfolio,
+        cash_usdt: nextCash,
+        equity_usdt: nextCash + openVal,
+        open_positions: nextPositions,
+      },
+    };
+    return structuredClone(localMemeState);
+  },
+
+  async closePaperMemePosition(positionId: string) {
+    if (isTauriRuntime()) {
+      return invoke<import('./types').MemeRadarDashboardState>('close_paper_meme_position', {
+        positionId,
+      });
+    }
+    const base = await getOrInitLocalMemeState();
+    const pos = base.portfolio.open_positions.find((p) => p.id === positionId);
+    if (!pos) {
+      throw new Error('未找到对应模拟持仓');
+    }
+    const netProceeds = Math.max(0, pos.qty * pos.current_price_usd * 0.985 - 0.25);
+    const totalOut = pos.realized_usdt + netProceeds;
+    const pnl = totalOut - pos.cost_usdt;
+    const closed: import('./types').ClosedMemeTrade = {
+      id: pos.id,
+      chain: pos.chain,
+      symbol: pos.symbol,
+      entry_price_usd: pos.entry_price_usd,
+      exit_price_usd: pos.current_price_usd,
+      cost_usdt: pos.cost_usdt,
+      pnl_usdt: pnl,
+      pnl_pct: pos.cost_usdt > 0 ? (pnl / pos.cost_usdt) * 100 : 0,
+      close_reason: '手动模拟卖出',
+      opened_at_ms: pos.opened_at_ms,
+      closed_at_ms: Date.now(),
+    };
+    const nextOpen = base.portfolio.open_positions.filter((p) => p.id !== positionId);
+    const nextCash = base.portfolio.cash_usdt + netProceeds;
+    const openVal = nextOpen.reduce((sum, p) => sum + p.qty * p.current_price_usd, 0);
+    localMemeState = {
+      ...base,
+      portfolio: {
+        ...base.portfolio,
+        cash_usdt: nextCash,
+        equity_usdt: nextCash + openVal,
+        realized_pnl_usdt: base.portfolio.realized_pnl_usdt + pnl,
+        open_positions: nextOpen,
+        closed_trades: [closed, ...base.portfolio.closed_trades],
+      },
+    };
+    return structuredClone(localMemeState);
+  },
+
+  async resetPaperMemePortfolio(initialCapitalUsdt: number) {
+    const safeCap = Number.isFinite(initialCapitalUsdt)
+      ? Math.min(1_000_000, Math.max(20, initialCapitalUsdt))
+      : 500;
+    if (isTauriRuntime()) {
+      return invoke<import('./types').MemeRadarDashboardState>('reset_paper_meme_portfolio', {
+        initialCapitalUsdt: safeCap,
+      });
+    }
+    const base = await getOrInitLocalMemeState();
+    localMemeState = {
+      ...base,
+      config: { ...base.config, initial_capital_usdt: safeCap },
+      portfolio: {
+        initial_capital_usdt: safeCap,
+        cash_usdt: safeCap,
+        equity_usdt: safeCap,
+        realized_pnl_usdt: 0,
+        open_positions: [],
+        closed_trades: [],
+      },
+    };
+    return structuredClone(localMemeState);
+  },
+
+  async onMemeRadarUpdated(cb: (state: import('./types').MemeRadarDashboardState) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<import('./types').MemeRadarDashboardState>(
+        'meme-radar-updated',
+        (ev) => {
+          cb(ev.payload);
+        },
+      );
+      return unlisten;
+    }
+    return () => {};
+  },
 };
+
+let localMemeState: import('./types').MemeRadarDashboardState | null = null;
+let localMemeInitPromise: Promise<import('./types').MemeRadarDashboardState> | null = null;
+
+async function getOrInitLocalMemeState(): Promise<import('./types').MemeRadarDashboardState> {
+  if (localMemeState) {
+    return localMemeState;
+  }
+  if (!localMemeInitPromise) {
+    localMemeInitPromise = loadDemoFixtures()
+      .then(({ buildDemoMemeRadarState }) => {
+        if (!localMemeState) {
+          localMemeState = buildDemoMemeRadarState();
+        }
+        return localMemeState;
+      })
+      .finally(() => {
+        localMemeInitPromise = null;
+      });
+  }
+  return localMemeInitPromise;
+}
 
 let localStrategyState: StrategyDashboardState | null = null;
 let localStrategyInitPromise: Promise<StrategyDashboardState> | null = null;
