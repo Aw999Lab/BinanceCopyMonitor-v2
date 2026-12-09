@@ -1,5 +1,6 @@
 param(
     [string]$Repo = "Aw999Lab/bcm-terminal",
+    [ValidatePattern('^$|^v\d+\.\d+\.\d+$')]
     [string]$Tag = "",
     [switch]$Portable,
     [switch]$Installer,
@@ -23,8 +24,8 @@ if ([string]::IsNullOrWhiteSpace($Tag)) {
     $targetTag = $Tag.Trim()
 }
 
-if ([string]::IsNullOrWhiteSpace($targetTag)) {
-    throw "Failed to resolve target release tag for $Repo"
+if ([string]::IsNullOrWhiteSpace($targetTag) -or $targetTag -notmatch '^v\d+\.\d+\.\d+$') {
+    throw "Failed to resolve valid target release tag for $Repo (got '$targetTag')"
 }
 
 if ($usePortable) {

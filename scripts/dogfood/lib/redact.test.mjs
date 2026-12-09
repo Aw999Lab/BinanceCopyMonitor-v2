@@ -27,10 +27,51 @@ function runAssertions() {
 
   const user = os.userInfo().username;
   if (user && user.length >= 2) {
-    assert.equal(redact(`D:\\work\\${user}\\cache.db`), 'D:\\work\\<user>\\cache.db');
+    assert.equal(redact(`D:\\work\\${user}\\cache.db`), '<LOCAL_PATH>');
+    assert.equal(redact(`logs/${user}/cache.db`), 'logs/<user>/cache.db');
     assert.equal(redact(`Error for user ${user} on host`), 'Error for user <user> on host');
     assert.equal(redact(`withdraw raw ${user}999`), `withdraw raw ${user}999`);
   }
+
+  // Non-home Windows drive paths (e.g. ProgramData, D:\...)
+  assert.equal(redact('Failed loading C:\\ProgramData\\Binance\\config.json'), 'Failed loading <LOCAL_PATH>');
+  assert.equal(redact('Saved crash dump at D:/builds/bcm/dump.dmp'), 'Saved crash dump at <LOCAL_PATH>');
+
+  // Single-character username redaction inside path segments (without mangling normal prose)
+  assert.equal(
+    redact('a path logs/a/err.log failed for a', { username: 'a', hostname: 'box1', homedir: '' }),
+    'a path logs/<user>/err.log failed for a',
+  );
+
+  // Common secrets, API headers, Bearer tokens, and Feishu/Lark webhook URLs
+  assert.equal(
+    redact('GET /fapi/v2/account?timestamp=123&signature=abcdef1234567890ABCD&access_token=tok_xyz'),
+    'GET /fapi/v2/account?timestamp=123&signature=<redacted>&access_token=<redacted>',
+  );
+  assert.equal(
+    redact('Header X-MBX-APIKEY: mySecretApiKey12345 failed'),
+    'Header X-MBX-APIKEY: <redacted> failed',
+  );
+  assert.equal(
+    redact('Header "X-MBX-APIKEY": "mySecretApiKey12345" failed'),
+    'Header "X-MBX-APIKEY": "<redacted>" failed',
+  );
+  assert.equal(
+    redact('CG-API-KEY=cg_live_9876543210'),
+    'CG-API-KEY=<redacted>',
+  );
+  assert.equal(
+    redact('Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig'),
+    'Authorization: Bearer <redacted>',
+  );
+  assert.equal(
+    redact('Webhook failed: https://open.feishu.cn/open-apis/bot/v2/hook/1234abcd-5678-ef90-1234-567890abcdef'),
+    'Webhook failed: https://open.feishu.cn/open-apis/bot/v2/hook/<redacted>',
+  );
+  assert.equal(
+    redact('Webhook failed: https://open.larksuite.com/open-apis/bot/v2/hook/abcd1234-ef56-7890'),
+    'Webhook failed: https://open.larksuite.com/open-apis/bot/v2/hook/<redacted>',
+  );
 }
 
 if (typeof globalThis.test === 'function') {

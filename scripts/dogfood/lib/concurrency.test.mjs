@@ -380,4 +380,21 @@ exit 0
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
   }, 60000);
+
+  it('rejects invalid -Tag arguments across install-latest.ps1, run.ps1, and ensure-sandbox.ps1', () => {
+    const badTags = ['../evil', 'v1.0.0;calc', 'v1.0.0-alpha', 'latest'];
+    for (const scriptName of ['install-latest.ps1', 'run.ps1', 'ensure-sandbox.ps1']) {
+      const scriptPath = path.join(DOGFOOD_DIR, scriptName);
+      for (const badTag of badTags) {
+        const res = spawnSync(
+          resolvePwsh(),
+          ['-NoProfile', '-File', scriptPath, '-Tag', badTag],
+          { encoding: 'utf8', timeout: 15000 },
+        );
+        expect(res.status, `${scriptName} accepted invalid -Tag ${badTag}`).not.toBe(0);
+        const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
+        expect(combined).toMatch(/ValidatePattern|Tag|v\\d|cannot validate argument/i);
+      }
+    }
+  }, 60000);
 });

@@ -125,4 +125,115 @@ describe('dogfood file-issues deduplication', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('invokes gh issue create/comment with UTF-8 --body-file instead of inline --body', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-file-issues-bodyfile-'));
+    const reportPath = path.join(tmpDir, 'report.json');
+    const calls = [];
+    const fakeGh = (args) => {
+      if (args[0] === 'release' && args[1] === 'list') {
+        return JSON.stringify([{ tagName: 'v0.5.16' }]);
+      }
+      if (args[0] === 'issue' && args[1] === 'list') {
+        return '[]';
+      }
+      const bodyFileIdx = args.indexOf('--body-file');
+      const capturedContent =
+        bodyFileIdx >= 0 && args[bodyFileIdx + 1] ? fs.readFileSync(args[bodyFileIdx + 1], 'utf8') : null;
+      calls.push({ args: [...args], capturedContent, bodyFilePath: args[bodyFileIdx + 1] || null });
+      return 'https://github.com/Aw999Lab/bcm-terminal/issues/999';
+    };
+
+    try {
+      fs.writeFileSync(
+        reportPath,
+        JSON.stringify({
+          runId: '20261209-010000',
+          version: 'v0.5.16',
+          status: 'failed',
+          consoleErrors: [],
+          pageErrors: [],
+          scenarios: [
+            {
+              name: 'square',
+              status: 'failed',
+              error: 'locator.waitFor: Timeout 8000ms exceeded.',
+              consoleErrors: [],
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const logs = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((msg) => logs.push(String(msg)));
+      try {
+        runCli(['--report', reportPath], { ghRunner: fakeGh });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(calls).toHaveLength(1);
+      expect(calls[0].args).toContain('--body-file');
+      expect(calls[0].args).not.toContain('--body');
+      expect(calls[0].capturedContent).toContain('<!-- dogfood-sig:');
+      expect(fs.existsSync(calls[0].bodyFilePath)).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('invokes gh issue comment with UTF-8 --body-file when matching open issue exists', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-file-issues-comment-'));
+    const reportPath = path.join(tmpDir, 'report.json');
+    const calls = [];
+    const fakeGh = (args) => {
+      if (args[0] === 'release' && args[1] === 'list') {
+        return JSON.stringify([{ tagName: 'v0.5.16' }]);
+      }
+      if (args[0] === 'issue' && args[1] === 'list') {
+        return JSON.stringify([{ number: 777, title: 'existing', comments: [] }]);
+      }
+      const bodyFileIdx = args.indexOf('--body-file');
+      const capturedContent =
+        bodyFileIdx >= 0 && args[bodyFileIdx + 1] ? fs.readFileSync(args[bodyFileIdx + 1], 'utf8') : null;
+      calls.push({ args: [...args], capturedContent, bodyFilePath: args[bodyFileIdx + 1] || null });
+      return 'https://github.com/Aw999Lab/bcm-terminal/issues/777#issuecomment-1';
+    };
+
+    try {
+      fs.writeFileSync(
+        reportPath,
+        JSON.stringify({
+          runId: '20261209-010001',
+          version: 'v0.5.16',
+          status: 'failed',
+          consoleErrors: [],
+          pageErrors: [],
+          scenarios: [
+            {
+              name: 'square',
+              status: 'failed',
+              error: 'locator.waitFor: Timeout 8000ms exceeded.',
+              consoleErrors: [],
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const logs = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((msg) => logs.push(String(msg)));
+      try {
+        runCli(['--report', reportPath], { ghRunner: fakeGh });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(calls).toHaveLength(1);
+      expect(calls[0].args.slice(0, 3)).toEqual(['issue', 'comment', '777']);
+      expect(calls[0].args).toContain('--body-file');
+      expect(calls[0].args).not.toContain('--body');
+      expect(calls[0].capturedContent).toContain('持续试用复现');
+      expect(fs.existsSync(calls[0].bodyFilePath)).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

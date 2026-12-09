@@ -5,6 +5,36 @@ import { describe, expect, it } from 'vitest';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+function extractRunBlocks(ymlText) {
+  const lines = ymlText.replace(/\r\n/g, '\n').split('\n');
+  const blocks = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const match = line.match(/^(\s*)(?:-\s+)?run:\s*(.*)$/);
+    if (!match) continue;
+    const baseIndent = match[1].length + (line.includes('- run:') ? 2 : 0);
+    const inlineVal = match[2].trim();
+    if (inlineVal && !/^[|>][+-]?$/.test(inlineVal)) {
+      blocks.push({ line: i + 1, content: inlineVal });
+      continue;
+    }
+    const body = [];
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const next = lines[j];
+      if (!next.trim()) {
+        body.push('');
+        continue;
+      }
+      const nextIndent = next.match(/^(\s*)/)[1].length;
+      if (nextIndent <= baseIndent) break;
+      body.push(next);
+      i = j;
+    }
+    blocks.push({ line: i + 1, content: body.join('\n') });
+  }
+  return blocks;
+}
+
 describe('CI & Release workflow safety invariants (Issue #237)', () => {
   it('enforces persistent Android signing, default-profile smoke-launch, and Chinese release notes in release.yml', () => {
     const releaseYml = fs
@@ -86,5 +116,60 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(readme).toContain('BinanceCopyMonitor-v2-');
     expect(subsystemsReadme).toContain('.apk.idsig');
     expect(subsystemsReadme).toContain('com.bcm.terminal');
+  });
+});
+
+describe('CI & Release workflow security hardening (Issue #270)', () => {
+  const workflowFiles = ['ci.yml', 'release.yml'];
+
+  it('never interpolates ${{ ... }} expressions directly inside run: blocks', () => {
+    for (const file of workflowFiles) {
+      const yml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', file), 'utf8');
+      const runBlocks = extractRunBlocks(yml);
+      expect(runBlocks.length).toBeGreaterThan(0);
+      for (const blk of runBlocks) {
+        expect(blk.content, `${file} line ${blk.line} contains inline \${{ }}`).not.toMatch(/\$\{\{/);
+      }
+    }
+  });
+
+  it('pins all third-party GitHub Actions to full 40-char commit SHAs', () => {
+    for (const file of workflowFiles) {
+      const yml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', file), 'utf8');
+      const usesMatches = [...yml.matchAll(/^\s*(?:-\s+)?uses:\s*([^\s#]+)/gm)];
+      expect(usesMatches.length).toBeGreaterThan(0);
+      for (const m of usesMatches) {
+        expect(m[1], `${file} uses unpinned action ${m[1]}`).toMatch(
+          /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}$/,
+        );
+      }
+      const toolchainBlocks = yml.match(/uses:\s*dtolnay\/rust-toolchain@[0-9a-f]{40}[\s\S]{0,120}/g) || [];
+      expect(toolchainBlocks.length).toBeGreaterThan(0);
+      for (const blk of toolchainBlocks) {
+        expect(blk, `${file} dtolnay/rust-toolchain step must set toolchain: stable`).toMatch(/toolchain:\s*stable\b/);
+      }
+    }
+  });
+
+  it('scopes release.yml top-level permissions to contents: read and grants contents: write only to publish-release', () => {
+    const releaseYml = fs
+      .readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8')
+      .replace(/\r\n/g, '\n');
+
+    expect(releaseYml).toMatch(/^permissions:\n\s+contents:\s*read\b/m);
+    expect(releaseYml).not.toMatch(/^permissions:\n\s+contents:\s*write\b/m);
+    expect(releaseYml).toMatch(
+      /publish-release:\n[\s\S]*?\n\s+permissions:\n\s+contents:\s*write\b/,
+    );
+  });
+
+  it('strictly validates release tag format in release.yml', () => {
+    const releaseYml = fs
+      .readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8')
+      .replace(/\r\n/g, '\n');
+
+    expect(releaseYml).toContain('^v\\d+\\.\\d+\\.\\d+$');
+    const bashRegexMatches = releaseYml.match(/\^v\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$/g) || [];
+    expect(bashRegexMatches.length).toBeGreaterThanOrEqual(4);
   });
 });

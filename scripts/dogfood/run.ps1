@@ -1,7 +1,10 @@
 ﻿param(
+    [ValidatePattern('^$|^v\d+\.\d+\.\d+$')]
     [string]$Tag = "",
     [string]$Exe = "",
+    [ValidateRange(1, 65535)]
     [int]$Port = 9333,
+    [ValidateRange(1, 3600)]
     [int]$SmokeSeconds = 30,
     [switch]$SkipInstall,
     [switch]$SkipFileIssues,
@@ -108,14 +111,21 @@ try {
     if ([string]::IsNullOrWhiteSpace($exePath) -or -not (Test-Path $exePath -PathType Leaf)) {
         throw "Target executable not found: '$exePath'"
     }
+    if ($targetTag -ne "unknown" -and $targetTag -notmatch '^v\d+\.\d+\.\d+$') {
+        throw "Invalid resolved release tag '$targetTag': expected format ^v\d+\.\d+\.\d+$"
+    }
 
     Write-Host "==> [2/4] Running launch smoke against $exePath ($targetTag, sandbox=$useSandbox)..." -ForegroundColor Cyan
-    $smokeScript = Join-Path $PSScriptRoot "launch-smoke.ps1"
+    $smokeScript = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "launch-smoke.ps1")).Path
+    $resolvedExePath = (Resolve-Path -LiteralPath $exePath).Path
+    if ($smokeScript -match '["\r\n]' -or $resolvedExePath -match '["\r\n]') {
+        throw "Unsafe path characters detected in smoke invocation path"
+    }
     $smokeArgs = @(
-        "-NoProfile", "-File", "`"$smokeScript`"",
-        "-Exe", "`"$exePath`"",
-        "-Seconds", $SmokeSeconds,
-        "-Port", $Port
+        "-NoProfile", "-File", ('"{0}"' -f $smokeScript),
+        "-Exe", ('"{0}"' -f $resolvedExePath),
+        "-Seconds", "$SmokeSeconds",
+        "-Port", "$Port"
     )
     if ($useSandbox) {
         $smokeArgs += "-Sandbox"
