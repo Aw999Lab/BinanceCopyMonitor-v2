@@ -1,7 +1,7 @@
 import { StrictMode } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import type { BcmBridge, DerivativesOverview } from './bridge/types';
 
@@ -795,6 +795,10 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
 }
 
 describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
+  beforeEach(() => {
+    window.localStorage?.removeItem('bcm_futures_copy_sizer_v1');
+  });
+
   it('renders 1:1 Binance navigation tabs, live BTCUSDT ticker tape, and sticky connection status', async () => {
     const bridge = createMockBridge();
     render(<App bridge={bridge} />);
@@ -4808,5 +4812,49 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const tipBtn = screen.getByRole('button', { name: '解释：语音电话防骚扰锁' });
     await user.click(tipBtn);
     expect(await screen.findByRole('tooltip')).toBeInTheDocument();
+  }, 15000);
+
+  it('persists copy sizer capital, ratio, and stop-loss across tab switches and app restarts (#133)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    const firstRender = render(<App bridge={bridge} />);
+
+    const capitalInput = (await screen.findByLabelText('我的参考本金')) as HTMLInputElement;
+    const stopLossInput = screen.getByLabelText('止损幅度假设') as HTMLInputElement;
+    await user.clear(capitalInput);
+    await user.type(capitalInput, '2500.5');
+    await user.click(screen.getByRole('button', { name: '跟单比例 1' }));
+    await user.clear(stopLossInput);
+    await user.type(stopLossInput, '3.5');
+
+    expect(capitalInput.value).toBe('2500.5');
+    expect(stopLossInput.value).toBe('3.5');
+
+    // 1) Switch out to 跟单交易 and back to 合约 -> values must remain
+    await user.click(screen.getByRole('button', { name: '跟单交易' }));
+    expect(await screen.findByText('合约跟单交易')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '合约' }));
+
+    const afterTabCapital = (await screen.findByLabelText('我的参考本金')) as HTMLInputElement;
+    const afterTabStopLoss = screen.getByLabelText('止损幅度假设') as HTMLInputElement;
+    expect(afterTabCapital.value).toBe('2500.5');
+    expect(afterTabStopLoss.value).toBe('3.5');
+    expect(screen.getByRole('button', { name: '跟单比例 1' })).toHaveClass('active');
+
+    // 2) Edit directly on 合约 tab and unmount without switching tabs (simulate app close & restart)
+    await user.clear(afterTabCapital);
+    await user.type(afterTabCapital, '4200.75');
+    await user.click(screen.getByRole('button', { name: '跟单比例 0.75' }));
+    await user.clear(afterTabStopLoss);
+    await user.type(afterTabStopLoss, '4.5');
+    firstRender.unmount();
+
+    render(<App bridge={bridge} />);
+    const restartedCapital = (await screen.findByLabelText('我的参考本金')) as HTMLInputElement;
+    const restartedStopLoss = screen.getByLabelText('止损幅度假设') as HTMLInputElement;
+    expect(restartedCapital.value).toBe('4200.75');
+    expect(restartedStopLoss.value).toBe('4.5');
+    expect(screen.getByRole('button', { name: '跟单比例 0.75' })).toHaveClass('active');
+    expect(screen.getByRole('button', { name: '跟单比例 1' })).not.toHaveClass('active');
   }, 15000);
 });

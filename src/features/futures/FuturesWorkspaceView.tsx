@@ -27,9 +27,12 @@ import {
   DrawBarIcons,
 } from '../../design-system/icons';
 import {
+  type CopySizerPrefs,
   calculateCopySizing,
   defaultSymbolTradeSpec,
   estimatePositionLiquidationPrice,
+  loadCopySizerPrefs,
+  saveCopySizerPrefs,
 } from './copySizing';
 import {
   computeChartPlotGeometry,
@@ -437,13 +440,22 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [hoverY, setHoverY] = useState<number | null>(null);
 
-  const [copyRatio, setCopyRatio] = useState<number>(initialViewPrefs?.copyRatio ?? 0.5);
+  const [initialCopySizerPrefs] = useState<CopySizerPrefs>(() => loadCopySizerPrefs());
+  const [copyRatio, setCopyRatio] = useState<number>(
+    initialViewPrefs?.copyRatio ?? initialCopySizerPrefs.copyRatio,
+  );
   const [capitalInput, setCapitalInput] = useState<string>(
-    initialViewPrefs?.capitalInput ?? '10000',
+    initialViewPrefs?.capitalInput ?? initialCopySizerPrefs.capitalInput,
   );
   const [stopLossPctInput, setStopLossPctInput] = useState<string>(
-    initialViewPrefs?.stopLossPctInput ?? '2.0',
+    initialViewPrefs?.stopLossPctInput ?? initialCopySizerPrefs.stopLossPctInput,
   );
+  const initialMountedCopyPrefsRef = useRef<CopySizerPrefs>({
+    copyRatio,
+    capitalInput,
+    stopLossPctInput,
+  });
+  const hasEditedCopySizerRef = useRef(false);
   const [comparisonState, setComparisonState] = useState<{
     pid: string;
     report: PositionComparisonReport;
@@ -734,6 +746,25 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge, activeSymbolNorm, interval]);
+
+  useEffect(() => {
+    const initial = initialMountedCopyPrefsRef.current;
+    if (
+      !hasEditedCopySizerRef.current &&
+      copyRatio === initial.copyRatio &&
+      capitalInput === initial.capitalInput &&
+      stopLossPctInput === initial.stopLossPctInput
+    ) {
+      return;
+    }
+    hasEditedCopySizerRef.current = true;
+    saveCopySizerPrefs({
+      capitalInput,
+      copyRatio,
+      stopLossPctInput,
+    });
+    onChangeViewPrefs?.(viewPrefsRef.current);
+  }, [capitalInput, copyRatio, stopLossPctInput, onChangeViewPrefs]);
 
   useEffect(() => {
     return () => {

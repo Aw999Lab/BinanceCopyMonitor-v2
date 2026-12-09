@@ -1,5 +1,12 @@
-import { describe, expect, it } from 'vitest';
-import { calculateCopySizing, defaultSymbolTradeSpec } from './copySizing';
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  COPY_SIZER_STORAGE_KEY,
+  DEFAULT_COPY_SIZER_PREFS,
+  calculateCopySizing,
+  defaultSymbolTradeSpec,
+  loadCopySizerPrefs,
+  saveCopySizerPrefs,
+} from './copySizing';
 
 describe('defaultSymbolTradeSpec & calculateCopySizing (exchangeInfo alignment)', () => {
   it('matches live exchangeInfo precision and thresholds for BTC, DOGE, XRP, SUI, CL, MU, SNDK, 1000PEPE', () => {
@@ -58,5 +65,53 @@ describe('defaultSymbolTradeSpec & calculateCopySizing (exchangeInfo alignment)'
     // target notional = 100 * 0.5 * 2 = 100 USDT -> raw qty = 100 / 2.4 = 41.666... -> 41.6 XRP
     expect(res.suggested_qty).toBeCloseTo(41.6, 6);
     expect(res.below_min_notional).toBe(false);
+  });
+});
+
+describe('copySizerPrefs persistence (#133)', () => {
+  beforeEach(() => {
+    window.localStorage?.removeItem(COPY_SIZER_STORAGE_KEY);
+  });
+
+  it('returns defaults when storage is empty or corrupted and preserves valid fields', () => {
+    expect(loadCopySizerPrefs()).toEqual(DEFAULT_COPY_SIZER_PREFS);
+
+    window.localStorage.setItem(COPY_SIZER_STORAGE_KEY, '{bad-json');
+    expect(loadCopySizerPrefs()).toEqual(DEFAULT_COPY_SIZER_PREFS);
+
+    window.localStorage.setItem(
+      COPY_SIZER_STORAGE_KEY,
+      JSON.stringify({ capitalInput: '-5', copyRatio: 99, stopLossPctInput: '0' }),
+    );
+    expect(loadCopySizerPrefs()).toEqual({
+      capitalInput: DEFAULT_COPY_SIZER_PREFS.capitalInput,
+      copyRatio: DEFAULT_COPY_SIZER_PREFS.copyRatio,
+      stopLossPctInput: '0',
+    });
+  });
+
+  it('saves valid copy-sizer settings and ignores empty draft clears without wiping prior saved values', () => {
+    saveCopySizerPrefs({
+      capitalInput: '2500.5',
+      copyRatio: 1,
+      stopLossPctInput: '3.5',
+    });
+    expect(loadCopySizerPrefs()).toEqual({
+      capitalInput: '2500.5',
+      copyRatio: 1,
+      stopLossPctInput: '3.5',
+    });
+
+    // Clearing input mid-edit must not overwrite the previously persisted valid value
+    saveCopySizerPrefs({
+      capitalInput: '',
+      copyRatio: 0.75,
+      stopLossPctInput: '',
+    });
+    expect(loadCopySizerPrefs()).toEqual({
+      capitalInput: '2500.5',
+      copyRatio: 0.75,
+      stopLossPctInput: '3.5',
+    });
   });
 });
