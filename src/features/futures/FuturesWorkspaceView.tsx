@@ -42,6 +42,7 @@ import {
 import {
   type ChartObstacleBox,
   layoutTraderOverlayPills,
+  summarizeOutOfViewportTraderOverlays,
   type TraderAxisTagLayout,
   type TraderOverlayPillInput,
 } from './traderOverlayLayout';
@@ -94,6 +95,7 @@ export interface FuturesDerivativesCacheEntry {
 export interface FuturesViewPrefs {
   visibleCount: number;
   showTraderOverlay: boolean;
+  fitTraderOverlay: boolean;
   showLiqOverlay: boolean;
   fitAllLiqBands: boolean;
   midTab: 'anomaly' | 'trades';
@@ -243,6 +245,7 @@ function computeChartScale({
   height,
   visibleBars,
   showTraderOverlay,
+  fitTraderOverlay,
   traderOverlayLines,
   scaleAnchorPrice,
   showLiqOverlay,
@@ -253,6 +256,7 @@ function computeChartScale({
   height: number;
   visibleBars: KlineBar[];
   showTraderOverlay: boolean;
+  fitTraderOverlay: boolean;
   traderOverlayLines: TraderOverlayLine[];
   scaleAnchorPrice: number;
   showLiqOverlay: boolean;
@@ -266,16 +270,26 @@ function computeChartScale({
 
   if (showTraderOverlay) {
     for (const line of traderOverlayLines) {
-      if (Math.abs(line.pos.entry_price - scaleAnchorPrice) / Math.max(scaleAnchorPrice, 1) <= 0.15) {
-        minP = Math.min(minP, line.pos.entry_price);
-        maxP = Math.max(maxP, line.pos.entry_price);
-      }
+      const entryPrice = line.pos.entry_price;
       if (
-        line.liqPrice !== null &&
-        Math.abs(line.liqPrice - scaleAnchorPrice) / Math.max(scaleAnchorPrice, 1) <= 0.15
+        Number.isFinite(entryPrice) &&
+        entryPrice > 0 &&
+        (fitTraderOverlay ||
+          Math.abs(entryPrice - scaleAnchorPrice) / Math.max(scaleAnchorPrice, 1) <= 0.15)
       ) {
-        minP = Math.min(minP, line.liqPrice);
-        maxP = Math.max(maxP, line.liqPrice);
+        minP = Math.min(minP, entryPrice);
+        maxP = Math.max(maxP, entryPrice);
+      }
+      const liqPrice = line.liqPrice;
+      if (
+        liqPrice !== null &&
+        Number.isFinite(liqPrice) &&
+        liqPrice > 0 &&
+        (fitTraderOverlay ||
+          Math.abs(liqPrice - scaleAnchorPrice) / Math.max(scaleAnchorPrice, 1) <= 0.15)
+      ) {
+        minP = Math.min(minP, liqPrice);
+        maxP = Math.max(maxP, liqPrice);
       }
     }
   }
@@ -426,6 +440,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [showTraderOverlay, setShowTraderOverlay] = useState(
     initialViewPrefs?.showTraderOverlay ?? true,
   );
+  const [fitTraderOverlay, setFitTraderOverlay] = useState(
+    initialViewPrefs?.fitTraderOverlay ?? false,
+  );
   const [showLiqOverlay, setShowLiqOverlay] = useState(initialViewPrefs?.showLiqOverlay ?? true);
   const [fitAllLiqBands, setFitAllLiqBands] = useState(
     initialViewPrefs?.fitAllLiqBands ?? false,
@@ -526,6 +543,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const viewPrefsRef = useRef<FuturesViewPrefs>({
     visibleCount,
     showTraderOverlay,
+    fitTraderOverlay,
     showLiqOverlay,
     fitAllLiqBands,
     midTab,
@@ -547,6 +565,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   viewPrefsRef.current = {
     visibleCount,
     showTraderOverlay,
+    fitTraderOverlay,
     showLiqOverlay,
     fitAllLiqBands,
     midTab,
@@ -1083,6 +1102,58 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   const scaleAnchorPrice = latestBar?.close ?? activeMarkPrice ?? 0;
   const showEmptyChartLoading = visibleBars.length === 0 && loadingChart;
+  const effectiveChartHeight = chartViewportSize?.height || 430;
+  const chartScale = useMemo(() => {
+    if (visibleBars.length === 0) return null;
+    return computeChartScale({
+      width: chartViewportSize?.width || 760,
+      height: effectiveChartHeight,
+      visibleBars,
+      showTraderOverlay,
+      fitTraderOverlay,
+      traderOverlayLines,
+      scaleAnchorPrice,
+      showLiqOverlay,
+      fitAllLiqBands,
+      liquidationBands,
+    });
+  }, [
+    chartViewportSize,
+    effectiveChartHeight,
+    visibleBars,
+    showTraderOverlay,
+    fitTraderOverlay,
+    traderOverlayLines,
+    scaleAnchorPrice,
+    showLiqOverlay,
+    fitAllLiqBands,
+    liquidationBands,
+  ]);
+  const outOfViewportTraderBadges = useMemo(() => {
+    if (!showTraderOverlay || !chartScale || traderOverlayLines.length === 0) return [];
+    return summarizeOutOfViewportTraderOverlays({
+      items: traderOverlayLines.map((line) => ({
+        id: `${line.portfolioId}-${line.pos.symbol}-${line.pos.side}`,
+        nickname: line.nickname,
+        isBenchmark: line.isBenchmark,
+        entryPrice: line.pos.entry_price,
+        liqPrice: line.liqPrice,
+        entryPriceText: formatByPrecision(line.pos.entry_price, symbolSpec.price_precision),
+        liqPriceText:
+          line.liqPrice !== null
+            ? formatByPrecision(line.liqPrice, symbolSpec.price_precision)
+            : null,
+      })),
+      priceToY: chartScale.priceToY,
+      topPad: chartScale.topPad,
+      plotBot: chartScale.plotBot,
+    });
+  }, [
+    showTraderOverlay,
+    chartScale,
+    traderOverlayLines,
+    symbolSpec.price_precision,
+  ]);
 
   useEffect(() => {
     const cvs = canvasRef.current;
@@ -1102,6 +1173,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         updateSize(entry.contentRect.width, entry.contentRect.height);
       });
       observer.observe(cvs);
+      updateSize(cvs.clientWidth, cvs.clientHeight);
       return () => observer.disconnect();
     }
     const onResize = () => updateSize(cvs.clientWidth, cvs.clientHeight);
@@ -1171,6 +1243,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         height,
         visibleBars,
         showTraderOverlay,
+        fitTraderOverlay,
         traderOverlayLines,
         scaleAnchorPrice,
         showLiqOverlay,
@@ -1428,6 +1501,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     ma99All,
     settings.theme,
     showTraderOverlay,
+    fitTraderOverlay,
     showLiqOverlay,
     fitAllLiqBands,
     traderOverlayLines,
@@ -1469,6 +1543,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           height,
           visibleBars,
           showTraderOverlay,
+          fitTraderOverlay,
           traderOverlayLines,
           scaleAnchorPrice,
           showLiqOverlay,
@@ -1614,6 +1689,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     visibleBars,
     settings.theme,
     showTraderOverlay,
+    fitTraderOverlay,
     showLiqOverlay,
     fitAllLiqBands,
     traderOverlayLines,
@@ -1945,6 +2021,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 />
                 <span style={{ color: 'var(--color-SecondaryText)' }}>带单员均价与强平线</span>
               </label>
+              {showTraderOverlay && (
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={fitTraderOverlay}
+                    onChange={(e) => setFitTraderOverlay(e.target.checked)}
+                    style={{ accentColor: '#FCD535' }}
+                  />
+                  <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>缩放适配带单价</span>
+                </label>
+              )}
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
@@ -2184,6 +2271,73 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   </div>
                 </div>
               )}
+
+              {/* Out-of-viewport trader price directional indicators + one-click zoom fit */}
+              {outOfViewportTraderBadges.map((badge) => {
+                const isAbove = badge.direction === 'above';
+                const topOffset = (chartScale?.topPad ?? 42) + 2;
+                const bottomOffset = Math.max(
+                  88,
+                  effectiveChartHeight - (chartScale?.plotBot ?? effectiveChartHeight - 86) + 4,
+                );
+                return (
+                  <div
+                    key={badge.direction}
+                    style={{
+                      position: 'absolute',
+                      left: 10,
+                      right: 78,
+                      ...(isAbove ? { top: topOffset } : { bottom: bottomOffset }),
+                      display: 'flex',
+                      alignItems: 'center',
+                      pointerEvents: 'none',
+                      zIndex: 2,
+                    }}
+                  >
+                    <div
+                      className="num"
+                      onMouseDown={(e) => e.stopPropagation()}
+                      style={{
+                        pointerEvents: 'auto',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                        maxWidth: '100%',
+                        padding: '3px 8px',
+                        borderRadius: 4,
+                        background: 'var(--color-BasicBg)',
+                        border: '1px solid var(--color-PrimaryYellow)',
+                        color: 'var(--color-PrimaryText)',
+                        fontSize: 11,
+                        lineHeight: '16px',
+                      }}
+                    >
+                      <span style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
+                        {badge.text}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setFitTraderOverlay(true)}
+                        style={{
+                          background: 'var(--color-BtnBg)',
+                          color: 'var(--color-TextOnYellow)',
+                          border: 'none',
+                          borderRadius: 3,
+                          padding: '1px 7px',
+                          fontSize: 11,
+                          fontWeight: 600,
+                          lineHeight: '16px',
+                          cursor: 'pointer',
+                          flexShrink: 0,
+                        }}
+                      >
+                        缩放适配带单价
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
 

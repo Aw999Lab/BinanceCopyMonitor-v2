@@ -338,3 +338,108 @@ export function layoutTraderOverlayPills({
 
   return { pills, axisTags };
 }
+
+export interface OutOfViewportTraderLineInput {
+  id: string;
+  nickname: string;
+  isBenchmark: boolean;
+  entryPrice: number;
+  liqPrice: number | null;
+  entryPriceText: string;
+  liqPriceText: string | null;
+}
+
+export interface OutOfViewportTraderBadge {
+  direction: 'above' | 'below';
+  arrow: '↑' | '↓';
+  text: string;
+}
+
+/**
+ * Summarizes watched-trader entry/liquidation price lines that fall outside the
+ * current K-line vertical plot range (`[topPad - 6, plotBot + 6]`) into compact
+ * top (`↑`) and bottom (`↓`) viewport edge indicators.
+ */
+export function summarizeOutOfViewportTraderOverlays({
+  items,
+  priceToY,
+  topPad,
+  plotBot,
+}: {
+  items: OutOfViewportTraderLineInput[];
+  priceToY: (price: number) => number;
+  topPad: number;
+  plotBot: number;
+}): OutOfViewportTraderBadge[] {
+  if (items.length === 0) return [];
+
+  const ordered = items
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => {
+      if (a.item.isBenchmark !== b.item.isBenchmark) {
+        return a.item.isBenchmark ? -1 : 1;
+      }
+      return a.index - b.index;
+    });
+
+  const aboveSegments: string[] = [];
+  const belowSegments: string[] = [];
+
+  for (const { item } of ordered) {
+    const entryY =
+      Number.isFinite(item.entryPrice) && item.entryPrice > 0 ? priceToY(item.entryPrice) : NaN;
+    const liqY =
+      item.liqPrice !== null && Number.isFinite(item.liqPrice) && item.liqPrice > 0
+        ? priceToY(item.liqPrice)
+        : NaN;
+
+    const aboveParts: string[] = [];
+    const belowParts: string[] = [];
+
+    if (Number.isFinite(entryY)) {
+      if (entryY < topPad - 6) {
+        aboveParts.push(`均价 ${item.entryPriceText}`);
+      } else if (entryY > plotBot + 6) {
+        belowParts.push(`均价 ${item.entryPriceText}`);
+      }
+    }
+
+    if (Number.isFinite(liqY) && item.liqPriceText) {
+      if (liqY < topPad - 6) {
+        aboveParts.push(`强平 ${item.liqPriceText}`);
+      } else if (liqY > plotBot + 6) {
+        belowParts.push(`强平 ${item.liqPriceText}`);
+      }
+    }
+
+    if (aboveParts.length > 0) {
+      aboveSegments.push(`${item.nickname} ${aboveParts.join(' / ')}`);
+    }
+    if (belowParts.length > 0) {
+      belowSegments.push(`${item.nickname} ${belowParts.join(' / ')}`);
+    }
+  }
+
+  const formatBadge = (
+    direction: 'above' | 'below',
+    arrow: '↑' | '↓',
+    segments: string[],
+  ): OutOfViewportTraderBadge | null => {
+    if (segments.length === 0) return null;
+    const maxShown = 2;
+    const visible = segments.slice(0, maxShown).join(' · ');
+    const overflow = segments.length > maxShown ? ` 等${segments.length}笔` : '';
+    return {
+      direction,
+      arrow,
+      text: `${arrow} ${visible}${overflow}（当前视口外）`,
+    };
+  };
+
+  const out: OutOfViewportTraderBadge[] = [];
+  const aboveBadge = formatBadge('above', '↑', aboveSegments);
+  if (aboveBadge) out.push(aboveBadge);
+  const belowBadge = formatBadge('below', '↓', belowSegments);
+  if (belowBadge) out.push(belowBadge);
+  return out;
+}

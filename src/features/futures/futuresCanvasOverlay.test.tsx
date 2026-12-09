@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { FuturesWorkspaceView } from './FuturesWorkspaceView';
 import { defaultBridge } from '../../bridge/client';
@@ -723,6 +723,191 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
           recorder.allStrokeStyles.includes('#09794D') ||
             recorder.allStrokeStyles.includes('#CF304A'),
         ).toBe(true);
+      });
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  });
+
+  it('shows directional out-of-viewport badge and one-click fit toggle when trader entry/liq exceed K-line range (#201)', async () => {
+    const recorder = createRecordingCanvas2dContext();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (recorder.ctx as unknown as CanvasRenderingContext2D) : null,
+      );
+
+    try {
+      const bridge = defaultBridge;
+      const [settings, initialTicks, derivatives, baseSnap] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('ETHUSDT', '15m'),
+        bridge.getTraderSnapshot('5108371059752839168', '30D'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+      // ETHUSDT demo K-line sits around ~3,600; place short entry ~25% higher (~4,600) so both entry & liq sit above viewport
+      const highEntrySnap = {
+        ...baseSnap,
+        portfolio_id: 'out-of-viewport-above-201',
+        nickname: '鎏渊',
+        margin_balance_usdt: 3600,
+        leverage_summary: {
+          ...baseSnap.leverage_summary,
+          effective_leverage: 44,
+        },
+        positions: [
+          {
+            symbol: 'ETHUSDT',
+            side: 'Short' as const,
+            qty: 12,
+            entry_price: 4600,
+            mark_price: 3628.5,
+            unrealized_pnl: 11658,
+            roe_pct: 120,
+            leverage: 44,
+            leverage_inferred: true,
+            is_hidden_penetrated: false,
+          },
+        ],
+      };
+
+      render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="ETHUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{ 'out-of-viewport-above-201': highEntrySnap }}
+          benchmarkTraderId="out-of-viewport-above-201"
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      // Before fit: directional out-of-viewport indicator must appear at top edge with one-click fit button
+      await waitFor(() => {
+        expect(
+          screen.getByText(/↑\s*鎏渊\s+均价\s*4,600\.00\s*\/\s*强平\s*4,686\.\d+（当前视口外）/),
+        ).toBeInTheDocument();
+      });
+      const fitButton = screen.getByRole('button', { name: '缩放适配带单价' });
+      const fitCheckbox = screen.getByLabelText('缩放适配带单价') as HTMLInputElement;
+      expect(fitCheckbox.checked).toBe(false);
+      expect(
+        recorder.textCalls.some((c) => c.text.includes('[鎏渊]') && c.text.includes('均价')),
+      ).toBe(false);
+
+      // Click one-click fit button -> lines render on canvas and out-of-viewport badge clears
+      fireEvent.click(fitButton);
+
+      await waitFor(() => {
+        expect(fitCheckbox.checked).toBe(true);
+        expect(
+          recorder.textCalls.some(
+            (c) => c.text.includes('[鎏渊]') && c.text.includes('均价 4,600.00'),
+          ),
+        ).toBe(true);
+      });
+      expect(
+        recorder.textCalls.some(
+          (c) => c.text.includes('[鎏渊]') && c.text.includes('强平估算'),
+        ),
+      ).toBe(true);
+      expect(screen.queryByText(/（当前视口外）/)).not.toBeInTheDocument();
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  });
+
+  it('shows bottom directional indicator (↓) when trader entry/liq sit below viewport and hides it when trader overlay is turned off (#201)', async () => {
+    const recorder = createRecordingCanvas2dContext();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (recorder.ctx as unknown as CanvasRenderingContext2D) : null,
+      );
+
+    try {
+      const bridge = defaultBridge;
+      const [settings, initialTicks, derivatives, baseSnap] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('ETHUSDT', '15m'),
+        bridge.getTraderSnapshot('5108371059752839168', '30D'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+      const lowEntrySnap = {
+        ...baseSnap,
+        portfolio_id: 'out-of-viewport-below-201',
+        nickname: '鎏渊',
+        margin_balance_usdt: 3600,
+        leverage_summary: {
+          ...baseSnap.leverage_summary,
+          effective_leverage: 10,
+        },
+        positions: [
+          {
+            symbol: 'ETHUSDT',
+            side: 'Long' as const,
+            qty: 10,
+            entry_price: 2500,
+            mark_price: 3628.5,
+            unrealized_pnl: 11285,
+            roe_pct: 313,
+            leverage: 10,
+            leverage_inferred: true,
+            is_hidden_penetrated: false,
+          },
+        ],
+      };
+
+      render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="ETHUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{ 'out-of-viewport-below-201': lowEntrySnap }}
+          benchmarkTraderId="out-of-viewport-below-201"
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(/↓\s*鎏渊\s+均价\s*2,500\.00\s*\/\s*强平\s*2,260\.00（当前视口外）/),
+        ).toBeInTheDocument();
+      });
+
+      const showCheckbox = screen.getByLabelText('带单员均价与强平线') as HTMLInputElement;
+      expect(showCheckbox.checked).toBe(true);
+      fireEvent.click(showCheckbox);
+
+      await waitFor(() => {
+        expect(screen.queryByText(/（当前视口外）/)).not.toBeInTheDocument();
+        expect(screen.queryByLabelText('缩放适配带单价')).not.toBeInTheDocument();
       });
     } finally {
       getContextSpy.mockRestore();

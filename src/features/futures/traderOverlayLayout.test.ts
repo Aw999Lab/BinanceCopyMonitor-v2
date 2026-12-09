@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   type ChartObstacleBox,
   layoutTraderOverlayPills,
+  summarizeOutOfViewportTraderOverlays,
   type TraderOverlayPillInput,
 } from './traderOverlayLayout';
 
@@ -223,5 +224,145 @@ describe('traderOverlayLayout', () => {
     });
     expect(narrowRes.pills).toHaveLength(1);
     expect(narrowRes.pills[0].x + narrowRes.pills[0].w).toBeLessThanOrEqual(50 - 6);
+  });
+
+  it('summarizes out-of-viewport entry/liq prices above and below the K-line plot with benchmark priority (#201)', () => {
+    const topPad = 42;
+    const plotBot = 342;
+    // Viewport price range [1400, 1500] mapped linearly onto [plotBot, topPad]
+    const priceToY = (p: number) => topPad + ((1500 - p) / 100) * (plotBot - topPad);
+
+    // 1. Both entry & liq above viewport
+    const aboveBadges = summarizeOutOfViewportTraderOverlays({
+      items: [
+        {
+          id: 'other',
+          nickname: '普通交易员',
+          isBenchmark: false,
+          entryPrice: 1850,
+          liqPrice: null,
+          entryPriceText: '1,850.00',
+          liqPriceText: null,
+        },
+        {
+          id: 'bench',
+          nickname: '鎏渊',
+          isBenchmark: true,
+          entryPrice: 1787.57,
+          liqPrice: 1821.05,
+          entryPriceText: '1,787.57',
+          liqPriceText: '1,821.05',
+        },
+      ],
+      priceToY,
+      topPad,
+      plotBot,
+    });
+    expect(aboveBadges).toHaveLength(1);
+    expect(aboveBadges[0].direction).toBe('above');
+    expect(aboveBadges[0].arrow).toBe('↑');
+    // Benchmark trader appears first
+    expect(aboveBadges[0].text).toBe(
+      '↑ 鎏渊 均价 1,787.57 / 强平 1,821.05 · 普通交易员 均价 1,850.00（当前视口外）',
+    );
+
+    // 2. Entry inside viewport while liq sits below viewport
+    const splitBadges = summarizeOutOfViewportTraderOverlays({
+      items: [
+        {
+          id: 'split',
+          nickname: '鎏渊',
+          isBenchmark: true,
+          entryPrice: 1450,
+          liqPrice: 980,
+          entryPriceText: '1,450.00',
+          liqPriceText: '980.00',
+        },
+      ],
+      priceToY,
+      topPad,
+      plotBot,
+    });
+    expect(splitBadges).toHaveLength(1);
+    expect(splitBadges[0].direction).toBe('below');
+    expect(splitBadges[0].text).toBe('↓ 鎏渊 强平 980.00（当前视口外）');
+
+    // 3. In-viewport and non-finite prices produce no badges
+    const noneBadges = summarizeOutOfViewportTraderOverlays({
+      items: [
+        {
+          id: 'in-range',
+          nickname: '鎏渊',
+          isBenchmark: true,
+          entryPrice: 1450,
+          liqPrice: 1420,
+          entryPriceText: '1,450.00',
+          liqPriceText: '1,420.00',
+        },
+        {
+          id: 'nan',
+          nickname: '异常',
+          isBenchmark: false,
+          entryPrice: Number.NaN,
+          liqPrice: 0,
+          entryPriceText: '--',
+          liqPriceText: null,
+        },
+      ],
+      priceToY,
+      topPad,
+      plotBot,
+    });
+    expect(noneBadges).toHaveLength(0);
+
+    // 4. Simultaneous above + below badges and overflow compaction (> 2 segments -> 等N笔)
+    const multiBadges = summarizeOutOfViewportTraderOverlays({
+      items: [
+        {
+          id: 'above-1',
+          nickname: '甲',
+          isBenchmark: false,
+          entryPrice: 1700,
+          liqPrice: null,
+          entryPriceText: '1,700.00',
+          liqPriceText: null,
+        },
+        {
+          id: 'above-2',
+          nickname: '乙',
+          isBenchmark: true,
+          entryPrice: 1650,
+          liqPrice: null,
+          entryPriceText: '1,650.00',
+          liqPriceText: null,
+        },
+        {
+          id: 'above-3',
+          nickname: '丙',
+          isBenchmark: false,
+          entryPrice: 1620,
+          liqPrice: null,
+          entryPriceText: '1,620.00',
+          liqPriceText: null,
+        },
+        {
+          id: 'below-1',
+          nickname: '丁',
+          isBenchmark: false,
+          entryPrice: 1200,
+          liqPrice: 1100,
+          entryPriceText: '1,200.00',
+          liqPriceText: '1,100.00',
+        },
+      ],
+      priceToY,
+      topPad,
+      plotBot,
+    });
+    expect(multiBadges).toHaveLength(2);
+    expect(multiBadges[0].direction).toBe('above');
+    expect(multiBadges[0].text).toBe('↑ 乙 均价 1,650.00 · 甲 均价 1,700.00 等3笔（当前视口外）');
+    expect(multiBadges[1].direction).toBe('below');
+    expect(multiBadges[1].text).toBe('↓ 丁 均价 1,200.00 / 强平 1,100.00（当前视口外）');
   });
 });
