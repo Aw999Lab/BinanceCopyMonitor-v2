@@ -177,4 +177,21 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     expect(screen.getByText('2R 减半保本')).toBeInTheDocument();
     expect(screen.getByText(/\+28\.90U \(32\.1%\)/)).toBeInTheDocument();
   });
+
+  it('renders explicit field label and USDT unit suffix beside the paper reset capital input (#252)', async () => {
+    const baseState = await defaultBridge.getStrategyState();
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(baseState),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+    };
+
+    render(<AutoStrategyView bridge={bridge} />);
+
+    const capInput = (await screen.findByLabelText('重置模拟盘本金')) as HTMLInputElement;
+    const labelWrap = capInput.closest('label');
+    expect(labelWrap).not.toBeNull();
+    expect(labelWrap).toHaveTextContent('模拟盘重置本金');
+    expect(capInput.closest('.bn-field')).toHaveTextContent('USDT');
+  });
 });
