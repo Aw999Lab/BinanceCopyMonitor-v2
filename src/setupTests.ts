@@ -8,5 +8,14 @@ if (typeof HTMLCanvasElement !== 'undefined') {
 }
 
 if (typeof window !== 'undefined') {
-  window.scrollTo = (() => {}) as typeof window.scrollTo;
+  Object.defineProperty(window, 'scrollTo', {
+    value: (xOrOpts?: number | ScrollToOptions, y?: number) => {
+      const nextY = xOrOpts !== null && typeof xOrOpts === 'object' ? (xOrOpts.top ?? 0) : (y ?? 0);
+      if (document.documentElement) {
+        document.documentElement.scrollTop = nextY;
+      }
+    },
+    configurable: true,
+    writable: true,
+  });
 }

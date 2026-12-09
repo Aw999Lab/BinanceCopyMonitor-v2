@@ -40,8 +40,8 @@ import type { DrawerTabKind } from './features/settings/NotificationAndNetDrawer
 import type { SquareViewContext } from './features/square/SquareView';
 import type { StrategyViewCache } from './features/strategy/AutoStrategyView';
 import { createTickerStore, type TickerStore, useTicker } from './stores/tickerStore';
-import { parseFuturesSymbolInput } from './utils/symbolInput';
 import { resetWindowScrollTop } from './utils/scroll';
+import { parseFuturesSymbolInput } from './utils/symbolInput';
 
 const AlertOverlayApp = lazy(() =>
   import('./windows/alert-overlay/AlertOverlayApp').then((m) => ({
@@ -388,14 +388,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   activeSymbolRef.current = activeSymbol;
 
   useEffect(() => {
-    if (typeof document === 'undefined') return;
-    document.body.setAttribute('data-section', section);
-  }, [section]);
-
-  useEffect(() => {
-    if (prevSectionRef.current === section) return;
-    prevSectionRef.current = section;
-    resetWindowScrollTop();
+    if (typeof document !== 'undefined') {
+      document.body.setAttribute('data-section', section);
+    }
+    if (prevSectionRef.current !== section) {
+      prevSectionRef.current = section;
+      resetWindowScrollTop();
+    }
   }, [section]);
 
   useEffect(() => {
