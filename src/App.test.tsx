@@ -5204,6 +5204,155 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       expect(window.scrollY).toBe(0);
     } finally {
       Object.defineProperty(window, 'scrollTo', { value: origScrollTo, configurable: true, writable: true });
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true });
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+    }
+  }, 15000);
+
+  it('scrolls detail view to top when opening post from scrolled feed via 查看评论 button and preserves feed scroll across tab switches (#211)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge({
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [
+          {
+            id: '396800211001',
+            card_type: 'BUZZ_SHORT',
+            is_long_article: false,
+            title: null,
+            body: '早盘结构分析，回踩确认支撑位。',
+            author_id: 'creator-1',
+            username: 'creator1',
+            author_name: 'Trader One',
+            author_avatar: null,
+            author_verified: false,
+            author_verification_type: 0,
+            published_at_sec: 1796540100,
+            images: [],
+            coin_tags: [],
+            hashtags: [],
+            futures_share: null,
+            quote_post: null,
+            like_count: 5,
+            comment_count: 1,
+            quote_count: 0,
+            share_count: 0,
+            view_count: 300,
+            web_link: 'https://www.binance.com/zh-CN/square/post/396800211001',
+          },
+          {
+            id: '396800211002',
+            card_type: 'BUZZ_SHORT',
+            is_long_article: false,
+            title: null,
+            body: '| 1H 结构继续跟踪 BTC 突破后的回踩承接表现。',
+            author_id: 'genny-id',
+            username: 'Gennycruz',
+            author_name: 'Genny Cruz',
+            author_avatar: null,
+            author_verified: true,
+            author_verification_type: 1,
+            published_at_sec: 1796540000,
+            images: ['https://img.example/genny-chart.png'],
+            coin_tags: [],
+            hashtags: [],
+            futures_share: null,
+            quote_post: null,
+            like_count: 24,
+            comment_count: 4,
+            quote_count: 2,
+            share_count: 1,
+            view_count: 1850,
+            web_link: 'https://www.binance.com/zh-CN/square/post/396800211002',
+          },
+        ],
+        has_more: false,
+        fetched_at_ms: 1796540200000,
+      }),
+      getSquareComments: vi.fn().mockResolvedValue({
+        post_id: '396800211002',
+        comments: [
+          {
+            comment_id: 'c-211-1',
+            post_id: '396800211002',
+            square_uid: 'U211',
+            nickname: '评论区观察员',
+            username: 'watcher211',
+            avatar_url: null,
+            verified_type: 0,
+            comment: '同意这个 1H 结构判断',
+            like_count: 2,
+            reply_count: 0,
+            is_author: false,
+            is_pinned: false,
+            is_ai_reply: false,
+            comment_time_label: '5分钟前',
+            comment_timestamp_ms: 1796539700000,
+            parent_comment_id: null,
+            parent_display_name: null,
+          },
+        ],
+        has_more: false,
+        page_index: 1,
+      }),
+    });
+
+    const scrollToMock = vi.fn((xOrOpts?: number | ScrollToOptions, y?: number) => {
+      const nextY = xOrOpts !== null && typeof xOrOpts === 'object' ? (xOrOpts.top ?? 0) : (y ?? 0);
+      document.documentElement.scrollTop = nextY;
+      Object.defineProperty(window, 'scrollY', { value: nextY, configurable: true, writable: true });
+    });
+    const origScrollTo = window.scrollTo;
+    Object.defineProperty(window, 'scrollTo', { value: scrollToMock, configurable: true, writable: true });
+
+    try {
+      render(<App bridge={bridge} />);
+      await user.click(await screen.findByRole('button', { name: '广场' }));
+      expect((await screen.findAllByText('Genny Cruz')).length).toBeGreaterThan(0);
+
+      // 1) Scroll down via documentElement.scrollTop (even if window.scrollY lags at 0), click 查看评论 (4)
+      document.documentElement.scrollTop = 760;
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true });
+      scrollToMock.mockClear();
+
+      await user.click(screen.getByRole('button', { name: '查看评论 (4)' }));
+      expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+      const midCol = document.querySelector('.sq-mid') as HTMLElement;
+      expect(within(midCol).getByText('Genny Cruz')).toBeInTheDocument();
+      expect(within(midCol).getByText(/\| 1H 结构继续跟踪 BTC 突破后的回踩承接表现。/)).toBeInTheDocument();
+      expect(scrollToMock).toHaveBeenCalledWith(0, 0);
+      expect(document.documentElement.scrollTop).toBe(0);
+      expect(window.scrollY).toBe(0);
+
+      // Returning via ← 返回广场 restores the 760px feed offset
+      scrollToMock.mockClear();
+      await user.click(screen.getByRole('button', { name: '← 返回广场' }));
+      expect(scrollToMock).toHaveBeenCalledWith(0, 760);
+      expect(document.documentElement.scrollTop).toBe(760);
+      expect(window.scrollY).toBe(760);
+
+      // 2) Scroll feed to 820px, open detail via 查看评论 (4), switch to 合约 and back to 广场, then ← 返回广场 still restores 820px
+      document.documentElement.scrollTop = 820;
+      Object.defineProperty(window, 'scrollY', { value: 820, configurable: true, writable: true });
+      scrollToMock.mockClear();
+
+      await user.click(screen.getByRole('button', { name: '查看评论 (4)' }));
+      expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+      expect(scrollToMock).toHaveBeenCalledWith(0, 0);
+
+      await user.click(screen.getByRole('button', { name: '合约' }));
+      await user.click(screen.getByRole('button', { name: '广场' }));
+      expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+
+      scrollToMock.mockClear();
+      await user.click(screen.getByRole('button', { name: '← 返回广场' }));
+      expect(scrollToMock).toHaveBeenCalledWith(0, 820);
+      expect(window.scrollY).toBe(820);
+    } finally {
+      Object.defineProperty(window, 'scrollTo', { value: origScrollTo, configurable: true, writable: true });
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true });
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
     }
   }, 15000);
 

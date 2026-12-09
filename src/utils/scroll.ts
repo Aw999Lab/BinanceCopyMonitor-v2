@@ -1,4 +1,23 @@
 /**
+ * Reads the current viewport vertical scroll offset across
+ * `window.scrollY`, `document.scrollingElement.scrollTop`, and `documentElement.scrollTop`.
+ */
+export function getWindowScrollTop(): number {
+  if (typeof window !== 'undefined' && Number.isFinite(window.scrollY) && window.scrollY > 0) {
+    return window.scrollY;
+  }
+  if (typeof document !== 'undefined') {
+    const scrollingTop = document.scrollingElement?.scrollTop;
+    if (typeof scrollingTop === 'number' && Number.isFinite(scrollingTop) && scrollingTop > 0) {
+      return scrollingTop;
+    }
+    const docTop = document.documentElement?.scrollTop ?? 0;
+    if (Number.isFinite(docTop) && docTop > 0) return docTop;
+  }
+  return 0;
+}
+
+/**
  * Sets the viewport vertical scroll offset to `(0, y)` across
  * `documentElement`, `body`, and `window.scrollTo`.
  */

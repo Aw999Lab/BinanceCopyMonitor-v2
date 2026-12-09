@@ -374,6 +374,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     comments: [],
     commentPage: 1,
     hasMoreComments: false,
+    feedScrollY: 0,
   });
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'

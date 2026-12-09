@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   BcmBridge,
@@ -10,7 +10,7 @@ import type {
 } from '../../bridge/types';
 import { Avatar } from '../../design-system/Avatar';
 import { SquareActionSvg, SquareVerifiedBadgeSvg } from '../../design-system/icons';
-import { resetWindowScrollTop, setWindowScrollTop } from '../../utils/scroll';
+import { getWindowScrollTop, resetWindowScrollTop, setWindowScrollTop } from '../../utils/scroll';
 import {
   formatSquareText,
   parseSquareTextSegments,
@@ -38,6 +38,7 @@ export interface SquareViewContext {
   comments: SquareComment[];
   commentPage: number;
   hasMoreComments: boolean;
+  feedScrollY?: number;
 }
 
 const COIN_FILTER_CHIPS = ['全部', 'BTC', 'ETH', 'SOL', 'BNB', 'DOGE', 'XRP'] as const;
@@ -189,8 +190,9 @@ export const SquareView = memo(function SquareView({
 
   const feedSeqRef = useRef<number>(0);
   const commentSeqRef = useRef<number>(0);
-  const feedScrollYRef = useRef<number>(0);
+  const feedScrollYRef = useRef<number>(initialContext?.feedScrollY ?? 0);
   const pendingRestoreScrollYRef = useRef<number | null>(null);
+  const pendingDetailScrollResetRef = useRef<boolean>(false);
   const commentsSectionRef = useRef<HTMLElement | null>(null);
   const onCachePostsRef = useRef(onCachePosts);
   onCachePostsRef.current = onCachePosts;
@@ -208,6 +210,7 @@ export const SquareView = memo(function SquareView({
     comments,
     commentPage,
     hasMoreComments,
+    feedScrollY: feedScrollYRef.current,
   });
   contextSnapshotRef.current = {
     leftTab,
@@ -221,6 +224,7 @@ export const SquareView = memo(function SquareView({
     comments,
     commentPage,
     hasMoreComments,
+    feedScrollY: feedScrollYRef.current,
   };
   const prevFeedKeyRef = useRef<string>(
     `${leftTab}:${leftTab === 'discover' ? selectedCoin : ''}`,
@@ -374,24 +378,30 @@ export const SquareView = memo(function SquareView({
       commentsSectionRef.current?.scrollIntoView?.({ block: 'start' });
       return;
     }
-    feedScrollYRef.current = typeof window !== 'undefined' ? window.scrollY : 0;
+    if (detailPost === null) {
+      feedScrollYRef.current = getWindowScrollTop();
+    }
     pendingRestoreScrollYRef.current = null;
+    pendingDetailScrollResetRef.current = true;
     setDetailPost(post);
     setComments([]);
     setCommentPage(1);
     setHasMoreComments(false);
-    resetWindowScrollTop();
     void loadComments(post.id, 1, false);
   };
 
   const closePostDetail = () => {
+    pendingDetailScrollResetRef.current = false;
     pendingRestoreScrollYRef.current = feedScrollYRef.current;
+    feedScrollYRef.current = 0;
     setDetailPost(null);
   };
 
   const navigateFeedList = (nextTab: SquareLeftTab, nextCoin?: string) => {
     const wasInDetail = detailPost !== null;
+    pendingDetailScrollResetRef.current = false;
     pendingRestoreScrollYRef.current = null;
+    feedScrollYRef.current = 0;
     setDetailPost(null);
     setMobileFiltersOpen(false);
     if (nextCoin !== undefined) {
@@ -403,8 +413,13 @@ export const SquareView = memo(function SquareView({
     }
   };
 
-  useEffect(() => {
-    if (detailPost !== null) return;
+  useLayoutEffect(() => {
+    if (detailPost !== null) {
+      if (!pendingDetailScrollResetRef.current) return;
+      pendingDetailScrollResetRef.current = false;
+      resetWindowScrollTop();
+      return;
+    }
     const savedY = pendingRestoreScrollYRef.current;
     if (savedY === null) return;
     pendingRestoreScrollYRef.current = null;
@@ -723,10 +738,6 @@ export const SquareView = memo(function SquareView({
           aria-label={`查看评论 (${post.comment_count})`}
           onClick={(ev) => {
             ev.stopPropagation();
-            if (detailPost?.id === post.id) {
-              commentsSectionRef.current?.scrollIntoView?.({ block: 'start' });
-              return;
-            }
             openPostDetail(post);
           }}
           style={{ gap: 5, padding: '2px 6px' }}
