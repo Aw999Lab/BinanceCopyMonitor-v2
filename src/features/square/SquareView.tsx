@@ -195,7 +195,7 @@ export const SquareView = memo(function SquareView({
   const pendingRestoreScrollYRef = useRef<number | null>(
     initialContext?.detailPost == null && initialFeedScrollY > 0 ? initialFeedScrollY : null,
   );
-  const pendingDetailScrollResetRef = useRef<boolean>(false);
+  const pendingDetailScrollResetRef = useRef<boolean>(initialContext?.detailPost != null);
   const detailPostRef = useRef<SquarePost | null>(detailPost);
   detailPostRef.current = detailPost;
   const commentsSectionRef = useRef<HTMLElement | null>(null);
@@ -447,6 +447,10 @@ export const SquareView = memo(function SquareView({
     if (savedY === null) return;
     pendingRestoreScrollYRef.current = null;
     feedScrollYRef.current = savedY;
+    contextSnapshotRef.current = {
+      ...contextSnapshotRef.current,
+      feedScrollY: savedY,
+    };
     setWindowScrollTop(savedY);
   }, [detailPost]);
 
@@ -1045,7 +1049,11 @@ export const SquareView = memo(function SquareView({
               </article>
 
               {/* Public Comments & Replies Section (Strictly Read-Only: ZERO Comment Input Box) */}
-              <section ref={commentsSectionRef} aria-label="公开评论与回复区">
+              <section
+                ref={commentsSectionRef}
+                aria-label="公开评论与回复区"
+                style={{ scrollMarginTop: 120 }}
+              >
                 <div
                   style={{
                     padding: '12px 20px',

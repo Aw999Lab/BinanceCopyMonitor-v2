@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import type { BcmBridge, DerivativesOverview } from './bridge/types';
+import { SquareView } from './features/square/SquareView';
 
 function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
   let tickerListener: ((ticks: Awaited<ReturnType<BcmBridge['getInitialTicks']>>) => void) | null = null;
@@ -5493,6 +5494,103 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       expect(scrollToMock).toHaveBeenCalledWith(0, 600);
       expect(window.scrollY).toBe(600);
       expect(document.documentElement.scrollTop).toBe(600);
+    } finally {
+      Object.defineProperty(window, 'scrollTo', { value: origScrollTo, configurable: true, writable: true });
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true });
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+    }
+  }, 15000);
+
+  it('resets scroll to top immediately on SquareView mount with restored detailPost, offsets comments scrollMarginTop below sticky header, and restores feedScrollY on back (#211)', async () => {
+    const user = userEvent.setup();
+    const detailPost = {
+      id: '396800211201',
+      card_type: 'BUZZ_SHORT',
+      is_long_article: false,
+      title: null,
+      body: '| 1H 详情置顶回归验证正文。',
+      author_id: 'creator-211-detail',
+      username: 'detail211',
+      author_name: 'Detail Tester',
+      author_avatar: null,
+      author_verified: true,
+      author_verification_type: 1,
+      published_at_sec: 1796540100,
+      images: [],
+      coin_tags: [],
+      hashtags: [],
+      futures_share: null,
+      quote_post: null,
+      like_count: 10,
+      comment_count: 4,
+      quote_count: 1,
+      share_count: 0,
+      view_count: 500,
+      web_link: 'https://www.binance.com/zh-CN/square/post/396800211201',
+    };
+    const bridge = createMockBridge({
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [detailPost],
+        has_more: false,
+        fetched_at_ms: 1796540200000,
+      }),
+    });
+
+    const scrollToMock = vi.fn((xOrOpts?: number | ScrollToOptions, y?: number) => {
+      const nextY = xOrOpts !== null && typeof xOrOpts === 'object' ? (xOrOpts.top ?? 0) : (y ?? 0);
+      document.documentElement.scrollTop = nextY;
+      Object.defineProperty(window, 'scrollY', { value: nextY, configurable: true, writable: true });
+    });
+    const origScrollTo = window.scrollTo;
+    Object.defineProperty(window, 'scrollTo', { value: scrollToMock, configurable: true, writable: true });
+
+    try {
+      document.documentElement.scrollTop = 480;
+      Object.defineProperty(window, 'scrollY', { value: 480, configurable: true, writable: true });
+
+      render(
+        <SquareView
+          bridge={bridge}
+          watchedCreators={[]}
+          bookmarks={[]}
+          cachedPosts={[]}
+          liveNewPosts={[]}
+          initialContext={{
+            leftTab: 'discover',
+            selectedCoin: '全部',
+            feedPosts: [detailPost],
+            pageIndex: 1,
+            hasMoreFeed: false,
+            detailPost,
+            comments: [],
+            commentPage: 1,
+            hasMoreComments: false,
+            feedScrollY: 820,
+          }}
+          onRefreshWatchedCreators={vi.fn()}
+          onRefreshBookmarks={vi.fn()}
+          onJumpToFuturesChart={vi.fn()}
+        />,
+      );
+
+      expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+      expect(scrollToMock).toHaveBeenCalledWith(0, 0);
+      expect(document.documentElement.scrollTop).toBe(0);
+      expect(window.scrollY).toBe(0);
+
+      const commentsSection = screen.getByLabelText('公开评论与回复区');
+      expect(commentsSection.style.scrollMarginTop).toBe('120px');
+
+      const scrollIntoViewMock = vi.fn();
+      commentsSection.scrollIntoView = scrollIntoViewMock;
+      await user.click(screen.getByRole('button', { name: '查看评论 (4)' }));
+      expect(scrollIntoViewMock).toHaveBeenCalledWith({ block: 'start' });
+
+      scrollToMock.mockClear();
+      await user.click(screen.getByRole('button', { name: '← 返回广场' }));
+      expect(scrollToMock).toHaveBeenCalledWith(0, 820);
+      expect(window.scrollY).toBe(820);
     } finally {
       Object.defineProperty(window, 'scrollTo', { value: origScrollTo, configurable: true, writable: true });
       Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true });
