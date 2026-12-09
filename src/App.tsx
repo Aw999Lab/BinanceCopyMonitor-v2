@@ -490,7 +490,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       })
       .catch(() => {});
 
-    void Promise.all([
+    void Promise.allSettled([
       bridge.getInitialTicks(),
       bridge.listAlerts(10),
       bridge.getEndpointHealth(),
@@ -502,16 +502,30 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       bridge.listWatchedSquareCreators(),
       bridge.listSquareBookmarks(),
       bridge.listCachedSquarePosts(60),
-      bridge.getCachedCopyLobby().catch(() => null),
-    ])
-      .then(([initial, rows, eps, watched, snaps, elfs, pRules, aCfg, sqCreators, sqBookmarks, sqCached, cachedLobby]) => {
-        if (!mounted) return;
-        const nextSnaps: Record<string, TraderFullSnapshot> = {};
-        for (const sn of snaps) {
-          nextSnaps[sn.portfolio_id] = sn;
-        }
-        tickerStore.setInitial(initial);
-        setAlertHistory(rows);
+      bridge.getCachedCopyLobby(),
+    ]).then(([
+      initialRes,
+      rowsRes,
+      epsRes,
+      watchedRes,
+      snapsRes,
+      elfsRes,
+      pRulesRes,
+      aCfgRes,
+      sqCreatorsRes,
+      sqBookmarksRes,
+      sqCachedRes,
+      cachedLobbyRes,
+    ]) => {
+      if (!mounted) return;
+      if (initialRes.status === 'fulfilled') {
+        tickerStore.setInitial(initialRes.value);
+      }
+      if (rowsRes.status === 'fulfilled') {
+        setAlertHistory(rowsRes.value);
+      }
+      if (epsRes.status === 'fulfilled') {
+        const eps = epsRes.value;
         if (!endpointsUpdatedByUserRef.current && !proxySwitchingRef.current) {
           setEndpoints(eps);
           if (eps.length === 0 || eps.some((e) => e.latency_ms === null)) {
@@ -528,20 +542,43 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             }, 3500);
           }
         }
+      }
+      if (watchedRes.status === 'fulfilled') {
+        const watched = watchedRes.value;
         setWatchedTraders(watched);
-        setTraderSnapshots((prev) => ({ ...nextSnaps, ...prev }));
-        setElfAnomalies((prev) => mergeElfAnomalies(elfs, prev, 120));
-        setPriceRules(pRules);
-        setAnomalyConfig(aCfg);
-        setWatchedSquareCreators(sqCreators);
-        setSquareBookmarks(sqBookmarks);
-        setCachedSquarePosts((prev) => mergeSquarePosts(prev, sqCached, 60));
-        if (cachedLobby) setCachedCopyLobby(cachedLobby);
         if (watched.length > 0) {
           setBenchmarkTraderId((prev) => prev ?? watched[0].portfolio_id);
         }
-      })
-      .catch(() => {});
+      }
+      if (snapsRes.status === 'fulfilled') {
+        const nextSnaps: Record<string, TraderFullSnapshot> = {};
+        for (const sn of snapsRes.value) {
+          nextSnaps[sn.portfolio_id] = sn;
+        }
+        setTraderSnapshots((prev) => ({ ...nextSnaps, ...prev }));
+      }
+      if (elfsRes.status === 'fulfilled') {
+        setElfAnomalies((prev) => mergeElfAnomalies(elfsRes.value, prev, 120));
+      }
+      if (pRulesRes.status === 'fulfilled') {
+        setPriceRules(pRulesRes.value);
+      }
+      if (aCfgRes.status === 'fulfilled') {
+        setAnomalyConfig(aCfgRes.value);
+      }
+      if (sqCreatorsRes.status === 'fulfilled') {
+        setWatchedSquareCreators(sqCreatorsRes.value);
+      }
+      if (sqBookmarksRes.status === 'fulfilled') {
+        setSquareBookmarks(sqBookmarksRes.value);
+      }
+      if (sqCachedRes.status === 'fulfilled') {
+        setCachedSquarePosts((prev) => mergeSquarePosts(prev, sqCachedRes.value, 60));
+      }
+      if (cachedLobbyRes.status === 'fulfilled' && cachedLobbyRes.value) {
+        setCachedCopyLobby(cachedLobbyRes.value);
+      }
+    });
 
     // Fetch live BTC derivatives overview independently so slow network calls never block theme/settings hydration.
     void bridge
@@ -573,9 +610,12 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         if (settingsRef.current.tts_enabled) {
           speakAlertIfAvailable(ev);
         }
-        void bridge.listAlerts(10).then((rows) => {
-          if (mounted) setAlertHistory(rows);
-        });
+        void bridge
+          .listAlerts(10)
+          .then((rows) => {
+            if (mounted) setAlertHistory(rows);
+          })
+          .catch(() => {});
       })
       .then((fn) => {
         if (!mounted) fn();
@@ -594,9 +634,12 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
           }
           return { event: ev, explicitDemo: prev.explicitDemo };
         });
-        void bridge.listAlerts(10).then((rows) => {
-          if (mounted) setAlertHistory(rows);
-        });
+        void bridge
+          .listAlerts(10)
+          .then((rows) => {
+            if (mounted) setAlertHistory(rows);
+          })
+          .catch(() => {});
       })
       .then((fn) => {
         if (!mounted) fn();
@@ -618,9 +661,12 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         if (!mounted) return;
         setElfAnomalies((prev) => mergeElfAnomaly(prev, item, 120));
         if (item.kind === 'PriceTargetHit') {
-          void bridge.listPriceAlertRules().then((nextRules) => {
-            if (mounted) setPriceRules(nextRules);
-          });
+          void bridge
+            .listPriceAlertRules()
+            .then((nextRules) => {
+              if (mounted) setPriceRules(nextRules);
+            })
+            .catch(() => {});
         }
       })
       .then((fn) => {

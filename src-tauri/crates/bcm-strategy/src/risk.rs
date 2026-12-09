@@ -5,9 +5,10 @@ use bcm_core::{
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub enum StrategyPreset {
+    #[default]
     RegimeAdaptive,
     TrendBreakout,
     MeanReversion,
@@ -38,14 +39,16 @@ impl StrategyPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub enum ExecutionMode {
+    #[default]
     Paper,
     BinanceTestnet,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct StrategyRiskConfig {
     pub risk_per_trade_pct: f64,
@@ -68,6 +71,7 @@ impl Default for StrategyRiskConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct AiFilterConfig {
     pub enabled: bool,
@@ -89,6 +93,7 @@ impl Default for AiFilterConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct StrategyConfig {
     pub auto_enabled: bool,
@@ -482,5 +487,62 @@ mod tests {
             });
             assert_eq!(clean.ai_filter.endpoint_url, ok);
         }
+    }
+
+    #[test]
+    fn test_strategy_config_and_portfolio_legacy_partial_json_deserializes_with_defaults() {
+        use crate::backtest::SimulatedTrade;
+        use crate::paper::PaperPortfolio;
+
+        let legacy_cfg_json = r#"{
+            "auto_enabled": true,
+            "preset": "TrendBreakout",
+            "risk": { "max_leverage": 3, "initial_capital_usdt": 2500.0 }
+        }"#;
+        let cfg: StrategyConfig =
+            serde_json::from_str(legacy_cfg_json).expect("legacy StrategyConfig must deserialize");
+        assert!(cfg.auto_enabled);
+        assert_eq!(cfg.preset, StrategyPreset::TrendBreakout);
+        assert_eq!(cfg.risk.max_leverage, 3);
+        assert!((cfg.risk.daily_max_drawdown_pct - 3.0).abs() < 1e-9);
+        assert!(!cfg.ai_filter.enabled);
+
+        let legacy_portfolio_json = r#"{
+            "initial_capital_usdt": 2500.0,
+            "available_margin_usdt": 2000.0,
+            "equity_usdt": 2650.0,
+            "daily_anchor_equity_usdt": 2500.0,
+            "open_positions": [{
+                "symbol": "BTCUSDT",
+                "side": "Long",
+                "qty": 0.02,
+                "entry_price": 95000.0,
+                "mark_price": 96000.0,
+                "stop_price": 93000.0,
+                "liquidation_price": 75000.0,
+                "leverage": 5,
+                "margin_used_usdt": 380.0
+            }],
+            "closed_trades": [{
+                "id": "t-1",
+                "symbol": "ETHUSDT",
+                "side": "Short",
+                "entry_price": 3200.0,
+                "exit_price": 3100.0,
+                "qty": 0.5,
+                "pnl_usdt": 50.0
+            }]
+        }"#;
+        let portfolio: PaperPortfolio = serde_json::from_str(legacy_portfolio_json)
+            .expect("legacy PaperPortfolio must deserialize with defaults");
+        assert_eq!(portfolio.open_positions.len(), 1);
+        assert_eq!(portfolio.closed_trades.len(), 1);
+        assert!(portfolio.is_sane(), "hydrated legacy portfolio must pass is_sane()");
+
+        let partial_trade: SimulatedTrade =
+            serde_json::from_str(r#"{"id":"legacy-2","symbol":"SOLUSDT"}"#)
+                .expect("partial SimulatedTrade must deserialize");
+        assert_eq!(partial_trade.id, "legacy-2");
+        assert_eq!(partial_trade.symbol, "SOLUSDT");
     }
 }

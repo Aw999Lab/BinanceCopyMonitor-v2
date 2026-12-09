@@ -30,6 +30,7 @@ pub enum PriceCondition {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct PriceAlertRule {
     pub id: String,
@@ -44,6 +45,23 @@ pub struct PriceAlertRule {
     pub triggered_at_ms: Option<i64>,
     #[ts(type = "number")]
     pub created_at_ms: i64,
+}
+
+impl Default for PriceAlertRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            symbol: String::new(),
+            condition: PriceCondition::CrossAbove,
+            target_price: 0.0,
+            note: String::new(),
+            phone_call_enabled: false,
+            one_shot: true,
+            enabled: true,
+            triggered_at_ms: None,
+            created_at_ms: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
@@ -85,6 +103,7 @@ impl Default for AnomalyRuleConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct ElfAnomalyItem {
     pub id: String,
@@ -99,6 +118,24 @@ pub struct ElfAnomalyItem {
     pub phone_triggered: bool,
     #[ts(type = "number")]
     pub timestamp_ms: i64,
+}
+
+impl Default for ElfAnomalyItem {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: AnomalyKind::RapidPump,
+            symbol: String::new(),
+            is_bullish: true,
+            headline: String::new(),
+            detail: String::new(),
+            price: 0.0,
+            delta_pct: None,
+            notional_usdt: None,
+            phone_triggered: false,
+            timestamp_ms: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -2409,5 +2446,36 @@ mod tests {
             "KATUSDT cascade liquidation must preserve 6 decimals: {}",
             cascade.item.detail
         );
+    }
+
+    #[test]
+    fn test_anomaly_legacy_partial_json_deserializes_with_defaults() {
+        let legacy_rule_json = r#"{
+            "id": "legacy-rule-1",
+            "symbol": "BTCUSDT",
+            "condition": "CrossAbove",
+            "target_price": 100000.0
+        }"#;
+        let rule: PriceAlertRule =
+            serde_json::from_str(legacy_rule_json).expect("legacy PriceAlertRule must deserialize");
+        assert_eq!(rule.id, "legacy-rule-1");
+        assert_eq!(rule.symbol, "BTCUSDT");
+        assert!((rule.target_price - 100000.0).abs() < 1e-9);
+        assert!(rule.enabled);
+
+        let legacy_elf_json = r#"{
+            "id": "legacy-elf-1",
+            "kind": "RapidPump",
+            "symbol": "ETHUSDT",
+            "is_bullish": true,
+            "headline": "ETH surge",
+            "price": 3500.0,
+            "timestamp_ms": 123456
+        }"#;
+        let item: ElfAnomalyItem =
+            serde_json::from_str(legacy_elf_json).expect("legacy ElfAnomalyItem must deserialize");
+        assert_eq!(item.id, "legacy-elf-1");
+        assert_eq!(item.symbol, "ETHUSDT");
+        assert!((item.price - 3500.0).abs() < 1e-9);
     }
 }

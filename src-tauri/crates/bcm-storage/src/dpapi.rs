@@ -148,21 +148,25 @@ impl LocalKeyAeadCipher {
         use ring::rand::SecureRandom;
         use std::io::Write;
 
-        if key_path.exists() {
+        if std::fs::symlink_metadata(key_path).is_ok() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
             }
-            let mut raw = std::fs::read(key_path).map_err(|_| StorageError::SecretDecryptFailed)?;
-            let mut arr: [u8; 32] = raw
-                .as_slice()
-                .try_into()
-                .map_err(|_| StorageError::SecretDecryptFailed)?;
-            raw.fill(0);
-            let res = Self::from_key_bytes(&arr);
-            arr.fill(0);
-            return res;
+            if let Ok(mut raw) = std::fs::read(key_path) {
+                if raw.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&raw);
+                    raw.fill(0);
+                    let res = Self::from_key_bytes(&arr);
+                    arr.fill(0);
+                    return res;
+                }
+                raw.fill(0);
+            }
+            let _ = crate::quarantine_file_with_timestamp(key_path, crate::current_unix_ms());
+            eprintln!("[bcm-storage] quarantined corrupted .master.key and regenerating clean key");
         }
 
         if let Some(parent) = key_path.parent() {
@@ -177,6 +181,15 @@ impl LocalKeyAeadCipher {
         rng.fill(&mut key_bytes)
             .map_err(|_| StorageError::SecretEncryptFailed)?;
 
+        let tmp_seq = {
+            static KEY_TMP_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            KEY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        };
+        let tmp_path = crate::sqlite_sidecar_path(
+            key_path,
+            &format!(".tmp.{}.{tmp_seq}", crate::current_unix_ms()),
+        );
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -184,17 +197,50 @@ impl LocalKeyAeadCipher {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
+        let mut won_existing_key = false;
         let write_result = (|| -> Result<(), StorageError> {
             let mut file = opts
-                .open(key_path)
+                .open(&tmp_path)
                 .map_err(|_| StorageError::SecretEncryptFailed)?;
             file.write_all(&key_bytes)
                 .and_then(|_| file.sync_all())
-                .map_err(|_| StorageError::SecretEncryptFailed)
+                .map_err(|_| StorageError::SecretEncryptFailed)?;
+            drop(file);
+
+            match std::fs::hard_link(&tmp_path, key_path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    won_existing_key = true;
+                    Ok(())
+                }
+                Err(_) => std::fs::rename(&tmp_path, key_path)
+                    .map_err(|_| StorageError::SecretEncryptFailed),
+            }
         })();
         if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
             key_bytes.fill(0);
             return Err(err);
+        }
+
+        if won_existing_key {
+            key_bytes.fill(0);
+            if let Ok(mut raw) = std::fs::read(key_path) {
+                if raw.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&raw);
+                    raw.fill(0);
+                    let res = Self::from_key_bytes(&arr);
+                    arr.fill(0);
+                    return res;
+                }
+                raw.fill(0);
+            }
+            return Err(StorageError::SecretDecryptFailed);
         }
 
         let res = Self::from_key_bytes(&key_bytes);

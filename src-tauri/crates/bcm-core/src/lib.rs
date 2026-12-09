@@ -44,6 +44,7 @@ pub enum AlertCategory {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct AlertEvent {
     pub id: String,
@@ -55,6 +56,21 @@ pub struct AlertEvent {
     pub symbol: Option<String>,
     #[ts(type = "number")]
     pub timestamp_ms: i64,
+}
+
+impl Default for AlertEvent {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            category: AlertCategory::MarketAnomaly,
+            severity: AlertSeverity::Info,
+            cooldown_key: String::new(),
+            title: String::new(),
+            summary: String::new(),
+            symbol: None,
+            timestamp_ms: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
