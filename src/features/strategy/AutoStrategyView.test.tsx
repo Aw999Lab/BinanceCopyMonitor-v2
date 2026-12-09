@@ -105,7 +105,12 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
 
     await waitFor(() => {
-      expect(compareStrategyPresets).toHaveBeenCalledWith('SOLUSDT', '15m', 1000);
+      expect(compareStrategyPresets).toHaveBeenCalledWith(
+        'SOLUSDT',
+        '15m',
+        1000,
+        expect.objectContaining({ max_leverage: 5, risk_per_trade_pct: 1 }),
+      );
     });
 
     expect(await screen.findByText(/未计入/)).toBeInTheDocument();
@@ -193,5 +198,86 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     expect(labelWrap).not.toBeNull();
     expect(labelWrap).toHaveTextContent('模拟盘重置本金');
     expect(capInput.closest('.bn-field')).toHaveTextContent('USDT');
+  });
+
+  it('preserves trailing comma while typing managed symbols and passes unsaved risk draft to compareStrategyPresets (#247)', async () => {
+    const user = userEvent.setup();
+    const baseState = await defaultBridge.getStrategyState();
+    const getStrategyState = vi.fn().mockResolvedValue({
+      ...baseState,
+      config: {
+        ...baseState.config,
+        symbols: ['BTCUSDT'],
+        risk: {
+          ...baseState.config.risk,
+          max_leverage: 5,
+          risk_per_trade_pct: 1,
+        },
+      },
+    });
+    const getSecretStatus = vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus());
+    const compareStrategyPresets = vi
+      .fn()
+      .mockResolvedValue(await defaultBridge.compareStrategyPresets('BTCUSDT', '15m', 500));
+    const saveStrategyConfig = vi.fn().mockImplementation(async (config) => ({
+      ...baseState,
+      config,
+    }));
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState,
+      getSecretStatus,
+      compareStrategyPresets,
+      saveStrategyConfig,
+    };
+
+    let latestCache: import('./AutoStrategyView').StrategyViewCache | undefined;
+    const { unmount } = render(
+      <AutoStrategyView
+        bridge={bridge}
+        onCacheUpdate={(c) => {
+          latestCache = c;
+        }}
+      />,
+    );
+
+    const symbolsInput = (await screen.findByLabelText(/托管标的/)) as HTMLInputElement;
+    await user.type(symbolsInput, ',');
+    expect(symbolsInput.value).toBe('BTCUSDT,');
+
+    await user.type(symbolsInput, 'solusdt');
+    expect(symbolsInput.value).toBe('BTCUSDT,solusdt');
+
+    const levInput = screen.getByLabelText(/最大杠杆上限/) as HTMLInputElement;
+    await user.clear(levInput);
+    await user.type(levInput, '12');
+
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
+    await waitFor(() => {
+      expect(compareStrategyPresets).toHaveBeenCalledWith(
+        'BTCUSDT',
+        '15m',
+        500,
+        expect.objectContaining({ max_leverage: 12 }),
+      );
+    });
+    const captionBeforeUnmount = await screen.findByText(/本次回测生效风控/);
+    expect(captionBeforeUnmount).toHaveTextContent(/杠杆\s*12x/);
+
+    await user.click(screen.getByRole('button', { name: '仅保存配置 / 停止托管' }));
+    await waitFor(() => {
+      expect(saveStrategyConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          symbols: ['BTCUSDT', 'SOLUSDT'],
+          risk: expect.objectContaining({ max_leverage: 12 }),
+        }),
+      );
+    });
+
+    unmount();
+    render(<AutoStrategyView bridge={bridge} initialCache={latestCache} />);
+    const captionAfterRemount = await screen.findByText(/本次回测生效风控/);
+    expect(captionAfterRemount).toHaveTextContent(/杠杆\s*12x/);
   });
 });

@@ -129,6 +129,13 @@ impl MarketOrderKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TestnetBalanceInfo {
+    pub wallet_balance: f64,
+    pub available_balance: f64,
+    pub cross_un_pnl: Option<f64>,
+}
+
 /// Strictly isolated executor targeting ONLY `testnet.binancefuture.com` (or localhost test mocks).
 pub struct TestnetExecutor {
     base_url: String,
@@ -223,7 +230,41 @@ impl TestnetExecutor {
         Ok(body)
     }
 
-    pub async fn fetch_usdt_balance(&self, api_key: &str, api_secret: &str) -> Result<f64, String> {
+    pub async fn set_leverage(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        symbol: &str,
+        leverage: u32,
+    ) -> Result<u32, String> {
+        let sym_upper = symbol.trim().to_ascii_uppercase();
+        if sym_upper.is_empty() {
+            return Err("交易对不能为空".into());
+        }
+        let lev = leverage.clamp(1, 20);
+        let resp = self
+            .signed_request(
+                reqwest::Method::POST,
+                "/fapi/v1/leverage",
+                &[("symbol", sym_upper), ("leverage", lev.to_string())],
+                api_key,
+                api_secret,
+            )
+            .await?;
+        let confirmed = resp
+            .get("leverage")
+            .and_then(parse_num)
+            .map(|v| v.round() as u32)
+            .filter(|&v| v >= 1)
+            .unwrap_or(lev);
+        Ok(confirmed)
+    }
+
+    pub async fn fetch_usdt_balance_info(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+    ) -> Result<TestnetBalanceInfo, String> {
         let rows = self
             .signed_request(reqwest::Method::GET, "/fapi/v2/balance", &[], api_key, api_secret)
             .await?;
@@ -232,15 +273,34 @@ impl TestnetExecutor {
             .ok_or_else(|| "Testnet /fapi/v2/balance 返回非数组".to_string())?;
         for item in arr {
             if item.get("asset").and_then(|v| v.as_str()) == Some("USDT") {
-                let bal = item
+                let wallet = item
+                    .get("balance")
+                    .or_else(|| item.get("crossWalletBalance"))
+                    .or_else(|| item.get("availableBalance"))
+                    .and_then(parse_num)
+                    .unwrap_or(0.0);
+                let avail = item
                     .get("availableBalance")
                     .or_else(|| item.get("balance"))
                     .and_then(parse_num)
                     .unwrap_or(0.0);
-                return Ok(bal);
+                let cross_un_pnl = item.get("crossUnPnl").and_then(parse_num);
+                return Ok(TestnetBalanceInfo {
+                    wallet_balance: wallet,
+                    available_balance: avail,
+                    cross_un_pnl,
+                });
             }
         }
-        Ok(0.0)
+        Ok(TestnetBalanceInfo {
+            wallet_balance: 0.0,
+            available_balance: 0.0,
+            cross_un_pnl: None,
+        })
+    }
+
+    pub async fn fetch_usdt_balance(&self, api_key: &str, api_secret: &str) -> Result<f64, String> {
+        Ok(self.fetch_usdt_balance_info(api_key, api_secret).await?.available_balance)
     }
 
     pub async fn fetch_open_positions(
@@ -1437,6 +1497,59 @@ mod tests {
             l.contains("type=STOP_MARKET")
                 && l.contains("side=SELL")
                 && l.contains("stopPrice=50000.0")
+        }));
+    }
+
+    #[tokio::test]
+    async fn test_set_leverage_signs_and_posts_to_fapi_v1_leverage() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let (status, body) = if line.contains("symbol=BADUSDT") {
+                        ("400 Bad Request", r#"{"code":-4028,"msg":"Leverage 7 is not valid"}"#)
+                    } else {
+                        ("200 OK", r#"{"leverage":7,"maxNotionalValue":"1000000","symbol":"BTCUSDT"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let confirmed = exec
+            .set_leverage("tn_key", "tn_sec", "btcusdt", 7)
+            .await
+            .expect("set_leverage");
+        assert_eq!(confirmed, 7);
+
+        let err = exec
+            .set_leverage("tn_key", "tn_sec", "BADUSDT", 7)
+            .await
+            .expect_err("HTTP 400 must fail");
+        assert!(err.contains("Leverage 7 is not valid"));
+
+        let recorded = requests.lock().unwrap();
+        assert!(recorded.iter().any(|l| {
+            l.starts_with("POST /fapi/v1/leverage?")
+                && l.contains("symbol=BTCUSDT")
+                && l.contains("leverage=7")
+                && l.contains("signature=")
         }));
     }
 }

@@ -17,6 +17,7 @@ export interface StrategyViewCache {
   state: StrategyDashboardState | null;
   secretStatus: SecretStatus | null;
   reports: BacktestReport[];
+  lastBacktestRisk?: StrategyConfig['risk'] | null;
   selectedReportPreset: StrategyPreset;
   btSymbol: string;
   btInterval: string;
@@ -54,6 +55,35 @@ const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
 ];
 
 const QUICK_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'MUUSDT', 'SNDKUSDT', 'CLUSDT'];
+const MAX_MANAGED_SYMBOLS = 10;
+const SYMBOL_TOKEN_RE = /^[A-Z0-9]{1,24}$/;
+
+function parseSymbolsDraft(raw: string): {
+  symbols: string[];
+  invalidTokens: string[];
+  exceededMax: boolean;
+} {
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  const invalidTokens: string[] = [];
+  for (const part of raw.split(/[,，]/)) {
+    const token = part.trim().toUpperCase();
+    if (!token) continue;
+    if (!SYMBOL_TOKEN_RE.test(token)) {
+      invalidTokens.push(token);
+      continue;
+    }
+    if (!seen.has(token)) {
+      seen.add(token);
+      valid.push(token);
+    }
+  }
+  return {
+    symbols: valid.slice(0, MAX_MANAGED_SYMBOLS),
+    invalidTokens,
+    exceededMax: valid.length > MAX_MANAGED_SYMBOLS,
+  };
+}
 const BACKTEST_LIMIT_OPTIONS = [240, 500, 1000, 1500] as const;
 const STRATEGY_INTERVAL_OPTIONS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
 const BACKTEST_INTERVAL_OPTIONS = ['5m', '15m', '1h', '4h', '1d'] as const;
@@ -182,6 +212,9 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
   const [btLimit, setBtLimit] = useState(() => initialCache?.btLimit ?? 500);
   const [comparing, setComparing] = useState(false);
   const [reports, setReports] = useState<BacktestReport[]>(() => initialCache?.reports ?? []);
+  const [lastBacktestRisk, setLastBacktestRisk] = useState<StrategyConfig['risk'] | null>(
+    () => initialCache?.lastBacktestRisk ?? null,
+  );
   const [selectedReportPreset, setSelectedReportPreset] = useState<StrategyPreset>(
     () => initialCache?.selectedReportPreset ?? 'RegimeAdaptive',
   );
@@ -201,6 +234,9 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
           max_open_positions: '2',
         },
   );
+  const [symbolsDraft, setSymbolsDraft] = useState(
+    () => initialCache?.state?.config.symbols.join(',') ?? '',
+  );
   const [resetCapitalInput, setResetCapitalInput] = useState(() =>
     initialCache?.state ? String(initialCache.state.config.risk.initial_capital_usdt) : '1000',
   );
@@ -218,6 +254,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
     state,
     secretStatus,
     reports,
+    lastBacktestRisk,
     selectedReportPreset,
     btSymbol,
     btInterval,
@@ -231,6 +268,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
     state,
     secretStatus,
     reports,
+    lastBacktestRisk,
     selectedReportPreset,
     btSymbol,
     btInterval,
@@ -239,7 +277,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
 
   useEffect(() => {
     onCacheUpdateRef.current?.(cacheSnapshotRef.current);
-  }, [state, secretStatus, reports, selectedReportPreset, btSymbol, btInterval, btLimit]);
+  }, [state, secretStatus, reports, lastBacktestRisk, selectedReportPreset, btSymbol, btInterval, btLimit]);
 
   const markPendingAction = (action: 'save' | 'reset') => {
     pendingActionRef.current = action;
@@ -254,6 +292,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
     dirtyDraftRef.current = false;
     setDraftConfig(cfg);
     setRiskDrafts(buildRiskDrafts(cfg.risk));
+    setSymbolsDraft(cfg.symbols.join(','));
   };
 
   useEffect(() => {
@@ -300,19 +339,59 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
     [reports, selectedReportPreset],
   );
 
+  const resolveValidatedRiskDraft = (actionLabel: string): StrategyConfig['risk'] | null => {
+    if (!draftConfig) return null;
+    const nextRisk = { ...draftConfig.risk };
+    const fields: RiskNumericField[] = [
+      'risk_per_trade_pct',
+      'max_leverage',
+      'daily_max_drawdown_pct',
+      'max_open_positions',
+    ];
+    for (const field of fields) {
+      const spec = RISK_FIELD_SPECS[field];
+      const parsed = parseBoundedNumber(riskDrafts[field], spec);
+      if (!parsed.ok) {
+        const fallback = draftConfig.risk[field];
+        setRiskDrafts((prev) => ({ ...prev, [field]: String(fallback) }));
+        setErrorMessage(
+          `${spec.label}校验失败：请输入 ${spec.min}–${spec.max}${spec.unit} 之间的有限正数，已拦截${actionLabel}并恢复为 ${fallback}${spec.unit}`,
+        );
+        return null;
+      }
+      nextRisk[field] = parsed.value;
+    }
+    return nextRisk;
+  };
+
   const handleCompareBacktest = async () => {
-    setComparing(true);
     setErrorMessage(null);
     setStatusMessage(null);
+    const effectiveRisk = draftConfig
+      ? resolveValidatedRiskDraft('回测')
+      : state?.config.risk;
+    if (draftConfig && !effectiveRisk) return;
+    setComparing(true);
     try {
       const sym = btSymbol.trim().toUpperCase() || 'BTCUSDT';
       setBtSymbol(sym);
-      const list = await bridge.compareStrategyPresets(sym, btInterval, btLimit);
+      const list = await bridge.compareStrategyPresets(
+        sym,
+        btInterval,
+        btLimit,
+        effectiveRisk ?? undefined,
+      );
       setReports(list);
+      setLastBacktestRisk(effectiveRisk ?? null);
       if (list.length > 0 && !list.some((r) => r.preset === selectedReportPreset)) {
         setSelectedReportPreset(list[0].preset);
       }
-      setStatusMessage(`已完成 ${sym} (${btInterval}) 最近 ${btLimit} 根币安实盘 K 线的 4 套策略真实回测对比`);
+      const levText = effectiveRisk
+        ? ` · ${effectiveRisk.max_leverage}x 杠杆 / 单笔 ${effectiveRisk.risk_per_trade_pct}%`
+        : '';
+      setStatusMessage(
+        `已完成 ${sym} (${btInterval}) 最近 ${btLimit} 根已收盘 K 线的 4 套策略真实回测对比${levText}`,
+      );
     } catch (err) {
       setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
@@ -389,35 +468,57 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
     );
   };
 
+  const handleSymbolsBlur = (relatedTarget: EventTarget | null) => {
+    if (!draftConfig || isBlurTargetingAction(relatedTarget, pendingActionRef.current, 'save')) {
+      return;
+    }
+    const parsed = parseSymbolsDraft(symbolsDraft);
+    if (parsed.symbols.length === 0) {
+      setSymbolsDraft(draftConfig.symbols.join(','));
+      setErrorMessage('托管标的不能为空（至少保留 1 个有效合约，如 BTCUSDT），已恢复原列表');
+      return;
+    }
+    const warnings: string[] = [];
+    if (parsed.invalidTokens.length > 0) {
+      warnings.push(`已忽略无效标的 (${parsed.invalidTokens.join(', ')})`);
+    }
+    if (parsed.exceededMax) {
+      warnings.push(`托管标的最多支持 ${MAX_MANAGED_SYMBOLS} 个，已保留前 ${MAX_MANAGED_SYMBOLS} 个`);
+    }
+    setDraftConfig({ ...draftConfig, symbols: parsed.symbols });
+    setSymbolsDraft(parsed.symbols.join(','));
+    if (warnings.length > 0) {
+      setErrorMessage(warnings.join('；'));
+    }
+  };
+
   const handleSaveAndToggle = async (autoEnabled: boolean) => {
     pendingActionRef.current = null;
     if (!draftConfig) return;
     setErrorMessage(null);
     setStatusMessage(null);
-    const nextRisk = { ...draftConfig.risk };
-    const fields: RiskNumericField[] = [
-      'risk_per_trade_pct',
-      'max_leverage',
-      'daily_max_drawdown_pct',
-      'max_open_positions',
-    ];
-    for (const field of fields) {
-      const spec = RISK_FIELD_SPECS[field];
-      const parsed = parseBoundedNumber(riskDrafts[field], spec);
-      if (!parsed.ok) {
-        const fallback = draftConfig.risk[field];
-        setRiskDrafts((prev) => ({ ...prev, [field]: String(fallback) }));
-        setErrorMessage(
-          `${spec.label}校验失败：请输入 ${spec.min}–${spec.max}${spec.unit} 之间的有限正数，已拦截保存并恢复为 ${fallback}${spec.unit}`,
-        );
-        return;
-      }
-      nextRisk[field] = parsed.value;
+    const nextRisk = resolveValidatedRiskDraft('保存');
+    if (!nextRisk) return;
+    const parsedSyms = parseSymbolsDraft(symbolsDraft);
+    if (parsedSyms.symbols.length === 0) {
+      setErrorMessage('托管标的不能为空：请输入至少 1 个有效合约（如 BTCUSDT,ETHUSDT）');
+      return;
+    }
+    if (parsedSyms.invalidTokens.length > 0) {
+      setErrorMessage(
+        `托管标的包含无效格式 (${parsedSyms.invalidTokens.join(', ')})：仅允许字母数字组合（如 BTCUSDT）`,
+      );
+      return;
+    }
+    if (parsedSyms.exceededMax) {
+      setErrorMessage(`托管标的最多支持 ${MAX_MANAGED_SYMBOLS} 个（请删减多余标的后再保存）`);
+      return;
     }
     const seq = ++strategyReqSeq.current;
     try {
       const next = await bridge.saveStrategyConfig({
         ...draftConfig,
+        symbols: parsedSyms.symbols,
         risk: nextRisk,
         auto_enabled: autoEnabled,
       });
@@ -618,6 +719,15 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
             <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', marginTop: 2 }}>
               真实扣除双边 0.05% 吃单费与 0.03% 滑点（未计入永续合约资金费率），优先模拟强平/止损与 2R 减半保本，直观对比高收益滚仓实验与低回撤稳健方案的真实胜率与爆仓率。
             </div>
+            {(lastBacktestRisk ?? draftConfig?.risk ?? state?.config.risk) && (() => {
+              const refRisk = lastBacktestRisk ?? draftConfig?.risk ?? state!.config.risk;
+              const prefix = lastBacktestRisk ? '本次回测生效风控' : '当前回测风控基准';
+              return (
+                <div className="num" style={{ fontSize: 11, color: 'var(--color-SecondaryText)', marginTop: 4 }}>
+                  {prefix}：本金 {formatNum(refRisk.initial_capital_usdt)} USDT · 杠杆 {refRisk.max_leverage}x · 单笔风险 {refRisk.risk_per_trade_pct}% · 日内熔断 -{refRisk.daily_max_drawdown_pct}%
+                </div>
+              );
+            })()}
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
@@ -995,20 +1105,20 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
             </label>
 
             <label className="as-risk-symbols-field" style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ color: 'var(--color-SecondaryText)' }}>托管标的 (逗号分隔)</span>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>托管标的 (逗号分隔，最多 10 个)</span>
               <input
                 type="text"
-                value={draftConfig.symbols.join(',')}
+                value={symbolsDraft}
                 onChange={(e) => {
                   dirtyDraftRef.current = true;
-                  setDraftConfig({
-                    ...draftConfig,
-                    symbols: e.target.value
-                      .split(',')
-                      .map((s) => s.trim().toUpperCase())
-                      .filter(Boolean),
-                  });
+                  const raw = e.target.value;
+                  setSymbolsDraft(raw);
+                  const parsed = parseSymbolsDraft(raw);
+                  if (parsed.symbols.length > 0) {
+                    setDraftConfig({ ...draftConfig, symbols: parsed.symbols });
+                  }
                 }}
+                onBlur={(e) => handleSymbolsBlur(e.relatedTarget)}
                 style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               />
             </label>

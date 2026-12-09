@@ -658,6 +658,9 @@ export const defaultBridge: BcmBridge = {
       return invoke<StrategyDashboardState>('save_strategy_config', { config });
     }
     const baseState = await getOrInitLocalStrategyState();
+    if (baseState.config.mode !== config.mode && baseState.portfolio.open_positions.length > 0) {
+      throw new Error('当前仍有未平仓位，切换执行模式前请先点击「紧急一键全平」或重置模拟盘清理持仓');
+    }
     if (config.auto_enabled && baseState.portfolio.kill_switch_triggered) {
       throw new Error('模拟盘已触发熔断/Kill Switch，请先重置模拟盘解除熔断后再开启自动托管');
     }
@@ -699,6 +702,7 @@ export const defaultBridge: BcmBridge = {
     interval: string,
     preset: StrategyPreset,
     limit = 500,
+    risk?: import('./types').StrategyRiskConfig,
   ) {
     if (isTauriRuntime()) {
       return invoke<import('./types').BacktestReport>('run_strategy_backtest', {
@@ -706,18 +710,25 @@ export const defaultBridge: BcmBridge = {
         interval,
         preset,
         limit,
+        ...(risk ? { risk } : {}),
       });
     }
     const { buildDemoBacktestReport } = await loadDemoFixtures();
     return buildDemoBacktestReport(symbol, interval, preset, limit);
   },
 
-  async compareStrategyPresets(symbol: string, interval: string, limit = 500) {
+  async compareStrategyPresets(
+    symbol: string,
+    interval: string,
+    limit = 500,
+    risk?: import('./types').StrategyRiskConfig,
+  ) {
     if (isTauriRuntime()) {
       return invoke<import('./types').BacktestReport[]>('compare_strategy_presets', {
         symbol,
         interval,
         limit,
+        ...(risk ? { risk } : {}),
       });
     }
     const { buildDemoBacktestReport } = await loadDemoFixtures();
