@@ -365,6 +365,13 @@ select {
   }
 }
 
+.bn-update-btn {
+  height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: 4px;
+}
+
 .bn-btn-gray {
   background: var(--color-Input);
   color: var(--color-PrimaryText);
@@ -387,6 +394,11 @@ select {
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .bn-field {
@@ -955,6 +967,38 @@ html.bn-drawer-open body {
   .bn-header {
     height: calc(52px + env(safe-area-inset-top));
     padding: env(safe-area-inset-top) 12px 0;
+    gap: 6px;
+  }
+  .bn-h-left {
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .bn-futures-logo {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .bn-logo-top {
+    font-size: 9px;
+  }
+  .bn-logo-bot {
+    font-size: 13px;
+  }
+  .bn-h-right {
+    gap: 4px;
+    min-width: 0;
+  }
+  .bn-h-right .bn-tiny-btn,
+  .bn-h-right .bn-update-btn {
+    padding: 0 7px;
+    font-size: 11px;
+  }
+  .bn-h-right .micro-badge {
+    padding: 0 5px;
+    font-size: 10px;
+  }
+  .bn-h-right .util-icon {
+    width: 28px;
+    height: 28px;
   }
   .bn-nav {
     display: none;
@@ -974,8 +1018,9 @@ html.bn-drawer-open body {
     height: auto;
     padding: 8px 12px;
     flex-wrap: wrap;
+    align-items: flex-start;
     gap: 8px 12px;
-    overflow-x: visible;
+    overflow: visible;
   }
   .sym-header-pair {
     flex: 1 1 100%;
@@ -1003,12 +1048,11 @@ html.bn-drawer-open body {
     border-right: none;
   }
   .sym-header-stats {
-    flex: 1 1 0%;
+    flex: 1 1 200px;
     min-width: 0;
-    flex-wrap: nowrap;
-    gap: 14px;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    overflow-x: visible;
   }
   .ticker-tape,
   .sym-header,
@@ -1431,6 +1475,7 @@ html.bn-drawer-open body {
   max-width: 1380px;
   margin: 0 auto;
   padding: 16px 16px 64px;
+  overflow-x: clip;
 }
 
 .ar-kpi-grid {
@@ -1475,8 +1520,9 @@ html.bn-drawer-open body {
   flex-direction: column;
   gap: 10px;
   position: sticky;
-  top: 76px;
-  max-height: calc(100vh - 92px);
+  top: 80px;
+  max-height: calc(100vh - 144px);
+  min-width: 0;
 }
 
 .ar-elf-list {
@@ -1492,7 +1538,7 @@ html.bn-drawer-open body {
 
 @media (max-width: 1080px) {
   .ar-split-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .ar-elf-aside {
     position: static;

@@ -28,8 +28,10 @@ import {
 } from './elfFeed';
 import {
   computeAnnualizedFundingPct,
+  getFundingRateVisualMeta,
   sanitizeFundingIntervalHours,
 } from './fundingMath';
+import { formatSmartPrice, smartPriceDecimals } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
   parseFuturesSymbolInput,
@@ -112,10 +114,63 @@ function parseAnomalyNumericField(
 const LIQ_1H_HELP_TEXT =
   '默认仅累计客户端本次启动后经 !forceOrder@arr WebSocket 实时捕获的最近 1 小时爆仓金额，刚打开时显示 $0 不代表启动前全网零强平；在设置中配置 CoinGlass API Key 后可补全全网 1H 历史爆仓统计。';
 
-function formatSmartPrice(val: number): string {
-  if (val >= 1000) return val.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 });
-  if (val >= 1) return val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 4 });
-  return val.toFixed(5);
+function renderLiquidationBandRow(
+  b: DerivativesOverview['liquidation_bands'][number],
+  decimals: number,
+  isShort: boolean,
+) {
+  return (
+    <div
+      key={`${isShort ? 'short' : 'long'}-${b.leverage_tier}`}
+      style={{
+        position: 'relative',
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        gap: '4px 8px',
+        padding: '6px 10px',
+        borderRadius: 6,
+        background: 'var(--color-CardBg)',
+        overflow: 'hidden',
+      }}
+    >
+      <div
+        style={{
+          position: 'absolute',
+          left: 0,
+          top: 0,
+          bottom: 0,
+          width: `${b.intensity_pct}%`,
+          background: isShort ? 'rgba(252, 213, 53, 0.14)' : 'rgba(246, 70, 93, 0.16)',
+        }}
+      />
+      <span
+        style={{
+          zIndex: 1,
+          color: isShort ? 'var(--color-PrimaryYellow)' : 'var(--color-Sell)',
+          fontWeight: 600,
+          whiteSpace: 'nowrap',
+        }}
+      >
+        {b.label}
+      </span>
+      <span style={{ zIndex: 1, whiteSpace: 'nowrap' }}>
+        {formatSmartPrice(b.band_low, decimals)} ~ {formatSmartPrice(b.band_high, decimals)}
+      </span>
+      <span
+        style={{
+          zIndex: 1,
+          color: isShort ? 'var(--color-Buy)' : 'var(--color-Sell)',
+          fontWeight: 600,
+          whiteSpace: 'nowrap',
+          marginLeft: 'auto',
+        }}
+      >
+        估算强度 {formatCompactUsd(b.intensity_usdt)}
+      </span>
+    </div>
+  );
 }
 
 /** Derive status text, semantic color, and toggle button label for a price alert rule. */
@@ -554,6 +609,22 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     () => buildOiChartModel(overview?.oi_series ?? []),
     [overview],
   );
+  const fundingMeta = useMemo(
+    () => getFundingRateVisualMeta(overview?.funding_rate_pct),
+    [overview?.funding_rate_pct],
+  );
+  const liqBandDecimals = useMemo(() => {
+    const anchorRef =
+      (overview?.mark_price && overview.mark_price > 0 ? overview.mark_price : null) ??
+      (shortBands[0]?.center_price && shortBands[0].center_price > 0
+        ? shortBands[0].center_price
+        : null) ??
+      (longBands[0]?.center_price && longBands[0].center_price > 0
+        ? longBands[0].center_price
+        : null) ??
+      1000;
+    return smartPriceDecimals(anchorRef, symbol);
+  }, [overview?.mark_price, shortBands, longBands, symbol]);
 
   const selectSymbol = (nextSym: string) => {
     const symNorm = nextSym.trim().toUpperCase();
@@ -854,7 +925,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             </div>
 
             <div className="ar-kpi-card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
                 <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>实时资金费率 / 年化</span>
                 {overview && (
                   <span className="bn-badge-tag">
@@ -865,10 +936,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               <b
                 style={{
                   fontSize: 16,
-                  color:
-                    (overview?.funding_rate_pct ?? 0) >= 0
-                      ? 'var(--color-EmphasizeText)'
-                      : 'var(--color-Buy)',
+                  color: fundingMeta.color,
                 }}
               >
                 {overview
@@ -880,6 +948,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 {overview
                   ? `${computeAnnualizedFundingPct(overview.funding_rate_pct, overview.funding_interval_hours).toFixed(1)}%`
                   : '--'}
+                {overview && fundingMeta.label ? ` · ${fundingMeta.label}` : ''}
               </span>
             </div>
 
@@ -949,7 +1018,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
           <div className="ar-split-grid">
             {/* Left Main Column: Liquidation Magnet Wall + OI/LS Charts + Funding Leaderboard + ForceOrder Tape */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }}>
               {/* CoinGlass Liquidation Magnet Wall */}
               <div className="ar-card num">
                 <div
@@ -957,6 +1026,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                     display: 'flex',
                     justifyContent: 'space-between',
                     alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 6,
                     marginBottom: 12,
                   }}
                 >
@@ -969,41 +1040,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 </div>
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {shortBands.map((b) => (
-                    <div
-                      key={`short-${b.leverage_tier}`}
-                      style={{
-                        position: 'relative',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        padding: '6px 10px',
-                        borderRadius: 6,
-                        background: 'var(--color-CardBg)',
-                        overflow: 'hidden',
-                      }}
-                    >
-                      <div
-                        style={{
-                          position: 'absolute',
-                          left: 0,
-                          top: 0,
-                          bottom: 0,
-                          width: `${b.intensity_pct}%`,
-                          background: 'rgba(252, 213, 53, 0.14)',
-                        }}
-                      />
-                      <span style={{ zIndex: 1, color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
-                        {b.label}
-                      </span>
-                      <span style={{ zIndex: 1 }}>
-                        {formatSmartPrice(b.band_low)} ~ {formatSmartPrice(b.band_high)}
-                      </span>
-                      <span style={{ zIndex: 1, color: 'var(--color-Buy)', fontWeight: 600 }}>
-                        估算强度 {formatCompactUsd(b.intensity_usdt)}
-                      </span>
-                    </div>
-                  ))}
+                  {shortBands.map((b) => renderLiquidationBandRow(b, liqBandDecimals, true))}
 
                   <div
                     style={{
@@ -1012,49 +1049,18 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                       border: '1px dashed var(--color-PrimaryYellow)',
                       display: 'flex',
                       justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 6,
                       fontWeight: 700,
                       color: 'var(--color-PrimaryYellow)',
                     }}
                   >
                     <span>当前合约标记价锚点</span>
-                    <span>{overview ? formatSmartPrice(overview.mark_price) : '--'} USDT</span>
+                    <span>{overview ? formatSmartPrice(overview.mark_price, liqBandDecimals) : '--'} USDT</span>
                   </div>
 
-                  {longBands.map((b) => (
-                    <div
-                      key={`long-${b.leverage_tier}`}
-                      style={{
-                        position: 'relative',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        padding: '6px 10px',
-                        borderRadius: 6,
-                        background: 'var(--color-CardBg)',
-                        overflow: 'hidden',
-                      }}
-                    >
-                      <div
-                        style={{
-                          position: 'absolute',
-                          left: 0,
-                          top: 0,
-                          bottom: 0,
-                          width: `${b.intensity_pct}%`,
-                          background: 'rgba(246, 70, 93, 0.16)',
-                        }}
-                      />
-                      <span style={{ zIndex: 1, color: 'var(--color-Sell)', fontWeight: 600 }}>
-                        {b.label}
-                      </span>
-                      <span style={{ zIndex: 1 }}>
-                        {formatSmartPrice(b.band_low)} ~ {formatSmartPrice(b.band_high)}
-                      </span>
-                      <span style={{ zIndex: 1, color: 'var(--color-Sell)', fontWeight: 600 }}>
-                        估算强度 {formatCompactUsd(b.intensity_usdt)}
-                      </span>
-                    </div>
-                  ))}
+                  {longBands.map((b) => renderLiquidationBandRow(b, liqBandDecimals, false))}
                 </div>
               </div>
 
@@ -1146,89 +1152,93 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   <div style={{ fontWeight: 700, marginBottom: 8 }}>
                     正向资金费率极值排行 (多头拥挤)
                   </div>
-                  <table className="bn-tbl">
-                    <thead>
-                      <tr>
-                        <th>永续合约</th>
-                        <th>周期</th>
-                        <th>标记价</th>
-                        <th>当期费率</th>
-                        <th>年化</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(overview?.funding_top_positive ?? []).map((item) => (
-                        <tr
-                          key={item.symbol}
-                          style={{ cursor: 'pointer' }}
-                          onClick={() => selectSymbol(item.symbol)}
-                        >
-                          <td><b>{item.symbol}</b></td>
-                          <td>
-                            <span className="bn-badge-tag">
-                              {sanitizeFundingIntervalHours(item.funding_interval_hours)}h
-                            </span>
-                          </td>
-                          <td>{formatSmartPrice(item.mark_price)}</td>
-                          <td style={{ color: 'var(--color-EmphasizeText)', fontWeight: 600 }}>
-                            +{item.funding_rate_pct.toFixed(4)}%
-                          </td>
-                          <td>
-                            +
-                            {computeAnnualizedFundingPct(
-                              item.funding_rate_pct,
-                              item.funding_interval_hours,
-                            ).toFixed(1)}
-                            %
-                          </td>
+                  <div className="bn-table-scroll">
+                    <table className="bn-tbl">
+                      <thead>
+                        <tr>
+                          <th>永续合约</th>
+                          <th>周期</th>
+                          <th>标记价</th>
+                          <th>当期费率</th>
+                          <th>年化</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {(overview?.funding_top_positive ?? []).map((item) => (
+                          <tr
+                            key={item.symbol}
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => selectSymbol(item.symbol)}
+                          >
+                            <td><b>{item.symbol}</b></td>
+                            <td>
+                              <span className="bn-badge-tag">
+                                {sanitizeFundingIntervalHours(item.funding_interval_hours)}h
+                              </span>
+                            </td>
+                            <td>{formatSmartPrice(item.mark_price, undefined, item.symbol)}</td>
+                            <td style={{ color: getFundingRateVisualMeta(item.funding_rate_pct).color, fontWeight: 600 }}>
+                              +{item.funding_rate_pct.toFixed(4)}%
+                            </td>
+                            <td>
+                              +
+                              {computeAnnualizedFundingPct(
+                                item.funding_rate_pct,
+                                item.funding_interval_hours,
+                              ).toFixed(1)}
+                              %
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
 
                 <div className="ar-card">
                   <div style={{ fontWeight: 700, marginBottom: 8 }}>
                     负向资金费率极值排行 (空头付费 / 防轧空)
                   </div>
-                  <table className="bn-tbl">
-                    <thead>
-                      <tr>
-                        <th>永续合约</th>
-                        <th>周期</th>
-                        <th>标记价</th>
-                        <th>当期费率</th>
-                        <th>年化</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(overview?.funding_top_negative ?? []).map((item) => (
-                        <tr
-                          key={item.symbol}
-                          style={{ cursor: 'pointer' }}
-                          onClick={() => selectSymbol(item.symbol)}
-                        >
-                          <td><b>{item.symbol}</b></td>
-                          <td>
-                            <span className="bn-badge-tag">
-                              {sanitizeFundingIntervalHours(item.funding_interval_hours)}h
-                            </span>
-                          </td>
-                          <td>{formatSmartPrice(item.mark_price)}</td>
-                          <td style={{ color: 'var(--color-Buy)', fontWeight: 600 }}>
-                            {item.funding_rate_pct.toFixed(4)}%
-                          </td>
-                          <td>
-                            {computeAnnualizedFundingPct(
-                              item.funding_rate_pct,
-                              item.funding_interval_hours,
-                            ).toFixed(1)}
-                            %
-                          </td>
+                  <div className="bn-table-scroll">
+                    <table className="bn-tbl">
+                      <thead>
+                        <tr>
+                          <th>永续合约</th>
+                          <th>周期</th>
+                          <th>标记价</th>
+                          <th>当期费率</th>
+                          <th>年化</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {(overview?.funding_top_negative ?? []).map((item) => (
+                          <tr
+                            key={item.symbol}
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => selectSymbol(item.symbol)}
+                          >
+                            <td><b>{item.symbol}</b></td>
+                            <td>
+                              <span className="bn-badge-tag">
+                                {sanitizeFundingIntervalHours(item.funding_interval_hours)}h
+                              </span>
+                            </td>
+                            <td>{formatSmartPrice(item.mark_price, undefined, item.symbol)}</td>
+                            <td style={{ color: getFundingRateVisualMeta(item.funding_rate_pct).color, fontWeight: 600 }}>
+                              {item.funding_rate_pct.toFixed(4)}%
+                            </td>
+                            <td>
+                              {computeAnnualizedFundingPct(
+                                item.funding_rate_pct,
+                                item.funding_interval_hours,
+                              ).toFixed(1)}
+                              %
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               </div>
 
@@ -1237,51 +1247,53 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 <div style={{ fontWeight: 700, marginBottom: 8 }}>
                   全市场实时强平爆仓流水 (!forceOrder@arr)
                 </div>
-                <table className="bn-tbl">
-                  <thead>
-                    <tr>
-                      <th>时间</th>
-                      <th>合约</th>
-                      <th>强平类型</th>
-                      <th>执行价格</th>
-                      <th>强平名义金额</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {mergedLiqs.map((liq, idx) => {
-                      const isLongLiq = liq.side.toUpperCase() === 'SELL';
-                      return (
-                        <tr key={`${liq.symbol}-${liq.timestamp_ms}-${idx}`}>
-                          <td>{new Date(liq.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}</td>
-                          <td><b>{liq.symbol}</b></td>
-                          <td
-                            style={{
-                              color: isLongLiq ? 'var(--color-Sell)' : 'var(--color-Buy)',
-                              fontWeight: 600,
-                            }}
-                          >
-                            {isLongLiq ? '多单爆仓' : '空单爆仓'}
-                          </td>
-                          <td>{formatSmartPrice(liq.price)}</td>
-                          <td style={{ fontWeight: 600 }}>{formatCompactUsd(liq.notional_usdt)}</td>
-                        </tr>
-                      );
-                    })}
-                    {mergedLiqs.length === 0 && (
+                <div className="bn-table-scroll">
+                  <table className="bn-tbl">
+                    <thead>
                       <tr>
-                        <td colSpan={5} style={{ color: 'var(--color-TertiaryText)' }}>
-                          已连接全网强平 WebSocket 流，捕获到大额爆仓时将实时滚动展示。
-                        </td>
+                        <th>时间</th>
+                        <th>合约</th>
+                        <th>强平类型</th>
+                        <th>执行价格</th>
+                        <th>强平名义金额</th>
                       </tr>
-                    )}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {mergedLiqs.map((liq, idx) => {
+                        const isLongLiq = liq.side.toUpperCase() === 'SELL';
+                        return (
+                          <tr key={`${liq.symbol}-${liq.timestamp_ms}-${idx}`}>
+                            <td>{new Date(liq.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}</td>
+                            <td><b>{liq.symbol}</b></td>
+                            <td
+                              style={{
+                                color: isLongLiq ? 'var(--color-Sell)' : 'var(--color-Buy)',
+                                fontWeight: 600,
+                              }}
+                            >
+                              {isLongLiq ? '多单爆仓' : '空单爆仓'}
+                            </td>
+                            <td>{formatSmartPrice(liq.price, undefined, liq.symbol)}</td>
+                            <td style={{ fontWeight: 600 }}>{formatCompactUsd(liq.notional_usdt)}</td>
+                          </tr>
+                        );
+                      })}
+                      {mergedLiqs.length === 0 && (
+                        <tr>
+                          <td colSpan={5} style={{ color: 'var(--color-TertiaryText)' }}>
+                            已连接全网强平 WebSocket 流，捕获到大额爆仓时将实时滚动展示。
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
 
             {/* Right 396px Column: 1:1 Bicoin 短线精灵 Live Feed */}
             <aside className="ar-card ar-elf-aside">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                 <span style={{ fontSize: 15, fontWeight: 700 }}>币coin 短线精灵实时异动流</span>
                 <button
                   type="button"
@@ -1318,8 +1330,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   const bullish = isElfItemBullish(item);
                   return (
                   <div key={item.id} className="ar-elf-card">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <span
                           style={{
                             padding: '1px 6px',
@@ -1419,7 +1431,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               </div>
             )}
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 10 }}>
               <div style={{ minWidth: 0 }}>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>监控合约</div>
                 <div className="bn-field num" style={{ height: 36 }}>
@@ -1447,7 +1459,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 10 }}>
               <div style={{ minWidth: 0 }}>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>预警目标价格 (USDT)</div>
                 <div className="bn-field num" style={{ height: 36 }}>
@@ -1529,7 +1541,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                             fontWeight: 600,
                           }}
                         >
-                          {r.condition === 'CrossAbove' ? '>=' : '<='} {formatSmartPrice(r.target_price)}
+                          {r.condition === 'CrossAbove' ? '>=' : '<='} {formatSmartPrice(r.target_price, undefined, r.symbol)}
                         </td>
                         <td
                           style={{
@@ -1591,11 +1603,11 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               短线精灵异动阈值与防骚扰冷却锁配置
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 10 }}>
               {ANOMALY_NUMERIC_FIELDS.map((field) => {
                 const inputId = `anomaly-cfg-${field.key}`;
                 return (
-                  <div key={field.key}>
+                  <div key={field.key} style={{ minWidth: 0 }}>
                     <label
                       htmlFor={inputId}
                       style={{ display: 'block', color: 'var(--color-TertiaryText)', marginBottom: 4 }}

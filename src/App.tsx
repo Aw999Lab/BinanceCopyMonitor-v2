@@ -42,6 +42,7 @@ import { analyzeNetworkHealth } from './features/settings/networkDiagnostics';
 import type { SquareViewContext } from './features/square/SquareView';
 import type { StrategyViewCache } from './features/strategy/AutoStrategyView';
 import { createTickerStore, type TickerStore, useTicker } from './stores/tickerStore';
+import { formatSymbolPrice } from './utils/priceFormat';
 import { resetWindowScrollTop } from './utils/scroll';
 import { parseFuturesSymbolInput } from './utils/symbolInput';
 
@@ -130,16 +131,6 @@ const INITIAL_SETTINGS: AppSettings = {
 };
 
 const TAPE_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT', 'XRPUSDT', 'SUIUSDT'];
-
-function formatPrice(val: number): string {
-  if (val >= 1000) {
-    return val.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-  }
-  if (val >= 10) {
-    return val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  }
-  return val.toLocaleString('en-US', { minimumFractionDigits: 4, maximumFractionDigits: 4 });
-}
 
 function calcChangePct(tick: TickerTick): number {
   if (!tick.open_price || tick.open_price <= 0) return 0;
@@ -234,7 +225,7 @@ const TickerTapeButton = memo(function TickerTapeButton({
     >
       <b style={{ color: 'var(--color-SecondaryText)', marginRight: 4 }}>{symbol}</b>
       <span style={{ color: up ? 'var(--color-Buy)' : 'var(--color-Sell)', marginRight: 4 }}>
-        {formatPrice(item.last_price)}
+        {formatSymbolPrice(item.last_price, symbol)}
       </span>
       <span style={{ color: up ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
         {up ? '+' : ''}
@@ -274,7 +265,7 @@ const FooterBtcTicker = memo(function FooterBtcTicker({ store }: { store: Ticker
     <span style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
       BTCUSDT{' '}
       <span style={{ color: btcTick ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
-        {btcTick ? formatPrice(btcTick.last_price) : '--'}
+        {btcTick ? formatSymbolPrice(btcTick.last_price, 'BTCUSDT') : '--'}
       </span>
     </span>
   );
@@ -1067,8 +1058,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
           {!runtimeProfile.sandbox && updateInfo?.update_available && updateInfo.latest_version && (
             <button
               type="button"
-              className="bn-btn-yellow num"
-              style={{ height: 24, padding: '0 10px', fontSize: 12, borderRadius: 4 }}
+              className="bn-btn-yellow bn-update-btn num"
               onClick={() => openDrawer('update')}
             >
               更新 v{updateInfo.latest_version}

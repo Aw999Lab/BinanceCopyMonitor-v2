@@ -5508,4 +5508,138 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     }
   }, 15000);
+
+  it('matches ETH/DOGE ticker-tape precision to main price, preserves trailing zeros on liquidation magnet bands, and avoids red color on neutral funding rates (#198, #205, #165)', async () => {
+    const user = userEvent.setup();
+    const baseOv = await createMockBridge().getDerivativesOverview('BTCUSDT', '5m');
+    const bridge = createMockBridge({
+      getInitialTicks: vi.fn().mockResolvedValue([
+        {
+          symbol: 'BTCUSDT',
+          last_price: 96420.5,
+          open_price: 93000.0,
+          high_price: 96880.0,
+          low_price: 93150.0,
+          quote_volume: 1_950_000_000,
+          event_time_ms: 1_700_000_000_000,
+        },
+        {
+          symbol: 'ETHUSDT',
+          last_price: 3620.2,
+          open_price: 3500.0,
+          high_price: 3660.0,
+          low_price: 3480.0,
+          quote_volume: 890_000_000,
+          event_time_ms: 1_700_000_000_000,
+        },
+        {
+          symbol: 'DOGEUSDT',
+          last_price: 0.1521,
+          open_price: 0.148,
+          high_price: 0.158,
+          low_price: 0.145,
+          quote_volume: 420_000_000,
+          event_time_ms: 1_700_000_000_000,
+        },
+      ]),
+      getDerivativesOverview: vi.fn().mockImplementation(async (sym: string, per: string) => {
+        if (sym === 'ETHUSDT') {
+          return {
+            ...baseOv,
+            symbol: 'ETHUSDT',
+            period: per,
+            mark_price: 1423.5,
+            index_price: 1423.2,
+            funding_rate_pct: 0.0842,
+            liquidation_bands: [
+              {
+                leverage_tier: 50,
+                is_short_liquidation: true,
+                band_low: 1421.86,
+                band_high: 1425.3,
+                center_price: 1423.58,
+                intensity_usdt: 8_400_000,
+                intensity_pct: 64,
+                label: '50x 空头强平',
+              },
+            ],
+          };
+        }
+        return {
+          ...baseOv,
+          symbol: 'BTCUSDT',
+          period: per,
+          mark_price: 51940.2,
+          index_price: 51935.0,
+          funding_rate_pct: 0.0007,
+          liquidation_bands: [
+            {
+              leverage_tier: 50,
+              is_short_liquidation: true,
+              band_low: 51398.34,
+              band_high: 52490.3,
+              center_price: 51944.32,
+              intensity_usdt: 12_650_000,
+              intensity_pct: 72,
+              label: '50x 空头强平',
+            },
+          ],
+          funding_top_negative: [
+            {
+              symbol: 'DOGEUSDT',
+              mark_price: 0.152,
+              index_price: 0.152,
+              funding_rate_pct: -0.004,
+              annualized_pct: -4.38,
+              funding_interval_hours: 8,
+              next_funding_time_ms: 1796457600000,
+            },
+          ],
+        };
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+
+    // 1) Ticker tape preserves ETH 2 decimals & DOGE 5 decimals matching main price (#198)
+    const tape = document.querySelector('.ticker-tape') as HTMLElement;
+    expect(tape).toBeTruthy();
+    expect(await within(tape).findByText('3,620.20')).toBeInTheDocument();
+    expect(within(tape).getByText('0.15210')).toBeInTheDocument();
+
+    // Futures sym-header neutral positive funding rate (+0.0007%) uses PrimaryText instead of EmphasizeText (#205 sibling)
+    const futuresFundingEl = await screen.findByText('+0.0007%');
+    expect(futuresFundingEl).toHaveStyle({ color: 'var(--color-PrimaryText)' });
+
+    // 2) Navigate to 数据与异动
+    await user.click(screen.getByRole('button', { name: '数据与异动' }));
+
+    // BTCUSDT liquidation band keeps trailing zero on both endpoints (#198)
+    expect(await screen.findByText('51,398.34 ~ 52,490.30')).toBeInTheDocument();
+
+    // Neutral positive funding rate (+0.0007%) and mild negative (-0.0040%) are NOT colored red/green (#205)
+    const radarFundingVal = await screen.findByText('+0.0007%');
+    expect(radarFundingVal).toHaveStyle({ color: 'var(--color-PrimaryText)' });
+    expect(screen.getByText(/常规中性/)).toBeInTheDocument();
+    const mildNegVal = screen.getByText('-0.0040%');
+    expect(mildNegVal).toHaveStyle({ color: 'var(--color-PrimaryText)' });
+    expect(screen.getByText('0.15200')).toBeInTheDocument();
+
+    // Data tables are wrapped in .bn-table-scroll and wrapping containers prevent 390px overflow (#165)
+    const tables = Array.from(document.querySelectorAll('.ar-container table.bn-tbl'));
+    expect(tables.length).toBe(3);
+    for (const tbl of tables) {
+      expect(tbl.closest('.bn-table-scroll')).toBeTruthy();
+    }
+    const alarmBtn = screen.getByRole('button', { name: '点位闹钟设置' });
+    expect(alarmBtn.parentElement?.style.flexWrap).toBe('wrap');
+
+    // Switch to ETHUSDT: trailing zero preserved (1,421.86 ~ 1,425.30) and extreme funding (+0.0842%) uses EmphasizeText
+    const radar = document.querySelector('.ar-container') as HTMLElement;
+    await user.click(within(radar).getByRole('button', { name: 'ETHUSDT' }));
+    expect(await screen.findByText('1,421.86 ~ 1,425.30')).toBeInTheDocument();
+    const ethFundingVal = await screen.findByText('+0.0842%');
+    expect(ethFundingVal).toHaveStyle({ color: 'var(--color-EmphasizeText)' });
+    expect(screen.getByText(/极端多头拥挤/)).toBeInTheDocument();
+  }, 15000);
 });
