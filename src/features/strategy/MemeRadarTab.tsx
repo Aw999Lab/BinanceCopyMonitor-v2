@@ -1,0 +1,886 @@
+import { useEffect, useRef, useState } from 'react';
+import { formatUserErrorZh } from '../../bridge/formatZh';
+import type {
+  BcmBridge,
+  GoldenDogCandidate,
+  MemeRadarDashboardState,
+  MemeSniperConfig,
+  OnchainChain,
+} from '../../bridge/types';
+
+interface MemeRadarTabProps {
+  bridge: BcmBridge;
+}
+
+const CHAIN_OPTIONS: { id: OnchainChain; label: string }[] = [
+  { id: 'All', label: '全链 (SOL/BSC/Base)' },
+  { id: 'Solana', label: 'Solana' },
+  { id: 'Bsc', label: 'BSC' },
+  { id: 'Base', label: 'Base' },
+];
+
+function formatTokenPrice(price: number): string {
+  if (!Number.isFinite(price) || price <= 0) return '$0';
+  if (price >= 1) return `$${price.toFixed(4)}`;
+  if (price >= 0.0001) return `$${price.toFixed(6)}`;
+  return `$${price.toExponential(3)}`;
+}
+
+function formatCompactUsd(val: number): string {
+  if (!Number.isFinite(val)) return '$0';
+  if (val >= 1_000_000) return `$${(val / 1_000_000).toFixed(2)}M`;
+  if (val >= 1_000) return `$${(val / 1_000).toFixed(1)}K`;
+  return `$${val.toFixed(0)}`;
+}
+
+function sanitizeHttpsHref(url: string): string | null {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:' ? u.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
+  const [radarState, setRadarState] = useState<MemeRadarDashboardState | null>(null);
+  const [draftConfig, setDraftConfig] = useState<MemeSniperConfig | null>(null);
+  const [numDrafts, setNumDrafts] = useState({
+    budget: '50',
+    minLiq: '15000',
+    minScore: '65',
+    stopLoss: '35',
+    maxOpen: '5',
+  });
+  const [resetCapInput, setResetCapInput] = useState('500');
+  const [scanning, setScanning] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
+  const dirtyDraftRef = useRef(false);
+
+  const syncDraftFromConfig = (cfg: MemeSniperConfig) => {
+    dirtyDraftRef.current = false;
+    setDraftConfig(cfg);
+    setNumDrafts({
+      budget: String(cfg.budget_per_snipe_usdt),
+      minLiq: String(cfg.min_liquidity_usd),
+      minScore: String(cfg.min_score),
+      stopLoss: String(cfg.stop_loss_pct),
+      maxOpen: String(cfg.max_open_dogs),
+    });
+  };
+
+  useEffect(() => {
+    let mounted = true;
+    const seq = ++reqSeqRef.current;
+    void bridge.getMemeRadarState().then((st) => {
+      if (!mounted || seq !== reqSeqRef.current) return;
+      setRadarState(st);
+      if (!dirtyDraftRef.current) {
+        syncDraftFromConfig(st.config);
+        setResetCapInput(String(st.config.initial_capital_usdt));
+      }
+    });
+
+    let unlisten: (() => void) | undefined;
+    void bridge
+      .onMemeRadarUpdated((st) => {
+        if (!mounted) return;
+        setRadarState(st);
+      })
+      .then((fn) => {
+        if (!mounted) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      });
+
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, [bridge]);
+
+  const handleScanNow = async () => {
+    reqSeqRef.current += 1;
+    setScanning(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const next = await bridge.scanGoldenDogsNow();
+      setRadarState(next);
+      if (!dirtyDraftRef.current) {
+        syncDraftFromConfig(next.config);
+      }
+      setStatusMsg(`扫链完成：共发现 ${next.candidates.length} 个候选代币`);
+    } catch (err) {
+      setErrorMsg(`链上扫链失败: ${formatUserErrorZh(err)}`);
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const clampNum = (raw: string, min: number, max: number, fallback: number): number => {
+    const parsed = Number(raw.trim());
+    if (!raw.trim() || !Number.isFinite(parsed)) return fallback;
+    return Math.min(max, Math.max(min, parsed));
+  };
+
+  const handleSaveConfig = async () => {
+    if (!draftConfig) return;
+    reqSeqRef.current += 1;
+    setSaving(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    const payload: MemeSniperConfig = {
+      ...draftConfig,
+      budget_per_snipe_usdt: clampNum(
+        numDrafts.budget,
+        5,
+        5000,
+        draftConfig.budget_per_snipe_usdt,
+      ),
+      min_liquidity_usd: clampNum(
+        numDrafts.minLiq,
+        3000,
+        5_000_000,
+        draftConfig.min_liquidity_usd,
+      ),
+      min_score: Math.round(clampNum(numDrafts.minScore, 30, 95, draftConfig.min_score)),
+      stop_loss_pct: clampNum(numDrafts.stopLoss, 10, 80, draftConfig.stop_loss_pct),
+      max_open_dogs: Math.round(clampNum(numDrafts.maxOpen, 1, 10, draftConfig.max_open_dogs)),
+    };
+    try {
+      const next = await bridge.saveMemeSniperConfig(payload);
+      setRadarState(next);
+      syncDraftFromConfig(next.config);
+      setStatusMsg('链上 P 小将扫链与风控配置已保存');
+    } catch (err) {
+      setErrorMsg(`保存配置失败: ${formatUserErrorZh(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSnipe = async (cand: GoldenDogCandidate) => {
+    reqSeqRef.current += 1;
+    setBusyKey(cand.token_address);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const next = await bridge.paperSnipeGoldenDog(cand.token_address);
+      setRadarState(next);
+      setStatusMsg(`已模拟冲狗 ${cand.symbol}（零私钥本地记账）`);
+    } catch (err) {
+      setErrorMsg(`模拟冲狗被拦截: ${formatUserErrorZh(err)}`);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleClosePosition = async (positionId: string, symbol: string) => {
+    reqSeqRef.current += 1;
+    setBusyKey(positionId);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const next = await bridge.closePaperMemePosition(positionId);
+      setRadarState(next);
+      setStatusMsg(`已模拟卖出 ${symbol}`);
+    } catch (err) {
+      setErrorMsg(`模拟卖出失败: ${formatUserErrorZh(err)}`);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleResetPortfolio = async () => {
+    reqSeqRef.current += 1;
+    const cap = Number(resetCapInput);
+    const safeCap = Number.isFinite(cap) ? Math.min(1_000_000, Math.max(20, cap)) : 500;
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const next = await bridge.resetPaperMemePortfolio(safeCap);
+      setRadarState(next);
+      syncDraftFromConfig(next.config);
+      setResetCapInput(String(next.config.initial_capital_usdt));
+      setStatusMsg(`链上金狗模拟盘已重置为 ${safeCap} USDT`);
+    } catch (err) {
+      setErrorMsg(`重置失败: ${formatUserErrorZh(err)}`);
+    }
+  };
+
+  const handleCopyCa = async (cand: GoldenDogCandidate) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(cand.token_address);
+      }
+      setStatusMsg(`已复制 ${cand.symbol} 合约地址: ${cand.token_address}`);
+    } catch {
+      setStatusMsg(`合约地址 (${cand.symbol}): ${cand.token_address}`);
+    }
+  };
+
+  const portfolio = radarState?.portfolio;
+  const candidates = radarState?.candidates ?? [];
+  const heldAddrs = new Set(
+    (portfolio?.open_positions ?? []).map((p) => p.token_address.toLowerCase()),
+  );
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
+      {/* Security Disclaimer */}
+      <div
+        style={{
+          background: 'var(--color-CardBg)',
+          border: '1px solid var(--color-Line)',
+          borderRadius: 8,
+          padding: 14,
+          display: 'flex',
+          flexWrap: 'wrap',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: 10,
+        }}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+          <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--color-PrimaryText)' }}>
+            链上 P 小将 · 枯坐抓金狗雷达（SOL / BSC / Base · 零私钥纯模拟）
+          </div>
+          <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', overflowWrap: 'anywhere' }}>
+            数据源：DexScreener 公开热门流 + RugCheck (Solana) + GoPlus (EVM) 自动防貔貅/高税审计；严禁保存任何钱包私钥，不发起任何真实链上转账，所有“模拟冲狗”仅记入本地 SQLite 账本，支持翻倍自动出本 (2x 卖 50% + 保本移动止损)。
+          </div>
+        </div>
+        <button
+          type="button"
+          className="bn-btn-yellow"
+          disabled={scanning}
+          onClick={() => void handleScanNow()}
+          style={{ padding: '8px 14px', borderRadius: 6, fontWeight: 700, fontSize: 13 }}
+        >
+          {scanning ? '扫链审计中...' : '立即扫链'}
+        </button>
+      </div>
+
+      {(statusMsg || errorMsg || radarState?.last_error) && (
+        <div
+          style={{
+            padding: '8px 12px',
+            borderRadius: 6,
+            fontSize: 12,
+            background:
+              errorMsg || radarState?.last_error
+                ? 'rgba(246, 70, 93, 0.12)'
+                : 'rgba(46, 189, 133, 0.12)',
+            color:
+              errorMsg || radarState?.last_error ? 'var(--color-Sell)' : 'var(--color-Buy)',
+            border: `1px solid ${
+              errorMsg || radarState?.last_error
+                ? 'rgba(246, 70, 93, 0.35)'
+                : 'rgba(46, 189, 133, 0.35)'
+            }`,
+            overflowWrap: 'anywhere',
+          }}
+        >
+          {errorMsg ?? radarState?.last_error ?? statusMsg}
+        </div>
+      )}
+
+      {/* Config & Paper Account Controls */}
+      {draftConfig && (
+        <section
+          style={{
+            background: 'var(--color-CardBg)',
+            border: '1px solid var(--color-Line)',
+            borderRadius: 8,
+            padding: 14,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 12,
+            minWidth: 0,
+          }}
+        >
+          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <h2 style={{ fontSize: 14, fontWeight: 700, margin: 0 }}>
+              1. 扫链筛选条件与模拟资金管理
+            </h2>
+            <div className="num" style={{ fontSize: 12, color: 'var(--color-PrimaryYellow)', fontWeight: 700 }}>
+              总净值 {portfolio ? portfolio.equity_usdt.toFixed(2) : '500.00'} U · 可用{' '}
+              {portfolio ? portfolio.cash_usdt.toFixed(2) : '500.00'} U · 已实现盈亏{' '}
+              {portfolio
+                ? `${portfolio.realized_pnl_usdt >= 0 ? '+' : ''}${portfolio.realized_pnl_usdt.toFixed(2)}`
+                : '+0.00'}{' '}
+              U
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, fontSize: 12 }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                aria-label="开启 30s 后台自动扫链"
+                type="checkbox"
+                checked={draftConfig.auto_scan_enabled}
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
+                  setDraftConfig({ ...draftConfig, auto_scan_enabled: e.target.checked });
+                }}
+                style={{ accentColor: '#FCD535' }}
+              />
+              <span>30s 后台自动扫链</span>
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                aria-label="高分过审自动模拟冲狗"
+                type="checkbox"
+                checked={draftConfig.auto_paper_snipe}
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
+                  setDraftConfig({ ...draftConfig, auto_paper_snipe: e.target.checked });
+                }}
+                style={{ accentColor: '#FCD535' }}
+              />
+              <span>高分过审自动模拟冲狗</span>
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                aria-label="翻倍自动出本"
+                type="checkbox"
+                checked={draftConfig.double_take_half}
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
+                  setDraftConfig({ ...draftConfig, double_take_half: e.target.checked });
+                }}
+                style={{ accentColor: '#FCD535' }}
+              />
+              <span>翻倍自动出本 (≥2x 卖一半 · 止损上移 1.05x)</span>
+            </label>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {CHAIN_OPTIONS.map((ch) => {
+              const active = draftConfig.chain === ch.id;
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => {
+                    dirtyDraftRef.current = true;
+                    setDraftConfig({ ...draftConfig, chain: ch.id });
+                  }}
+                  style={{
+                    padding: '4px 10px',
+                    borderRadius: 4,
+                    fontSize: 12,
+                    fontWeight: active ? 700 : 500,
+                    cursor: 'pointer',
+                    background: active ? 'rgba(252, 213, 53, 0.16)' : 'var(--color-Input)',
+                    color: active ? 'var(--color-PrimaryYellow)' : 'var(--color-PrimaryText)',
+                    border: `1px solid ${active ? 'var(--color-PrimaryYellow)' : 'var(--color-Line)'}`,
+                  }}
+                >
+                  {ch.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+              gap: 10,
+              fontSize: 12,
+            }}
+          >
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>单笔模拟预算 (USDT)</span>
+              <input
+                aria-label="单笔模拟预算 (USDT)"
+                type="text"
+                inputMode="decimal"
+                value={numDrafts.budget}
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
+                  setNumDrafts((p) => ({ ...p, budget: e.target.value }));
+                }}
+                style={{
+                  background: 'var(--color-Input)',
+                  color: 'var(--color-PrimaryText)',
+                  border: '1px solid var(--color-Line)',
+                  borderRadius: 4,
+                  padding: '6px 8px',
+                }}
+              />
+            </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>最低流动性 (USD)</span>
+              <input
+                aria-label="最低流动性 (USD)"
+                type="text"
+                inputMode="numeric"
+                value={numDrafts.minLiq}
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
+                  setNumDrafts((p) => ({ ...p, minLiq: e.target.value }));
+                }}
+                style={{
+                  background: 'var(--color-Input)',
+                  color: 'var(--color-PrimaryText)',
+                  border: '1px solid var(--color-Line)',
+                  borderRadius: 4,
+                  padding: '6px 8px',
+                }}
+              />
+            </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>最低金狗评分 (30–95)</span>
+              <input
+                aria-label="最低金狗评分"
+                type="text"
+                inputMode="numeric"
+                value={numDrafts.minScore}
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
+                  setNumDrafts((p) => ({ ...p, minScore: e.target.value }));
+                }}
+                style={{
+                  background: 'var(--color-Input)',
+                  color: 'var(--color-PrimaryText)',
+                  border: '1px solid var(--color-Line)',
+                  borderRadius: 4,
+                  padding: '6px 8px',
+                }}
+              />
+            </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>硬止损跌幅 (%)</span>
+              <input
+                aria-label="硬止损跌幅 (%)"
+                type="text"
+                inputMode="decimal"
+                value={numDrafts.stopLoss}
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
+                  setNumDrafts((p) => ({ ...p, stopLoss: e.target.value }));
+                }}
+                style={{
+                  background: 'var(--color-Input)',
+                  color: 'var(--color-PrimaryText)',
+                  border: '1px solid var(--color-Line)',
+                  borderRadius: 4,
+                  padding: '6px 8px',
+                }}
+              />
+            </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>最大同时持有数 (1–10)</span>
+              <input
+                aria-label="最大同时持有数"
+                type="text"
+                inputMode="numeric"
+                value={numDrafts.maxOpen}
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
+                  setNumDrafts((p) => ({ ...p, maxOpen: e.target.value }));
+                }}
+                style={{
+                  background: 'var(--color-Input)',
+                  color: 'var(--color-PrimaryText)',
+                  border: '1px solid var(--color-Line)',
+                  borderRadius: 4,
+                  padding: '6px 8px',
+                }}
+              />
+            </label>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+              <button
+                type="button"
+                className="bn-btn-yellow"
+                disabled={saving}
+                onClick={() => void handleSaveConfig()}
+                style={{ padding: '6px 14px', borderRadius: 4, fontSize: 12, fontWeight: 700 }}
+              >
+                {saving ? '保存中...' : '保存扫链配置'}
+              </button>
+              {radarState && radarState.last_scan_ms > 0 && (
+                <span className="num" style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                  最近扫描：{new Date(radarState.last_scan_ms).toLocaleTimeString('zh-CN', { hour12: false })}
+                </span>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+              <input
+                aria-label="链上金狗模拟盘初始资金"
+                type="text"
+                inputMode="decimal"
+                value={resetCapInput}
+                onChange={(e) => setResetCapInput(e.target.value)}
+                style={{
+                  width: 86,
+                  background: 'var(--color-Input)',
+                  color: 'var(--color-PrimaryText)',
+                  border: '1px solid var(--color-Line)',
+                  borderRadius: 4,
+                  padding: '5px 8px',
+                  fontSize: 12,
+                }}
+              />
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => void handleResetPortfolio()}
+              >
+                重置模拟盘
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Candidate Radar Cards */}
+      <section
+        style={{
+          background: 'var(--color-CardBg)',
+          border: '1px solid var(--color-Line)',
+          borderRadius: 8,
+          padding: 14,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+          minWidth: 0,
+        }}
+      >
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+          <h2 style={{ fontSize: 14, fontWeight: 700, margin: 0 }}>
+            2. 链上金狗雷达候选池 ({candidates.length})
+          </h2>
+          <span style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+            按 0–100 综合金狗分降序排列 · 高危貔貅盘自动拦截
+          </span>
+        </div>
+
+        {candidates.length === 0 ? (
+          <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', padding: '12px 0' }}>
+            暂未扫描到候选代币，请点击右上角「立即扫链」抓取公开 DEX 异动流。
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {candidates.map((cand) => {
+              const held = heldAddrs.has(cand.token_address.toLowerCase());
+              const safeUrl = sanitizeHttpsHref(cand.dex_url);
+              const scoreColor = !cand.audit.passed
+                ? 'var(--color-Sell)'
+                : cand.score >= 80
+                  ? 'var(--color-Buy)'
+                  : 'var(--color-PrimaryYellow)';
+              return (
+                <div
+                  key={`${cand.chain}-${cand.token_address}`}
+                  style={{
+                    border: '1px solid var(--color-Line)',
+                    borderRadius: 6,
+                    padding: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                    minWidth: 0,
+                  }}
+                >
+                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      <strong style={{ fontSize: 14, color: 'var(--color-PrimaryText)' }}>
+                        {cand.symbol}
+                      </strong>
+                      <span style={{ fontSize: 12, color: 'var(--color-SecondaryText)' }}>
+                        {cand.name}
+                      </span>
+                      <span
+                        className="micro-badge"
+                        style={{
+                          textTransform: 'uppercase',
+                          background: 'rgba(132, 142, 156, 0.16)',
+                          color: 'var(--color-SecondaryText)',
+                        }}
+                      >
+                        {cand.chain}
+                      </span>
+                      <span
+                        className="micro-badge num"
+                        style={{
+                          fontWeight: 700,
+                          color: scoreColor,
+                          background: !cand.audit.passed
+                            ? 'rgba(246, 70, 93, 0.14)'
+                            : 'rgba(252, 213, 53, 0.14)',
+                        }}
+                      >
+                        {cand.score}分 · {cand.grade}
+                      </span>
+                      <span
+                        className="micro-badge"
+                        style={{
+                          fontWeight: 700,
+                          color: cand.audit.passed ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                          background: cand.audit.passed
+                            ? 'rgba(46, 189, 133, 0.14)'
+                            : 'rgba(246, 70, 93, 0.16)',
+                        }}
+                      >
+                        {cand.audit.passed
+                          ? `审计安全通过 (${cand.audit.provider})`
+                          : `高危拦截 (${cand.audit.provider})`}
+                      </span>
+                    </div>
+
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        className="bn-btn-yellow"
+                        disabled={!cand.audit.passed || held || busyKey === cand.token_address}
+                        onClick={() => void handleSnipe(cand)}
+                        style={{
+                          padding: '5px 12px',
+                          borderRadius: 4,
+                          fontSize: 12,
+                          fontWeight: 700,
+                          opacity: !cand.audit.passed || held ? 0.5 : 1,
+                        }}
+                      >
+                        {!cand.audit.passed
+                          ? '高危禁止冲'
+                          : held
+                            ? '已在模拟仓'
+                            : busyKey === cand.token_address
+                              ? '下单中...'
+                              : '模拟冲狗'}
+                      </button>
+                      <button
+                        type="button"
+                        className="bn-tiny-btn"
+                        onClick={() => void handleCopyCa(cand)}
+                      >
+                        复制 CA
+                      </button>
+                      {safeUrl && (
+                        <a
+                          href={safeUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="bn-tiny-btn"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          DexScreener ↗
+                        </a>
+                      )}
+                    </div>
+                  </div>
+
+                  <div
+                    className="num"
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: 12,
+                      fontSize: 11,
+                      color: 'var(--color-SecondaryText)',
+                    }}
+                  >
+                    <span>现价 {formatTokenPrice(cand.price_usd)}</span>
+                    <span>池子 {formatCompactUsd(cand.liquidity_usd)}</span>
+                    <span>FDV {formatCompactUsd(cand.fdv_usd)}</span>
+                    <span>1h量 {formatCompactUsd(cand.vol_h1_usd)}</span>
+                    <span
+                      style={{
+                        color:
+                          cand.price_change_m5_pct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                      }}
+                    >
+                      5m {cand.price_change_m5_pct >= 0 ? '+' : ''}
+                      {cand.price_change_m5_pct.toFixed(1)}%
+                    </span>
+                    <span
+                      style={{
+                        color:
+                          cand.price_change_h1_pct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                      }}
+                    >
+                      1h {cand.price_change_h1_pct >= 0 ? '+' : ''}
+                      {cand.price_change_h1_pct.toFixed(1)}%
+                    </span>
+                    <span>
+                      1h 买/卖 {cand.buys_h1}/{cand.sells_h1}
+                    </span>
+                    <span>
+                      税率 买{cand.audit.buy_tax_pct.toFixed(1)}% / 卖{cand.audit.sell_tax_pct.toFixed(1)}%
+                    </span>
+                  </div>
+
+                  <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', overflowWrap: 'anywhere' }}>
+                    {(cand.audit.risk_flags.length > 0 ? cand.audit.risk_flags : cand.reasons).join(' · ')}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Open Paper Positions & Closed Trades */}
+      <section className="as-portfolio-grid">
+        <div
+          style={{
+            background: 'var(--color-CardBg)',
+            border: '1px solid var(--color-Line)',
+            borderRadius: 8,
+            padding: 14,
+            minWidth: 0,
+          }}
+        >
+          <h3 style={{ fontSize: 14, fontWeight: 700, margin: '0 0 10px' }}>
+            3. 土狗模拟持仓 ({portfolio?.open_positions.length ?? 0})
+          </h3>
+          {!portfolio || portfolio.open_positions.length === 0 ? (
+            <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }}>
+              暂无模拟持仓，可在上方安全通过的候选币卡片点击「模拟冲狗」。
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {portfolio.open_positions.map((pos) => (
+                <div
+                  key={pos.id}
+                  style={{
+                    border: '1px solid var(--color-Line)',
+                    borderRadius: 6,
+                    padding: 10,
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 13 }}>{pos.symbol}</strong>
+                      <span style={{ fontSize: 11, color: 'var(--color-SecondaryText)' }}>
+                        ({pos.chain})
+                      </span>
+                      {pos.doubled_principal_out && (
+                        <span
+                          className="micro-badge"
+                          style={{
+                            color: 'var(--color-Buy)',
+                            background: 'rgba(46, 189, 133, 0.16)',
+                            fontWeight: 700,
+                          }}
+                        >
+                          已翻倍出本
+                        </span>
+                      )}
+                    </div>
+                    <div className="num" style={{ fontSize: 11, color: 'var(--color-SecondaryText)' }}>
+                      成本 {formatTokenPrice(pos.entry_price_usd)} · 现价{' '}
+                      {formatTokenPrice(pos.current_price_usd)} · 止损{' '}
+                      {formatTokenPrice(pos.stop_loss_price_usd)} · 投入 {pos.cost_usdt.toFixed(2)}U
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <span
+                      className="num"
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 700,
+                        color:
+                          pos.unrealized_pnl_usdt >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                      }}
+                    >
+                      {pos.unrealized_pnl_usdt >= 0 ? '+' : ''}
+                      {pos.unrealized_pnl_usdt.toFixed(2)}U ({pos.unrealized_pnl_pct.toFixed(1)}%)
+                    </span>
+                    <button
+                      type="button"
+                      className="bn-tiny-btn"
+                      disabled={busyKey === pos.id}
+                      onClick={() => void handleClosePosition(pos.id, pos.symbol)}
+                    >
+                      {busyKey === pos.id ? '卖出中...' : '立即模拟卖出'}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div
+          style={{
+            background: 'var(--color-CardBg)',
+            border: '1px solid var(--color-Line)',
+            borderRadius: 8,
+            padding: 14,
+            minWidth: 0,
+            overflowX: 'auto',
+          }}
+        >
+          <h3 style={{ fontSize: 14, fontWeight: 700, margin: '0 0 10px' }}>
+            4. 最近模拟冲狗结算 ({portfolio?.closed_trades.length ?? 0})
+          </h3>
+          {!portfolio || portfolio.closed_trades.length === 0 ? (
+            <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }}>
+              暂无已结算土狗交易。
+            </div>
+          ) : (
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11 }}>
+              <thead>
+                <tr style={{ color: 'var(--color-SecondaryText)', textAlign: 'left' }}>
+                  <th style={{ padding: '4px 6px' }}>代币</th>
+                  <th style={{ padding: '4px 6px' }}>入场 → 退出</th>
+                  <th style={{ padding: '4px 6px' }}>净盈亏</th>
+                  <th style={{ padding: '4px 6px' }}>原因</th>
+                </tr>
+              </thead>
+              <tbody className="num">
+                {portfolio.closed_trades.slice(0, 12).map((tr) => (
+                  <tr key={tr.id} style={{ borderTop: '1px solid var(--color-Line)' }}>
+                    <td style={{ padding: '5px 6px', fontWeight: 600 }}>
+                      {tr.symbol} ({tr.chain})
+                    </td>
+                    <td style={{ padding: '5px 6px' }}>
+                      {formatTokenPrice(tr.entry_price_usd)} → {formatTokenPrice(tr.exit_price_usd)}
+                    </td>
+                    <td
+                      style={{
+                        padding: '5px 6px',
+                        fontWeight: 600,
+                        color: tr.pnl_usdt >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                      }}
+                    >
+                      {tr.pnl_usdt >= 0 ? '+' : ''}
+                      {tr.pnl_usdt.toFixed(2)}U ({tr.pnl_pct.toFixed(1)}%)
+                    </td>
+                    <td style={{ padding: '5px 6px', color: 'var(--color-SecondaryText)' }}>
+                      {tr.close_reason}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

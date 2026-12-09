@@ -30,6 +30,9 @@ export default defineConfig({
     setupFiles: './src/setupTests.ts',
     css: true,
     testTimeout: 15000,
+    ...(process.env.BCM_VITEST_MAX_WORKERS
+      ? { maxWorkers: Number(process.env.BCM_VITEST_MAX_WORKERS), minWorkers: 1 }
+      : {}),
     exclude: ['**/node_modules/**', '**/dist/**', ...(isInsideWorktree ? [] : ['**/.worktrees/**'])],
   },
 });

@@ -3,10 +3,12 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { buildDemoMemeRadarState } from './bridge/demoFixtures';
 import type { BcmBridge, DerivativesOverview } from './bridge/types';
 import { SquareView } from './features/square/SquareView';
 
 function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
+  let memeState = buildDemoMemeRadarState();
   let tickerListener: ((ticks: Awaited<ReturnType<BcmBridge['getInitialTicks']>>) => void) | null = null;
   let alertListener: ((ev: {
     id: string;
@@ -585,6 +587,11 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
           model: 'gpt-4o-mini',
           timeout_secs: 6,
         },
+        event_catalyst: {
+          catalyst_note: '',
+          bias: 'Neutral',
+          pause_before_macro_event: false,
+        },
       },
       portfolio: {
         initial_capital_usdt: 1000,
@@ -715,6 +722,25 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
         equity_curve: [{ timestamp_ms: 1, equity_usdt: 1000, drawdown_pct: 0 }],
         trades: [],
       },
+      {
+        symbol: 'BTCUSDT',
+        interval: '15m',
+        preset: 'EventDrivenAoying',
+        preset_label: '事件驱动 · 熬鹰预期差 (催化剂+极端情绪)',
+        high_risk: false,
+        bar_count: 240,
+        initial_capital_usdt: 1000,
+        final_equity_usdt: 1184,
+        total_return_pct: 18.4,
+        max_drawdown_pct: 3.6,
+        win_rate_pct: 62.5,
+        profit_factor: 2.42,
+        sharpe_ratio: 2.31,
+        total_trades: 16,
+        liquidation_count: 0,
+        equity_curve: [{ timestamp_ms: 1, equity_usdt: 1000, drawdown_pct: 0 }, { timestamp_ms: 2, equity_usdt: 1184, drawdown_pct: 0.5 }],
+        trades: [],
+      },
     ]),
     resetPaperPortfolio: vi.fn().mockImplementation(async (cap) => ({
       config: {
@@ -735,6 +761,11 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
           endpoint_url: 'https://api.openai.com/v1/chat/completions',
           model: 'gpt-4o-mini',
           timeout_secs: 6,
+        },
+        event_catalyst: {
+          catalyst_note: '',
+          bias: 'Neutral',
+          pause_before_macro_event: false,
         },
       },
       portfolio: {
@@ -771,6 +802,11 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
           model: 'gpt-4o-mini',
           timeout_secs: 6,
         },
+        event_catalyst: {
+          catalyst_note: '',
+          bias: 'Neutral',
+          pause_before_macro_event: false,
+        },
       },
       portfolio: {
         initial_capital_usdt: 1000,
@@ -791,6 +827,98 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       message: 'Binance Futures Testnet 连通正常，可用测试保证金 4800.00 USDT',
     }),
     onStrategyStateUpdated: vi.fn().mockResolvedValue(() => {}),
+    getMemeRadarState: vi.fn().mockImplementation(async () => structuredClone(memeState)),
+    saveMemeSniperConfig: vi.fn().mockImplementation(async (config) => {
+      memeState = { ...memeState, config: structuredClone(config) };
+      return structuredClone(memeState);
+    }),
+    scanGoldenDogsNow: vi.fn().mockImplementation(async () => {
+      memeState = { ...memeState, last_scan_ms: 1796540005000, last_error: null };
+      return structuredClone(memeState);
+    }),
+    paperSnipeGoldenDog: vi.fn().mockImplementation(async (tokenAddress: string) => {
+      const cand = memeState.candidates.find(
+        (c) => c.token_address.toLowerCase() === tokenAddress.toLowerCase(),
+      );
+      if (!cand) throw new Error('未找到代币');
+      if (!cand.audit.passed) throw new Error('未通过安全审计');
+      const spend = memeState.config.budget_per_snipe_usdt;
+      const pos = {
+        id: `meme-mock-${cand.symbol}`,
+        chain: cand.chain,
+        token_address: cand.token_address,
+        symbol: cand.symbol,
+        name: cand.name,
+        entry_price_usd: cand.price_usd * 1.015,
+        current_price_usd: cand.price_usd,
+        qty: spend / (cand.price_usd * 1.015),
+        cost_usdt: spend + 0.25,
+        realized_usdt: 0,
+        doubled_principal_out: false,
+        stop_loss_price_usd: cand.price_usd * 0.65,
+        unrealized_pnl_usdt: -0.99,
+        unrealized_pnl_pct: -1.97,
+        dex_url: cand.dex_url,
+        opened_at_ms: 1796540006000,
+      };
+      memeState = {
+        ...memeState,
+        portfolio: {
+          ...memeState.portfolio,
+          cash_usdt: memeState.portfolio.cash_usdt - pos.cost_usdt,
+          open_positions: [...memeState.portfolio.open_positions, pos],
+        },
+      };
+      return structuredClone(memeState);
+    }),
+    closePaperMemePosition: vi.fn().mockImplementation(async (positionId: string) => {
+      const pos = memeState.portfolio.open_positions.find((p) => p.id === positionId);
+      if (!pos) throw new Error('未找到持仓');
+      const proceeds = pos.qty * pos.current_price_usd * 0.985 - 0.25;
+      const pnl = proceeds - pos.cost_usdt;
+      memeState = {
+        ...memeState,
+        portfolio: {
+          ...memeState.portfolio,
+          cash_usdt: memeState.portfolio.cash_usdt + proceeds,
+          realized_pnl_usdt: memeState.portfolio.realized_pnl_usdt + pnl,
+          open_positions: memeState.portfolio.open_positions.filter((p) => p.id !== positionId),
+          closed_trades: [
+            {
+              id: pos.id,
+              chain: pos.chain,
+              symbol: pos.symbol,
+              entry_price_usd: pos.entry_price_usd,
+              exit_price_usd: pos.current_price_usd,
+              cost_usdt: pos.cost_usdt,
+              pnl_usdt: pnl,
+              pnl_pct: (pnl / pos.cost_usdt) * 100,
+              close_reason: '手动模拟卖出',
+              opened_at_ms: pos.opened_at_ms,
+              closed_at_ms: 1796540007000,
+            },
+            ...memeState.portfolio.closed_trades,
+          ],
+        },
+      };
+      return structuredClone(memeState);
+    }),
+    resetPaperMemePortfolio: vi.fn().mockImplementation(async (cap: number) => {
+      memeState = {
+        ...memeState,
+        config: { ...memeState.config, initial_capital_usdt: cap },
+        portfolio: {
+          initial_capital_usdt: cap,
+          cash_usdt: cap,
+          equity_usdt: cap,
+          realized_pnl_usdt: 0,
+          open_positions: [],
+          closed_trades: [],
+        },
+      };
+      return structuredClone(memeState);
+    }),
+    onMemeRadarUpdated: vi.fn().mockResolvedValue(() => {}),
     ...overrides,
   };
 }
@@ -2464,8 +2592,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(await screen.findByRole('button', { name: 'AI 策略' }));
     expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
 
-    // 1) Run 4-preset backtest comparison
-    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
+    // 1) Run 5-preset backtest comparison
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
     expect(bridge.compareStrategyPresets).toHaveBeenCalledWith(
       'BTCUSDT',
       '15m',
@@ -2973,7 +3101,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(container.querySelector('.as-container')).toBeTruthy();
     expect(container.querySelector('.as-portfolio-grid')).toBeTruthy();
 
-    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
     expect(await screen.findByText('高爆仓风险')).toBeInTheDocument();
     expect(container.querySelector('.as-backtest-split')).toBeTruthy();
 
@@ -3314,7 +3442,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     await user.click(screen.getByRole('button', { name: 'AI 策略' }));
     expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
     expect(await screen.findByText('高爆仓风险')).toBeInTheDocument();
 
     // Return to 合约: 5m interval and SOLUSDT must be preserved without reverting to 15m or refetching fresh cache
@@ -6724,5 +6852,55 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     } finally {
       vi.useRealTimers();
     }
+  }, 15000);
+
+  it('configures EventDrivenAoying catalyst & operates on-chain meme radar paper sniper (#315)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: 'AI 策略' }));
+    expect(await screen.findByText(/AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管/)).toBeInTheDocument();
+
+    // 1) Configure EventDrivenAoying + catalyst bias + note and save
+    await user.selectOptions(screen.getByLabelText('主执行策略预设'), 'EventDrivenAoying');
+    await user.selectOptions(screen.getByLabelText('事件催化剂预期方向'), 'Bullish');
+    await user.type(screen.getByLabelText('核心事件催化剂笔记'), 'ETF 催化预期发酵');
+    await user.click(screen.getByRole('button', { name: '仅保存配置 / 停止托管' }));
+
+    await waitFor(() => {
+      expect(bridge.saveStrategyConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          preset: 'EventDrivenAoying',
+          event_catalyst: expect.objectContaining({
+            bias: 'Bullish',
+            catalyst_note: 'ETF 催化预期发酵',
+          }),
+        }),
+      );
+    });
+
+    // 2) Switch to 链上 P 小将 · 枯坐抓金狗 tab, scan & test paper snipe + rug block + close
+    await user.click(screen.getByRole('button', { name: '链上 P 小将 · 枯坐抓金狗' }));
+    expect(await screen.findByText(/链上 P 小将 · 枯坐抓金狗雷达/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '立即扫链' }));
+    expect(bridge.scanGoldenDogsNow).toHaveBeenCalled();
+
+    expect(await screen.findByText('GOLDDOG')).toBeInTheDocument();
+    expect(screen.getByText('RUGTRAP')).toBeInTheDocument();
+    const rugBlockedBtn = screen.getByRole('button', { name: '高危禁止冲' });
+    expect(rugBlockedBtn).toBeDisabled();
+
+    const snipeBtns = screen.getAllByRole('button', { name: '模拟冲狗' });
+    await user.click(snipeBtns[0]);
+    expect(bridge.paperSnipeGoldenDog).toHaveBeenCalledWith(
+      '7xKpDemoGoldenDogSolMint111111111111111111',
+    );
+    expect(await screen.findByText(/3\. 土狗模拟持仓 \(1\)/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '立即模拟卖出' }));
+    expect(bridge.closePaperMemePosition).toHaveBeenCalled();
+    expect(await screen.findByText(/4\. 最近模拟冲狗结算 \(1\)/)).toBeInTheDocument();
   }, 15000);
 });

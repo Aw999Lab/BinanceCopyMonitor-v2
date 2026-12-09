@@ -3,7 +3,7 @@ use crate::backtest::{
     ratchet_breakeven_stop, SimulatedTrade,
 };
 use crate::risk::{RiskGuard, StrategyConfig, StrategyRiskConfig};
-use crate::strategies::{evaluate_signal_at, MarketRegime, SignalAction};
+use crate::strategies::{evaluate_signal_at_with_event, MarketRegime, SignalAction};
 use crate::testnet::{TestnetBalanceInfo, TestnetPosition};
 use bcm_core::{default_symbol_trade_spec, quantize_to_step, KlineBar, PositionSideLabel, SymbolTradeSpec};
 use serde::{Deserialize, Serialize};
@@ -788,13 +788,14 @@ impl PaperPortfolio {
             })
             .unwrap_or(0.0);
 
-        let sig = evaluate_signal_at(
+        let sig = evaluate_signal_at_with_event(
             cfg.preset,
             bars,
             bars.len().saturating_sub(1),
             existing.as_ref().map(|p| p.side),
             unrealized_r,
             existing.as_ref().map(|p| p.pyramid_count).unwrap_or(0),
+            Some(&cfg.event_catalyst),
         );
         self.last_regime = sig.regime;
 

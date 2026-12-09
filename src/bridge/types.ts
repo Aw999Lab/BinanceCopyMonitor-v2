@@ -14,6 +14,7 @@ import type { AppUpdateInfo } from '../../src-tauri/crates/bcm-app/bindings/AppU
 import type { AppUpdateProgress } from '../../src-tauri/crates/bcm-app/bindings/AppUpdateProgress';
 import type { FuturesKlineUpdate } from '../../src-tauri/crates/bcm-app/bindings/FuturesKlineUpdate';
 import type { FuturesMarkPriceUpdate } from '../../src-tauri/crates/bcm-core/bindings/FuturesMarkPriceUpdate';
+import type { MemeRadarDashboardState } from '../../src-tauri/crates/bcm-app/bindings/MemeRadarDashboardState';
 import type { RuntimeProfileInfo } from '../../src-tauri/crates/bcm-app/bindings/RuntimeProfileInfo';
 import type { SecretStatus } from '../../src-tauri/crates/bcm-app/bindings/SecretStatus';
 import type { StrategyDashboardState } from '../../src-tauri/crates/bcm-app/bindings/StrategyDashboardState';
@@ -22,9 +23,18 @@ import type { TestChannelResult } from '../../src-tauri/crates/bcm-app/bindings/
 import type { AiFilterConfig } from '../../src-tauri/crates/bcm-strategy/bindings/AiFilterConfig';
 import type { AutoPosition } from '../../src-tauri/crates/bcm-strategy/bindings/AutoPosition';
 import type { BacktestReport } from '../../src-tauri/crates/bcm-strategy/bindings/BacktestReport';
+import type { ClosedMemeTrade } from '../../src-tauri/crates/bcm-strategy/bindings/ClosedMemeTrade';
 import type { EquityPoint } from '../../src-tauri/crates/bcm-strategy/bindings/EquityPoint';
+import type { EventCatalystBias } from '../../src-tauri/crates/bcm-strategy/bindings/EventCatalystBias';
+import type { EventCatalystConfig } from '../../src-tauri/crates/bcm-strategy/bindings/EventCatalystConfig';
 import type { ExecutionMode } from '../../src-tauri/crates/bcm-strategy/bindings/ExecutionMode';
+import type { GoldenDogCandidate } from '../../src-tauri/crates/bcm-strategy/bindings/GoldenDogCandidate';
 import type { MarketRegime } from '../../src-tauri/crates/bcm-strategy/bindings/MarketRegime';
+import type { MemeSecurityAudit } from '../../src-tauri/crates/bcm-strategy/bindings/MemeSecurityAudit';
+import type { MemeSniperConfig } from '../../src-tauri/crates/bcm-strategy/bindings/MemeSniperConfig';
+import type { MemeSniperPortfolio } from '../../src-tauri/crates/bcm-strategy/bindings/MemeSniperPortfolio';
+import type { OnchainChain } from '../../src-tauri/crates/bcm-strategy/bindings/OnchainChain';
+import type { PaperMemePosition } from '../../src-tauri/crates/bcm-strategy/bindings/PaperMemePosition';
 import type { PaperPortfolio } from '../../src-tauri/crates/bcm-strategy/bindings/PaperPortfolio';
 import type { SimulatedTrade } from '../../src-tauri/crates/bcm-strategy/bindings/SimulatedTrade';
 import type { StrategyConfig } from '../../src-tauri/crates/bcm-strategy/bindings/StrategyConfig';
@@ -102,15 +112,19 @@ export type {
   CopySizingResult,
   DerivativesOverview,
   DeviationStatus,
+  ClosedMemeTrade,
   DispatchOutcome,
   ElfAnomalyItem,
   EndpointHealth,
   EquityPoint,
+  EventCatalystBias,
+  EventCatalystConfig,
   ExecutionMode,
   FundingRateRankItem,
   FuturesKlineUpdate,
   FuturesMarketSnapshot,
   FuturesMarkPriceUpdate,
+  GoldenDogCandidate,
   KlineBar,
   LiquidationClusterBand,
   LiquidationOrderTick,
@@ -119,9 +133,15 @@ export type {
   LobbyTraderCard,
   LongShortRatioPoint,
   MarketRegime,
+  MemeRadarDashboardState,
+  MemeSecurityAudit,
+  MemeSniperConfig,
+  MemeSniperPortfolio,
   OiSeriesPoint,
+  OnchainChain,
   OrderBookLevel,
   OrderBookSnapshot,
+  PaperMemePosition,
   PaperPortfolio,
   PersonalAccountSnapshot,
   PersonalPosition,
@@ -270,4 +290,12 @@ export interface BcmBridge {
   triggerStrategyKillSwitch(): Promise<StrategyDashboardState>;
   testTestnetConnection(): Promise<TestChannelResult>;
   onStrategyStateUpdated(cb: (state: StrategyDashboardState) => void): Promise<() => void>;
+
+  getMemeRadarState(): Promise<MemeRadarDashboardState>;
+  saveMemeSniperConfig(config: MemeSniperConfig): Promise<MemeRadarDashboardState>;
+  scanGoldenDogsNow(): Promise<MemeRadarDashboardState>;
+  paperSnipeGoldenDog(tokenAddress: string): Promise<MemeRadarDashboardState>;
+  closePaperMemePosition(positionId: string): Promise<MemeRadarDashboardState>;
+  resetPaperMemePortfolio(initialCapitalUsdt: number): Promise<MemeRadarDashboardState>;
+  onMemeRadarUpdated(cb: (state: MemeRadarDashboardState) => void): Promise<() => void>;
 }

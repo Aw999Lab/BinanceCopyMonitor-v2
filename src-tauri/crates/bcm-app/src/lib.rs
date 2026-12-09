@@ -273,6 +273,7 @@ pub fn run() {
             anomaly_worker::spawn_anomaly_monitor(app.handle().clone(), state.clone());
             square_poller::spawn_square_monitor_poller(app.handle().clone(), state.clone());
             strategy_worker::spawn_strategy_worker(app.handle().clone(), state.clone());
+            strategy_worker::spawn_meme_radar_worker(app.handle().clone(), state.clone());
 
             let mut rx = state.ticker_tx.subscribe();
             let app_handle = app.handle().clone();
@@ -373,6 +374,12 @@ pub fn run() {
             commands::reset_paper_portfolio,
             commands::trigger_strategy_kill_switch,
             commands::test_testnet_connection,
+            commands::get_meme_radar_state,
+            commands::save_meme_sniper_config,
+            commands::scan_golden_dogs_now,
+            commands::paper_snipe_golden_dog,
+            commands::close_paper_meme_position,
+            commands::reset_paper_meme_portfolio,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Binance Copy Monitor Tauri application");

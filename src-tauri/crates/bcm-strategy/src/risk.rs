@@ -13,6 +13,7 @@ pub enum StrategyPreset {
     TrendBreakout,
     MeanReversion,
     CompoundRollingExp,
+    EventDrivenAoying,
 }
 
 impl StrategyPreset {
@@ -22,6 +23,7 @@ impl StrategyPreset {
             Self::TrendBreakout => "趋势突破跟踪 (低回撤)",
             Self::MeanReversion => "均值回归反打 (高胜率)",
             Self::CompoundRollingExp => "小资金浮盈滚仓实验 (高风险)",
+            Self::EventDrivenAoying => "事件驱动 · 熬鹰预期差 (情绪反打)",
         }
     }
 
@@ -29,14 +31,33 @@ impl StrategyPreset {
         matches!(self, Self::CompoundRollingExp)
     }
 
-    pub fn all() -> [StrategyPreset; 4] {
+    pub fn all() -> [StrategyPreset; 5] {
         [
             StrategyPreset::RegimeAdaptive,
             StrategyPreset::TrendBreakout,
             StrategyPreset::MeanReversion,
             StrategyPreset::CompoundRollingExp,
+            StrategyPreset::EventDrivenAoying,
         ]
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub enum EventCatalystBias {
+    #[default]
+    Neutral,
+    Bullish,
+    Bearish,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct EventCatalystConfig {
+    pub catalyst_note: String,
+    pub bias: EventCatalystBias,
+    pub pause_before_macro_event: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
@@ -112,6 +133,7 @@ pub struct StrategyConfig {
     pub interval: String,
     pub risk: StrategyRiskConfig,
     pub ai_filter: AiFilterConfig,
+    pub event_catalyst: EventCatalystConfig,
 }
 
 impl Default for StrategyConfig {
@@ -130,6 +152,7 @@ impl Default for StrategyConfig {
             interval: "15m".into(),
             risk: StrategyRiskConfig::default(),
             ai_filter: AiFilterConfig::default(),
+            event_catalyst: EventCatalystConfig::default(),
         }
     }
 }
@@ -224,6 +247,13 @@ impl RiskGuard {
         if cfg.ai_filter.model.trim().is_empty() {
             cfg.ai_filter.model = AiFilterConfig::default().model;
         }
+        cfg.event_catalyst.catalyst_note = cfg
+            .event_catalyst
+            .catalyst_note
+            .trim()
+            .chars()
+            .take(400)
+            .collect();
         cfg
     }
 

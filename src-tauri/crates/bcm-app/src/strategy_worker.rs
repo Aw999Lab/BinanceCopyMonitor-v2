@@ -2,8 +2,9 @@ use crate::commands::AppCoreState;
 use bcm_binance::FuturesMarketClient;
 use bcm_core::{KlineBar, SymbolTradeSpec};
 use bcm_strategy::{
-    evaluate_signal_at, evaluate_with_ai, AiDecision, AutoPosition, ExecutionMode, SignalAction,
-    StrategyConfig, TestnetExecutor, TestnetOrderError, TestnetOrderRequest,
+    evaluate_signal_at_with_event, evaluate_with_ai_context, fetch_token_prices_usd,
+    scan_golden_dogs, AiDecision, AutoPosition, ExecutionMode, SignalAction, StrategyConfig,
+    TestnetExecutor, TestnetOrderError, TestnetOrderRequest,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -26,6 +27,27 @@ pub fn spawn_strategy_worker(app: AppHandle, state: Arc<AppCoreState>) {
                 _ = state.shutdown.cancelled() => break,
                 _ = ticker.tick() => {
                     run_strategy_cycle(&app, &state).await;
+                }
+            }
+        }
+    });
+}
+
+pub fn spawn_meme_radar_worker(app: AppHandle, state: Arc<AppCoreState>) {
+    tauri::async_runtime::spawn(async move {
+        tokio::select! {
+            _ = state.shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(7)) => {}
+        }
+
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = state.shutdown.cancelled() => break,
+                _ = ticker.tick() => {
+                    run_meme_radar_cycle(&app, &state).await;
                 }
             }
         }
@@ -500,22 +522,24 @@ pub(crate) async fn process_symbol_bars_with_options(
 
     let mut risk_mult = 1.0_f64;
     if cfg.ai_filter.enabled && existing_pos.is_none() && effective_allow_new_entries {
-        let sig = evaluate_signal_at(
+        let sig = evaluate_signal_at_with_event(
             cfg.preset,
             closed_bars,
             closed_bars.len() - 1,
             None,
             0.0,
             0,
+            Some(&cfg.event_catalyst),
         );
         if matches!(sig.action, SignalAction::OpenLong | SignalAction::OpenShort) {
-            let verdict = evaluate_with_ai(
+            let verdict = evaluate_with_ai_context(
                 &cfg.ai_filter,
                 ai_key,
                 sym,
                 cfg.preset,
                 &sig,
                 latest_price,
+                Some(&cfg.event_catalyst),
             )
             .await;
             match verdict.decision {
@@ -1127,6 +1151,37 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
         }
         _ => {}
     }
+}
+
+pub async fn run_meme_radar_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
+    if state.is_sandbox() {
+        return;
+    }
+    let _cycle_guard = state.meme_cycle_lock.lock().await;
+    let start_epoch = state.meme_epoch.load(Ordering::SeqCst);
+    let cfg = state.meme_sniper_config.read().await.clone().sanitize();
+    if !cfg.auto_scan_enabled {
+        return;
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let price_pairs = state.meme_open_price_pairs().await;
+    let price_map = if price_pairs.is_empty() {
+        HashMap::new()
+    } else {
+        fetch_token_prices_usd(&price_pairs).await
+    };
+    let scan_res = scan_golden_dogs(cfg.chain, &cfg, now_ms).await;
+    if state.meme_epoch.load(Ordering::SeqCst) != start_epoch {
+        return;
+    }
+    let _ = state
+        .apply_meme_scan_outcome(&cfg, scan_res, price_map, now_ms, Some(start_epoch))
+        .await;
+    let snapshot = state.get_meme_radar_dashboard_state().await;
+    let _ = app.emit("meme-radar-updated", &snapshot);
 }
 
 #[cfg(test)]
