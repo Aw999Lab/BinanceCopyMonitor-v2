@@ -1,5 +1,8 @@
 use crate::coinglass::LiquidationOrderTick;
-use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, TickerTick};
+use bcm_core::{
+    default_symbol_trade_spec, format_by_precision, format_smart_price, smart_price_decimals,
+    AlertCategory, AlertEvent, AlertSeverity, TickerTick,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use ts_rs::TS;
@@ -208,6 +211,21 @@ fn is_on_integer_fence(price: f64, step: f64) -> bool {
     let nearest_k = (price / step).round() as i64;
     let nearest_lvl = (nearest_k as f64) * step;
     nearest_k > 0 && (price - nearest_lvl).abs() < nearest_lvl * INTEGER_BREAKOUT_CONFIRM_RATIO
+}
+
+fn format_anomaly_qty(qty: f64, symbol: &str) -> String {
+    let spec_prec = default_symbol_trade_spec(symbol).quantity_precision;
+    let abs = if qty.is_finite() { qty.abs() } else { 0.0 };
+    let decimals = if abs >= 1_000.0 {
+        0
+    } else if abs >= 100.0 {
+        1
+    } else if abs >= 1.0 {
+        spec_prec.max(2)
+    } else {
+        spec_prec.max(4)
+    };
+    format_by_precision(qty, decimals)
 }
 
 impl ShortTermElfEngine {
@@ -494,8 +512,14 @@ impl ShortTermElfEngine {
                 AnomalyKind::PriceTargetHit,
                 &sym,
                 is_bull,
-                format!("[点位预警] {sym} {dir_cn} {:.4}", rule.target_price),
-                format!("当前成交价 {price:.4}{note_suffix}"),
+                format!(
+                    "[点位预警] {sym} {dir_cn} {}",
+                    format_smart_price(rule.target_price, None, Some(&sym))
+                ),
+                format!(
+                    "当前成交价 {}{note_suffix}",
+                    format_smart_price(price, None, Some(&sym))
+                ),
                 price,
                 None,
                 None,
@@ -692,7 +716,10 @@ impl ShortTermElfEngine {
                     &sym,
                     true,
                     format!("[短线精灵] {sym} {win_lbl} 急速拉升 +{pct:.2}%"),
-                    format!("最新价 {price:.4} · 短时买盘动能激增"),
+                    format!(
+                        "最新价 {} · 短时买盘动能激增",
+                        format_smart_price(price, None, Some(&sym))
+                    ),
                     price,
                     Some(pct),
                     None,
@@ -727,7 +754,10 @@ impl ShortTermElfEngine {
                     &sym,
                     false,
                     format!("[短线精灵] {sym} {win_lbl} 高台跳水 -{pct:.2}%"),
-                    format!("最新价 {price:.4} · 短时抛压急速宣泄"),
+                    format!(
+                        "最新价 {} · 短时抛压急速宣泄",
+                        format_smart_price(price, None, Some(&sym))
+                    ),
                     price,
                     Some(-pct),
                     None,
@@ -801,8 +831,14 @@ impl ShortTermElfEngine {
                                 AnomalyKind::IntegerBreakout,
                                 &sym,
                                 is_up,
-                                format!("[短线精灵] {sym} {act} {crossed_level:.0}"),
-                                format!("最新成交价 {price:.4}"),
+                                format!(
+                                    "[短线精灵] {sym} {act} {}",
+                                    format_by_precision(crossed_level, 0)
+                                ),
+                                format!(
+                                    "最新成交价 {}",
+                                    format_smart_price(price, None, Some(&sym))
+                                ),
                                 price,
                                 None,
                                 None,
@@ -868,12 +904,17 @@ impl ShortTermElfEngine {
         if let Some(anchor_high) = high_trigger {
             let key = format!("elf:{sym}:stage_high");
             if self.try_claim_cooldown(&key, ts, cd_ms) {
+                let dec = smart_price_decimals(anchor_high.min(price), Some(&sym));
                 out.push(self.build_emission(
                     AnomalyKind::StageExtreme,
                     &sym,
                     true,
                     format!("[短线精灵] {sym} 刷新 24H 阶段新高"),
-                    format!("突破前高 {anchor_high:.4} -> 现价 {price:.4}"),
+                    format!(
+                        "突破前高 {} -> 现价 {}",
+                        format_smart_price(anchor_high, Some(dec), Some(&sym)),
+                        format_smart_price(price, Some(dec), Some(&sym)),
+                    ),
                     price,
                     None,
                     None,
@@ -886,12 +927,17 @@ impl ShortTermElfEngine {
         } else if let Some(anchor_low) = low_trigger {
             let key = format!("elf:{sym}:stage_low");
             if self.try_claim_cooldown(&key, ts, cd_ms) {
+                let dec = smart_price_decimals(anchor_low.min(price), Some(&sym));
                 out.push(self.build_emission(
                     AnomalyKind::StageExtreme,
                     &sym,
                     false,
                     format!("[短线精灵] {sym} 跌破 24H 阶段新低"),
-                    format!("失守前低 {anchor_low:.4} -> 现价 {price:.4}"),
+                    format!(
+                        "失守前低 {} -> 现价 {}",
+                        format_smart_price(anchor_low, Some(dec), Some(&sym)),
+                        format_smart_price(price, Some(dec), Some(&sym)),
+                    ),
                     price,
                     None,
                     None,
@@ -915,8 +961,9 @@ impl ShortTermElfEngine {
                         is_bull,
                         format!("[短线精灵] {sym} 短时放量激增 {mult:.1}x"),
                         format!(
-                            "当前1m成交额 ${:.2}M · 最新价 {price:.4}",
-                            cur_min_vol / 1_000_000.0
+                            "当前1m成交额 ${:.2}M · 最新价 {}",
+                            cur_min_vol / 1_000_000.0,
+                            format_smart_price(price, None, Some(&sym)),
                         ),
                         price,
                         None,
@@ -965,7 +1012,11 @@ impl ShortTermElfEngine {
                 "[短线精灵] {sym} {act} ${:.1}K",
                 notional / 1_000.0
             ),
-            format!("成交价 {:.4} · 数量 {:.4}", trade.price, trade.qty),
+            format!(
+                "成交价 {} · 数量 {}",
+                format_smart_price(trade.price, None, Some(&sym)),
+                format_anomaly_qty(trade.qty, &sym)
+            ),
             trade.price,
             None,
             Some(notional),
@@ -1023,7 +1074,11 @@ impl ShortTermElfEngine {
                         "[连环爆仓] {sym} 60s {side_cn}连环爆仓 ${:.1}K",
                         sum_60s / 1_000.0
                     ),
-                    format!("最新强平价 {:.4} · 单笔 ${:.1}K", liq.price, liq.notional_usdt / 1_000.0),
+                    format!(
+                        "最新强平价 {} · 单笔 ${:.1}K",
+                        format_smart_price(liq.price, None, Some(&sym)),
+                        liq.notional_usdt / 1_000.0
+                    ),
                     liq.price,
                     None,
                     Some(sum_60s),
@@ -1046,7 +1101,11 @@ impl ShortTermElfEngine {
                         "[大额爆仓] {sym} {side_cn}爆仓 ${:.1}K",
                         liq.notional_usdt / 1_000.0
                     ),
-                    format!("强平执行价 {:.4} · 数量 {:.4}", liq.price, liq.qty),
+                    format!(
+                        "强平执行价 {} · 数量 {}",
+                        format_smart_price(liq.price, None, Some(&sym)),
+                        format_anomaly_qty(liq.qty, &sym)
+                    ),
                     liq.price,
                     None,
                     Some(liq.notional_usdt),
@@ -1126,7 +1185,10 @@ impl ShortTermElfEngine {
                         &sym,
                         is_neg,
                         format!("[极端费率] {sym} ({interval_h}h) 资金费率 {:+.4}%", funding_pct),
-                        format!("{note} · 年化 {annualized_pct:+.1}% · 标记价 {mark_price:.4}"),
+                        format!(
+                            "{note} · 年化 {annualized_pct:+.1}% · 标记价 {}",
+                            format_smart_price(mark_price, None, Some(&sym))
+                        ),
                         mark_price,
                         Some(funding_pct),
                         None,
@@ -1156,7 +1218,11 @@ impl ShortTermElfEngine {
                     &sym,
                     is_surge,
                     format!("[OI异动] {sym} {lbl} {:+.2}%", oi_change_5m_pct),
-                    format!("当前总持仓 ${:.2}M · 标记价 {mark_price:.4}", current_oi_usdt / 1_000_000.0),
+                    format!(
+                        "当前总持仓 ${:.2}M · 标记价 {}",
+                        current_oi_usdt / 1_000_000.0,
+                        format_smart_price(mark_price, None, Some(&sym))
+                    ),
                     mark_price,
                     Some(oi_change_5m_pct),
                     Some(current_oi_usdt),
@@ -1590,7 +1656,7 @@ mod tests {
             .expect("Genuine >=1bps gradual 24h high breakout must emit StageExtreme");
         assert!(high_em.item.is_bullish);
         assert!(high_em.item.headline.contains("刷新 24H 阶段新高"));
-        assert!(high_em.item.detail.contains("48750.1000"));
+        assert!(high_em.item.detail.contains("48,750.10"));
 
         // Genuine breakdown below 24h low (46,045.30 -> 46,038.0) via partial live tick MUST emit bearish StageExtreme
         let brk_low = engine.ingest_ticker(
@@ -1657,7 +1723,7 @@ mod tests {
             .iter()
             .find(|e| e.item.kind == AnomalyKind::StageExtreme)
             .expect("Staircase micro-pullback above anchor must not suppress >=1bps breakout");
-        assert!(hit.item.detail.contains("90000.0000"));
+        assert!(hit.item.detail.contains("90,000.00"));
 
         // 4) Stale out-of-order REST snapshot (older ts=99_000, lower 24h high=89_500) must NOT roll back 24h bounds
         assert!(engine
@@ -2093,6 +2159,255 @@ mod tests {
                     && e.item.is_bullish
                     && e.item.headline.contains("向上突破整数关口 100")),
             "Sub-$100 excursion must re-arm level 100 hysteresis after 20m cooldown"
+        );
+    }
+
+    #[test]
+    fn test_elf_anomaly_price_formatting_adapts_precision_for_low_price_and_btc() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+
+        // 1) Low-price KATUSDT (0.00825): must preserve 6 decimals (0.008250), never truncated to 0.0083
+        let kat_fund = engine.ingest_funding_and_oi(
+            "KATUSDT",
+            0.00825,
+            -0.25,
+            4,
+            4.2,
+            10_000_000.0,
+            10_000,
+            &cfg,
+        );
+        let fund_item = kat_fund
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::ExtremeFunding)
+            .expect("KATUSDT extreme funding must emit");
+        assert!(
+            fund_item.item.detail.contains("标记价 0.008250"),
+            "KATUSDT mark_price must not truncate to 4 decimals: {}",
+            fund_item.item.detail
+        );
+        let oi_item = kat_fund
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::OiSurge)
+            .expect("KATUSDT OI surge must emit");
+        assert!(
+            oi_item.item.detail.contains("标记价 0.008250"),
+            "KATUSDT OI surge mark_price must preserve 6 decimals: {}",
+            oi_item.item.detail
+        );
+
+        // 2) CKBUSDT rapid pump + stage extreme + price target hit (0.00345 -> 0.00362)
+        let mut rules = vec![PriceAlertRule {
+            id: "r-ckb".into(),
+            symbol: "CKBUSDT".into(),
+            condition: PriceCondition::CrossAbove,
+            target_price: 0.00355,
+            note: "低价突破".into(),
+            phone_call_enabled: false,
+            one_shot: true,
+            enabled: true,
+            triggered_at_ms: None,
+            created_at_ms: 1_000,
+        }];
+        let _ = engine.ingest_ticker(
+            &mk_tick("CKBUSDT", 0.00345, 0.00350, 0.00330, 2e6, 10_000),
+            &cfg,
+            &mut rules,
+        );
+        let ckb_pump = engine.ingest_ticker(
+            &mk_tick("CKBUSDT", 0.00362, 0.00362, 0.00330, 2.5e6, 20_000),
+            &cfg,
+            &mut rules,
+        );
+        let ckb_target = ckb_pump
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::PriceTargetHit)
+            .expect("CKBUSDT PriceTargetHit must emit");
+        assert!(
+            ckb_target.item.headline.contains("0.003550"),
+            "CKBUSDT PriceTargetHit headline must preserve 6 decimals: {}",
+            ckb_target.item.headline
+        );
+        assert!(
+            ckb_target.item.detail.contains("当前成交价 0.003620"),
+            "CKBUSDT PriceTargetHit detail must preserve 6 decimals: {}",
+            ckb_target.item.detail
+        );
+        let ckb_rapid = ckb_pump
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::RapidPump)
+            .expect("CKBUSDT RapidPump must emit");
+        assert!(
+            ckb_rapid.item.detail.contains("最新价 0.003620"),
+            "CKBUSDT RapidPump detail must preserve 6 decimals: {}",
+            ckb_rapid.item.detail
+        );
+        let ckb_stage = ckb_pump
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::StageExtreme)
+            .expect("CKBUSDT StageExtreme must emit");
+        assert!(
+            ckb_stage.item.detail.contains("0.003500 -> 现价 0.003620"),
+            "CKBUSDT StageExtreme detail must preserve 6 decimals: {}",
+            ckb_stage.item.detail
+        );
+
+        // 3) High-price BTCUSDT (89123.3): must format as 89,123.30 without redundant .3000
+        let _ = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 86_000.0, 88_000.0, 85_000.0, 1e9, 10_000),
+            &cfg,
+            &mut rules,
+        );
+        let btc_pump = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 89_123.3, 89_123.3, 85_000.0, 1.1e9, 20_000),
+            &cfg,
+            &mut rules,
+        );
+        let btc_rapid = btc_pump
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::RapidPump)
+            .expect("BTCUSDT RapidPump must emit");
+        assert!(
+            btc_rapid.item.detail.contains("最新价 89,123.30 "),
+            "BTCUSDT must format as 89,123.30 without .3000: {}",
+            btc_rapid.item.detail
+        );
+        assert!(!btc_rapid.item.detail.contains(".3000"));
+
+        // 4) WhaleTrade & LargeLiquidation on sub-cent KATUSDT
+        let kat_whale = engine
+            .ingest_agg_trade(
+                &AggTradeSample {
+                    symbol: "KATUSDT".into(),
+                    price: 0.00825,
+                    qty: 80_000_000.0,
+                    is_buyer_maker: false,
+                    timestamp_ms: 30_000,
+                },
+                &cfg,
+            )
+            .expect("KATUSDT whale must emit");
+        assert!(
+            kat_whale.item.detail.contains("成交价 0.008250 · 数量 80,000,000"),
+            "KATUSDT WhaleTrade must preserve 6 decimals and clean qty: {}",
+            kat_whale.item.detail
+        );
+
+        let kat_liq = engine
+            .ingest_liquidation(
+                &LiquidationOrderTick {
+                    symbol: "KATUSDT".into(),
+                    side: "SELL".into(),
+                    price: 0.00814,
+                    qty: 20_000_000.0,
+                    notional_usdt: 162_800.0,
+                    timestamp_ms: 40_000,
+                },
+                &cfg,
+            )
+            .expect("KATUSDT single liquidation must emit");
+        assert!(
+            kat_liq.item.detail.contains("强平执行价 0.008140 · 数量 20,000,000"),
+            "KATUSDT LargeLiquidation must preserve 6 decimals and clean qty: {}",
+            kat_liq.item.detail
+        );
+
+        // 5) RapidDump, StageExtreme low, IntegerBreakout, VolumeSurge, and LargeLiquidation cascade
+        let _ = engine.ingest_ticker(
+            &mk_tick("KATUSDT", 0.00850, 0.00860, 0.00820, 1_000_000.0, 60_000),
+            &cfg,
+            &mut rules,
+        );
+        for min_i in 1..=3_i64 {
+            let _ = engine.ingest_ticker(
+                &mk_tick(
+                    "KATUSDT",
+                    0.00850,
+                    0.00860,
+                    0.00820,
+                    1_000_000.0 + (min_i as f64) * 200_000.0,
+                    60_000 + min_i * 60_000,
+                ),
+                &cfg,
+                &mut rules,
+            );
+        }
+        let kat_dump_vol = engine.ingest_ticker(
+            &mk_tick("KATUSDT", 0.00815, 0.00860, 0.00820, 2_600_000.0, 300_000),
+            &cfg,
+            &mut rules,
+        );
+        let dump_item = kat_dump_vol
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::RapidDump)
+            .expect("KATUSDT RapidDump must emit");
+        assert!(
+            dump_item.item.detail.contains("最新价 0.008150"),
+            "KATUSDT RapidDump must preserve 6 decimals: {}",
+            dump_item.item.detail
+        );
+        let stage_low_item = kat_dump_vol
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::StageExtreme && !e.item.is_bullish)
+            .expect("KATUSDT StageExtreme low must emit");
+        assert!(
+            stage_low_item.item.detail.contains("0.008200 -> 现价 0.008150"),
+            "KATUSDT StageExtreme low must preserve 6 decimals: {}",
+            stage_low_item.item.detail
+        );
+        let vol_item = kat_dump_vol
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::VolumeSurge)
+            .expect("KATUSDT VolumeSurge must emit");
+        assert!(
+            vol_item.item.detail.contains("最新价 0.008150"),
+            "KATUSDT VolumeSurge must preserve 6 decimals: {}",
+            vol_item.item.detail
+        );
+
+        let _ = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 89_900.0, 91_000.0, 85_000.0, 1.2e9, 30_000),
+            &cfg,
+            &mut rules,
+        );
+        let btc_int = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 90_120.3, 91_000.0, 85_000.0, 1.25e9, 40_000),
+            &cfg,
+            &mut rules,
+        );
+        let int_item = btc_int
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::IntegerBreakout)
+            .expect("BTCUSDT IntegerBreakout must emit");
+        assert!(
+            int_item.item.headline.contains("90,000"),
+            "BTCUSDT IntegerBreakout headline must group thousands: {}",
+            int_item.item.headline
+        );
+        assert!(
+            int_item.item.detail.contains("最新成交价 90,120.30"),
+            "BTCUSDT IntegerBreakout must format as 90,120.30: {}",
+            int_item.item.detail
+        );
+
+        let cascade = engine
+            .ingest_liquidation(
+                &LiquidationOrderTick {
+                    symbol: "KATUSDT".into(),
+                    side: "BUY".into(),
+                    price: 0.00825,
+                    qty: 65_000_000.0,
+                    notional_usdt: 536_250.0,
+                    timestamp_ms: 45_000,
+                },
+                &cfg,
+            )
+            .expect("KATUSDT cascade liquidation must emit");
+        assert!(
+            cascade.item.detail.contains("最新强平价 0.008250"),
+            "KATUSDT cascade liquidation must preserve 6 decimals: {}",
+            cascade.item.detail
         );
     }
 }
