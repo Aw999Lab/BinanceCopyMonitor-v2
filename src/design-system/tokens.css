@@ -64,18 +64,41 @@
   --color-IconNormal: #707a8a;
   --color-BtnBg: #fcd535;
   --color-TextOnYellow: #1e2329;
-  --color-PrimaryYellow: #c99400;
-  --color-Buy: #0ecb81;
+  --color-PrimaryYellow: #9a6d00;
+  --color-Buy: #0b7a52;
   --color-DepthBuyBg: #e6f9f1;
-  --color-Sell: #f6465d;
+  --color-Sell: #c92a42;
   --color-DepthSellBg: #feecef;
-  --color-EmphasizeText: #d95328;
+  --color-EmphasizeText: #b83f18;
 }
 
 * {
   box-sizing: border-box;
   margin: 0;
   padding: 0;
+}
+
+html,
+body {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-Line) transparent;
+}
+
+html::-webkit-scrollbar,
+body::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+html::-webkit-scrollbar-track,
+body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+html::-webkit-scrollbar-thumb,
+body::-webkit-scrollbar-thumb {
+  background: var(--color-Line);
+  border-radius: 999px;
 }
 
 body {
