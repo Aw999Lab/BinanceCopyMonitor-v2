@@ -627,10 +627,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const hasEditedCopySizerRef = useRef(false);
   const [comparisonState, setComparisonState] = useState<{
     pid: string;
+    copyRatio: number;
+    timeRange: string;
     report: PositionComparisonReport;
   } | null>(null);
   const [comparingPersonal, setComparingPersonal] = useState(false);
-  const [compareError, setCompareError] = useState<string | null>(null);
+  const [compareErrorState, setCompareErrorState] = useState<{
+    pid: string | null;
+    copyRatio: number;
+    timeRange: string;
+    message: string;
+  } | null>(null);
 
   // Scope every symbol/timeframe-bound dataset to activeSymbolNorm so stale state never flashes or bleeds across switches.
   const marketSnap =
@@ -680,6 +687,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   });
   const marketReqSeq = useRef(0);
   const derivReqSeq = useRef(0);
+  const derivPollSeqRef = useRef(0);
   const compareReqSeq = useRef(0);
   const compareDebounceTimerRef = useRef<number | null>(null);
   const lastTradeFlushAtRef = useRef(0);
@@ -878,10 +886,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
     const fetchDerivatives = () => {
       const reqStartedAtMs = Date.now();
+      const pollSeq = ++derivPollSeqRef.current;
       void bridge
         .getDerivativesOverview(effectSym, '5m')
         .then((ov) => {
-          if (!active || seq !== derivReqSeq.current) return;
+          if (!active || seq !== derivReqSeq.current || pollSeq !== derivPollSeqRef.current) return;
           const now = Date.now();
           setDerivativesState({
             symbol: effectSym,
@@ -894,7 +903,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           }
         })
         .catch(() => {
-          if (!active || seq !== derivReqSeq.current) return;
+          if (!active || seq !== derivReqSeq.current || pollSeq !== derivPollSeqRef.current) return;
           if (effectSym !== 'BTCUSDT' && !getCachedDerivatives?.(effectSym)) {
             setDerivativesState((prev) => (prev?.symbol === effectSym ? prev : null));
           }
@@ -912,6 +921,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       .onDerivativesOverviewUpdated((ov) => {
         if (!active || seq !== derivReqSeq.current) return;
         if (ov.symbol.toUpperCase() !== effectSym || ov.period !== '5m') return;
+        derivPollSeqRef.current += 1;
         const now = Date.now();
         setDerivativesState({
           symbol: effectSym,
@@ -2272,9 +2282,21 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       : null;
 
   const targetComparePid = activeBenchSnap?.portfolio_id ?? watchedTraders[0]?.portfolio_id ?? null;
+  const targetCompareTimeRange = activeBenchSnap?.time_range || '30D';
   const comparisonReport =
-    comparisonState && targetComparePid && comparisonState.pid === targetComparePid
+    comparisonState &&
+    targetComparePid &&
+    comparisonState.pid === targetComparePid &&
+    Math.abs(comparisonState.copyRatio - copyRatio) < 1e-9 &&
+    comparisonState.timeRange === targetCompareTimeRange
       ? comparisonState.report
+      : null;
+  const compareError =
+    compareErrorState &&
+    compareErrorState.pid === targetComparePid &&
+    Math.abs(compareErrorState.copyRatio - copyRatio) < 1e-9 &&
+    compareErrorState.timeRange === targetCompareTimeRange
+      ? compareErrorState.message
       : null;
 
   const runPersonalComparison = async () => {
@@ -2282,28 +2304,42 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       window.clearTimeout(compareDebounceTimerRef.current);
       compareDebounceTimerRef.current = null;
     }
+    const reqPid = targetComparePid;
+    const reqRatio = copyRatio;
+    const reqRange = targetCompareTimeRange;
     if (!settings.personal_readonly_api_enabled) {
-      setCompareError('个人只读 API 仓位对照默认关闭，请先在抽屉中开启。');
+      setCompareErrorState({
+        pid: reqPid,
+        copyRatio: reqRatio,
+        timeRange: reqRange,
+        message: '个人只读 API 仓位对照默认关闭，请先在抽屉中开启。',
+      });
       return;
     }
-    if (!targetComparePid) {
-      setCompareError('请先在“跟单交易”页将带单员加入监控或选择对标带单员。');
+    if (!reqPid) {
+      setCompareErrorState({
+        pid: null,
+        copyRatio: reqRatio,
+        timeRange: reqRange,
+        message: '请先在“跟单交易”页将带单员加入监控或选择对标带单员。',
+      });
       return;
     }
     const seq = ++compareReqSeq.current;
     setComparingPersonal(true);
-    setCompareError(null);
+    setCompareErrorState(null);
     try {
-      const report = await bridge.comparePersonalWithTrader(
-        targetComparePid,
-        copyRatio,
-        activeBenchSnap?.time_range ?? '30D',
-      );
+      const report = await bridge.comparePersonalWithTrader(reqPid, reqRatio, reqRange);
       if (seq !== compareReqSeq.current) return;
-      setComparisonState({ pid: targetComparePid, report });
+      setComparisonState({ pid: reqPid, copyRatio: reqRatio, timeRange: reqRange, report });
     } catch (err) {
       if (seq !== compareReqSeq.current) return;
-      setCompareError(formatUserErrorZh(err, { proxyMode: settings.proxy_mode }));
+      setCompareErrorState({
+        pid: reqPid,
+        copyRatio: reqRatio,
+        timeRange: reqRange,
+        message: formatUserErrorZh(err, { proxyMode: settings.proxy_mode }),
+      });
     } finally {
       if (seq === compareReqSeq.current) {
         setComparingPersonal(false);
@@ -2334,10 +2370,21 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           window.clearTimeout(compareDebounceTimerRef.current);
           compareDebounceTimerRef.current = null;
         }
+        compareReqSeq.current += 1;
+        setComparingPersonal(false);
       };
     }
+    compareReqSeq.current += 1;
+    setComparingPersonal(false);
+    return undefined;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bottomTab, settings.personal_readonly_api_enabled, targetComparePid, copyRatio]);
+  }, [
+    bottomTab,
+    settings.personal_readonly_api_enabled,
+    targetComparePid,
+    copyRatio,
+    targetCompareTimeRange,
+  ]);
 
   const aggTickStep = symbolSpec.tick_size * tickMult;
   const askRows = useMemo(

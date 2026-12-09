@@ -128,6 +128,8 @@ export const CopyTradingView = memo(function CopyTradingView({
 
   const lobbyReqSeqRef = useRef(0);
   const detailReqSeqRef = useRef(0);
+  const cachedSnapshotsRef = useRef(cachedSnapshots);
+  cachedSnapshotsRef.current = cachedSnapshots;
   const selectedIdRef = useRef<string | null>(selectedId);
   selectedIdRef.current = selectedId;
   const lobbyScrollYRef = useRef<number>(0);
@@ -272,10 +274,22 @@ export const CopyTradingView = memo(function CopyTradingView({
     try {
       const snap = await bridge.getTraderSnapshot(portfolioId, range);
       if (seq !== detailReqSeqRef.current) return;
+      const existingBeforeMerge = cachedSnapshotsRef.current[portfolioId];
       onCacheSnapshot(snap);
+      if (
+        existingBeforeMerge &&
+        snap.fetched_at_ms < existingBeforeMerge.fetched_at_ms &&
+        (snap.status === 'Closed' || existingBeforeMerge.status === 'Closed')
+      ) {
+        if (existingBeforeMerge.time_range) {
+          setDetailRange(existingBeforeMerge.time_range);
+        }
+      } else if (snap.time_range && snap.time_range !== range) {
+        setDetailRange(snap.time_range);
+      }
     } catch (err) {
       if (seq !== detailReqSeqRef.current) return;
-      const cached = cachedSnapshots[portfolioId];
+      const cached = cachedSnapshotsRef.current[portfolioId];
       if (cached && cached.time_range && cached.time_range !== range) {
         setDetailRange(cached.time_range);
       }
@@ -353,6 +367,7 @@ export const CopyTradingView = memo(function CopyTradingView({
           <LeadTraderDetailView
             snapshot={activeSnap}
             timeRange={detailRange}
+            loadingTimeRange={loadingDetail && Boolean(activeSnap.time_range && activeSnap.time_range !== detailRange)}
             onChangeTimeRange={(nextRange) => {
               void openTraderDetail(selectedId, nextRange);
             }}

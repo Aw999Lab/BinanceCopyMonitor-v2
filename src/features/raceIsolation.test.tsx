@@ -5,16 +5,20 @@ import { describe, expect, it, vi } from 'vitest';
 import { defaultBridge } from '../bridge/client';
 import {
   AlertEvent,
+  BacktestReport,
   BcmBridge,
   DerivativesOverview,
   ElfAnomalyItem,
   FuturesMarketSnapshot,
   LobbyPage,
   LobbyTraderCard,
+  PositionComparisonReport,
   PriceAlertRule,
   SquareCommentsPage,
   SquarePost,
   StoredAlertRecord,
+  StrategyDashboardState,
+  TestChannelResult,
   TraderFullSnapshot,
 } from '../bridge/types';
 import { App } from '../App';
@@ -23,6 +27,7 @@ import { CopyTradingView } from './copy-trading/CopyTradingView';
 import { FuturesWorkspaceView } from './futures/FuturesWorkspaceView';
 import { NotificationAndNetDrawer } from './settings/NotificationAndNetDrawer';
 import { SquareView, type SquareViewContext } from './square/SquareView';
+import { AutoStrategyView } from './strategy/AutoStrategyView';
 
 function createDeferred<T>() {
   let resolve!: (val: T) => void;
@@ -1344,5 +1349,554 @@ describe('Issue #267 async lifecycle, seq cleanup, cache persistence & re-entran
       deferredDetail.resolve(snap);
     });
     expect(cacheSpy).not.toHaveBeenCalled();
+  }, 15000);
+});
+
+describe('Issue #313 cross-ratio & cross-timeframe async race isolation', () => {
+  it('scopes personal comparison report and error to (pid, copyRatio, timeRange) and drops stale responses across ratio/trader switches', async () => {
+    const user = userEvent.setup();
+    const baseSettings = await defaultBridge.getSettings();
+    const settings = { ...baseSettings, personal_readonly_api_enabled: true };
+    const snap1 = makeTraderSnapshot('p1', '领航员一号', '30D', 42.5);
+    const snap2 = makeTraderSnapshot('p2', '领航员二号', '30D', 88.1);
+
+    const d25 = createDeferred<PositionComparisonReport>();
+    const d100 = createDeferred<PositionComparisonReport>();
+    const dP2 = createDeferred<PositionComparisonReport>();
+
+    const compareSpy = vi.fn().mockImplementation((pid: string, ratio: number) => {
+      if (pid === 'p1' && Math.abs(ratio - 0.25) < 1e-9) return d25.promise;
+      if (pid === 'p1' && Math.abs(ratio - 1.0) < 1e-9) return d100.promise;
+      if (pid === 'p2') return dP2.promise;
+      return Promise.reject(new Error(`unexpected call: ${pid}:${ratio}`));
+    });
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getFuturesMarketSnapshot: vi.fn().mockResolvedValue(makeSnapshot('BTCUSDT', 95000, 1)),
+      subscribeFuturesMarket: vi.fn().mockResolvedValue(undefined),
+      getDerivativesOverview: vi.fn().mockResolvedValue(makeDerivatives('BTCUSDT', 95000, 5e9, 97000)),
+      comparePersonalWithTrader: compareSpy,
+      onFuturesKlineUpdate: vi.fn().mockResolvedValue(() => {}),
+      onFuturesDepthUpdate: vi.fn().mockResolvedValue(() => {}),
+      onFuturesTradeTick: vi.fn().mockResolvedValue(() => {}),
+    };
+
+    const props = {
+      bridge,
+      settings,
+      activeSymbol: 'BTCUSDT',
+      onChangeSymbol: vi.fn(),
+      tickMap: {},
+      alertHistory: [],
+      watchedTraders: [
+        {
+          portfolio_id: 'p1',
+          nickname: '领航员一号',
+          avatar_url: null,
+          tier: 'VipSubSecond' as const,
+          alerts_enabled: true,
+          phone_call_enabled: false,
+          added_at_ms: 1,
+        },
+        {
+          portfolio_id: 'p2',
+          nickname: '领航员二号',
+          avatar_url: null,
+          tier: 'VipSubSecond' as const,
+          alerts_enabled: true,
+          phone_call_enabled: false,
+          added_at_ms: 2,
+        },
+      ],
+      traderSnapshots: { p1: snap1, p2: snap2 },
+      benchmarkTraderId: 'p1',
+      onChangeBenchmarkTrader: vi.fn(),
+      elfAnomalies: [],
+      btcDerivatives: null,
+      onBtcDerivativesLoaded: vi.fn(),
+      bottomTab: 'personal_compare' as const,
+      onChangeBottomTab: vi.fn(),
+      onNavigateData: vi.fn(),
+      onNavigateCopy: vi.fn(),
+      onOpenDrawer: vi.fn(),
+    };
+
+    const { rerender } = render(<FuturesWorkspaceView {...props} />);
+
+    // First run with ratio 0.25
+    await user.click(screen.getByRole('button', { name: '跟单比例 0.25' }));
+    await waitFor(() => {
+      expect(compareSpy).toHaveBeenCalledWith('p1', 0.25, '30D');
+    });
+
+    await act(async () => {
+      d25.resolve({
+        trader_portfolio_id: 'p1',
+        trader_nickname: '领航员一号',
+        copy_ratio: 0.25,
+        personal_margin_balance_usdt: 1000,
+        trader_margin_balance_usdt: 50000,
+        personal_effective_leverage: 1.5,
+        trader_effective_leverage: 2.5,
+        matched_count: 1,
+        warning_count: 0,
+        rows: [
+          {
+            symbol: 'BTCUSDT',
+            side: 'Long',
+            status: 'Matched',
+            trader_qty: 1,
+            personal_qty: 0.25,
+            trader_notional_usdt: 95000,
+            personal_notional_usdt: 23750,
+            trader_weight_pct: 10,
+            personal_weight_pct: 10,
+            weight_diff_pct: 0,
+            trader_entry_price: 95000,
+            personal_entry_price: 95000,
+            entry_slippage_pct: 0,
+            summary: '0.25比例旧报告',
+          },
+        ],
+        computed_at_ms: 1000,
+      });
+    });
+    expect(await screen.findByText('0.25比例旧报告')).toBeInTheDocument();
+
+    // Switch ratio to 1.00 while request is pending -> old 0.25 report MUST NOT remain displayed under 100%
+    await user.click(screen.getByRole('button', { name: '跟单比例 1' }));
+    expect(screen.queryByText('0.25比例旧报告')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(compareSpy).toHaveBeenCalledWith('p1', 1, '30D');
+    });
+
+    // Reject p1@100% so compareError shows for p1
+    await act(async () => {
+      d100.reject(new Error('compare failed for p1'));
+    });
+    expect(await screen.findByText(/compare failed for p1|请求失败/)).toBeInTheDocument();
+
+    // Switch benchmark trader to p2 -> p1's compareError MUST NOT bleed into p2
+    rerender(<FuturesWorkspaceView {...props} benchmarkTraderId="p2" />);
+    expect(screen.queryByText(/compare failed for p1/)).not.toBeInTheDocument();
+  }, 15000);
+
+  it('shows time-range switching state instead of pairing new 7D label with stale 30D curve/prefs in LeadTraderDetailView', async () => {
+    const user = userEvent.setup();
+    const snap30d: TraderFullSnapshot = {
+      ...makeTraderSnapshot('p-range', '周期测试员', '30D', 186.42),
+      roi_curve: [
+        { timestamp_ms: 1000, value: 10 },
+        { timestamp_ms: 2000, value: 186.42 },
+      ],
+      coin_preferences: [{ asset: 'BTC', ratio_pct: 100 }],
+    };
+    const snap7d: TraderFullSnapshot = {
+      ...makeTraderSnapshot('p-range', '周期测试员', '7D', 12.34),
+      roi_curve: [
+        { timestamp_ms: 1000, value: 2 },
+        { timestamp_ms: 2000, value: 12.34 },
+      ],
+      coin_preferences: [{ asset: 'SOL', ratio_pct: 100 }],
+      fetched_at_ms: 1796450999000,
+    };
+
+    const deferred7d = createDeferred<TraderFullSnapshot>();
+    const card = makeLobbyCard('p-range', '周期测试员', 186.42);
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      queryCopyLobby: vi.fn().mockResolvedValue({ total: 1, items: [card] } satisfies LobbyPage),
+      getTraderSnapshot: vi.fn().mockImplementation((_pid: string, range?: string) => {
+        if (range === '7D') return deferred7d.promise;
+        return Promise.resolve(snap30d);
+      }),
+    };
+
+    function CopyRangeHarness() {
+      const [cached, setCached] = useState<Record<string, TraderFullSnapshot>>({});
+      return (
+        <CopyTradingView
+          bridge={bridge}
+          watched={[]}
+          cachedSnapshots={cached}
+          onRefreshWatched={vi.fn()}
+          onCacheSnapshot={(s) => setCached((prev) => ({ ...prev, [s.portfolio_id]: s }))}
+          onSelectTraderForFutures={vi.fn()}
+        />
+      );
+    }
+
+    render(<CopyRangeHarness />);
+    await user.click(await screen.findByRole('button', { name: '穿透详情' }));
+    expect(await screen.findByText('+186.42%')).toBeInTheDocument();
+
+    // Switch to 7D while request is pending
+    const rangeSelect = screen.getByRole('combobox');
+    await user.selectOptions(rangeSelect, '7D');
+
+    // Should show loading indicator for 7D and NOT render stale 30D ROI/curve/prefs under 7D
+    expect(screen.getByText('正在加载 7D 收益率走势...')).toBeInTheDocument();
+    expect(screen.getByText('正在加载 7D 资产偏好...')).toBeInTheDocument();
+    expect(screen.queryByText('+186.42%')).not.toBeInTheDocument();
+    expect(screen.queryByText(/BTC 100\.00%/)).not.toBeInTheDocument();
+
+    await act(async () => {
+      deferred7d.resolve(snap7d);
+    });
+    expect(await screen.findByText('+12.34%')).toBeInTheDocument();
+    expect(screen.getByText(/SOL 100\.00%/)).toBeInTheDocument();
+    expect(screen.queryByText('正在加载 7D 收益率走势...')).not.toBeInTheDocument();
+  }, 15000);
+
+  it('prevents an older 7D snapshot in App.tsx from overwriting newer 30D live positions/timeline while applying 7D stats', async () => {
+    const user = userEvent.setup();
+    const baseSettings = await defaultBridge.getSettings();
+    const card = makeLobbyCard('p-merge', '跨周期归并员', 45);
+    const snap30dInit = makeTraderSnapshot('p-merge', '跨周期归并员', '30D', 45);
+    snap30dInit.fetched_at_ms = 500;
+    snap30dInit.positions = [
+      {
+        symbol: 'BTCUSDT',
+        side: 'Long',
+        qty: 1,
+        entry_price: 90000,
+        mark_price: 95000,
+        unrealized_pnl: 5000,
+        roe_pct: 20,
+        leverage: 10,
+        leverage_inferred: false,
+        is_hidden_penetrated: false,
+      },
+    ];
+
+    const newer30dPush: TraderFullSnapshot = {
+      ...makeTraderSnapshot('p-merge', '跨周期归并员', '30D', 55),
+      fetched_at_ms: 2000,
+      positions: [
+        {
+          symbol: 'SOLUSDT',
+          side: 'Long',
+          qty: 500,
+          entry_price: 200,
+          mark_price: 220,
+          unrealized_pnl: 10000,
+          roe_pct: 50,
+          leverage: 10,
+          leverage_inferred: false,
+          is_hidden_penetrated: false,
+        },
+      ],
+    };
+
+    const older7dResp: TraderFullSnapshot = {
+      ...makeTraderSnapshot('p-merge', '跨周期归并员', '7D', 12.5),
+      fetched_at_ms: 1000,
+      positions: [
+        {
+          symbol: 'ETHUSDT',
+          side: 'Short',
+          qty: 10,
+          entry_price: 3500,
+          mark_price: 3400,
+          unrealized_pnl: 1000,
+          roe_pct: 10,
+          leverage: 5,
+          leverage_inferred: false,
+          is_hidden_penetrated: false,
+        },
+      ],
+    };
+
+    const deferred7d = createDeferred<TraderFullSnapshot>();
+    let snapshotPushCb: ((s: TraderFullSnapshot) => void) | undefined;
+
+    const appBridge: BcmBridge = {
+      ...defaultBridge,
+      getSettings: vi.fn().mockResolvedValue(baseSettings),
+      getFuturesMarketSnapshot: vi.fn().mockResolvedValue(makeSnapshot('BTCUSDT', 95000, 1)),
+      subscribeFuturesMarket: vi.fn().mockResolvedValue(undefined),
+      getDerivativesOverview: vi.fn().mockResolvedValue(makeDerivatives('BTCUSDT', 95000, 5e9, 97000)),
+      queryCopyLobby: vi.fn().mockResolvedValue({ total: 1, items: [card] } satisfies LobbyPage),
+      getTraderSnapshot: vi.fn().mockImplementation((_pid: string, range?: string) => {
+        if (range === '7D') return deferred7d.promise;
+        return Promise.resolve(snap30dInit);
+      }),
+      onTraderSnapshotUpdated: vi.fn().mockImplementation(async (cb) => {
+        snapshotPushCb = cb;
+        return () => {};
+      }),
+      onFuturesKlineUpdate: vi.fn().mockResolvedValue(() => {}),
+      onFuturesDepthUpdate: vi.fn().mockResolvedValue(() => {}),
+      onFuturesTradeTick: vi.fn().mockResolvedValue(() => {}),
+    };
+
+    render(<App bridge={appBridge} />);
+    await waitFor(() => {
+      expect(snapshotPushCb).toBeDefined();
+    });
+
+    await user.click(within(screen.getByRole('navigation', { name: '主导航' })).getByRole('button', { name: '跟单交易' }));
+    await user.click(await screen.findByRole('button', { name: '穿透详情' }));
+    expect(await screen.findByText('BTCUSDT')).toBeInTheDocument();
+
+    // Start slow 7D request
+    await user.selectOptions(screen.getByRole('combobox'), '7D');
+
+    // Newer 30D push arrives while 7D request is in flight
+    await act(async () => {
+      snapshotPushCb?.(newer30dPush);
+    });
+
+    // Older 7D response arrives afterwards -> must keep newer SOLUSDT position AND apply 7D ROI (12.50%)
+    await act(async () => {
+      deferred7d.resolve(older7dResp);
+    });
+    expect(await screen.findByText('+12.50%')).toBeInTheDocument();
+    expect(screen.getByText('SOLUSDT')).toBeInTheDocument();
+    expect(screen.queryByText('ETHUSDT')).not.toBeInTheDocument();
+  }, 15000);
+
+  it('prevents AnomalyRadarView onDerivativesOverviewUpdated from racing with in-flight fetch or blind-clearing loadError', async () => {
+    const user = userEvent.setup();
+    const settings = await defaultBridge.getSettings();
+    const btcOv = makeDerivatives('BTCUSDT', 95000, 5e9, 97000);
+    const ethDeferred = createDeferred<DerivativesOverview>();
+    let ovPushCb: ((ov: DerivativesOverview) => void) | undefined;
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getDerivativesOverview: vi.fn().mockImplementation((sym: string) => {
+        if (sym === 'BTCUSDT') return Promise.resolve(btcOv);
+        return ethDeferred.promise;
+      }),
+      onDerivativesOverviewUpdated: vi.fn().mockImplementation(async (cb) => {
+        ovPushCb = cb;
+        return () => {};
+      }),
+      onElfAnomalyEvent: vi.fn().mockResolvedValue(() => {}),
+      onLiquidationTick: vi.fn().mockResolvedValue(() => {}),
+      onAnomalyWsStatus: vi.fn().mockResolvedValue(() => {}),
+    };
+
+    render(
+      <AnomalyRadarView
+        bridge={bridge}
+        proxyMode={settings.proxy_mode}
+        elfItems={[]}
+        liveLiqs={[]}
+        rules={[]}
+        ruleConfig={await defaultBridge.getAnomalyRuleConfig()}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={btcOv}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(ovPushCb).toBeDefined();
+    });
+
+    // Switch to ETHUSDT -> request is in flight
+    await user.click(screen.getByRole('button', { name: 'ETHUSDT' }));
+
+    // Push arrives for ETHUSDT while manual fetch is still in flight -> must be ignored
+    await act(async () => {
+      ovPushCb?.(makeDerivatives('ETHUSDT', 3500, 2_222_000_000, 3600));
+    });
+    expect(screen.queryByText(/2\.22B/)).not.toBeInTheDocument();
+
+    // Manual fetch rejects -> loadError appears; subsequent background push for failed cycle must NOT blind-clear loadError
+    await act(async () => {
+      ethDeferred.reject(new Error('eth overview failed'));
+    });
+    expect(await screen.findByText(/拉取 ETHUSDT 衍生品指标失败/)).toBeInTheDocument();
+
+    await act(async () => {
+      ovPushCb?.(makeDerivatives('ETHUSDT', 3500, 2_222_000_000, 3600));
+    });
+    expect(screen.getByText(/拉取 ETHUSDT 衍生品指标失败/)).toBeInTheDocument();
+    expect(screen.queryByText(/2\.22B/)).not.toBeInTheDocument();
+  }, 15000);
+
+  it('guards AutoStrategyView Testnet test against double-click, coordinates onStrategyStateUpdated with dirty drafts, and preserves backtest cache after unmount', async () => {
+    const user = userEvent.setup();
+    const initialSt = await defaultBridge.getStrategyState();
+    const deferredTest = createDeferred<TestChannelResult>();
+    const deferredSave = createDeferred<StrategyDashboardState>();
+    const deferredBacktest = createDeferred<BacktestReport[]>();
+    const testSpy = vi.fn().mockImplementation(() => deferredTest.promise);
+    let strategyPushCb: ((st: StrategyDashboardState) => void) | undefined;
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(initialSt),
+      testTestnetConnection: testSpy,
+      saveStrategyConfig: vi.fn().mockImplementation(() => deferredSave.promise),
+      compareStrategyPresets: vi.fn().mockImplementation(() => deferredBacktest.promise),
+      onStrategyStateUpdated: vi.fn().mockImplementation(async (cb) => {
+        strategyPushCb = cb;
+        return () => {};
+      }),
+    };
+
+    const cacheSpy = vi.fn();
+    const { unmount } = render(<AutoStrategyView bridge={bridge} onCacheUpdate={cacheSpy} />);
+
+    // 1. Testnet connection double-click lock
+    await user.click(await screen.findByRole('button', { name: '配置 Testnet API 与 AI 过滤' }));
+    const testBtn = screen.getByRole('button', { name: /测试 Testnet 连通与余额/ });
+    await user.click(testBtn);
+    expect(testBtn).toBeDisabled();
+    await user.click(testBtn);
+    expect(testSpy).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      deferredTest.resolve({ ok: true, message: 'Testnet OK' });
+    });
+    expect(await screen.findByText(/Testnet OK/)).toBeInTheDocument();
+
+    // 2. Dirty draft coordination with onStrategyStateUpdated
+    const riskInput = screen.getByLabelText(/单笔最大止损风险/);
+    await user.clear(riskInput);
+    await user.type(riskInput, '2.5');
+    await act(async () => {
+      strategyPushCb?.({
+        ...initialSt,
+        config: {
+          ...initialSt.config,
+          risk: { ...initialSt.config.risk, risk_per_trade_pct: 4.5 },
+        },
+        portfolio: { ...initialSt.portfolio, equity_usdt: 2345.67 },
+      });
+    });
+    // Live portfolio updates while unsaved user draft stays '2.5'
+    expect(screen.getByText(/2,345\.67/)).toBeInTheDocument();
+    expect((riskInput as HTMLInputElement).value).toBe('2.5');
+
+    // 3. Backtest cache preservation across unmount
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
+    cacheSpy.mockClear();
+    unmount();
+
+    const finishedReports = await defaultBridge.compareStrategyPresets('BTCUSDT', '15m', 500);
+    await act(async () => {
+      deferredBacktest.resolve(finishedReports);
+    });
+    expect(cacheSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reports: finishedReports,
+      }),
+    );
+  }, 15000);
+
+  it('syncs unmounted AutoStrategyView backtest result to remounted App instance without clobbering newer backtest', async () => {
+    const user = userEvent.setup();
+    const baseSettings = await defaultBridge.getSettings();
+    const initialSt = await defaultBridge.getStrategyState();
+    const btcDeferred = createDeferred<BacktestReport[]>();
+    const ethDeferred = createDeferred<BacktestReport[]>();
+    const btcReports = await defaultBridge.compareStrategyPresets('BTCUSDT', '15m', 500);
+    const ethReports = (await defaultBridge.compareStrategyPresets('ETHUSDT', '15m', 500)).map((r) => ({
+      ...r,
+      total_return_pct: 77.77,
+    }));
+
+    const appBridge: BcmBridge = {
+      ...defaultBridge,
+      getSettings: vi.fn().mockResolvedValue(baseSettings),
+      getFuturesMarketSnapshot: vi.fn().mockResolvedValue(makeSnapshot('BTCUSDT', 95000, 1)),
+      subscribeFuturesMarket: vi.fn().mockResolvedValue(undefined),
+      getDerivativesOverview: vi.fn().mockResolvedValue(makeDerivatives('BTCUSDT', 95000, 5e9, 97000)),
+      getStrategyState: vi.fn().mockResolvedValue(initialSt),
+      compareStrategyPresets: vi.fn().mockImplementation((sym: string) => {
+        if (sym === 'ETHUSDT') return ethDeferred.promise;
+        return btcDeferred.promise;
+      }),
+      onFuturesKlineUpdate: vi.fn().mockResolvedValue(() => {}),
+      onFuturesDepthUpdate: vi.fn().mockResolvedValue(() => {}),
+      onFuturesTradeTick: vi.fn().mockResolvedValue(() => {}),
+    };
+
+    render(<App bridge={appBridge} />);
+    const nav = screen.getByRole('navigation', { name: '主导航' });
+    await user.click(within(nav).getByRole('button', { name: 'AI 策略' }));
+    await user.click(await screen.findByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
+
+    // Unmount AutoStrategyView by switching away, then remount before BTC backtest resolves
+    await user.click(within(nav).getByRole('button', { name: '学院' }));
+    await user.click(within(nav).getByRole('button', { name: 'AI 策略' }));
+
+    // Start newer ETHUSDT backtest in remounted instance B
+    const symInput = await screen.findByDisplayValue('BTCUSDT');
+    await user.clear(symInput);
+    await user.type(symInput, 'ETHUSDT');
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 5 套策略' }));
+
+    await act(async () => {
+      ethDeferred.resolve(ethReports);
+    });
+    expect((await screen.findAllByText('+77.77%')).length).toBeGreaterThanOrEqual(1);
+
+    // Late resolution of instance A's BTC backtest must NOT overwrite instance B's ETH results
+    await act(async () => {
+      btcDeferred.resolve(btcReports);
+    });
+    expect(screen.getAllByText('+77.77%').length).toBeGreaterThanOrEqual(1);
+  }, 15000);
+
+  it('never deadlocks LeadTraderDetailView in loading state when backend returns older Closed or fallback range snapshot', async () => {
+    const user = userEvent.setup();
+    const snap30d: TraderFullSnapshot = {
+      ...makeTraderSnapshot('p-closed', '稳定期带单员', '30D', 42.1),
+      fetched_at_ms: 2000,
+    };
+    const closed7d: TraderFullSnapshot = {
+      ...makeTraderSnapshot('p-closed', '稳定期带单员', '7D', 5.5),
+      status: 'Closed',
+      fetched_at_ms: 1000,
+    };
+    const card = makeLobbyCard('p-closed', '稳定期带单员', 42.1);
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      queryCopyLobby: vi.fn().mockResolvedValue({ total: 1, items: [card] } satisfies LobbyPage),
+      getTraderSnapshot: vi.fn().mockImplementation((_pid: string, range?: string) => {
+        if (range === '7D') return Promise.resolve(closed7d);
+        return Promise.resolve(snap30d);
+      }),
+    };
+
+    function CopyClosedHarness() {
+      const [cached, setCached] = useState<Record<string, TraderFullSnapshot>>({});
+      return (
+        <CopyTradingView
+          bridge={bridge}
+          watched={[]}
+          cachedSnapshots={cached}
+          onRefreshWatched={vi.fn()}
+          onCacheSnapshot={(s) =>
+            setCached((prev) => {
+              const ex = prev[s.portfolio_id];
+              if (ex && s.fetched_at_ms < ex.fetched_at_ms && s.status === 'Closed') return prev;
+              return { ...prev, [s.portfolio_id]: s };
+            })
+          }
+          onSelectTraderForFutures={vi.fn()}
+        />
+      );
+    }
+
+    render(<CopyClosedHarness />);
+    await user.click(await screen.findByRole('button', { name: '穿透详情' }));
+    expect(await screen.findByText('+42.10%')).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByRole('combobox'), '7D');
+    await waitFor(() => {
+      expect(screen.queryByText('正在加载 7D 收益率走势...')).not.toBeInTheDocument();
+    });
+    expect(screen.getByText('+42.10%')).toBeInTheDocument();
+    expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('30D');
   }, 15000);
 });

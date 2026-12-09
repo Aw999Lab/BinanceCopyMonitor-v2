@@ -36,6 +36,15 @@ interface AutoStrategyViewProps {
   bridge: BcmBridge;
   initialCache?: StrategyViewCache;
   onCacheUpdate?: (cache: StrategyViewCache) => void;
+  onBacktestStart?: () => number;
+  onBacktestPatch?: (
+    ticket: number,
+    patch: Pick<
+      StrategyViewCache,
+      'btSymbol' | 'btInterval' | 'btLimit' | 'reports' | 'lastBacktestRisk' | 'selectedReportPreset'
+    >,
+  ) => void;
+  backtestSyncSeq?: number;
   proxyMode?: ProxyMode;
 }
 
@@ -215,7 +224,15 @@ function buildEquityPolyline(report: BacktestReport): string {
     .join(' ');
 }
 
-export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initialCache, onCacheUpdate, proxyMode }: AutoStrategyViewProps) {
+export const AutoStrategyView = memo(function AutoStrategyView({
+  bridge,
+  initialCache,
+  onCacheUpdate,
+  onBacktestStart,
+  onBacktestPatch,
+  backtestSyncSeq = 0,
+  proxyMode,
+}: AutoStrategyViewProps) {
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
   const [state, setState] = useState<StrategyDashboardState | null>(
@@ -264,10 +281,26 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
   const [tnSecInput, setTnSecInput] = useState('');
   const [aiKeyInput, setAiKeyInput] = useState('');
   const [tnTestResult, setTnTestResult] = useState<string | null>(null);
+  const [testingTestnet, setTestingTestnet] = useState(false);
+  const [mutatingStrategy, setMutatingStrategy] = useState(false);
   const pendingActionRef = useRef<'save' | 'reset' | null>(null);
   const dirtyDraftRef = useRef(false);
   const dirtyResetCapitalRef = useRef(false);
   const strategyReqSeq = useRef(0);
+  const secretStatusSeqRef = useRef(0);
+  const strategyMutationCountRef = useRef(0);
+  const strategyMutationPendingRef = useRef(false);
+  const compareBacktestSeqRef = useRef(0);
+  const comparePendingRef = useRef(false);
+  const selectedReportPresetRef = useRef<StrategyPreset>(selectedReportPreset);
+  selectedReportPresetRef.current = selectedReportPreset;
+  const testnetTestSeqRef = useRef(0);
+  const testnetTestPendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const onBacktestStartRef = useRef(onBacktestStart);
+  onBacktestStartRef.current = onBacktestStart;
+  const onBacktestPatchRef = useRef(onBacktestPatch);
+  onBacktestPatchRef.current = onBacktestPatch;
   const cacheSnapshotRef = useRef<StrategyViewCache>({
     state,
     secretStatus,
@@ -314,8 +347,22 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
   };
 
   useEffect(() => {
+    if (backtestSyncSeq === 0 || !initialCache) return;
+    setReports(initialCache.reports);
+    setLastBacktestRisk(initialCache.lastBacktestRisk ?? null);
+    setSelectedReportPreset(initialCache.selectedReportPreset);
+    setBtSymbol(initialCache.btSymbol);
+    setBtInterval(initialCache.btInterval);
+    if (initialCache.btLimit !== undefined) {
+      setBtLimit(initialCache.btLimit);
+    }
+  }, [backtestSyncSeq, initialCache]);
+
+  useEffect(() => {
+    mountedRef.current = true;
     let mounted = true;
     const seq = ++strategyReqSeq.current;
+    const secSeq = ++secretStatusSeqRef.current;
     void bridge.getStrategyState().then((st) => {
       if (!mounted || seq !== strategyReqSeq.current) return;
       setState(st);
@@ -327,14 +374,23 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
       }
     });
     void bridge.getSecretStatus().then((sec) => {
-      if (!mounted) return;
+      if (!mounted || secSeq !== secretStatusSeqRef.current) return;
       setSecretStatus(sec);
     });
 
     let unlisten: (() => void) | undefined;
     void bridge.onStrategyStateUpdated((st) => {
       if (!mounted) return;
+      // Ignore background worker pushes while an explicit save/kill/reset mutation is in flight.
+      if (strategyMutationCountRef.current > 0) return;
+      strategyReqSeq.current += 1;
       setState(st);
+      if (!dirtyDraftRef.current) {
+        syncConfigDrafts(st.config);
+      }
+      if (!dirtyResetCapitalRef.current) {
+        setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
+      }
     }).then((fn) => {
       if (!mounted) {
         fn();
@@ -345,6 +401,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
 
     return () => {
       mounted = false;
+      mountedRef.current = false;
       onCacheUpdateRef.current?.(cacheSnapshotRef.current);
       unlisten?.();
     };
@@ -383,41 +440,74 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
   };
 
   const handleCompareBacktest = async () => {
+    if (comparePendingRef.current) return;
     setErrorMessage(null);
     setStatusMessage(null);
     const effectiveRisk = draftConfig
       ? resolveValidatedRiskDraft('回测')
       : state?.config.risk;
     if (draftConfig && !effectiveRisk) return;
+    const sym = parseFuturesSymbolInput(btSymbol.trim() || 'BTCUSDT');
+    if (!sym) {
+      setErrorMessage(FUTURES_SYMBOL_FORMAT_ERROR);
+      return;
+    }
+    const reqInterval = btInterval;
+    const reqLimit = btLimit;
+    const reqRisk = effectiveRisk ?? null;
+    const seq = ++compareBacktestSeqRef.current;
+    const ticket = onBacktestStartRef.current ? onBacktestStartRef.current() : seq;
+    comparePendingRef.current = true;
+    setBtSymbol(sym);
     setComparing(true);
     try {
-      const sym = parseFuturesSymbolInput(btSymbol.trim() || 'BTCUSDT');
-      if (!sym) {
-        setErrorMessage(FUTURES_SYMBOL_FORMAT_ERROR);
-        return;
-      }
-      setBtSymbol(sym);
       const list = await bridge.compareStrategyPresets(
         sym,
-        btInterval,
-        btLimit,
-        effectiveRisk ?? undefined,
+        reqInterval,
+        reqLimit,
+        reqRisk ?? undefined,
       );
-      setReports(list);
-      setLastBacktestRisk(effectiveRisk ?? null);
-      if (list.length > 0 && !list.some((r) => r.preset === selectedReportPreset)) {
-        setSelectedReportPreset(list[0].preset);
+      if (seq !== compareBacktestSeqRef.current) return;
+      const curPreset = selectedReportPresetRef.current;
+      const nextSelectedPreset =
+        list.length > 0 && !list.some((r) => r.preset === curPreset)
+          ? list[0].preset
+          : curPreset;
+      const backtestPatch = {
+        btSymbol: sym,
+        btInterval: reqInterval,
+        btLimit: reqLimit,
+        reports: list,
+        lastBacktestRisk: reqRisk,
+        selectedReportPreset: nextSelectedPreset,
+      };
+      if (mountedRef.current) {
+        setReports(list);
+        setLastBacktestRisk(reqRisk);
+        setSelectedReportPreset(nextSelectedPreset);
+        const levText = reqRisk
+          ? ` · ${reqRisk.max_leverage}x 杠杆 / 单笔 ${reqRisk.risk_per_trade_pct}%`
+          : '';
+        setStatusMessage(
+          `已完成 ${sym} (${reqInterval}) 最近 ${reqLimit} 根已收盘 K 线的 5 套策略真实回测对比${levText}`,
+        );
+      } else if (onBacktestPatchRef.current) {
+        onBacktestPatchRef.current(ticket, backtestPatch);
+      } else {
+        cacheSnapshotRef.current = {
+          ...cacheSnapshotRef.current,
+          ...backtestPatch,
+        };
+        onCacheUpdateRef.current?.(cacheSnapshotRef.current);
       }
-      const levText = effectiveRisk
-        ? ` · ${effectiveRisk.max_leverage}x 杠杆 / 单笔 ${effectiveRisk.risk_per_trade_pct}%`
-        : '';
-      setStatusMessage(
-        `已完成 ${sym} (${btInterval}) 最近 ${btLimit} 根已收盘 K 线的 5 套策略真实回测对比${levText}`,
-      );
     } catch (err) {
+      if (!mountedRef.current || seq !== compareBacktestSeqRef.current) return;
       setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
-      setComparing(false);
+      comparePendingRef.current = false;
+      if (mountedRef.current && seq === compareBacktestSeqRef.current) {
+        setComparing(false);
+      }
     }
   };
 
@@ -516,7 +606,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
 
   const handleSaveAndToggle = async (autoEnabled: boolean) => {
     pendingActionRef.current = null;
-    if (!draftConfig) return;
+    if (!draftConfig || strategyMutationPendingRef.current) return;
     setErrorMessage(null);
     setStatusMessage(null);
     const nextRisk = resolveValidatedRiskDraft('保存');
@@ -536,7 +626,10 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
       setErrorMessage(`托管标的最多支持 ${MAX_MANAGED_SYMBOLS} 个（请删减多余标的后再保存）`);
       return;
     }
+    strategyMutationPendingRef.current = true;
+    setMutatingStrategy(true);
     const seq = ++strategyReqSeq.current;
+    strategyMutationCountRef.current += 1;
     try {
       const next = await bridge.saveStrategyConfig({
         ...draftConfig,
@@ -544,7 +637,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
         risk: nextRisk,
         auto_enabled: autoEnabled,
       });
-      if (seq !== strategyReqSeq.current) return;
+      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       setState(next);
       syncConfigDrafts(next.config);
       setStatusMessage(
@@ -553,26 +646,38 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
           : '已保存风控与策略配置（托管暂停中）',
       );
     } catch (err) {
+      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+    } finally {
+      strategyMutationPendingRef.current = false;
+      strategyMutationCountRef.current = Math.max(0, strategyMutationCountRef.current - 1);
+      if (mountedRef.current) {
+        setMutatingStrategy(false);
+      }
     }
   };
 
   const handleKillSwitch = async () => {
     setErrorMessage(null);
     const seq = ++strategyReqSeq.current;
+    strategyMutationCountRef.current += 1;
     try {
       const next = await bridge.triggerStrategyKillSwitch();
-      if (seq !== strategyReqSeq.current) return;
+      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       setState(next);
       syncConfigDrafts(next.config);
       setStatusMessage('已触发紧急一键全平 (Kill Switch)，所有模拟/Testnet 仓位已清仓并停止托管');
     } catch (err) {
+      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+    } finally {
+      strategyMutationCountRef.current = Math.max(0, strategyMutationCountRef.current - 1);
     }
   };
 
   const handleResetPaper = async () => {
     pendingActionRef.current = null;
+    if (strategyMutationPendingRef.current) return;
     setErrorMessage(null);
     setStatusMessage(null);
     const fallbackCap = state?.config.risk.initial_capital_usdt ?? 1000;
@@ -584,54 +689,89 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
       );
       return;
     }
+    strategyMutationPendingRef.current = true;
+    setMutatingStrategy(true);
     const seq = ++strategyReqSeq.current;
+    strategyMutationCountRef.current += 1;
     try {
       const next = await bridge.resetPaperPortfolio(parsed.value);
-      if (seq !== strategyReqSeq.current) return;
+      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       dirtyResetCapitalRef.current = false;
       setState(next);
       syncConfigDrafts(next.config);
       setResetCapitalInput(String(next.config.risk.initial_capital_usdt));
       setStatusMessage(`模拟盘资金已重置为 ${formatNum(next.config.risk.initial_capital_usdt)} USDT，熔断锁已解除`);
     } catch (err) {
+      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+    } finally {
+      strategyMutationPendingRef.current = false;
+      strategyMutationCountRef.current = Math.max(0, strategyMutationCountRef.current - 1);
+      if (mountedRef.current) {
+        setMutatingStrategy(false);
+      }
     }
   };
 
   const handleSaveApiSecrets = async () => {
+    if (strategyMutationPendingRef.current) return;
     setErrorMessage(null);
     if (!tnKeyInput.trim() && !tnSecInput.trim() && !aiKeyInput.trim()) {
       setStatusMessage('请先输入至少一项 Testnet 或 AI 密钥后再保存');
       return;
     }
+    strategyMutationPendingRef.current = true;
+    setMutatingStrategy(true);
+    const secSeq = ++secretStatusSeqRef.current;
     try {
       if (tnKeyInput.trim()) {
         await bridge.saveSecret('binance_testnet_api_key', tnKeyInput.trim());
+        if (!mountedRef.current) return;
         setTnKeyInput('');
       }
       if (tnSecInput.trim()) {
         await bridge.saveSecret('binance_testnet_api_secret', tnSecInput.trim());
+        if (!mountedRef.current) return;
         setTnSecInput('');
       }
       if (aiKeyInput.trim()) {
         await bridge.saveSecret('ai_filter_api_key', aiKeyInput.trim());
+        if (!mountedRef.current) return;
         setAiKeyInput('');
       }
       const refreshed = await bridge.getSecretStatus();
+      if (!mountedRef.current || secSeq !== secretStatusSeqRef.current) return;
       setSecretStatus(refreshed);
       setStatusMessage('密钥已加密保存至本地密钥库');
     } catch (err) {
+      if (!mountedRef.current) return;
       setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+    } finally {
+      strategyMutationPendingRef.current = false;
+      if (mountedRef.current) {
+        setMutatingStrategy(false);
+      }
     }
   };
 
   const handleTestTestnet = async () => {
+    if (testnetTestPendingRef.current) return;
+    testnetTestPendingRef.current = true;
+    const seq = ++testnetTestSeqRef.current;
+    setTestingTestnet(true);
     setErrorMessage(null);
     try {
       const res = await bridge.testTestnetConnection();
+      if (!mountedRef.current || seq !== testnetTestSeqRef.current) return;
       setTnTestResult(formatUserErrorZh(res.message, { proxyMode: proxyModeRef.current }));
     } catch (err) {
+      if (!mountedRef.current || seq !== testnetTestSeqRef.current) return;
       setTnTestResult(`测试失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
+    } finally {
+      testnetTestPendingRef.current = false;
+      if (mountedRef.current && seq === testnetTestSeqRef.current) {
+        setTestingTestnet(false);
+      }
     }
   };
 
@@ -1064,6 +1204,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
                 type="button"
                 data-strategy-action="save"
                 className="bn-tiny-btn"
+                disabled={mutatingStrategy}
                 onPointerDown={() => markPendingAction('save')}
                 onMouseDown={() => markPendingAction('save')}
                 onClick={() => void handleSaveAndToggle(false)}
@@ -1074,6 +1215,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
                 type="button"
                 data-strategy-action="save"
                 className="bn-btn-yellow"
+                disabled={mutatingStrategy}
                 onPointerDown={() => markPendingAction('save')}
                 onMouseDown={() => markPendingAction('save')}
                 onClick={() => void handleSaveAndToggle(true)}
@@ -1327,6 +1469,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
                 type="button"
                 data-strategy-action="reset"
                 className="bn-tiny-btn"
+                disabled={mutatingStrategy}
                 onPointerDown={() => markPendingAction('reset')}
                 onMouseDown={() => markPendingAction('reset')}
                 onClick={() => void handleResetPaper()}
@@ -1357,11 +1500,22 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
                   style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
                 />
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <button type="button" className="bn-tiny-btn" onClick={() => void handleSaveApiSecrets()}>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={mutatingStrategy}
+                    onClick={() => void handleSaveApiSecrets()}
+                  >
                     保存加密密钥
                   </button>
-                  <button type="button" className="bn-btn-yellow" style={{ padding: '4px 10px', borderRadius: 4 }} onClick={() => void handleTestTestnet()}>
-                    测试 Testnet 连通与余额
+                  <button
+                    type="button"
+                    className="bn-btn-yellow"
+                    style={{ padding: '4px 10px', borderRadius: 4 }}
+                    disabled={testingTestnet}
+                    onClick={() => void handleTestTestnet()}
+                  >
+                    {testingTestnet ? '测试 Testnet 中...' : '测试 Testnet 连通与余额'}
                   </button>
                 </div>
                 {tnTestResult && (

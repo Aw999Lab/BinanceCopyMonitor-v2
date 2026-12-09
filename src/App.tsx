@@ -166,9 +166,35 @@ function mergeIncomingTraderSnapshot(
 ): Record<string, TraderFullSnapshot> {
   const existing = prev[snap.portfolio_id];
   if (existing && snap.fetched_at_ms < existing.fetched_at_ms) {
-    if (preserveDifferentRangeMetrics || existing.time_range === snap.time_range) {
+    if (
+      preserveDifferentRangeMetrics ||
+      !existing.time_range ||
+      !snap.time_range ||
+      existing.time_range === snap.time_range
+    ) {
       return prev;
     }
+    if (snap.status === 'Closed' || existing.status === 'Closed') {
+      return prev;
+    }
+    // Preserve newer live positions/timeline/leverage from `existing` while applying only the requested time_range metrics.
+    return {
+      ...prev,
+      [snap.portfolio_id]: {
+        ...existing,
+        time_range: snap.time_range,
+        roi_30d: snap.roi_30d,
+        pnl_30d: snap.pnl_30d,
+        copier_pnl_usdt: snap.copier_pnl_usdt,
+        mdd_30d: snap.mdd_30d,
+        win_rate_30d: snap.win_rate_30d,
+        sharp_ratio: snap.sharp_ratio,
+        win_orders: snap.win_orders,
+        total_orders: snap.total_orders,
+        roi_curve: snap.roi_curve,
+        coin_preferences: snap.coin_preferences,
+      },
+    };
   }
   if (
     preserveDifferentRangeMetrics &&
@@ -366,6 +392,9 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const futuresMarketCacheRef = useRef<Record<string, FuturesMarketCacheEntry>>({});
   const futuresDerivCacheRef = useRef<Record<string, FuturesDerivativesCacheEntry>>({});
   const futuresViewPrefsRef = useRef<Partial<FuturesViewPrefs>>({});
+  const [strategyBacktestSyncSeq, setStrategyBacktestSyncSeq] = useState(0);
+  const strategyBacktestTicketRef = useRef(0);
+  const btcDerivEpochRef = useRef(0);
   const strategyCacheRef = useRef<StrategyViewCache>({
     state: null,
     secretStatus: null,
@@ -603,10 +632,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     });
 
     // Fetch live BTC derivatives overview independently so slow network calls never block theme/settings hydration.
+    const initialBtcDerivEpoch = btcDerivEpochRef.current;
     void bridge
       .getDerivativesOverview('BTCUSDT', '5m')
       .then((btcOv) => {
-        if (mounted && btcOv) setBtcDerivatives(btcOv);
+        if (mounted && btcOv && btcDerivEpochRef.current === initialBtcDerivEpoch) {
+          setBtcDerivatives(btcOv);
+        }
       })
       .catch(() => {});
 
@@ -732,6 +764,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         const sym = ov.symbol.toUpperCase();
         futuresDerivCacheRef.current[sym] = { overview: ov, updatedAtMs: Date.now() };
         if (sym === 'BTCUSDT') {
+          btcDerivEpochRef.current += 1;
           setBtcDerivatives(ov);
         }
       })
@@ -1100,6 +1133,27 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const handleCacheStrategyUpdate = useCallback((next: StrategyViewCache) => {
     strategyCacheRef.current = next;
   }, []);
+  const handleStartStrategyBacktest = useCallback(() => {
+    strategyBacktestTicketRef.current += 1;
+    return strategyBacktestTicketRef.current;
+  }, []);
+  const handlePatchStrategyBacktest = useCallback(
+    (
+      ticket: number,
+      patch: Pick<
+        StrategyViewCache,
+        'btSymbol' | 'btInterval' | 'btLimit' | 'reports' | 'lastBacktestRisk' | 'selectedReportPreset'
+      >,
+    ) => {
+      if (ticket !== strategyBacktestTicketRef.current) return;
+      strategyCacheRef.current = {
+        ...strategyCacheRef.current,
+        ...patch,
+      };
+      setStrategyBacktestSyncSeq((n) => n + 1);
+    },
+    [],
+  );
   const handleSquareContextChange = useCallback((next: SquareViewContext) => {
     squareContextRef.current = next;
   }, []);
@@ -1407,6 +1461,9 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
               bridge={bridge}
               initialCache={strategyCacheRef.current}
               onCacheUpdate={handleCacheStrategyUpdate}
+              onBacktestStart={handleStartStrategyBacktest}
+              onBacktestPatch={handlePatchStrategyBacktest}
+              backtestSyncSeq={strategyBacktestSyncSeq}
               proxyMode={settings.proxy_mode}
             />
           </Suspense>

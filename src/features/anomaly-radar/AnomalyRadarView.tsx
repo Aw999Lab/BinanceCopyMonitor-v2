@@ -708,6 +708,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [localWsStatus, setLocalWsStatus] = useState<AnomalyWsStatus | null>(null);
   const reqSeqRef = useRef(0);
+  const inFlightOverviewSeqRef = useRef<number | null>(null);
+  const failedOverviewSeqRef = useRef<number | null>(null);
   const effectiveWsStatus = propWsStatus !== undefined ? propWsStatus : localWsStatus;
 
   useEffect(() => {
@@ -805,6 +807,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const fetchOverview = async (sym: string, per: string) => {
     const symNorm = sym.trim().toUpperCase();
     const mySeq = ++reqSeqRef.current;
+    inFlightOverviewSeqRef.current = mySeq;
+    failedOverviewSeqRef.current = null;
     setLoading(true);
     setLoadError(null);
     setOverviewState((prev) =>
@@ -813,12 +817,16 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     try {
       const ov = await bridge.getDerivativesOverview(symNorm, per);
       if (mySeq !== reqSeqRef.current) return;
+      inFlightOverviewSeqRef.current = null;
+      failedOverviewSeqRef.current = null;
       setOverviewState({ symbol: symNorm, period: per, data: ov });
       if (symNorm === 'BTCUSDT' && per === '5m') {
         onOverviewLoaded?.(ov);
       }
     } catch (err) {
       if (mySeq !== reqSeqRef.current) return;
+      inFlightOverviewSeqRef.current = null;
+      failedOverviewSeqRef.current = mySeq;
       setOverviewState(null);
       setLoadError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
@@ -829,6 +837,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   };
 
   useEffect(() => {
+    if (inFlightOverviewSeqRef.current !== null) return;
     if (
       !overviewState &&
       !loadError &&
@@ -845,6 +854,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     void fetchOverview(symbol, period);
     return () => {
       reqSeqRef.current += 1;
+      inFlightOverviewSeqRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [symbol, period]);
@@ -855,10 +865,11 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     void bridge
       .onDerivativesOverviewUpdated((ov) => {
         if (!active) return;
-        if (ov.symbol.toUpperCase() === symbol && ov.period === period) {
-          setLoadError(null);
-          setOverviewState({ symbol, period, data: ov });
-        }
+        if (ov.symbol.toUpperCase() !== symbol || ov.period !== period) return;
+        if (inFlightOverviewSeqRef.current !== null) return;
+        if (failedOverviewSeqRef.current === reqSeqRef.current) return;
+        setLoadError(null);
+        setOverviewState({ symbol, period, data: ov });
       })
       .then((fn) => {
         if (!active) {

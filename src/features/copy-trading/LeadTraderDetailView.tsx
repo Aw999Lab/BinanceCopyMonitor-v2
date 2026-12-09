@@ -28,6 +28,7 @@ import {
 interface LeadDetailProps {
   snapshot: TraderFullSnapshot;
   timeRange: string;
+  loadingTimeRange?: boolean;
   onChangeTimeRange: (r: string) => void;
   watchedRecord: WatchedTraderRecord | undefined;
   onUpsertWatch: (tier: WatchTier, phoneEnabled: boolean) => Promise<void>;
@@ -168,6 +169,7 @@ function DashedTipLabel({
 export function LeadTraderDetailView({
   snapshot,
   timeRange,
+  loadingTimeRange = false,
   onChangeTimeRange,
   watchedRecord,
   onUpsertWatch,
@@ -175,6 +177,10 @@ export function LeadTraderDetailView({
   onBack,
   onJumpToFuturesChart,
 }: LeadDetailProps) {
+  // Only enter loading-placeholder mode while an actual time-range fetch is in flight;
+  // once settled, display snapshot.time_range so cards never deadlock in loading state.
+  const isPendingRangeSwitch = loadingTimeRange;
+  const effectiveDisplayRange = isPendingRangeSwitch ? timeRange : (snapshot.time_range || timeRange);
   const [bottomTab, setBottomTab] = useState<'positions' | 'timeline' | 'pos_hist' | 'orders'>(
     'positions',
   );
@@ -413,16 +419,23 @@ export function LeadTraderDetailView({
             }}
           >
             <span style={{ fontSize: 18, fontWeight: 700 }}>项目表现</span>
-            <select
-              className="ct-select"
-              style={{ height: 30, fontSize: 12 }}
-              value={timeRange}
-              onChange={(e) => onChangeTimeRange(e.target.value)}
-            >
-              <option value="7D">7 天</option>
-              <option value="30D">30 天</option>
-              <option value="90D">90 天</option>
-            </select>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {isPendingRangeSwitch && (
+                <span style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)' }}>
+                  正在加载 {timeRange}...
+                </span>
+              )}
+              <select
+                className="ct-select"
+                style={{ height: 30, fontSize: 12 }}
+                value={timeRange}
+                onChange={(e) => onChangeTimeRange(e.target.value)}
+              >
+                <option value="7D">7 天</option>
+                <option value="30D">30 天</option>
+                <option value="90D">90 天</option>
+              </select>
+            </div>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 18 }}>
             <div>
@@ -435,15 +448,16 @@ export function LeadTraderDetailView({
                 style={{
                   fontSize: 20,
                   fontWeight: 700,
-                  color: isFiniteNumber(snapshot.roi_30d)
-                    ? snapshot.roi_30d >= 0
-                      ? 'var(--color-Buy)'
-                      : 'var(--color-Sell)'
-                    : 'var(--color-SecondaryText)',
+                  color:
+                    !isPendingRangeSwitch && isFiniteNumber(snapshot.roi_30d)
+                      ? snapshot.roi_30d >= 0
+                        ? 'var(--color-Buy)'
+                        : 'var(--color-Sell)'
+                      : 'var(--color-SecondaryText)',
                   marginTop: 4,
                 }}
               >
-                {formatSignedPct(snapshot.roi_30d, 2)}
+                {isPendingRangeSwitch ? '--' : formatSignedPct(snapshot.roi_30d, 2)}
               </div>
             </div>
             <div style={{ textAlign: 'right' }}>
@@ -460,16 +474,18 @@ export function LeadTraderDetailView({
                 style={{
                   fontSize: 20,
                   fontWeight: 700,
-                  color: isFiniteNumber(snapshot.pnl_30d)
-                    ? snapshot.pnl_30d >= 0
-                      ? 'var(--color-Buy)'
-                      : 'var(--color-Sell)'
-                    : 'var(--color-SecondaryText)',
+                  color:
+                    !isPendingRangeSwitch && isFiniteNumber(snapshot.pnl_30d)
+                      ? snapshot.pnl_30d >= 0
+                        ? 'var(--color-Buy)'
+                        : 'var(--color-Sell)'
+                      : 'var(--color-SecondaryText)',
                   marginTop: 4,
                 }}
               >
-                {isFiniteNumber(snapshot.pnl_30d) && snapshot.pnl_30d >= 0 ? '+' : ''}
-                {formatUsd(snapshot.pnl_30d)}
+                {isPendingRangeSwitch
+                  ? '--'
+                  : `${isFiniteNumber(snapshot.pnl_30d) && snapshot.pnl_30d >= 0 ? '+' : ''}${formatUsd(snapshot.pnl_30d)}`}
               </div>
             </div>
           </div>
@@ -481,14 +497,15 @@ export function LeadTraderDetailView({
               />
               <b
                 style={{
-                  color: isFiniteNumber(snapshot.copier_pnl_usdt)
-                    ? snapshot.copier_pnl_usdt >= 0
-                      ? 'var(--color-Buy)'
-                      : 'var(--color-Sell)'
-                    : 'var(--color-SecondaryText)',
+                  color:
+                    !isPendingRangeSwitch && isFiniteNumber(snapshot.copier_pnl_usdt)
+                      ? snapshot.copier_pnl_usdt >= 0
+                        ? 'var(--color-Buy)'
+                        : 'var(--color-Sell)'
+                      : 'var(--color-SecondaryText)',
                 }}
               >
-                {isFiniteNumber(snapshot.copier_pnl_usdt)
+                {!isPendingRangeSwitch && isFiniteNumber(snapshot.copier_pnl_usdt)
                   ? `${snapshot.copier_pnl_usdt >= 0 ? '+' : ''}${formatUsd(snapshot.copier_pnl_usdt)} USDT`
                   : '--'}
               </b>
@@ -498,35 +515,35 @@ export function LeadTraderDetailView({
                 label="夏普比率"
                 tipText="衡量承担每单位波动风险换取的超额收益；数值越高通常代表收益越稳健，大于 1.5 较优，负值说明跑输无风险基准。"
               />
-              <b>{formatFixed(snapshot.sharp_ratio, 2)}</b>
+              <b>{isPendingRangeSwitch ? '--' : formatFixed(snapshot.sharp_ratio, 2)}</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <DashedTipLabel
                 label="最大回撤"
                 tipText="统计周期内账户净值从最高点跌到后续最低点的最大跌幅百分比；数值越小代表抗风险与回撤控制能力越强。"
               />
-              <b>{formatPct(snapshot.mdd_30d, 2)}</b>
+              <b>{isPendingRangeSwitch ? '--' : formatPct(snapshot.mdd_30d, 2)}</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <DashedTipLabel
                 label="胜率"
                 tipText="盈利平仓单数占总已平仓单数的比例；高胜率若伴随单笔大亏仍可能总体亏损，需结合最大回撤与盈亏比一起看。"
               />
-              <b>{formatPct(snapshot.win_rate_30d, 2)}</b>
+              <b>{isPendingRangeSwitch ? '--' : formatPct(snapshot.win_rate_30d, 2)}</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <DashedTipLabel
                 label="获胜仓位"
                 tipText="统计周期内最终以正收益平仓结算的仓位笔数。"
               />
-              <b>{snapshot.win_orders}</b>
+              <b>{isPendingRangeSwitch ? '--' : snapshot.win_orders}</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
               <DashedTipLabel
                 label="总仓位数量"
                 tipText="统计周期内带单员已完成开平仓结算的全部仓位笔数。"
               />
-              <b>{snapshot.total_orders}</b>
+              <b>{isPendingRangeSwitch ? '--' : snapshot.total_orders}</b>
             </div>
           </div>
         </div>
@@ -536,9 +553,26 @@ export function LeadTraderDetailView({
             <span className="bn-pill-tab active" style={{ height: 30, padding: '0 14px', fontSize: 13 }}>
               收益率走势
             </span>
-            <span style={{ color: 'var(--color-TertiaryText)' }}>{timeRange}</span>
+            <span style={{ color: isPendingRangeSwitch ? 'var(--color-PrimaryYellow)' : 'var(--color-TertiaryText)', fontSize: isPendingRangeSwitch ? 12 : undefined }}>
+              {isPendingRangeSwitch ? `切换至 ${timeRange} 加载中...` : effectiveDisplayRange}
+            </span>
           </div>
-          <DualZoneRoiChart points={snapshot.roi_curve} />
+          {isPendingRangeSwitch ? (
+            <div
+              style={{
+                height: 220,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: 'var(--color-SecondaryText)',
+                fontSize: 13,
+              }}
+            >
+              正在加载 {timeRange} 收益率走势...
+            </div>
+          ) : (
+            <DualZoneRoiChart points={snapshot.roi_curve} />
+          )}
         </div>
 
         <div className="ld-card">
@@ -630,49 +664,66 @@ export function LeadTraderDetailView({
             }}
           >
             <span style={{ fontSize: 18, fontWeight: 700 }}>资产偏好</span>
-            <span style={{ color: 'var(--color-TertiaryText)' }}>{timeRange}</span>
+            <span style={{ color: isPendingRangeSwitch ? 'var(--color-PrimaryYellow)' : 'var(--color-TertiaryText)', fontSize: isPendingRangeSwitch ? 12 : undefined }}>
+              {isPendingRangeSwitch ? `切换至 ${timeRange} 加载中...` : effectiveDisplayRange}
+            </span>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-around', flexWrap: 'wrap', gap: 16 }}>
-            <svg width="156" height="156" viewBox="0 0 42 42">
-              <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="var(--color-Input)" strokeWidth="6" />
-              {snapshot.coin_preferences.slice(0, 6).map((coin, idx) => {
-                const safeRatio = isFiniteNumber(coin.ratio_pct) && coin.ratio_pct > 0 ? coin.ratio_pct : 0;
-                const pct = (safeRatio / totalCoinWeight) * 100;
-                const offset = 25 - cumulativeDash;
-                cumulativeDash += pct;
-                return (
-                  <circle
-                    key={coin.asset}
-                    cx="21"
-                    cy="21"
-                    r="15.915"
-                    fill="transparent"
-                    stroke={DONUT_COLORS[idx % DONUT_COLORS.length]}
-                    strokeWidth="6"
-                    strokeDasharray={`${pct} ${100 - pct}`}
-                    strokeDashoffset={offset}
-                  />
-                );
-              })}
-            </svg>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px 24px', fontSize: 12 }}>
-              {snapshot.coin_preferences.slice(0, 6).map((coin, idx) => (
-                <div key={coin.asset}>
-                  <div
-                    style={{
-                      width: 12,
-                      height: 3,
-                      background: DONUT_COLORS[idx % DONUT_COLORS.length],
-                      marginBottom: 4,
-                    }}
-                  />
-                  <b>
-                    {coin.asset} {formatPct(coin.ratio_pct, 2)}
-                  </b>
-                </div>
-              ))}
+          {isPendingRangeSwitch ? (
+            <div
+              style={{
+                height: 156,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: 'var(--color-SecondaryText)',
+                fontSize: 13,
+              }}
+            >
+              正在加载 {timeRange} 资产偏好...
             </div>
-          </div>
+          ) : (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-around', flexWrap: 'wrap', gap: 16 }}>
+              <svg width="156" height="156" viewBox="0 0 42 42">
+                <circle cx="21" cy="21" r="15.915" fill="transparent" stroke="var(--color-Input)" strokeWidth="6" />
+                {snapshot.coin_preferences.slice(0, 6).map((coin, idx) => {
+                  const safeRatio = isFiniteNumber(coin.ratio_pct) && coin.ratio_pct > 0 ? coin.ratio_pct : 0;
+                  const pct = (safeRatio / totalCoinWeight) * 100;
+                  const offset = 25 - cumulativeDash;
+                  cumulativeDash += pct;
+                  return (
+                    <circle
+                      key={coin.asset}
+                      cx="21"
+                      cy="21"
+                      r="15.915"
+                      fill="transparent"
+                      stroke={DONUT_COLORS[idx % DONUT_COLORS.length]}
+                      strokeWidth="6"
+                      strokeDasharray={`${pct} ${100 - pct}`}
+                      strokeDashoffset={offset}
+                    />
+                  );
+                })}
+              </svg>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px 24px', fontSize: 12 }}>
+                {snapshot.coin_preferences.slice(0, 6).map((coin, idx) => (
+                  <div key={coin.asset}>
+                    <div
+                      style={{
+                        width: 12,
+                        height: 3,
+                        background: DONUT_COLORS[idx % DONUT_COLORS.length],
+                        marginBottom: 4,
+                      }}
+                    />
+                    <b>
+                      {coin.asset} {formatPct(coin.ratio_pct, 2)}
+                    </b>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
