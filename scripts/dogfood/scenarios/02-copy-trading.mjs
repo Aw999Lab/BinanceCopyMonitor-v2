@@ -9,7 +9,10 @@ export function getBackToLobbyButton(page) {
 }
 
 export async function ensureCopyLobbyReady(page) {
-  const lobbyTabBtn = page.getByRole('button', { name: '全部公域项目' });
+  const lobbyTabRole = page.getByRole('tab', { name: '全部公域项目' });
+  const lobbyBtnRole = page.getByRole('button', { name: '全部公域项目' });
+  const lobbyTabBtn =
+    typeof lobbyTabRole.or === 'function' ? lobbyTabRole.or(lobbyBtnRole).first() : lobbyBtnRole;
   const backBtn = getBackToLobbyButton(page);
   if (typeof lobbyTabBtn.or === 'function') {
     await lobbyTabBtn.or(backBtn).first().waitFor({ state: 'visible', timeout: 10000 });
@@ -117,7 +120,11 @@ export async function run(page, ctx) {
 
     // Return to lobby and confirm trader appears in "我的监控"
     await getBackToLobbyButton(page).click();
-    await page.getByRole('button', { name: /我的监控/ }).click();
+    const watchedTabRole = page.getByRole('tab', { name: /我的监控/ });
+    const watchedBtnRole = page.getByRole('button', { name: /我的监控/ });
+    const watchedTabBtn =
+      typeof watchedTabRole.or === 'function' ? watchedTabRole.or(watchedBtnRole).first() : watchedBtnRole;
+    await watchedTabBtn.click();
     await page.locator('.ct-container table tbody tr', { hasText: targetNickname }).first().waitFor({
       state: 'visible',
       timeout: 8000,

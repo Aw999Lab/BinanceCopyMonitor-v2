@@ -7,6 +7,7 @@ import type {
   WatchTier,
 } from '../../bridge/types';
 import { Avatar } from '../../design-system/Avatar';
+import { handleTablistKeyDown } from '../../design-system/a11y';
 import {
   formatOrderDirection,
   formatPositionSide,
@@ -516,9 +517,17 @@ export function LeadTraderDetailView({
           overflow: 'hidden',
         }}
       >
-        <div className="bn-line-tabs">
+        <div
+          className="bn-line-tabs"
+          role="tablist"
+          aria-label="带单员详情标签页"
+          onKeyDown={handleTablistKeyDown}
+        >
           <button
             type="button"
+            role="tab"
+            aria-selected={bottomTab === 'positions'}
+            tabIndex={bottomTab === 'positions' ? 0 : -1}
             className={`bn-line-tab ${bottomTab === 'positions' ? 'active' : ''}`}
             onClick={() => setBottomTab('positions')}
           >
@@ -526,6 +535,9 @@ export function LeadTraderDetailView({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={bottomTab === 'timeline'}
+            tabIndex={bottomTab === 'timeline' ? 0 : -1}
             className={`bn-line-tab ${bottomTab === 'timeline' ? 'active' : ''}`}
             onClick={() => setBottomTab('timeline')}
           >
@@ -533,6 +545,9 @@ export function LeadTraderDetailView({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={bottomTab === 'pos_hist'}
+            tabIndex={bottomTab === 'pos_hist' ? 0 : -1}
             className={`bn-line-tab ${bottomTab === 'pos_hist' ? 'active' : ''}`}
             onClick={() => setBottomTab('pos_hist')}
           >
@@ -540,6 +555,9 @@ export function LeadTraderDetailView({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={bottomTab === 'orders'}
+            tabIndex={bottomTab === 'orders' ? 0 : -1}
             className={`bn-line-tab ${bottomTab === 'orders' ? 'active' : ''}`}
             onClick={() => setBottomTab('orders')}
           >

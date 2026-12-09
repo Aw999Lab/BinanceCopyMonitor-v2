@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
+import { interactiveRowProps } from '../../design-system/a11y';
 import type {
   BacktestReport,
   BcmBridge,
@@ -735,9 +736,10 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
                     return (
                       <tr
                         key={rep.preset}
-                        onClick={() => setSelectedReportPreset(rep.preset)}
+                        {...interactiveRowProps(`查看 ${rep.preset_label} 策略曲线与模拟成交`, () =>
+                          setSelectedReportPreset(rep.preset),
+                        )}
                         style={{
-                          cursor: 'pointer',
                           borderBottom: '1px solid var(--color-Line)',
                           background: active ? 'rgba(252, 213, 53, 0.08)' : 'transparent',
                         }}

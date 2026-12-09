@@ -28,6 +28,7 @@ function updateSharedTipState(next: TipState) {
 /** Compact inline `?` button that reveals a concise Binance-styled plain-language explanation. */
 export function HelpTip({ label, text }: HelpTipProps) {
   const id = useId();
+  const tooltipId = `${id}-tip`;
   const [tipState, setTipState] = useState<TipState>(sharedTipState);
   const [coords, setCoords] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const btnRef = useRef<HTMLButtonElement | null>(null);
@@ -97,7 +98,7 @@ export function HelpTip({ label, text }: HelpTipProps) {
         className="bn-help-tip-btn"
         aria-label={`解释：${label}`}
         aria-expanded={open}
-        title={text}
+        aria-describedby={open ? tooltipId : undefined}
         onMouseEnter={() => {
           if (sharedTipState.pinnedId !== null) return;
           updatePosition();
@@ -133,6 +134,7 @@ export function HelpTip({ label, text }: HelpTipProps) {
       </button>
       {open && (
         <div
+          id={tooltipId}
           role="tooltip"
           className="bn-help-tip-pop"
           style={{ top: coords.top, left: coords.left }}

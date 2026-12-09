@@ -10,6 +10,7 @@ import type {
 } from '../../bridge/types';
 import { Avatar } from '../../design-system/Avatar';
 import { SquareActionSvg, SquareVerifiedBadgeSvg } from '../../design-system/icons';
+import { handleTablistKeyDown } from '../../design-system/a11y';
 import { getWindowScrollTop, resetWindowScrollTop, setWindowScrollTop } from '../../utils/scroll';
 import {
   formatSquareShareNumber,
@@ -872,9 +873,17 @@ export const SquareView = memo(function SquareView({
 
   return (
     <div className="sq-shell">
-      <div className="sq-mobile-tabs" role="tablist" aria-label="币安广场手机端分区">
+      <div
+        className="sq-mobile-tabs"
+        role="tablist"
+        aria-label="币安广场手机端分区"
+        onKeyDown={handleTablistKeyDown}
+      >
         <button
           type="button"
+          role="tab"
+          aria-selected={leftTab === 'discover'}
+          tabIndex={leftTab === 'discover' ? 0 : -1}
           className={`sq-mobile-tab ${leftTab === 'discover' ? 'active' : ''}`}
           onClick={() => navigateFeedList('discover')}
         >
@@ -882,6 +891,9 @@ export const SquareView = memo(function SquareView({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={leftTab === 'watched'}
+          tabIndex={leftTab === 'watched' ? 0 : -1}
           className={`sq-mobile-tab ${leftTab === 'watched' ? 'active' : ''}`}
           aria-label={`监控博主 (${watchedCreators.length})`}
           onClick={() => navigateFeedList('watched')}
@@ -890,6 +902,9 @@ export const SquareView = memo(function SquareView({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={leftTab === 'news'}
+          tabIndex={leftTab === 'news' ? 0 : -1}
           className={`sq-mobile-tab ${leftTab === 'news' ? 'active' : ''}`}
           onClick={() => navigateFeedList('news')}
         >
@@ -897,6 +912,9 @@ export const SquareView = memo(function SquareView({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={leftTab === 'bookmarks'}
+          tabIndex={leftTab === 'bookmarks' ? 0 : -1}
           className={`sq-mobile-tab ${leftTab === 'bookmarks' ? 'active' : ''}`}
           onClick={() => navigateFeedList('bookmarks')}
         >
@@ -957,34 +975,54 @@ export const SquareView = memo(function SquareView({
             </div>
           </div>
 
-          <button
-            type="button"
-            className={`sq-nav-btn ${leftTab === 'discover' ? 'active' : ''}`}
-            onClick={() => navigateFeedList('discover')}
+          <div
+            role="tablist"
+            aria-label="币安广场导航分区"
+            aria-orientation="vertical"
+            onKeyDown={(ev) => handleTablistKeyDown(ev, { orientation: 'vertical' })}
+            style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
           >
-            <span>发现</span>
-          </button>
-          <button
-            type="button"
-            className={`sq-nav-btn ${leftTab === 'watched' ? 'active' : ''}`}
-            onClick={() => navigateFeedList('watched')}
-          >
-            <span>监控博主 ({watchedCreators.length})</span>
-          </button>
-          <button
-            type="button"
-            className={`sq-nav-btn ${leftTab === 'news' ? 'active' : ''}`}
-            onClick={() => navigateFeedList('news')}
-          >
-            <span>新闻</span>
-          </button>
-          <button
-            type="button"
-            className={`sq-nav-btn ${leftTab === 'bookmarks' ? 'active' : ''}`}
-            onClick={() => navigateFeedList('bookmarks')}
-          >
-            <span>书签 ({bookmarks.length})</span>
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={leftTab === 'discover'}
+              tabIndex={leftTab === 'discover' ? 0 : -1}
+              className={`sq-nav-btn ${leftTab === 'discover' ? 'active' : ''}`}
+              onClick={() => navigateFeedList('discover')}
+            >
+              <span>发现</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={leftTab === 'watched'}
+              tabIndex={leftTab === 'watched' ? 0 : -1}
+              className={`sq-nav-btn ${leftTab === 'watched' ? 'active' : ''}`}
+              onClick={() => navigateFeedList('watched')}
+            >
+              <span>监控博主 ({watchedCreators.length})</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={leftTab === 'news'}
+              tabIndex={leftTab === 'news' ? 0 : -1}
+              className={`sq-nav-btn ${leftTab === 'news' ? 'active' : ''}`}
+              onClick={() => navigateFeedList('news')}
+            >
+              <span>新闻</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={leftTab === 'bookmarks'}
+              tabIndex={leftTab === 'bookmarks' ? 0 : -1}
+              className={`sq-nav-btn ${leftTab === 'bookmarks' ? 'active' : ''}`}
+              onClick={() => navigateFeedList('bookmarks')}
+            >
+              <span>书签 ({bookmarks.length})</span>
+            </button>
+          </div>
 
           <div style={{ borderTop: '1px solid var(--color-LineSubtle)', marginTop: 10, paddingTop: 12 }}>
             <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginBottom: 6, paddingLeft: 4 }}>
