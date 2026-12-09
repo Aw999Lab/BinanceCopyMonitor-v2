@@ -40,27 +40,117 @@ export async function connectMainPage(port = 9333, timeoutMs = 15000) {
   );
 }
 
+export const DEFAULT_DESKTOP_VIEWPORT = { width: 1440, height: 900 };
+
+// Keep CDP sessions alive per page because detaching a CDPSession reverts
+// session-scoped Emulation.setDeviceMetricsOverride in Chromium/WebView2.
+const desktopViewportSessions = new WeakMap();
+
+function firstLocator(loc) {
+  return loc && typeof loc.first === 'function' ? loc.first() : loc;
+}
+
+async function isLocatorVisible(loc) {
+  const target = firstLocator(loc);
+  return Boolean(
+    target && typeof target.isVisible === 'function' && (await target.isVisible().catch(() => false)),
+  );
+}
+
+async function pressEscape(page) {
+  if (page?.keyboard && typeof page.keyboard.press === 'function') {
+    await page.keyboard.press('Escape').catch(() => {});
+  }
+}
+
+async function getOrCreateViewportCdpSession(page) {
+  const cached = desktopViewportSessions.get(page);
+  if (cached) return cached;
+  if (typeof page.context !== 'function') return null;
+  const ctx = page.context();
+  if (!ctx || typeof ctx.newCDPSession !== 'function') return null;
+  const cdp = await ctx.newCDPSession(page);
+  desktopViewportSessions.set(page, cdp);
+  if (typeof page.once === 'function') {
+    page.once('close', () => {
+      desktopViewportSessions.delete(page);
+      if (typeof cdp.detach === 'function') {
+        cdp.detach().catch(() => {});
+      }
+    });
+  }
+  return cdp;
+}
+
+async function restoreDesktopViewport(page) {
+  let cdp = null;
+  try {
+    cdp = await getOrCreateViewportCdpSession(page);
+    if (cdp) {
+      await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: DEFAULT_DESKTOP_VIEWPORT.width,
+        height: DEFAULT_DESKTOP_VIEWPORT.height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      return;
+    }
+  } catch {
+    desktopViewportSessions.delete(page);
+    if (cdp && typeof cdp.detach === 'function') {
+      await cdp.detach().catch(() => {});
+    }
+  }
+  if (typeof page.setViewportSize === 'function') {
+    await page.setViewportSize(DEFAULT_DESKTOP_VIEWPORT).catch(() => {});
+  }
+}
+
+async function dismissDialogContainer(page, containerLoc) {
+  const container = firstLocator(containerLoc);
+  if (!(await isLocatorVisible(container))) return;
+  const closeBtn =
+    typeof container.getByRole === 'function'
+      ? firstLocator(container.getByRole('button', { name: '关闭', exact: true }))
+      : null;
+  if (await isLocatorVisible(closeBtn)) {
+    await closeBtn.click({ timeout: 5000 }).catch(() => {});
+  } else {
+    await pressEscape(page);
+  }
+}
+
 export async function prepareScenarioPage(page) {
   if (!page) return;
   await page.bringToFront().catch(() => {});
+  await restoreDesktopViewport(page);
 
-  const drawer = page.locator('aside[aria-label="通知与网络配置抽屉"]');
-  if (await drawer.isVisible().catch(() => false)) {
-    const closeBtn = drawer.getByRole('button', { name: '关闭', exact: true });
-    if (await closeBtn.isVisible().catch(() => false)) {
-      await closeBtn.click().catch(() => {});
-    } else {
-      await page.keyboard.press('Escape').catch(() => {});
+  if (typeof page.locator === 'function') {
+    const lightboxClose = firstLocator(page.locator('.sq-lightbox-backdrop button', { hasText: '关闭' }));
+    const lightboxBackdrop = firstLocator(page.locator('.sq-lightbox-backdrop'));
+    if (await isLocatorVisible(lightboxClose)) {
+      await lightboxClose.click({ timeout: 5000 }).catch(() => {});
+    } else if (await isLocatorVisible(lightboxBackdrop)) {
+      await pressEscape(page);
     }
+
+    await dismissDialogContainer(page, page.locator('aside[aria-label="通知与网络配置抽屉"]'));
+    await dismissDialogContainer(page, page.locator('[role="dialog"]:visible, [aria-modal="true"]:visible'));
   }
 
-  await page
-    .evaluate(() => {
-      if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
-        window.scrollTo(0, 0);
-      }
-    })
-    .catch(() => {});
+  // Fallback Escape clears residual popovers, tooltips, or search input focus
+  await pressEscape(page);
+
+  if (typeof page.evaluate === 'function') {
+    await page
+      .evaluate(() => {
+        if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+          window.scrollTo(0, 0);
+        }
+      })
+      .catch(() => {});
+  }
 }
 
 export async function getRenderedSummary(page) {
