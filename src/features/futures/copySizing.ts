@@ -207,3 +207,81 @@ export function estimatePositionLiquidationPrice(
   }
   return pos.entry_price * (1 + dist);
 }
+
+export const COPY_SIZER_STORAGE_KEY = 'bcm_futures_copy_sizer_v1';
+
+export interface CopySizerPrefs {
+  capitalInput: string;
+  copyRatio: number;
+  stopLossPctInput: string;
+}
+
+export const DEFAULT_COPY_SIZER_PREFS: CopySizerPrefs = {
+  capitalInput: '10000',
+  copyRatio: 0.5,
+  stopLossPctInput: '2.0',
+};
+
+function isValidCapitalInput(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const parsed = Number(trimmed.replace(/,/g, ''));
+  return Number.isFinite(parsed) && parsed > 0;
+}
+
+function isValidCopyRatio(raw: unknown): raw is number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 && raw <= 10;
+}
+
+function isValidStopLossInput(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 100;
+}
+
+/** Sanitize untrusted copy-sizer preferences against bounds, falling back per field. */
+export function sanitizeCopySizerPrefs(
+  raw: Partial<CopySizerPrefs> | null | undefined,
+  fallback: CopySizerPrefs = DEFAULT_COPY_SIZER_PREFS,
+): CopySizerPrefs {
+  return {
+    capitalInput: isValidCapitalInput(raw?.capitalInput) ? raw.capitalInput : fallback.capitalInput,
+    copyRatio: isValidCopyRatio(raw?.copyRatio) ? raw.copyRatio : fallback.copyRatio,
+    stopLossPctInput: isValidStopLossInput(raw?.stopLossPctInput)
+      ? raw.stopLossPctInput
+      : fallback.stopLossPctInput,
+  };
+}
+
+/** Load persisted proportional copy-sizer preferences from localStorage. */
+export function loadCopySizerPrefs(): CopySizerPrefs {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return { ...DEFAULT_COPY_SIZER_PREFS };
+  }
+  try {
+    const raw = window.localStorage.getItem(COPY_SIZER_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_COPY_SIZER_PREFS };
+    const parsed = JSON.parse(raw) as Partial<CopySizerPrefs> | null;
+    if (!parsed || typeof parsed !== 'object') {
+      return { ...DEFAULT_COPY_SIZER_PREFS };
+    }
+    return sanitizeCopySizerPrefs(parsed);
+  } catch {
+    return { ...DEFAULT_COPY_SIZER_PREFS };
+  }
+}
+
+/** Persist valid copy-sizer fields to localStorage without overwriting prior valid values with empty drafts. */
+export function saveCopySizerPrefs(prefs: Partial<CopySizerPrefs>): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const base = loadCopySizerPrefs();
+    const next = sanitizeCopySizerPrefs(prefs, base);
+    window.localStorage.setItem(COPY_SIZER_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota or restricted-context errors
+  }
+}
