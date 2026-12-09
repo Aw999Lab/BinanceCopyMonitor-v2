@@ -281,6 +281,7 @@ select {
 }
 
 .bn-pill-tab {
+  position: relative;
   background: transparent;
   border: none;
   color: var(--color-TertiaryText);
@@ -292,6 +293,8 @@ select {
   height: 24px;
   display: inline-flex;
   align-items: center;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .bn-pill-tab.active {
@@ -416,9 +419,15 @@ select {
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .bn-tiny-btn {
+  position: relative;
   background: var(--color-Input);
   color: var(--color-PrimaryText);
   border: none;
@@ -660,6 +669,13 @@ select {
   position: relative;
 }
 
+.ob-row span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .ob-bar {
   position: absolute;
   right: 0;
@@ -688,6 +704,7 @@ select {
 }
 
 .d-stop {
+  position: relative;
   width: 8px;
   height: 8px;
   transform: rotate(45deg);
@@ -696,6 +713,12 @@ select {
   z-index: 1;
   cursor: pointer;
   padding: 0;
+}
+
+.d-stop::after {
+  content: '';
+  position: absolute;
+  inset: -14px;
 }
 
 .d-stop.active {
@@ -994,6 +1017,17 @@ html.bn-drawer-open body {
   width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-ScrollThumb) transparent;
+  background-image:
+    linear-gradient(to right, var(--color-BasicBg), var(--color-BasicBg)),
+    linear-gradient(to right, var(--color-BasicBg), var(--color-BasicBg)),
+    linear-gradient(to right, rgba(0, 0, 0, 0.22), rgba(0, 0, 0, 0)),
+    linear-gradient(to left, rgba(0, 0, 0, 0.22), rgba(0, 0, 0, 0));
+  background-position: left center, right center, left center, right center;
+  background-repeat: no-repeat;
+  background-size: 14px 100%, 14px 100%, 10px 100%, 10px 100%;
+  background-attachment: local, local, scroll, scroll;
 }
 
 .m-tabbar {
@@ -1058,8 +1092,33 @@ html.bn-drawer-open body {
     font-size: 10px;
   }
   .bn-h-right .util-icon {
+    position: relative;
     width: 28px;
     height: 28px;
+  }
+  .bn-h-right .util-icon::after {
+    content: '';
+    position: absolute;
+    inset: -5px;
+  }
+  .bn-tiny-btn::after,
+  .bn-pill-tab::after {
+    content: '';
+    position: absolute;
+    inset: -6px 0;
+  }
+  .tf-btn::after {
+    content: '';
+    position: absolute;
+    inset: -8px -2px;
+  }
+  .bn-net-col-host {
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .bn-net-col-latency {
+    min-width: 64px;
   }
   .bn-nav {
     display: none;
@@ -1450,6 +1509,10 @@ html.bn-drawer-open body {
 }
 
 @media (max-width: 767px) {
+  .ld-card {
+    padding: 16px;
+    border-radius: 12px;
+  }
   .ct-container {
     padding: 10px 12px calc(74px + env(safe-area-inset-bottom));
   }
@@ -1619,6 +1682,12 @@ html.bn-drawer-open body {
   gap: 12px;
 }
 
+@media (max-width: 1320px) {
+  .ar-two-col {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 820px) {
   .ar-two-col {
     grid-template-columns: minmax(0, 1fr);
@@ -1710,6 +1779,7 @@ table.bn-tbl.ar-compact-tbl td {
 }
 
 .tf-btn {
+  position: relative;
   background: none;
   border: none;
   color: var(--color-TertiaryText);
@@ -2008,7 +2078,7 @@ table.bn-tbl.ar-compact-tbl td {
     display: none;
   }
   .sq-detail-topbar {
-    top: 52px;
+    top: calc(52px + env(safe-area-inset-top));
   }
   .sq-mobile-tabs {
     display: flex;
@@ -2133,6 +2203,7 @@ table.bn-tbl.ar-compact-tbl td {
 }
 
 .ac-search-clear-btn {
+  position: relative;
   width: 20px;
   height: 20px;
   border: none;
@@ -2145,6 +2216,12 @@ table.bn-tbl.ar-compact-tbl td {
   justify-content: center;
   flex-shrink: 0;
   padding: 0;
+}
+
+.ac-search-clear-btn::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
 }
 
 .ac-search-clear-btn:hover {
@@ -2312,12 +2389,32 @@ table.bn-tbl.ar-compact-tbl td {
   }
 }
 
+@media (max-height: 760px) and (min-width: 768px) {
+  .chart-body {
+    height: 320px;
+  }
+  .sym-header {
+    min-height: 48px;
+    padding: 4px 12px;
+  }
+}
+
+@media (max-height: 780px) {
+  .ac-toolbar {
+    position: static;
+  }
+  .ac-syllabus {
+    top: 76px;
+    max-height: calc(100vh - 96px);
+  }
+}
+
 @media (max-width: 767px) {
   .ac-container {
     padding: 12px 12px calc(76px + env(safe-area-inset-bottom));
   }
   .ac-toolbar {
-    top: calc(52px + env(safe-area-inset-top));
+    position: static;
   }
   .ac-search-field {
     width: 100%;

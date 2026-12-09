@@ -249,5 +249,12 @@ describe('Copy-Trading detail back label & localized trader tags (#103)', () => 
     expect(donutStrokes).toContain('var(--color-Buy)');
     expect(donutStrokes).not.toContain('#FCD535');
     expect(donutStrokes).not.toContain('#2EBD85');
+
+    // DualZoneRoiChart hides redundant "0%" label when minVal === 0 to prevent overlap with "0.0%" (#296)
+    const roiTexts = Array.from(
+      container.querySelectorAll('svg[viewBox="0 0 720 216"] text'),
+    ).map((el) => el.textContent?.trim());
+    expect(roiTexts).toContain('0.0%');
+    expect(roiTexts).not.toContain('0%');
   });
 });

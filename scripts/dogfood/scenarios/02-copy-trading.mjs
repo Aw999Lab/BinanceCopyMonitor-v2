@@ -19,10 +19,11 @@ export async function ensureCopyLobbyReady(page) {
   }
   if (!(await lobbyTabBtn.isVisible().catch(() => false))) {
     if (await backBtn.isVisible().catch(() => false)) {
-      await backBtn.click();
+      await backBtn.click({ noWaitAfter: true });
+      await lobbyTabBtn.waitFor({ state: 'visible', timeout: 10000 });
     }
   }
-  await lobbyTabBtn.click();
+  await lobbyTabBtn.click({ noWaitAfter: true });
 }
 
 export async function waitForCopyLobbySettled(page) {
@@ -119,12 +120,13 @@ export async function run(page, ctx) {
     await ctx.screenshot('02-copy-trading-detail');
 
     // Return to lobby and confirm trader appears in "我的监控"
-    await getBackToLobbyButton(page).click();
+    await getBackToLobbyButton(page).click({ noWaitAfter: true });
     const watchedTabRole = page.getByRole('tab', { name: /我的监控/ });
     const watchedBtnRole = page.getByRole('button', { name: /我的监控/ });
     const watchedTabBtn =
       typeof watchedTabRole.or === 'function' ? watchedTabRole.or(watchedBtnRole).first() : watchedBtnRole;
-    await watchedTabBtn.click();
+    await watchedTabBtn.waitFor({ state: 'visible', timeout: 10000 });
+    await watchedTabBtn.click({ noWaitAfter: true });
     await page.locator('.ct-container table tbody tr', { hasText: targetNickname }).first().waitFor({
       state: 'visible',
       timeout: 8000,
@@ -135,19 +137,31 @@ export async function run(page, ctx) {
       // Strictly clean up the temporary watched trader without touching user's existing list
       const removeBtn = page.getByRole('button', { name: '取消监控', exact: true });
       if (!(await removeBtn.isVisible().catch(() => false))) {
-        const watchedRowLink = page.locator('.ct-container table tbody tr', { hasText: targetNickname }).first();
+        let watchedRowLink = page.locator('.ct-container table tbody tr', { hasText: targetNickname }).first();
+        if (!(await watchedRowLink.isVisible().catch(() => false))) {
+          const watchedTabRole = page.getByRole('tab', { name: /我的监控/ });
+          const watchedBtnRole = page.getByRole('button', { name: /我的监控/ });
+          const watchedTabBtn =
+            typeof watchedTabRole.or === 'function'
+              ? watchedTabRole.or(watchedBtnRole).first()
+              : watchedBtnRole;
+          if (await watchedTabBtn.isVisible().catch(() => false)) {
+            await watchedTabBtn.click({ noWaitAfter: true }).catch(() => {});
+          }
+          watchedRowLink = page.locator('.ct-container table tbody tr', { hasText: targetNickname }).first();
+        }
         if (await watchedRowLink.isVisible().catch(() => false)) {
-          await watchedRowLink.getByRole('button', { name: '穿透详情与时间线' }).click();
+          await watchedRowLink.getByRole('button', { name: '穿透详情与时间线' }).click({ noWaitAfter: true });
           await removeBtn.waitFor({ state: 'visible', timeout: 10000 });
         }
       }
       if (await removeBtn.isVisible().catch(() => false)) {
-        await removeBtn.click();
+        await removeBtn.click({ noWaitAfter: true });
         await page.getByRole('button', { name: '观察池', exact: true }).waitFor({ state: 'visible', timeout: 8000 });
       }
       const backBtn = getBackToLobbyButton(page);
       if (await backBtn.isVisible().catch(() => false)) {
-        await backBtn.click();
+        await backBtn.click({ noWaitAfter: true });
       }
     }
   }

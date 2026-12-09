@@ -265,24 +265,54 @@ pub fn format_smart_price(
     format_by_precision(val, digits)
 }
 
+pub const MAX_COPY_CAPITAL_USDT: f64 = 1_000_000_000.0;
+pub const MAX_COPY_RATIO: f64 = 100.0;
+pub const MAX_STOP_LOSS_PCT: f64 = 100.0;
+
 pub fn quantize_to_step(value: f64, step: f64, precision: u32) -> f64 {
     if !value.is_finite() || value <= 0.0 {
         return 0.0;
     }
     let factor = 10_f64.powi(precision.min(10) as i32);
     if !step.is_finite() || step <= 0.0 {
-        return ((value * factor).floor()) / factor;
+        let scaled = value * factor;
+        return if scaled.is_finite() {
+            scaled.floor() / factor
+        } else {
+            value.floor()
+        };
     }
     let ratio = value / step;
+    if !ratio.is_finite() {
+        return 0.0;
+    }
     let steps = (ratio + (ratio * 1e-11).max(1e-12)).floor();
     let quantized = steps * step;
-    (quantized * factor).round() / factor
+    if !quantized.is_finite() {
+        return 0.0;
+    }
+    let scaled = quantized * factor;
+    if scaled.is_finite() {
+        scaled.round() / factor
+    } else {
+        quantized
+    }
 }
 
 pub fn calculate_copy_sizing(
     input: &CopySizingInput,
     spec: &SymbolTradeSpec,
 ) -> CopySizingResult {
+    let invalid_result = |msg: &str| CopySizingResult {
+        suggested_qty: 0.0,
+        suggested_notional_usdt: 0.0,
+        stop_loss_risk_usdt: 0.0,
+        stop_loss_capital_pct: 0.0,
+        effective_ratio_leverage: 0.0,
+        below_min_notional: false,
+        warning: Some(msg.to_string()),
+    };
+
     if !input.user_capital_usdt.is_finite()
         || input.user_capital_usdt <= 0.0
         || !input.ref_price.is_finite()
@@ -300,39 +330,65 @@ pub fn calculate_copy_sizing(
             warning: Some("请输入大于 0 的参考本金与有效行情价格".into()),
         };
     }
+    if input.user_capital_usdt > MAX_COPY_CAPITAL_USDT || input.copy_ratio > MAX_COPY_RATIO {
+        return invalid_result("参考本金或跟单比例超出合理上限，请调小后再试");
+    }
 
+    let has_valid_trader_margin =
+        input.trader_margin_balance_usdt.is_finite() && input.trader_margin_balance_usdt > 0.0;
     let target_leverage = match input.trader_position_notional_usdt {
-        Some(pos_notional)
-            if pos_notional.is_finite()
-                && pos_notional > 0.0
-                && input.trader_margin_balance_usdt.is_finite()
-                && input.trader_margin_balance_usdt > 0.0 =>
-        {
+        Some(pos_notional) if pos_notional.is_finite() && pos_notional > 0.0 => {
+            if !has_valid_trader_margin {
+                return invalid_result("对标带单员保证金余额无效，无法计算本币等效杠杆");
+            }
             pos_notional / input.trader_margin_balance_usdt
         }
         _ => {
-            if input.trader_effective_leverage.is_finite() && input.trader_effective_leverage > 0.0
-            {
+            if !input.trader_effective_leverage.is_finite() || input.trader_effective_leverage < 0.0 {
+                return invalid_result("对标带单员有效杠杆无效，请刷新带单员快照后重试");
+            }
+            if input.trader_effective_leverage > 0.0 {
                 input.trader_effective_leverage
+            } else if has_valid_trader_margin {
+                // Selected benchmark trader is flat (0.00x exposure); do not fabricate a 1.0x position.
+                return invalid_result("对标带单员当前空仓（有效杠杆 0.00x），暂不建议跟随开仓");
             } else {
+                // No benchmark trader selected: 1.0x proportional baseline.
                 1.0
             }
         }
     };
 
+    if !target_leverage.is_finite() || target_leverage <= 0.0 {
+        return invalid_result("有效杠杆超出计算上限，请检查对标带单员净值或输入参数");
+    }
+
     let raw_notional = input.user_capital_usdt * input.copy_ratio * target_leverage;
     let raw_qty = raw_notional / input.ref_price;
+    if !raw_notional.is_finite() || !raw_qty.is_finite() {
+        return invalid_result("有效杠杆或建议开仓数量超出计算上限，请检查对标带单员净值或输入参数");
+    }
+
     let suggested_qty = quantize_to_step(raw_qty, spec.step_size, spec.quantity_precision);
     let suggested_notional_usdt = suggested_qty * input.ref_price;
 
     let sl_pct = if input.stop_loss_pct.is_finite() && input.stop_loss_pct > 0.0 {
-        input.stop_loss_pct
+        input.stop_loss_pct.min(MAX_STOP_LOSS_PCT)
     } else {
         0.0
     };
     let stop_loss_risk_usdt = suggested_notional_usdt * (sl_pct / 100.0);
     let stop_loss_capital_pct = (stop_loss_risk_usdt / input.user_capital_usdt) * 100.0;
     let effective_ratio_leverage = suggested_notional_usdt / input.user_capital_usdt;
+
+    if !suggested_qty.is_finite()
+        || !suggested_notional_usdt.is_finite()
+        || !stop_loss_risk_usdt.is_finite()
+        || !stop_loss_capital_pct.is_finite()
+        || !effective_ratio_leverage.is_finite()
+    {
+        return invalid_result("算仓结果超出有限数值范围，请调小本金或止损假设");
+    }
 
     let below_min_notional =
         suggested_qty < spec.min_qty || suggested_notional_usdt < spec.min_notional;
@@ -523,5 +579,48 @@ mod tests {
             format_smart_price(100.05, Some(shared), Some("LTCUSDT")),
             "100.0500"
         );
+    }
+
+    #[test]
+    fn test_copy_sizing_extreme_inputs_flat_trader_and_infinity_guards() {
+        let btc_spec = default_symbol_trade_spec("BTCUSDT");
+        // #264: Extreme 1e308 capital & 1e20 copy ratio must clamp cleanly with finite outputs
+        let extreme = calculate_copy_sizing(
+            &CopySizingInput {
+                user_capital_usdt: 1e308,
+                trader_margin_balance_usdt: 100_000.0,
+                trader_position_notional_usdt: Some(500_000.0),
+                trader_effective_leverage: 5.0,
+                copy_ratio: 1e20,
+                ref_price: 90_000.0,
+                stop_loss_pct: 1e20,
+            },
+            &btc_spec,
+        );
+        assert!(extreme.suggested_qty.is_finite());
+        assert!(extreme.suggested_notional_usdt.is_finite());
+        assert!(extreme.stop_loss_risk_usdt.is_finite());
+        assert!(extreme.stop_loss_capital_pct.is_finite());
+        assert!(extreme.effective_ratio_leverage.is_finite());
+        assert_eq!(extreme.suggested_qty, 0.0);
+        assert!(extreme.warning.as_deref().is_some_and(|w| w.contains("上限")));
+
+        // #290: Flat selected benchmark trader (margin > 0, leverage == 0, None notional) must return 0 qty / 0x, NOT 1.0x fallback
+        let flat = calculate_copy_sizing(
+            &CopySizingInput {
+                user_capital_usdt: 10_000.0,
+                trader_margin_balance_usdt: 100_000.0,
+                trader_position_notional_usdt: None,
+                trader_effective_leverage: 0.0,
+                copy_ratio: 1.0,
+                ref_price: 90_000.0,
+                stop_loss_pct: 2.0,
+            },
+            &btc_spec,
+        );
+        assert_eq!(flat.suggested_qty, 0.0);
+        assert_eq!(flat.suggested_notional_usdt, 0.0);
+        assert_eq!(flat.effective_ratio_leverage, 0.0);
+        assert!(flat.warning.as_deref().is_some_and(|w| w.contains("空仓")));
     }
 }

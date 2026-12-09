@@ -142,4 +142,67 @@ describe('copySizerPrefs persistence (#133)', () => {
       stopLossPctInput: '3.5',
     });
   });
+
+  it('clamps/rejects extreme 1e308 capital, flat 0x benchmark trader, and intermediate overflow (#264, #290)', () => {
+    const btc = defaultSymbolTradeSpec('BTCUSDT');
+
+    // 1) Extreme 1e308 capital must return bounded zero-risk result + warning (never Infinity)
+    const extreme = calculateCopySizing(
+      {
+        user_capital_usdt: 1e308,
+        trader_margin_balance_usdt: 100_000,
+        trader_position_notional_usdt: 200_000,
+        trader_effective_leverage: 2,
+        copy_ratio: 0.5,
+        ref_price: 95_000,
+        stop_loss_pct: 1e308,
+      },
+      btc,
+    );
+    expect(extreme.suggested_qty).toBe(0);
+    expect(Number.isFinite(extreme.stop_loss_risk_usdt)).toBe(true);
+    expect(Number.isFinite(extreme.stop_loss_capital_pct)).toBe(true);
+    expect(extreme.warning).toContain('超出合理上限');
+
+    // 2) Benchmark trader is flat (0.00x effective leverage & margin > 0): must NOT fall back to 1.0x
+    const flatTrader = calculateCopySizing(
+      {
+        user_capital_usdt: 10_000,
+        trader_margin_balance_usdt: 50_000,
+        trader_position_notional_usdt: null,
+        trader_effective_leverage: 0,
+        copy_ratio: 0.5,
+        ref_price: 95_000,
+        stop_loss_pct: 2,
+      },
+      btc,
+    );
+    expect(flatTrader.suggested_qty).toBe(0);
+    expect(flatTrader.below_min_notional).toBe(false);
+    expect(flatTrader.warning).toContain('空仓');
+
+    // 3) Extreme tiny trader margin causing Infinity rawQty must warn about overflow instead of min_notional
+    const overflow = calculateCopySizing(
+      {
+        user_capital_usdt: 10_000,
+        trader_margin_balance_usdt: 1e-305,
+        trader_position_notional_usdt: 1e20,
+        trader_effective_leverage: 2,
+        copy_ratio: 1,
+        ref_price: 0.0001,
+        stop_loss_pct: 2,
+      },
+      btc,
+    );
+    expect(overflow.suggested_qty).toBe(0);
+    expect(overflow.below_min_notional).toBe(false);
+    expect(overflow.warning).toContain('超出计算上限');
+
+    // 4) localStorage prefs rejects 1e308 capital
+    window.localStorage.setItem(
+      COPY_SIZER_STORAGE_KEY,
+      JSON.stringify({ capitalInput: '1e308', copyRatio: 0.5, stopLossPctInput: '150' }),
+    );
+    expect(loadCopySizerPrefs()).toEqual(DEFAULT_COPY_SIZER_PREFS);
+  });
 });

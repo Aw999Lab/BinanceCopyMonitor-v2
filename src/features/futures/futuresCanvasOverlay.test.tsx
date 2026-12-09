@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { FuturesWorkspaceView } from './FuturesWorkspaceView';
+import { computeChartFrame, FuturesWorkspaceView } from './FuturesWorkspaceView';
 import { defaultBridge } from '../../bridge/client';
 
 interface RecordedTextCall {
@@ -933,5 +933,15 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
     } finally {
       getContextSpy.mockRestore();
     }
+  });
+
+  it('keeps time-axis and hover pill within mobile 300px and compact 320px chart height even with tall wrapped HUD (#296)', () => {
+    const mobileTallHud = computeChartFrame(390, 300, 100);
+    expect(mobileTallHud.plotBot + mobileTallHud.volH + 18).toBeLessThanOrEqual(300);
+    expect(mobileTallHud.plotH).toBeGreaterThanOrEqual(84);
+    expect(mobileTallHud.volH).toBeGreaterThanOrEqual(36);
+
+    const compact720p = computeChartFrame(864, 320, 48);
+    expect(compact720p.plotBot + compact720p.volH + 18).toBeLessThanOrEqual(320);
   });
 });

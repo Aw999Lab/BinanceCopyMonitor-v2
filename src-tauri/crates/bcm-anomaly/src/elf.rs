@@ -265,6 +265,12 @@ fn format_anomaly_qty(qty: f64, symbol: &str) -> String {
     format_by_precision(qty, decimals)
 }
 
+fn cooldown_ms(symbol_cooldown_secs: u64) -> i64 {
+    i64::try_from(symbol_cooldown_secs.clamp(5, 86_400))
+        .unwrap_or(86_400)
+        .saturating_mul(1_000)
+}
+
 impl ShortTermElfEngine {
     pub fn new() -> Self {
         Self::default()
@@ -424,7 +430,7 @@ impl ShortTermElfEngine {
             || self.funding_states.len() > MAX_FUNDING_STATES
             || self.integer_states.len() > MAX_INTEGER_STATES
         {
-            let cd_ms = ((config.symbol_cooldown_secs.max(5) as i64) * 1_000)
+            let cd_ms = cooldown_ms(config.symbol_cooldown_secs)
                 .max(INTEGER_BREAKOUT_MIN_COOLDOWN_MS);
             self.prune_stale(now_ms, cd_ms);
         }
@@ -509,7 +515,7 @@ impl ShortTermElfEngine {
         let sym = tick.symbol.trim().to_ascii_uppercase();
         let ts = tick.event_time_ms;
         let price = tick.last_price;
-        let cd_ms = (config.symbol_cooldown_secs.max(5) as i64) * 1_000;
+        let cd_ms = cooldown_ms(config.symbol_cooldown_secs);
         let mut out = Vec::new();
 
         // 1) Custom user price alert rules (evaluated on every tick including first tick)
@@ -1119,7 +1125,7 @@ impl ShortTermElfEngine {
         };
 
         let side_cn = if is_long_liquidated { "多单" } else { "空单" };
-        let cd_ms = (config.symbol_cooldown_secs.max(5) as i64) * 1_000;
+        let cd_ms = cooldown_ms(config.symbol_cooldown_secs);
 
         let mut emission = None;
         if sum_60s >= config.cascade_liq_60s_usdt {
@@ -1196,7 +1202,7 @@ impl ShortTermElfEngine {
             return Vec::new();
         }
         let sym = symbol.trim().to_ascii_uppercase();
-        let cd_ms = (config.symbol_cooldown_secs.max(5) as i64) * 1_000;
+        let cd_ms = cooldown_ms(config.symbol_cooldown_secs);
         let mut out = Vec::new();
 
         if funding_pct.is_finite() {
@@ -2546,5 +2552,31 @@ mod tests {
         assert!(engine
             .ingest_funding_and_oi("BTCUSDT", 90_000.0, 0.01, 8, 5.0, f64::INFINITY, 20_000, &cfg)
             .is_empty());
+    }
+
+    #[test]
+    fn test_cooldown_extreme_i64_overflow_cannot_bypass_window() {
+        // #264: u64::MAX cooldown must clamp instead of wrapping i64 negative and bypassing cooldown
+        assert_eq!(cooldown_ms(u64::MAX), 86_400 * 1_000);
+
+        let mut engine = ShortTermElfEngine::default();
+        let cfg = AnomalyRuleConfig {
+            rapid_move_1m_pct: 2.0,
+            symbol_cooldown_secs: u64::MAX,
+            ..Default::default()
+        };
+        let mut rules = Vec::new();
+        let _ = engine.ingest_ticker(&mk_tick("BTCUSDT", 100.0, 150.0, 95.0, 1_000_000.0, 10_000), &cfg, &mut rules);
+        let first = engine.ingest_ticker(&mk_tick("BTCUSDT", 103.5, 150.0, 95.0, 1_100_000.0, 11_000), &cfg, &mut rules);
+        assert!(
+            first.iter().any(|e| e.item.kind == AnomalyKind::RapidPump),
+            "initial +3.5% surge must emit RapidPump"
+        );
+
+        let second = engine.ingest_ticker(&mk_tick("BTCUSDT", 107.0, 150.0, 95.0, 1_200_000.0, 12_000), &cfg, &mut rules);
+        assert!(
+            second.is_empty(),
+            "u64::MAX cooldown must suppress back-to-back emission instead of overflowing i64: {second:?}"
+        );
     }
 }

@@ -303,7 +303,8 @@ pub fn spawn_futures_market_ws_stream(
 
             match connect_res {
                 Ok((mut ws_stream, _via_proxy)) => {
-                    backoff_ms = 500;
+                    let connected_at_instant = tokio::time::Instant::now();
+                    let mut received_any_frame = false;
                     let idle_sleep = tokio::time::sleep(DEFAULT_WS_IDLE_ROTATE);
                     tokio::pin!(idle_sleep);
                     loop {
@@ -315,6 +316,8 @@ pub fn spawn_futures_market_ws_stream(
                         match next_msg {
                             Some(Ok(Message::Text(txt))) => {
                                 if let Some(ev) = parse_futures_market_ws_frame(&txt) {
+                                    received_any_frame = true;
+                                    backoff_ms = 500;
                                     idle_sleep
                                         .as_mut()
                                         .reset(tokio::time::Instant::now() + DEFAULT_WS_IDLE_ROTATE);
@@ -326,6 +329,8 @@ pub fn spawn_futures_market_ws_stream(
                             Some(Ok(Message::Binary(bin))) => {
                                 if let Ok(txt) = std::str::from_utf8(&bin) {
                                     if let Some(ev) = parse_futures_market_ws_frame(txt) {
+                                        received_any_frame = true;
+                                        backoff_ms = 500;
                                         idle_sleep
                                             .as_mut()
                                             .reset(tokio::time::Instant::now() + DEFAULT_WS_IDLE_ROTATE);
@@ -346,6 +351,14 @@ pub fn spawn_futures_market_ws_stream(
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                             _ => {}
                         }
+                    }
+                    if !received_any_frame && connected_at_instant.elapsed() < Duration::from_secs(1)
+                    {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
+                        backoff_ms = (backoff_ms * 2).min(10_000);
                     }
                 }
                 Err(_) => {
@@ -1387,7 +1400,8 @@ pub fn spawn_mini_ticker_stream_with_idle_timeout(
 
             match connect_res {
                 Ok((mut ws_stream, _via_proxy)) => {
-                    backoff_ms = 500;
+                    let connected_at_instant = tokio::time::Instant::now();
+                    let mut received_any_frame = false;
                     let idle_sleep = tokio::time::sleep(idle_rotate);
                     tokio::pin!(idle_sleep);
                     loop {
@@ -1400,6 +1414,8 @@ pub fn spawn_mini_ticker_stream_with_idle_timeout(
                             Some(Ok(Message::Text(txt))) => {
                                 let ticks = parse_mini_ticker_frame(&txt);
                                 if !ticks.is_empty() {
+                                    received_any_frame = true;
+                                    backoff_ms = 500;
                                     idle_sleep
                                         .as_mut()
                                         .reset(tokio::time::Instant::now() + idle_rotate);
@@ -1410,6 +1426,8 @@ pub fn spawn_mini_ticker_stream_with_idle_timeout(
                                 if let Ok(txt) = std::str::from_utf8(&bin) {
                                     let ticks = parse_mini_ticker_frame(txt);
                                     if !ticks.is_empty() {
+                                        received_any_frame = true;
+                                        backoff_ms = 500;
                                         idle_sleep
                                             .as_mut()
                                             .reset(tokio::time::Instant::now() + idle_rotate);
@@ -1428,6 +1446,14 @@ pub fn spawn_mini_ticker_stream_with_idle_timeout(
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                             _ => {}
                         }
+                    }
+                    if !received_any_frame && connected_at_instant.elapsed() < Duration::from_secs(1)
+                    {
+                        tokio::select! {
+                            _ = shutdown.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
+                        backoff_ms = (backoff_ms * 2).min(10_000);
                     }
                 }
                 Err(_) => {
@@ -2316,5 +2342,57 @@ mod tests {
         println!("LIVE_VERIFY WS first event: {ev:?}");
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn test_immediate_close_without_frames_triggers_reconnect_backoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let srv_cancel = CancellationToken::new();
+        let srv_cancel_bg = srv_cancel.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srv_cancel_bg.cancelled() => break,
+                    res = listener.accept() => {
+                        if let Ok((stream, _)) = res {
+                            accepts_srv.fetch_add(1, Ordering::SeqCst);
+                            tokio::spawn(async move {
+                                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                                    let _ = ws.close(None).await;
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        let (tx, _rx) = broadcast::channel(8);
+        let cancel = CancellationToken::new();
+        let handle = spawn_mini_ticker_stream_with_idle_timeout(
+            vec![format!("ws://{addr}/ws")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(30),
+            tx,
+            cancel.clone(),
+        );
+
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        cancel.cancel();
+        srv_cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+
+        let total_accepts = accepts.load(Ordering::SeqCst);
+        assert!(
+            (1..=4).contains(&total_accepts),
+            "rapid-disconnect backoff must throttle reconnects (got {total_accepts} accepts in 700ms)"
+        );
     }
 }

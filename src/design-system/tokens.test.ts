@@ -626,7 +626,13 @@ describe('Binance design-system layout tokens', () => {
     const mobileIdx = css.indexOf('@media (max-width: 767px)');
     expect(mobileIdx).toBeGreaterThan(-1);
     const mobileCss = css.slice(mobileIdx);
-    expect(mobileCss).toMatch(/\.ac-toolbar\s*\{[^}]*top:\s*calc\(52px \+ env\(safe-area-inset-top\)\);/s);
+    expect(mobileCss).toMatch(/\.ac-toolbar\s*\{[^}]*position:\s*static;/s);
+
+    const shortVhIdx = css.indexOf('@media (max-height: 780px)');
+    expect(shortVhIdx).toBeGreaterThan(-1);
+    const shortVhCss = css.slice(shortVhIdx);
+    expect(shortVhCss).toMatch(/\.ac-toolbar\s*\{[^}]*position:\s*static;/s);
+    expect(shortVhCss).toMatch(/\.ac-syllabus\s*\{[^}]*top:\s*76px;/s);
   });
 
   it('keeps desktop Square left and right sidebars sticky below 64px header with independent scroll and resets sq-right below 1140px (#244)', () => {

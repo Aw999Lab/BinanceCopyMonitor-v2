@@ -477,7 +477,11 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 for (ev, first_in_burst) in alert_tracker.ingest_poll(&trader, &curr_snap) {
                     present_alert_on_host(&app, &state, &ev, first_in_burst);
                     if first_in_burst {
-                        let _ = state.dispatch_and_record_alert(&ev).await;
+                        let st = state.clone();
+                        let ev_clone = ev.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = st.dispatch_and_record_alert(&ev_clone).await;
+                        });
                     }
                 }
             }

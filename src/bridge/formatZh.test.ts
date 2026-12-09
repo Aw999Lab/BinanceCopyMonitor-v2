@@ -108,4 +108,36 @@ describe('formatZh localization helpers (#145)', () => {
     expect(directAllFailedWith451).toContain('HTTP 451/403');
     expect(directAllFailedWith451).not.toContain('系统将自动切换备用域名');
   });
+
+  it('translates -1021 timestamp skew, InvalidPayload, Chinese Transport, and Testnet timeouts (#300)', () => {
+    expect(
+      formatUserErrorZh(
+        '本机系统时间与币安服务器偏差过大（错误码 -1021: Timestamp for this request is outside of the recvWindow.），请在系统设置中同步网络时间后重试',
+      ),
+    ).toContain('同步');
+
+    expect(
+      formatUserErrorZh('接口返回数据异常：HTTP 400（错误码 -1121）：Invalid symbol.'),
+    ).toContain('合约交易对无效');
+
+    expect(
+      formatUserErrorZh('接口返回数据异常：invalid portfolio_id: abc'),
+    ).toContain('Portfolio ID 格式无效');
+
+    expect(
+      formatUserErrorZh('接口返回数据异常：响应格式不是合法 JSON：expected value at line 1 column 1'),
+    ).toContain('非预期数据格式');
+
+    expect(
+      formatUserErrorZh('网络传输异常：dns error: failed to lookup address information'),
+    ).toContain('无法解析或连接到币安服务器');
+
+    expect(
+      formatUserErrorZh('Testnet 请求失败: operation timed out'),
+    ).toContain('网络请求超时');
+
+    expect(
+      formatUserErrorZh('请先配置只读 Binance API Key 与 Secret'),
+    ).toBe('请先配置只读 Binance API Key 与 Secret');
+  });
 });

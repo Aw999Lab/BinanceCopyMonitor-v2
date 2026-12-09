@@ -103,33 +103,7 @@ pub async fn send_channel_payload(
     match kind {
         ChannelKind::FeishuWebhook => {
             let url = secrets.feishu_webhook_url.as_deref().unwrap_or("").trim();
-            let template_color = match event.severity {
-                AlertSeverity::CriticalPhone => "red",
-                AlertSeverity::Important => "orange",
-                AlertSeverity::Info => "wathet",
-            };
-            let symbol_badge = event.symbol.as_deref().unwrap_or("SYSTEM");
-            let body = json!({
-                "msg_type": "interactive",
-                "card": {
-                    "header": {
-                        "template": template_color,
-                        "title": {
-                            "tag": "plain_text",
-                            "content": format!("[{}] {}", symbol_badge, event.title)
-                        }
-                    },
-                    "elements": [
-                        {
-                            "tag": "div",
-                            "text": {
-                                "tag": "lark_md",
-                                "content": format!("**详情**：{}\n**级别**：`{:?}`", event.summary, event.severity)
-                            }
-                        }
-                    ]
-                }
-            });
+            let body = build_feishu_card_payload(event);
             let resp = http
                 .post(url)
                 .json(&body)
@@ -265,4 +239,60 @@ async fn verify_provider_response(
     Err(NotifyError::HttpFailed(
         "通知服务响应缺少状态码字段，请核对接口地址或密钥配置".into(),
     ))
+}
+
+fn build_feishu_card_payload(event: &AlertEvent) -> serde_json::Value {
+    let template_color = match event.severity {
+        AlertSeverity::CriticalPhone => "red",
+        AlertSeverity::Important => "orange",
+        AlertSeverity::Info => "wathet",
+    };
+    let symbol_badge = event.symbol.as_deref().unwrap_or("SYSTEM");
+    json!({
+        "msg_type": "interactive",
+        "card": {
+            "header": {
+                "template": template_color,
+                "title": {
+                    "tag": "plain_text",
+                    "content": format!("[{}] {}", symbol_badge, event.title)
+                }
+            },
+            "elements": [
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "lark_md",
+                        "content": format!("**详情**：{}\n**级别**：`{}`", event.summary, event.severity.label_zh())
+                    }
+                }
+            ]
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bcm_core::AlertCategory;
+
+    #[test]
+    fn test_feishu_card_payload_uses_chinese_severity_label_not_debug_enum() {
+        let ev = AlertEvent {
+            id: "a1".into(),
+            category: AlertCategory::TraderAction,
+            severity: AlertSeverity::CriticalPhone,
+            cooldown_key: "k1".into(),
+            title: "测试告警".into(),
+            summary: "仓位变化".into(),
+            symbol: Some("BTCUSDT".into()),
+            timestamp_ms: 1_000,
+        };
+        let payload = build_feishu_card_payload(&ev);
+        let content = payload["card"]["elements"][0]["text"]["content"]
+            .as_str()
+            .expect("markdown content");
+        assert!(content.contains("紧急强提醒（电话）"), "expected Chinese label: {content}");
+        assert!(!content.contains("CriticalPhone"), "must not leak Debug enum: {content}");
+    }
 }

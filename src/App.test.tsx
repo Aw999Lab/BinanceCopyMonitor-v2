@@ -6647,4 +6647,80 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.queryByRole('button', { name: '← 返回广场' })).not.toBeInTheDocument();
     expect(document.querySelectorAll('.sq-post-card').length).toBeGreaterThan(0);
   }, 15000);
+
+  it('clamps extreme 1e20 cooldown, rejects malformed custom proxy URLs, and prevents 1e308 Infinity copy sizer rendering (#264)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    // 1) Futures copy sizer rejects 1e308 capital & stop loss without rendering Infinity or -∞
+    const capInput = await screen.findByLabelText('我的参考本金');
+    await user.clear(capInput);
+    await user.type(capInput, '1e308');
+    expect(await screen.findByText(/参考本金需在 0 至 1,000,000,000 USDT 之间/)).toBeInTheDocument();
+    expect(screen.queryByText(/Infinity/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/-∞/)).not.toBeInTheDocument();
+
+    const slInput = screen.getByLabelText('止损幅度假设');
+    await user.clear(slInput);
+    await user.type(slInput, '1e308');
+    expect(await screen.findByText(/止损幅度假设需在 0% 至 100% 之间/)).toBeInTheDocument();
+    expect(screen.queryByText(/Infinity/)).not.toBeInTheDocument();
+
+    // 2) Settings drawer clamps 1e20 cooldown to 86400 and rejects protocol-less custom proxy before IPC
+    await user.click(screen.getByRole('button', { name: '通知与语音电话配置' }));
+    const cooldownInput = await screen.findByLabelText('同标的防轰炸冷却秒数');
+    await user.clear(cooldownInput);
+    await user.type(cooldownInput, '1e20');
+    fireEvent.blur(cooldownInput);
+    await waitFor(() => {
+      expect(bridge.saveSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ phone_cooldown_secs: 86400 }),
+      );
+    });
+
+    const netTab = screen.getByRole('tab', { name: /免梯网络/ });
+    await user.click(netTab);
+    await user.click(screen.getByLabelText('固定自定义代理地址'));
+    const proxyInput = await screen.findByLabelText('自定义代理地址');
+    await user.clear(proxyInput);
+    await user.type(proxyInput, '127.0.0.1:7890');
+    const callCountBefore = vi.mocked(bridge.saveSettings).mock.calls.length;
+    await user.click(screen.getByRole('button', { name: '应用' }));
+    expect(await screen.findByText(/必须以 http:\/\/、https:\/\/ 或 socks5:\/\/ 开头/)).toBeInTheDocument();
+    expect(vi.mocked(bridge.saveSettings).mock.calls.length).toBe(callCountBefore);
+  }, 15000);
+
+  it('unlocks update button with guidance when Windows installAppUpdate resolves true (#300)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const bridge = createMockBridge({
+      checkAppUpdate: vi.fn().mockResolvedValue({
+        supported: true,
+        update_available: true,
+        current_version: '0.5.16',
+        latest_version: '0.5.17',
+        release_notes: '体验优化',
+        published_at: '2026-12-09T01:00:00Z',
+        release_url: 'https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.5.17',
+      }),
+      installAppUpdate: vi.fn().mockResolvedValue(true),
+    });
+
+    try {
+      render(<App bridge={bridge} />);
+      await user.click(await screen.findByRole('button', { name: '更新 v0.5.17' }));
+      await user.click(await screen.findByRole('button', { name: '立即在线更新并重启' }));
+
+      expect(await screen.findByText(/已启动安装程序/)).toBeInTheDocument();
+      act(() => {
+        vi.advanceTimersByTime(3100);
+      });
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: '立即在线更新并重启' })).not.toBeDisabled();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 15000);
 });

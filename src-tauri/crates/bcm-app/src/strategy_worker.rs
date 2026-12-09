@@ -799,6 +799,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
     now_ms: i64,
     expected_epoch: Option<u64>,
 ) {
+    let _op_guard = state.strategy_op_lock.lock().await;
     if should_abort_testnet_sync(state, expected_epoch).await {
         return;
     }
@@ -884,8 +885,8 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                             "INFO",
                             sym,
                             format!(
-                                "Testnet 实盘模拟单成交: orderId={}, stopId={:?}, qty={}, avgPrice={:.4}, lev={}x",
-                                r.entry_order_id, r.stop_order_id, r.executed_qty, r.avg_price, actual_lev
+                                "Testnet 实盘模拟单成交: orderId={}, stopId={}, qty={}, avgPrice={:.4}, lev={}x",
+                                r.entry_order_id, r.stop_order_id.map_or_else(|| "-".into(), |id| id.to_string()), r.executed_qty, r.avg_price, actual_lev
                             ),
                         )
                         .await;
@@ -983,8 +984,8 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                             "INFO",
                             sym,
                             format!(
-                                "Testnet 加码成交并更新硬止损: orderId={}, stopId={:?}, addQty={}, avgPrice={:.4}, lev={}x",
-                                r.entry_order_id, r.stop_order_id, r.executed_qty, r.avg_price, actual_lev
+                                "Testnet 加码成交并更新硬止损: orderId={}, stopId={}, addQty={}, avgPrice={:.4}, lev={}x",
+                                r.entry_order_id, r.stop_order_id.map_or_else(|| "-".into(), |id| id.to_string()), r.executed_qty, r.avg_price, actual_lev
                             ),
                         )
                         .await;
@@ -1030,8 +1031,8 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                             "INFO",
                             sym,
                             format!(
-                                "Testnet 2R 减半平仓并更新保本止损: orderId={}, stopId={:?}, reduceQty={}",
-                                r.entry_order_id, r.stop_order_id, r.executed_qty
+                                "Testnet 2R 减半平仓并更新保本止损: orderId={}, stopId={}, reduceQty={}",
+                                r.entry_order_id, r.stop_order_id.map_or_else(|| "-".into(), |id| id.to_string()), r.executed_qty
                             ),
                         )
                         .await;
@@ -2149,6 +2150,42 @@ mod tests {
         assert!(
             requests.lock().unwrap().is_empty(),
             "stale epoch must prevent any Testnet HTTP call"
+        );
+
+        // #265: strategy_op_lock serializes in-flight worker sync against kill switch without race
+        let guard = state.strategy_op_lock.lock().await;
+        let state_bg = state.clone();
+        let exec_bg = TestnetExecutor::new(Some(&tn_url)).expect("exec");
+        let spec_bg = spec.clone();
+        let curr_epoch = state.strategy_epoch.load(Ordering::SeqCst);
+        let worker_fut = tokio::spawn(async move {
+            sync_paper_action_to_testnet_with_epoch(
+                &state_bg,
+                &exec_bg,
+                "tn_k",
+                "tn_s",
+                "BTCUSDT",
+                None,
+                2_500.0,
+                &spec_bg,
+                57 * 900_000,
+                58 * 900_000,
+                Some(curr_epoch),
+            )
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !worker_fut.is_finished(),
+            "worker sync must wait for strategy_op_lock"
+        );
+        // Simulate kill switch advancing strategy_epoch before releasing strategy_op_lock
+        state.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+        drop(guard);
+        worker_fut.await.expect("worker join");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "worker resumed after kill switch must abort via incremented strategy_epoch"
         );
     }
 }

@@ -71,6 +71,12 @@ export function SignalToast({
               color: 'var(--color-TertiaryText)',
               cursor: 'pointer',
               fontSize: 14,
+              minWidth: 36,
+              minHeight: 36,
+              margin: '-8px -8px -8px 0',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
             }}
           >
             ✕

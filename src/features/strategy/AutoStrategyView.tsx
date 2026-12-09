@@ -3,6 +3,10 @@ import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import { interactiveRowProps } from '../../design-system/a11y';
 import { formatTimeZh } from '../../utils/priceFormat';
+import {
+  FUTURES_SYMBOL_FORMAT_ERROR,
+  parseFuturesSymbolInput,
+} from '../../utils/symbolInput';
 import type {
   BacktestReport,
   BcmBridge,
@@ -378,7 +382,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
     if (draftConfig && !effectiveRisk) return;
     setComparing(true);
     try {
-      const sym = btSymbol.trim().toUpperCase() || 'BTCUSDT';
+      const sym = parseFuturesSymbolInput(btSymbol.trim() || 'BTCUSDT');
+      if (!sym) {
+        setErrorMessage(FUTURES_SYMBOL_FORMAT_ERROR);
+        return;
+      }
       setBtSymbol(sym);
       const list = await bridge.compareStrategyPresets(
         sym,

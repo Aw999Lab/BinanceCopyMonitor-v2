@@ -34,6 +34,16 @@ pub enum AlertSeverity {
     CriticalPhone,
 }
 
+impl AlertSeverity {
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::Info => "普通提醒",
+            Self::Important => "重要异动",
+            Self::CriticalPhone => "紧急强提醒（电话）",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub enum AlertCategory {

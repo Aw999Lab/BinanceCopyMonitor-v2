@@ -349,6 +349,7 @@ pub struct AppCoreState {
     pub bapi_pool: RwLock<Arc<EndpointPool>>,
     pub notify_bus: Arc<NotificationBus>,
     pub latest_ticks: Arc<RwLock<HashMap<String, TickerTick>>>,
+    pub latest_mark_prices: Arc<RwLock<HashMap<String, (f64, i64)>>>,
     pub ticker_tx: broadcast::Sender<Vec<TickerTick>>,
     pub anomaly_ws_tx: mpsc::Sender<AnomalyWsEvent>,
     pub anomaly_ws_rx: Mutex<Option<mpsc::Receiver<AnomalyWsEvent>>>,
@@ -367,6 +368,7 @@ pub struct AppCoreState {
     pub futures_ws_cancel: Mutex<Option<CancellationToken>>,
     pub futures_app_handle: Mutex<Option<AppHandle>>,
     pub active_futures_sub: Mutex<(String, String)>,
+    pub futures_sub_seq: AtomicU64,
     pub futures_stream_lock: Mutex<()>,
     pub last_ws_mini_ticker_ms: Arc<AtomicI64>,
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
@@ -383,6 +385,7 @@ pub struct AppCoreState {
     pub testnet_failed_bar_guard: RwLock<HashMap<String, i64>>,
     pub strategy_epoch: AtomicU64,
     pub strategy_cycle_lock: tokio::sync::Mutex<()>,
+    pub strategy_op_lock: tokio::sync::Mutex<()>,
     pub save_settings_lock: tokio::sync::Mutex<()>,
     pub settings_cache: StdRwLock<AppSettings>,
     pub anomaly_config_cache: StdRwLock<AnomalyRuleConfig>,
@@ -478,6 +481,7 @@ impl AppCoreState {
                 initial_sys_sig.clone(),
             )),
             latest_ticks: Arc::new(RwLock::new(HashMap::new())),
+            latest_mark_prices: Arc::new(RwLock::new(HashMap::new())),
             ticker_tx,
             anomaly_ws_tx,
             anomaly_ws_rx: Mutex::new(Some(anomaly_ws_rx)),
@@ -496,6 +500,7 @@ impl AppCoreState {
             futures_ws_cancel: Mutex::new(None),
             futures_app_handle: Mutex::new(None),
             active_futures_sub: Mutex::new(("BTCUSDT".to_string(), "15m".to_string())),
+            futures_sub_seq: AtomicU64::new(0),
             futures_stream_lock: Mutex::new(()),
             last_ws_mini_ticker_ms: Arc::new(AtomicI64::new(0)),
             ws_worker_cancel: Mutex::new(None),
@@ -512,6 +517,7 @@ impl AppCoreState {
             testnet_failed_bar_guard: RwLock::new(HashMap::new()),
             strategy_epoch: AtomicU64::new(0),
             strategy_cycle_lock: tokio::sync::Mutex::new(()),
+            strategy_op_lock: tokio::sync::Mutex::new(()),
             save_settings_lock: tokio::sync::Mutex::new(()),
             settings_cache: StdRwLock::new(settings),
             anomaly_config_cache: StdRwLock::new(initial_anomaly_cfg),
@@ -1153,12 +1159,25 @@ impl AppCoreState {
     }
 
     pub fn subscribe_futures_stream(&self, symbol: &str, interval: &str) -> Result<(), String> {
+        let seq = self.futures_sub_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.subscribe_futures_stream_with_seq(symbol, interval, seq)
+    }
+
+    pub fn subscribe_futures_stream_with_seq(
+        &self,
+        symbol: &str,
+        interval: &str,
+        seq: u64,
+    ) -> Result<(), String> {
         let sym = validate_futures_symbol(symbol).map_err(|e| e.to_string())?;
         let int = normalize_kline_interval(interval).map_err(|e| e.to_string())?;
         let _stream_guard = self
             .futures_stream_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if self.futures_sub_seq.load(Ordering::SeqCst) != seq {
+            return Ok(());
+        }
         let same_sub = {
             let mut sub = self
                 .active_futures_sub
@@ -1251,6 +1270,7 @@ impl AppCoreState {
         ));
 
         let ticker_tx = self.ticker_tx.clone();
+        let mark_prices_store = self.latest_mark_prices.clone();
         tauri::async_runtime::spawn(async move {
             let mut last_tick_forward = Instant::now() - Duration::from_secs(1);
             let mut clock_offset_ms: Option<i64> = None;
@@ -1333,6 +1353,19 @@ impl AppCoreState {
                                 }
                             }
                             FuturesWsEvent::MarkPrice(mp) => {
+                                if mp.mark_price.is_finite() && mp.mark_price > 0.0 {
+                                    let now_ms = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as i64)
+                                        .unwrap_or(mp.event_time_ms);
+                                    let sym_up = mp.symbol.trim().to_ascii_uppercase();
+                                    if !sym_up.is_empty() {
+                                        mark_prices_store
+                                            .write()
+                                            .await
+                                            .insert(sym_up, (mp.mark_price, now_ms));
+                                    }
+                                }
                                 let _ = app.emit("futures-mark-price-update", &mp);
                             }
                         }
@@ -1343,11 +1376,56 @@ impl AppCoreState {
     }
 
     pub async fn snapshot_mark_prices(&self) -> HashMap<String, f64> {
-        let guard = self.latest_ticks.read().await;
-        guard
-            .iter()
-            .map(|(sym, tick)| (sym.clone(), tick.last_price))
-            .collect()
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut out: HashMap<String, f64> = HashMap::new();
+        {
+            let guard = self.latest_ticks.read().await;
+            for (sym, tick) in guard.iter() {
+                if tick.last_price.is_finite() && tick.last_price > 0.0 {
+                    let key = sym.trim().to_ascii_uppercase();
+                    if !key.is_empty() {
+                        out.insert(key, tick.last_price);
+                    }
+                }
+            }
+        }
+        {
+            let dguard = self.derivatives_cache.read().await;
+            for ov in dguard.values() {
+                if now_ms.saturating_sub(ov.fetched_at_ms) <= 120_000 {
+                    if ov.mark_price.is_finite() && ov.mark_price > 0.0 {
+                        let key = ov.symbol.trim().to_ascii_uppercase();
+                        if !key.is_empty() {
+                            out.insert(key, ov.mark_price);
+                        }
+                    }
+                    for item in ov
+                        .funding_top_positive
+                        .iter()
+                        .chain(ov.funding_top_negative.iter())
+                    {
+                        if item.mark_price.is_finite() && item.mark_price > 0.0 {
+                            let key = item.symbol.trim().to_ascii_uppercase();
+                            if !key.is_empty() {
+                                out.insert(key, item.mark_price);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mguard = self.latest_mark_prices.read().await;
+            for (sym, &(mp, updated_ms)) in mguard.iter() {
+                if mp.is_finite() && mp > 0.0 && now_ms.saturating_sub(updated_ms) <= 60_000 {
+                    out.insert(sym.clone(), mp);
+                }
+            }
+        }
+        out
     }
 
     pub fn restart_ws_stream(&self, proxy_mode: ProxyMode) {
@@ -1478,12 +1556,34 @@ impl AppCoreState {
         &self,
         rule: &PriceAlertRule,
     ) -> Result<Vec<PriceAlertRule>, String> {
+        let trimmed_id = rule.id.trim();
+        if trimmed_id.is_empty() || trimmed_id.len() > 128 {
+            return Err("预警规则 ID 不能为空且长度不得超过 128 个字符".into());
+        }
+        let sym = rule.symbol.trim();
+        if sym.is_empty()
+            || sym.len() > 32
+            || !sym.chars().all(|c| c.is_ascii_alphanumeric())
+            || !rule.target_price.is_finite()
+            || rule.target_price <= 0.0
+            || rule.target_price > 10_000_000.0
+        {
+            return Err("请输入合法的合约代码与 0 至 10,000,000 之间的预警目标价".into());
+        }
+        if rule.note.trim().chars().count() > 200 {
+            return Err("预警备注请控制在 200 个字符以内".into());
+        }
+        let mut clean = rule.clone();
+        clean.id = trimmed_id.to_string();
+        clean.symbol = sym.to_ascii_uppercase();
+        clean.note = rule.note.trim().to_string();
+
         let mut cache = self
             .price_alert_rules_cache
             .write()
             .unwrap_or_else(|p| p.into_inner());
         self.storage
-            .upsert_price_alert_rule(rule)
+            .upsert_price_alert_rule(&clean)
             .map_err(|e| e.to_string())?;
         let next = self
             .storage
@@ -1491,6 +1591,28 @@ impl AppCoreState {
             .map_err(|e| e.to_string())?;
         *cache = next.clone();
         Ok(next)
+    }
+
+    pub fn toggle_square_bookmark_sync(
+        &self,
+        post: &SquarePost,
+    ) -> Result<Vec<SquarePost>, String> {
+        let pid = post.id.trim();
+        if pid.is_empty() || pid.len() > 128 {
+            return Err("广场帖子 ID 不能为空且长度不得超过 128 个字符".into());
+        }
+        let raw = serde_json::to_string(post).map_err(|e| e.to_string())?;
+        self.storage
+            .toggle_square_bookmark(pid, &raw)
+            .map_err(|e| e.to_string())?;
+        let rows = self
+            .storage
+            .list_square_bookmark_jsons()
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| serde_json::from_str::<SquarePost>(&r).ok())
+            .collect())
     }
 
     pub fn delete_price_alert_rule_sync(&self, id: &str) -> Result<Vec<PriceAlertRule>, String> {
@@ -1546,13 +1668,28 @@ impl AppCoreState {
         &self,
         record: &WatchedTraderRecord,
     ) -> Result<Vec<WatchedTraderRecord>, String> {
+        let pid = record.portfolio_id.trim();
+        if pid.is_empty()
+            || pid.len() > 64
+            || !pid
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err("带单员 Portfolio ID 格式无效，请填写字母数字组合".into());
+        }
+        if record.nickname.trim().chars().count() > 128 {
+            return Err("带单员昵称过长，请控制在 128 个字符以内".into());
+        }
+        let mut clean = record.clone();
+        clean.portfolio_id = pid.to_string();
+        clean.nickname = record.nickname.trim().to_string();
         let next = {
             let mut cache = self
                 .watched_traders_cache
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
             self.storage
-                .upsert_watched_trader(record)
+                .upsert_watched_trader(&clean)
                 .map_err(|e| e.to_string())?;
             let list = self
                 .storage
@@ -1657,6 +1794,9 @@ impl AppCoreState {
         &self,
         settings: AppSettings,
     ) -> Result<Option<(Arc<EndpointPool>, Arc<EndpointPool>, CancellationToken)>, String> {
+        if !(60..=86_400).contains(&settings.phone_cooldown_secs) {
+            return Err("同标的防轰炸冷却秒数须在 60 至 86400 秒之间".into());
+        }
         let prev_proxy = self.get_settings_sync().map(|s| s.proxy_mode).ok();
         let proxy_changed = prev_proxy.as_ref() != Some(&settings.proxy_mode);
 
@@ -2451,24 +2591,24 @@ pub async fn get_anomaly_ws_status(
 
 pub fn validate_anomaly_rule_config(config: &AnomalyRuleConfig) -> Result<(), String> {
     let valid_floats = config.rapid_move_1m_pct.is_finite()
-        && config.rapid_move_1m_pct >= 0.1
+        && (0.1..=100.0).contains(&config.rapid_move_1m_pct)
         && config.rapid_move_5m_pct.is_finite()
-        && config.rapid_move_5m_pct >= 0.2
+        && (0.2..=200.0).contains(&config.rapid_move_5m_pct)
         && config.volume_surge_mult.is_finite()
-        && config.volume_surge_mult >= 1.2
+        && (1.2..=100.0).contains(&config.volume_surge_mult)
         && config.whale_trade_usdt.is_finite()
-        && config.whale_trade_usdt >= 1_000.0
+        && (1_000.0..=100_000_000.0).contains(&config.whale_trade_usdt)
         && config.single_liq_usdt.is_finite()
-        && config.single_liq_usdt >= 1_000.0
+        && (1_000.0..=500_000_000.0).contains(&config.single_liq_usdt)
         && config.cascade_liq_60s_usdt.is_finite()
-        && config.cascade_liq_60s_usdt >= 1_000.0
+        && (1_000.0..=500_000_000.0).contains(&config.cascade_liq_60s_usdt)
         && config.extreme_funding_pct.is_finite()
-        && config.extreme_funding_pct >= 0.01
+        && (0.01..=10.0).contains(&config.extreme_funding_pct)
         && config.oi_surge_5m_pct.is_finite()
-        && config.oi_surge_5m_pct >= 0.2
-        && config.symbol_cooldown_secs >= 30;
+        && (0.2..=500.0).contains(&config.oi_surge_5m_pct)
+        && (30..=86_400).contains(&config.symbol_cooldown_secs);
     if !valid_floats {
-        return Err("异动阈值必须为合法正数，且冷却秒数不得小于 30 秒".into());
+        return Err("异动阈值必须为合理区间内的有限正数，且冷却秒数须在 30 至 86400 秒之间".into());
     }
     Ok(())
 }
@@ -2479,6 +2619,7 @@ pub async fn save_anomaly_rule_config(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<AnomalyRuleConfig, String> {
     validate_anomaly_rule_config(&config)?;
+    let _save_guard = state.save_settings_lock.lock().await;
     let prev_whale = state.get_anomaly_config_cached().whale_trade_usdt;
     state.save_anomaly_config_sync(&config)?;
     if (prev_whale - config.whale_trade_usdt).abs() > 1.0 {
@@ -2500,20 +2641,9 @@ pub async fn list_price_alert_rules(
 
 #[tauri::command]
 pub async fn upsert_price_alert_rule(
-    mut rule: PriceAlertRule,
+    rule: PriceAlertRule,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<PriceAlertRule>, String> {
-    let sym = rule.symbol.trim();
-    if sym.is_empty()
-        || !sym.chars().all(|c| c.is_ascii_alphanumeric())
-        || !rule.target_price.is_finite()
-        || rule.target_price <= 0.0
-    {
-        return Err("请输入合法的合约代码与大于 0 的预警目标价".into());
-    }
-    rule.id = rule.id.trim().to_string();
-    rule.symbol = sym.to_ascii_uppercase();
-    rule.note = rule.note.trim().to_string();
     state.upsert_price_alert_rule_sync(&rule)
 }
 
@@ -2546,10 +2676,13 @@ pub async fn subscribe_futures_market(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
     state.set_futures_app_handle(app);
+    let seq = state.futures_sub_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.subscribe_futures_stream(&symbol, &interval))
-        .await
-        .map_err(|e| format!("订阅合约行情流任务异常: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        st.subscribe_futures_stream_with_seq(&symbol, &interval, seq)
+    })
+    .await
+    .map_err(|e| format!("订阅合约行情流任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -2645,19 +2778,7 @@ pub async fn toggle_square_bookmark(
     post: SquarePost,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<SquarePost>, String> {
-    let raw = serde_json::to_string(&post).map_err(|e| e.to_string())?;
-    state
-        .storage
-        .toggle_square_bookmark(&post.id, &raw)
-        .map_err(|e| e.to_string())?;
-    let rows = state
-        .storage
-        .list_square_bookmark_jsons()
-        .map_err(|e| e.to_string())?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|r| serde_json::from_str::<SquarePost>(&r).ok())
-        .collect())
+    state.toggle_square_bookmark_sync(&post)
 }
 
 #[tauri::command]
@@ -2667,7 +2788,7 @@ pub async fn list_cached_square_posts(
 ) -> Result<Vec<SquarePost>, String> {
     let rows = state
         .storage
-        .list_square_cached_post_jsons(limit)
+        .list_square_cached_post_jsons(limit.clamp(1, 250))
         .map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
@@ -2698,6 +2819,9 @@ pub async fn compare_personal_with_trader(
     let pid = portfolio_id.trim().to_string();
     if pid.is_empty() {
         return Err("请选择要对照的带单员".into());
+    }
+    if !copy_ratio.is_finite() || copy_ratio <= 0.0 || copy_ratio > 100.0 {
+        return Err("跟单比例须在 0 到 100 之间".into());
     }
     let range = time_range.unwrap_or_else(|| "30D".to_string());
     let personal_client = state.personal_client().await;
@@ -3154,6 +3278,7 @@ impl AppCoreState {
             bcm_strategy::validate_ai_endpoint_url(&config.ai_filter.endpoint_url)?;
         }
         let clean = RiskGuard::sanitize_config(config);
+        let _op_guard = self.strategy_op_lock.lock().await;
         {
             // Lock order everywhere: strategy_config -> paper_portfolio, zero .await inside.
             let mut cfg_guard = self.strategy_config.write().await;
@@ -3210,8 +3335,8 @@ impl AppCoreState {
             "INFO",
             "SYSTEM",
             format!(
-                "已更新自动策略配置: 模式={:?}, 预设={}, 托管={}",
-                clean.mode,
+                "已更新自动策略配置: 模式={}, 预设={}, 托管={}",
+                clean.mode.label_zh(),
                 clean.preset.label_zh(),
                 if clean.auto_enabled { "开启" } else { "关闭" }
             ),
@@ -3225,6 +3350,10 @@ impl AppCoreState {
         &self,
         initial_capital_usdt: f64,
     ) -> Result<StrategyDashboardState, String> {
+        // Bump epoch immediately so any concurrent in-flight Testnet writeback aborts at once,
+        // then serialize against active Testnet operations via strategy_op_lock.
+        self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+        let _op_guard = self.strategy_op_lock.lock().await;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -3269,6 +3398,7 @@ impl AppCoreState {
             let closed = paper.emergency_close_all("用户触发紧急一键全平 (Kill Switch)", now_ms);
             (guard.clone(), closed, syms)
         };
+        let _op_guard = self.strategy_op_lock.lock().await;
         self.append_strategy_log(
             "WARN",
             "SYSTEM",
@@ -5765,5 +5895,102 @@ mod tests {
             offenders.is_empty(),
             "Rust unit tests must use tempfile::TempDir instead of raw {forbidden_call}: {offenders:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_extreme_validation_seq_guard_mark_prices_and_zh_labels() {
+        let state = AppCoreState::new_in_memory().expect("in-memory");
+
+        // #264: validate_anomaly_rule_config rejects non-finite and out-of-range values
+        assert!(validate_anomaly_rule_config(&AnomalyRuleConfig {
+            rapid_move_1m_pct: f64::INFINITY,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(validate_anomaly_rule_config(&AnomalyRuleConfig {
+            single_liq_usdt: 1e20,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(validate_anomaly_rule_config(&AnomalyRuleConfig {
+            symbol_cooldown_secs: 90_000,
+            ..Default::default()
+        })
+        .is_err());
+
+        // #264 / #265: IPC validation for watched traders & price alert rules
+        assert!(state
+            .upsert_watched_trader_sync(&WatchedTraderRecord {
+                portfolio_id: "bad/id!".into(),
+                nickname: "n".into(),
+                avatar_url: None,
+                tier: bcm_core::WatchTier::VipSubSecond,
+                alerts_enabled: true,
+                phone_call_enabled: false,
+                added_at_ms: 0,
+            })
+            .is_err());
+        assert!(state
+            .upsert_price_alert_rule_sync(&PriceAlertRule {
+                id: "r1".into(),
+                symbol: "BTCUSDT".into(),
+                condition: bcm_anomaly::PriceCondition::CrossAbove,
+                target_price: f64::INFINITY,
+                note: String::new(),
+                phone_call_enabled: false,
+                one_shot: true,
+                enabled: true,
+                triggered_at_ms: None,
+                created_at_ms: 1,
+            })
+            .is_err());
+
+        // #265: Stale subscribe_futures_stream_with_seq must be ignored
+        let curr_seq = state.futures_sub_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        state
+            .subscribe_futures_stream_with_seq("ETHUSDT", "15m", curr_seq)
+            .expect("latest seq accepted");
+        // Now advance seq and invoke stale seq -> active subscription must remain ETHUSDT
+        let _newer = state.futures_sub_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        state
+            .subscribe_futures_stream_with_seq("SOLUSDT", "1m", curr_seq)
+            .expect("stale seq ignored cleanly");
+        assert_eq!(
+            state
+                .active_futures_sub
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .0,
+            "ETHUSDT"
+        );
+
+        // #290: snapshot_mark_prices normalizes keys uppercase and prefers fresh mark price over last_price
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        {
+            let mut ticks = state.latest_ticks.write().await;
+            ticks.insert(
+                "btcusdt".into(),
+                TickerTick {
+                    symbol: "btcusdt".into(),
+                    last_price: 90_000.0,
+                    open_price: 89_000.0,
+                    high_price: 91_000.0,
+                    low_price: 88_000.0,
+                    quote_volume: 1_000_000.0,
+                    event_time_ms: now_ms,
+                },
+            );
+            let mut marks = state.latest_mark_prices.write().await;
+            marks.insert("BTCUSDT".into(), (90_250.0, now_ms));
+        }
+        let marks_snap = state.snapshot_mark_prices().await;
+        assert_eq!(marks_snap.get("BTCUSDT"), Some(&90_250.0));
+
+        // #300: Chinese mode labels never leak raw Rust enum formatting
+        assert_eq!(bcm_strategy::ExecutionMode::Paper.label_zh(), "本地模拟盘 (Paper)");
+        assert_eq!(bcm_strategy::ExecutionMode::BinanceTestnet.label_zh(), "币安测试网 (Testnet)");
     }
 }

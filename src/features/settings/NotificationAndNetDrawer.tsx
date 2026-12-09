@@ -589,6 +589,20 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       setFeedbackMsg('自定义代理地址不能为空，请填写 http://、https:// 或 socks5:// 开头的代理地址');
       return;
     }
+    if (!/^(https?|socks5):\/\/\S+$/i.test(trimmed)) {
+      setFeedbackMsg('自定义代理地址必须以 http://、https:// 或 socks5:// 开头（例如 http://127.0.0.1:7890）');
+      return;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (!parsed.hostname) {
+        setFeedbackMsg('自定义代理地址格式无效，请检查主机名与端口');
+        return;
+      }
+    } catch {
+      setFeedbackMsg('自定义代理地址格式无效，请核对端口与协议格式');
+      return;
+    }
     setCustomProxyUrl(trimmed);
     const appliedFeedback = `已应用自定义代理：${trimmed}`;
     await applyProxyModeNonBlocking(
@@ -746,7 +760,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               }}
             >
               <div style={{ fontWeight: 700, fontSize: 13 }}>1. 国内免折腾语音电话直呼 (防骚扰冷却锁)</div>
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span>启用紧急语音电话呼叫</span>
                 <input
                   type="checkbox"
@@ -754,7 +768,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   onChange={(e) =>
                     void applySettingsSafely({ voice_phone_enabled: e.target.checked })
                   }
-                  style={{ accentColor: '#FCD535' }}
+                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
               </label>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
@@ -784,15 +798,20 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <input
                   type="text"
                   inputMode="numeric"
+                  maxLength={6}
                   aria-label="同标的防轰炸冷却秒数"
                   value={cooldownText}
                   onChange={(e) => setCooldownText(e.target.value)}
                   onBlur={() => {
-                    const parsed = Number(cooldownText.trim());
+                    const trimmed = cooldownText.trim();
+                    const parsed = Number(trimmed);
                     const nextSecs =
-                      Number.isFinite(parsed) && cooldownText.trim() !== ''
-                        ? Math.max(60, Math.round(parsed))
+                      Number.isFinite(parsed) && trimmed !== ''
+                        ? Math.min(86400, Math.max(60, Math.round(parsed)))
                         : 300;
+                    if (trimmed !== '' && (!Number.isFinite(parsed) || parsed < 60 || parsed > 86400)) {
+                      setFeedbackMsg('同标的防轰炸冷却秒数已调整至安全区间 60–86400 秒');
+                    }
                     setCooldownText(String(nextSecs));
                     if (nextSecs !== settings.phone_cooldown_secs) {
                       void applySettingsSafely({ phone_cooldown_secs: nextSecs });
@@ -930,7 +949,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               }}
             >
               <div style={{ fontWeight: 700, fontSize: 13 }}>2. 飞书卡片 / WxPusher / 置顶语音念单</div>
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span>开启桌面信号弹窗（默认关闭，仅右下角单处弹出）</span>
                 <input
                   type="checkbox"
@@ -938,10 +957,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   onChange={(e) =>
                     void applySettingsSafely({ popup_enabled: e.target.checked })
                   }
-                  style={{ accentColor: '#FCD535' }}
+                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
               </label>
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span>自然语音 TTS 实时念单</span>
                 <input
                   type="checkbox"
@@ -949,10 +968,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   onChange={(e) =>
                     void applySettingsSafely({ tts_enabled: e.target.checked })
                   }
-                  style={{ accentColor: '#FCD535' }}
+                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
               </label>
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span>个人微信推送 (PushPlus)</span>
                 <input
                   type="checkbox"
@@ -960,10 +979,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   onChange={(e) =>
                     void applySettingsSafely({ wechat_pushplus_enabled: e.target.checked })
                   }
-                  style={{ accentColor: '#FCD535' }}
+                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
               </label>
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span>飞书机器人富文本卡片（当前：{formatSecretStatusLabel(secretStatus?.feishu_webhook_masked)}）</span>
                 <input
                   type="checkbox"
@@ -971,7 +990,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   onChange={(e) =>
                     void applySettingsSafely({ feishu_enabled: e.target.checked })
                   }
-                  style={{ accentColor: '#FCD535' }}
+                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
               </label>
 
@@ -1015,7 +1034,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 获取方式：飞书群设置 → 群机器人 → 添加自定义机器人，复制 https://open.feishu.cn/... 地址。
               </div>
 
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span>
                   WxPusher 微信通道（Token：{formatSecretStatusLabel(secretStatus?.wxpusher_app_token_masked)} · UID：{formatSecretStatusLabel(secretStatus?.wxpusher_uid_masked)}）
                 </span>
@@ -1025,7 +1044,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   onChange={(e) =>
                     void applySettingsSafely({ wxpusher_enabled: e.target.checked })
                   }
-                  style={{ accentColor: '#FCD535' }}
+                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
               </label>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

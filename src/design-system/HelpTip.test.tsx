@@ -101,4 +101,33 @@ describe('HelpTip (#195)', () => {
     render(<HelpTip label="新术语" text="新说明" />);
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
   });
+
+  it('anchors upward popovers via bottom offset above the ? button so multi-line text never covers the trigger (#297)', async () => {
+    const user = userEvent.setup();
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 720 });
+    try {
+      render(<HelpTip label="底部术语" text="这是一段很长的多行解释文本，确保向上弹出时不遮挡问号触发按钮。" />);
+      const btn = screen.getByRole('button', { name: '解释：底部术语' });
+      btn.getBoundingClientRect = () =>
+        ({
+          top: 660,
+          bottom: 674,
+          left: 200,
+          right: 214,
+          width: 14,
+          height: 14,
+          x: 200,
+          y: 660,
+          toJSON: () => {},
+        }) as DOMRect;
+
+      await user.click(btn);
+      const pop = screen.getByRole('tooltip');
+      expect(pop.style.bottom).toBe(`${720 - 660 + 6}px`);
+      expect(pop.style.top).toBe('');
+    } finally {
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
+    }
+  });
 });

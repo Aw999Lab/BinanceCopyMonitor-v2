@@ -94,6 +94,7 @@ struct AggLeg {
     qty: f64,
     notional_usdt: f64,
     entry_weighted_sum: f64,
+    entry_qty: f64,
 }
 
 impl AggLeg {
@@ -106,13 +107,18 @@ impl AggLeg {
             self.notional_usdt += notional;
         }
         if entry_price.is_finite() && entry_price > 0.0 {
-            self.entry_weighted_sum += qty * entry_price;
+            let weighted = qty * entry_price;
+            if weighted.is_finite() {
+                self.entry_weighted_sum += weighted;
+                self.entry_qty += qty;
+            }
         }
     }
 
     fn avg_entry(&self) -> Option<f64> {
-        if self.qty > 1e-12 && self.entry_weighted_sum > 0.0 {
-            Some(self.entry_weighted_sum / self.qty)
+        if self.entry_qty > 1e-12 && self.entry_weighted_sum > 0.0 {
+            let avg = self.entry_weighted_sum / self.entry_qty;
+            avg.is_finite().then_some(avg)
         } else {
             None
         }
@@ -144,7 +150,7 @@ pub fn compare_personal_vs_trader(
     computed_at_ms: i64,
 ) -> PositionComparisonReport {
     let ratio = if copy_ratio.is_finite() && copy_ratio > 0.0 {
-        copy_ratio
+        copy_ratio.min(100.0)
     } else {
         1.0
     };
@@ -224,22 +230,41 @@ pub fn compare_personal_vs_trader(
         let has_personal = p_leg.qty > 1e-12;
 
         let trader_weight_pct = if trader_margin > 0.0 {
-            (t_leg.notional_usdt / trader_margin) * 100.0
+            let w = (t_leg.notional_usdt / trader_margin) * 100.0;
+            if w.is_finite() { w } else { 0.0 }
         } else {
             0.0
         };
         let personal_weight_pct = if personal_margin > 0.0 {
-            (p_leg.notional_usdt / personal_margin) * 100.0
+            let w = (p_leg.notional_usdt / personal_margin) * 100.0;
+            if w.is_finite() { w } else { 0.0 }
         } else {
             0.0
         };
-        let target_weight_pct = trader_weight_pct * ratio;
-        let weight_diff_pct = personal_weight_pct - target_weight_pct;
+        let target_weight_raw = trader_weight_pct * ratio;
+        let target_weight_pct = if target_weight_raw.is_finite() {
+            target_weight_raw
+        } else {
+            0.0
+        };
+        let weight_diff_raw = personal_weight_pct - target_weight_pct;
+        let weight_diff_pct = if weight_diff_raw.is_finite() {
+            weight_diff_raw
+        } else {
+            0.0
+        };
 
         let trader_entry = t_leg.avg_entry();
         let personal_entry = p_leg.avg_entry();
+        // Positive slippage means worse fill than trader (higher price on Long, lower price on Short).
         let entry_slippage_pct = match (personal_entry, trader_entry) {
-            (Some(pe), Some(te)) if te > 0.0 => Some(((pe - te) / te) * 100.0),
+            (Some(pe), Some(te)) if te > 0.0 => {
+                let raw = match side {
+                    PositionSideLabel::Long => ((pe - te) / te) * 100.0,
+                    PositionSideLabel::Short => ((te - pe) / te) * 100.0,
+                };
+                raw.is_finite().then_some(raw)
+            }
             _ => None,
         };
 
@@ -249,32 +274,43 @@ pub fn compare_personal_vs_trader(
 
         let (status, summary) = match (has_trader, has_personal) {
             (true, true) => {
-                let rel_diff = if target_weight_pct > 1e-6 {
-                    weight_diff_pct.abs() / target_weight_pct
-                } else {
-                    1.0
-                };
-                if weight_diff_pct.abs() <= 3.0 || rel_diff <= 0.15 {
-                    (
-                        DeviationStatus::Matched,
-                        "仓位占比与带单员等比目标基本对齐".to_string(),
-                    )
-                } else if weight_diff_pct < 0.0 {
-                    (
-                        DeviationStatus::UnderAllocated,
-                        format!(
-                            "当前占比偏低 ({:.1}% vs 目标 {:.1}%)，存在少跟或提前减仓偏差",
-                            personal_weight_pct, target_weight_pct
-                        ),
-                    )
-                } else {
+                if trader_margin <= 0.0 || personal_margin <= 0.0 {
                     (
                         DeviationStatus::OverAllocated,
-                        format!(
-                            "当前占比偏高 ({:.1}% vs 目标 {:.1}%)，注意超配放大回撤风险",
-                            personal_weight_pct, target_weight_pct
-                        ),
+                        if trader_margin <= 0.0 {
+                            "带单员保证金余额不足或已穿仓，无法核对等比目标占比".to_string()
+                        } else {
+                            "我方保证金余额不足或已穿仓，无法核对等比目标占比".to_string()
+                        },
                     )
+                } else {
+                    let rel_diff = if target_weight_pct > 1e-6 {
+                        weight_diff_pct.abs() / target_weight_pct
+                    } else {
+                        1.0
+                    };
+                    if weight_diff_pct.abs() <= 3.0 || (rel_diff.is_finite() && rel_diff <= 0.15) {
+                        (
+                            DeviationStatus::Matched,
+                            "仓位占比与带单员等比目标基本对齐".to_string(),
+                        )
+                    } else if weight_diff_pct < 0.0 {
+                        (
+                            DeviationStatus::UnderAllocated,
+                            format!(
+                                "当前占比偏低 ({:.1}% vs 目标 {:.1}%)，存在少跟或提前减仓偏差",
+                                personal_weight_pct, target_weight_pct
+                            ),
+                        )
+                    } else {
+                        (
+                            DeviationStatus::OverAllocated,
+                            format!(
+                                "当前占比偏高 ({:.1}% vs 目标 {:.1}%)，注意超配放大回撤风险",
+                                personal_weight_pct, target_weight_pct
+                            ),
+                        )
+                    }
                 }
             }
             (true, false) => {
@@ -510,5 +546,86 @@ mod tests {
             .find(|r| r.symbol == "SOLUSDT")
             .expect("SOL row");
         assert_eq!(sol.status, DeviationStatus::MissingCopy);
+    }
+
+    #[test]
+    fn test_comparison_precision_short_slippage_sign_and_zero_trader_margin_guards() {
+        // #290: AggLeg::add with 0 / NaN entry price must not dilute avg_entry denominator
+        let mut leg = AggLeg::default();
+        leg.add(2.0, 100.0, 200.0);
+        leg.add(2.0, 0.0, 0.0);
+        leg.add(1.0, f64::NAN, 100.0);
+        assert!((leg.avg_entry().expect("avg") - 100.0).abs() < 1e-9);
+
+        // #290: Short slippage is negative when personal sells higher (better) and positive when selling lower (worse);
+        // zero trader_margin_balance_usdt must never classify as Matched.
+        let personal = PersonalAccountSnapshot {
+            wallet_balance_usdt: 1_000.0,
+            margin_balance_usdt: 1_000.0,
+            available_balance_usdt: 800.0,
+            unrealized_pnl_usdt: 0.0,
+            total_notional_usdt: 200.0,
+            effective_leverage: Some(0.2),
+            positions: vec![PersonalPosition {
+                symbol: "ETHUSDT".into(),
+                side: PositionSideLabel::Short,
+                qty: 2.0,
+                entry_price: 98.0,
+                mark_price: 98.0,
+                notional_usdt: 196.0,
+                unrealized_pnl: 0.0,
+                leverage: 10,
+                liquidation_price: None,
+                isolated: false,
+            }],
+            fetched_at_ms: 1_000,
+        };
+        let trader_pos = vec![TraderPosition {
+            symbol: "ETHUSDT".into(),
+            side: PositionSideLabel::Short,
+            qty: 20.0,
+            entry_price: 100.0,
+            mark_price: 102.0,
+            unrealized_pnl: -40.0,
+            roe_pct: -20.0,
+            leverage: Some(10),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        }];
+
+        let report_short = compare_personal_vs_trader(
+            &personal,
+            &TraderComparisonInput {
+                portfolio_id: "p1",
+                nickname: "n1",
+                margin_balance_usdt: 10_000.0,
+                effective_leverage: Some(0.2),
+                positions: &trader_pos,
+            },
+            f64::INFINITY,
+            2_000,
+        );
+        assert!(report_short.copy_ratio.is_finite());
+        let short_row = &report_short.rows[0];
+        let slip = short_row.entry_slippage_pct.expect("short slippage");
+        assert!(
+            (slip - 2.0).abs() < 1e-6,
+            "Short selling at 98 vs trader 100 is worse fill (+2.0% slippage), got {slip}"
+        );
+
+        // Zero trader margin balance must NOT report Matched
+        let report_zero_margin = compare_personal_vs_trader(
+            &personal,
+            &TraderComparisonInput {
+                portfolio_id: "p1",
+                nickname: "n1",
+                margin_balance_usdt: 0.0,
+                effective_leverage: None,
+                positions: &trader_pos,
+            },
+            1.0,
+            3_000,
+        );
+        assert_ne!(report_zero_margin.rows[0].status, DeviationStatus::Matched);
     }
 }

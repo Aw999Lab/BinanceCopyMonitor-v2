@@ -34,7 +34,7 @@ impl PersonalAccountClient {
         let key = api_key.trim();
         let secret = api_secret.trim();
         if key.is_empty() || secret.is_empty() {
-            return Err(BinanceNetError::AuthOrPermission(
+            return Err(BinanceNetError::MissingCredentials(
                 "请先配置只读 Binance API Key 与 Secret".into(),
             ));
         }
@@ -106,7 +106,7 @@ impl PersonalAccountClient {
 
         let wallet_balance_usdt = parse_f64_val(acc.get("totalWalletBalance")).unwrap_or(0.0);
         let margin_balance_usdt = parse_f64_val(acc.get("totalMarginBalance"))
-            .filter(|&v| v > 0.0)
+            .filter(|v| v.is_finite())
             .unwrap_or(wallet_balance_usdt);
         let available_balance_usdt = parse_f64_val(acc.get("availableBalance")).unwrap_or(0.0);
         let unrealized_pnl_usdt = parse_f64_val(acc.get("totalUnrealizedProfit"))
@@ -151,6 +151,11 @@ impl PersonalAccountClient {
                     .or_else(|| parse_f64_val(row.get("unRealizedProfit")))
                     .unwrap_or(0.0);
                 let leverage = parse_i64_val(row.get("leverage"))
+                    .or_else(|| {
+                        parse_f64_val(row.get("leverage"))
+                            .filter(|v| v.is_finite() && *v >= 1.0)
+                            .map(|v| v.round() as i64)
+                    })
                     .unwrap_or(1)
                     .clamp(1, 200) as u32;
                 let isolated = row
@@ -195,8 +200,11 @@ impl PersonalAccountClient {
         }
 
         let total_notional_usdt: f64 = positions.iter().map(|p| p.notional_usdt).sum();
-        let effective_leverage = if margin_balance_usdt > 0.0 {
-            Some(total_notional_usdt / margin_balance_usdt)
+        let effective_leverage = if total_notional_usdt <= 1e-8 {
+            Some(0.0)
+        } else if margin_balance_usdt > 1.0 {
+            let lev = total_notional_usdt / margin_balance_usdt;
+            lev.is_finite().then_some(lev)
         } else {
             None
         };
@@ -373,5 +381,58 @@ mod tests {
         assert!(err.to_string().contains("-2015"));
         // Endpoint health must NOT be marked unhealthy due to user's bad API key
         assert!(pool.snapshot_health().await[0].healthy);
+    }
+
+    #[tokio::test]
+    async fn test_missing_credentials_and_float_leverage_and_negative_margin_handling() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/fapi/v2/positionRisk") {
+                        r#"[{"symbol":"BTCUSDT","positionAmt":"0.1","positionSide":"LONG","markPrice":"90000.0","liquidationPrice":"0"}]"#
+                    } else {
+                        r#"{"totalWalletBalance":"50.0","totalMarginBalance":"-5.0","availableBalance":"0.0","totalUnrealizedProfit":"-55.0","positions":[{"symbol":"BTCUSDT","positionAmt":"0.1","positionSide":"LONG","entryPrice":"90500.0","unrealizedProfit":"-50.0","leverage":"20.0","isolated":false}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = PersonalAccountClient::new(pool);
+
+        // #300: Empty credentials must yield MissingCredentials without network call
+        let missing = client
+            .fetch_personal_account("   ", "sec")
+            .await
+            .expect_err("empty key must return MissingCredentials");
+        assert!(matches!(missing, BinanceNetError::MissingCredentials(_)));
+
+        // #290: Negative totalMarginBalance must NOT reset to walletBalance, and "20.0" parses as 20x
+        let snap = client
+            .fetch_personal_account("k", "s")
+            .await
+            .expect("account snapshot");
+        assert!((snap.margin_balance_usdt - (-5.0)).abs() < 1e-6);
+        assert!(snap.effective_leverage.is_none());
+        assert_eq!(snap.positions.len(), 1);
+        assert_eq!(snap.positions[0].leverage, 20);
     }
 }

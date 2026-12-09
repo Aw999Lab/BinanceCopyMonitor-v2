@@ -572,8 +572,9 @@ impl Storage {
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
 
+        let safe_limit = limit.clamp(1, 1_000) as i64;
         let rows = stmt
-            .query_map(params![limit as i64], |row| {
+            .query_map(params![safe_limit], |row| {
                 let ev_raw: String = row.get(0)?;
                 let ch_raw: String = row.get(1)?;
                 Ok((ev_raw, ch_raw))
@@ -999,6 +1000,13 @@ impl Storage {
                 params![pid, now_ms, post_json],
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            let _ = conn.execute(
+                "DELETE FROM square_bookmarks
+                 WHERE post_id NOT IN (
+                    SELECT post_id FROM square_bookmarks ORDER BY created_at_ms DESC LIMIT 500
+                 )",
+                [],
+            );
             Ok(true)
         }
     }
@@ -1908,5 +1916,35 @@ mod tests {
             .expect("list_elf_anomalies must skip corrupt row");
         assert_eq!(elfs.len(), 1);
         assert_eq!(elfs[0].id, "elf-ok");
+    }
+
+    #[test]
+    fn test_list_alerts_clamps_extreme_limit_and_prunes_square_bookmarks() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("cap.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open_in_memory(cipher).expect("in-memory");
+        let ev = AlertEvent {
+            id: "a1".into(),
+            category: AlertCategory::TraderAction,
+            severity: AlertSeverity::Info,
+            cooldown_key: "ck".into(),
+            title: "t".into(),
+            summary: "s".into(),
+            symbol: Some("BTCUSDT".into()),
+            timestamp_ms: 1_000,
+        };
+        store.append_alert(&ev, &[]).expect("append");
+        // #265: usize::MAX must clamp to 500 instead of overflowing i64 SQL parameter
+        let alerts = store.list_alerts(usize::MAX).expect("clamped list_alerts");
+        assert_eq!(alerts.len(), 1);
+
+        for i in 0..505 {
+            store
+                .toggle_square_bookmark(&format!("post-{i}"), &format!(r#"{{"id":"post-{i}"}}"#))
+                .expect("bookmark");
+        }
+        let rows = store.list_square_bookmark_jsons().expect("list bookmarks");
+        assert_eq!(rows.len(), 500, "square bookmarks must prune cleanly to cap 500");
     }
 }

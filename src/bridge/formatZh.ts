@@ -118,8 +118,56 @@ export function formatUserErrorZh(
     return '币安服务繁忙，系统将自动重试';
   }
 
+  if (
+    normalized.includes('-1021') ||
+    lower.includes('outside of the recvwindow') ||
+    normalized.includes('本机系统时间与币安服务器偏差过大')
+  ) {
+    return '本机系统时间与币安服务器偏差过大（错误码 -1021），请在系统设置中开启自动同步时间后重试';
+  }
+
+  if (normalized.includes('请先配置只读 Binance API Key 与 Secret')) {
+    return '请先配置只读 Binance API Key 与 Secret';
+  }
+
   if (lower.includes('binance api auth or permission error')) {
     return '币安 API 鉴权或权限失败，请核对只读 API Key/Secret 及合约读取权限或 IP 白名单';
+  }
+
+  if (
+    normalized.startsWith('接口返回数据异常：') ||
+    normalized.startsWith('Testnet 请求失败:') ||
+    normalized.startsWith('Testnet 请求失败：')
+  ) {
+    const inner = normalized
+      .replace(/^接口返回数据异常：/, '')
+      .replace(/^Testnet 请求失败[:：]\s*/, '')
+      .trim();
+    const innerLower = inner.toLowerCase();
+    if (innerLower.includes('invalid portfolio_id')) {
+      return '带单员 Portfolio ID 格式无效，请粘贴纯数字 ID';
+    }
+    if (inner.includes('-1121') || innerLower.includes('invalid symbol')) {
+      return '合约交易对无效（错误码 -1121），请检查标的拼写（如 BTCUSDT）';
+    }
+    if (inner.includes('-2015') || inner.includes('-2014') || inner.includes('-1022')) {
+      return 'API Key、密钥签名或 IP 白名单权限校验失败，请核对配置与合约权限';
+    }
+    if (
+      inner.includes('响应格式不是合法 JSON') ||
+      innerLower.includes('expected value at line')
+    ) {
+      return '接口返回非预期数据格式（可能受网络劫持或节点异常影响），请稍后重试或切换代理节点';
+    }
+    if (innerLower.includes('operation timed out') || innerLower.includes('timed out') || innerLower.includes('timeout')) {
+      return '网络请求超时，请检查本机网络或切换代理节点';
+    }
+    if (innerLower.includes('returned success=false')) {
+      return '币安接口返回业务失败（请稍后重试或切换代理节点）';
+    }
+    if (innerLower.includes('http 400')) {
+      return `请求参数不被接口接受（${inner}），请检查输入内容是否合法`;
+    }
   }
 
   if (lower.includes('custom proxy url must not be empty')) {
@@ -175,26 +223,46 @@ export function formatUserErrorZh(
     return '直连通道响应过慢，已切换至代理通道';
   }
 
-  if (normalized.startsWith('Testnet 连通失败:')) {
-    const inner = normalized.slice('Testnet 连通失败:'.length).trim();
-    if (inner.toLowerCase().includes('error sending request') || inner.toLowerCase().includes('timeout')) {
+  if (normalized.startsWith('Testnet 连通失败:') || normalized.startsWith('Testnet 连通失败：')) {
+    const inner = normalized.replace(/^Testnet 连通失败[:：]\s*/, '').trim();
+    const innerLower = inner.toLowerCase();
+    if (
+      innerLower.includes('error sending request') ||
+      innerLower.includes('timeout') ||
+      innerLower.includes('timed out') ||
+      innerLower.includes('dns error') ||
+      innerLower.includes('error trying to connect')
+    ) {
       return 'Testnet 连通失败：无法连接到币安测试网，请检查网络或代理设置';
+    }
+    if (inner.includes('-1121') || innerLower.includes('invalid symbol')) {
+      return 'Testnet 连通失败：合约交易对无效（-1121），请检查标的拼写';
     }
     if (/testnet http \d+/i.test(inner)) {
       return `Testnet 连通失败（${inner}），请核对测试网 API Key/Secret 与权限配置`;
     }
-    return `Testnet 连通失败：${formatUserErrorZh(inner)}`;
+    return `Testnet 连通失败：${formatUserErrorZh(inner, options)}`;
   }
 
-  if (lower.includes('network transport error')) {
+  if (lower.includes('network transport error') || normalized.startsWith('网络传输异常：')) {
+    const innerLower = lower.replace(/^网络传输异常：/, '').trim();
+    if (innerLower.includes('timed out') || innerLower.includes('timeout')) {
+      return '网络传输超时，请检查本机网络或切换代理节点后重试';
+    }
+    if (innerLower.includes('dns error') || innerLower.includes('error trying to connect')) {
+      return '无法解析或连接到币安服务器，请检查本机网络或开启代理后重试';
+    }
     return '网络传输异常，请检查本机网络或开启代理后重试';
   }
 
   if (
     lower === 'timeout' ||
     lower === 'timed out' ||
+    lower.includes('operation timed out') ||
     lower === 'offline' ||
     lower.includes('connection refused') ||
+    lower.includes('dns error') ||
+    lower.includes('error trying to connect') ||
     lower.includes('error sending request for url') ||
     lower.includes('could not fetch a valid release json')
   ) {

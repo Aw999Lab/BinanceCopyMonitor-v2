@@ -30,7 +30,10 @@ export function HelpTip({ label, text }: HelpTipProps) {
   const id = useId();
   const tooltipId = `${id}-tip`;
   const [tipState, setTipState] = useState<TipState>(sharedTipState);
-  const [coords, setCoords] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [coords, setCoords] = useState<{ top?: number; bottom?: number; left: number }>({
+    top: 0,
+    left: 0,
+  });
   const btnRef = useRef<HTMLButtonElement | null>(null);
 
   const pinned = tipState.pinnedId === id;
@@ -45,9 +48,12 @@ export function HelpTip({ label, text }: HelpTipProps) {
     const vw = window.innerWidth || 1440;
     const vh = window.innerHeight || 900;
     const left = Math.max(8, Math.min(rect.left + rect.width / 2 - width / 2, vw - width - 8));
-    const placeBelow = rect.bottom + 8 + 110 <= vh || rect.top < 120;
-    const top = placeBelow ? rect.bottom + 6 : Math.max(8, rect.top - 96);
-    setCoords({ top, left });
+    const placeBelow = rect.bottom + 8 + 130 <= vh || rect.top < 140;
+    if (placeBelow) {
+      setCoords({ top: rect.bottom + 6, left });
+    } else {
+      setCoords({ bottom: Math.max(8, vh - rect.top + 6), left });
+    }
   };
 
   useEffect(() => {
@@ -137,7 +143,10 @@ export function HelpTip({ label, text }: HelpTipProps) {
           id={tooltipId}
           role="tooltip"
           className="bn-help-tip-pop"
-          style={{ top: coords.top, left: coords.left }}
+          style={{
+            ...(coords.bottom !== undefined ? { bottom: coords.bottom } : { top: coords.top }),
+            left: coords.left,
+          }}
         >
           <div className="bn-help-tip-title">{label}</div>
           <div>{text}</div>

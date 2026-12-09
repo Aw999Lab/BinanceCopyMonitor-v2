@@ -172,11 +172,24 @@ fn opposite_side(side: PositionSideLabel) -> PositionSideLabel {
     }
 }
 
+/// Shared fallback leverage used for ROE% calculation when the API omits explicit leverage.
+pub fn default_roe_leverage(leverage: Option<u32>) -> f64 {
+    leverage.filter(|&l| l > 0).unwrap_or(10) as f64
+}
+
 pub fn reconstruct_hidden_positions(
     orders: &[RawOrderFill],
     pos_history: &[RawPositionHistory],
     mark_prices: &HashMap<String, f64>,
 ) -> Vec<TraderPosition> {
+    let upper_marks: HashMap<String, f64> = mark_prices
+        .iter()
+        .filter_map(|(k, &v)| {
+            let sym = k.trim().to_ascii_uppercase();
+            (!sym.is_empty() && v.is_finite() && v > 0.0).then_some((sym, v))
+        })
+        .collect();
+
     let mut last_all_closed: HashMap<(String, PositionSideLabel), i64> = HashMap::new();
     let mut last_all_closed_sym: HashMap<String, i64> = HashMap::new();
     let mut active_partial: HashMap<(String, PositionSideLabel), &RawPositionHistory> =
@@ -188,7 +201,10 @@ pub fn reconstruct_hidden_positions(
         let Some(side) = parse_history_side(&ph.side) else {
             continue;
         };
-        let sym = ph.symbol.trim().to_string();
+        let sym = ph.symbol.trim().to_ascii_uppercase();
+        if sym.is_empty() {
+            continue;
+        }
         let ts = ph.closed_ms.unwrap_or(ph.update_time_ms);
 
         if let Some(lev) = ph.leverage.filter(|&l| l > 0) {
@@ -232,14 +248,24 @@ pub fn reconstruct_hidden_positions(
 
     let mut sorted: Vec<&RawOrderFill> = orders
         .iter()
-        .filter(|o| o.executed_qty > 0.0 && o.avg_price > 0.0)
+        .filter(|o| {
+            o.executed_qty.is_finite()
+                && o.executed_qty > 0.0
+                && o.avg_price.is_finite()
+                && o.avg_price > 0.0
+        })
         .collect();
     sorted.sort_by_key(|o| (o.order_update_time_ms, o.order_time_ms));
 
     let mut legs: HashMap<(String, PositionSideLabel), RunningLeg> = HashMap::new();
+    let mut earliest_open_ms: HashMap<(String, PositionSideLabel), i64> = HashMap::new();
+    let mut latest_open_ms: HashMap<(String, PositionSideLabel), i64> = HashMap::new();
 
     for fill in &sorted {
-        let sym = fill.symbol.trim().to_string();
+        let sym = fill.symbol.trim().to_ascii_uppercase();
+        if sym.is_empty() {
+            continue;
+        }
         let is_both = fill.position_side.trim().eq_ignore_ascii_case("BOTH");
         if is_both {
             if let Some(&sym_closed_ts) = last_all_closed_sym.get(&sym) {
@@ -269,6 +295,14 @@ pub fn reconstruct_hidden_positions(
         }
 
         if is_open {
+            earliest_open_ms
+                .entry((sym.clone(), leg_side))
+                .and_modify(|e| *e = (*e).min(fill.order_update_time_ms))
+                .or_insert(fill.order_update_time_ms);
+            latest_open_ms
+                .entry((sym.clone(), leg_side))
+                .and_modify(|e| *e = (*e).max(fill.order_update_time_ms))
+                .or_insert(fill.order_update_time_ms);
             let leg = legs.entry((sym, leg_side)).or_insert(RunningLeg {
                 qty: 0.0,
                 avg_cost: 0.0,
@@ -295,6 +329,14 @@ pub fn reconstruct_hidden_positions(
                     },
                 );
                 let opp = opposite_side(leg_side);
+                earliest_open_ms
+                    .entry((sym.clone(), opp))
+                    .and_modify(|e| *e = (*e).min(fill.order_update_time_ms))
+                    .or_insert(fill.order_update_time_ms);
+                latest_open_ms
+                    .entry((sym.clone(), opp))
+                    .and_modify(|e| *e = (*e).max(fill.order_update_time_ms))
+                    .or_insert(fill.order_update_time_ms);
                 legs.insert(
                     (sym, opp),
                     RunningLeg {
@@ -316,7 +358,10 @@ pub fn reconstruct_hidden_positions(
         }
     }
 
-    // Rescue aged-out open positions (>60d / >page limit) calibrated by active "Partially Closed" history
+    // Rescue aged-out open positions (>60d / >page limit) calibrated by active "Partially Closed" history,
+    // including post-anchor BOTH-mode breakeven closes and additions.
+    let mut rescued_post_anchor_open: std::collections::HashSet<(String, PositionSideLabel)> =
+        std::collections::HashSet::new();
     for ((sym, side), ph) in &active_partial {
         let closed_anchor = last_all_closed
             .get(&(sym.clone(), *side))
@@ -325,47 +370,118 @@ pub fn reconstruct_hidden_positions(
         if ph.update_time_ms <= closed_anchor {
             continue;
         }
-        let existing_qty = legs
+        let has_pre_anchor_open = earliest_open_ms
             .get(&(sym.clone(), *side))
-            .map(|l| l.qty)
-            .unwrap_or(0.0);
-        if existing_qty <= 1e-8 {
-            let mut rem = (ph.max_open_interest - ph.closed_volume).max(0.0);
-            for fill in &sorted {
-                if fill.symbol.trim() == sym && fill.order_update_time_ms > ph.update_time_ms {
-                    if let Some((f_side, is_open)) = resolve_fill_leg_and_is_open(fill, 0.0, 0.0) {
-                        if f_side == *side && !is_open {
-                            rem = (rem - fill.executed_qty).max(0.0);
-                        }
-                    }
+            .is_some_and(|&first_ts| first_ts <= ph.update_time_ms);
+        if has_pre_anchor_open {
+            continue;
+        }
+
+        let base_rem = (ph.max_open_interest - ph.closed_volume).max(0.0);
+        if base_rem <= 1e-8 || !ph.avg_cost.is_finite() || ph.avg_cost <= 0.0 {
+            continue;
+        }
+
+        let mut cur_side = *side;
+        let mut rescued = RunningLeg {
+            qty: base_rem,
+            avg_cost: ph.avg_cost,
+        };
+        let mut has_flipped = false;
+        let mut saw_both_fill = false;
+
+        for fill in &sorted {
+            let fill_sym = fill.symbol.trim().to_ascii_uppercase();
+            if fill_sym != *sym || fill.order_update_time_ms <= ph.update_time_ms {
+                continue;
+            }
+            let (l_qty, s_qty) = match cur_side {
+                PositionSideLabel::Long => (rescued.qty, 0.0),
+                PositionSideLabel::Short => (0.0, rescued.qty),
+            };
+            let Some((f_side, is_open)) = resolve_fill_leg_and_is_open(fill, l_qty, s_qty) else {
+                continue;
+            };
+            let is_both = fill.position_side.trim().eq_ignore_ascii_case("BOTH");
+            if is_both {
+                saw_both_fill = true;
+            }
+            if f_side != cur_side {
+                if is_open && is_both && rescued.qty <= 1e-8 {
+                    cur_side = f_side;
+                    rescued = RunningLeg {
+                        qty: fill.executed_qty,
+                        avg_cost: fill.avg_price,
+                    };
+                    has_flipped = true;
+                    rescued_post_anchor_open.insert((sym.clone(), cur_side));
+                }
+                continue;
+            }
+            if is_open {
+                let new_qty = rescued.qty + fill.executed_qty;
+                rescued.avg_cost = if new_qty > 1e-12 {
+                    (rescued.qty * rescued.avg_cost + fill.executed_qty * fill.avg_price) / new_qty
+                } else {
+                    fill.avg_price
+                };
+                rescued.qty = new_qty;
+                rescued_post_anchor_open.insert((sym.clone(), cur_side));
+            } else if is_both && rescued.qty > 1e-8 && fill.executed_qty > rescued.qty + 1e-8 {
+                let remainder = fill.executed_qty - rescued.qty;
+                cur_side = opposite_side(cur_side);
+                rescued = RunningLeg {
+                    qty: remainder,
+                    avg_cost: fill.avg_price,
+                };
+                has_flipped = true;
+                rescued_post_anchor_open.insert((sym.clone(), cur_side));
+            } else {
+                rescued.qty = (rescued.qty - fill.executed_qty).max(0.0);
+                if rescued.qty <= 1e-8 {
+                    rescued.qty = 0.0;
+                    rescued.avg_cost = 0.0;
                 }
             }
-            if rem > 1e-8 && ph.avg_cost > 0.0 {
-                legs.insert(
-                    (sym.clone(), *side),
-                    RunningLeg {
-                        qty: rem,
-                        avg_cost: ph.avg_cost,
-                    },
-                );
+        }
+
+        if has_flipped || saw_both_fill {
+            legs.remove(&(sym.clone(), PositionSideLabel::Long));
+            legs.remove(&(sym.clone(), PositionSideLabel::Short));
+            if rescued.qty > 1e-8 {
+                legs.insert((sym.clone(), cur_side), rescued);
             }
+        } else if rescued.qty > 1e-8 {
+            legs.insert((sym.clone(), *side), rescued);
+        } else {
+            legs.remove(&(sym.clone(), *side));
         }
     }
 
     let mut out: Vec<TraderPosition> = legs
         .into_iter()
-        .filter(|(_, leg)| leg.qty > 1e-8 && leg.avg_cost > 0.0)
+        .filter(|(_, leg)| leg.qty > 1e-8 && leg.avg_cost.is_finite() && leg.avg_cost > 0.0)
         .map(|((symbol, side), leg)| {
-            let entry_price = active_partial
-                .get(&(symbol.clone(), side))
-                .map(|ph| ph.avg_cost)
-                .filter(|&c| c > 0.0)
-                .unwrap_or(leg.avg_cost);
+            let has_post_anchor_open = rescued_post_anchor_open.contains(&(symbol.clone(), side))
+                || active_partial.get(&(symbol.clone(), side)).is_some_and(|ph| {
+                    latest_open_ms
+                        .get(&(symbol.clone(), side))
+                        .is_some_and(|&last_open| last_open > ph.update_time_ms)
+                });
+            let entry_price = if has_post_anchor_open {
+                leg.avg_cost
+            } else {
+                active_partial
+                    .get(&(symbol.clone(), side))
+                    .map(|ph| ph.avg_cost)
+                    .filter(|&c| c.is_finite() && c > 0.0)
+                    .unwrap_or(leg.avg_cost)
+            };
 
-            let mark_price = mark_prices
+            let mark_price = upper_marks
                 .get(&symbol)
                 .copied()
-                .filter(|&m| m > 0.0)
+                .filter(|&m| m.is_finite() && m > 0.0)
                 .unwrap_or(entry_price);
 
             let unrealized_pnl = match side {
@@ -378,7 +494,7 @@ pub fn reconstruct_hidden_positions(
                 .map(|x| x.1)
                 .or_else(|| inferred_lev_by_sym.get(&symbol).map(|x| x.1));
 
-            let eff_lev = leverage.unwrap_or(10).max(1) as f64;
+            let eff_lev = default_roe_leverage(leverage);
             let init_margin = (leg.qty * entry_price) / eff_lev;
             let roe_pct = if init_margin > 1e-8 {
                 unrealized_pnl / init_margin * 100.0
@@ -415,9 +531,30 @@ pub fn compute_three_tier_leverage(
 ) -> ThreeTierLeverage {
     let total_notional_usdt: f64 = positions
         .iter()
-        .map(|p| (p.qty * p.mark_price).abs())
+        .filter_map(|p| {
+            if !p.qty.is_finite() || !p.mark_price.is_finite() {
+                return None;
+            }
+            let notional = (p.qty * p.mark_price).abs();
+            notional.is_finite().then_some(notional)
+        })
         .sum();
-    let total_unrealized_pnl_usdt: f64 = positions.iter().map(|p| p.unrealized_pnl).sum();
+    let total_unrealized_pnl_usdt: f64 = positions
+        .iter()
+        .map(|p| p.unrealized_pnl)
+        .filter(|v| v.is_finite())
+        .sum();
+
+    if !margin_balance_usdt.is_finite() {
+        return ThreeTierLeverage {
+            static_wallet_usdt: 0.0,
+            dynamic_equity_usdt: 0.0,
+            total_notional_usdt,
+            total_unrealized_pnl_usdt,
+            nominal_leverage: None,
+            effective_leverage: None,
+        };
+    }
 
     // Empirically verified on Binance Copy-Trading: `detail.marginBalance` ALREADY includes `unrealizedProfit`.
     let dynamic_equity_usdt = margin_balance_usdt.max(0.0);
@@ -427,12 +564,14 @@ pub fn compute_three_tier_leverage(
         (Some(0.0), Some(0.0))
     } else {
         let eff = if dynamic_equity_usdt > 1.0 {
-            Some(total_notional_usdt / dynamic_equity_usdt)
+            let v = total_notional_usdt / dynamic_equity_usdt;
+            v.is_finite().then_some(v)
         } else {
             None
         };
-        let nom = if static_wallet_raw > 1.0 {
-            Some(total_notional_usdt / static_wallet_raw)
+        let nom = if static_wallet_raw > 1.0 && static_wallet_raw.is_finite() {
+            let v = total_notional_usdt / static_wallet_raw;
+            v.is_finite().then_some(v)
         } else {
             None
         };
@@ -440,7 +579,11 @@ pub fn compute_three_tier_leverage(
     };
 
     ThreeTierLeverage {
-        static_wallet_usdt: static_wallet_raw.max(0.0),
+        static_wallet_usdt: if static_wallet_raw.is_finite() {
+            static_wallet_raw.max(0.0)
+        } else {
+            0.0
+        },
         dynamic_equity_usdt,
         total_notional_usdt,
         total_unrealized_pnl_usdt,
@@ -1107,5 +1250,103 @@ mod tests {
         let alerts = diff_positions_for_alerts("p1", "鎏渊", &house_pos, &next_pos, true, 5_000);
         assert_eq!(alerts.len(), 1);
         assert!(alerts[0].title.contains("加仓"));
+    }
+
+    #[test]
+    fn test_copy_math_non_finite_leverage_and_both_mode_aged_out_rescue_precision() {
+        // #290: Non-finite position metrics must not yield NaN/Inf leverage
+        let bad_pos = vec![TraderPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: f64::INFINITY,
+            entry_price: 90_000.0,
+            mark_price: 90_000.0,
+            unrealized_pnl: 0.0,
+            roe_pct: 0.0,
+            leverage: Some(10),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        }];
+        let tier = compute_three_tier_leverage(10_000.0, &bad_pos);
+        assert!(tier.nominal_leverage.is_none_or(|v| v.is_finite()));
+        assert!(tier.effective_leverage.is_none_or(|v| v.is_finite()));
+        assert_eq!(default_roe_leverage(None), 10.0);
+
+        // #290: BOTH aged-out Partially Closed (base_rem = 5.0) with post-anchor add +2.0 & full close -7.0 -> empty
+        let orders = vec![
+            RawOrderFill {
+                symbol: "ethusdt".into(),
+                side: "BUY".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 2.0,
+                avg_price: 3_000.0,
+                total_pnl: 0.0,
+                order_time_ms: 2_000,
+                order_update_time_ms: 2_000,
+            },
+            RawOrderFill {
+                symbol: "ethusdt".into(),
+                side: "SELL".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 7.0,
+                avg_price: 3_000.0,
+                total_pnl: 0.0,
+                order_time_ms: 3_000,
+                order_update_time_ms: 3_000,
+            },
+        ];
+        let pos_hist = vec![RawPositionHistory {
+            symbol: "ETHUSDT".into(),
+            side: "Long".into(),
+            status: "Partially Closed".into(),
+            opened_ms: 500, // older than earliest retained fill (2_000) -> aged out
+            closed_ms: None,
+            avg_cost: 2_900.0,
+            avg_close_price: 2_950.0,
+            closing_pnl: 50.0,
+            max_open_interest: 10.0,
+            closed_volume: 5.0, // base_rem = 5.0 enters rescue loop
+            leverage: Some(15),
+            update_time_ms: 1_500,
+        }];
+        let mut marks = HashMap::new();
+        marks.insert("ETHUSDT".into(), 3_100.0);
+        let open = reconstruct_hidden_positions(&orders, &pos_hist, &marks);
+        assert!(
+            open.is_empty(),
+            "Equal post-anchor add + close of aged-out base_rem must flatten BOTH position without phantom short, got: {open:?}"
+        );
+
+        // #290: BOTH aged-out Partially Closed flip (Long 5 -> SELL 8 -> Short 3) followed by BUY 2 -> Short 1
+        let flip_orders = vec![
+            RawOrderFill {
+                symbol: "ETHUSDT".into(),
+                side: "SELL".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 8.0,
+                avg_price: 3_050.0,
+                total_pnl: 0.0,
+                order_time_ms: 2_000,
+                order_update_time_ms: 2_000,
+            },
+            RawOrderFill {
+                symbol: "ETHUSDT".into(),
+                side: "BUY".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 2.0,
+                avg_price: 3_020.0,
+                total_pnl: 0.0,
+                order_time_ms: 3_000,
+                order_update_time_ms: 3_000,
+            },
+        ];
+        let flipped_after_reduce = reconstruct_hidden_positions(&flip_orders, &pos_hist, &marks);
+        assert_eq!(flipped_after_reduce.len(), 1);
+        assert_eq!(flipped_after_reduce[0].side, PositionSideLabel::Short);
+        assert!(
+            (flipped_after_reduce[0].qty - 1.0).abs() < 1e-6,
+            "Post-flip reduce fill must reduce flipped Short from 3.0 to 1.0, got: {:?}",
+            flipped_after_reduce
+        );
     }
 }

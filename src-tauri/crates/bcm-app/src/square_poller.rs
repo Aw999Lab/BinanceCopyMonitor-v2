@@ -471,7 +471,10 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             for (ev, post) in diff.new_post_alerts {
                 let _ = app.emit("square-new-post", &post);
                 present_alert_on_host(&app, &state, &ev, true);
-                let _ = state.dispatch_and_record_alert(&ev).await;
+                let state_bg = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = state_bg.dispatch_and_record_alert(&ev).await;
+                });
             }
         }
     });

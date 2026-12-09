@@ -950,7 +950,22 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     }
   }, [bridge]);
 
+  const updateUnlockTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (updateUnlockTimerRef.current !== null) {
+        window.clearTimeout(updateUnlockTimerRef.current);
+        updateUnlockTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const handleInstallUpdate = useCallback(async () => {
+    if (updateUnlockTimerRef.current !== null) {
+      window.clearTimeout(updateUnlockTimerRef.current);
+      updateUnlockTimerRef.current = null;
+    }
     setInstallingUpdate(true);
     setUpdateError(null);
     setUpdateNotice(null);
@@ -972,6 +987,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             : prev,
         );
         setUpdateNotice('当前暂无可安装的在线更新（远端版本清单未返回可用更新或已是最新版本）');
+      } else {
+        setUpdateNotice('已启动安装程序，请按系统提示完成更新；若已取消安装或被拦截，可稍后点击重试');
+        updateUnlockTimerRef.current = window.setTimeout(() => {
+          updateUnlockTimerRef.current = null;
+          setInstallingUpdate(false);
+          setUpdateProgress(null);
+        }, 3000);
       }
     } catch (err) {
       setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode }));

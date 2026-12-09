@@ -280,4 +280,23 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     const captionAfterRemount = await screen.findByText(/本次回测生效风控/);
     expect(captionAfterRemount).toHaveTextContent(/杠杆\s*12x/);
   });
+
+  it('rejects malformed backtest btSymbol before invoking compareStrategyPresets (#264)', async () => {
+    const user = userEvent.setup();
+    const compareStrategyPresets = vi.fn().mockResolvedValue([]);
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(await defaultBridge.getStrategyState()),
+      compareStrategyPresets,
+    };
+
+    render(<AutoStrategyView bridge={bridge} />);
+    const btInput = await screen.findByLabelText('回测合约标的');
+    await user.clear(btInput);
+    await user.type(btInput, 'BTCUSDT!!!');
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
+
+    expect(await screen.findByText(/合约代码格式无效/)).toBeInTheDocument();
+    expect(compareStrategyPresets).not.toHaveBeenCalled();
+  });
 });

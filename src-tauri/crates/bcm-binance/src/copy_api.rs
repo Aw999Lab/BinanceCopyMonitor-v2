@@ -1112,7 +1112,14 @@ impl CopyTradeClient {
                 if raw_amt.abs() <= 1e-8 {
                     return None;
                 }
-                let symbol = row.get("symbol")?.as_str()?.to_string();
+                let symbol = row
+                    .get("symbol")?
+                    .as_str()?
+                    .trim()
+                    .to_ascii_uppercase();
+                if symbol.is_empty() {
+                    return None;
+                }
                 let side = if raw_amt >= 0.0 {
                     PositionSideLabel::Long
                 } else {
@@ -1121,12 +1128,19 @@ impl CopyTradeClient {
                 let qty = raw_amt.abs();
                 let entry_price = num_f64(row.get("entryPrice"));
                 let api_mark = num_f64(row.get("markPrice"));
-                let mark_price = mark_prices
+                let live_mark = mark_prices
                     .get(&symbol)
                     .copied()
-                    .filter(|&m| m > 0.0)
-                    .unwrap_or(if api_mark > 0.0 { api_mark } else { entry_price });
-                let unrealized_pnl = if mark_prices.contains_key(&symbol) {
+                    .or_else(|| {
+                        mark_prices
+                            .iter()
+                            .find(|(k, _)| k.trim().eq_ignore_ascii_case(&symbol))
+                            .map(|(_, &v)| v)
+                    })
+                    .filter(|&m| m.is_finite() && m > 0.0);
+                let mark_price =
+                    live_mark.unwrap_or(if api_mark > 0.0 { api_mark } else { entry_price });
+                let unrealized_pnl = if live_mark.is_some() {
                     match side {
                         PositionSideLabel::Long => qty * (mark_price - entry_price),
                         PositionSideLabel::Short => qty * (entry_price - mark_price),
@@ -1135,7 +1149,8 @@ impl CopyTradeClient {
                     num_f64(row.get("unrealizedProfit"))
                 };
                 let lev = num_u32(row.get("leverage"));
-                let eff_lev = lev.max(1) as f64;
+                let leverage_opt = if lev > 0 { Some(lev) } else { None };
+                let eff_lev = bcm_core::default_roe_leverage(leverage_opt);
                 let init_margin = (qty * entry_price) / eff_lev;
                 let roe_pct = if init_margin > 1e-8 {
                     unrealized_pnl / init_margin * 100.0
@@ -1150,7 +1165,7 @@ impl CopyTradeClient {
                     mark_price,
                     unrealized_pnl,
                     roe_pct,
-                    leverage: if lev > 0 { Some(lev) } else { None },
+                    leverage: leverage_opt,
                     leverage_inferred: false,
                     is_hidden_penetrated: false,
                 })
@@ -2258,5 +2273,29 @@ mod tests {
                 snap.timeline.len()
             );
         }
+    }
+
+    #[test]
+    fn test_parse_public_positions_uses_uppercase_marks_and_shared_default_roe_leverage() {
+        assert_eq!(bcm_core::default_roe_leverage(None), 10.0);
+        let payload = serde_json::json!({
+            "data": [{
+                "symbol": "ethusdt",
+                "positionSide": "LONG",
+                "positionAmount": "2.0",
+                "entryPrice": "3000.0",
+                "markPrice": "0",
+                "unrealizedProfit": "200.0",
+                "leverage": null
+            }]
+        });
+        let mut marks = HashMap::new();
+        marks.insert("ETHUSDT".to_string(), 3100.0);
+        let parsed = CopyTradeClient::parse_public_positions(Some(&payload), &marks);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].symbol, "ETHUSDT");
+        assert!((parsed[0].mark_price - 3100.0).abs() < 1e-6);
+        // Initial margin at entry = (2 * 3000) / 10 = 600; PnL = 200 -> ROE = 33.3333%
+        assert!((parsed[0].roe_pct - (200.0 / 600.0 * 100.0)).abs() < 1e-3);
     }
 }

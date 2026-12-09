@@ -81,7 +81,7 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
     if (pt.value > maxVal) maxVal = pt.value;
   }
   const span = Math.max(1e-4, maxVal - minVal);
-  const x0 = 46;
+  const x0 = 58;
   const x1 = 700;
   const yTop = 24;
   const yBot = 192;
@@ -89,6 +89,7 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
   const toX = (i: number) => x0 + (i / (finitePoints.length - 1)) * (x1 - x0);
   const toY = (v: number) => yBot - ((v - minVal) / span) * (yBot - yTop);
   const zeroY = toY(0);
+  const showZeroLabel = Math.abs(zeroY - yTop) >= 14 && Math.abs(zeroY - yBot) >= 14;
 
   return (
     <svg viewBox="0 0 720 216" style={{ width: '100%', height: 216, marginTop: 10 }}>
@@ -103,13 +104,15 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
         strokeWidth="1"
       />
       <line x1={x0} y1={yBot} x2={x1} y2={yBot} stroke="var(--color-LineSubtle)" strokeWidth="1" />
-      <text x="4" y={yTop + 4} fill="#707A8A" fontSize="11">
+      <text x={x0 - 6} y={yTop + 4} textAnchor="end" fill="#707A8A" fontSize="11">
         {maxVal.toFixed(1)}%
       </text>
-      <text x="12" y={zeroY + 4} fill="#707A8A" fontSize="11">
-        0%
-      </text>
-      <text x="4" y={yBot + 4} fill="#707A8A" fontSize="11">
+      {showZeroLabel && (
+        <text x={x0 - 6} y={zeroY + 4} textAnchor="end" fill="#707A8A" fontSize="11">
+          0%
+        </text>
+      )}
+      <text x={x0 - 6} y={yBot + 4} textAnchor="end" fill="#707A8A" fontSize="11">
         {minVal.toFixed(1)}%
       </text>
       {finitePoints.slice(0, -1).map((pt, idx) => {
@@ -170,7 +173,11 @@ export function LeadTraderDetailView({
           color: 'var(--color-SecondaryText)',
           cursor: 'pointer',
           fontSize: 14,
-          marginBottom: 14,
+          minHeight: 36,
+          padding: '6px 10px 6px 0',
+          display: 'inline-flex',
+          alignItems: 'center',
+          marginBottom: 10,
         }}
       >
         ← 返回带单列表
@@ -196,7 +203,7 @@ export function LeadTraderDetailView({
           gap: 16,
         }}
       >
-        <div style={{ display: 'flex', gap: 16, alignItems: 'center', minWidth: 0, flex: 1 }}>
+        <div style={{ display: 'flex', gap: 16, alignItems: 'center', minWidth: 260, flex: '1 1 260px' }}>
           <Avatar name={snapshot.nickname} url={snapshot.avatar_url} size={64} borderWidth={2} />
           <div style={{ minWidth: 0, flex: 1 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -253,7 +260,7 @@ export function LeadTraderDetailView({
           </div>
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 210 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 210, flex: '0 1 auto' }}>
           {!watchedRecord ? (
             <div style={{ display: 'flex', gap: 8 }}>
               <button
@@ -431,21 +438,21 @@ export function LeadTraderDetailView({
         <div className="ld-card">
           <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 18 }}>带单员总览</div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 13, fontSize: 13 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
               <span className="dashed-lbl">资产管理规模</span>
-              <b>{formatUsd(snapshot.aum_usdt)} USDT</b>
+              <b style={{ marginLeft: 'auto', textAlign: 'right' }}>{formatUsd(snapshot.aum_usdt)} USDT</b>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
               <span className="dashed-lbl">跟单者总资产</span>
-              <b>{formatUsd(snapshot.copy_aum_usdt)} USDT</b>
+              <b style={{ marginLeft: 'auto', textAlign: 'right' }}>{formatUsd(snapshot.copy_aum_usdt)} USDT</b>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
               <span className="dashed-lbl">带单保证金余额 (实时净值)</span>
-              <b>{formatUsd(snapshot.margin_balance_usdt)} USDT</b>
+              <b style={{ marginLeft: 'auto', textAlign: 'right' }}>{formatUsd(snapshot.margin_balance_usdt)} USDT</b>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
               <span className="dashed-lbl">名义杠杆 (总仓位÷静态本金)</span>
-              <b style={{ color: 'var(--color-PrimaryYellow)' }}>
+              <b style={{ color: 'var(--color-PrimaryYellow)', marginLeft: 'auto', textAlign: 'right' }}>
                 {isFiniteNumber(nomLev)
                   ? `${levPrefix}${nomLev.toFixed(2)}x`
                   : snapshot.positions.length > 0
@@ -453,7 +460,7 @@ export function LeadTraderDetailView({
                     : '0.00x'}
               </b>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
               <span className="dashed-lbl">实际动态杠杆 (总仓位÷实时净值)</span>
               <b
                 style={{
@@ -462,6 +469,8 @@ export function LeadTraderDetailView({
                     (isFiniteNumber(effLev) && effLev >= 10)
                       ? 'var(--color-Sell)'
                       : 'var(--color-Buy)',
+                  marginLeft: 'auto',
+                  textAlign: 'right',
                 }}
               >
                 {isFiniteNumber(effLev)
@@ -471,13 +480,15 @@ export function LeadTraderDetailView({
                     : '0.00x'}
               </b>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
               <span className="dashed-lbl">分润比例</span>
-              <b>{formatPct(snapshot.profit_sharing_rate, 2)}</b>
+              <b style={{ marginLeft: 'auto', textAlign: 'right' }}>{formatPct(snapshot.profit_sharing_rate, 2)}</b>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
               <span className="dashed-lbl">最小跟单金额</span>
-              <b>{isFiniteNumber(snapshot.min_copy_usdt) ? `${snapshot.min_copy_usdt.toFixed(0)} USDT` : '--'}</b>
+              <b style={{ marginLeft: 'auto', textAlign: 'right' }}>
+                {isFiniteNumber(snapshot.min_copy_usdt) ? `${snapshot.min_copy_usdt.toFixed(0)} USDT` : '--'}
+              </b>
             </div>
           </div>
         </div>

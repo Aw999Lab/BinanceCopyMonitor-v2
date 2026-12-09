@@ -84,17 +84,18 @@ const ANOMALY_NUMERIC_FIELDS: ReadonlyArray<{
   key: AnomalyNumericFieldKey;
   label: string;
   min: number;
+  max: number;
   fallback: number;
   isInteger?: boolean;
 }> = [
-  { key: 'rapid_move_1m_pct', label: '1m 急涨急跌幅度 (%)', min: 0.1, fallback: 2.2 },
-  { key: 'rapid_move_5m_pct', label: '5m 急涨急跌幅度 (%)', min: 0.2, fallback: 4.0 },
-  { key: 'whale_trade_usdt', label: '主力大单成交额门槛 (USDT)', min: 1000, fallback: 500000, isInteger: true },
-  { key: 'cascade_liq_60s_usdt', label: '60s 连环爆仓门槛 (USDT)', min: 1000, fallback: 500000, isInteger: true },
-  { key: 'extreme_funding_pct', label: '极端资金费率阈值 (%)', min: 0.01, fallback: 0.1 },
-  { key: 'oi_surge_5m_pct', label: '5m OI 持仓突增阈值 (%)', min: 0.2, fallback: 3.0 },
-  { key: 'volume_surge_mult', label: '1m 放量激增倍数 (x)', min: 1.2, fallback: 3.5 },
-  { key: 'symbol_cooldown_secs', label: '同币种防骚扰冷却秒数 (s)', min: 30, fallback: 300, isInteger: true },
+  { key: 'rapid_move_1m_pct', label: '1m 急涨急跌幅度 (%)', min: 0.1, max: 100, fallback: 2.2 },
+  { key: 'rapid_move_5m_pct', label: '5m 急涨急跌幅度 (%)', min: 0.2, max: 200, fallback: 4.0 },
+  { key: 'whale_trade_usdt', label: '主力大单成交额门槛 (USDT)', min: 1000, max: 100_000_000, fallback: 500000, isInteger: true },
+  { key: 'cascade_liq_60s_usdt', label: '60s 连环爆仓门槛 (USDT)', min: 1000, max: 500_000_000, fallback: 500000, isInteger: true },
+  { key: 'extreme_funding_pct', label: '极端资金费率阈值 (%)', min: 0.01, max: 10, fallback: 0.1 },
+  { key: 'oi_surge_5m_pct', label: '5m OI 持仓突增阈值 (%)', min: 0.2, max: 500, fallback: 3.0 },
+  { key: 'volume_surge_mult', label: '1m 放量激增倍数 (x)', min: 1.2, max: 100, fallback: 3.5 },
+  { key: 'symbol_cooldown_secs', label: '同币种防骚扰冷却秒数 (s)', min: 30, max: 86400, fallback: 300, isInteger: true },
 ];
 
 function configToTextDraft(cfg: AnomalyRuleConfig): Record<AnomalyNumericFieldKey, string> {
@@ -112,14 +113,14 @@ function configToTextDraft(cfg: AnomalyRuleConfig): Record<AnomalyNumericFieldKe
 
 function parseAnomalyNumericField(
   raw: string,
-  field: { min: number; fallback: number; isInteger?: boolean },
+  field: { min: number; max: number; fallback: number; isInteger?: boolean },
 ): number {
   const num = Number(raw.replace(/,/g, '').trim());
   if (!Number.isFinite(num) || raw.trim() === '') {
     return field.fallback;
   }
   const normalized = field.isInteger ? Math.round(num) : num;
-  return Math.max(field.min, normalized);
+  return Math.min(field.max, Math.max(field.min, normalized));
 }
 
 const OI_HELP_TEXT =
@@ -982,8 +983,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
   const handleAddPriceRule = async () => {
     const target = Number(rulePrice.replace(/,/g, '').trim());
-    if (!Number.isFinite(target) || target <= 0) {
-      setRuleStatusMsg('请输入大于 0 的有效预警目标价格');
+    if (!Number.isFinite(target) || target <= 0 || target > 10_000_000) {
+      setRuleStatusMsg('请输入 0 至 10,000,000 之间的有效预警目标价格');
       return;
     }
     const cleanSym = parseFuturesSymbolInput(ruleSym.trim() || symbol);
@@ -1886,6 +1887,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   <input
                     aria-label="预警目标价格"
                     placeholder="输入预警目标价"
+                    maxLength={16}
                     value={rulePrice}
                     onChange={(e) => setRulePrice(e.target.value)}
                   />
@@ -1897,6 +1899,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   <input
                     aria-label="战术备注"
                     placeholder="如：突破周线追多"
+                    maxLength={200}
                     value={ruleNote}
                     onChange={(e) => setRuleNote(e.target.value)}
                   />
@@ -2039,6 +2042,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                         id={inputId}
                         type="text"
                         inputMode={field.isInteger ? 'numeric' : 'decimal'}
+                        maxLength={16}
                         aria-label={field.label}
                         value={cfgText[field.key]}
                         onChange={(e) =>
@@ -2053,16 +2057,16 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span>1m / 5m 急速拉升与跳水联动拨打语音电话</span>
                 <input
                   type="checkbox"
                   checked={cfgDraft.phone_on_rapid_move}
                   onChange={(e) => setCfgDraft({ ...cfgDraft, phone_on_rapid_move: e.target.checked })}
-                  style={{ accentColor: '#FCD535' }}
+                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
               </label>
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span>60s 大额连环爆仓联动拨打语音电话</span>
                 <input
                   type="checkbox"
@@ -2070,16 +2074,16 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   onChange={(e) =>
                     setCfgDraft({ ...cfgDraft, phone_on_liquidation_cascade: e.target.checked })
                   }
-                  style={{ accentColor: '#FCD535' }}
+                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
               </label>
-              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span>极端资金费率 / OI 突增联动拨打语音电话</span>
                 <input
                   type="checkbox"
                   checked={cfgDraft.phone_on_oi_funding}
                   onChange={(e) => setCfgDraft({ ...cfgDraft, phone_on_oi_funding: e.target.checked })}
-                  style={{ accentColor: '#FCD535' }}
+                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
               </label>
             </div>

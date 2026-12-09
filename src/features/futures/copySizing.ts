@@ -106,15 +106,24 @@ export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
   };
 }
 
+export const MAX_COPY_CAPITAL_USDT = 1_000_000_000;
+export const MAX_COPY_RATIO = 100;
+export const MAX_STOP_LOSS_PCT = 100;
+
 export function quantizeToStep(value: number, step: number, precision: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
   const factor = 10 ** Math.min(10, Math.max(0, precision));
   if (!Number.isFinite(step) || step <= 0) {
-    return Math.floor(value * factor) / factor;
+    const scaled = value * factor;
+    return Number.isFinite(scaled) ? Math.floor(scaled) / factor : Math.floor(value);
   }
-  const steps = Math.floor(value / step + 1e-12);
+  const ratio = value / step;
+  if (!Number.isFinite(ratio)) return 0;
+  const steps = Math.floor(ratio + 1e-12);
   const quantized = steps * step;
-  return Math.round(quantized * factor) / factor;
+  if (!Number.isFinite(quantized)) return 0;
+  const scaled = quantized * factor;
+  return Number.isFinite(scaled) ? Math.round(scaled) / factor : quantized;
 }
 
 /**
@@ -142,6 +151,16 @@ export function calculateCopySizing(
   input: CopySizingInput,
   spec: SymbolTradeSpec,
 ): CopySizingResult {
+  const invalidResult = (warning: string): CopySizingResult => ({
+    suggested_qty: 0,
+    suggested_notional_usdt: 0,
+    stop_loss_risk_usdt: 0,
+    stop_loss_capital_pct: 0,
+    effective_ratio_leverage: 0,
+    below_min_notional: false,
+    warning,
+  });
+
   if (
     !Number.isFinite(input.user_capital_usdt) ||
     input.user_capital_usdt <= 0 ||
@@ -160,7 +179,12 @@ export function calculateCopySizing(
       warning: '请输入大于 0 的参考本金与有效行情价格',
     };
   }
+  if (input.user_capital_usdt > MAX_COPY_CAPITAL_USDT || input.copy_ratio > MAX_COPY_RATIO) {
+    return invalidResult('参考本金或跟单比例超出合理上限，请调小后再试');
+  }
 
+  const hasValidTraderMargin =
+    Number.isFinite(input.trader_margin_balance_usdt) && input.trader_margin_balance_usdt > 0;
   const symbolEffLev = computeSymbolEffectiveLeverage(
     input.trader_position_notional_usdt,
     input.trader_margin_balance_usdt,
@@ -169,24 +193,55 @@ export function calculateCopySizing(
   if (symbolEffLev !== null) {
     targetLeverage = symbolEffLev;
   } else if (
-    Number.isFinite(input.trader_effective_leverage) &&
-    input.trader_effective_leverage > 0
+    input.trader_position_notional_usdt !== null &&
+    Number.isFinite(input.trader_position_notional_usdt) &&
+    input.trader_position_notional_usdt > 0 &&
+    !hasValidTraderMargin
   ) {
+    return invalidResult('对标带单员保证金余额无效，无法计算本币等效杠杆');
+  } else if (
+    !Number.isFinite(input.trader_effective_leverage) ||
+    input.trader_effective_leverage < 0
+  ) {
+    return invalidResult('对标带单员有效杠杆无效，请刷新带单员快照后重试');
+  } else if (input.trader_effective_leverage > 0) {
     targetLeverage = input.trader_effective_leverage;
+  } else if (hasValidTraderMargin) {
+    return invalidResult('对标带单员当前空仓（有效杠杆 0.00x），暂不建议跟随开仓');
   } else {
     targetLeverage = 1;
   }
 
+  if (!Number.isFinite(targetLeverage) || targetLeverage <= 0) {
+    return invalidResult('有效杠杆超出计算上限，请检查对标带单员净值或输入参数');
+  }
+
   const rawNotional = input.user_capital_usdt * input.copy_ratio * targetLeverage;
   const rawQty = rawNotional / input.ref_price;
+  if (!Number.isFinite(rawNotional) || !Number.isFinite(rawQty)) {
+    return invalidResult('有效杠杆或建议开仓数量超出计算上限，请检查对标带单员净值或输入参数');
+  }
+
   const suggestedQty = quantizeToStep(rawQty, spec.step_size, spec.quantity_precision);
   const suggestedNotional = suggestedQty * input.ref_price;
 
   const slPct =
-    Number.isFinite(input.stop_loss_pct) && input.stop_loss_pct > 0 ? input.stop_loss_pct : 0;
+    Number.isFinite(input.stop_loss_pct) && input.stop_loss_pct > 0
+      ? Math.min(MAX_STOP_LOSS_PCT, input.stop_loss_pct)
+      : 0;
   const stopLossRisk = suggestedNotional * (slPct / 100);
   const stopLossCapPct = (stopLossRisk / input.user_capital_usdt) * 100;
   const effectiveRatioLev = suggestedNotional / input.user_capital_usdt;
+
+  if (
+    !Number.isFinite(suggestedQty) ||
+    !Number.isFinite(suggestedNotional) ||
+    !Number.isFinite(stopLossRisk) ||
+    !Number.isFinite(stopLossCapPct) ||
+    !Number.isFinite(effectiveRatioLev)
+  ) {
+    return invalidResult('算仓结果超出有限数值范围，请调小本金或止损假设');
+  }
 
   const belowMinNotional =
     suggestedQty < spec.min_qty || suggestedNotional < spec.min_notional;
@@ -246,7 +301,7 @@ function isValidCapitalInput(raw: unknown): raw is string {
   const trimmed = raw.trim();
   if (!trimmed) return false;
   const parsed = Number(trimmed.replace(/,/g, ''));
-  return Number.isFinite(parsed) && parsed > 0;
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_COPY_CAPITAL_USDT;
 }
 
 function isValidCopyRatio(raw: unknown): raw is number {

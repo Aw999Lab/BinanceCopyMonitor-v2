@@ -55,14 +55,18 @@ export function deoverlapAxisTagsFromLivePrice(
     const clampY = (y: number) => Math.min(maxY, Math.max(minY, Math.round(y)));
 
     const step = tag.h + 2;
+    const maxSteps = Math.max(8, Math.ceil((maxY - minY) / Math.max(1, step)) + 2);
     const candidates = [
       clampY(tag.y),
       clampY(liveTop - tag.h - 1),
       clampY(liveBot + 1),
     ];
-    for (let k = 1; k <= 6; k += 1) {
+    for (let k = 1; k <= maxSteps; k += 1) {
       candidates.push(clampY(liveTop - tag.h - 1 - step * k));
       candidates.push(clampY(liveBot + 1 + step * k));
+    }
+    for (let y = minY; y <= maxY; y += Math.max(1, Math.floor(step / 2))) {
+      candidates.push(clampY(y));
     }
 
     const uniqueCandidates = Array.from(new Set(candidates)).sort(
@@ -75,7 +79,11 @@ export function deoverlapAxisTagsFromLivePrice(
       return !placed.some((p) => cy < p.y + p.h + 1 && cy + tag.h + 1 > p.y);
     });
 
-    const finalY = chosenY ?? clampY(tag.y);
+    if (chosenY === undefined) {
+      // No non-overlapping slot remains on a very short axis; omit overflowing tag instead of colliding with live price.
+      continue;
+    }
+    const finalY = chosenY;
     const dy = finalY - tag.y;
     placed.push({
       ...tag,

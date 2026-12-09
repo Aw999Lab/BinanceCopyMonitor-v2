@@ -77,6 +77,10 @@ pub enum BinanceNetError {
     Transport(String),
     #[error("接口返回数据异常：{0}")]
     InvalidPayload(String),
+    #[error("本机系统时间与币安服务器偏差过大（{0}），请在系统设置中同步网络时间后重试")]
+    TimestampSkew(String),
+    #[error("{0}")]
+    MissingCredentials(String),
     #[error("币安 API 鉴权或权限失败（{0}），请核对只读 API Key/Secret 及合约读取权限或 IP 白名单")]
     AuthOrPermission(String),
 }
@@ -1517,5 +1521,39 @@ mod tests {
             "proxy fallback must not be stalled by direct 25s gate (elapsed={:?})",
             started_split.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn test_timestamp_skew_1021_returns_timestamp_skew_without_poisoning_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"code":-1021,"msg":"Timestamp for this request was 1000ms ahead of the server's time."}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = EndpointPool::new(
+            vec![format!("http://{addr}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+        let err = pool
+            .get_json_with_headers("/fapi/v2/account", &[("X-MBX-APIKEY", "k")])
+            .await
+            .expect_err("-1021 must return TimestampSkew error");
+        assert!(matches!(err, BinanceNetError::TimestampSkew(_)), "got {err:?}");
+        assert!(err.to_string().contains("-1021"));
+        assert!(pool.snapshot_health().await[0].healthy);
     }
 }

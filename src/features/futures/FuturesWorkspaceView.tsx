@@ -29,6 +29,8 @@ import {
 } from '../../design-system/icons';
 import {
   type CopySizerPrefs,
+  MAX_COPY_CAPITAL_USDT,
+  MAX_STOP_LOSS_PCT,
   calculateCopySizing,
   computeSymbolEffectiveLeverage,
   defaultSymbolTradeSpec,
@@ -316,21 +318,66 @@ function drawRoundedPillFrame(
   }
 }
 
-function computeChartFrame(width: number, height: number) {
+function getDefaultChartHeight(): number {
+  if (typeof window === 'undefined') return 400;
+  if (window.innerWidth <= 767) return 300;
+  if (window.innerHeight <= 760) return 320;
+  return 400;
+}
+
+function drawFittedAxisText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  maxWidth: number,
+  baseFont: string,
+  compactFont = '9px Arial',
+) {
+  ctx.font = baseFont;
+  if (ctx.measureText(text).width > maxWidth) {
+    ctx.font = compactFont;
+  }
+  ctx.fillText(text, x, y, maxWidth);
+}
+
+function formatAxisTimestamp(ms: number, interval: string): string {
+  const d = new Date(ms);
+  if (interval === '1d') {
+    return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
+  }
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (interval === '1h' || interval === '4h') {
+    return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')} ${hh}:${mm}`;
+  }
+  return `${hh}:${mm}`;
+}
+
+export function computeChartFrame(width: number, height: number, ohlcHudHeight = 0) {
   const axisW = 72;
   const plotW = Math.max(120, width - axisW);
-  const { candlePlotW } = computeChartPlotGeometry(plotW);
-  // Reserve extra top clearance on narrow mobile viewports where OHLC+MA HUD wraps to 3 rows
-  const topPad = width < 460 ? 66 : 42;
-  const volH = 68;
-  const plotH = Math.max(140, height - topPad - volH - 18);
+  const { candlePlotW, rightGutterW } = computeChartPlotGeometry(plotW);
+  // Reserve dynamic top clearance while ensuring topPad + plotH + volH + bottomPad never overflows height
+  const baseTopPad = width < 460 ? 66 : 42;
+  const bottomPad = 18;
+  const desiredTopPad = Math.max(
+    baseTopPad,
+    ohlcHudHeight > 0 ? Math.ceil(ohlcHudHeight) + 12 : baseTopPad,
+  );
+  const maxTopPad = Math.max(24, height - bottomPad - 130);
+  const topPad = Math.min(desiredTopPad, maxTopPad);
+  const remainingH = Math.max(120, height - topPad - bottomPad);
+  const volH = remainingH < 210 ? Math.max(36, Math.round(remainingH * 0.22)) : 68;
+  const plotH = Math.max(84, remainingH - volH);
   const plotBot = topPad + plotH;
-  return { axisW, plotW, candlePlotW, topPad, volH, plotH, plotBot };
+  return { axisW, plotW, candlePlotW, rightGutterW, topPad, volH, plotH, plotBot };
 }
 
 function computeChartScale({
   width,
   height,
+  ohlcHudHeight = 0,
   visibleBars,
   showTraderOverlay,
   fitTraderOverlay,
@@ -342,6 +389,7 @@ function computeChartScale({
 }: {
   width: number;
   height: number;
+  ohlcHudHeight?: number;
   visibleBars: KlineBar[];
   showTraderOverlay: boolean;
   fitTraderOverlay: boolean;
@@ -351,7 +399,8 @@ function computeChartScale({
   fitAllLiqBands: boolean;
   liquidationBands: DerivativesOverview['liquidation_bands'];
 }) {
-  const { axisW, plotW, candlePlotW, topPad, volH, plotH, plotBot } = computeChartFrame(width, height);
+  const { axisW, plotW, candlePlotW, rightGutterW, topPad, volH, plotH, plotBot } =
+    computeChartFrame(width, height, ohlcHudHeight);
 
   let minP = Number.POSITIVE_INFINITY;
   let maxP = Number.NEGATIVE_INFINITY;
@@ -411,6 +460,7 @@ function computeChartScale({
     axisW,
     plotW,
     candlePlotW,
+    rightGutterW,
     topPad,
     volH,
     plotH,
@@ -608,8 +658,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const ohlcOverlayRef = useRef<HTMLDivElement | null>(null);
   const symSearchInputRef = useRef<HTMLInputElement | null>(null);
   const traderAxisTagsRef = useRef<TraderAxisTagLayout[]>([]);
+  const [ohlcHudHeight, setOhlcHudHeight] = useState<number>(0);
   const [devicePixelRatio, setDevicePixelRatio] = useState<number>(() =>
     getClampedDevicePixelRatio(),
   );
@@ -1253,12 +1305,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   const scaleAnchorPrice = latestBar?.close ?? activeMarkPrice ?? 0;
   const showEmptyChartLoading = visibleBars.length === 0 && loadingChart;
-  const effectiveChartHeight = chartViewportSize?.height || 430;
+  const effectiveChartHeight =
+    chartViewportSize?.height || canvasRef.current?.clientHeight || getDefaultChartHeight();
   const chartScale = useMemo(() => {
     if (visibleBars.length === 0) return null;
     return computeChartScale({
       width: chartViewportSize?.width || 760,
       height: effectiveChartHeight,
+      ohlcHudHeight,
       visibleBars,
       showTraderOverlay,
       fitTraderOverlay,
@@ -1271,6 +1325,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   }, [
     chartViewportSize,
     effectiveChartHeight,
+    ohlcHudHeight,
     visibleBars,
     showTraderOverlay,
     fitTraderOverlay,
@@ -1317,21 +1372,45 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         prev && prev.width === w && prev.height === h ? prev : { width: w, height: h },
       );
     };
-    if (typeof ResizeObserver !== 'undefined') {
-      const observer = new ResizeObserver((entries) => {
-        const entry = entries[0];
-        if (!entry) return;
-        updateSize(entry.contentRect.width, entry.contentRect.height);
-      });
-      observer.observe(cvs);
-      updateSize(cvs.clientWidth, cvs.clientHeight);
-      return () => observer.disconnect();
-    }
-    const onResize = () => updateSize(cvs.clientWidth, cvs.clientHeight);
-    onResize();
+      if (typeof ResizeObserver !== 'undefined') {
+        const observer = new ResizeObserver((entries) => {
+          const entry = entries[0];
+          if (!entry) return;
+          updateSize(entry.contentRect.width, entry.contentRect.height);
+        });
+        observer.observe(cvs);
+        const rect = cvs.getBoundingClientRect?.();
+        updateSize(cvs.clientWidth || rect?.width || 0, cvs.clientHeight || rect?.height || 0);
+        return () => observer.disconnect();
+      }
+      const onResize = () => {
+        const rect = cvs.getBoundingClientRect?.();
+        updateSize(cvs.clientWidth || rect?.width || 0, cvs.clientHeight || rect?.height || 0);
+      };
+      onResize();
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  useEffect(() => {
+    const hud = ohlcOverlayRef.current;
+    if (!hud) {
+      setOhlcHudHeight(0);
+      return;
+    }
+    const measure = () => {
+      const h = Math.round(hud.getBoundingClientRect().height || hud.clientHeight || 0);
+      setOhlcHudHeight((prev) => (prev === h ? prev : h));
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(measure);
+      observer.observe(hud);
+      return () => observer.disconnect();
+    }
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [Boolean(inspectedBar), chartViewportSize?.width]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -1462,7 +1541,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       if (!ctx) return;
 
       const width = chartViewportSize?.width || cvs.clientWidth || 760;
-      const height = chartViewportSize?.height || cvs.clientHeight || 430;
+      const height = chartViewportSize?.height || cvs.clientHeight || getDefaultChartHeight();
       prepareHiDpiCanvas(cvs, ctx, width, height, devicePixelRatio);
 
       const isLight = settings.theme === 'Light';
@@ -1472,6 +1551,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const { axisW, plotW, candlePlotW, topPad, volH, plotH, plotBot } = computeChartFrame(
         width,
         height,
+        ohlcHudHeight,
       );
 
       // Grid lines
@@ -1504,6 +1584,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const { priceToY } = computeChartScale({
         width,
         height,
+        ohlcHudHeight,
         visibleBars,
         showTraderOverlay,
         fitTraderOverlay,
@@ -1554,14 +1635,38 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       }
       const slotW = candlePlotW / visibleBars.length;
       const bodyW = Math.max(2, Math.min(14, slotW * 0.68));
+      const volBaseY = plotBot + volH - 4;
       for (let i = 0; i < visibleBars.length; i += 1) {
         const b = visibleBars[i];
         const bull = b.close >= b.open;
         const cx = i * slotW + slotW * 0.5;
         const vh = (b.volume / maxVol) * (volH - 8);
         ctx.fillStyle = bull ? 'rgba(46,189,133,0.38)' : 'rgba(246,70,93,0.38)';
-        ctx.fillRect(cx - bodyW / 2, height - 6 - vh, bodyW, vh);
+        ctx.fillRect(cx - bodyW / 2, volBaseY - vh, bodyW, vh);
       }
+
+      // Bottom time axis ticks
+      const timeTickCount = Math.min(5, Math.max(2, Math.floor(candlePlotW / 110)));
+      const timeAxisY = plotBot + volH + 12;
+      ctx.save();
+      ctx.fillStyle = isLight ? '#707A8A' : '#848E9C';
+      ctx.font = '10px Arial';
+      for (let t = 0; t < timeTickCount; t += 1) {
+        const idx =
+          timeTickCount === 1
+            ? 0
+            : Math.min(
+                visibleBars.length - 1,
+                Math.round((t / (timeTickCount - 1)) * (visibleBars.length - 1)),
+              );
+        const bar = visibleBars[idx];
+        const cx = idx * slotW + slotW * 0.5;
+        const label = formatAxisTimestamp(bar.open_time_ms, interval);
+        const w = ctx.measureText(label).width;
+        const tx = Math.min(Math.max(4, cx - w / 2), Math.max(4, candlePlotW - w - 4));
+        ctx.fillText(label, tx, timeAxisY);
+      }
+      ctx.restore();
 
       // Candlesticks & obstacle bounding boxes for overlay label avoidance
       const obstacles: ChartObstacleBox[] = [];
@@ -1589,6 +1694,33 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           y1: Math.min(yHigh, yLow) - 2,
           y2: Math.max(yHigh, yLow) + 2,
         });
+      }
+
+      // Visible High / Low extreme markers inside candlePlotW
+      if (visibleBars.length > 0) {
+        let hiIdx = 0;
+        let loIdx = 0;
+        for (let i = 1; i < visibleBars.length; i += 1) {
+          if (visibleBars[i].high > visibleBars[hiIdx].high) hiIdx = i;
+          if (visibleBars[i].low < visibleBars[loIdx].low) loIdx = i;
+        }
+        const drawExtreme = (idx: number, price: number, isHigh: boolean) => {
+          const cx = idx * slotW + slotW * 0.5;
+          const py = Math.min(plotBot - 6, Math.max(topPad + 6, priceToY(price)));
+          const priceStr = formatByPrecision(price, symbolSpec.price_precision);
+          const placeLeft = cx > candlePlotW * 0.65;
+          const label = placeLeft ? `${priceStr} →` : `← ${priceStr}`;
+          ctx.save();
+          ctx.font = '10px Arial';
+          ctx.fillStyle = isLight ? '#474D57' : '#B7BDC6';
+          const tw = ctx.measureText(label).width;
+          const lx = placeLeft ? Math.max(4, cx - tw - 4) : Math.min(candlePlotW - tw - 4, cx + 4);
+          const ly = isHigh ? Math.max(topPad + 10, py - 2) : Math.min(plotBot - 3, py + 9);
+          ctx.fillText(label, lx, ly);
+          ctx.restore();
+        };
+        drawExtreme(hiIdx, visibleBars[hiIdx].high, true);
+        drawExtreme(loIdx, visibleBars[loIdx].low, false);
       }
 
       // MA(7 / 25 / 99) curves
@@ -1782,6 +1914,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     activeSymbolNorm,
     interval,
     chartViewportSize,
+    ohlcHudHeight,
     devicePixelRatio,
   ]);
 
@@ -1800,15 +1933,20 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       const baseCvs = canvasRef.current;
       const width = chartViewportSize?.width || baseCvs?.clientWidth || cvs.clientWidth || 760;
-      const height = chartViewportSize?.height || baseCvs?.clientHeight || cvs.clientHeight || 430;
+      const height =
+        chartViewportSize?.height ||
+        baseCvs?.clientHeight ||
+        cvs.clientHeight ||
+        getDefaultChartHeight();
       prepareHiDpiCanvas(cvs, ctx, width, height, devicePixelRatio);
       if (visibleBars.length === 0) return;
 
       const isLight = settings.theme === 'Light';
-      const { axisW, plotW, candlePlotW, topPad, plotH, plotBot, minP, maxP, priceToY } =
+      const { axisW, plotW, candlePlotW, topPad, volH, plotH, plotBot, minP, maxP, priceToY } =
         computeChartScale({
           width,
           height,
+          ohlcHudHeight,
           visibleBars,
           showTraderOverlay,
           fitTraderOverlay,
@@ -1908,12 +2046,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         avoidRanges: axisAvoidRanges,
       });
       ctx.fillStyle = '#707A8A';
-      ctx.font = '11px Arial';
       for (const tick of visibleAxisTicks) {
-        ctx.fillText(
+        drawFittedAxisText(
+          ctx,
           formatByPrecision(tick.price, symbolSpec.price_precision),
           plotW + 6,
           tick.textY,
+          axisW - 9,
+          '11px Arial',
         );
       }
 
@@ -1922,7 +2062,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         drawRoundedPillFrame(ctx, tag.x, tag.y, tag.w, tag.h, 3, tag.bgColor, tag.borderColor);
         ctx.font = '10px Arial';
         ctx.fillStyle = tag.textColor;
-        ctx.fillText(tag.text, tag.textX, tag.textY);
+        ctx.fillText(tag.text, tag.textX, tag.textY, Math.max(20, tag.w - 4));
         ctx.restore();
       }
 
@@ -1931,11 +2071,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         ctx.fillStyle = livePriceColor;
         ctx.fillRect(plotW + 2, livePriceY - 9, axisW - 4, 18);
         ctx.fillStyle = '#FFFFFF';
-        ctx.font = 'bold 10px Arial';
-        ctx.fillText(formatByPrecision(refPrice, symbolSpec.price_precision), plotW + 6, livePriceY + 4);
+        drawFittedAxisText(
+          ctx,
+          formatByPrecision(refPrice, symbolSpec.price_precision),
+          plotW + 6,
+          livePriceY + 4,
+          axisW - 9,
+          'bold 10px Arial',
+          'bold 9px Arial',
+        );
       }
 
-      // Crosshair
+      // Crosshair + hovered price/time axis pills
       if (hoverIdx !== null && hoverIdx >= 0 && hoverIdx < visibleBars.length && hoverY !== null) {
         const slotW = candlePlotW / visibleBars.length;
         const cx = hoverIdx * slotW + slotW * 0.5;
@@ -1949,6 +2096,37 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         ctx.moveTo(0, cy);
         ctx.lineTo(plotW, cy);
         ctx.stroke();
+        ctx.setLineDash([]);
+
+        const hoverPrice = maxP - ((cy - topPad) / Math.max(1, plotH)) * (maxP - minP);
+        if (Number.isFinite(hoverPrice) && hoverPrice > 0) {
+          const pillY = Math.min(plotBot - 9, Math.max(topPad + 9, cy));
+          ctx.fillStyle = isLight ? '#474D57' : '#363C47';
+          ctx.fillRect(plotW + 2, pillY - 9, axisW - 4, 18);
+          ctx.fillStyle = '#FFFFFF';
+          drawFittedAxisText(
+            ctx,
+            formatByPrecision(hoverPrice, symbolSpec.price_precision),
+            plotW + 6,
+            pillY + 4,
+            axisW - 9,
+            '10px Arial',
+            '9px Arial',
+          );
+        }
+
+        const hoveredBar = visibleBars[hoverIdx];
+        if (hoveredBar) {
+          const timeText = formatAxisTimestamp(hoveredBar.open_time_ms, interval);
+          ctx.font = '10px Arial';
+          const tw = Math.ceil(ctx.measureText(timeText).width) + 10;
+          const tx = Math.min(Math.max(2, cx - tw / 2), Math.max(2, candlePlotW - tw - 2));
+          const ty = plotBot + volH + 1;
+          ctx.fillStyle = isLight ? '#474D57' : '#363C47';
+          ctx.fillRect(tx, ty, tw, 15);
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillText(timeText, tx + 5, ty + 11);
+        }
         ctx.restore();
       }
     });
@@ -1965,10 +2143,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     scaleAnchorPrice,
     refPrice,
     latestBar,
+    interval,
     symbolSpec.price_precision,
     hoverIdx,
     hoverY,
     chartViewportSize,
+    ohlcHudHeight,
     devicePixelRatio,
   ]);
 
@@ -1977,8 +2157,29 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     (p) => p.symbol.toUpperCase() === activeSymbolNorm,
   );
   const benchmarkEffLev = activeBenchSnap?.leverage_summary.effective_leverage ?? 0;
-  const capitalNum = Math.max(0, Number(capitalInput.replace(/,/g, '')) || 0);
-  const stopLossPctNum = Math.max(0, Number(stopLossPctInput) || 0);
+  const trimmedCapitalInput = capitalInput.replace(/,/g, '').trim();
+  const rawCapitalParsed = Number(trimmedCapitalInput);
+  const capitalValidationError =
+    trimmedCapitalInput !== '' &&
+    (!Number.isFinite(rawCapitalParsed) ||
+      rawCapitalParsed <= 0 ||
+      rawCapitalParsed > MAX_COPY_CAPITAL_USDT)
+      ? `参考本金需在 0 至 ${MAX_COPY_CAPITAL_USDT.toLocaleString('en-US')} USDT 之间`
+      : null;
+  const capitalNum = capitalValidationError ? 0 : Math.max(0, rawCapitalParsed || 0);
+
+  const trimmedStopLossInput = stopLossPctInput.trim();
+  const rawStopLossParsed = Number(trimmedStopLossInput);
+  const stopLossValidationError =
+    trimmedStopLossInput !== '' &&
+    (!Number.isFinite(rawStopLossParsed) ||
+      rawStopLossParsed < 0 ||
+      rawStopLossParsed > MAX_STOP_LOSS_PCT)
+      ? `止损幅度假设需在 0% 至 ${MAX_STOP_LOSS_PCT}% 之间`
+      : null;
+  const stopLossPctNum = stopLossValidationError
+    ? 0
+    : Math.min(MAX_STOP_LOSS_PCT, Math.max(0, rawStopLossParsed || 0));
   const traderPosNotional =
     activeBenchSymPos && refPrice > 0 ? activeBenchSymPos.qty * refPrice : null;
   const symbolEffLev = computeSymbolEffectiveLeverage(
@@ -2459,7 +2660,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     Math.min(maxOff, Math.max(0, dragRef.current.startOffset + barShift)),
                   );
                 }
-                if (relX >= 0 && relX <= plotW && visibleBars.length > 0) {
+                if (relX >= 0 && relX <= candlePlotW && visibleBars.length > 0) {
                   const idx = Math.min(
                     visibleBars.length - 1,
                     Math.max(0, Math.floor((relX / candlePlotW) * visibleBars.length)),
@@ -2498,7 +2699,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
               {/* OHLCV + MA HUD */}
               {inspectedBar && (
-                <div className="ohlc-overlay num">
+                <div
+                  ref={ohlcOverlayRef}
+                  className="ohlc-overlay num"
+                  style={{
+                    maxWidth: chartScale
+                      ? Math.max(120, chartScale.candlePlotW - 14)
+                      : 'calc(100% - 88px)',
+                  }}
+                >
                   <div style={{ color: 'var(--color-TertiaryText)', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <span>
                       {formatDateTimeZh(inspectedBar.open_time_ms, {
@@ -2563,13 +2772,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   88,
                   effectiveChartHeight - (chartScale?.plotBot ?? effectiveChartHeight - 86) + 4,
                 );
+                const chartWidthPx = chartViewportSize?.width || canvasRef.current?.clientWidth || 760;
+                const badgeRightPx = chartScale
+                  ? Math.max(78, chartWidthPx - chartScale.candlePlotW + 6)
+                  : 78;
                 return (
                   <div
                     key={badge.direction}
                     style={{
                       position: 'absolute',
                       left: 10,
-                      right: 78,
+                      right: badgeRightPx,
                       ...(isAbove ? { top: topOffset } : { bottom: bottomOffset }),
                       display: 'flex',
                       alignItems: 'center',
@@ -3552,14 +3765,20 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         <div>
           <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>我的参考本金</div>
           <div className="bn-field num">
-            <input
-              aria-label="我的参考本金"
-              value={capitalInput}
-              onChange={(e) => setCapitalInput(e.target.value)}
-            />
-            <span>USDT</span>
+              <input
+                aria-label="我的参考本金"
+                maxLength={16}
+                value={capitalInput}
+                onChange={(e) => setCapitalInput(e.target.value)}
+              />
+              <span>USDT</span>
+            </div>
+            {capitalValidationError && (
+              <div style={{ color: 'var(--color-Sell)', fontSize: 11, marginTop: 4 }}>
+                {capitalValidationError}
+              </div>
+            )}
           </div>
-        </div>
 
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--color-TertiaryText)' }}>
@@ -3589,11 +3808,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           <div className="bn-field num" style={{ height: 34 }}>
             <input
               aria-label="止损幅度假设"
+              maxLength={8}
               value={stopLossPctInput}
               onChange={(e) => setStopLossPctInput(e.target.value)}
             />
             <span>%</span>
           </div>
+          {stopLossValidationError && (
+            <div style={{ color: 'var(--color-Sell)', fontSize: 11, marginTop: 4 }}>
+              {stopLossValidationError}
+            </div>
+          )}
         </div>
 
         <div
@@ -3627,7 +3852,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               isFiniteNumber(benchmarkEffLev) && benchmarkEffLev > 0 ? (
                 <b style={{ color: 'var(--color-Buy)', flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto' }}>~{benchmarkEffLev.toFixed(2)}x</b>
               ) : (
-                <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>0.00x (按 1.00x 估算)</span>
+                <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>0.00x (当前空仓，暂不开仓)</span>
               )
             ) : (
               <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>未选带单员 (按 1.00x 估算)</span>
@@ -3667,7 +3892,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               该带单员当前无 {activeSymbolNorm} 持仓；
               {benchmarkEffLev > 0
                 ? `以下按其全账户总有效杠杆 (~${benchmarkEffLev.toFixed(2)}x) 推算，非 ${activeSymbolNorm} 实盘仓位`
-                : '当前账户总有效杠杆为 0.00x，按 1.00x 本金比例估算'}
+                : '当前账户总有效杠杆为 0.00x（空仓），暂不建议跟随开仓'}
             </div>
           )}
           {!activeBenchSnap && (
@@ -3700,7 +3925,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           <div className="f-sizer-row">
             <span className="f-sizer-label">建议开仓数量</span>
             <b style={{ color: 'var(--color-PrimaryYellow)', fontSize: 13, marginLeft: 'auto', textAlign: 'right' }}>
-              {refPrice > 0
+              {refPrice > 0 && isFiniteNumber(sizingResult.suggested_qty)
                 ? `${formatFixed(sizingResult.suggested_qty, clampPrecision(symbolSpec.quantity_precision, 3, 20))} ${symbolSpec.base_asset}`
                 : '--'}
             </b>
@@ -3708,17 +3933,20 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           <div className="f-sizer-row">
             <span className="f-sizer-label">折合名义价值</span>
             <span style={{ marginLeft: 'auto', textAlign: 'right' }}>
-              {formatLocaleNumber(sizingResult.suggested_notional_usdt, {
-                maximumFractionDigits: 2,
-              })}{' '}
-              USDT
+              {isFiniteNumber(sizingResult.suggested_notional_usdt)
+                ? `${formatLocaleNumber(sizingResult.suggested_notional_usdt, {
+                    maximumFractionDigits: 2,
+                  })} USDT`
+                : '--'}
             </span>
           </div>
           <div className="f-sizer-row">
             <span className="f-sizer-label">止损风险额</span>
             <b style={{ color: 'var(--color-Sell)', marginLeft: 'auto', textAlign: 'right' }}>
-              -{formatLocaleNumber(sizingResult.stop_loss_risk_usdt, { maximumFractionDigits: 2 })} USDT (占本金{' '}
-              {formatFixed(sizingResult.stop_loss_capital_pct, 2)}%)
+              {isFiniteNumber(sizingResult.stop_loss_risk_usdt) &&
+              isFiniteNumber(sizingResult.stop_loss_capital_pct)
+                ? `-${formatLocaleNumber(sizingResult.stop_loss_risk_usdt, { maximumFractionDigits: 2 })} USDT (占本金 ${formatFixed(sizingResult.stop_loss_capital_pct, 2)}%)`
+                : '--'}
             </b>
           </div>
           {isFiniteNumber(entryDiffPct) && activeBenchSymPos && (

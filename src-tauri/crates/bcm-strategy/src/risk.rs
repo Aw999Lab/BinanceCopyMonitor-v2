@@ -47,6 +47,15 @@ pub enum ExecutionMode {
     BinanceTestnet,
 }
 
+impl ExecutionMode {
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::Paper => "本地模拟盘 (Paper)",
+            Self::BinanceTestnet => "币安测试网 (Testnet)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(default)]
 #[ts(export)]

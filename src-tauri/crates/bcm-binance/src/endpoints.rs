@@ -629,7 +629,15 @@ impl EndpointPool {
                         .get("msg")
                         .and_then(|v| v.as_str())
                         .unwrap_or("接口返回异常");
-                    if matches!(api_code, -2014 | -2015 | -1022 | -1021 | -1002)
+                    if api_code == -1021 {
+                        return Err((
+                            BinanceNetError::TimestampSkew(format!(
+                                "错误码 {api_code}: {msg}"
+                            )),
+                            None,
+                        ));
+                    }
+                    if matches!(api_code, -2014 | -2015 | -1022 | -1002)
                         || code_u16 == 401
                     {
                         return Err((
@@ -984,7 +992,12 @@ impl EndpointPool {
                         .await;
                     return Ok(json);
                 }
-                Err((e @ BinanceNetError::AuthOrPermission(_), _)) => {
+                Err((
+                    e @ (BinanceNetError::AuthOrPermission(_)
+                    | BinanceNetError::TimestampSkew(_)
+                    | BinanceNetError::MissingCredentials(_)),
+                    _,
+                )) => {
                     return Err(ClientPassFailure::Auth(e));
                 }
                 Err((err, retry_after)) => {

@@ -188,4 +188,20 @@ describe('deoverlapAxisTagsFromLivePrice', () => {
     // Non-colliding tag stays in place
     expect(adjusted[1].y).toBe(100);
   });
+
+  it('omits overflowing tags on ultra-short axes instead of colliding with livePriceY (#296)', () => {
+    const tags = Array.from({ length: 8 }, (_, idx) => makeTag(`t-${idx}`, 50));
+    const adjusted = deoverlapAxisTagsFromLivePrice(tags, 55, 42, 76);
+
+    // Every placed tag must clear livePriceY [46, 64] and every previously placed tag
+    for (let i = 0; i < adjusted.length; i += 1) {
+      const a = adjusted[i];
+      expect(a.y + a.h + 1 <= 46 || a.y - 1 >= 64).toBe(true);
+      for (let j = i + 1; j < adjusted.length; j += 1) {
+        const b = adjusted[j];
+        expect(a.y >= b.y + b.h + 1 || a.y + a.h + 1 <= b.y).toBe(true);
+      }
+    }
+    expect(adjusted.length).toBeLessThan(tags.length);
+  });
 });

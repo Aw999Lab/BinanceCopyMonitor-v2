@@ -29,6 +29,8 @@ function createFakeCopyTradingPage({
     backClicks: 0,
     screenshotCount: 0,
     mounted: !delayedMount,
+    hangNavigationWithoutNoWaitAfter: false,
+    clickHistory: [],
   };
 
   if (delayedMount) {
@@ -280,11 +282,21 @@ function createFakeCopyTradingPage({
           await waitForVisible(resolver, desc, timeout);
         }
       },
-      click: async () => {
+      click: async (opts) => {
         const items = resolver();
         assertStrict(items, desc);
         if (items.length === 0) {
           throw new Error(`locator.click: Timeout 30000ms exceeded.\nCall log:\n  - waiting for ${desc}`);
+        }
+        state.clickHistory.push({ id: items[0].id, opts: opts ?? null });
+        if (
+          items[0].id === 'back-btn' &&
+          opts?.noWaitAfter !== true &&
+          state.hangNavigationWithoutNoWaitAfter
+        ) {
+          throw new Error(
+            'locator.click: Timeout 30000ms exceeded.\n  - waiting for scheduled navigations to finish',
+          );
         }
         items[0].onClick();
       },
@@ -460,5 +472,20 @@ describe('dogfood 02-copy-trading scenario', () => {
 
     const result = await runCopyTrading(page, ctx);
     expect(result).toEqual({ testedTrader: '鎏渊', cleanedUp: true });
+  });
+
+  it('passes noWaitAfter: true on back-to-lobby click and cleans up watched trader even when back in lobby (#305)', async () => {
+    const { page, ctx, state } = createFakeCopyTradingPage({
+      backButtonText: '← 返回带单列表',
+      backButtonTestId: 'ct-back-to-list',
+    });
+    state.hangNavigationWithoutNoWaitAfter = true;
+
+    const result = await runCopyTrading(page, ctx);
+    expect(result).toEqual({ testedTrader: '鎏渊', cleanedUp: true });
+    expect(state.watched).toBe(false);
+    expect(
+      state.clickHistory.some((c) => c.id === 'back-btn' && c.opts?.noWaitAfter === true),
+    ).toBe(true);
   });
 });
