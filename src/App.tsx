@@ -339,7 +339,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const [anomalyConfig, setAnomalyConfig] = useState<AnomalyRuleConfig>(DEFAULT_ANOMALY_CONFIG);
   const [btcDerivatives, setBtcDerivatives] = useState<DerivativesOverview | null>(null);
   const [bottomTab, setBottomTab] = useState<'alerts' | 'watched_positions' | 'personal_compare'>(
-    'alerts',
+    'watched_positions',
   );
   const [futuresBottomJumpSeq, setFuturesBottomJumpSeq] = useState(0);
   const skipNextSectionScrollResetRef = useRef(false);
@@ -959,9 +959,12 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   );
   const handleRefreshWatched = useCallback((next: WatchedTraderRecord[]) => {
     setWatchedTraders(next);
-    if (next.length > 0) {
-      setBenchmarkTraderId((prev) => prev ?? next[0].portfolio_id);
-    }
+    setBenchmarkTraderId((prev) => {
+      if (prev && next.some((w) => w.portfolio_id === prev)) {
+        return prev;
+      }
+      return next[0]?.portfolio_id ?? null;
+    });
   }, []);
   const handleCacheSnapshot = useCallback((snap: TraderFullSnapshot) => {
     setTraderSnapshots((prev) => mergeIncomingTraderSnapshot(prev, snap, false));

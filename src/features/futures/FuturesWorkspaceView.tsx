@@ -970,8 +970,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       ? ((klines[klines.length - 1].close - klines[0].open) / klines[0].open) * 100
       : 0;
 
+  const watchedIdSet = useMemo(
+    () => new Set(watchedTraders.map((w) => w.portfolio_id)),
+    [watchedTraders],
+  );
+
   const benchTraderCandidates = useMemo(() => {
-    const out: { id: string; nickname: string; snap: TraderFullSnapshot }[] = [];
+    const out: { id: string; nickname: string; snap: TraderFullSnapshot; isWatched: boolean }[] = [];
     for (const w of watchedTraders) {
       const snap = traderSnapshots[w.portfolio_id];
       if (snap) {
@@ -979,20 +984,28 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           id: w.portfolio_id,
           nickname: snap.nickname || w.nickname,
           snap,
+          isWatched: true,
         });
       }
     }
-    for (const [pid, snap] of Object.entries(traderSnapshots)) {
-      if (!out.some((item) => item.id === pid)) {
-        out.push({ id: pid, nickname: snap.nickname, snap });
+    if (benchmarkTraderId && !out.some((item) => item.id === benchmarkTraderId)) {
+      const benchSnap = traderSnapshots[benchmarkTraderId];
+      if (benchSnap) {
+        out.push({
+          id: benchmarkTraderId,
+          nickname: benchSnap.nickname,
+          snap: benchSnap,
+          isWatched: watchedIdSet.has(benchmarkTraderId),
+        });
       }
     }
     return out;
-  }, [watchedTraders, traderSnapshots]);
+  }, [watchedTraders, traderSnapshots, benchmarkTraderId, watchedIdSet]);
 
   const activeBenchSnap =
     (benchmarkTraderId ? traderSnapshots[benchmarkTraderId] : undefined) ??
-    benchTraderCandidates[0]?.snap;
+    benchTraderCandidates.find((item) => item.isWatched)?.snap;
+  const isBenchWatched = activeBenchSnap ? watchedIdSet.has(activeBenchSnap.portfolio_id) : false;
 
   const traderOverlayLines = useMemo<TraderOverlayLine[]>(() => {
     const out: TraderOverlayLine[] = [];
@@ -2343,7 +2356,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             <div
               className="num"
               style={{
-                padding: '6px 12px',
+                padding: '4px 12px',
                 borderTop: '1px solid var(--color-LineSubtle)',
                 display: 'flex',
                 flexDirection: 'column',
@@ -2393,8 +2406,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               )}
 
               {showLiqOverlay && liquidationBands.length > 0 && (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                  <span style={{ color: 'var(--color-TertiaryText)' }}>
+                <div className="liq-strip-row">
+                  <span style={{ color: 'var(--color-TertiaryText)', flexShrink: 0 }}>
                     CoinGlass 8档清算带:
                   </span>
                   {liquidationBands.map((band) => (
@@ -2402,6 +2415,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                       key={`${band.leverage_tier}-${band.is_short_liquidation ? 's' : 'l'}`}
                       className="micro-badge"
                       style={{
+                        flexShrink: 0,
                         color: band.is_short_liquidation ? 'var(--color-Buy)' : 'var(--color-Sell)',
                       }}
                     >
@@ -2431,17 +2445,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           >
             <button
               type="button"
-              className={`bn-pill-tab ${bottomTab === 'alerts' ? 'active' : ''}`}
-              onClick={() => onChangeBottomTab('alerts')}
-            >
-              最近信号与电话触发日志 ({alertHistory.length})
-            </button>
-            <button
-              type="button"
               className={`bn-pill-tab ${bottomTab === 'watched_positions' ? 'active' : ''}`}
               onClick={() => onChangeBottomTab('watched_positions')}
             >
               监控带单持仓 ({allWatchedPositions.length})
+            </button>
+            <button
+              type="button"
+              className={`bn-pill-tab ${bottomTab === 'alerts' ? 'active' : ''}`}
+              onClick={() => onChangeBottomTab('alerts')}
+            >
+              最近信号与电话触发日志 ({alertHistory.length})
             </button>
             <button
               type="button"
@@ -3216,7 +3230,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
         {benchTraderCandidates.length > 0 && (
           <div>
-            <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>对标带单员</div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+              <span style={{ color: 'var(--color-TertiaryText)' }}>对标带单员</span>
+              {activeBenchSnap && !isBenchWatched && (
+                <span
+                  className="micro-badge"
+                  style={{ color: 'var(--color-PrimaryYellow)', border: '1px solid var(--color-PrimaryYellow)' }}
+                >
+                  示例对标（未监控）
+                </span>
+              )}
+            </div>
             <select
               aria-label="对标带单员"
               className="ct-select"
@@ -3226,7 +3250,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             >
               {benchTraderCandidates.map((item) => (
                 <option key={item.id} value={item.id}>
-                  {item.nickname} (保证金 ${formatCompactUsd(item.snap.margin_balance_usdt)})
+                  {item.nickname}
+                  {!item.isWatched ? ' [示例/未监控]' : ''} (保证金 ${formatCompactUsd(item.snap.margin_balance_usdt)})
                 </option>
               ))}
             </select>
@@ -3336,6 +3361,24 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               </span>
             </div>
           )}
+          {activeBenchSnap && !activeBenchSymPos && (
+            <div
+              style={{
+                fontSize: 11,
+                lineHeight: '16px',
+                color: 'var(--color-PrimaryYellow)',
+                background: 'var(--color-BasicBg)',
+                border: '1px solid var(--color-Line)',
+                borderRadius: 6,
+                padding: '6px 8px',
+              }}
+            >
+              该带单员当前无 {activeSymbolNorm} 持仓；
+              {benchmarkEffLev > 0
+                ? `以下按其全账户总有效杠杆 (~${benchmarkEffLev.toFixed(2)}x) 推算，非 ${activeSymbolNorm} 实盘仓位`
+                : '当前账户总有效杠杆为 0.00x，按 1.00x 本金比例估算'}
+            </div>
+          )}
           {!activeBenchSnap && (
             <div
               style={{
@@ -3383,7 +3426,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
             <span style={{ color: 'var(--color-TertiaryText)' }}>止损风险额</span>
             <b style={{ color: 'var(--color-Sell)' }}>
-              -{sizingResult.stop_loss_risk_usdt.toLocaleString('en-US', { maximumFractionDigits: 2 })} USDT (
+              -{sizingResult.stop_loss_risk_usdt.toLocaleString('en-US', { maximumFractionDigits: 2 })} USDT (占本金{' '}
               {sizingResult.stop_loss_capital_pct.toFixed(2)}%)
             </b>
           </div>
@@ -3419,14 +3462,35 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           </div>
         )}
 
-        <button
-          type="button"
-          className="bn-btn-yellow"
-          style={{ width: '100%', height: 36 }}
-          onClick={() => onOpenDrawer('notify')}
-        >
-          配置飞书 / 微信 / 语音电话直呼
-        </button>
+        {watchedTraders.length === 0 ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <button
+              type="button"
+              className="bn-btn-yellow"
+              style={{ width: '100%', height: 36 }}
+              onClick={onNavigateCopy}
+            >
+              第一步：前往跟单交易添加监控
+            </button>
+            <button
+              type="button"
+              className="bn-btn-gray"
+              style={{ width: '100%', height: 34 }}
+              onClick={() => onOpenDrawer('notify')}
+            >
+              配置飞书 / 微信 / 语音电话直呼
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="bn-btn-yellow"
+            style={{ width: '100%', height: 36 }}
+            onClick={() => onOpenDrawer('notify')}
+          >
+            配置飞书 / 微信 / 语音电话直呼
+          </button>
+        )}
       </div>
     </main>
   );
