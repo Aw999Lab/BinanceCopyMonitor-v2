@@ -143,6 +143,11 @@ describe('CI & Release workflow security hardening (Issue #270)', () => {
           /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+@[0-9a-f]{40}$/,
         );
       }
+      const toolchainBlocks = yml.match(/uses:\s*dtolnay\/rust-toolchain@[0-9a-f]{40}[\s\S]{0,120}/g) || [];
+      expect(toolchainBlocks.length).toBeGreaterThan(0);
+      for (const blk of toolchainBlocks) {
+        expect(blk, `${file} dtolnay/rust-toolchain step must set toolchain: stable`).toMatch(/toolchain:\s*stable\b/);
+      }
     }
   });
 

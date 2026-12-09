@@ -134,8 +134,9 @@ jobs:
           cache: "npm"
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349a9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
+          toolchain: stable
           components: clippy
           targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
 
@@ -184,8 +185,9 @@ jobs:
           cache: "npm"
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349a9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
+          toolchain: stable
           components: clippy
 
       - name: Cache Cargo registry and target
@@ -220,8 +222,9 @@ jobs:
           cache: "npm"
 
       - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349a9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
+          toolchain: stable
           components: clippy
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
@@ -292,8 +295,9 @@ jobs:
           cache: "npm"
 
       - name: Install Rust stable toolchain (aarch64-linux-android)
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349a9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
+          toolchain: stable
           components: clippy
           targets: aarch64-linux-android
 
