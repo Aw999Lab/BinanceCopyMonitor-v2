@@ -1,9 +1,90 @@
+param(
+    [switch]$Fast,
+    [switch]$SkipRust,
+    [switch]$Full
+)
+
 $ErrorActionPreference = "Stop"
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
 try {
+    # Auto-reuse parent repo's src-tauri\target when running inside a git worktree
+    if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        $commonDirRaw = (& git rev-parse --git-common-dir 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $commonDirRaw) {
+            $commonDirPath = (Resolve-Path -LiteralPath $commonDirRaw.Trim()).Path
+            $expectedMainGit = (Resolve-Path -LiteralPath (Join-Path $RepoRoot ".git") -ErrorAction SilentlyContinue).Path
+            $commonParent = Split-Path -Parent $commonDirPath
+            if ($commonParent -and ($commonParent -ne $RepoRoot) -and (-not $expectedMainGit -or ($commonDirPath -ne $expectedMainGit))) {
+                $sharedTarget = Join-Path $commonParent "src-tauri\target"
+                $env:CARGO_TARGET_DIR = $sharedTarget
+                Write-Host ("==> [cache] Auto-reusing shared CARGO_TARGET_DIR: {0}" -f $sharedTarget) -ForegroundColor Cyan
+            }
+        }
+        $global:LASTEXITCODE = 0
+    }
+
+    $rustScopeArgs = @("--workspace")
+    if ($Fast -and -not $Full) {
+        $changedFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $diffRaw = @(& git diff --name-only origin/main...HEAD 2>$null)
+        if ($LASTEXITCODE -eq 0) {
+            foreach ($f in $diffRaw) {
+                if (-not [string]::IsNullOrWhiteSpace($f)) { [void]$changedFiles.Add($f.Trim()) }
+            }
+        }
+        $porcelainRaw = @(& git status --porcelain 2>$null)
+        if ($LASTEXITCODE -eq 0) {
+            foreach ($line in $porcelainRaw) {
+                if ($line.Length -ge 4) {
+                    $p = $line.Substring(3).Trim()
+                    if ($p -match ' -> (.+)$') { $p = $matches[1].Trim() }
+                    if ($p) { [void]$changedFiles.Add($p.Replace('\', '/')) }
+                }
+            }
+        }
+        $global:LASTEXITCODE = 0
+
+        if ($changedFiles.Count -gt 0) {
+            $touchesRust = $false
+            foreach ($cf in $changedFiles) {
+                if ($cf -match '^src-tauri/|^Cargo\.toml$|^Cargo\.lock$') {
+                    $touchesRust = $true
+                    break
+                }
+            }
+            if (-not $touchesRust) {
+                $SkipRust = $true
+                Write-Host "==> [-Fast] No src-tauri/ changes detected; skipping redundant Rust test/clippy." -ForegroundColor Yellow
+            } else {
+                $crateSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                $onlyLeafCrates = $true
+                foreach ($cf in $changedFiles) {
+                    if ($cf -match '^src-tauri/crates/([^/]+)/') {
+                        $cr = $matches[1]
+                        if ($cr -in @('bcm-core', 'bcm-binance')) {
+                            $onlyLeafCrates = $false
+                            break
+                        }
+                        [void]$crateSet.Add($cr)
+                    } elseif ($cf -match '^src-tauri/|^Cargo\.toml$|^Cargo\.lock$') {
+                        $onlyLeafCrates = $false
+                        break
+                    }
+                }
+                if ($onlyLeafCrates -and $crateSet.Count -gt 0) {
+                    $rustScopeArgs = @()
+                    foreach ($cr in ($crateSet | Sort-Object)) {
+                        $rustScopeArgs += @("-p", $cr)
+                    }
+                    Write-Host ("==> [-Fast] Crate-scoped Rust checks: {0}" -f (($crateSet | Sort-Object) -join ', ')) -ForegroundColor Cyan
+                }
+            }
+        }
+    }
+
     Write-Host "==> [1/6] npm run typecheck" -ForegroundColor Cyan
     npm run typecheck
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -16,13 +97,18 @@ try {
     npm run build
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [4/6] cargo test --workspace" -ForegroundColor Cyan
-    cargo test --manifest-path src-tauri/Cargo.toml --workspace
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    if ($SkipRust) {
+        Write-Host "==> [4/6] SKIP cargo test (-SkipRust / -Fast)" -ForegroundColor Yellow
+        Write-Host "==> [5/6] SKIP cargo clippy (-SkipRust / -Fast)" -ForegroundColor Yellow
+    } else {
+        Write-Host ("==> [4/6] cargo test ({0})" -f ($rustScopeArgs -join ' ')) -ForegroundColor Cyan
+        cargo test --manifest-path src-tauri/Cargo.toml @rustScopeArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "==> [5/6] cargo clippy --workspace -- -D warnings" -ForegroundColor Cyan
-    cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Write-Host ("==> [5/6] cargo clippy ({0}) -- -D warnings" -f ($rustScopeArgs -join ' ')) -ForegroundColor Cyan
+        cargo clippy --manifest-path src-tauri/Cargo.toml @rustScopeArgs --all-targets -- -D warnings
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
 
     Write-Host "==> [6/6] privacy & redaction gate" -ForegroundColor Cyan
     node scripts/dogfood/lib/redact.test.mjs
