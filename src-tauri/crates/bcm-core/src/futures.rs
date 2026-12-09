@@ -193,6 +193,78 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
     }
 }
 
+/// Format a numeric price to an exact fixed decimal precision with thousands separators.
+pub fn format_by_precision(val: f64, precision: u32) -> String {
+    if !val.is_finite() {
+        return "--".to_string();
+    }
+    let digits = precision.min(10) as usize;
+    let abs = val.abs();
+    let raw = format!("{abs:.digits$}");
+    let is_neg = val.is_sign_negative() && raw.bytes().any(|b| matches!(b, b'1'..=b'9'));
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (raw.as_str(), None),
+    };
+    let mut rev_grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    for (idx, ch) in int_part.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            rev_grouped.push(',');
+        }
+        rev_grouped.push(ch);
+    }
+    let int_grouped: String = rev_grouped.chars().rev().collect();
+    let mut out = String::with_capacity(
+        usize::from(is_neg) + int_grouped.len() + frac_part.map_or(0, |f| 1 + f.len()),
+    );
+    if is_neg {
+        out.push('-');
+    }
+    out.push_str(&int_grouped);
+    if let Some(frac) = frac_part {
+        out.push('.');
+        out.push_str(frac);
+    }
+    out
+}
+
+/// Derive consistent fixed decimal digits by price magnitude (and optional symbol spec floor)
+/// so trailing zeros are preserved and low-price coins (e.g. KATUSDT, CKBUSDT) keep full precision.
+pub fn smart_price_decimals(val: f64, symbol: Option<&str>) -> u32 {
+    let abs = if val.is_finite() { val.abs() } else { 1000.0 };
+    let mag_decimals = if abs >= 100.0 {
+        2
+    } else if abs >= 1.0 {
+        4
+    } else if abs >= 0.01 {
+        5
+    } else if abs >= 0.001 {
+        6
+    } else if abs >= 0.0001 {
+        7
+    } else {
+        8
+    };
+    if let Some(clean_sym) = symbol.map(str::trim).filter(|s| !s.is_empty()) {
+        mag_decimals.max(default_symbol_trade_spec(clean_sym).price_precision)
+    } else {
+        mag_decimals
+    }
+}
+
+/// Format a price with fixed magnitude-based (or explicitly shared) decimal precision.
+pub fn format_smart_price(
+    val: f64,
+    decimals_override: Option<u32>,
+    symbol: Option<&str>,
+) -> String {
+    if !val.is_finite() {
+        return "--".to_string();
+    }
+    let digits = decimals_override.unwrap_or_else(|| smart_price_decimals(val, symbol));
+    format_by_precision(val, digits)
+}
+
 pub fn quantize_to_step(value: f64, step: f64, precision: u32) -> f64 {
     if !value.is_finite() || value <= 0.0 {
         return 0.0;
@@ -424,5 +496,31 @@ mod tests {
         let liq_short =
             estimate_position_liquidation_price(&short_pos, Some(10.0)).expect("short liq");
         assert!((liq_short - 3_836.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_format_smart_price_matches_magnitude_and_symbol_spec() {
+        assert_eq!(format_smart_price(89123.3, None, Some("BTCUSDT")), "89,123.30");
+        assert_eq!(format_smart_price(51398.34, None, None), "51,398.34");
+        assert_eq!(format_smart_price(1425.3, None, Some("ETHUSDT")), "1,425.30");
+        assert_eq!(format_smart_price(2.35, None, Some("XRPUSDT")), "2.3500");
+        assert_eq!(format_smart_price(0.152, None, Some("DOGEUSDT")), "0.15200");
+        assert_eq!(format_smart_price(0.01124, None, Some("CKBUSDT")), "0.01124");
+        assert_eq!(format_smart_price(0.00825, None, Some("KATUSDT")), "0.008250");
+        assert_eq!(
+            format_smart_price(0.0085123, None, Some("1000PEPEUSDT")),
+            "0.0085123"
+        );
+        assert_eq!(format_smart_price(0.0000123, None, None), "0.00001230");
+        assert_eq!(format_smart_price(f64::INFINITY, None, None), "--");
+        assert_eq!(format_smart_price(-0.0001, Some(2), None), "0.00");
+
+        // Shared decimals for paired endpoints (e.g. StageExtreme 99.98 -> 100.05)
+        let shared = smart_price_decimals(99.98, Some("LTCUSDT"));
+        assert_eq!(format_smart_price(99.98, Some(shared), Some("LTCUSDT")), "99.9800");
+        assert_eq!(
+            format_smart_price(100.05, Some(shared), Some("LTCUSDT")),
+            "100.0500"
+        );
     }
 }
