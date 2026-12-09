@@ -159,6 +159,19 @@ select {
   font-family: inherit;
 }
 
+:where(
+  button,
+  a[href],
+  input,
+  select,
+  textarea,
+  [role='button'],
+  [tabindex]:not([tabindex='-1'])
+):focus-visible {
+  outline: 2px solid var(--color-PrimaryYellow);
+  outline-offset: 2px;
+}
+
 .bn-header {
   height: 64px;
   background: var(--color-BasicBg);
@@ -234,6 +247,13 @@ select {
 .bn-nav-item:hover,
 .bn-nav-item.active {
   color: var(--color-PrimaryYellow);
+}
+
+.bn-nav-item:focus-visible,
+.bn-line-tab:focus-visible {
+  outline: 2px solid var(--color-PrimaryYellow);
+  outline-offset: -2px;
+  border-radius: 4px;
 }
 
 .bn-h-right {
@@ -344,6 +364,15 @@ select {
   opacity: 0.92;
 }
 
+.bn-btn-yellow:focus-visible,
+.bn-btn-gray:focus-visible,
+.bn-tiny-btn:focus-visible,
+.bn-pill-tab:focus-visible,
+.util-icon:focus-visible {
+  outline: 2px solid var(--color-PrimaryYellow);
+  outline-offset: 2px;
+}
+
 .bn-btn-yellow:disabled,
 .bn-btn-gray:disabled,
 .bn-tiny-btn:disabled {
@@ -420,6 +449,7 @@ select {
 
 .bn-field:focus-within {
   border-color: var(--color-PrimaryYellow);
+  box-shadow: 0 0 0 1px var(--color-PrimaryYellow);
 }
 
 .bn-field input {
@@ -431,6 +461,10 @@ select {
   font-weight: 500;
   width: 100%;
   min-width: 0;
+}
+
+.bn-field input:focus-visible {
+  outline: none;
 }
 
 .ticker-tape {
@@ -1339,6 +1373,12 @@ html.bn-drawer-open body {
   border-color: var(--color-PrimaryYellow);
 }
 
+.ct-card:focus-visible {
+  border-color: var(--color-PrimaryYellow);
+  outline: 2px solid var(--color-PrimaryYellow);
+  outline-offset: 2px;
+}
+
 .ct-card-tags {
   display: flex;
   gap: 4px;
@@ -1610,6 +1650,12 @@ html.bn-drawer-open body {
   border-color: var(--color-PrimaryYellow);
 }
 
+.ar-elf-card-clickable:focus-visible {
+  border-color: var(--color-PrimaryYellow);
+  outline: 2px solid var(--color-PrimaryYellow);
+  outline-offset: 2px;
+}
+
 .ar-elf-card-active {
   border-color: var(--color-PrimaryYellow);
 }
@@ -1868,6 +1914,14 @@ table.bn-tbl.ar-compact-tbl td {
   align-items: center;
   justify-content: center;
   padding: 20px;
+}
+
+.sq-lightbox-backdrop:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.sq-lightbox-backdrop button:focus-visible {
+  outline-color: var(--color-BtnBg);
 }
 
 .sq-mobile-tabs,
@@ -2242,7 +2296,11 @@ table.bn-tbl.ar-compact-tbl td {
 .bn-help-tip-btn:focus-visible {
   color: var(--color-PrimaryYellow);
   border-color: var(--color-PrimaryYellow);
-  outline: none;
+}
+
+.bn-help-tip-btn:focus-visible {
+  outline: 2px solid var(--color-PrimaryYellow);
+  outline-offset: 2px;
 }
 
 .bn-help-tip-pop {

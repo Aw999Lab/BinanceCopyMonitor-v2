@@ -196,9 +196,44 @@ function aggregateOrderBookLevels(
   return result;
 }
 
-function syncCanvasSize(cvs: HTMLCanvasElement, width: number, height: number) {
-  if (cvs.width !== width) cvs.width = width;
-  if (cvs.height !== height) cvs.height = height;
+function getClampedDevicePixelRatio(): number {
+  if (typeof window === 'undefined') return 1;
+  const raw = window.devicePixelRatio;
+  if (!Number.isFinite(raw) || raw <= 0) return 1;
+  return Math.min(3, Math.max(1, raw));
+}
+
+function syncCanvasSize(
+  cvs: HTMLCanvasElement,
+  width: number,
+  height: number,
+  dpr: number,
+): number {
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? Math.min(3, Math.max(1, dpr)) : 1;
+  const targetW = Math.max(1, Math.round(width * safeDpr));
+  const targetH = Math.max(1, Math.round(height * safeDpr));
+  if (cvs.width !== targetW) cvs.width = targetW;
+  if (cvs.height !== targetH) cvs.height = targetH;
+  return safeDpr;
+}
+
+function prepareHiDpiCanvas(
+  cvs: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  dpr: number,
+) {
+  const safeDpr = syncCanvasSize(cvs, width, height, dpr);
+  if (typeof ctx.setTransform === 'function') {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (typeof ctx.clearRect === 'function') {
+      ctx.clearRect(0, 0, cvs.width, cvs.height);
+    }
+    ctx.setTransform(safeDpr, 0, 0, safeDpr, 0, 0);
+  } else if (typeof ctx.clearRect === 'function') {
+    ctx.clearRect(0, 0, width, height);
+  }
 }
 
 function drawRoundedPillFrame(
@@ -506,11 +541,19 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const symSearchInputRef = useRef<HTMLInputElement | null>(null);
   const traderAxisTagsRef = useRef<TraderAxisTagLayout[]>([]);
+  const [devicePixelRatio, setDevicePixelRatio] = useState<number>(() =>
+    getClampedDevicePixelRatio(),
+  );
   const [chartViewportSize, setChartViewportSize] = useState<{
     width: number;
     height: number;
   } | null>(null);
+  const visibleCountRef = useRef<number>(visibleCount);
+  visibleCountRef.current = visibleCount;
+  const klinesLengthRef = useRef<number>(klines.length);
+  klinesLengthRef.current = klines.length;
   const dragRef = useRef<{ dragging: boolean; startX: number; startOffset: number }>({
     dragging: false,
     startX: 0,
@@ -1192,6 +1235,121 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let removeMediaListener: (() => void) | undefined;
+
+    const subscribeCurrentDpr = () => {
+      removeMediaListener?.();
+      removeMediaListener = undefined;
+      if (typeof window.matchMedia !== 'function') return;
+      const rawDpr =
+        Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+          ? window.devicePixelRatio
+          : 1;
+      const mql = window.matchMedia(`(resolution: ${rawDpr}dppx)`);
+      if (!mql) return;
+      const handleDprChange = () => {
+        const next = getClampedDevicePixelRatio();
+        setDevicePixelRatio((prev) => (prev === next ? prev : next));
+        subscribeCurrentDpr();
+      };
+      if (typeof mql.addEventListener === 'function') {
+        mql.addEventListener('change', handleDprChange);
+        removeMediaListener = () => mql.removeEventListener('change', handleDprChange);
+      } else if (typeof mql.addListener === 'function') {
+        mql.addListener(handleDprChange);
+        removeMediaListener = () => mql.removeListener(handleDprChange);
+      }
+    };
+
+    subscribeCurrentDpr();
+    const onResize = () => {
+      const next = getClampedDevicePixelRatio();
+      setDevicePixelRatio((prev) => (prev === next ? prev : next));
+    };
+    window.addEventListener('resize', onResize);
+    return () => {
+      removeMediaListener?.();
+      window.removeEventListener('resize', onResize);
+    };
+  }, []);
+
+  useEffect(() => {
+    const count = Math.min(klines.length, Math.max(12, visibleCount));
+    const maxOffset = Math.max(0, klines.length - count);
+    setPanOffset((prev) => (prev > maxOffset ? maxOffset : prev));
+  }, [klines.length, visibleCount]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const isEditableElement = (el: Element | null): boolean => {
+      if (!el) return false;
+      const tagName = el.tagName?.toUpperCase();
+      return (
+        tagName === 'INPUT' ||
+        tagName === 'TEXTAREA' ||
+        tagName === 'SELECT' ||
+        (el as HTMLElement).isContentEditable === true
+      );
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      if (document.documentElement.classList.contains('bn-drawer-open')) return;
+      if (document.querySelector('[role="dialog"]')) return;
+
+      if (isEditableElement(ev.target as Element | null) || isEditableElement(document.activeElement)) {
+        return;
+      }
+
+      if (ev.key === '/') {
+        ev.preventDefault();
+        symSearchInputRef.current?.focus();
+        symSearchInputRef.current?.select();
+        return;
+      }
+
+      if (ev.key === 'ArrowLeft') {
+        ev.preventDefault();
+        setPanOffset((prev) => {
+          const len = klinesLengthRef.current;
+          const count = Math.min(len, Math.max(12, visibleCountRef.current));
+          const maxOff = Math.max(0, len - count);
+          const step = Math.max(2, Math.round(count / 10));
+          return Math.min(maxOff, prev + step);
+        });
+        return;
+      }
+
+      if (ev.key === 'ArrowRight') {
+        ev.preventDefault();
+        setPanOffset((prev) => {
+          const len = klinesLengthRef.current;
+          const count = Math.min(len, Math.max(12, visibleCountRef.current));
+          const maxOff = Math.max(0, len - count);
+          const step = Math.max(2, Math.round(count / 10));
+          return Math.max(0, Math.min(maxOff, prev) - step);
+        });
+        return;
+      }
+
+      if (ev.key === '+' || ev.key === '=') {
+        ev.preventDefault();
+        setVisibleCount((prev) => Math.max(20, prev - 10));
+        return;
+      }
+
+      if (ev.key === '-' || ev.key === '_') {
+        ev.preventDefault();
+        setVisibleCount((prev) => Math.min(200, prev + 10));
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   // Base K-line canvas: redraws only on bar/overlay/theme/size changes, never on crosshair or tick-only updates
   useEffect(() => {
     const cvs = canvasRef.current;
@@ -1207,10 +1365,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       const width = chartViewportSize?.width || cvs.clientWidth || 760;
       const height = chartViewportSize?.height || cvs.clientHeight || 430;
-      syncCanvasSize(cvs, width, height);
-      if (typeof ctx.clearRect === 'function') {
-        ctx.clearRect(0, 0, width, height);
-      }
+      prepareHiDpiCanvas(cvs, ctx, width, height, devicePixelRatio);
 
       const isLight = settings.theme === 'Light';
       ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
@@ -1522,6 +1677,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     activeSymbolNorm,
     interval,
     chartViewportSize,
+    devicePixelRatio,
   ]);
 
   // Lightweight overlay canvas: redraws only hovered band highlight, live price reference line, and crosshair
@@ -1540,10 +1696,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const baseCvs = canvasRef.current;
       const width = chartViewportSize?.width || baseCvs?.clientWidth || cvs.clientWidth || 760;
       const height = chartViewportSize?.height || baseCvs?.clientHeight || cvs.clientHeight || 430;
-      syncCanvasSize(cvs, width, height);
-      if (typeof ctx.clearRect === 'function') {
-        ctx.clearRect(0, 0, width, height);
-      }
+      prepareHiDpiCanvas(cvs, ctx, width, height, devicePixelRatio);
       if (visibleBars.length === 0) return;
 
       const isLight = settings.theme === 'Light';
@@ -1711,6 +1864,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     hoverIdx,
     hoverY,
     chartViewportSize,
+    devicePixelRatio,
   ]);
 
   // Benchmark trader & symbol-aware proportional copy sizing
@@ -1886,13 +2040,22 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               <span className="micro-badge">永续</span>
               <form onSubmit={handleSymbolSubmit} className="sym-header-search-form">
                 <input
+                  ref={symSearchInputRef}
                   aria-label="输入合约代码"
+                  aria-keyshortcuts="/"
+                  title="快捷键：/ 聚焦搜索，Esc 失焦；←/→ 平移 K 线，+/- 缩放"
                   placeholder="搜合约 SUIUSDT"
                   className="sym-header-search-input"
                   value={customSymInput}
                   onChange={(e) => {
                     setCustomSymInput(e.target.value);
                     if (symbolInputError) setSymbolInputError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.currentTarget.blur();
+                    }
                   }}
                 />
               </form>

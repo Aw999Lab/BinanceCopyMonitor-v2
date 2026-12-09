@@ -182,6 +182,11 @@ export const SquareView = memo(function SquareView({
 
   const [lightboxImages, setLightboxImages] = useState<string[] | null>(null);
   const [lightboxIdx, setLightboxIdx] = useState<number>(0);
+  const lightboxDialogRef = useRef<HTMLDivElement | null>(null);
+  const lightboxTriggerRef = useRef<HTMLElement | null>(null);
+  const wasLightboxOpenRef = useRef<boolean>(false);
+  const lightboxOpen = Boolean(lightboxImages && lightboxImages.length > 0);
+  const lightboxCount = lightboxImages?.length ?? 0;
 
   const [manualAuthorInput, setManualAuthorInput] = useState<string>('');
   const [manualNameInput, setManualNameInput] = useState<string>('');
@@ -282,6 +287,44 @@ export const SquareView = memo(function SquareView({
       onContextChangeRef.current?.(contextSnapshotRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!lightboxOpen) {
+      if (wasLightboxOpenRef.current) {
+        wasLightboxOpenRef.current = false;
+        const trigger = lightboxTriggerRef.current;
+        lightboxTriggerRef.current = null;
+        if (trigger?.isConnected) {
+          trigger.focus();
+        }
+      }
+      return;
+    }
+
+    wasLightboxOpenRef.current = true;
+    if (!lightboxTriggerRef.current && document.activeElement instanceof HTMLElement) {
+      lightboxTriggerRef.current = document.activeElement;
+    }
+    lightboxDialogRef.current?.focus();
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation?.();
+        setLightboxImages(null);
+      } else if (ev.key === 'ArrowLeft' && lightboxCount > 1) {
+        ev.preventDefault();
+        setLightboxIdx((i) => (i - 1 + lightboxCount) % lightboxCount);
+      } else if (ev.key === 'ArrowRight' && lightboxCount > 1) {
+        ev.preventDefault();
+        setLightboxIdx((i) => (i + 1) % lightboxCount);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [lightboxOpen, lightboxCount]);
 
   const loadFeed = useCallback(
     async (
@@ -731,6 +774,7 @@ export const SquareView = memo(function SquareView({
             aria-label={`查看大图 ${idx + 1}`}
             onClick={(ev) => {
               ev.stopPropagation();
+              lightboxTriggerRef.current = ev.currentTarget;
               setLightboxImages(images);
               setLightboxIdx(idx);
             }}
@@ -1572,9 +1616,12 @@ export const SquareView = memo(function SquareView({
       {/* In-App Multi-Image Lightbox */}
       {lightboxImages && lightboxImages.length > 0 && (
         <div
+          ref={lightboxDialogRef}
           className="sq-lightbox-backdrop"
           role="dialog"
+          aria-modal="true"
           aria-label="广场图片预览"
+          tabIndex={-1}
           onClick={() => setLightboxImages(null)}
         >
           <div

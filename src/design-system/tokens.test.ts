@@ -533,4 +533,44 @@ describe('Binance design-system layout tokens', () => {
       grid.remove();
     }
   });
+
+  it('defines high-contrast gold :focus-visible rings across primary controls and removes outline:none on HelpTip (#242)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    // Global baseline interactive :focus-visible ring uses zero-specificity :where() so overrides win cleanly
+    expect(css).toMatch(/:where\([\s\S]*?button[\s\S]*?\):focus-visible\s*\{[^}]*outline:\s*2px\s+solid\s+var\(--color-PrimaryYellow\)/s);
+    expect(css).not.toMatch(/:is\([\s\S]*?\[tabindex\]:not\(\[tabindex='-1'\]\)[\s\S]*?\):focus-visible/);
+
+    // Explicit focus-visible coverage for nav items, line tabs, buttons, and clickable cards
+    for (const selector of [
+      '.bn-nav-item:focus-visible',
+      '.bn-line-tab:focus-visible',
+      '.bn-btn-yellow:focus-visible',
+      '.bn-tiny-btn:focus-visible',
+      '.ct-card:focus-visible',
+      '.ar-elf-card-clickable:focus-visible',
+      '.sq-lightbox-backdrop button:focus-visible',
+    ]) {
+      expect(css, `Expected ${selector} focus-visible rule in tokens.css`).toContain(selector);
+    }
+
+    // Nav items/line-tabs keep inset outline-offset: -2px so full-height headers do not clip focus rings
+    expect(css).toMatch(/\.bn-nav-item:focus-visible,\s*\.bn-line-tab:focus-visible\s*\{[^}]*outline-offset:\s*-2px;/s);
+
+    // .bn-help-tip-btn:focus-visible must show a visible focus ring instead of outline: none
+    const helpTipMatches = Array.from(
+      css.matchAll(/\.bn-help-tip-btn:focus-visible\s*\{([^}]*)\}/gs),
+    );
+    expect(helpTipMatches.length).toBeGreaterThan(0);
+    for (const m of helpTipMatches) {
+      expect(m[1]).not.toMatch(/outline:\s*none/i);
+    }
+    expect(helpTipMatches.some((m) => /outline:\s*2px\s+solid\s+var\(--color-PrimaryYellow\)/.test(m[1]))).toBe(true);
+
+    // .bn-field highlights via :focus-within while inner input suppresses duplicate ring
+    expect(css).toMatch(/\.bn-field:focus-within\s*\{[^}]*border-color:\s*var\(--color-PrimaryYellow\)/s);
+    expect(css).toMatch(/\.bn-field input:focus-visible\s*\{\s*outline:\s*none;\s*\}/s);
+  });
 });

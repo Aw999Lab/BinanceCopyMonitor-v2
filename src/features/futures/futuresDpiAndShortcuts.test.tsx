@@ -1,0 +1,437 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { defaultBridge } from '../../bridge/client';
+import type { BcmBridge, KlineBar } from '../../bridge/types';
+import { FuturesWorkspaceView } from './FuturesWorkspaceView';
+
+function createDpiSpyContext() {
+  const setTransformCalls: Array<[number, number, number, number, number, number]> = [];
+  const clearRectCalls: Array<[number, number, number, number]> = [];
+  const fillRectCalls: Array<{ x: number; y: number; w: number; h: number; fillStyle: string }> = [];
+  const drawOps: string[] = [];
+  let currentFillStyle = '#000000';
+
+  const ctx = {
+    get fillStyle() {
+      return currentFillStyle;
+    },
+    set fillStyle(val: string) {
+      currentFillStyle = val;
+    },
+    strokeStyle: '#000000',
+    lineWidth: 1,
+    font: '11px Arial',
+    textBaseline: 'alphabetic',
+    setTransform(a: number, b: number, c: number, d: number, e: number, f: number) {
+      setTransformCalls.push([a, b, c, d, e, f]);
+      drawOps.push(`setTransform(${a},${d})`);
+    },
+    clearRect(x: number, y: number, w: number, h: number) {
+      clearRectCalls.push([x, y, w, h]);
+      drawOps.push(`clearRect(${w},${h})`);
+    },
+    fillRect(x: number, y: number, w: number, h: number) {
+      fillRectCalls.push({ x, y, w, h, fillStyle: currentFillStyle });
+      drawOps.push('fillRect');
+    },
+    strokeRect: vi.fn(),
+    beginPath: vi.fn(),
+    moveTo: vi.fn(),
+    lineTo: vi.fn(),
+    stroke: vi.fn(),
+    fill: vi.fn(),
+    save: vi.fn(),
+    restore: vi.fn(),
+    setLineDash: vi.fn(),
+    roundRect: vi.fn(),
+    measureText(text: string) {
+      return { width: text.length * 6 };
+    },
+    fillText: vi.fn(),
+  };
+
+  return { ctx, setTransformCalls, clearRectCalls, fillRectCalls, drawOps };
+}
+
+function makeBars(count: number, startPrice = 95000): KlineBar[] {
+  const baseMs = 1_800_000_000_000;
+  return Array.from({ length: count }, (_, idx) => {
+    const open = startPrice + Math.sin(idx * 0.35) * 400 + idx * 8;
+    const delta = idx % 3 === 0 ? 45 : idx % 3 === 1 ? -18 : 12;
+    const close = open + delta;
+    return {
+      open_time_ms: baseMs + idx * 900_000,
+      close_time_ms: baseMs + (idx + 1) * 900_000 - 1,
+      open,
+      high: Math.max(open, close) + 12 + (idx % 5) * 4,
+      low: Math.min(open, close) - 10 - (idx % 4) * 3,
+      close,
+      volume: 100 + idx,
+      quote_volume: (100 + idx) * close,
+      is_closed: true,
+    };
+  });
+}
+
+describe('FuturesWorkspaceView high-DPI Canvas & keyboard shortcuts (#242)', () => {
+  it('scales both K-line canvases by clamped devicePixelRatio, calls setTransform, updates on DPI change, and avoids hover reallocations', async () => {
+    const origDprDesc = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio');
+    const origMatchMedia = window.matchMedia;
+    let currentDpr = 2;
+    const mediaListeners = new Set<() => void>();
+
+    Object.defineProperty(window, 'devicePixelRatio', {
+      configurable: true,
+      get: () => currentDpr,
+    });
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addEventListener: (_type: string, cb: () => void) => {
+        mediaListeners.add(cb);
+      },
+      removeEventListener: (_type: string, cb: () => void) => {
+        mediaListeners.delete(cb);
+      },
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    const baseCtx = createDpiSpyContext();
+    const overlayCtx = createDpiSpyContext();
+    let baseCanvasEl: HTMLCanvasElement | null = null;
+    let overlayCanvasEl: HTMLCanvasElement | null = null;
+
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (this: HTMLCanvasElement, contextId: string) {
+        if (contextId !== '2d') return null;
+        if (!baseCanvasEl || baseCanvasEl === this) {
+          baseCanvasEl = this;
+          return baseCtx.ctx as unknown as CanvasRenderingContext2D;
+        }
+        overlayCanvasEl = this;
+        return overlayCtx.ctx as unknown as CanvasRenderingContext2D;
+      });
+
+    const rectSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 760,
+      bottom: 430,
+      width: 760,
+      height: 430,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    try {
+      const bridge = defaultBridge;
+      const [settings, initialTicks, derivatives] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('BTCUSDT', '15m'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+
+      const { unmount } = render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{}}
+          benchmarkTraderId={null}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(baseCtx.setTransformCalls.some((c) => c[0] === 2 && c[3] === 2)).toBe(true);
+        expect(overlayCtx.setTransformCalls.some((c) => c[0] === 2 && c[3] === 2)).toBe(true);
+      });
+
+      expect(baseCanvasEl).not.toBeNull();
+      expect(overlayCanvasEl).not.toBeNull();
+      expect(baseCanvasEl!.width).toBe(1520);
+      expect(baseCanvasEl!.height).toBe(860);
+      expect(overlayCanvasEl!.width).toBe(1520);
+      expect(overlayCanvasEl!.height).toBe(860);
+
+      // Verify exact clear order: reset identity -> clear full physical buffer -> apply DPR transform -> draw
+      const firstSet2 = baseCtx.drawOps.indexOf('setTransform(2,2)');
+      expect(firstSet2).toBeGreaterThanOrEqual(2);
+      expect(baseCtx.drawOps.slice(firstSet2 - 2, firstSet2 + 1)).toEqual([
+        'setTransform(1,1)',
+        'clearRect(1520,860)',
+        'setTransform(2,2)',
+      ]);
+
+      // Hover must NOT reallocate canvas buffers at 2x DPR
+      const origWidthDesc = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, 'width')!;
+      const widthSets: number[] = [];
+      Object.defineProperty(HTMLCanvasElement.prototype, 'width', {
+        configurable: true,
+        get() {
+          return origWidthDesc.get!.call(this);
+        },
+        set(val: number) {
+          widthSets.push(val);
+          origWidthDesc.set!.call(this, val);
+        },
+      });
+      try {
+        await act(async () => {
+          fireEvent.mouseMove(baseCanvasEl!, { clientX: 200, clientY: 160 });
+        });
+        await waitFor(() => {
+          expect(overlayCtx.clearRectCalls.length).toBeGreaterThan(1);
+        });
+        expect(widthSets).toHaveLength(0);
+      } finally {
+        Object.defineProperty(HTMLCanvasElement.prototype, 'width', origWidthDesc);
+      }
+
+      // Fractional 1.5x DPR scales cleanly
+      currentDpr = 1.5;
+      await act(async () => {
+        for (const cb of [...mediaListeners]) cb();
+      });
+      await waitFor(() => {
+        expect(baseCanvasEl!.width).toBe(1140);
+        expect(baseCanvasEl!.height).toBe(645);
+        expect(baseCtx.setTransformCalls.some((c) => c[0] === 1.5 && c[3] === 1.5)).toBe(true);
+      });
+
+      // Invalid DPR (NaN) falls back safely to 1x
+      currentDpr = Number.NaN;
+      await act(async () => {
+        for (const cb of [...mediaListeners]) cb();
+      });
+      await waitFor(() => {
+        expect(baseCanvasEl!.width).toBe(760);
+        expect(baseCanvasEl!.height).toBe(430);
+      });
+
+      // Runtime DPI change to 4x clamps to 3x (2280 x 1290) and updates both canvases
+      baseCtx.setTransformCalls.length = 0;
+      overlayCtx.setTransformCalls.length = 0;
+      currentDpr = 4;
+      await act(async () => {
+        for (const cb of [...mediaListeners]) cb();
+      });
+
+      await waitFor(() => {
+        expect(baseCanvasEl!.width).toBe(2280);
+        expect(baseCanvasEl!.height).toBe(1290);
+        expect(overlayCanvasEl!.width).toBe(2280);
+        expect(overlayCanvasEl!.height).toBe(1290);
+        expect(baseCtx.setTransformCalls.some((c) => c[0] === 3 && c[3] === 3)).toBe(true);
+        expect(overlayCtx.setTransformCalls.some((c) => c[0] === 3 && c[3] === 3)).toBe(true);
+      });
+
+      unmount();
+      expect(mediaListeners.size).toBe(0);
+    } finally {
+      if (origDprDesc) {
+        Object.defineProperty(window, 'devicePixelRatio', origDprDesc);
+      } else {
+        delete (window as unknown as { devicePixelRatio?: number }).devicePixelRatio;
+      }
+      window.matchMedia = origMatchMedia;
+      rectSpy.mockRestore();
+      getContextSpy.mockRestore();
+    }
+  });
+
+  it('supports /, Escape, ArrowLeft/ArrowRight pan, and +/- zoom shortcuts while ignoring inputs and open modals', async () => {
+    const user = userEvent.setup();
+    const baseCtx = createDpiSpyContext();
+    const overlayCtx = createDpiSpyContext();
+    let firstCanvas: HTMLCanvasElement | null = null;
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (this: HTMLCanvasElement, contextId: string) {
+        if (contextId !== '2d') return null;
+        if (!firstCanvas || firstCanvas === this) {
+          firstCanvas = this;
+          return baseCtx.ctx as unknown as CanvasRenderingContext2D;
+        }
+        return overlayCtx.ctx as unknown as CanvasRenderingContext2D;
+      });
+
+    try {
+      const bars = makeBars(120, 95000);
+      const baseSnap = await defaultBridge.getFuturesMarketSnapshot('BTCUSDT', '15m');
+      const [settings, initialTicks, derivatives] = await Promise.all([
+        defaultBridge.getSettings(),
+        defaultBridge.getInitialTicks(),
+        defaultBridge.getDerivativesOverview('BTCUSDT', '15m'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+      const bridge: BcmBridge = {
+        ...defaultBridge,
+        getFuturesMarketSnapshot: vi.fn().mockResolvedValue({
+          ...baseSnap,
+          klines: bars,
+        }),
+      };
+
+      const countCandlesInLatestBaseFrame = () => {
+        let lastClear = -1;
+        for (let i = baseCtx.fillRectCalls.length - 1; i >= 0; i -= 1) {
+          const r = baseCtx.fillRectCalls[i];
+          if (r.x === 0 && r.y === 0 && r.w >= 700 && r.h >= 400) {
+            lastClear = i;
+            break;
+          }
+        }
+        const frame = lastClear >= 0 ? baseCtx.fillRectCalls.slice(lastClear) : baseCtx.fillRectCalls;
+        return frame.filter(
+          (r) => (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D') && r.w >= 2 && r.w <= 14,
+        ).length;
+      };
+
+      render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{}}
+          benchmarkTraderId={null}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      // Default visibleCount = 80
+      await waitFor(() => {
+        expect(countCandlesInLatestBaseFrame()).toBe(80);
+      });
+
+      const searchInput = screen.getByPlaceholderText('搜合约 SUIUSDT') as HTMLInputElement;
+      expect(document.activeElement).not.toBe(searchInput);
+
+      // 1) Press '/' -> focuses search input; Escape blurs it
+      await user.keyboard('/');
+      expect(document.activeElement).toBe(searchInput);
+
+      // Typing '+' / '-' / ArrowLeft inside search input must NOT change visibleCount or pan
+      fireEvent.keyDown(searchInput, { key: '+' });
+      fireEvent.keyDown(searchInput, { key: 'ArrowLeft' });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(countCandlesInLatestBaseFrame()).toBe(80);
+
+      fireEvent.keyDown(searchInput, { key: 'Escape' });
+      expect(document.activeElement).not.toBe(searchInput);
+
+      // 2) Press '+' -> zooms in (visibleCount: 80 -> 70)
+      fireEvent.keyDown(window, { key: '+' });
+      await waitFor(() => {
+        expect(countCandlesInLatestBaseFrame()).toBe(70);
+      });
+
+      // 3) Press '-' -> zooms out (visibleCount: 70 -> 80)
+      fireEvent.keyDown(window, { key: '-' });
+      await waitFor(() => {
+        expect(countCandlesInLatestBaseFrame()).toBe(80);
+      });
+
+      // 4) Press ArrowLeft -> pans to earlier bars; ArrowRight -> pans back to latest bar
+      const getCandleSignature = () => {
+        let lastClear = -1;
+        for (let i = baseCtx.fillRectCalls.length - 1; i >= 0; i -= 1) {
+          const r = baseCtx.fillRectCalls[i];
+          if (r.x === 0 && r.y === 0 && r.w >= 700 && r.h >= 400) {
+            lastClear = i;
+            break;
+          }
+        }
+        const frame = lastClear >= 0 ? baseCtx.fillRectCalls.slice(lastClear) : baseCtx.fillRectCalls;
+        return frame
+          .filter((r) => (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D') && r.w >= 2)
+          .map((r) => `${r.fillStyle}:${r.y.toFixed(2)}:${r.h.toFixed(2)}`);
+      };
+      const initialSignature = getCandleSignature();
+
+      fireEvent.keyDown(window, { key: 'ArrowLeft' });
+      await waitFor(() => {
+        expect(getCandleSignature()).not.toEqual(initialSignature);
+      });
+
+      fireEvent.keyDown(window, { key: 'ArrowRight' });
+      await waitFor(() => {
+        expect(getCandleSignature()).toEqual(initialSignature);
+      });
+
+      // 5) Pan left then zoom out clamps stale panOffset so subsequent zoom-in stays at latest edge
+      fireEvent.keyDown(window, { key: 'ArrowLeft' });
+      await waitFor(() => {
+        expect(getCandleSignature()).not.toEqual(initialSignature);
+      });
+      for (let i = 0; i < 4; i += 1) {
+        fireEvent.keyDown(window, { key: '-' });
+      }
+      await waitFor(() => {
+        expect(countCandlesInLatestBaseFrame()).toBe(120);
+      });
+      for (let i = 0; i < 4; i += 1) {
+        fireEvent.keyDown(window, { key: '+' });
+      }
+      await waitFor(() => {
+        expect(countCandlesInLatestBaseFrame()).toBe(80);
+      });
+      expect(getCandleSignature()).toEqual(initialSignature);
+
+      // 6) Ctrl/Meta modifier combos and open modals/drawers block shortcuts
+      fireEvent.keyDown(window, { key: '/', ctrlKey: true });
+      expect(document.activeElement).not.toBe(searchInput);
+
+      const mockDialog = document.createElement('div');
+      mockDialog.setAttribute('role', 'dialog');
+      document.body.append(mockDialog);
+      try {
+        fireEvent.keyDown(window, { key: '/' });
+        expect(document.activeElement).not.toBe(searchInput);
+      } finally {
+        mockDialog.remove();
+      }
+
+      document.documentElement.classList.add('bn-drawer-open');
+      try {
+        fireEvent.keyDown(window, { key: '/' });
+        expect(document.activeElement).not.toBe(searchInput);
+      } finally {
+        document.documentElement.classList.remove('bn-drawer-open');
+      }
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  }, 15000);
+});
