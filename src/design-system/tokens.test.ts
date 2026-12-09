@@ -332,4 +332,40 @@ describe('Binance design-system layout tokens', () => {
       card.remove();
     }
   });
+
+  it('keeps .ac-syllabus sticky with viewport-bounded max-height, themed slim scrollbar, and non-shrinking items (#154)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const syllabus = document.createElement('aside');
+    syllabus.className = 'ac-syllabus';
+    const item = document.createElement('button');
+    item.className = 'ac-lesson-item';
+    syllabus.append(item);
+    document.body.append(syllabus);
+
+    try {
+      const syllabusStyle = getComputedStyle(syllabus);
+      const itemStyle = getComputedStyle(item);
+      expect(syllabusStyle.position).toBe('sticky');
+      expect(syllabusStyle.top).toBe('76px');
+      expect(syllabusStyle.overflowY).toBe('auto');
+      expect(syllabusStyle.overscrollBehavior).toBe('contain');
+      expect(syllabusStyle.scrollbarWidth).toBe('thin');
+      expect(itemStyle.flexShrink).toBe('0');
+    } finally {
+      syllabus.remove();
+    }
+
+    expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*max-height:\s*clamp\(320px,\s*calc\(100vh - 280px\),\s*760px\);/s);
+    expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*scrollbar-color:\s*var\(--color-Line\)\s*transparent;/s);
+    expect(css).toMatch(/\.ac-syllabus::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/s);
+    expect(css).toMatch(/\.ac-syllabus::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-Line\);/s);
+
+    const tabletIdx = css.indexOf('@media (max-width: 960px)');
+    expect(tabletIdx).toBeGreaterThan(-1);
+    const tabletCss = css.slice(tabletIdx);
+    expect(tabletCss).toMatch(/\.ac-syllabus\s*\{[^}]*position:\s*static;[^}]*max-height:\s*280px;/s);
+  });
 });

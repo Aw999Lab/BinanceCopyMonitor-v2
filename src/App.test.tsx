@@ -4973,6 +4973,58 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByRole('button', { name: '跟单比例 1' })).not.toHaveClass('active');
   }, 15000);
 
+  it('auto-scrolls Academy syllabus to active lesson after search clear and resets window scroll on prev/next and practice jump (#154)', async () => {
+    window.localStorage?.removeItem('bcm_academy_completed_v1');
+    const scrollToSpy = vi.fn();
+    const originalScrollTo = window.scrollTo;
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    const scrollIntoViewSpy = vi.fn();
+    window.scrollTo = scrollToSpy as unknown as typeof window.scrollTo;
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewSpy;
+
+    try {
+      const user = userEvent.setup();
+      const bridge = createMockBridge();
+      render(<App bridge={bridge} />);
+
+      await user.click(await screen.findByRole('button', { name: '学院' }));
+      expect(await screen.findByText('币安合约跟单实战交易学院')).toBeInTheDocument();
+
+      // 1) Filter by "强平", pick 第 10 课, then clear search -> 第 10 课 must scroll into syllabus view
+      const searchInput = screen.getByLabelText('离线搜索交易学院课程');
+      await user.type(searchInput, '强平');
+      await user.click(screen.getByRole('button', { name: /第 10 课/ }));
+      scrollIntoViewSpy.mockClear();
+
+      await user.clear(searchInput);
+      const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
+      const lesson10Btn = syllabus.querySelector('button.ac-lesson-item.active');
+      expect(lesson10Btn).toBeTruthy();
+      expect(lesson10Btn?.textContent).toContain('第 10 课');
+      expect(scrollIntoViewSpy).toHaveBeenCalled();
+      expect(scrollIntoViewSpy.mock.instances[scrollIntoViewSpy.mock.instances.length - 1]).toBe(lesson10Btn);
+
+      // 2) Click 上一课 -> switches to 第 09 课, resets page scroll to top, and scrolls 第 09 课 into view
+      scrollToSpy.mockClear();
+      scrollIntoViewSpy.mockClear();
+      await user.click(screen.getByRole('button', { name: '上一课' }));
+      const lesson09Btn = syllabus.querySelector('button.ac-lesson-item.active');
+      expect(lesson09Btn?.textContent).toContain('第 09 课');
+      expect(scrollToSpy).toHaveBeenCalledWith(0, 0);
+      expect(scrollIntoViewSpy).toHaveBeenCalled();
+      expect(scrollIntoViewSpy.mock.instances[scrollIntoViewSpy.mock.instances.length - 1]).toBe(lesson09Btn);
+
+      // 3) Click 去数据与异动面板实战复核 -> navigates to data tab and resets page scroll to top
+      scrollToSpy.mockClear();
+      await user.click(screen.getByRole('button', { name: '去数据与异动面板实战复核' }));
+      expect(await screen.findByText(/清算密集磁吸墙/)).toBeInTheDocument();
+      expect(scrollToSpy).toHaveBeenCalledWith(0, 0);
+    } finally {
+      window.scrollTo = originalScrollTo;
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  }, 15000);
+
   it('renders 展开全文与公开评论 as an explicit button, scopes lightbox to thumbnail button only, and resets scrollTo(0,0) on K-line jump (#151)', async () => {
     const user = userEvent.setup();
     const longBody = `${'多头趋势延续中，突破前高后回踩支撑位确认。'.repeat(18)} $BNB`;

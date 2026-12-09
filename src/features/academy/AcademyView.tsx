@@ -1,4 +1,5 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { resetWindowScrollTop, scrollItemIntoContainerView } from '../../utils/scroll';
 import {
   ACADEMY_LESSONS,
   ACADEMY_TRACK_LABELS,
@@ -39,6 +40,9 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
   const [selectedId, setSelectedId] = useState<string>(ACADEMY_LESSONS[0].id);
   const [completedIds, setCompletedIds] = useState<string[]>(() => loadCompletedIds());
   const [quizSelection, setQuizSelection] = useState<Record<string, number>>({});
+  const syllabusRef = useRef<HTMLElement | null>(null);
+  const lessonButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const didMountRef = useRef(false);
 
   useEffect(() => {
     saveCompletedIds(completedIds);
@@ -67,6 +71,22 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
       ACADEMY_LESSONS[0]
     );
   }, [filteredLessons, selectedId]);
+
+  useEffect(() => {
+    if (!didMountRef.current) {
+      didMountRef.current = true;
+      return;
+    }
+    scrollItemIntoContainerView(
+      syllabusRef.current,
+      lessonButtonRefs.current[activeLesson.id] ?? null,
+    );
+  }, [activeLesson.id, filteredLessons]);
+
+  const selectLesson = (id: string) => {
+    setSelectedId(id);
+    resetWindowScrollTop();
+  };
 
   const isCompleted = completedIds.includes(activeLesson.id);
   const completedCount = completedIds.length;
@@ -157,16 +177,19 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
 
       {/* Main Split: 12-Lesson Syllabus + Structured Reader */}
       <div className="ac-grid">
-        <aside className="ac-syllabus" aria-label="12 节课程目录">
+        <aside ref={syllabusRef} className="ac-syllabus" aria-label="12 节课程目录">
           {filteredLessons.map((lesson) => {
             const active = lesson.id === activeLesson.id;
             const done = completedIds.includes(lesson.id);
             return (
               <button
                 key={lesson.id}
+                ref={(el) => {
+                  lessonButtonRefs.current[lesson.id] = el;
+                }}
                 type="button"
                 className={`ac-lesson-item ${active ? 'active' : ''}`}
-                onClick={() => setSelectedId(lesson.id)}
+                onClick={() => selectLesson(lesson.id)}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                   <span className="num" style={{ fontSize: 11, color: active ? 'var(--color-PrimaryYellow)' : 'var(--color-TertiaryText)', fontWeight: 700 }}>
@@ -333,7 +356,7 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
                 type="button"
                 className="bn-btn-gray"
                 disabled={!prevLesson}
-                onClick={() => prevLesson && setSelectedId(prevLesson.id)}
+                onClick={() => prevLesson && selectLesson(prevLesson.id)}
               >
                 上一课
               </button>
@@ -341,7 +364,7 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
                 type="button"
                 className="bn-btn-gray"
                 disabled={!nextLesson}
-                onClick={() => nextLesson && setSelectedId(nextLesson.id)}
+                onClick={() => nextLesson && selectLesson(nextLesson.id)}
               >
                 下一课
               </button>
