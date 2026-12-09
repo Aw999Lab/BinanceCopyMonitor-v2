@@ -1328,7 +1328,7 @@ html.bn-drawer-open body {
 
 @media (max-width: 820px) {
   .ar-two-col {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -1337,6 +1337,7 @@ html.bn-drawer-open body {
   border: 1px solid var(--color-Line);
   border-radius: 12px;
   padding: 16px;
+  min-width: 0;
 }
 
 .ar-elf-card {

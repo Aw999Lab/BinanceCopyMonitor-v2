@@ -312,4 +312,24 @@ describe('Binance design-system layout tokens', () => {
     expect(mobileCss).toMatch(/\.sym-header-price\s*\{[^}]*padding-right:\s*0;[^}]*border-right:\s*none;/s);
     expect(mobileCss).toMatch(/\.sym-header-stats\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*auto;/s);
   });
+
+  it('constrains .ar-two-col narrow grid track and .ar-card min-width so .bn-table-scroll scrolls horizontally on mobile (#141)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const ar820Idx = css.indexOf('@media (max-width: 820px)');
+    expect(ar820Idx).toBeGreaterThan(-1);
+    const ar820Css = css.slice(ar820Idx);
+    expect(ar820Css).toMatch(/\.ar-two-col\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/s);
+
+    const card = document.createElement('div');
+    card.className = 'ar-card';
+    document.body.append(card);
+    try {
+      expect(getComputedStyle(card).minWidth).toMatch(/^0(px)?$/);
+    } finally {
+      card.remove();
+    }
+  });
 });

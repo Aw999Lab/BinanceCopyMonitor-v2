@@ -875,4 +875,76 @@ mod tests {
             "Restarted coordinator seeded from storage must not re-emit identical ExtremeFunding"
         );
     }
+
+    #[test]
+    fn test_paused_price_alert_rule_silences_ticks_and_preserves_note_on_resume() {
+        let state = AppCoreState::new_in_memory().expect("state");
+        let mut rule = PriceAlertRule {
+            id: "rule-pause-1".into(),
+            symbol: "ETHUSDT".into(),
+            condition: PriceCondition::CrossBelow,
+            target_price: 1_350.25,
+            note: "AI用户测试".into(),
+            phone_call_enabled: true,
+            one_shot: true,
+            enabled: false, // paused before hitting target
+            triggered_at_ms: None,
+            created_at_ms: 1_000,
+        };
+        let saved = state
+            .upsert_price_alert_rule_sync(&rule)
+            .expect("save paused rule");
+        assert_eq!(saved[0].note, "AI用户测试");
+        assert!(!saved[0].enabled);
+
+        let mut coord = AnomalyRuntimeCoordinator::new();
+        let paused_hits = coord.process_ticks_with_state(
+            &state,
+            &[TickerTick {
+                symbol: "ETHUSDT".into(),
+                last_price: 1_340.0,
+                open_price: 1_400.0,
+                high_price: 1_410.0,
+                low_price: 1_330.0,
+                quote_volume: 1e8,
+                event_time_ms: 10_000,
+            }],
+        );
+        assert!(
+            paused_hits
+                .iter()
+                .all(|e| e.item.kind != AnomalyKind::PriceTargetHit),
+            "Paused rule must not emit PriceTargetHit"
+        );
+
+        // Resume rule while preserving tactical note
+        rule.enabled = true;
+        rule.created_at_ms = 20_000;
+        let resumed = state
+            .upsert_price_alert_rule_sync(&rule)
+            .expect("resume rule");
+        assert_eq!(resumed[0].note, "AI用户测试");
+        assert!(resumed[0].enabled);
+
+        let resumed_hits = coord.process_ticks_with_state(
+            &state,
+            &[TickerTick {
+                symbol: "ETHUSDT".into(),
+                last_price: 1_340.0,
+                open_price: 1_400.0,
+                high_price: 1_410.0,
+                low_price: 1_330.0,
+                quote_volume: 1e8,
+                event_time_ms: 21_000,
+            }],
+        );
+        let hit = resumed_hits
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::PriceTargetHit)
+            .expect("Resumed rule must emit PriceTargetHit");
+        assert!(
+            hit.item.detail.contains("AI用户测试"),
+            "Emitted alert detail must include preserved tactical note"
+        );
+    }
 }
