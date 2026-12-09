@@ -79,10 +79,10 @@ mod tests {
         let guard = CooldownGuard::new();
         for i in 0..140 {
             assert!(guard
-                .try_acquire(&format!("k-{i}"), Duration::from_millis(1))
+                .try_acquire(&format!("k-{i}"), Duration::from_millis(100))
                 .is_ok());
         }
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(150));
         assert!(guard
             .try_acquire("fresh", Duration::from_secs(60))
             .is_ok());
