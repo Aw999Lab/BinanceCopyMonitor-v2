@@ -34,7 +34,8 @@ impl Default for SquareFeedQuery {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct SquareCoinTag {
     pub code: String,
@@ -44,7 +45,8 @@ pub struct SquareCoinTag {
     pub logo_url: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct SquareFuturesShare {
     pub symbol: String,
@@ -56,7 +58,8 @@ pub struct SquareFuturesShare {
     pub return_rate_pct: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct SquareQuotedPost {
     pub id: String,
@@ -66,7 +69,8 @@ pub struct SquareQuotedPost {
     pub body: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct SquarePost {
     pub id: String,

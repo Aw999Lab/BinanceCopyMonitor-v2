@@ -1107,14 +1107,14 @@ impl AppCoreState {
         let key = self
             .storage
             .get_secret("binance_readonly_api_key")
-            .map_err(|e| e.to_string())?
+            .map_err(|_| "已保存的 Binance 只读 API Key 无法解密（可能更换设备或主密钥已重建），请在设置中重新保存".to_string())?
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "尚未配置加密存储的 Binance 只读 API Key".to_string())?;
         let secret = self
             .storage
             .get_secret("binance_readonly_api_secret")
-            .map_err(|e| e.to_string())?
+            .map_err(|_| "已保存的 Binance 只读 API Secret 无法解密（可能更换设备或主密钥已重建），请在设置中重新保存".to_string())?
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "尚未配置加密存储的 Binance 只读 API Secret".to_string())?;
@@ -1702,14 +1702,23 @@ impl AppCoreState {
         }
     }
 
+    fn get_secret_lossy(&self, key: &str) -> Option<String> {
+        match self.storage.get_secret(key) {
+            Ok(val) => val,
+            Err(err) => {
+                eprintln!("[bcm-app] failed to decrypt secret '{key}': {err}");
+                None
+            }
+        }
+    }
+
     pub fn load_channel_secrets_sync(&self) -> Result<ChannelSecrets, String> {
-        let get = |k: &str| self.storage.get_secret(k).map_err(|e| e.to_string());
         Ok(ChannelSecrets {
-            feishu_webhook_url: get("feishu_webhook")?,
-            pushplus_token: get("pushplus_token")?,
-            wxpusher_app_token: get("wxpusher_app_token")?,
-            wxpusher_uid: get("wxpusher_uid")?,
-            miaotixing_id: get("miaotixing_id")?,
+            feishu_webhook_url: self.get_secret_lossy("feishu_webhook"),
+            pushplus_token: self.get_secret_lossy("pushplus_token"),
+            wxpusher_app_token: self.get_secret_lossy("wxpusher_app_token"),
+            wxpusher_uid: self.get_secret_lossy("wxpusher_uid"),
+            miaotixing_id: self.get_secret_lossy("miaotixing_id"),
         })
     }
 
@@ -1721,44 +1730,23 @@ impl AppCoreState {
                 _ => (false, "<empty>".to_string()),
             }
         };
+        let mask_key = |k: &str| -> (bool, String) { mask_opt(&self.get_secret_lossy(k)) };
         let (has_feishu_webhook, feishu_webhook_masked) = mask_opt(&secrets.feishu_webhook_url);
         let (has_pushplus_token, pushplus_token_masked) = mask_opt(&secrets.pushplus_token);
         let (has_wxpusher_app_token, wxpusher_app_token_masked) =
             mask_opt(&secrets.wxpusher_app_token);
         let (has_wxpusher_uid, wxpusher_uid_masked) = mask_opt(&secrets.wxpusher_uid);
         let (has_miaotixing_id, miaotixing_id_masked) = mask_opt(&secrets.miaotixing_id);
-        let cg_raw = self
-            .storage
-            .get_secret("coinglass_api_key")
-            .map_err(|e| e.to_string())?;
-        let (has_coinglass_api_key, coinglass_api_key_masked) = mask_opt(&cg_raw);
-        let bn_key_raw = self
-            .storage
-            .get_secret("binance_readonly_api_key")
-            .map_err(|e| e.to_string())?;
-        let (has_binance_readonly_api_key, binance_readonly_api_key_masked) = mask_opt(&bn_key_raw);
-        let bn_sec_raw = self
-            .storage
-            .get_secret("binance_readonly_api_secret")
-            .map_err(|e| e.to_string())?;
+        let (has_coinglass_api_key, coinglass_api_key_masked) = mask_key("coinglass_api_key");
+        let (has_binance_readonly_api_key, binance_readonly_api_key_masked) =
+            mask_key("binance_readonly_api_key");
         let (has_binance_readonly_api_secret, binance_readonly_api_secret_masked) =
-            mask_opt(&bn_sec_raw);
-        let tn_key_raw = self
-            .storage
-            .get_secret("binance_testnet_api_key")
-            .map_err(|e| e.to_string())?;
-        let (has_binance_testnet_api_key, binance_testnet_api_key_masked) = mask_opt(&tn_key_raw);
-        let tn_sec_raw = self
-            .storage
-            .get_secret("binance_testnet_api_secret")
-            .map_err(|e| e.to_string())?;
+            mask_key("binance_readonly_api_secret");
+        let (has_binance_testnet_api_key, binance_testnet_api_key_masked) =
+            mask_key("binance_testnet_api_key");
         let (has_binance_testnet_api_secret, binance_testnet_api_secret_masked) =
-            mask_opt(&tn_sec_raw);
-        let ai_key_raw = self
-            .storage
-            .get_secret("ai_filter_api_key")
-            .map_err(|e| e.to_string())?;
-        let (has_ai_filter_api_key, ai_filter_api_key_masked) = mask_opt(&ai_key_raw);
+            mask_key("binance_testnet_api_secret");
+        let (has_ai_filter_api_key, ai_filter_api_key_masked) = mask_key("ai_filter_api_key");
 
         Ok(SecretStatus {
             has_feishu_webhook,
@@ -2892,42 +2880,51 @@ impl AppCoreState {
 
         let mut testnet_close_err: Option<String> = None;
         if cfg.mode == ExecutionMode::BinanceTestnet && !self.is_sandbox() {
-            let k = self
-                .storage
-                .get_secret("binance_testnet_api_key")
-                .map_err(|e| e.to_string())?;
-            let s = self
-                .storage
-                .get_secret("binance_testnet_api_secret")
-                .map_err(|e| e.to_string())?;
-            if let (Some(key), Some(sec)) = (k, s) {
-                let specs = self.get_futures_specs_snapshot().await;
-                let exec = TestnetExecutor::new(None)?;
-                match exec
-                    .emergency_close_all(&key, &sec, &cfg.symbols, &specs)
-                    .await
-                {
-                    Ok(actions) => {
-                        for act in actions {
-                            self.append_strategy_log("WARN", "TESTNET", act).await;
+            match (
+                self.storage.get_secret("binance_testnet_api_key"),
+                self.storage.get_secret("binance_testnet_api_secret"),
+            ) {
+                (Ok(Some(key)), Ok(Some(sec))) => {
+                    let specs = self.get_futures_specs_snapshot().await;
+                    match TestnetExecutor::new(None) {
+                        Ok(exec) => {
+                            match exec
+                                .emergency_close_all(&key, &sec, &cfg.symbols, &specs)
+                                .await
+                            {
+                                Ok(actions) => {
+                                    for act in actions {
+                                        self.append_strategy_log("WARN", "TESTNET", act).await;
+                                    }
+                                }
+                                Err(err) => {
+                                    testnet_close_err = Some(err);
+                                }
+                            }
                         }
-                    }
-                    Err(err) => {
-                        {
-                            let mut paper = self.paper_portfolio.write().await;
-                            paper.circuit_breaker_reason = Some(format!(
-                                "Testnet Kill Switch 清仓报错，请立即人工核查测试网持仓: {err}"
-                            ));
+                        Err(err) => {
+                            testnet_close_err = Some(err);
                         }
-                        self.append_strategy_log(
-                            "ERROR",
-                            "TESTNET",
-                            format!("Testnet Kill Switch 清仓报错: {err}"),
-                        )
-                        .await;
-                        testnet_close_err = Some(err);
                     }
                 }
+                (Err(err), _) | (_, Err(err)) => {
+                    testnet_close_err = Some(format!("Testnet API 密钥无法解密，请重新保存并核查持仓 ({err})"));
+                }
+                _ => {}
+            }
+            if let Some(ref err) = testnet_close_err {
+                {
+                    let mut paper = self.paper_portfolio.write().await;
+                    paper.circuit_breaker_reason = Some(format!(
+                        "Testnet Kill Switch 清仓报错，请立即人工核查测试网持仓: {err}"
+                    ));
+                }
+                self.append_strategy_log(
+                    "ERROR",
+                    "TESTNET",
+                    format!("Testnet Kill Switch 清仓报错: {err}"),
+                )
+                .await;
             }
         }
         self.persist_strategy_state().await?;
@@ -3039,12 +3036,12 @@ pub async fn test_testnet_connection(
     let key = state
         .storage
         .get_secret("binance_testnet_api_key")
-        .map_err(|e| e.to_string())?
+        .map_err(|_| "已保存的 Testnet API Key 无法解密（可能更换设备或主密钥已重建），请重新保存".to_string())?
         .unwrap_or_default();
     let sec = state
         .storage
         .get_secret("binance_testnet_api_secret")
-        .map_err(|e| e.to_string())?
+        .map_err(|_| "已保存的 Testnet API Secret 无法解密（可能更换设备或主密钥已重建），请重新保存".to_string())?
         .unwrap_or_default();
     let exec = TestnetExecutor::new(None)?;
     match exec.fetch_usdt_balance(&key, &sec).await {
@@ -4530,5 +4527,131 @@ mod tests {
         let stored = state.storage.load_settings().expect("stored settings");
         assert_eq!(cached.proxy_mode, ProxyMode::DirectFirstAuto);
         assert_eq!(stored.proxy_mode, ProxyMode::DirectFirstAuto);
+    }
+
+    #[test]
+    fn test_per_key_secret_decryption_failure_isolates_corrupted_row() {
+        use bcm_storage::{SecretCipher, StorageError};
+
+        struct SingleKeyFailCipher;
+        impl SecretCipher for SingleKeyFailCipher {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+                if ciphertext.windows(b"feishu".len()).any(|w| w == b"feishu") {
+                    return Err(StorageError::SecretDecryptFailed);
+                }
+                Ok(ciphertext.to_vec())
+            }
+        }
+
+        let storage = Arc::new(
+            Storage::open_in_memory(Arc::new(SingleKeyFailCipher)).expect("in-memory storage"),
+        );
+        storage
+            .set_secret("feishu_webhook", "https://open.feishu.cn/open-apis/bot/v2/hook/abc123")
+            .expect("save feishu");
+        storage
+            .set_secret("pushplus_token", "pp_valid_token_987654")
+            .expect("save pushplus");
+        storage
+            .set_secret("coinglass_api_key", "cg_valid_key_112233")
+            .expect("save coinglass");
+
+        let state = AppCoreState::from_storage(storage).expect("from_storage");
+        let channel_secrets = state
+            .load_channel_secrets_sync()
+            .expect("load_channel_secrets_sync must isolate single undecryptable key");
+        assert!(channel_secrets.feishu_webhook_url.is_none());
+        assert_eq!(
+            channel_secrets.pushplus_token.as_deref(),
+            Some("pp_valid_token_987654")
+        );
+
+        let status = state
+            .get_secret_status_sync()
+            .expect("get_secret_status_sync must isolate single undecryptable key");
+        assert!(!status.has_feishu_webhook);
+        assert!(status.has_pushplus_token);
+        assert!(status.has_coinglass_api_key);
+    }
+
+    #[test]
+    fn test_open_at_recovers_corrupt_db_and_preserves_clean_startup() {
+        let dir = std::env::temp_dir().join(format!(
+            "bcm_corrupt_open_at_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("bcm_corrupt_open_at.sqlite3");
+        let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+        std::fs::write(&db_path, b"corrupt-db-bytes").expect("write corrupt db");
+        std::fs::write(&wal_path, b"corrupt-wal-bytes").expect("write corrupt wal");
+
+        let state = AppCoreState::open_at(&db_path)
+            .expect("AppCoreState::open_at must self-heal from corrupt DB/WAL");
+        let settings = state.get_settings_sync().expect("settings after recovery");
+        assert_eq!(settings, AppSettings::default());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_kill_switch_persists_state_even_when_testnet_secret_decryption_fails() {
+        use bcm_strategy::ExecutionMode;
+        use bcm_storage::{SecretCipher, StorageError};
+
+        struct TestnetFailCipher;
+        impl SecretCipher for TestnetFailCipher {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, _ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+                Err(StorageError::SecretDecryptFailed)
+            }
+        }
+
+        let storage = Arc::new(
+            Storage::open_in_memory(Arc::new(TestnetFailCipher)).expect("in-memory storage"),
+        );
+        storage
+            .set_secret("binance_testnet_api_key", "tn-key")
+            .expect("seed key");
+        storage
+            .set_secret("binance_testnet_api_secret", "tn-sec")
+            .expect("seed sec");
+
+        let state = AppCoreState::from_storage(storage).expect("from_storage");
+        {
+            let mut cfg = state.strategy_config.write().await;
+            cfg.auto_enabled = true;
+            cfg.mode = ExecutionMode::BinanceTestnet;
+        }
+        state.persist_strategy_state().await.expect("seed strategy_state");
+
+        let err = state
+            .trigger_strategy_kill_switch_sync()
+            .await
+            .expect_err("corrupted testnet secret must still surface warning");
+        assert!(err.contains("Testnet 清仓报错"));
+
+        let (persisted_cfg_raw, persisted_port_raw) = state
+            .storage
+            .load_strategy_state()
+            .expect("load persisted strategy_state")
+            .expect("row must exist");
+        let persisted_cfg: bcm_strategy::StrategyConfig =
+            serde_json::from_str(&persisted_cfg_raw).expect("parse cfg");
+        let persisted_port: bcm_strategy::PaperPortfolio =
+            serde_json::from_str(&persisted_port_raw).expect("parse portfolio");
+        assert!(
+            !persisted_cfg.auto_enabled,
+            "kill switch MUST persist auto_enabled=false even if Testnet secret decrypt fails"
+        );
+        assert!(persisted_port.kill_switch_triggered);
     }
 }

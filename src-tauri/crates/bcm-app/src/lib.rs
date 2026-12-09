@@ -168,8 +168,13 @@ pub fn run() {
             let db_path = data_dir.join("bcm_v2.sqlite3");
 
             let state = Arc::new(
-                AppCoreState::open_at(&db_path)
-                    .expect("failed to initialize persistent SQLite database"),
+                AppCoreState::open_at(&db_path).unwrap_or_else(|err| {
+                    eprintln!(
+                        "[bcm-app] failed to initialize persistent SQLite database ({err}); falling back to in-memory store"
+                    );
+                    AppCoreState::new_in_memory()
+                        .expect("failed to initialize fallback in-memory state")
+                }),
             );
             state.set_runtime_profile(setup_profile.clone());
             app.manage(state.clone());

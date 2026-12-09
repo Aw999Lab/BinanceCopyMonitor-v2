@@ -5957,4 +5957,64 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
     expect(await screen.findByText('KOMAUSDT 等比跟单仓位计算器')).toBeInTheDocument();
   }, 15000);
+
+  it('isolates partial startup IPC failure with Promise.allSettled so remaining views hydrate (#230)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge({
+      listAlerts: vi.fn().mockRejectedValue(new Error('corrupt alert_logs row')),
+      listWatchedTraders: vi.fn().mockResolvedValue([
+        {
+          portfolio_id: '5108371059752839168',
+          nickname: '容灾测试带单员',
+          avatar_url: null,
+          tier: 'VipSubSecond',
+          alerts_enabled: true,
+          phone_call_enabled: false,
+          added_at_ms: 1_000,
+        },
+      ]),
+      listCachedSquarePosts: vi.fn().mockResolvedValue([
+        {
+          id: 'resilient-post-1',
+          card_type: 'BUZZ_SHORT',
+          is_long_article: false,
+          title: null,
+          body: '单表异常不能拖垮广场缓存水合 $BTCUSDT',
+          author_id: 'a1',
+          username: 'resilient',
+          author_name: '容灾快讯',
+          author_avatar: null,
+          author_verified: false,
+          author_verification_type: 0,
+          published_at_sec: Math.floor(Date.now() / 1000) - 30,
+          images: [],
+          coin_tags: [
+            {
+              code: 'BTC',
+              futures_symbol: 'BTCUSDT',
+              price: '96500',
+              price_change_pct: 1.5,
+              logo_url: null,
+            },
+          ],
+          hashtags: ['#BTC'],
+          futures_share: null,
+          quote_post: null,
+          like_count: 10,
+          comment_count: 1,
+          quote_count: 0,
+          share_count: 0,
+          view_count: 100,
+          web_link: 'https://www.binance.com/square/post/resilient-post-1',
+        },
+      ]),
+    });
+
+    render(<App bridge={bridge} />);
+    await screen.findByText('合约');
+
+    // Watched trader hydrated ONLY via startup Promise.allSettled must be present even when listAlerts rejects
+    await user.click(await screen.findByRole('button', { name: /监控带单持仓/ }));
+    expect(await screen.findByText(/已监控 1 位带单员/)).toBeInTheDocument();
+  }, 15000);
 });

@@ -17,6 +17,7 @@ pub struct EquityPoint {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct SimulatedTrade {
     pub id: String,
@@ -34,6 +35,26 @@ pub struct SimulatedTrade {
     pub opened_at_ms: i64,
     #[ts(type = "number")]
     pub closed_at_ms: i64,
+}
+
+impl Default for SimulatedTrade {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            symbol: String::new(),
+            side: PositionSideLabel::Long,
+            entry_price: 0.0,
+            exit_price: 0.0,
+            qty: 0.0,
+            leverage: 1,
+            pnl_usdt: 0.0,
+            pnl_pct: 0.0,
+            fee_usdt: 0.0,
+            close_reason: String::new(),
+            opened_at_ms: 0,
+            closed_at_ms: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

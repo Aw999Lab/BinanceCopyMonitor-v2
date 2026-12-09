@@ -9,10 +9,11 @@ use bcm_anomaly::{AnomalyRuleConfig, ElfAnomalyItem, PriceAlertRule};
 use bcm_core::{AlertEvent, AppSettings, WatchTier};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use ts_rs::TS;
 
@@ -76,7 +77,128 @@ pub struct Storage {
     db_write_ops: AtomicU64,
 }
 
+const SQLITE_BUSY_TIMEOUT_MS: u64 = 5000;
+
+pub(crate) fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+pub(crate) fn current_unix_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+pub(crate) fn quarantine_file_with_timestamp(path: &Path, ts_ms: u128) -> Option<PathBuf> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return None;
+    }
+    for seq in 0_u32..32 {
+        let suffix = if seq == 0 {
+            format!(".corrupt.{ts_ms}")
+        } else {
+            format!(".corrupt.{ts_ms}.{seq}")
+        };
+        let backup = sqlite_sidecar_path(path, &suffix);
+        if std::fs::symlink_metadata(&backup).is_err() && std::fs::rename(path, &backup).is_ok() {
+            return Some(backup);
+        }
+    }
+    None
+}
+
+enum OpenOutcome {
+    Ok(Storage),
+    Busy(StorageError),
+    Corrupt(StorageError),
+    Other(StorageError),
+}
+
+fn is_corrupt_sqlite_error(err: &rusqlite::Error) -> bool {
+    if let rusqlite::Error::SqliteFailure(ffi, _) = err {
+        if matches!(
+            ffi.code,
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+        ) {
+            return true;
+        }
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("file is not a database") || msg.contains("database disk image is malformed")
+}
+
+fn is_busy_sqlite_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if matches!(
+                ffi.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn classify_sqlite_error(err: rusqlite::Error) -> OpenOutcome {
+    let wrapped = StorageError::Sqlite(err.to_string());
+    if is_corrupt_sqlite_error(&err) {
+        OpenOutcome::Corrupt(wrapped)
+    } else if is_busy_sqlite_error(&err) {
+        OpenOutcome::Busy(wrapped)
+    } else {
+        OpenOutcome::Other(wrapped)
+    }
+}
+
+fn quarantine_corrupt_db_files(db_path: &Path) -> Result<(), StorageError> {
+    let ts_ms = current_unix_ms();
+    for target in [
+        db_path.to_path_buf(),
+        sqlite_sidecar_path(db_path, "-wal"),
+        sqlite_sidecar_path(db_path, "-shm"),
+    ] {
+        if std::fs::symlink_metadata(&target).is_ok()
+            && quarantine_file_with_timestamp(&target, ts_ms).is_none()
+        {
+            return Err(StorageError::Sqlite(
+                "failed to quarantine corrupt sqlite file".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Storage {
+    fn open_once(db_path: &Path, cipher: Arc<dyn SecretCipher>) -> OpenOutcome {
+        let conn = match Connection::open(db_path) {
+            Ok(c) => c,
+            Err(e) => return classify_sqlite_error(e),
+        };
+        Self::init_connection_classified(conn, cipher)
+    }
+
+    fn open_with_busy_retries(
+        db_path: &Path,
+        cipher: Arc<dyn SecretCipher>,
+    ) -> OpenOutcome {
+        let started = std::time::Instant::now();
+        let mut last = OpenOutcome::Other(StorageError::Sqlite("unattempted".into()));
+        for attempt in 0..3_u64 {
+            match Self::open_once(db_path, cipher.clone()) {
+                OpenOutcome::Busy(err)
+                    if attempt < 2 && started.elapsed() < Duration::from_millis(5500) =>
+                {
+                    last = OpenOutcome::Busy(err);
+                    std::thread::sleep(Duration::from_millis(100 * (attempt + 1)));
+                }
+                other => return other,
+            }
+        }
+        last
+    }
+
     pub fn open(db_path: &Path, cipher: Arc<dyn SecretCipher>) -> Result<Self, StorageError> {
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -84,9 +206,21 @@ impl Storage {
                     .map_err(|e| StorageError::Sqlite(format!("create db parent dir: {e}")))?;
             }
         }
-        let conn =
-            Connection::open(db_path).map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        Self::init_connection(conn, cipher)
+
+        match Self::open_with_busy_retries(db_path, cipher.clone()) {
+            OpenOutcome::Ok(storage) => Ok(storage),
+            OpenOutcome::Corrupt(err) => {
+                eprintln!(
+                    "[bcm-storage] detected corrupt SQLite database ({err}); quarantining backup and rebuilding clean DB"
+                );
+                quarantine_corrupt_db_files(db_path)?;
+                match Self::open_with_busy_retries(db_path, cipher) {
+                    OpenOutcome::Ok(storage) => Ok(storage),
+                    OpenOutcome::Busy(e) | OpenOutcome::Corrupt(e) | OpenOutcome::Other(e) => Err(e),
+                }
+            }
+            OpenOutcome::Busy(err) | OpenOutcome::Other(err) => Err(err),
+        }
     }
 
     pub fn open_in_memory(cipher: Arc<dyn SecretCipher>) -> Result<Self, StorageError> {
@@ -99,8 +233,23 @@ impl Storage {
         conn: Connection,
         cipher: Arc<dyn SecretCipher>,
     ) -> Result<Self, StorageError> {
-        conn.execute_batch(
+        match Self::init_connection_classified(conn, cipher) {
+            OpenOutcome::Ok(storage) => Ok(storage),
+            OpenOutcome::Busy(e) | OpenOutcome::Corrupt(e) | OpenOutcome::Other(e) => Err(e),
+        }
+    }
+
+    fn init_connection_classified(
+        conn: Connection,
+        cipher: Arc<dyn SecretCipher>,
+    ) -> OpenOutcome {
+        if let Err(e) = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS)) {
+            return classify_sqlite_error(e);
+        }
+
+        if let Err(e) = conn.execute_batch(
             "
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
@@ -206,36 +355,57 @@ impl Storage {
                 updated_at_ms INTEGER NOT NULL
             );
             ",
-        )
-        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        ) {
+            return classify_sqlite_error(e);
+        }
 
-        let user_version: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let quick_check: Result<String, rusqlite::Error> =
+            conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0));
+        match quick_check {
+            Ok(ref msg) if msg.eq_ignore_ascii_case("ok") => {}
+            Ok(msg) => {
+                return OpenOutcome::Corrupt(StorageError::Sqlite(format!(
+                    "database quick_check failed: {msg}"
+                )));
+            }
+            Err(e) => return classify_sqlite_error(e),
+        }
+
+        let user_version: i64 = match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
+            Ok(v) => v,
+            Err(e) => return classify_sqlite_error(e),
+        };
         if user_version < 1 {
-            let existing_json: Option<String> = conn
+            let existing_json: Option<String> = match conn
                 .query_row("SELECT json FROM kv_settings WHERE id = 1", [], |r| r.get(0))
                 .optional()
-                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            {
+                Ok(v) => v,
+                Err(e) => return classify_sqlite_error(e),
+            };
             if let Some(raw) = existing_json {
                 if let Ok(mut legacy_settings) = serde_json::from_str::<AppSettings>(&raw) {
                     if legacy_settings.popup_enabled {
                         legacy_settings.popup_enabled = false;
-                        let migrated = serde_json::to_string(&legacy_settings)
-                            .map_err(|e| StorageError::Json(e.to_string()))?;
-                        conn.execute(
+                        let migrated = match serde_json::to_string(&legacy_settings) {
+                            Ok(s) => s,
+                            Err(e) => return OpenOutcome::Other(StorageError::Json(e.to_string())),
+                        };
+                        if let Err(e) = conn.execute(
                             "UPDATE kv_settings SET json = ?1 WHERE id = 1",
                             params![migrated],
-                        )
-                        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+                        ) {
+                            return classify_sqlite_error(e);
+                        }
                     }
                 }
             }
-            conn.execute_batch("PRAGMA user_version = 1;")
-                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            if let Err(e) = conn.execute_batch("PRAGMA user_version = 1;") {
+                return classify_sqlite_error(e);
+            }
         }
 
-        Ok(Self {
+        OpenOutcome::Ok(Self {
             conn: Mutex::new(conn),
             cipher,
             db_read_ops: AtomicU64::new(0),
@@ -413,10 +583,12 @@ impl Storage {
         let mut out = Vec::new();
         for row in rows {
             let (ev_raw, ch_raw) = row.map_err(|e| StorageError::Sqlite(e.to_string()))?;
-            let event: AlertEvent =
-                serde_json::from_str(&ev_raw).map_err(|e| StorageError::Json(e.to_string()))?;
+            let Ok(event) = serde_json::from_str::<AlertEvent>(&ev_raw) else {
+                eprintln!("[bcm-storage] skipping malformed alert_logs row");
+                continue;
+            };
             let delivered_channels: Vec<String> =
-                serde_json::from_str(&ch_raw).map_err(|e| StorageError::Json(e.to_string()))?;
+                serde_json::from_str(&ch_raw).unwrap_or_default();
             out.push(StoredAlertRecord {
                 event,
                 delivered_channels,
@@ -642,8 +814,10 @@ impl Storage {
         let mut out = Vec::new();
         for r in rows {
             let raw = r.map_err(|e| StorageError::Sqlite(e.to_string()))?;
-            let parsed: PriceAlertRule =
-                serde_json::from_str(&raw).map_err(|e| StorageError::Json(e.to_string()))?;
+            let Ok(parsed) = serde_json::from_str::<PriceAlertRule>(&raw) else {
+                eprintln!("[bcm-storage] skipping malformed price_alert_rules row");
+                continue;
+            };
             out.push(parsed);
         }
         Ok(out)
@@ -683,8 +857,10 @@ impl Storage {
         let mut out = Vec::new();
         for r in rows {
             let raw = r.map_err(|e| StorageError::Sqlite(e.to_string()))?;
-            let parsed: ElfAnomalyItem =
-                serde_json::from_str(&raw).map_err(|e| StorageError::Json(e.to_string()))?;
+            let Ok(parsed) = serde_json::from_str::<ElfAnomalyItem>(&raw) else {
+                eprintln!("[bcm-storage] skipping malformed elf_anomalies row");
+                continue;
+            };
             out.push(parsed);
         }
         Ok(out)
@@ -1522,5 +1698,208 @@ mod tests {
         assert_eq!(all.len(), 1000, "alert_logs must cap at 1000 entries");
         assert_eq!(all[0].event.id, "ev-1049");
         assert_eq!(all[999].event.id, "ev-50");
+    }
+
+    #[test]
+    fn test_storage_sets_busy_timeout_and_recovers_corrupt_db_and_wal() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("resilient.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+
+        // 1) Healthy DB must configure busy_timeout >= 5000ms and tolerate concurrent write locks
+        let store = Storage::open(&db_path, cipher.clone()).expect("open healthy");
+        {
+            let conn = store.lock_conn().expect("lock");
+            let busy_ms: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .expect("query busy_timeout");
+            assert!(busy_ms >= 5000, "expected busy_timeout >= 5000ms, got {busy_ms}");
+        }
+        drop(store);
+
+        let db_path_thread = db_path.clone();
+        let holder = std::thread::spawn(move || {
+            let conn = Connection::open(&db_path_thread).expect("raw lock conn");
+            conn.execute_batch("BEGIN IMMEDIATE;").expect("begin immediate");
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            conn.execute_batch("COMMIT;").expect("commit");
+        });
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let concurrent_store = Storage::open(&db_path, cipher.clone())
+            .expect("Storage::open must wait out brief write lock via busy_timeout");
+        concurrent_store
+            .save_settings(&AppSettings {
+                tts_enabled: false,
+                ..AppSettings::default()
+            })
+            .expect("save under/after brief lock");
+        holder.join().expect("holder thread");
+        drop(concurrent_store);
+
+        // 2) Corrupt main DB + corrupt -wal must be quarantined with timestamp and rebuilt cleanly
+        let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+        std::fs::write(&db_path, b"CORRUPTED_NON_SQLITE_HEADER_BYTES").expect("corrupt db");
+        std::fs::write(&wal_path, b"CORRUPTED_WAL_FRAME_BYTES").expect("corrupt wal");
+
+        let recovered = Storage::open(&db_path, cipher)
+            .expect("Storage::open must quarantine corrupt DB/WAL and rebuild clean DB");
+        assert_eq!(recovered.load_settings().expect("load clean"), AppSettings::default());
+        recovered
+            .save_settings(&AppSettings {
+                feishu_enabled: true,
+                ..AppSettings::default()
+            })
+            .expect("write after recovery");
+
+        let all_files: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            all_files
+                .iter()
+                .any(|name| name.starts_with("resilient.sqlite3.corrupt.")),
+            "corrupted DB must be preserved as timestamped .corrupt. backup, found {:?}",
+            all_files
+        );
+
+        // 3) Sidecar helper must also quarantine -wal and -shm when present on disk
+        let sidecar_dir = tempdir().expect("sidecar tempdir");
+        let sdb = sidecar_dir.path().join("sidecar.sqlite3");
+        let swal = sqlite_sidecar_path(&sdb, "-wal");
+        let sshm = sqlite_sidecar_path(&sdb, "-shm");
+        std::fs::write(&sdb, b"db").expect("write db");
+        std::fs::write(&swal, b"wal").expect("write wal");
+        std::fs::write(&sshm, b"shm").expect("write shm");
+        quarantine_corrupt_db_files(&sdb).expect("quarantine sidecars");
+        let sidecar_backups: Vec<_> = std::fs::read_dir(sidecar_dir.path())
+            .expect("read sidecar dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(sidecar_backups.iter().any(|n| n.starts_with("sidecar.sqlite3.corrupt.")));
+        assert!(sidecar_backups.iter().any(|n| n.starts_with("sidecar.sqlite3-wal.corrupt.")));
+        assert!(sidecar_backups.iter().any(|n| n.starts_with("sidecar.sqlite3-shm.corrupt.")));
+    }
+
+    #[test]
+    fn test_local_key_aead_cipher_recovers_from_truncated_or_empty_key_file() {
+        let dir = tempdir().expect("tempdir");
+
+        // Case A: 0-byte key file left behind by killed create_new()
+        let empty_key = dir.path().join("empty.master.key");
+        std::fs::write(&empty_key, []).expect("write 0-byte key");
+        let cipher_a = LocalKeyAeadCipher::from_or_create_key_file(&empty_key)
+            .expect("0-byte key file must be quarantined and regenerated");
+        let sealed_a = cipher_a.seal(b"hello-empty").expect("seal");
+        assert_eq!(cipher_a.open(&sealed_a).expect("open"), b"hello-empty");
+        assert_eq!(std::fs::read(&empty_key).expect("read").len(), 32);
+
+        // Case B: truncated 11-byte key file
+        let trunc_key = dir.path().join("trunc.master.key");
+        std::fs::write(&trunc_key, b"short-bytes").expect("write 11-byte key");
+        let cipher_b = LocalKeyAeadCipher::from_or_create_key_file(&trunc_key)
+            .expect("truncated key file must be quarantined and regenerated");
+        let sealed_b = cipher_b.seal(b"hello-trunc").expect("seal");
+        assert_eq!(cipher_b.open(&sealed_b).expect("open"), b"hello-trunc");
+        assert_eq!(std::fs::read(&trunc_key).expect("read").len(), 32);
+
+        let backups: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert_eq!(backups.len(), 2, "both corrupt key files must be backed up");
+    }
+
+    #[test]
+    fn test_single_row_json_corruption_skips_bad_row_without_dropping_valid_rows() {
+        use bcm_anomaly::{AnomalyKind, PriceCondition};
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("row_corrupt.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher).expect("open");
+
+        store
+            .append_alert(
+                &AlertEvent {
+                    id: "alert-ok".into(),
+                    category: AlertCategory::MarketAnomaly,
+                    severity: AlertSeverity::Important,
+                    cooldown_key: "BTCUSDT:ok".into(),
+                    title: "Valid Alert".into(),
+                    summary: "ok".into(),
+                    symbol: Some("BTCUSDT".into()),
+                    timestamp_ms: 1_000,
+                },
+                &["FeishuWebhook".into()],
+            )
+            .expect("append valid alert");
+        store
+            .upsert_price_alert_rule(&PriceAlertRule {
+                id: "rule-ok".into(),
+                symbol: "ETHUSDT".into(),
+                condition: PriceCondition::CrossAbove,
+                target_price: 4_000.0,
+                note: "valid".into(),
+                phone_call_enabled: false,
+                one_shot: true,
+                enabled: true,
+                triggered_at_ms: None,
+                created_at_ms: 1_000,
+            })
+            .expect("upsert valid rule");
+        store
+            .append_elf_anomaly(&ElfAnomalyItem {
+                id: "elf-ok".into(),
+                kind: AnomalyKind::RapidPump,
+                symbol: "SOLUSDT".into(),
+                is_bullish: true,
+                headline: "SOL ok".into(),
+                detail: "ok".into(),
+                price: 200.0,
+                delta_pct: Some(3.0),
+                notional_usdt: None,
+                phone_triggered: false,
+                timestamp_ms: 1_000,
+            })
+            .expect("append valid elf");
+
+        {
+            let conn = store.lock_conn().expect("lock");
+            conn.execute(
+                "INSERT INTO alert_logs (id, timestamp_ms, event_json, channels_json) VALUES ('alert-bad', 2000, '{bad_json', '[]')",
+                [],
+            )
+            .expect("insert corrupt alert");
+            conn.execute(
+                "INSERT INTO price_alert_rules (id, created_at_ms, rule_json) VALUES ('rule-bad', 2000, 'not-json')",
+                [],
+            )
+            .expect("insert corrupt rule");
+            conn.execute(
+                "INSERT INTO elf_anomalies (id, timestamp_ms, item_json) VALUES ('elf-bad', 2000, '[broken')",
+                [],
+            )
+            .expect("insert corrupt elf");
+        }
+
+        let alerts = store.list_alerts(10).expect("list_alerts must skip corrupt row");
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].event.id, "alert-ok");
+
+        let rules = store
+            .list_price_alert_rules()
+            .expect("list_price_alert_rules must skip corrupt row");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, "rule-ok");
+
+        let elfs = store
+            .list_elf_anomalies(10)
+            .expect("list_elf_anomalies must skip corrupt row");
+        assert_eq!(elfs.len(), 1);
+        assert_eq!(elfs[0].id, "elf-ok");
     }
 }

@@ -9,6 +9,7 @@ use ts_rs::TS;
 const TAKER_FEE_RATE: f64 = 0.0005;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct AutoPosition {
     pub symbol: String,
@@ -33,7 +34,30 @@ pub struct AutoPosition {
     pub opened_bar_open_time_ms: Option<i64>,
 }
 
+impl Default for AutoPosition {
+    fn default() -> Self {
+        Self {
+            symbol: String::new(),
+            side: PositionSideLabel::Long,
+            qty: 0.0,
+            entry_price: 0.0,
+            mark_price: 0.0,
+            stop_price: 0.0,
+            take_profit_price: None,
+            liquidation_price: 0.0,
+            leverage: 1,
+            margin_used_usdt: 0.0,
+            unrealized_pnl_usdt: 0.0,
+            pyramid_count: 0,
+            opened_at_ms: 0,
+            entry_fee_usdt: 0.0,
+            opened_bar_open_time_ms: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct PaperPortfolio {
     pub initial_capital_usdt: f64,
