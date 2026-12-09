@@ -709,7 +709,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
                   <svg viewBox="0 0 320 84" style={{ width: '100%', height: 90 }}>
                     <polyline
                       fill="none"
-                      stroke={activeReport.total_return_pct >= 0 ? '#2EBD85' : '#F6465D'}
+                      stroke={activeReport.total_return_pct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)'}
                       strokeWidth="2"
                       points={buildEquityPolyline(activeReport)}
                     />

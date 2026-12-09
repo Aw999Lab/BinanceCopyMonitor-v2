@@ -210,4 +210,44 @@ describe('Copy-Trading detail back label & localized trader tags (#103)', () => 
       expect(bottom?.querySelector('.ct-card-actions')).not.toBeNull();
     }
   });
+
+  it('uses CSS theme tokens (var(--color-Buy) / var(--color-PrimaryYellow)) for lobby sparkline, detail ROI curve, and donut chart (#156)', async () => {
+    const user = userEvent.setup();
+    const detailSnap = makeMockSnapshot([]);
+    detailSnap.coin_preferences = [
+      { asset: 'BTC', ratio_pct: 50 },
+      { asset: 'ETH', ratio_pct: 30 },
+      { asset: 'SOL', ratio_pct: 20 },
+    ];
+    const bridge = {
+      queryCopyLobby: vi.fn().mockResolvedValue({
+        total: 1,
+        items: [makeMockCard([])],
+      }),
+      getTraderSnapshot: vi.fn().mockResolvedValue(detailSnap),
+      upsertWatchedTrader: vi.fn().mockResolvedValue([]),
+      removeWatchedTrader: vi.fn().mockResolvedValue([]),
+    } as unknown as BcmBridge;
+
+    const { container } = render(<CopyTradingHarness bridge={bridge} />);
+    await screen.findByText('小杰瑞jerry');
+
+    const lobbySparkLine = container.querySelector('.ct-card svg line[stroke-width="1.8"]');
+    expect(lobbySparkLine?.getAttribute('stroke')).toBe('var(--color-Buy)');
+
+    await user.click(screen.getByRole('button', { name: '穿透详情' }));
+    await screen.findByRole('button', { name: '← 返回带单列表' });
+
+    const roiLine = container.querySelector('svg[viewBox="0 0 720 216"] line[stroke-width="2.2"]');
+    expect(roiLine?.getAttribute('stroke')).toBe('var(--color-Buy)');
+
+    const donutCircles = Array.from(
+      container.querySelectorAll('svg[viewBox="0 0 42 42"] circle[stroke]'),
+    );
+    const donutStrokes = donutCircles.map((c) => c.getAttribute('stroke'));
+    expect(donutStrokes).toContain('var(--color-PrimaryYellow)');
+    expect(donutStrokes).toContain('var(--color-Buy)');
+    expect(donutStrokes).not.toContain('#FCD535');
+    expect(donutStrokes).not.toContain('#2EBD85');
+  });
 });

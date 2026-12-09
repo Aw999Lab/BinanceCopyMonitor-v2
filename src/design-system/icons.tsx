@@ -174,7 +174,7 @@ export function SquareActionSvg({
   kind: 'comment' | 'repost' | 'like' | 'view' | 'bookmark';
   active?: boolean;
 }) {
-  const stroke = active ? '#F0B90B' : 'currentColor';
+  const stroke = active ? 'var(--color-PrimaryYellow)' : 'currentColor';
   switch (kind) {
     case 'comment':
       return (
@@ -227,7 +227,7 @@ export function SquareActionSvg({
           width="15"
           height="15"
           viewBox="0 0 20 20"
-          fill={active ? '#F0B90B' : 'none'}
+          fill={active ? 'var(--color-PrimaryYellow)' : 'none'}
           aria-hidden="true"
         >
           <path
