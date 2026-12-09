@@ -4,6 +4,7 @@ import { HelpTip } from '../../design-system/HelpTip';
 import type {
   AnomalyKind,
   AnomalyRuleConfig,
+  AnomalyWsStatus,
   BcmBridge,
   DerivativesOverview,
   ElfAnomalyItem,
@@ -44,6 +45,7 @@ interface AnomalyRadarProps {
   onJumpToFuturesChart?: (symbol: string) => void;
   elfItems: ElfAnomalyItem[];
   liveLiqs: LiquidationOrderTick[];
+  anomalyWsStatus?: AnomalyWsStatus | null;
   rules: PriceAlertRule[];
   ruleConfig: AnomalyRuleConfig;
   voicePhoneEnabled: boolean;
@@ -334,6 +336,95 @@ function kindBadgeLabel(kind: AnomalyKind): string {
   }
 }
 
+function formatThresholdUsdCompact(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return '$0';
+  if (usd >= 1_000_000) return `$${(usd / 1_000_000).toFixed(usd % 1_000_000 === 0 ? 0 : 1)}M`;
+  if (usd >= 1_000) return `$${Math.round(usd / 1_000)}K`;
+  return `$${Math.round(usd)}`;
+}
+
+function liqDedupKey(l: LiquidationOrderTick): string {
+  return `${l.symbol}-${l.side}-${l.timestamp_ms}-${l.price}-${l.qty}`;
+}
+
+function getLiqStreamBadgeMeta(status: AnomalyWsStatus | null): { text: string; color: string } {
+  if (!status) {
+    return { text: '连接检测中', color: 'var(--color-TertiaryText)' };
+  }
+  const route = status.using_proxy ? '代理' : '直连';
+  if (!status.connected) {
+    return { text: '断连重连中', color: 'var(--color-Sell)' };
+  }
+  if (status.total_frames === 0) {
+    return { text: `已握手 (${route}) · 等待首包`, color: 'var(--color-PrimaryYellow)' };
+  }
+  return { text: `已连通 (${route}) · 实时收包中`, color: 'var(--color-Buy)' };
+}
+
+function getLiqTapeEmptyMessage(status: AnomalyWsStatus | null): string {
+  if (!status) {
+    return '正在检测全市场强平实时流连接状态...';
+  }
+  const route = status.using_proxy ? '代理' : '直连';
+  if (!status.connected) {
+    return `强平实时流未连接${status.last_error ? `（${status.last_error}）` : ''}，正在自动切换节点重试。`;
+  }
+  if (status.total_frames === 0) {
+    return `已接入 ${status.active_endpoint || '行情通道'}（${route}），暂未收到任何行情帧，正在等待数据或自动切换备用节点...`;
+  }
+  if (status.total_liq_events === 0) {
+    return `已连接全市场强平实时流（${route} · 已收包 ${status.total_frames} 帧），当前时段全市场暂未触发强平单，出现强平后将实时滚动展示。`;
+  }
+  return '已连接全市场强平实时流，等待下一笔强平单到达。';
+}
+
+function getEmptyElfFilterState(
+  filter: ElfFilter,
+  totalItems: number,
+  cfg: AnomalyRuleConfig,
+  enabledRuleCount: number,
+): { message: string; showAllBtn: boolean; showRulesBtn: boolean } {
+  if (totalItems === 0 || filter === 'ALL') {
+    return {
+      message: '短线精灵引擎正在实时扫描急涨急跌、整数关口、主力大单、连环爆仓与极端费率...',
+      showAllBtn: false,
+      showRulesBtn: false,
+    };
+  }
+  const singleLiq = formatThresholdUsdCompact(cfg.single_liq_usdt);
+  const cascadeLiq = formatThresholdUsdCompact(cfg.cascade_liq_60s_usdt);
+  const whaleUsd = formatThresholdUsdCompact(cfg.whale_trade_usdt);
+  switch (filter) {
+    case 'MOVE':
+      return {
+        message: `当前「急涨急跌」筛选暂无命中记录（引擎运行中 · 触发条件：1m 波动 >= ${cfg.rapid_move_1m_pct}%、5m 波动 >= ${cfg.rapid_move_5m_pct}%、整数关口或 24H 阶段极值）`,
+        showAllBtn: true,
+        showRulesBtn: false,
+      };
+    case 'WHALE_VOL':
+      return {
+        message: `当前「大单/放量」筛选暂无命中记录（引擎运行中 · 触发条件：单笔主力大单 >= ${whaleUsd} 或 1m 放量 >= ${cfg.volume_surge_mult}x）`,
+        showAllBtn: true,
+        showRulesBtn: false,
+      };
+    case 'DERIV':
+      return {
+        message: `当前「爆仓/费率/OI」筛选暂无命中记录（引擎运行中 · 触发条件：单笔爆仓 >= ${singleLiq}、60s 连环 >= ${cascadeLiq}、资金费率 >= ±${cfg.extreme_funding_pct}% 或 5m OI 突增 >= ${cfg.oi_surge_5m_pct}%）`,
+        showAllBtn: true,
+        showRulesBtn: false,
+      };
+    case 'TARGET':
+      return {
+        message:
+          enabledRuleCount > 0
+            ? `当前「点位预警」筛选暂无触发记录（已启用 ${enabledRuleCount} 条自定义点位闹钟，价格触及目标价后将在此显示）`
+            : '当前「点位预警」暂无触发记录，且暂未启用任何自定义点位闹钟',
+        showAllBtn: true,
+        showRulesBtn: enabledRuleCount === 0,
+      };
+  }
+}
+
 function matchesFilter(kind: AnomalyKind, filter: ElfFilter): boolean {
   if (filter === 'ALL') return true;
   if (filter === 'MOVE') {
@@ -538,6 +629,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   onJumpToFuturesChart,
   elfItems,
   liveLiqs,
+  anomalyWsStatus: propWsStatus,
   rules,
   ruleConfig,
   voicePhoneEnabled,
@@ -574,7 +666,33 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const [symbolInputError, setSymbolInputError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [localWsStatus, setLocalWsStatus] = useState<AnomalyWsStatus | null>(null);
   const reqSeqRef = useRef(0);
+  const effectiveWsStatus = propWsStatus !== undefined ? propWsStatus : localWsStatus;
+
+  useEffect(() => {
+    if (propWsStatus !== undefined) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void bridge
+      .getAnomalyWsStatus?.()
+      .then((status) => {
+        if (active && status) setLocalWsStatus(status);
+      })
+      .catch(() => {});
+    void bridge
+      .onAnomalyWsStatus?.((status) => {
+        if (active) setLocalWsStatus(status);
+      })
+      .then((fn) => {
+        if (!active) fn();
+        else unlisten = fn;
+      });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [bridge, propWsStatus]);
 
   const overview =
     overviewState && overviewState.symbol === symbol && overviewState.period === period
@@ -586,6 +704,35 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           initialBtcOverview.period === '5m'
         ? initialBtcOverview
         : null;
+
+  const eventSeqRef = useRef(0);
+  const hasMountedRef = useRef(false);
+  const prevOverviewRef = useRef<DerivativesOverview | null>(overview);
+  const overviewSeqRef = useRef(0);
+  const liveLiqSeenSeqRef = useRef<Map<string, number>>(new Map());
+
+  if (prevOverviewRef.current !== overview) {
+    prevOverviewRef.current = overview;
+    overviewSeqRef.current = ++eventSeqRef.current;
+  }
+
+  // Track logical arrival sequence for liveLiqs ticks (avoids exchange-vs-PC clock skew and same-ms ties)
+  const activeLiveKeys = new Set<string>();
+  for (const l of liveLiqs) {
+    const k = liqDedupKey(l);
+    activeLiveKeys.add(k);
+    if (!liveLiqSeenSeqRef.current.has(k)) {
+      liveLiqSeenSeqRef.current.set(k, hasMountedRef.current ? ++eventSeqRef.current : 0);
+    }
+  }
+  for (const k of Array.from(liveLiqSeenSeqRef.current.keys())) {
+    if (!activeLiveKeys.has(k)) {
+      liveLiqSeenSeqRef.current.delete(k);
+    }
+  }
+  useEffect(() => {
+    hasMountedRef.current = true;
+  }, []);
 
   // Price rule creator form
   const [ruleSym, setRuleSym] = useState<string>(() => propSymbolNorm ?? 'BTCUSDT');
@@ -697,7 +844,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     const seen = new Set<string>();
     const deduped: LiquidationOrderTick[] = [];
     for (const l of combined) {
-      const k = `${l.symbol}-${l.side}-${l.timestamp_ms}-${l.price}`;
+      const k = liqDedupKey(l);
       if (!seen.has(k)) {
         seen.add(k);
         deduped.push(l);
@@ -706,6 +853,47 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     }
     return deduped;
   }, [liveLiqs, overview]);
+
+  const { liqLong1hUsdt, liqShort1hUsdt } = useMemo(() => {
+    let longSum = overview?.liq_long_1h_usdt ?? 0;
+    let shortSum = overview?.liq_short_1h_usdt ?? 0;
+    if (overview && !overview.coinglass_api_enhanced) {
+      const cutoffMs = Math.max(0, Date.now() - 3_600_000);
+      const baseKeys = new Set(
+        (overview.recent_liquidations ?? []).map(liqDedupKey),
+      );
+      const ovSeq = overviewSeqRef.current;
+      for (const l of liveLiqs) {
+        if (l.symbol.toUpperCase() !== symbol || l.timestamp_ms < cutoffMs) {
+          continue;
+        }
+        const k = liqDedupKey(l);
+        if (baseKeys.has(k)) continue;
+        const seenSeq = liveLiqSeenSeqRef.current.get(k) ?? 0;
+        const isIncremental =
+          seenSeq > 0 ? seenSeq > ovSeq : l.timestamp_ms > overview.fetched_at_ms;
+        if (!isIncremental) continue;
+        baseKeys.add(k);
+        if (l.side.toUpperCase() === 'SELL') {
+          longSum += l.notional_usdt;
+        } else if (l.side.toUpperCase() === 'BUY') {
+          shortSum += l.notional_usdt;
+        }
+      }
+    }
+    return { liqLong1hUsdt: longSum, liqShort1hUsdt: shortSum };
+  }, [overview, liveLiqs, symbol]);
+
+  const liqStreamBadge = useMemo(
+    () => getLiqStreamBadgeMeta(effectiveWsStatus),
+    [effectiveWsStatus],
+  );
+  const liqDisconnected = Boolean(effectiveWsStatus && !effectiveWsStatus.connected);
+  const enabledRuleCount = useMemo(() => rules.filter((r) => r.enabled).length, [rules]);
+  const emptyElfState = useMemo(
+    () => getEmptyElfFilterState(elfFilter, elfItems.length, ruleConfig, enabledRuleCount),
+    [elfFilter, elfItems.length, ruleConfig, enabledRuleCount],
+  );
 
   const shortBands = useMemo(
     () => (overview?.liquidation_bands ?? []).filter((b) => b.is_short_liquidation),
@@ -1123,17 +1311,17 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               {
                 key: 'long',
                 title: '1H 多单强平爆仓',
-                value: overview?.liq_long_1h_usdt ?? 0,
+                value: liqLong1hUsdt,
                 color: 'var(--color-Sell)',
-                liveCaption: '启动后实时累计 · 多头止损',
+                liveCaption: liqDisconnected ? '强平流断连重试中 · 多头止损' : '启动后实时累计 · 多头止损',
                 cgCaption: '全网 1H 汇总 · 多头止损',
               },
               {
                 key: 'short',
                 title: '1H 空单强平爆仓',
-                value: overview?.liq_short_1h_usdt ?? 0,
+                value: liqShort1hUsdt,
                 color: 'var(--color-Buy)',
-                liveCaption: '启动后实时累计 · 空头轧空',
+                liveCaption: liqDisconnected ? '强平流断连重试中 · 空头轧空' : '启动后实时累计 · 空头轧空',
                 cgCaption: '全网 1H 汇总 · 空头轧空',
               },
             ].map((card) => (
@@ -1308,8 +1496,29 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
               {/* Live Forced Liquidations Stream */}
               <div className="ar-card num">
-                <div style={{ fontWeight: 700, marginBottom: 8 }}>
-                  全市场实时强平爆仓流水 (!forceOrder@arr)
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                    marginBottom: 4,
+                  }}
+                >
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span style={{ fontWeight: 700 }}>全市场实时强平爆仓流水</span>
+                    <HelpTip
+                      label="全市场实时强平爆仓流水"
+                      text={`全市场强平单到达即实时记录并滚动展示（强平流水本身无最低金额过滤）；右侧短线精灵仅推送单笔 >= ${formatThresholdUsdCompact(ruleConfig.single_liq_usdt)} 或 60s 连环 >= ${formatThresholdUsdCompact(ruleConfig.cascade_liq_60s_usdt)} 的大额爆仓异动。`}
+                    />
+                  </div>
+                  <span className="bn-badge-tag" style={{ color: liqStreamBadge.color }}>
+                    {liqStreamBadge.text}
+                  </span>
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginBottom: 8 }}>
+                  全量强平实时入流（无金额过滤门槛）· 精灵大额提醒阈值：单笔 &gt;= {formatThresholdUsdCompact(ruleConfig.single_liq_usdt)} / 60s 连环 &gt;= {formatThresholdUsdCompact(ruleConfig.cascade_liq_60s_usdt)}
                 </div>
                 <div className="bn-table-scroll">
                   <table className="bn-tbl ar-compact-tbl">
@@ -1378,7 +1587,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                       {mergedLiqs.length === 0 && (
                         <tr>
                           <td colSpan={onJumpToFuturesChart ? 6 : 5} style={{ color: 'var(--color-TertiaryText)' }}>
-                            已连接全网强平 WebSocket 流，捕获到大额爆仓时将实时滚动展示。
+                            {getLiqTapeEmptyMessage(effectiveWsStatus)}
                           </td>
                         </tr>
                       )}
@@ -1388,10 +1597,10 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               </div>
             </div>
 
-            {/* Right 396px Column: 1:1 Bicoin 短线精灵 Live Feed */}
+            {/* Right 396px Column: 短线精灵 Live Feed */}
             <aside className="ar-card ar-elf-aside">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                <span style={{ fontSize: 15, fontWeight: 700 }}>币coin 短线精灵实时异动流</span>
+                <span style={{ fontSize: 15, fontWeight: 700 }}>短线精灵实时异动流</span>
                 <button
                   type="button"
                   className="bn-tiny-btn"
@@ -1501,8 +1710,30 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 })}
 
                 {filteredElf.length === 0 && (
-                  <div style={{ padding: '24px 8px', textAlign: 'center', color: 'var(--color-TertiaryText)' }}>
-                    短线精灵引擎正在实时扫描急涨急跌、整数关口、主力大单、连环爆仓与极端费率...
+                  <div style={{ padding: '24px 8px', textAlign: 'center', color: 'var(--color-TertiaryText)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+                    <span>{emptyElfState.message}</span>
+                    {(emptyElfState.showAllBtn || emptyElfState.showRulesBtn) && (
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                        {emptyElfState.showAllBtn && (
+                          <button
+                            type="button"
+                            className="bn-tiny-btn"
+                            onClick={() => setElfFilter('ALL')}
+                          >
+                            查看全部异动 ({elfItems.length})
+                          </button>
+                        )}
+                        {emptyElfState.showRulesBtn && (
+                          <button
+                            type="button"
+                            className="bn-tiny-btn"
+                            onClick={() => setSubTab('rules')}
+                          >
+                            去设置点位预警
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

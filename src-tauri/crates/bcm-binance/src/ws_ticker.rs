@@ -9,24 +9,24 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_FSTREAM_WS_URLS: &[&str] = &[
-    "wss://fstream.binance.com/ws/!miniTicker@arr",
-    "wss://fstream.binance.info/ws/!miniTicker@arr",
-    "wss://fstream-auth.binance.com/ws/!miniTicker@arr",
+    "wss://fstream.binance.com/market/ws/!miniTicker@arr",
+    "wss://fstream.binance.info/market/ws/!miniTicker@arr",
+    "wss://fstream-auth.binance.com/market/ws/!miniTicker@arr",
 ];
 
 pub const DEFAULT_ANOMALY_WS_URLS: &[&str] = &[
-    "wss://fstream.binance.com/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
-    "wss://fstream.binance.info/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
-    "wss://fstream-auth.binance.com/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
+    "wss://fstream.binance.com/market/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
+    "wss://fstream.binance.info/market/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
+    "wss://fstream-auth.binance.com/market/stream?streams=!forceOrder@arr/btcusdt@aggTrade/ethusdt@aggTrade/solusdt@aggTrade/bnbusdt@aggTrade/dogeusdt@aggTrade",
 ];
 
 pub const DEFAULT_FSTREAM_WS_BASES: &[&str] = &[
@@ -37,6 +37,67 @@ pub const DEFAULT_FSTREAM_WS_BASES: &[&str] = &[
 
 const DEFAULT_WS_IDLE_ROTATE: Duration = Duration::from_secs(20);
 static WS_PREFER_FALLBACK_PROXY: AtomicBool = AtomicBool::new(false);
+
+/// Connection and packet-reception telemetry for the full-market anomaly & liquidation WS stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[serde(default)]
+#[ts(export)]
+pub struct AnomalyWsStatus {
+    pub connected: bool,
+    pub active_endpoint: String,
+    pub using_proxy: bool,
+    pub last_error: Option<String>,
+    #[ts(type = "number | null")]
+    pub connected_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub last_frame_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub last_liq_at_ms: Option<i64>,
+    #[ts(type = "number")]
+    pub total_frames: u64,
+    #[ts(type = "number")]
+    pub total_liq_events: u64,
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn sanitize_ws_endpoint_label(raw_url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return "ws-endpoint".to_string();
+    };
+    let host = parsed.host_str().unwrap_or("ws-endpoint");
+    let first_seg = parsed
+        .path_segments()
+        .and_then(|mut segs| segs.find(|s| !s.is_empty()))
+        .unwrap_or("");
+    if first_seg.is_empty() {
+        host.to_string()
+    } else {
+        format!("{host}/{first_seg}")
+    }
+}
+
+pub fn sanitize_ws_error(raw_err: &str) -> String {
+    let lower = raw_err.to_ascii_lowercase();
+    if lower.contains("no fallback proxy") {
+        "直连超时且未检测到可用系统代理".to_string()
+    } else if lower.contains("proxy") && lower.contains("timed out") {
+        "代理连接超时，正在切换节点重试".to_string()
+    } else if lower.contains("proxy") {
+        "代理通道握手失败，正在自动重试".to_string()
+    } else if lower.contains("timed out") {
+        "行情节点连接超时，正在切换备用节点".to_string()
+    } else if lower.contains("handshake") || lower.contains("302") || lower.contains("403") {
+        "节点握手受限，正在切换备用节点".to_string()
+    } else {
+        "强平实时流连接中断，正在自动重连".to_string()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FuturesWsEvent {
@@ -57,9 +118,17 @@ pub fn build_futures_market_ws_urls(symbol: &str, interval: &str) -> Vec<String>
         .iter()
         .map(|base| {
             format!(
-                "{base}/stream?streams={sym_lower}@kline_{int_trim}/{sym_lower}@depth20@100ms/{sym_lower}@aggTrade/{sym_lower}@trade/{sym_lower}@markPrice@1s"
+                "{base}/market/stream?streams={sym_lower}@kline_{int_trim}/{sym_lower}@aggTrade/{sym_lower}@trade/{sym_lower}@markPrice@1s"
             )
         })
+        .collect()
+}
+
+pub fn build_futures_public_ws_urls(symbol: &str) -> Vec<String> {
+    let sym_lower = symbol.trim().to_ascii_lowercase();
+    DEFAULT_FSTREAM_WS_BASES
+        .iter()
+        .map(|base| format!("{base}/public/stream?streams={sym_lower}@depth20@100ms"))
         .collect()
 }
 
@@ -233,7 +302,7 @@ pub fn spawn_futures_market_ws_stream(
             };
 
             match connect_res {
-                Ok(mut ws_stream) => {
+                Ok((mut ws_stream, _via_proxy)) => {
                     backoff_ms = 500;
                     let idle_sleep = tokio::time::sleep(DEFAULT_WS_IDLE_ROTATE);
                     tokio::pin!(idle_sleep);
@@ -379,12 +448,32 @@ pub fn spawn_anomaly_ws_stream(
     tx: mpsc::Sender<AnomalyWsEvent>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
-    spawn_anomaly_ws_stream_with_idle_timeout(
+    spawn_anomaly_ws_stream_with_idle_timeout_and_status(
         ws_urls,
         proxy_mode,
         min_whale_usdt,
         DEFAULT_WS_IDLE_ROTATE,
         tx,
+        None,
+        cancel,
+    )
+}
+
+pub fn spawn_anomaly_ws_stream_with_status(
+    ws_urls: Vec<String>,
+    proxy_mode: ProxyMode,
+    min_whale_usdt: f64,
+    tx: mpsc::Sender<AnomalyWsEvent>,
+    status_tx: watch::Sender<AnomalyWsStatus>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    spawn_anomaly_ws_stream_with_idle_timeout_and_status(
+        ws_urls,
+        proxy_mode,
+        min_whale_usdt,
+        DEFAULT_WS_IDLE_ROTATE,
+        tx,
+        Some(status_tx),
         cancel,
     )
 }
@@ -397,9 +486,80 @@ pub fn spawn_anomaly_ws_stream_with_idle_timeout(
     tx: mpsc::Sender<AnomalyWsEvent>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
+    spawn_anomaly_ws_stream_with_idle_timeout_and_status(
+        ws_urls,
+        proxy_mode,
+        min_whale_usdt,
+        idle_rotate,
+        tx,
+        None,
+        cancel,
+    )
+}
+
+fn update_status_if_active(
+    status_tx: Option<&watch::Sender<AnomalyWsStatus>>,
+    cancel: &CancellationToken,
+    f: impl FnOnce(&mut AnomalyWsStatus),
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    if let Some(tx) = status_tx {
+        tx.send_modify(f);
+    }
+}
+
+async fn process_anomaly_payload(
+    raw: &str,
+    min_whale_usdt: f64,
+    tx: &mpsc::Sender<AnomalyWsEvent>,
+    status_tx: Option<&watch::Sender<AnomalyWsStatus>>,
+    cancel: &CancellationToken,
+) -> bool {
+    let parsed = parse_anomaly_ws_frame(raw, min_whale_usdt);
+    let is_liq = matches!(parsed, Some(AnomalyWsEvent::Liquidation(_)));
+    let now_ms = now_epoch_ms();
+    update_status_if_active(status_tx, cancel, |st| {
+        st.total_frames = st.total_frames.saturating_add(1);
+        st.last_frame_at_ms = Some(now_ms);
+        if is_liq {
+            st.total_liq_events = st.total_liq_events.saturating_add(1);
+            st.last_liq_at_ms = Some(now_ms);
+        }
+    });
+    if let Some(ev) = parsed {
+        let send_res = tokio::select! {
+            _ = cancel.cancelled() => return false,
+            res = tx.send(ev) => res,
+        };
+        if send_res.is_err() {
+            update_status_if_active(status_tx, cancel, |st| {
+                st.connected = false;
+                st.last_error = Some("强平实时流接收通道已关闭".to_string());
+            });
+            return false;
+        }
+    }
+    true
+}
+
+pub fn spawn_anomaly_ws_stream_with_idle_timeout_and_status(
+    ws_urls: Vec<String>,
+    proxy_mode: ProxyMode,
+    min_whale_usdt: f64,
+    idle_rotate: Duration,
+    tx: mpsc::Sender<AnomalyWsEvent>,
+    status_tx: Option<watch::Sender<AnomalyWsStatus>>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
     ensure_rustls_provider();
     tokio::spawn(async move {
         if ws_urls.is_empty() {
+            update_status_if_active(status_tx.as_ref(), &cancel, |st| {
+                st.connected = false;
+                st.last_error = Some("未配置强平实时流节点".to_string());
+            });
             return;
         }
         let mut idx = 0usize;
@@ -410,6 +570,7 @@ pub fn spawn_anomaly_ws_stream_with_idle_timeout(
 
         while !cancel.is_cancelled() {
             let target_url = &ws_urls[idx % ws_urls.len()];
+            let endpoint_label = sanitize_ws_endpoint_label(target_url);
             idx = idx.wrapping_add(1);
 
             let connect_res = tokio::select! {
@@ -418,23 +579,49 @@ pub fn spawn_anomaly_ws_stream_with_idle_timeout(
             };
 
             match connect_res {
-                Ok(mut ws_stream) => {
-                    backoff_ms = 500;
+                Ok((mut ws_stream, via_proxy)) => {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let conn_ms = now_epoch_ms();
+                    let connected_at_instant = tokio::time::Instant::now();
+                    let mut received_any_frame = false;
+                    update_status_if_active(status_tx.as_ref(), &cancel, |st| {
+                        st.connected = true;
+                        st.active_endpoint = endpoint_label.clone();
+                        st.using_proxy = via_proxy;
+                        st.last_error = None;
+                        st.connected_at_ms = Some(conn_ms);
+                    });
                     let idle_sleep = tokio::time::sleep(idle_rotate);
                     let ping_sleep = tokio::time::sleep(ping_interval);
                     tokio::pin!(idle_sleep);
                     tokio::pin!(ping_sleep);
                     loop {
                         let next_msg = tokio::select! {
+                            biased;
                             _ = cancel.cancelled() => return,
-                            _ = &mut idle_sleep => break,
+                            _ = &mut idle_sleep => {
+                                update_status_if_active(status_tx.as_ref(), &cancel, |st| {
+                                    st.connected = false;
+                                    st.last_error = Some("当前节点长时间无数据响应，正在自动切换备用节点".to_string());
+                                });
+                                break;
+                            }
                             _ = &mut ping_sleep => {
-                                let ping_res = tokio::time::timeout(
-                                    ping_write_timeout,
-                                    ws_stream.send(Message::Ping(Vec::new())),
-                                )
-                                .await;
+                                let ping_res = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return,
+                                    res = tokio::time::timeout(
+                                        ping_write_timeout,
+                                        ws_stream.send(Message::Ping(Vec::new())),
+                                    ) => res,
+                                };
                                 if !matches!(ping_res, Ok(Ok(()))) {
+                                    update_status_if_active(status_tx.as_ref(), &cancel, |st| {
+                                        st.connected = false;
+                                        st.last_error = Some("心跳发送失败，正在自动重连".to_string());
+                                    });
                                     break;
                                 }
                                 ping_sleep
@@ -446,24 +633,24 @@ pub fn spawn_anomaly_ws_stream_with_idle_timeout(
                         };
                         match next_msg {
                             Some(Ok(Message::Text(txt))) => {
+                                received_any_frame = true;
+                                backoff_ms = 500;
                                 let now = tokio::time::Instant::now();
                                 idle_sleep.as_mut().reset(now + idle_rotate);
                                 ping_sleep.as_mut().reset(now + ping_interval);
-                                if let Some(ev) = parse_anomaly_ws_frame(&txt, min_whale_usdt) {
-                                    if tx.send(ev).await.is_err() {
-                                        return;
-                                    }
+                                if !process_anomaly_payload(&txt, min_whale_usdt, &tx, status_tx.as_ref(), &cancel).await {
+                                    return;
                                 }
                             }
                             Some(Ok(Message::Binary(bin))) => {
+                                received_any_frame = true;
+                                backoff_ms = 500;
                                 let now = tokio::time::Instant::now();
                                 idle_sleep.as_mut().reset(now + idle_rotate);
                                 ping_sleep.as_mut().reset(now + ping_interval);
                                 if let Ok(txt) = std::str::from_utf8(&bin) {
-                                    if let Some(ev) = parse_anomaly_ws_frame(txt, min_whale_usdt) {
-                                        if tx.send(ev).await.is_err() {
-                                            return;
-                                        }
+                                    if !process_anomaly_payload(txt, min_whale_usdt, &tx, status_tx.as_ref(), &cancel).await {
+                                        return;
                                     }
                                 }
                             }
@@ -471,7 +658,16 @@ pub fn spawn_anomaly_ws_stream_with_idle_timeout(
                                 let now = tokio::time::Instant::now();
                                 idle_sleep.as_mut().reset(now + idle_rotate);
                                 ping_sleep.as_mut().reset(now + ping_interval);
-                                if !send_ws_pong(&mut ws_stream, payload, ping_write_timeout).await {
+                                let pong_ok = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return,
+                                    ok = send_ws_pong(&mut ws_stream, payload, ping_write_timeout) => ok,
+                                };
+                                if !pong_ok {
+                                    update_status_if_active(status_tx.as_ref(), &cancel, |st| {
+                                        st.connected = false;
+                                        st.last_error = Some("节点心跳响应超时，正在自动重连".to_string());
+                                    });
                                     break;
                                 }
                             }
@@ -480,12 +676,31 @@ pub fn spawn_anomaly_ws_stream_with_idle_timeout(
                                 idle_sleep.as_mut().reset(now + idle_rotate);
                                 ping_sleep.as_mut().reset(now + ping_interval);
                             }
-                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                                update_status_if_active(status_tx.as_ref(), &cancel, |st| {
+                                    st.connected = false;
+                                    st.last_error = Some("强平实时流连接断开，正在切换节点重连".to_string());
+                                });
+                                break;
+                            }
                             _ => {}
                         }
                     }
+                    if !received_any_frame && connected_at_instant.elapsed() < Duration::from_secs(1) {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
+                        backoff_ms = (backoff_ms * 2).min(10_000);
+                    }
                 }
-                Err(_) => {
+                Err(err) => {
+                    let clean_err = sanitize_ws_error(&err);
+                    update_status_if_active(status_tx.as_ref(), &cancel, |st| {
+                        st.connected = false;
+                        st.active_endpoint = endpoint_label;
+                        st.last_error = Some(clean_err);
+                    });
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
@@ -1063,28 +1278,31 @@ fn system_proxy_spec() -> Option<ProxySpec> {
 async fn connect_ws_with_optional_proxy(
     target_url: &str,
     proxy_mode: &ProxyMode,
-) -> Result<WebSocketStream<MaybeTlsStream<WsUnderlyingStream>>, String> {
+) -> Result<(WebSocketStream<MaybeTlsStream<WsUnderlyingStream>>, bool), String> {
     let timeout_dur = Duration::from_secs(5);
 
     match proxy_mode {
         ProxyMode::CustomProxy { url } => {
             let proxy = parse_proxy_url_spec(url)?;
-            tokio::time::timeout(timeout_dur, connect_ws_via_proxy(target_url, &proxy))
+            let ws = tokio::time::timeout(timeout_dur, connect_ws_via_proxy(target_url, &proxy))
                 .await
-                .map_err(|_| "ws proxy connect timed out".to_string())?
+                .map_err(|_| "ws proxy connect timed out".to_string())??;
+            Ok((ws, true))
         }
         ProxyMode::SystemProxy => {
             if let Some(proxy) = system_proxy_spec() {
-                return tokio::time::timeout(
+                let ws = tokio::time::timeout(
                     timeout_dur,
                     connect_ws_via_proxy(target_url, &proxy),
                 )
                 .await
-                .map_err(|_| "ws system proxy connect timed out".to_string())?;
+                .map_err(|_| "ws system proxy connect timed out".to_string())??;
+                return Ok((ws, true));
             }
-            tokio::time::timeout(timeout_dur, connect_ws_direct(target_url))
+            let ws = tokio::time::timeout(timeout_dur, connect_ws_direct(target_url))
                 .await
-                .map_err(|_| "ws connect timed out".to_string())?
+                .map_err(|_| "ws connect timed out".to_string())??;
+            Ok((ws, false))
         }
         ProxyMode::DirectFirstAuto => {
             if WS_PREFER_FALLBACK_PROXY.load(Ordering::Relaxed) {
@@ -1093,7 +1311,7 @@ async fn connect_ws_with_optional_proxy(
                         tokio::time::timeout(timeout_dur, connect_ws_via_proxy(target_url, &proxy))
                             .await
                     {
-                        return Ok(ws);
+                        return Ok((ws, true));
                     }
                     WS_PREFER_FALLBACK_PROXY.store(false, Ordering::Relaxed);
                 }
@@ -1102,17 +1320,18 @@ async fn connect_ws_with_optional_proxy(
             if let Ok(Ok(ws)) =
                 tokio::time::timeout(direct_timeout, connect_ws_direct(target_url)).await
             {
-                return Ok(ws);
+                return Ok((ws, false));
             }
             if let Some(proxy) = system_proxy_spec() {
                 let res =
                     tokio::time::timeout(timeout_dur, connect_ws_via_proxy(target_url, &proxy))
                         .await
                         .map_err(|_| "ws fallback proxy connect timed out".to_string())?;
-                if res.is_ok() {
+                if let Ok(ws) = res {
                     WS_PREFER_FALLBACK_PROXY.store(true, Ordering::Relaxed);
+                    return Ok((ws, true));
                 }
-                return res;
+                return res.map(|ws| (ws, true));
             }
             Err("direct ws connect failed and no fallback proxy configured".into())
         }
@@ -1167,7 +1386,7 @@ pub fn spawn_mini_ticker_stream_with_idle_timeout(
             };
 
             match connect_res {
-                Ok(mut ws_stream) => {
+                Ok((mut ws_stream, _via_proxy)) => {
                     backoff_ms = 500;
                     let idle_sleep = tokio::time::sleep(idle_rotate);
                     tokio::pin!(idle_sleep);
@@ -1309,7 +1528,9 @@ mod tests {
     #[test]
     fn test_parse_futures_market_ws_frames_kline_depth_and_trade_plus_info_mirror() {
         let urls = build_futures_market_ws_urls("BTCUSDT", "15m");
-        assert!(urls.iter().any(|u| u.contains("fstream.binance.info/stream?streams=btcusdt@kline_15m/btcusdt@depth20@100ms/btcusdt@aggTrade")));
+        assert!(urls.iter().any(|u| u.contains("fstream.binance.info/market/stream?streams=btcusdt@kline_15m/btcusdt@aggTrade/btcusdt@trade/btcusdt@markPrice@1s")));
+        let public_urls = build_futures_public_ws_urls("BTCUSDT");
+        assert!(public_urls.iter().any(|u| u.contains("fstream.binance.info/public/stream?streams=btcusdt@depth20@100ms")));
 
         let kline_raw = r#"{"stream":"btcusdt@kline_15m","data":{"e":"kline","E":1796454000000,"s":"BTCUSDT","k":{"t":1796453700000,"T":1796454599999,"s":"BTCUSDT","i":"15m","o":"96100.0","c":"96420.5","h":"96500.0","l":"96050.0","v":"125.4","x":false,"q":"12050000.0"}}}"#;
         match parse_futures_market_ws_frame(kline_raw).expect("kline frame") {
@@ -1946,6 +2167,110 @@ mod tests {
 
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[test]
+    fn test_default_ws_urls_use_binance_2026_market_and_public_routes() {
+        assert!(DEFAULT_FSTREAM_WS_URLS
+            .iter()
+            .all(|u| u.contains("/market/ws/!miniTicker@arr")));
+        assert!(DEFAULT_ANOMALY_WS_URLS
+            .iter()
+            .all(|u| u.contains("/market/stream?streams=!forceOrder@arr")));
+        let market = build_futures_market_ws_urls("ETHUSDT", "5m");
+        assert!(market
+            .iter()
+            .all(|u| u.contains("/market/stream?streams=ethusdt@kline_5m/")
+                && !u.contains("depth20@100ms")));
+        let public = build_futures_public_ws_urls("ETHUSDT");
+        assert!(public
+            .iter()
+            .all(|u| u.contains("/public/stream?streams=ethusdt@depth20@100ms")));
+    }
+
+    #[tokio::test]
+    async fn test_anomaly_ws_status_tracks_connection_frames_liquidations_and_sanitizes_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let small_agg = r#"{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1796454001000,"s":"BTCUSDT","p":"45000.0","q":"0.01","T":1796454001000,"m":false}}"#;
+                let force_frame = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1796454002000,"o":{"s":"ETHUSDT","S":"SELL","o":"LIMIT","q":"12.0","p":"3000.0","ap":"2995.0","X":"FILLED","T":1796454002005}}}"#;
+                let _ = ws.send(Message::Text(small_agg.into())).await;
+                let _ = ws.send(Message::Text(force_frame.into())).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        });
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let (status_tx, status_rx) = watch::channel(AnomalyWsStatus::default());
+        let cancel = CancellationToken::new();
+        let handle = spawn_anomaly_ws_stream_with_status(
+            vec![format!("ws://{addr}/market/stream?streams=!forceOrder@arr")],
+            ProxyMode::DirectFirstAuto,
+            250_000.0,
+            tx,
+            status_tx,
+            cancel.clone(),
+        );
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("recv timeout")
+            .expect("liq event");
+        assert!(matches!(ev, AnomalyWsEvent::Liquidation(ref l) if l.symbol == "ETHUSDT"));
+
+        let st = status_rx.borrow().clone();
+        assert!(st.connected);
+        assert_eq!(st.active_endpoint, "127.0.0.1/market");
+        assert!(!st.using_proxy);
+        assert!(st.total_frames >= 2, "must count aggTrade + forceOrder frames, got {}", st.total_frames);
+        assert_eq!(st.total_liq_events, 1);
+        assert!(st.last_frame_at_ms.is_some());
+        assert!(st.last_liq_at_ms.is_some());
+        assert!(st.last_error.is_none());
+
+        let sanitized_proxy_err = sanitize_ws_error("ws proxy connect failed: http://user:secret@127.0.0.1:7897 timed out");
+        assert!(!sanitized_proxy_err.contains("secret"));
+        assert!(!sanitized_proxy_err.contains("7897"));
+
+        // Cancelled task must never overwrite shared status_tx after cancellation
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_anomaly_ws_task_never_overwrites_new_stream_status() {
+        let (tx, _rx) = mpsc::channel(8);
+        let (status_tx, status_rx) = watch::channel(AnomalyWsStatus::default());
+        let old_cancel = CancellationToken::new();
+
+        // Bind and close immediately so accept returns, or point to an unreachable port
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+
+        let old_handle = spawn_anomaly_ws_stream_with_idle_timeout_and_status(
+            vec![format!("ws://{addr}/market/stream")],
+            ProxyMode::DirectFirstAuto,
+            250_000.0,
+            Duration::from_millis(200),
+            tx,
+            Some(status_tx.clone()),
+            old_cancel.clone(),
+        );
+        old_cancel.cancel();
+        status_tx.send_modify(|st| {
+            st.connected = true;
+            st.active_endpoint = "fstream.binance.com/market".to_string();
+            st.last_error = None;
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), old_handle).await;
+
+        let st = status_rx.borrow().clone();
+        assert!(st.connected, "cancelled old WS task must not overwrite new stream connected=true");
+        assert!(st.last_error.is_none(), "cancelled old WS task must not overwrite last_error");
     }
 
     #[tokio::test]

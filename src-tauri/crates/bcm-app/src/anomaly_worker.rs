@@ -1,16 +1,62 @@
 use crate::commands::{present_alert_on_host, AppCoreState};
 use bcm_anomaly::{
     AnomalyEmission, AnomalyKind, AnomalyRuleConfig, DerivativesOverview, ElfAnomalyItem,
-    FundingRateRankItem, PriceAlertRule, ShortTermElfEngine,
+    FundingRateRankItem, LiquidationOrderTick, PriceAlertRule, ShortTermElfEngine,
 };
-use bcm_binance::{AnomalyWsEvent, BinanceNetError};
+use bcm_binance::{AnomalyWsEvent, AnomalyWsStatus, BinanceNetError};
 use bcm_core::TickerTick;
 use bcm_storage::Storage;
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
+
+const MAX_RECENT_LIQUIDATION_TICKS: usize = 4_000;
+const RECENT_LIQUIDATION_WINDOW_MS: i64 = 3_600_000;
+
+pub fn push_recent_liquidation(
+    liqs: &mut VecDeque<LiquidationOrderTick>,
+    mut liq: LiquidationOrderTick,
+    now_ms: i64,
+) -> LiquidationOrderTick {
+    if liq.timestamp_ms <= 0 {
+        liq.timestamp_ms = now_ms;
+    }
+    liqs.push_back(liq.clone());
+    while let Some(front) = liqs.front() {
+        let expired = now_ms > 0
+            && front.timestamp_ms > 0
+            && now_ms.saturating_sub(front.timestamp_ms) > RECENT_LIQUIDATION_WINDOW_MS;
+        if expired || liqs.len() > MAX_RECENT_LIQUIDATION_TICKS {
+            liqs.pop_front();
+        } else {
+            break;
+        }
+    }
+    liq
+}
+
+fn should_emit_ws_status(
+    prev: Option<&AnomalyWsStatus>,
+    next: &AnomalyWsStatus,
+    elapsed: Duration,
+) -> bool {
+    let Some(p) = prev else {
+        return true;
+    };
+    if p.connected != next.connected
+        || p.active_endpoint != next.active_endpoint
+        || p.using_proxy != next.using_proxy
+        || p.last_error != next.last_error
+        || (p.total_frames == 0 && next.total_frames > 0)
+        || (p.total_liq_events == 0 && next.total_liq_events > 0)
+    {
+        return true;
+    }
+    p != next && elapsed >= Duration::from_secs(5)
+}
 
 const PRIORITY_ANOMALY_SYMBOLS: &[&str] = &[
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "DOGEUSDT", "XRPUSDT", "SUIUSDT", "ADAUSDT",
@@ -407,6 +453,7 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
     });
 
     // Sub-millisecond non-blocking stream coordinator task
+    let mut ws_status_rx = state.anomaly_ws_status_tx.subscribe();
     tauri::async_runtime::spawn(async move {
         let mut coord = AnomalyRuntimeCoordinator::new();
         let startup_ms = SystemTime::now()
@@ -414,10 +461,26 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         coord.seed_from_storage(&state.storage, startup_ms);
+        let initial_status = ws_status_rx.borrow_and_update().clone();
+        let mut last_emitted_status: Option<AnomalyWsStatus> = None;
+        let mut last_status_emit_at = Instant::now() - Duration::from_secs(10);
+        if initial_status != AnomalyWsStatus::default() {
+            last_emitted_status = Some(initial_status.clone());
+            last_status_emit_at = Instant::now();
+            let _ = app.emit("anomaly-ws-status", &initial_status);
+        }
 
         loop {
             tokio::select! {
                 _ = state.shutdown.cancelled() => break,
+                Ok(()) = ws_status_rx.changed() => {
+                    let current = ws_status_rx.borrow_and_update().clone();
+                    if should_emit_ws_status(last_emitted_status.as_ref(), &current, last_status_emit_at.elapsed()) {
+                        last_emitted_status = Some(current.clone());
+                        last_status_emit_at = Instant::now();
+                        let _ = app.emit("anomaly-ws-status", &current);
+                    }
+                }
                 tick_msg = tick_rx.recv() => {
                     match tick_msg {
                         Ok(batch) => {
@@ -432,14 +495,15 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                 }
                 Some(ws_ev) = ws_rx.recv() => {
                     if let AnomalyWsEvent::Liquidation(ref liq) = ws_ev {
-                        {
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        let normalized_liq = {
                             let mut liqs = state.recent_liquidations.write().await;
-                            liqs.push_back(liq.clone());
-                            while liqs.len() > 200 {
-                                liqs.pop_front();
-                            }
-                        }
-                        let _ = app.emit("liquidation-tick", liq);
+                            push_recent_liquidation(&mut liqs, liq.clone(), now_ms)
+                        };
+                        let _ = app.emit("liquidation-tick", &normalized_liq);
                     }
                     if let Some(em) = coord.process_ws_event_with_state(&state, &ws_ev) {
                         emit_and_dispatch_nonblocking(&app, &state, vec![em]);
@@ -945,6 +1009,46 @@ mod tests {
         assert!(
             hit.item.detail.contains("AI用户测试"),
             "Emitted alert detail must include preserved tactical note"
+        );
+    }
+
+    #[test]
+    fn test_recent_liquidations_retains_full_1h_window_beyond_200_events() {
+        let mut liqs = VecDeque::new();
+        let now_ms = 10_000_000_i64;
+        // Expired >1h entry must be evicted
+        push_recent_liquidation(
+            &mut liqs,
+            LiquidationOrderTick {
+                symbol: "OLDUSDT".into(),
+                side: "SELL".into(),
+                price: 10.0,
+                qty: 100.0,
+                notional_usdt: 1_000.0,
+                timestamp_ms: now_ms - 3_700_000,
+            },
+            now_ms,
+        );
+        // Push 320 valid events inside the 1h window (previously truncated at 200)
+        for i in 0..320_i64 {
+            push_recent_liquidation(
+                &mut liqs,
+                LiquidationOrderTick {
+                    symbol: if i == 0 { "BTCUSDT".into() } else { "ALTUSDT".into() },
+                    side: "SELL".into(),
+                    price: 50_000.0,
+                    qty: 1.0,
+                    notional_usdt: 50_000.0,
+                    timestamp_ms: now_ms - 3_500_000 + i * 1_000,
+                },
+                now_ms,
+            );
+        }
+        assert_eq!(liqs.len(), 320);
+        assert!(!liqs.iter().any(|l| l.symbol == "OLDUSDT"));
+        assert!(
+            liqs.iter().any(|l| l.symbol == "BTCUSDT"),
+            "BTCUSDT liquidation from 58m ago inside 1H window must not be evicted at 200"
         );
     }
 }

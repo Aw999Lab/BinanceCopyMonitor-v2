@@ -343,6 +343,7 @@ pub fn run() {
             commands::get_derivatives_overview,
             commands::list_elf_anomalies,
             commands::get_anomaly_rule_config,
+            commands::get_anomaly_ws_status,
             commands::save_anomaly_rule_config,
             commands::list_price_alert_rules,
             commands::upsert_price_alert_rule,

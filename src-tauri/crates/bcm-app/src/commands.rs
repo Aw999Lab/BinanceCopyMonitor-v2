@@ -3,14 +3,14 @@ use bcm_anomaly::{
     LiquidationOrderTick, PriceAlertRule,
 };
 use bcm_binance::{
-    build_futures_market_ws_urls, normalize_coin_filter, normalize_kline_interval,
-    spawn_anomaly_ws_stream, spawn_futures_market_ws_stream, spawn_mini_ticker_stream_with_proxy,
-    validate_futures_symbol, AnomalyWsEvent, BinanceNetError, CopyTradeClient,
-    DerivativesClient, DerivativesHttpPool, EndpointPool, FuturesMarketClient,
-    FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery, PersonalAccountClient,
-    SquareClient, SquareCommentsPage, SquareFeedPage, SquareFeedQuery, SquareFeedTab, SquarePost,
-    TraderFullSnapshot, DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
-    DEFAULT_FSTREAM_WS_URLS,
+    build_futures_market_ws_urls, build_futures_public_ws_urls, normalize_coin_filter,
+    normalize_kline_interval, spawn_anomaly_ws_stream_with_status, spawn_futures_market_ws_stream,
+    spawn_mini_ticker_stream_with_proxy, validate_futures_symbol, AnomalyWsEvent, AnomalyWsStatus,
+    BinanceNetError, CopyTradeClient, DerivativesClient, DerivativesHttpPool, EndpointPool,
+    FuturesMarketClient, FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery,
+    PersonalAccountClient, SquareClient, SquareCommentsPage, SquareFeedPage, SquareFeedQuery,
+    SquareFeedTab, SquarePost, TraderFullSnapshot, DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS,
+    DEFAULT_FAPI_ENDPOINTS, DEFAULT_FSTREAM_WS_URLS,
 };
 use bcm_core::{
     compare_personal_vs_trader, redact_secret, AlertCategory, AlertEvent, AlertSeverity,
@@ -36,7 +36,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 #[cfg(desktop)]
 use tauri::{Manager, PhysicalPosition};
-use tokio::sync::{broadcast, mpsc, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
@@ -348,6 +348,7 @@ pub struct AppCoreState {
     pub ticker_tx: broadcast::Sender<Vec<TickerTick>>,
     pub anomaly_ws_tx: mpsc::Sender<AnomalyWsEvent>,
     pub anomaly_ws_rx: Mutex<Option<mpsc::Receiver<AnomalyWsEvent>>>,
+    pub anomaly_ws_status_tx: watch::Sender<AnomalyWsStatus>,
     pub funding_cache: RwLock<Vec<FundingRateRankItem>>,
     pub derivatives_cache: RwLock<HashMap<(String, String), DerivativesOverview>>,
     pub derivatives_inflight: tokio::sync::Mutex<InflightLockMap>,
@@ -365,6 +366,7 @@ pub struct AppCoreState {
     pub futures_stream_lock: Mutex<()>,
     pub last_ws_mini_ticker_ms: Arc<AtomicI64>,
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
+    pub ws_stream_lock: Mutex<()>,
     pub proxy_probe_cancel: Mutex<Option<CancellationToken>>,
     pub overlay_gen: Arc<OverlayGeneration>,
     pub last_popup_at_ms: Mutex<i64>,
@@ -438,6 +440,7 @@ impl AppCoreState {
         };
         let (ticker_tx, _) = broadcast::channel(32);
         let (anomaly_ws_tx, anomaly_ws_rx) = mpsc::channel(256);
+        let (anomaly_ws_status_tx, _) = watch::channel(AnomalyWsStatus::default());
 
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -472,6 +475,7 @@ impl AppCoreState {
             ticker_tx,
             anomaly_ws_tx,
             anomaly_ws_rx: Mutex::new(Some(anomaly_ws_rx)),
+            anomaly_ws_status_tx,
             funding_cache: RwLock::new(Vec::new()),
             derivatives_cache: RwLock::new(HashMap::new()),
             derivatives_inflight: tokio::sync::Mutex::new(HashMap::new()),
@@ -489,6 +493,7 @@ impl AppCoreState {
             futures_stream_lock: Mutex::new(()),
             last_ws_mini_ticker_ms: Arc::new(AtomicI64::new(0)),
             ws_worker_cancel: Mutex::new(None),
+            ws_stream_lock: Mutex::new(()),
             proxy_probe_cancel: Mutex::new(None),
             overlay_gen: Arc::new(OverlayGeneration::default()),
             last_popup_at_ms: Mutex::new(0),
@@ -1222,9 +1227,16 @@ impl AppCoreState {
         }
 
         let ws_urls = build_futures_market_ws_urls(&symbol, &interval);
+        let public_urls = build_futures_public_ws_urls(&symbol);
         let (tx, mut rx) = mpsc::channel::<FuturesWsEvent>(256);
         std::mem::drop(spawn_futures_market_ws_stream(
             ws_urls,
+            proxy_mode.clone(),
+            tx.clone(),
+            child_cancel.clone(),
+        ));
+        std::mem::drop(spawn_futures_market_ws_stream(
+            public_urls,
             proxy_mode,
             tx,
             child_cancel.clone(),
@@ -1331,6 +1343,10 @@ impl AppCoreState {
     }
 
     pub fn restart_ws_stream(&self, proxy_mode: ProxyMode) {
+        let _stream_guard = self
+            .ws_stream_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let rt = tauri::async_runtime::handle();
         let _rt_guard = rt.inner().enter();
         let child_cancel = self.shutdown.child_token();
@@ -1387,11 +1403,18 @@ impl AppCoreState {
             let cfg = self.get_anomaly_config_cached();
             (cfg.whale_trade_usdt * 0.5).clamp(1_000.0, 250_000.0)
         };
-        std::mem::drop(spawn_anomaly_ws_stream(
+        self.anomaly_ws_status_tx.send_modify(|st| {
+            st.connected = false;
+            st.using_proxy = false;
+            st.connected_at_ms = None;
+            st.last_error = None;
+        });
+        std::mem::drop(spawn_anomaly_ws_stream_with_status(
             anomaly_urls,
             proxy_mode.clone(),
             min_whale_usdt,
             self.anomaly_ws_tx.clone(),
+            self.anomaly_ws_status_tx.clone(),
             child_cancel,
         ));
         self.restart_futures_ws_stream(proxy_mode);
@@ -2292,6 +2315,13 @@ pub async fn get_anomaly_rule_config(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<AnomalyRuleConfig, String> {
     Ok(state.get_anomaly_config_cached())
+}
+
+#[tauri::command]
+pub async fn get_anomaly_ws_status(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<AnomalyWsStatus, String> {
+    Ok(state.anomaly_ws_status_tx.borrow().clone())
 }
 
 pub fn validate_anomaly_rule_config(config: &AnomalyRuleConfig) -> Result<(), String> {
