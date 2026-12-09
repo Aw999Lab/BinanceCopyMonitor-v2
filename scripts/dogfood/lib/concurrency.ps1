@@ -13,19 +13,35 @@ function Get-BcmAncestorProcessIds {
 }
 
 function Test-DogfoodProcessCommandLine {
-    param([string]$CommandLine)
+    param(
+        [string]$CommandLine,
+        [int]$Port = 0
+    )
     if ([string]::IsNullOrWhiteSpace($CommandLine)) {
         return $false
     }
-    return [bool]($CommandLine -match "dogfood[\\/](run|launch-smoke|ensure-sandbox)\.ps1|scripts[\\/](smoke-launch|release)\.ps1")
+    if ($CommandLine -notmatch "dogfood[\\/](run|launch-smoke|ensure-sandbox)\.ps1|scripts[\\/](smoke-launch|release)\.ps1") {
+        return $false
+    }
+    if ($Port -gt 0 -and ($CommandLine -match "dogfood[\\/](run|launch-smoke|ensure-sandbox)\.ps1") -and ($CommandLine -notmatch "scripts[\\/](smoke-launch|release)\.ps1")) {
+        $otherPort = 9333
+        if ($CommandLine -match "-Port[:\s]+(\d+)") {
+            $otherPort = [int]$matches[1]
+        }
+        if ($otherPort -ne $Port) {
+            return $false
+        }
+    }
+    return $true
 }
 
 function Get-ConcurrentDogfoodProcess {
+    param([int]$Port = 0)
     $ancestorIds = Get-BcmAncestorProcessIds -StartPid $PID
     return @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object {
             ($ancestorIds -notcontains [int]$_.ProcessId) -and
-            (Test-DogfoodProcessCommandLine -CommandLine $_.CommandLine)
+            (Test-DogfoodProcessCommandLine -CommandLine $_.CommandLine -Port $Port)
         })
 }
 
@@ -348,7 +364,19 @@ function Test-AiUserLockActive {
                     "x-antigravity-csrf-token" = $env:ANTIGRAVITY_CSRF_TOKEN
                 }
                 $body = @{ conversationId = $convId } | ConvertTo-Json -Compress
-                $conv = Invoke-RestMethod -Method Post -Uri "$baseUrl/GetConversation" -Headers $headers -Body $body -TimeoutSec 3
+                $conv = $null
+                $lastLsErr = $null
+                for ($attempt = 1; $attempt -le 2; $attempt++) {
+                    try {
+                        $conv = Invoke-RestMethod -Method Post -Uri "$baseUrl/GetConversation" -Headers $headers -Body $body -TimeoutSec 3
+                        $lastLsErr = $null
+                        break
+                    } catch {
+                        $lastLsErr = $_
+                        if ($attempt -lt 2) { Start-Sleep -Milliseconds 300 }
+                    }
+                }
+                if ($null -ne $lastLsErr) { throw $lastLsErr }
                 $hasNested = ($null -ne $conv) -and ($conv.PSObject.Properties.Name -contains "conversation") -and ($null -ne $conv.conversation)
                 $convObj = if ($hasNested) { $conv.conversation } else { $conv }
                 $hasState = ($null -ne $convObj) -and ($convObj.PSObject.Properties.Name -contains "state") -and ($null -ne $convObj.state)
@@ -384,7 +412,16 @@ function Test-AiUserLockActive {
                         }
                     }
                 }
-            } catch {}
+            } catch {
+                $brainRoot = if ($env:BCM_BRAIN_ROOT) { $env:BCM_BRAIN_ROOT } else { Join-Path $env:USERPROFILE ".gemini\antigravity\brain" }
+                $tpFallback = Join-Path $brainRoot "$convId\.system_generated\logs\transcript.jsonl"
+                if (Test-Path -LiteralPath $tpFallback) {
+                    $tpAgeMin = ((Get-Date).ToUniversalTime() - (Get-Item -LiteralPath $tpFallback).LastWriteTimeUtc).TotalMinutes
+                    if ($tpAgeMin -gt 10) { return $false }
+                } elseif ($ageMin -gt 10) {
+                    return $false
+                }
+            }
         }
         return $true
     } catch {

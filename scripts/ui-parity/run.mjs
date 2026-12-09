@@ -72,9 +72,31 @@ function waitForHttp200(url, timeoutMs = 20000) {
   });
 }
 
+function newestMtimeMs(dirPath) {
+  let newest = 0;
+  if (!fs.existsSync(dirPath)) return newest;
+  for (const ent of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const full = path.join(dirPath, ent.name);
+    if (ent.isDirectory()) {
+      newest = Math.max(newest, newestMtimeMs(full));
+    } else if (ent.isFile()) {
+      newest = Math.max(newest, fs.statSync(full).mtimeMs);
+    }
+  }
+  return newest;
+}
+
 function startPreviewServer() {
   const distIndex = path.join(REPO_ROOT, 'dist', 'index.html');
-  if (!fs.existsSync(distIndex)) {
+  let latestSourceMtime = newestMtimeMs(path.join(REPO_ROOT, 'src'));
+  for (const extra of ['index.html', 'vite.config.ts']) {
+    const extraPath = path.join(REPO_ROOT, extra);
+    if (fs.existsSync(extraPath)) {
+      latestSourceMtime = Math.max(latestSourceMtime, fs.statSync(extraPath).mtimeMs);
+    }
+  }
+  const distStale = !fs.existsSync(distIndex) || fs.statSync(distIndex).mtimeMs < latestSourceMtime;
+  if (distStale) {
     execSync('npm run build', { cwd: REPO_ROOT, stdio: 'inherit' });
   }
   const cmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
@@ -483,8 +505,12 @@ async function run() {
       throw new Error('Our app rendered blank across all requested views under vite preview.');
     }
 
+    const comparedCount = results.filter((r) => r.officialStatus === 'OK' && r.comparison).length;
+    const allOfficialBlocked = comparedCount === 0;
     const report = {
       generatedAt: new Date().toISOString(),
+      comparedCount,
+      allOfficialBlocked,
       results,
     };
     fs.writeFileSync(path.join(opts.outDir, 'report.json'), JSON.stringify(report, null, 2), 'utf8');
@@ -523,7 +549,10 @@ async function run() {
       md.push('');
     }
     fs.writeFileSync(path.join(opts.outDir, 'report.md'), md.join('\n'), 'utf8');
-    console.log(JSON.stringify({ ok: true, count: results.length, outDir: path.relative(REPO_ROOT, opts.outDir) }, null, 2));
+    if (allOfficialBlocked) {
+      console.warn('WARN: All official Binance pages were BLOCKED; 0 layout comparisons completed.');
+    }
+    console.log(JSON.stringify({ ok: !allOfficialBlocked, comparedCount, allOfficialBlocked, count: results.length, outDir: path.relative(REPO_ROOT, opts.outDir) }, null, 2));
   } finally {
     if (browser) {
       await browser.close().catch(() => {});

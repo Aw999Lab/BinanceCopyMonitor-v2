@@ -31,6 +31,8 @@ try {
                 foreach ($f in $diffRaw) {
                     if (-not [string]::IsNullOrWhiteSpace($f)) { [void]$changedFiles.Add($f.Trim()) }
                 }
+            } else {
+                Write-Warning "[-Fast] git diff origin/main...HEAD unavailable (exit=$LASTEXITCODE); falling back if status is empty."
             }
             $porcelainRaw = @(& git status --porcelain 2>$null)
             if ($LASTEXITCODE -eq 0) {

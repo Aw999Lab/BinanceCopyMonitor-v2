@@ -94,7 +94,9 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
         (Test-DogfoodProcessCommandLine 'pwsh -File scripts/release.ps1 -Tag v0.4.8'),
         (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\dogfood\\ensure-sandbox.ps1'),
         (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\dogfood\\run.ps1'),
-        (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\other.ps1')
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\other.ps1'),
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\dogfood\\run.ps1 -Port 9333' -Port 9334),
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\dogfood\\run.ps1 -Port 9334' -Port 9334)
       );
       $hits -join ','
     `;
@@ -104,7 +106,7 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
     });
 
     expect(res.status).toBe(0);
-    expect((res.stdout || '').trim()).toBe('True,True,True,False');
+    expect((res.stdout || '').trim()).toBe('True,True,True,False,False,True');
   });
 
   it('rejects reusing a sandbox instance whose exe_path or port differs from the requested binary', () => {

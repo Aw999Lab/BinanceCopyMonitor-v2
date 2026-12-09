@@ -87,7 +87,7 @@ try {
 
     if ($proc.HasExited) {
         if ($stderrText) { Write-Host $stderrText }
-        Exit-FailOrBlocked -Message ("FAIL: Process exited within {0}s (ExitCode={1})" -f $Seconds, $proc.ExitCode) -ForceBlocked:($proc.ExitCode -eq -1)
+        Exit-FailOrBlocked -Message ("FAIL: Process exited within {0}s (ExitCode={1})" -f $Seconds, $proc.ExitCode)
     }
     if ($stderrText -match "panicked at|there is no reactor running|fatal runtime error") {
         Write-Host $stderrText
@@ -110,14 +110,14 @@ try {
         }
         if ($proc2.ExitCode -ne 0) {
             if ($stderr2Text) { Write-Host $stderr2Text }
-            Exit-FailOrBlocked -Message "FAIL: Second instance exited with non-zero ExitCode=$($proc2.ExitCode)." -ForceBlocked:($proc2.ExitCode -eq -1)
+            Exit-FailOrBlocked -Message "FAIL: Second instance exited with non-zero ExitCode=$($proc2.ExitCode)."
         }
         if ($stderr2Text -match "panicked at|there is no reactor running|fatal runtime error") {
             Write-Host $stderr2Text
             Exit-FailOrBlocked -Message "FAIL: Detected panic in second instance stderr."
         }
         if ($proc.HasExited) {
-            Exit-FailOrBlocked -Message "FAIL: First instance exited unexpectedly after second launch (ExitCode=$($proc.ExitCode))." -ForceBlocked:($proc.ExitCode -eq -1)
+            Exit-FailOrBlocked -Message "FAIL: First instance exited unexpectedly after second launch (ExitCode=$($proc.ExitCode))."
         }
         Write-Host "PASS: Second instance handed over cleanly (ExitCode=0) while primary PID=$($proc.Id) stayed alive." -ForegroundColor Green
     }

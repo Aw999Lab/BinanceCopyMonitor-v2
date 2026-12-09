@@ -2,9 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { classifyChangedFiles } from './ci-path-filter.mjs';
 
 describe('ci-path-filter', () => {
-  it('marks docs-only and markdown-only changes as docsOnly without triggering Rust or frontend builds', () => {
+  it('marks pure non-screenshot docs and markdown changes as docsOnly without triggering Rust or frontend builds', () => {
     const res = classifyChangedFiles([
-      'README.md',
       'docs/code-standards.md',
       'docs\\subsystems\\README.md',
       '.github/ISSUE_TEMPLATE/bug_report.yml',
@@ -18,6 +17,19 @@ describe('ci-path-filter', () => {
       runAndroid: false,
       reason: 'docs-only',
     });
+  });
+
+  it('triggers frontend checks (for readmeSync.test.ts) when README.md or docs/screenshots/* change', () => {
+    for (const file of ['README.md', 'docs/screenshots/hero-futures-dark.png']) {
+      const res = classifyChangedFiles([file]);
+      expect(res, file).toEqual({
+        docsOnly: false,
+        runFrontend: true,
+        runRust: false,
+        runAndroid: false,
+        reason: 'frontend-only',
+      });
+    }
   });
 
   it('runs frontend checks without Rust/Android builds for pure src/** or JS script changes', () => {

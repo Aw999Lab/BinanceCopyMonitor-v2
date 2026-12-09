@@ -36,14 +36,40 @@ export function summarizeErrorZh(norm) {
 function parseArgs(argv) {
   let reportPath = '';
   let dryRun = false;
+  let latestTagOverride = '';
+  let skipReleaseCheck = false;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--report' && argv[i + 1]) reportPath = argv[i + 1];
     if (argv[i] === '--dry-run') dryRun = true;
+    if (argv[i] === '--latest-tag' && argv[i + 1]) latestTagOverride = argv[i + 1];
+    if (argv[i] === '--skip-release-check') skipReleaseCheck = true;
   }
   if (!reportPath) {
     throw new Error('--report <path/to/report.json> is required');
   }
-  return { reportPath, dryRun };
+  return { reportPath, dryRun, latestTagOverride, skipReleaseCheck };
+}
+
+export function compareSemverTags(a, b) {
+  const ma = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(a || '').trim());
+  const mb = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(b || '').trim());
+  if (!ma || !mb) return 0;
+  for (let i = 1; i <= 3; i += 1) {
+    const da = Number(ma[i]);
+    const db = Number(mb[i]);
+    if (da !== db) return da < db ? -1 : 1;
+  }
+  return 0;
+}
+
+function getLatestReleaseTag() {
+  try {
+    const raw = gh(['release', 'list', '--repo', REPO, '--limit', '1', '--json', 'tagName']);
+    const list = JSON.parse(raw || '[]');
+    return String(list[0]?.tagName || '').trim();
+  } catch {
+    return '';
+  }
 }
 
 function gh(args) {
@@ -129,7 +155,7 @@ function findMatchingIssue(sig, scenario, version) {
 }
 
 export function runCli(argv = process.argv.slice(2)) {
-const { reportPath, dryRun } = parseArgs(argv);
+const { reportPath, dryRun, latestTagOverride, skipReleaseCheck } = parseArgs(argv);
 const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
 const version = report.version || 'unknown';
 
@@ -159,6 +185,7 @@ if (failures.length === 0) {
 }
 
 const actions = [];
+const realFailures = [];
 
 for (const fail of failures) {
   if (isHarnessEnvError(fail.error)) {
@@ -169,6 +196,32 @@ for (const fail of failures) {
     });
     continue;
   }
+  realFailures.push(fail);
+}
+
+if (realFailures.length === 0) {
+  console.log(JSON.stringify({ ok: true, actions }, null, 2));
+  return;
+}
+
+const isSemverVersion = /^v?\d+\.\d+\.\d+/.test(version);
+const latestReleaseTag = !isSemverVersion || skipReleaseCheck
+  ? ''
+  : (latestTagOverride || (dryRun ? '' : getLatestReleaseTag()));
+if (latestReleaseTag && compareSemverTags(version, latestReleaseTag) < 0) {
+  for (const fail of realFailures) {
+    actions.push({
+      action: 'skipped-stale-release-version',
+      scenario: fail.name,
+      version,
+      latestReleaseTag,
+    });
+  }
+  console.log(JSON.stringify({ ok: true, actions }, null, 2));
+  return;
+}
+
+for (const fail of realFailures) {
   const norm = normalizeError(fail.error);
   const sig = computeSignature(fail.name, norm, version);
   const existing = findMatchingIssue(sig, fail.name, version);

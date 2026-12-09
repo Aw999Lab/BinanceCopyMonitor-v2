@@ -17,6 +17,8 @@ const FRONTEND_OR_SCRIPT_PATTERNS = [
   /^scripts\//,
   /^public\//,
   /^taste\//,
+  /^docs\/screenshots\//,
+  /^README\.md$/i,
   /^index\.html$/,
   /^tsconfig.*\.json$/,
   /^vite\.config\..*$/,
@@ -105,7 +107,8 @@ export function readChangedFilesFromGit({ base, head, eventName = '' }) {
       encoding: 'utf8',
     });
     return out.split('\0').filter(Boolean);
-  } catch {
+  } catch (err) {
+    console.warn(`[ci-path-filter] git diff fallback to full CI: ${err instanceof Error ? err.message : String(err)}`);
     return null;
   }
 }

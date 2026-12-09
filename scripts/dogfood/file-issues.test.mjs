@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { computeSignature, isHarnessEnvError, normalizeError, runCli, summarizeErrorZh } from './file-issues.mjs';
+import { computeSignature, compareSemverTags, isHarnessEnvError, normalizeError, runCli, summarizeErrorZh } from './file-issues.mjs';
 
 describe('dogfood file-issues deduplication', () => {
   it('produces identical normalized error and signature when live price snapshots differ', () => {
@@ -87,6 +87,42 @@ describe('dogfood file-issues deduplication', () => {
       const zh = summarizeErrorZh(raw);
       expect(zh).toMatch(/[\u4e00-\u9fa5]/);
       expect(zh).not.toMatch(/[A-Za-z]{4,}/);
+    }
+  });
+
+  it('skips filing stale-version issues when report.version lags behind latestReleaseTag', () => {
+    expect(compareSemverTags('v0.5.15', 'v0.5.16')).toBe(-1);
+    expect(compareSemverTags('v0.5.16', 'v0.5.16')).toBe(0);
+    expect(compareSemverTags('v0.5.17', 'v0.5.16')).toBe(1);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-file-issues-stale-'));
+    const reportPath = path.join(tmpDir, 'report.json');
+    try {
+      fs.writeFileSync(
+        reportPath,
+        JSON.stringify({
+          runId: '20261209-011846',
+          version: 'v0.5.15',
+          status: 'failed',
+          scenarios: [
+            { name: 'square', status: 'failed', error: 'locator.click: Timeout 8000ms exceeded.' },
+          ],
+        }),
+        'utf8',
+      );
+      const logs = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((msg) => logs.push(String(msg)));
+      try {
+        runCli(['--report', reportPath, '--latest-tag', 'v0.5.16', '--dry-run']);
+      } finally {
+        spy.mockRestore();
+      }
+      const parsed = JSON.parse(logs.at(-1));
+      expect(parsed.actions).toHaveLength(1);
+      expect(parsed.actions[0].action).toBe('skipped-stale-release-version');
+      expect(parsed.actions[0].latestReleaseTag).toBe('v0.5.16');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

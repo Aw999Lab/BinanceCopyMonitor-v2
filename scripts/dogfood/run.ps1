@@ -26,7 +26,7 @@ if ($useSandbox -and (Test-AiUserLockActive -RepoRoot $RepoRoot)) {
     exit 2
 }
 
-$activePeer = Get-ConcurrentDogfoodProcess
+$activePeer = Get-ConcurrentDogfoodProcess -Port $Port
 if ($activePeer.Count -gt 0) {
     Write-Host ("BLOCKED: Concurrent dogfood/smoke process detected (PID={0}). Skipping overlapping run." -f (($activePeer | ForEach-Object { $_.ProcessId }) -join ",")) -ForegroundColor Yellow
     exit 2
