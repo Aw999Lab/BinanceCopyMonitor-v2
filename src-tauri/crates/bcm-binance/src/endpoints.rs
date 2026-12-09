@@ -45,7 +45,7 @@ struct ClientTarget<'a> {
 }
 
 const THROTTLE_RETRY_BACKOFF_MS: &[u64] = &[750, 1600, 3200];
-const PROBE_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+const PROBE_REQUEST_TIMEOUT: Duration = Duration::from_millis(2500);
 const DEFAULT_IP_BAN_COOLDOWN_SECS: u64 = 60;
 const MIN_IP_BAN_COOLDOWN_SECS: u64 = 5;
 const MAX_IP_BAN_COOLDOWN_SECS: u64 = 300;

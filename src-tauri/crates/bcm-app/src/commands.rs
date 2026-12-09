@@ -947,6 +947,16 @@ impl AppCoreState {
             .cloned()
     }
 
+    pub async fn fresh_trader_positions_ts_in_memory(&self, portfolio_id: &str) -> Option<i64> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let guard = self.trader_snapshot_cache.read().await;
+        Self::fresh_positions_base_from_map(&guard, portfolio_id.trim(), now_ms)
+            .map(|(pts, _)| pts)
+    }
+
     pub async fn record_fresh_trader_snapshot(&self, snap: &TraderFullSnapshot, positions_ts: i64) {
         let key = Self::normalize_trader_snapshot_key(&snap.portfolio_id, &snap.time_range);
         let now_ms = SystemTime::now()
