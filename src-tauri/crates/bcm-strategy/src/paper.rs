@@ -1,4 +1,7 @@
-use crate::backtest::{apply_fill_slippage, compute_trade_settlement, SimulatedTrade};
+use crate::backtest::{
+    apply_fill_slippage, compute_2r_target, compute_partial_2r_split, compute_trade_settlement,
+    ratchet_breakeven_stop, SimulatedTrade,
+};
 use crate::risk::{RiskGuard, StrategyConfig, StrategyRiskConfig};
 use crate::strategies::{evaluate_signal_at, MarketRegime, SignalAction};
 use bcm_core::{default_symbol_trade_spec, quantize_to_step, KlineBar, PositionSideLabel, SymbolTradeSpec};
@@ -17,6 +20,9 @@ pub struct AutoPosition {
     pub qty: f64,
     pub entry_price: f64,
     pub mark_price: f64,
+    #[serde(default)]
+    #[ts(skip)]
+    pub initial_stop: f64,
     pub stop_price: f64,
     pub take_profit_price: Option<f64>,
     pub liquidation_price: f64,
@@ -24,6 +30,8 @@ pub struct AutoPosition {
     pub margin_used_usdt: f64,
     pub unrealized_pnl_usdt: f64,
     pub pyramid_count: u32,
+    #[serde(default)]
+    pub partial_taken: bool,
     #[ts(type = "number")]
     pub opened_at_ms: i64,
     #[serde(default)]
@@ -34,6 +42,16 @@ pub struct AutoPosition {
     pub opened_bar_open_time_ms: Option<i64>,
 }
 
+impl AutoPosition {
+    pub fn effective_initial_stop(&self) -> f64 {
+        if self.initial_stop.is_finite() && self.initial_stop > 0.0 {
+            self.initial_stop
+        } else {
+            self.stop_price
+        }
+    }
+}
+
 impl Default for AutoPosition {
     fn default() -> Self {
         Self {
@@ -42,6 +60,7 @@ impl Default for AutoPosition {
             qty: 0.0,
             entry_price: 0.0,
             mark_price: 0.0,
+            initial_stop: 0.0,
             stop_price: 0.0,
             take_profit_price: None,
             liquidation_price: 0.0,
@@ -49,6 +68,7 @@ impl Default for AutoPosition {
             margin_used_usdt: 0.0,
             unrealized_pnl_usdt: 0.0,
             pyramid_count: 0,
+            partial_taken: false,
             opened_at_ms: 0,
             entry_fee_usdt: 0.0,
             opened_bar_open_time_ms: None,
@@ -74,12 +94,21 @@ pub struct PaperPortfolio {
     #[serde(default)]
     #[ts(skip)]
     pub last_bar_open_time_ms: HashMap<String, i64>,
+    #[serde(default)]
+    #[ts(skip)]
+    pub next_trade_seq: u64,
 }
 
 impl Default for PaperPortfolio {
     fn default() -> Self {
         Self::new(1_000.0, 0)
     }
+}
+
+enum PriceTriggerOutcome {
+    None,
+    Partial2R(String),
+    Closed(String),
 }
 
 impl PaperPortfolio {
@@ -97,7 +126,13 @@ impl PaperPortfolio {
             closed_trades: Vec::new(),
             last_regime: MarketRegime::Warmup,
             last_bar_open_time_ms: HashMap::new(),
+            next_trade_seq: 0,
         }
+    }
+
+    fn alloc_trade_id(&mut self, now_ms: i64) -> String {
+        self.next_trade_seq = self.next_trade_seq.saturating_add(1);
+        format!("paper-{now_ms}-{}", self.next_trade_seq)
     }
 
     /// Returns false if persisted portfolio state contains corrupted/out-of-bounds floats.
@@ -122,6 +157,8 @@ impl PaperPortfolio {
                 && p.entry_price > 0.0
                 && p.mark_price.is_finite()
                 && p.mark_price > 0.0
+                && p.initial_stop.is_finite()
+                && p.initial_stop >= 0.0
                 && p.stop_price.is_finite()
                 && p.stop_price > 0.0
                 && p.margin_used_usdt.is_finite()
@@ -175,22 +212,128 @@ impl PaperPortfolio {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn partial_close_symbol_for_2r(
+        &mut self,
+        symbol: &str,
+        raw_exit_price: f64,
+        half_qty: f64,
+        remaining_qty: f64,
+        reason: &str,
+        now_ms: i64,
+    ) -> Option<(f64, f64)> {
+        let idx = self
+            .open_positions
+            .iter()
+            .position(|p| p.symbol.eq_ignore_ascii_case(symbol))?;
+        let pos_snapshot = self.open_positions[idx].clone();
+        let safe_raw_exit = if raw_exit_price.is_finite() && raw_exit_price > 0.0 {
+            raw_exit_price
+        } else if pos_snapshot.mark_price.is_finite() && pos_snapshot.mark_price > 0.0 {
+            pos_snapshot.mark_price
+        } else {
+            pos_snapshot.entry_price
+        };
+        let half_frac = (half_qty / pos_snapshot.qty.max(1e-12)).clamp(0.0, 1.0);
+        let half_margin = if pos_snapshot.margin_used_usdt.is_finite() {
+            pos_snapshot.margin_used_usdt * half_frac
+        } else {
+            0.0
+        };
+        let half_entry_fee = if pos_snapshot.entry_fee_usdt.is_finite() && pos_snapshot.entry_fee_usdt >= 0.0 {
+            pos_snapshot.entry_fee_usdt * half_frac
+        } else {
+            0.0
+        };
+        let exit_px = apply_fill_slippage(safe_raw_exit, pos_snapshot.side == PositionSideLabel::Short);
+        let settlement = compute_trade_settlement(
+            pos_snapshot.side,
+            pos_snapshot.entry_price,
+            exit_px,
+            half_qty,
+            half_entry_fee,
+        );
+        let safe_net_pnl = if settlement.net_pnl_usdt.is_finite() {
+            settlement.net_pnl_usdt
+        } else {
+            0.0
+        };
+        let safe_cash_delta = if settlement.cash_delta_pnl_usdt.is_finite() {
+            settlement.cash_delta_pnl_usdt
+        } else {
+            0.0
+        };
+        let safe_fee = if settlement.total_fee_usdt.is_finite() {
+            settlement.total_fee_usdt
+        } else {
+            0.0
+        };
+        self.available_margin_usdt =
+            (self.available_margin_usdt + half_margin + safe_cash_delta).max(0.0);
+
+        let new_stop = {
+            let pos = &mut self.open_positions[idx];
+            pos.qty = remaining_qty;
+            pos.margin_used_usdt = (pos.margin_used_usdt - half_margin).max(0.0);
+            pos.entry_fee_usdt = (pos.entry_fee_usdt - half_entry_fee).max(0.0);
+            pos.partial_taken = true;
+            pos.stop_price = ratchet_breakeven_stop(pos.side, pos.stop_price, pos.entry_price);
+            pos.liquidation_price = RiskGuard::estimate_liq_price(
+                &pos.symbol,
+                pos.side,
+                pos.qty,
+                pos.entry_price,
+                pos.leverage,
+            )
+            .unwrap_or(pos.liquidation_price);
+            pos.unrealized_pnl_usdt = match pos.side {
+                PositionSideLabel::Long => (pos.mark_price - pos.entry_price) * pos.qty,
+                PositionSideLabel::Short => (pos.entry_price - pos.mark_price) * pos.qty,
+            };
+            pos.stop_price
+        };
+
+        let trade_id = self.alloc_trade_id(now_ms);
+        let trade = SimulatedTrade {
+            id: trade_id,
+            symbol: pos_snapshot.symbol,
+            side: pos_snapshot.side,
+            entry_price: pos_snapshot.entry_price,
+            exit_price: exit_px,
+            qty: half_qty,
+            leverage: pos_snapshot.leverage,
+            pnl_usdt: safe_net_pnl,
+            pnl_pct: (safe_net_pnl / half_margin.max(1e-6)) * 100.0,
+            fee_usdt: safe_fee,
+            close_reason: reason.into(),
+            opened_at_ms: pos_snapshot.opened_at_ms,
+            closed_at_ms: now_ms,
+        };
+        self.record_closed_trade(trade);
+        Some((exit_px, new_stop))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_position_price_triggers(
         &mut self,
         symbol: &str,
         low_price: f64,
         high_price: f64,
         fill_at_trigger: bool,
+        allow_partial_2r: bool,
+        spec: &SymbolTradeSpec,
         liq_reason: &str,
         sl_reason: &str,
         tp_reason: &str,
         now_ms: i64,
-    ) -> Option<String> {
-        let pos = self
+    ) -> PriceTriggerOutcome {
+        let Some(pos) = self
             .open_positions
             .iter()
-            .find(|p| p.symbol.eq_ignore_ascii_case(symbol))?
-            .clone();
+            .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
+            .cloned()
+        else {
+            return PriceTriggerOutcome::None;
+        };
         let hit_liq = pos.liquidation_price.is_finite()
             && pos.liquidation_price > 0.0
             && match pos.side {
@@ -199,7 +342,10 @@ impl PaperPortfolio {
             };
         if hit_liq {
             self.liquidate_symbol_position(symbol, pos.liquidation_price, liq_reason, now_ms);
-            return Some(format!("{symbol} {liq_reason} @ {:.2}", pos.liquidation_price));
+            return PriceTriggerOutcome::Closed(format!(
+                "{symbol} {liq_reason} @ {:.2}",
+                pos.liquidation_price
+            ));
         }
 
         let hit_sl = match pos.side {
@@ -215,8 +361,44 @@ impl PaperPortfolio {
                     PositionSideLabel::Short => high_price,
                 }
             };
-            self.close_symbol_position(symbol, sl_fill, sl_reason, now_ms);
-            return Some(format!("{symbol} {sl_reason} @ {sl_fill:.2}"));
+            let actual_px = self
+                .close_symbol_position_internal(symbol, sl_fill, sl_reason, now_ms)
+                .unwrap_or(sl_fill);
+            return PriceTriggerOutcome::Closed(format!("{symbol} {sl_reason} @ {actual_px:.2}"));
+        }
+
+        let mut partial_msg: Option<String> = None;
+        let target_2r =
+            compute_2r_target(pos.side, pos.entry_price, pos.effective_initial_stop());
+        let hit_2r = allow_partial_2r
+            && !pos.partial_taken
+            && match pos.side {
+                PositionSideLabel::Long => high_price >= target_2r,
+                PositionSideLabel::Short => low_price <= target_2r,
+            };
+        if hit_2r {
+            if let Some((half_qty, remaining_qty)) = compute_partial_2r_split(pos.qty, spec) {
+                let raw_2r_fill = if fill_at_trigger {
+                    target_2r
+                } else {
+                    match pos.side {
+                        PositionSideLabel::Long => high_price,
+                        PositionSideLabel::Short => low_price,
+                    }
+                };
+                if let Some((exit_px, new_stop)) = self.partial_close_symbol_for_2r(
+                    symbol,
+                    raw_2r_fill,
+                    half_qty,
+                    remaining_qty,
+                    "2R 减半保本",
+                    now_ms,
+                ) {
+                    partial_msg = Some(format!(
+                        "{symbol} 2R 减半保本: 平仓 {half_qty} @ {exit_px:.2}, 止损移至 {new_stop:.2}"
+                    ));
+                }
+            }
         }
 
         if let Some(tp) = pos.take_profit_price {
@@ -233,11 +415,21 @@ impl PaperPortfolio {
                         PositionSideLabel::Short => low_price,
                     }
                 };
-                self.close_symbol_position(symbol, tp_fill, tp_reason, now_ms);
-                return Some(format!("{symbol} {tp_reason} @ {tp_fill:.2}"));
+                let actual_px = self
+                    .close_symbol_position_internal(symbol, tp_fill, tp_reason, now_ms)
+                    .unwrap_or(tp_fill);
+                let msg = match partial_msg {
+                    Some(pmsg) => format!("{pmsg}; {symbol} {tp_reason} @ {actual_px:.2}"),
+                    None => format!("{symbol} {tp_reason} @ {actual_px:.2}"),
+                };
+                return PriceTriggerOutcome::Closed(msg);
             }
         }
-        None
+
+        match partial_msg {
+            Some(msg) => PriceTriggerOutcome::Partial2R(msg),
+            None => PriceTriggerOutcome::None,
+        }
     }
 
     fn rollover_day_if_needed(&mut self, day_bucket: i64) {
@@ -249,13 +441,43 @@ impl PaperPortfolio {
         }
     }
 
-    /// Evaluates real-time mark-to-market risk (daily drawdown breaker, liquidation, SL/TP)
+    /// Evaluates real-time mark-to-market risk (daily drawdown breaker, liquidation, 2R partial TP, SL/TP)
     /// on the unclosed forming candle price without re-evaluating closed-bar entry signals.
     pub fn check_realtime_risk(
         &mut self,
         symbol: &str,
         live_price: f64,
         cfg: &StrategyConfig,
+        now_ms: i64,
+    ) -> Option<String> {
+        self.check_realtime_risk_with_spec(symbol, live_price, cfg, None, now_ms)
+    }
+
+    pub fn check_realtime_risk_with_spec(
+        &mut self,
+        symbol: &str,
+        live_price: f64,
+        cfg: &StrategyConfig,
+        authoritative_spec: Option<&SymbolTradeSpec>,
+        now_ms: i64,
+    ) -> Option<String> {
+        self.check_realtime_risk_with_spec_opts(
+            symbol,
+            live_price,
+            cfg,
+            authoritative_spec,
+            true,
+            now_ms,
+        )
+    }
+
+    pub fn check_realtime_risk_with_spec_opts(
+        &mut self,
+        symbol: &str,
+        live_price: f64,
+        cfg: &StrategyConfig,
+        authoritative_spec: Option<&SymbolTradeSpec>,
+        allow_partial_2r: bool,
         now_ms: i64,
     ) -> Option<String> {
         if self.kill_switch_triggered {
@@ -269,18 +491,34 @@ impl PaperPortfolio {
             return None;
         }
 
-        if let Some(msg) = self.check_position_price_triggers(
+        let spec = authoritative_spec
+            .cloned()
+            .unwrap_or_else(|| default_symbol_trade_spec(symbol));
+        let partial_msg = match self.check_position_price_triggers(
             symbol,
             live_price,
             live_price,
             false,
+            allow_partial_2r,
+            &spec,
             "触发实时强平",
             "实时触发硬止损",
             "实时触发止盈目标",
             now_ms,
         ) {
-            return Some(msg);
-        }
+            PriceTriggerOutcome::Closed(msg) => {
+                if let Some(reason) = RiskGuard::check_daily_breaker(
+                    self.equity_usdt,
+                    self.daily_anchor_equity_usdt,
+                    &cfg.risk,
+                ) {
+                    self.circuit_breaker_reason = Some(reason);
+                }
+                return Some(msg);
+            }
+            PriceTriggerOutcome::Partial2R(msg) => Some(msg),
+            PriceTriggerOutcome::None => None,
+        };
 
         if let Some(reason) = RiskGuard::check_daily_breaker(
             self.equity_usdt,
@@ -294,9 +532,12 @@ impl PaperPortfolio {
                 .any(|p| p.symbol.eq_ignore_ascii_case(symbol))
             {
                 self.close_symbol_position(symbol, live_price, &reason, now_ms);
-                return Some(reason);
+                return Some(match partial_msg {
+                    Some(p) => format!("{p}; {reason}"),
+                    None => reason,
+                });
             }
-            return None;
+            return partial_msg;
         }
         if let Some(reason) = self.circuit_breaker_reason.clone() {
             if self
@@ -305,12 +546,15 @@ impl PaperPortfolio {
                 .any(|p| p.symbol.eq_ignore_ascii_case(symbol))
             {
                 self.close_symbol_position(symbol, live_price, &reason, now_ms);
-                return Some(reason);
+                return Some(match partial_msg {
+                    Some(p) => format!("{p}; {reason}"),
+                    None => reason,
+                });
             }
-            return None;
+            return partial_msg;
         }
 
-        None
+        partial_msg
     }
 
     /// Evaluates the latest closed bar for `symbol` and updates open positions/trades deterministically.
@@ -351,7 +595,11 @@ impl PaperPortfolio {
             self.rollover_day_if_needed(bar_day);
         }
 
-        // Check liquidation / SL / TP triggers before daily breaker (consistent with backtest.rs)
+        let spec = authoritative_spec
+            .cloned()
+            .unwrap_or_else(|| default_symbol_trade_spec(symbol));
+
+        // Check liquidation / SL / 2R partial TP / full TP triggers before daily breaker (consistent with backtest.rs)
         // and only for positions opened prior to this closed bar.
         let pos_existed_before_bar = self
             .open_positions
@@ -361,21 +609,36 @@ impl PaperPortfolio {
                 p.opened_bar_open_time_ms
                     .map_or_else(|| p.opened_at_ms <= last_bar.close_time_ms, |t| t < last_bar.open_time_ms)
             });
-        if pos_existed_before_bar {
-            if let Some(msg) = self.check_position_price_triggers(
+        let partial_msg = if pos_existed_before_bar {
+            match self.check_position_price_triggers(
                 symbol,
                 last_bar.low,
                 last_bar.high,
                 true,
+                true,
+                &spec,
                 "触发强平",
                 "触发硬止损",
                 "触发止盈目标",
                 now_ms,
             ) {
-                self.rollover_day_if_needed(effective_day);
-                return Some(msg);
+                PriceTriggerOutcome::Closed(msg) => {
+                    self.rollover_day_if_needed(effective_day);
+                    if let Some(reason) = RiskGuard::check_daily_breaker(
+                        self.equity_usdt,
+                        self.daily_anchor_equity_usdt,
+                        &cfg.risk,
+                    ) {
+                        self.circuit_breaker_reason = Some(reason);
+                    }
+                    return Some(msg);
+                }
+                PriceTriggerOutcome::Partial2R(msg) => Some(msg),
+                PriceTriggerOutcome::None => None,
             }
-        }
+        } else {
+            None
+        };
 
         self.update_mark_price(symbol, last_bar.close);
         self.rollover_day_if_needed(effective_day);
@@ -392,9 +655,12 @@ impl PaperPortfolio {
                 .any(|p| p.symbol.eq_ignore_ascii_case(symbol))
             {
                 self.close_symbol_position(symbol, last_bar.close, &reason, now_ms);
-                return Some(reason);
+                return Some(match partial_msg {
+                    Some(p) => format!("{p}; {reason}"),
+                    None => reason,
+                });
             }
-            return None;
+            return partial_msg;
         }
         if let Some(reason) = self.circuit_breaker_reason.clone() {
             if self
@@ -403,9 +669,12 @@ impl PaperPortfolio {
                 .any(|p| p.symbol.eq_ignore_ascii_case(symbol))
             {
                 self.close_symbol_position(symbol, last_bar.close, &reason, now_ms);
-                return Some(reason);
+                return Some(match partial_msg {
+                    Some(p) => format!("{p}; {reason}"),
+                    None => reason,
+                });
             }
-            return None;
+            return partial_msg;
         }
 
         let existing = self
@@ -416,7 +685,7 @@ impl PaperPortfolio {
         let unrealized_r = existing
             .as_ref()
             .map(|p| {
-                let r_dist = (p.entry_price - p.stop_price).abs().max(1e-8);
+                let r_dist = (p.entry_price - p.effective_initial_stop()).abs().max(1e-8);
                 match p.side {
                     PositionSideLabel::Long => (last_bar.close - p.entry_price) / r_dist,
                     PositionSideLabel::Short => (p.entry_price - last_bar.close) / r_dist,
@@ -434,127 +703,146 @@ impl PaperPortfolio {
         );
         self.last_regime = sig.regime;
 
-        match sig.action {
+        let action_msg = match sig.action {
             SignalAction::CloseAll if existing.is_some() => {
                 self.close_symbol_position(symbol, last_bar.close, &sig.reason, now_ms);
                 Some(format!("{symbol} 平仓: {}", sig.reason))
             }
             SignalAction::OpenLong | SignalAction::OpenShort if existing.is_none() => {
                 if self.open_positions.len() >= cfg.risk.max_open_positions as usize {
-                    return None;
-                }
-                let side = if sig.action == SignalAction::OpenLong {
-                    PositionSideLabel::Long
+                    None
+                } else if let Some(stop_px) = sig.stop_price {
+                    let side = if sig.action == SignalAction::OpenLong {
+                        PositionSideLabel::Long
+                    } else {
+                        PositionSideLabel::Short
+                    };
+                    let entry_px =
+                        apply_fill_slippage(last_bar.close, side == PositionSideLabel::Long);
+                    if let Ok((qty, margin_used)) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
+                        equity_usdt: self.equity_usdt,
+                        available_margin_usdt: self.available_margin_usdt,
+                        entry_price: entry_px,
+                        stop_price: stop_px,
+                        side,
+                        risk: &cfg.risk,
+                        spec: &spec,
+                        risk_multiplier,
+                    }) {
+                        let open_fee = entry_px * qty * TAKER_FEE_RATE;
+                        if self.available_margin_usdt >= margin_used + open_fee {
+                            self.available_margin_usdt -= margin_used + open_fee;
+                            let liq_price = RiskGuard::estimate_liq_price(
+                                symbol,
+                                side,
+                                qty,
+                                entry_px,
+                                cfg.risk.max_leverage,
+                            )
+                            .unwrap_or(0.0);
+                            self.open_positions.push(AutoPosition {
+                                symbol: symbol.into(),
+                                side,
+                                qty,
+                                entry_price: entry_px,
+                                mark_price: last_bar.close,
+                                initial_stop: stop_px,
+                                stop_price: stop_px,
+                                take_profit_price: sig.take_profit_price,
+                                liquidation_price: liq_price,
+                                leverage: cfg.risk.max_leverage,
+                                margin_used_usdt: margin_used,
+                                unrealized_pnl_usdt: 0.0,
+                                pyramid_count: 0,
+                                partial_taken: false,
+                                opened_at_ms: now_ms,
+                                entry_fee_usdt: open_fee,
+                                opened_bar_open_time_ms: Some(last_bar.open_time_ms),
+                            });
+                            self.refresh_equity();
+                            Some(format!(
+                                "{symbol} 模拟开{}: qty={qty} @ {entry_px:.2}, 止损 {stop_px:.2}",
+                                if side == PositionSideLabel::Long { "多" } else { "空" }
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 } else {
-                    PositionSideLabel::Short
-                };
-                let stop_px = sig.stop_price?;
-                let spec = authoritative_spec
-                    .cloned()
-                    .unwrap_or_else(|| default_symbol_trade_spec(symbol));
-                let entry_px = apply_fill_slippage(last_bar.close, side == PositionSideLabel::Long);
-                let (qty, margin_used) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
-                    equity_usdt: self.equity_usdt,
-                    available_margin_usdt: self.available_margin_usdt,
-                    entry_price: entry_px,
-                    stop_price: stop_px,
-                    side,
-                    risk: &cfg.risk,
-                    spec: &spec,
-                    risk_multiplier,
-                })
-                .ok()?;
-                let open_fee = entry_px * qty * TAKER_FEE_RATE;
-                if self.available_margin_usdt < margin_used + open_fee {
-                    return None;
+                    None
                 }
-                self.available_margin_usdt -= margin_used + open_fee;
-                let liq_price = RiskGuard::estimate_liq_price(
-                    symbol,
-                    side,
-                    qty,
-                    entry_px,
-                    cfg.risk.max_leverage,
-                )
-                .unwrap_or(0.0);
-                self.open_positions.push(AutoPosition {
-                    symbol: symbol.into(),
-                    side,
-                    qty,
-                    entry_price: entry_px,
-                    mark_price: last_bar.close,
-                    stop_price: stop_px,
-                    take_profit_price: sig.take_profit_price,
-                    liquidation_price: liq_price,
-                    leverage: cfg.risk.max_leverage,
-                    margin_used_usdt: margin_used,
-                    unrealized_pnl_usdt: 0.0,
-                    pyramid_count: 0,
-                    opened_at_ms: now_ms,
-                    entry_fee_usdt: open_fee,
-                    opened_bar_open_time_ms: Some(last_bar.open_time_ms),
-                });
-                self.refresh_equity();
-                Some(format!(
-                    "{symbol} 模拟开{}: qty={qty} @ {entry_px:.2}, 止损 {stop_px:.2}",
-                    if side == PositionSideLabel::Long { "多" } else { "空" }
-                ))
             }
             SignalAction::AddPyramid if existing.is_some() => {
-                let stop_px = sig.stop_price?;
-                let pos = existing.unwrap();
-                let spec = authoritative_spec
-                    .cloned()
-                    .unwrap_or_else(|| default_symbol_trade_spec(symbol));
-                let entry_px =
-                    apply_fill_slippage(last_bar.close, pos.side == PositionSideLabel::Long);
-                let (add_qty, add_margin) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
-                    equity_usdt: self.equity_usdt,
-                    available_margin_usdt: self.available_margin_usdt,
-                    entry_price: entry_px,
-                    stop_price: stop_px,
-                    side: pos.side,
-                    risk: &cfg.risk,
-                    spec: &spec,
-                    risk_multiplier: risk_multiplier * 0.5,
-                })
-                .ok()?;
-                let open_fee = entry_px * add_qty * TAKER_FEE_RATE;
-                if self.available_margin_usdt < add_margin + open_fee {
-                    return None;
-                }
-                self.available_margin_usdt -= add_margin + open_fee;
-                if let Some(p) = self
-                    .open_positions
-                    .iter_mut()
-                    .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
-                {
-                    let tot =
-                        quantize_to_step(p.qty + add_qty, spec.step_size, spec.quantity_precision);
-                    if tot > 0.0 {
-                        p.entry_price = (p.entry_price * p.qty + entry_px * add_qty) / tot;
-                        p.qty = tot;
+                if let Some(stop_px) = sig.stop_price {
+                    let pos = existing.unwrap();
+                    let entry_px =
+                        apply_fill_slippage(last_bar.close, pos.side == PositionSideLabel::Long);
+                    if let Ok((add_qty, add_margin)) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
+                        equity_usdt: self.equity_usdt,
+                        available_margin_usdt: self.available_margin_usdt,
+                        entry_price: entry_px,
+                        stop_price: stop_px,
+                        side: pos.side,
+                        risk: &cfg.risk,
+                        spec: &spec,
+                        risk_multiplier: risk_multiplier * 0.5,
+                    }) {
+                        let open_fee = entry_px * add_qty * TAKER_FEE_RATE;
+                        if self.available_margin_usdt >= add_margin + open_fee {
+                            self.available_margin_usdt -= add_margin + open_fee;
+                            if let Some(p) = self
+                                .open_positions
+                                .iter_mut()
+                                .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
+                            {
+                                let tot = quantize_to_step(
+                                    p.qty + add_qty,
+                                    spec.step_size,
+                                    spec.quantity_precision,
+                                );
+                                if tot > 0.0 {
+                                    p.entry_price =
+                                        (p.entry_price * p.qty + entry_px * add_qty) / tot;
+                                    p.qty = tot;
+                                }
+                                p.margin_used_usdt += add_margin;
+                                p.entry_fee_usdt += open_fee;
+                                p.stop_price = match p.side {
+                                    PositionSideLabel::Long => p.stop_price.max(stop_px),
+                                    PositionSideLabel::Short => p.stop_price.min(stop_px),
+                                };
+                                p.liquidation_price = RiskGuard::estimate_liq_price(
+                                    symbol,
+                                    p.side,
+                                    p.qty,
+                                    p.entry_price,
+                                    p.leverage,
+                                )
+                                .unwrap_or(p.liquidation_price);
+                                p.pyramid_count += 1;
+                            }
+                            self.refresh_equity();
+                            Some(format!("{symbol} 浮盈滚仓加码 +{add_qty} @ {entry_px:.2}"))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
-                    p.margin_used_usdt += add_margin;
-                    p.entry_fee_usdt += open_fee;
-                    p.stop_price = match p.side {
-                        PositionSideLabel::Long => p.stop_price.max(stop_px),
-                        PositionSideLabel::Short => p.stop_price.min(stop_px),
-                    };
-                    p.liquidation_price = RiskGuard::estimate_liq_price(
-                        symbol,
-                        p.side,
-                        p.qty,
-                        p.entry_price,
-                        p.leverage,
-                    )
-                    .unwrap_or(p.liquidation_price);
-                    p.pyramid_count += 1;
+                } else {
+                    None
                 }
-                self.refresh_equity();
-                Some(format!("{symbol} 浮盈滚仓加码 +{add_qty} @ {entry_px:.2}"))
             }
             _ => None,
+        };
+
+        match (partial_msg, action_msg) {
+            (Some(p), Some(a)) => Some(format!("{p}; {a}")),
+            (Some(p), None) => Some(p),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
         }
     }
 
@@ -599,8 +887,9 @@ impl PaperPortfolio {
             0.0
         };
         let net_pnl = -(safe_margin + safe_entry_fee);
+        let trade_id = self.alloc_trade_id(now_ms);
         let trade = SimulatedTrade {
-            id: format!("paper-{}", self.closed_trades.len() + 1),
+            id: trade_id,
             symbol: pos.symbol,
             side: pos.side,
             entry_price: pos.entry_price,
@@ -624,13 +913,20 @@ impl PaperPortfolio {
         reason: &str,
         now_ms: i64,
     ) {
-        let Some(idx) = self
+        let _ = self.close_symbol_position_internal(symbol, raw_exit_price, reason, now_ms);
+    }
+
+    fn close_symbol_position_internal(
+        &mut self,
+        symbol: &str,
+        raw_exit_price: f64,
+        reason: &str,
+        now_ms: i64,
+    ) -> Option<f64> {
+        let idx = self
             .open_positions
             .iter()
-            .position(|p| p.symbol.eq_ignore_ascii_case(symbol))
-        else {
-            return;
-        };
+            .position(|p| p.symbol.eq_ignore_ascii_case(symbol))?;
         let pos = self.open_positions.remove(idx);
         let safe_raw_exit = if raw_exit_price.is_finite() && raw_exit_price > 0.0 {
             raw_exit_price
@@ -666,8 +962,9 @@ impl PaperPortfolio {
             self.available_margin_usdt =
                 (self.available_margin_usdt + pos.margin_used_usdt + safe_cash_delta).max(0.0);
         }
+        let trade_id = self.alloc_trade_id(now_ms);
         let trade = SimulatedTrade {
-            id: format!("paper-{}", self.closed_trades.len() + 1),
+            id: trade_id,
             symbol: pos.symbol,
             side: pos.side,
             entry_price: pos.entry_price,
@@ -682,6 +979,7 @@ impl PaperPortfolio {
             closed_at_ms: now_ms,
         };
         self.record_closed_trade(trade);
+        Some(exit_px)
     }
 
     /// Rolls back a newly opened paper position (and its entry fee) when the paired Testnet order was never filled.
@@ -707,7 +1005,22 @@ impl PaperPortfolio {
         true
     }
 
-    /// Restores a prior position snapshot and available margin when a Testnet pyramid add-on was rejected before execution.
+    /// Restores a prior position snapshot and available margin when a Testnet pyramid add-on
+    /// or partial reduce was rejected before execution (and drops any partial close trade recorded at `now_ms`).
+    pub fn restore_position_snapshot_at(
+        &mut self,
+        prev: &AutoPosition,
+        prev_available_margin: f64,
+        now_ms: i64,
+    ) {
+        self.closed_trades.retain(|t| {
+            !(t.symbol.eq_ignore_ascii_case(&prev.symbol)
+                && t.closed_at_ms == now_ms
+                && t.close_reason == "2R 减半保本")
+        });
+        self.restore_position_snapshot(prev, prev_available_margin);
+    }
+
     pub fn restore_position_snapshot(&mut self, prev: &AutoPosition, prev_available_margin: f64) {
         if let Some(pos) = self
             .open_positions
@@ -820,6 +1133,7 @@ mod tests {
             qty: 0.01,
             entry_price: 50_000.0,
             mark_price: 50_500.0,
+            initial_stop: 49_000.0,
             stop_price: 49_000.0,
             take_profit_price: None,
             liquidation_price: 40_000.0,
@@ -827,6 +1141,7 @@ mod tests {
             margin_used_usdt: 200.0,
             unrealized_pnl_usdt: 5.0,
             pyramid_count: 0,
+            partial_taken: false,
             opened_at_ms: 0,
             entry_fee_usdt: 0.0,
             opened_bar_open_time_ms: None,
@@ -1081,6 +1396,248 @@ mod tests {
         assert!(
             qty >= 2.0 && ((qty / 2.0) - (qty / 2.0).round()).abs() < 1e-9,
             "paper qty {qty} must quantize to authoritative step_size=2.0"
+        );
+    }
+
+    #[test]
+    fn test_paper_2r_partial_take_profit_and_breakeven_matches_backtest() {
+        // Construct MeanReversion setup where TP >= 2.2R > 2R target
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let p = 100.0 + ((i % 4) as f64) * 0.15;
+            bars.push(make_bar(i * 900_000, p - 0.1, p + 0.3, p - 0.3, p));
+        }
+        // Sharp 3-bar drop to oversold (RSI <= 34) touching lower Bollinger band, then bullish reversal bar
+        bars.push(make_bar(55 * 900_000, 100.2, 100.3, 96.0, 96.2));
+        bars.push(make_bar(56 * 900_000, 96.2, 96.4, 93.0, 93.2));
+        bars.push(make_bar(57 * 900_000, 93.2, 95.6, 92.8, 95.4));
+
+        let spec = default_symbol_trade_spec("SOLUSDT");
+        let mut cfg = StrategyConfig {
+            auto_enabled: true,
+            preset: StrategyPreset::MeanReversion,
+            risk: StrategyRiskConfig {
+                daily_max_drawdown_pct: 25.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.symbols = vec!["SOLUSDT".into()];
+
+        let mut paper = PaperPortfolio::new(1_000.0, 57 * 900_000);
+        paper
+            .step_bar_with_spec("SOLUSDT", &bars, &cfg, Some(&spec), 1.0, 57 * 900_000 + 1_000)
+            .expect("open MeanReversion long on bar 57");
+        let open_pos = paper.open_positions[0].clone();
+        let initial_qty = open_pos.qty;
+        let r_dist = (open_pos.entry_price - open_pos.stop_price).abs();
+        let target_2r = open_pos.entry_price + 2.0 * r_dist;
+        let tp_price = open_pos.take_profit_price.unwrap_or(target_2r + 5.0);
+        let bar58_high = target_2r + 0.05;
+        assert!(
+            bar58_high < tp_price,
+            "test setup requires 2R ({target_2r}) < TP ({tp_price})"
+        );
+        // Bar 58: reaches 2R without hitting full TP (and close stays < bb_mid so CloseAll doesn't fire)
+        bars.push(make_bar(
+            58 * 900_000,
+            95.4,
+            bar58_high,
+            95.0,
+            96.0,
+        ));
+
+        let msg58 = paper.step_bar_with_spec(
+            "SOLUSDT",
+            &bars,
+            &cfg,
+            Some(&spec),
+            1.0,
+            58 * 900_000 + 1_000,
+        );
+        assert!(
+            msg58.as_deref().is_some_and(|m| m.contains("2R")),
+            "paper must emit 2R 减半保本 log, got {msg58:?}"
+        );
+        assert_eq!(paper.closed_trades.len(), 1, "paper must record partial 2R close trade");
+        assert_eq!(paper.closed_trades[0].close_reason, "2R 减半保本");
+        assert_eq!(paper.open_positions.len(), 1, "remaining half must stay open");
+        assert!(
+            paper.open_positions[0].qty < initial_qty,
+            "qty must halve after 2R: initial={initial_qty}, after={}",
+            paper.open_positions[0].qty
+        );
+        assert!(
+            (paper.open_positions[0].stop_price - open_pos.entry_price).abs() < 1e-6,
+            "stop_price must ratchet to breakeven entry_price={}, got {}",
+            open_pos.entry_price,
+            paper.open_positions[0].stop_price
+        );
+
+        // Bar 59: pullback to entry_price - 0.2 triggers breakeven stop on remaining half
+        bars.push(make_bar(
+            59 * 900_000,
+            96.0,
+            96.2,
+            open_pos.entry_price - 0.2,
+            open_pos.entry_price - 0.1,
+        ));
+        let _ = paper.step_bar_with_spec(
+            "SOLUSDT",
+            &bars,
+            &cfg,
+            Some(&spec),
+            1.0,
+            59 * 900_000 + 1_000,
+        );
+        assert!(paper.open_positions.is_empty(), "breakeven stop must close remaining half");
+        assert_eq!(paper.closed_trades.len(), 2);
+
+        let bt = crate::backtest::run_backtest_with_spec(
+            "SOLUSDT",
+            "15m",
+            StrategyPreset::MeanReversion,
+            &bars,
+            &cfg.risk,
+            Some(&spec),
+        );
+        assert_eq!(bt.total_trades, 2, "backtest must produce the exact same 2 trades");
+        assert!(
+            (paper.equity_usdt - bt.final_equity_usdt).abs() <= 0.05,
+            "paper equity ({}) must match backtest final_equity ({})",
+            paper.equity_usdt,
+            bt.final_equity_usdt
+        );
+    }
+
+    #[test]
+    fn test_paper_pyramid_preserves_initial_stop_for_unrealized_r_parity_with_backtest() {
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        // Bar 55: opens Long (~121.04)
+        bars.push(make_bar(55 * 900_000, 114.5, 121.5, 114.2, 121.0));
+
+        let spec = default_symbol_trade_spec("SOLUSDT");
+        let mut cfg = StrategyConfig {
+            auto_enabled: true,
+            preset: StrategyPreset::CompoundRollingExp,
+            risk: StrategyRiskConfig {
+                max_leverage: 10,
+                daily_max_drawdown_pct: 25.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cfg.symbols = vec!["SOLUSDT".into()];
+
+        let mut paper = PaperPortfolio::new(1_000.0, 55 * 900_000);
+        paper
+            .step_bar_with_spec("SOLUSDT", &bars, &cfg, Some(&spec), 1.0, 55 * 900_000 + 1_000)
+            .expect("open");
+        let entry0 = paper.open_positions[0].entry_price;
+        let stop0 = paper.open_positions[0].stop_price;
+        let r0 = (entry0 - stop0).abs();
+
+        // Bar 56: close at +1.6R (high stays < 2R) -> triggers 1st AddPyramid and raises stop_price!
+        let bar56_close = entry0 + 1.6 * r0;
+        bars.push(make_bar(
+            56 * 900_000,
+            121.0,
+            bar56_close + 0.2,
+            120.8,
+            bar56_close,
+        ));
+        let msg56 = paper.step_bar_with_spec(
+            "SOLUSDT",
+            &bars,
+            &cfg,
+            Some(&spec),
+            1.0,
+            56 * 900_000 + 1_000,
+        );
+        assert!(msg56.as_deref().is_some_and(|m| m.contains("加码")));
+        assert_eq!(paper.open_positions[0].pyramid_count, 1);
+
+        // Bar 57: close stays below 1.4R relative to initial_stop (but > 1.5R relative to raised stop_price)
+        let avg_entry = paper.open_positions[0].entry_price;
+        let raised_stop = paper.open_positions[0].stop_price;
+        assert!(raised_stop > stop0, "pyramid must have tightened stop_price");
+        let bar57_close = avg_entry + 1.35 * r0;
+        bars.push(make_bar(
+            57 * 900_000,
+            bar56_close,
+            bar57_close + 0.1,
+            bar56_close - 0.3,
+            bar57_close,
+        ));
+        let _ = paper.step_bar_with_spec(
+            "SOLUSDT",
+            &bars,
+            &cfg,
+            Some(&spec),
+            1.0,
+            57 * 900_000 + 1_000,
+        );
+
+        let bt = crate::backtest::run_backtest_with_spec(
+            "SOLUSDT",
+            "15m",
+            StrategyPreset::CompoundRollingExp,
+            &bars,
+            &cfg.risk,
+            Some(&spec),
+        );
+        // Backtest uses initial_stop so unrealized_r = 1.35 < 1.5 -> does NOT pyramid a 2nd time.
+        // Paper must match backtest and stay at pyramid_count == 1 (and equal qty/equity at bar 57 close).
+        assert_eq!(
+            paper.open_positions[0].pyramid_count, 1,
+            "paper must use initial_stop for unrealized_r and not falsely trigger 2nd pyramid"
+        );
+        paper.close_symbol_position("SOLUSDT", bar57_close, "回测期末结算", 57 * 900_000 + 2_000);
+        assert!(
+            (paper.equity_usdt - bt.final_equity_usdt).abs() <= 0.02,
+            "paper equity ({}) must match backtest ({}) after settlement",
+            paper.equity_usdt,
+            bt.final_equity_usdt
+        );
+    }
+
+    #[test]
+    fn test_paper_trade_ids_stay_unique_past_200_history_cap() {
+        let mut paper = PaperPortfolio::new(10_000.0, 1_000);
+        for i in 0..205 {
+            paper.open_positions.push(AutoPosition {
+                symbol: "BTCUSDT".into(),
+                side: PositionSideLabel::Long,
+                qty: 0.01,
+                entry_price: 50_000.0,
+                mark_price: 50_100.0,
+                initial_stop: 49_000.0,
+                stop_price: 49_000.0,
+                take_profit_price: None,
+                liquidation_price: 40_000.0,
+                leverage: 5,
+                margin_used_usdt: 100.0,
+                unrealized_pnl_usdt: 1.0,
+                pyramid_count: 0,
+                partial_taken: false,
+                opened_at_ms: i,
+                entry_fee_usdt: 0.25,
+                opened_bar_open_time_ms: None,
+            });
+            paper.close_symbol_position("BTCUSDT", 50_200.0, "平仓", 9_999);
+        }
+        assert_eq!(paper.closed_trades.len(), 200);
+        let ids: std::collections::HashSet<&str> =
+            paper.closed_trades.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids.len(),
+            200,
+            "all 200 retained trade IDs must remain unique even with identical now_ms"
         );
     }
 }

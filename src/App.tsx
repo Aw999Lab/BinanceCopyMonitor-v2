@@ -359,6 +359,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     selectedReportPreset: 'RegimeAdaptive',
     btSymbol: 'BTCUSDT',
     btInterval: '15m',
+    btLimit: 500,
   });
   const [watchedSquareCreators, setWatchedSquareCreators] = useState<WatchedSquareCreatorRecord[]>([]);
   const [squareBookmarks, setSquareBookmarks] = useState<SquarePost[]>([]);

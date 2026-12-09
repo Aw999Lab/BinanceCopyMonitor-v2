@@ -19,6 +19,7 @@ export interface StrategyViewCache {
   selectedReportPreset: StrategyPreset;
   btSymbol: string;
   btInterval: string;
+  btLimit?: number;
 }
 
 interface AutoStrategyViewProps {
@@ -51,9 +52,16 @@ const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
   },
 ];
 
-const QUICK_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'MUUSDT', 'SNDKUSDT', 'CLUSDT'];
+const QUICK_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'MUUSDT', 'SNDKUSDT', 'CLUSDT'];
+const BACKTEST_LIMIT_OPTIONS = [240, 500, 1000, 1500] as const;
+const STRATEGY_INTERVAL_OPTIONS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
+const BACKTEST_INTERVAL_OPTIONS = ['5m', '15m', '1h', '4h', '1d'] as const;
 
-type RiskNumericField = 'risk_per_trade_pct' | 'max_leverage' | 'daily_max_drawdown_pct';
+type RiskNumericField =
+  | 'risk_per_trade_pct'
+  | 'max_leverage'
+  | 'daily_max_drawdown_pct'
+  | 'max_open_positions';
 
 interface NumericBoundSpec {
   label: string;
@@ -67,6 +75,7 @@ const RISK_FIELD_SPECS: Record<RiskNumericField, NumericBoundSpec> = {
   risk_per_trade_pct: { label: '单笔最大止损风险', min: 0.25, max: 5, unit: '%' },
   max_leverage: { label: '最大杠杆上限', min: 1, max: 20, unit: 'x', integer: true },
   daily_max_drawdown_pct: { label: '日内回撤熔断线', min: 1, max: 25, unit: '%' },
+  max_open_positions: { label: '最大同时持仓数', min: 1, max: 5, unit: ' 仓', integer: true },
 };
 
 const CAPITAL_BOUND_SPEC: NumericBoundSpec = {
@@ -101,7 +110,26 @@ function buildRiskDrafts(risk: StrategyConfig['risk']): Record<RiskNumericField,
     risk_per_trade_pct: String(risk.risk_per_trade_pct),
     max_leverage: String(risk.max_leverage),
     daily_max_drawdown_pct: String(risk.daily_max_drawdown_pct),
+    max_open_positions: String(risk.max_open_positions),
   };
+}
+
+function formatShortDateTime(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '--';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatBacktestTimeSpan(report: BacktestReport | null): string | null {
+  if (!report || report.equity_curve.length === 0) return null;
+  const firstTs = report.equity_curve[0].timestamp_ms;
+  const lastTs = report.equity_curve[report.equity_curve.length - 1].timestamp_ms;
+  if (!Number.isFinite(firstTs) || !Number.isFinite(lastTs) || firstTs <= 0 || lastTs <= 0) {
+    return null;
+  }
+  const effectiveBars = Math.max(0, report.bar_count - 52);
+  return `${formatShortDateTime(firstTs)} ~ ${formatShortDateTime(lastTs)}（共 ${report.bar_count} 根 · 预热 52 根 · 有效评估 ${effectiveBars} 根）`;
 }
 
 function isBlurTargetingAction(
@@ -150,6 +178,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
   );
   const [btSymbol, setBtSymbol] = useState(() => initialCache?.btSymbol ?? 'BTCUSDT');
   const [btInterval, setBtInterval] = useState(() => initialCache?.btInterval ?? '15m');
+  const [btLimit, setBtLimit] = useState(() => initialCache?.btLimit ?? 500);
   const [comparing, setComparing] = useState(false);
   const [reports, setReports] = useState<BacktestReport[]>(() => initialCache?.reports ?? []);
   const [selectedReportPreset, setSelectedReportPreset] = useState<StrategyPreset>(
@@ -168,6 +197,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
           risk_per_trade_pct: '1',
           max_leverage: '5',
           daily_max_drawdown_pct: '3',
+          max_open_positions: '2',
         },
   );
   const [resetCapitalInput, setResetCapitalInput] = useState(() =>
@@ -190,6 +220,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
     selectedReportPreset,
     btSymbol,
     btInterval,
+    btLimit,
   });
 
   const onCacheUpdateRef = useRef(onCacheUpdate);
@@ -202,11 +233,12 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
     selectedReportPreset,
     btSymbol,
     btInterval,
+    btLimit,
   };
 
   useEffect(() => {
     onCacheUpdateRef.current?.(cacheSnapshotRef.current);
-  }, [state, secretStatus, reports, selectedReportPreset, btSymbol, btInterval]);
+  }, [state, secretStatus, reports, selectedReportPreset, btSymbol, btInterval, btLimit]);
 
   const markPendingAction = (action: 'save' | 'reset') => {
     pendingActionRef.current = action;
@@ -273,12 +305,13 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
     setStatusMessage(null);
     try {
       const sym = btSymbol.trim().toUpperCase() || 'BTCUSDT';
-      const list = await bridge.compareStrategyPresets(sym, btInterval, 240);
+      setBtSymbol(sym);
+      const list = await bridge.compareStrategyPresets(sym, btInterval, btLimit);
       setReports(list);
       if (list.length > 0 && !list.some((r) => r.preset === selectedReportPreset)) {
         setSelectedReportPreset(list[0].preset);
       }
-      setStatusMessage(`已完成 ${sym} (${btInterval}) 最近 240 根币安实盘 K 线的 4 套策略真实回测对比`);
+      setStatusMessage(`已完成 ${sym} (${btInterval}) 最近 ${btLimit} 根币安实盘 K 线的 4 套策略真实回测对比`);
     } catch (err) {
       setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
@@ -361,7 +394,12 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
     setErrorMessage(null);
     setStatusMessage(null);
     const nextRisk = { ...draftConfig.risk };
-    const fields: RiskNumericField[] = ['risk_per_trade_pct', 'max_leverage', 'daily_max_drawdown_pct'];
+    const fields: RiskNumericField[] = [
+      'risk_per_trade_pct',
+      'max_leverage',
+      'daily_max_drawdown_pct',
+      'max_open_positions',
+    ];
     for (const field of fields) {
       const spec = RISK_FIELD_SPECS[field];
       const parsed = parseBoundedNumber(riskDrafts[field], spec);
@@ -577,16 +615,20 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
           <div>
             <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>1. 四套策略历史回测横向对比（实盘 K 线 · 含双边手续费与滑点）</h2>
             <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', marginTop: 2 }}>
-              真实扣除 0.05% 吃单费与 0.03% 滑点，优先模拟强平/止损触发，直观对比高收益滚仓实验与低回撤稳健方案的真实胜率与爆仓率。
+              真实扣除双边 0.05% 吃单费与 0.03% 滑点（未计入永续合约资金费率），优先模拟强平/止损与 2R 减半保本，直观对比高收益滚仓实验与低回撤稳健方案的真实胜率与爆仓率。
             </div>
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-            <select
+            <input
               aria-label="回测合约标的"
+              list="as-bt-symbol-options"
+              type="text"
+              placeholder="如 BTCUSDT / SOLUSDT"
               value={btSymbol}
-              onChange={(e) => setBtSymbol(e.target.value)}
+              onChange={(e) => setBtSymbol(e.target.value.toUpperCase())}
               style={{
+                width: 132,
                 background: 'var(--color-Input)',
                 color: 'var(--color-PrimaryText)',
                 border: '1px solid var(--color-Line)',
@@ -594,13 +636,12 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
                 padding: '6px 10px',
                 fontSize: 12,
               }}
-            >
+            />
+            <datalist id="as-bt-symbol-options">
               {QUICK_SYMBOLS.map((s) => (
-                <option key={s} value={s}>
-                  {s}
-                </option>
+                <option key={s} value={s} />
               ))}
-            </select>
+            </datalist>
             <select
               aria-label="回测K线周期"
               value={btInterval}
@@ -614,9 +655,30 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
                 fontSize: 12,
               }}
             >
-              <option value="15m">15m</option>
-              <option value="1h">1h</option>
-              <option value="4h">4h</option>
+              {BACKTEST_INTERVAL_OPTIONS.map((intv) => (
+                <option key={intv} value={intv}>
+                  {intv}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="回测样本K线数"
+              value={btLimit}
+              onChange={(e) => setBtLimit(Number(e.target.value))}
+              style={{
+                background: 'var(--color-Input)',
+                color: 'var(--color-PrimaryText)',
+                border: '1px solid var(--color-Line)',
+                borderRadius: 4,
+                padding: '6px 10px',
+                fontSize: 12,
+              }}
+            >
+              {BACKTEST_LIMIT_OPTIONS.map((lim) => (
+                <option key={lim} value={lim}>
+                  {lim === 500 ? '500 根 (推荐)' : `${lim} 根`}
+                </option>
+              ))}
             </select>
             <button
               type="button"
@@ -632,6 +694,26 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
 
         {reports.length > 0 ? (
           <>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between', fontSize: 11, color: 'var(--color-SecondaryText)' }}>
+              {formatBacktestTimeSpan(activeReport ?? reports[0]) && (
+                <span className="num">
+                  样本区间：{formatBacktestTimeSpan(activeReport ?? reports[0])}
+                </span>
+              )}
+              {reports.some((r) => r.total_trades < 5) && (
+                <span
+                  style={{
+                    color: 'var(--color-PrimaryYellow)',
+                    background: 'rgba(252, 213, 53, 0.1)',
+                    border: '1px solid rgba(252, 213, 53, 0.3)',
+                    borderRadius: 4,
+                    padding: '2px 8px',
+                  }}
+                >
+                  提示：部分策略成交不足 5 笔，盈亏比与年化夏普易受少数单笔放大，仅供参考；建议切换 1000–1500 根 K 线验证。
+                </span>
+              )}
+            </div>
             <div className="bn-table-scroll">
               <table className="num" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
                 <thead>
@@ -649,6 +731,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
                 <tbody>
                   {reports.map((rep) => {
                     const active = rep.preset === activeReport?.preset;
+                    const smallSample = rep.total_trades > 0 && rep.total_trades < 5;
                     return (
                       <tr
                         key={rep.preset}
@@ -681,8 +764,21 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
                           -{formatNum(rep.max_drawdown_pct)}%
                         </td>
                         <td style={{ padding: '8px 6px' }}>{formatNum(rep.win_rate_pct, 1)}%</td>
-                        <td style={{ padding: '8px 6px' }}>{formatNum(rep.profit_factor)}</td>
-                        <td style={{ padding: '8px 6px' }}>{formatNum(rep.sharpe_ratio)}</td>
+                        <td style={{ padding: '8px 6px' }}>
+                          {rep.total_trades === 0
+                            ? '--'
+                            : rep.profit_factor >= 99
+                              ? '∞ (无亏损)'
+                              : formatNum(rep.profit_factor)}
+                        </td>
+                        <td style={{ padding: '8px 6px' }}>
+                          {rep.total_trades === 0 ? '--' : formatNum(rep.sharpe_ratio)}
+                          {smallSample && (
+                            <span className="micro-badge" style={{ color: 'var(--color-PrimaryYellow)', marginLeft: 4 }}>
+                              样本少
+                            </span>
+                          )}
+                        </td>
                         <td style={{ padding: '8px 6px' }}>{rep.total_trades}</td>
                         <td
                           style={{
@@ -864,6 +960,38 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
               />
             </label>
 
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>托管执行周期</span>
+              <select
+                aria-label="托管执行周期"
+                value={draftConfig.interval}
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
+                  setDraftConfig({ ...draftConfig, interval: e.target.value });
+                }}
+                style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+              >
+                {STRATEGY_INTERVAL_OPTIONS.map((intv) => (
+                  <option key={intv} value={intv}>
+                    {intv}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>最大同时持仓数 (1–5)</span>
+              <input
+                aria-label="最大同时持仓数 (1–5)"
+                type="text"
+                inputMode="numeric"
+                value={riskDrafts.max_open_positions}
+                onChange={(e) => handleRiskInputChange('max_open_positions', e.target.value)}
+                onBlur={(e) => handleRiskInputBlur('max_open_positions', e.relatedTarget)}
+                style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+              />
+            </label>
+
             <label className="as-risk-symbols-field" style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>托管标的 (逗号分隔)</span>
               <input
@@ -1038,6 +1166,18 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
                     <tr key={pos.symbol} style={{ borderBottom: '1px solid var(--color-Line)' }}>
                       <td style={{ padding: '6px 4px', fontWeight: 700 }}>
                         {pos.symbol} ({pos.side === 'Long' ? '多' : '空'})
+                        {pos.partial_taken && (
+                          <span
+                            className="micro-badge"
+                            style={{
+                              marginLeft: 6,
+                              color: 'var(--color-Buy)',
+                              background: 'rgba(46, 189, 133, 0.14)',
+                            }}
+                          >
+                            2R已减半保本
+                          </span>
+                        )}
                       </td>
                       <td style={{ padding: '6px 4px' }}>
                         {pos.qty} · {pos.leverage}x
@@ -1055,6 +1195,72 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
               </table>
             </div>
           )}
+
+          <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--color-Line)' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+              <h4 style={{ fontSize: 13, fontWeight: 700, margin: 0 }}>
+                历史已平仓复盘 ({portfolio?.closed_trades.length ?? 0})
+              </h4>
+              {portfolio && portfolio.closed_trades.length > 0 && (() => {
+                const totalPnl = portfolio.closed_trades.reduce((acc, t) => acc + t.pnl_usdt, 0);
+                const wins = portfolio.closed_trades.filter((t) => t.pnl_usdt > 0).length;
+                return (
+                  <span className="num" style={{ fontSize: 11, color: 'var(--color-SecondaryText)' }}>
+                    胜 {wins}/{portfolio.closed_trades.length} · 累计净盈亏{' '}
+                    <span style={{ color: totalPnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)', fontWeight: 700 }}>
+                      {totalPnl >= 0 ? '+' : ''}
+                      {formatNum(totalPnl)}U
+                    </span>
+                  </span>
+                );
+              })()}
+            </div>
+            {!portfolio || portfolio.closed_trades.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }}>
+                暂无历史已平仓记录（触发止损、2R 减半保本、止盈或策略平仓后将在此留存复盘）
+              </div>
+            ) : (
+              <div className="bn-table-scroll" style={{ maxHeight: 190, overflowY: 'auto' }}>
+                <table className="num" style={{ width: '100%', fontSize: 11, borderCollapse: 'collapse' }}>
+                  <thead>
+                    <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)', textAlign: 'left' }}>
+                      <th style={{ padding: '5px 4px' }}>平仓时间</th>
+                      <th style={{ padding: '5px 4px' }}>合约</th>
+                      <th style={{ padding: '5px 4px' }}>开仓 → 平仓</th>
+                      <th style={{ padding: '5px 4px' }}>数量 / 杠杆</th>
+                      <th style={{ padding: '5px 4px' }}>净盈亏</th>
+                      <th style={{ padding: '5px 4px' }}>平仓原因</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {portfolio.closed_trades.slice(0, 30).map((tr) => (
+                      <tr key={tr.id} style={{ borderBottom: '1px solid var(--color-Line)' }}>
+                        <td style={{ padding: '5px 4px', color: 'var(--color-TertiaryText)' }}>
+                          {formatShortDateTime(tr.closed_at_ms)}
+                        </td>
+                        <td style={{ padding: '5px 4px', fontWeight: 600 }}>
+                          {tr.symbol} ({tr.side === 'Long' ? '多' : '空'})
+                        </td>
+                        <td style={{ padding: '5px 4px' }}>
+                          {formatNum(tr.entry_price)} → {formatNum(tr.exit_price)}
+                        </td>
+                        <td style={{ padding: '5px 4px' }}>
+                          {tr.qty} · {tr.leverage}x
+                        </td>
+                        <td style={{ padding: '5px 4px', color: tr.pnl_usdt >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)', fontWeight: 600 }}>
+                          {tr.pnl_usdt >= 0 ? '+' : ''}
+                          {formatNum(tr.pnl_usdt)}U ({formatNum(tr.pnl_pct, 1)}%)
+                        </td>
+                        <td style={{ padding: '5px 4px', color: 'var(--color-SecondaryText)' }}>
+                          {tr.close_reason}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
 
         <div style={{ background: 'var(--color-CardBg)', border: '1px solid var(--color-Line)', borderRadius: 8, padding: 14, maxHeight: 260, overflowY: 'auto', minWidth: 0 }}>

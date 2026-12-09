@@ -101,6 +101,34 @@ struct PreparedOrderParams<'a> {
     authoritative_spec: Option<&'a SymbolTradeSpec>,
 }
 
+#[derive(Clone, Copy)]
+enum MarketOrderKind {
+    Entry,
+    PyramidAdd,
+    ReduceOnly,
+}
+
+impl MarketOrderKind {
+    fn order_side(self, prep: &PreparedOrderParams<'_>) -> &'static str {
+        match self {
+            Self::Entry | Self::PyramidAdd => prep.order_side,
+            Self::ReduceOnly => prep.stop_side,
+        }
+    }
+
+    fn is_reduce_only(self) -> bool {
+        matches!(self, Self::ReduceOnly)
+    }
+
+    fn label_zh(self) -> &'static str {
+        match self {
+            Self::Entry => "市价开仓",
+            Self::PyramidAdd => "市价加码",
+            Self::ReduceOnly => "减半平仓",
+        }
+    }
+}
+
 /// Strictly isolated executor targeting ONLY `testnet.binancefuture.com` (or localhost test mocks).
 pub struct TestnetExecutor {
     base_url: String,
@@ -326,25 +354,30 @@ impl TestnetExecutor {
         })
     }
 
-    async fn submit_market_entry(
+    async fn submit_market_order(
         &self,
         api_key: &str,
         api_secret: &str,
         prep: &PreparedOrderParams<'_>,
+        kind: MarketOrderKind,
         client_order_id: &str,
     ) -> Result<(i64, f64, f64), TestnetOrderError> {
+        let mut params = vec![
+            ("symbol", prep.sym_upper.clone()),
+            ("side", kind.order_side(prep).into()),
+            ("type", "MARKET".into()),
+            ("quantity", prep.qty_str.clone()),
+            ("newOrderRespType", "RESULT".into()),
+            ("newClientOrderId", client_order_id.into()),
+        ];
+        if kind.is_reduce_only() {
+            params.push(("reduceOnly", "true".into()));
+        }
         let entry = self
             .signed_request(
                 reqwest::Method::POST,
                 "/fapi/v1/order",
-                &[
-                    ("symbol", prep.sym_upper.clone()),
-                    ("side", prep.order_side.into()),
-                    ("type", "MARKET".into()),
-                    ("quantity", prep.qty_str.clone()),
-                    ("newOrderRespType", "RESULT".into()),
-                    ("newClientOrderId", client_order_id.into()),
-                ],
+                &params,
                 api_key,
                 api_secret,
             )
@@ -358,8 +391,9 @@ impl TestnetExecutor {
             .to_ascii_uppercase();
         if matches!(status_str.as_str(), "EXPIRED" | "CANCELED" | "REJECTED") {
             return Err(TestnetOrderError::EntryRejected(format!(
-                "{} 市价开仓未成交 (status={status_str})",
-                prep.sym_upper
+                "{} {}未成交 (status={status_str})",
+                prep.sym_upper,
+                kind.label_zh()
             )));
         }
 
@@ -373,6 +407,67 @@ impl TestnetExecutor {
             .unwrap_or(prep.quantized_qty);
         let avg_price = entry.get("avgPrice").and_then(parse_num).unwrap_or(0.0);
         Ok((entry_order_id, executed_qty, avg_price))
+    }
+
+    async fn replace_symbol_stop_or_compensate(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        prep: &PreparedOrderParams<'_>,
+        entry_order_id: i64,
+        fallback_close_qty: f64,
+    ) -> Result<i64, TestnetOrderError> {
+        let cancel_res = self
+            .signed_request(
+                reqwest::Method::DELETE,
+                "/fapi/v1/allOpenOrders",
+                &[("symbol", prep.sym_upper.clone())],
+                api_key,
+                api_secret,
+            )
+            .await;
+
+        let stop_res = match cancel_res {
+            Ok(_) => self.submit_protective_stop(api_key, api_secret, prep).await,
+            Err(cancel_err) => Err(format!("撤销旧止损挂单失败: {cancel_err}")),
+        };
+
+        match stop_res {
+            Ok(id) => Ok(id),
+            Err(stop_error) => {
+                let mut specs = HashMap::new();
+                if let Some(s) = prep.authoritative_spec {
+                    specs.insert(prep.sym_upper.clone(), s.clone());
+                } else {
+                    specs.insert(prep.sym_upper.clone(), prep.spec.clone());
+                }
+                match self
+                    .close_symbols(
+                        api_key,
+                        api_secret,
+                        std::slice::from_ref(&prep.sym_upper),
+                        &specs,
+                    )
+                    .await
+                {
+                    Ok(_) => Err(TestnetOrderError::StopRejectedCompensated {
+                        entry_order_id,
+                        stop_error,
+                        close_order_id: None,
+                    }),
+                    Err(close_err) => Err(self
+                        .compensate_single_symbol_close(
+                            api_key,
+                            api_secret,
+                            prep,
+                            entry_order_id,
+                            fallback_close_qty,
+                            format!("{stop_error}; close_symbols: {close_err}"),
+                        )
+                        .await),
+                }
+            }
+        }
     }
 
     async fn submit_protective_stop(
@@ -458,7 +553,13 @@ impl TestnetExecutor {
     ) -> Result<TestnetOrderReceipt, TestnetOrderError> {
         let prep = Self::prepare_order_params(req)?;
         let (entry_order_id, executed_qty, avg_price) = self
-            .submit_market_entry(api_key, api_secret, &prep, req.client_order_id)
+            .submit_market_order(
+                api_key,
+                api_secret,
+                &prep,
+                MarketOrderKind::Entry,
+                req.client_order_id,
+            )
             .await?;
 
         let stop_order_id = match self.submit_protective_stop(api_key, api_secret, &prep).await {
@@ -498,79 +599,19 @@ impl TestnetExecutor {
     ) -> Result<TestnetOrderReceipt, TestnetOrderError> {
         let prep = Self::prepare_order_params(req)?;
         let (entry_order_id, executed_add_qty, avg_price) = self
-            .submit_market_entry(api_key, api_secret, &prep, req.client_order_id)
-            .await?;
-
-        // Cancel existing stop order(s) for this symbol ONLY before placing tightened stop
-        let cancel_res = self
-            .signed_request(
-                reqwest::Method::DELETE,
-                "/fapi/v1/allOpenOrders",
-                &[("symbol", prep.sym_upper.clone())],
+            .submit_market_order(
                 api_key,
                 api_secret,
+                &prep,
+                MarketOrderKind::PyramidAdd,
+                req.client_order_id,
             )
-            .await;
+            .await?;
 
-        let stop_res = match cancel_res {
-            Ok(_) => self.submit_protective_stop(api_key, api_secret, &prep).await,
-            Err(cancel_err) => Err(format!("撤销旧止损挂单失败: {cancel_err}")),
-        };
-
-        let stop_order_id = match stop_res {
-            Ok(id) => id,
-            Err(stop_error) => {
-                let mut specs = HashMap::new();
-                if let Some(s) = prep.authoritative_spec {
-                    specs.insert(prep.sym_upper.clone(), s.clone());
-                } else {
-                    specs.insert(prep.sym_upper.clone(), prep.spec.clone());
-                }
-                match self
-                    .close_symbols(
-                        api_key,
-                        api_secret,
-                        std::slice::from_ref(&prep.sym_upper),
-                        &specs,
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        return Err(TestnetOrderError::StopRejectedCompensated {
-                            entry_order_id,
-                            stop_error,
-                            close_order_id: None,
-                        });
-                    }
-                    Err(close_err) => {
-                        // Also try direct reduceOnly close of prior + added qty if positionRisk query failed
-                        let total_qty = (prior_qty.max(0.0) + executed_add_qty).max(executed_add_qty);
-                        return Err(match self
-                            .compensate_single_symbol_close(
-                                api_key,
-                                api_secret,
-                                &prep,
-                                entry_order_id,
-                                total_qty,
-                                format!("{stop_error}; close_symbols: {close_err}"),
-                            )
-                            .await
-                        {
-                            TestnetOrderError::StopRejectedCompensated {
-                                entry_order_id,
-                                stop_error,
-                                close_order_id,
-                            } => TestnetOrderError::StopRejectedCompensated {
-                                entry_order_id,
-                                stop_error,
-                                close_order_id,
-                            },
-                            other => other,
-                        });
-                    }
-                }
-            }
-        };
+        let total_qty = (prior_qty.max(0.0) + executed_add_qty).max(executed_add_qty);
+        let stop_order_id = self
+            .replace_symbol_stop_or_compensate(api_key, api_secret, &prep, entry_order_id, total_qty)
+            .await?;
 
         Ok(TestnetOrderReceipt {
             symbol: prep.sym_upper,
@@ -580,6 +621,58 @@ impl TestnetExecutor {
             executed_qty: executed_add_qty,
             avg_price,
         })
+    }
+
+    /// Reduces an open position (`req.qty` = delta quantity to close) via `reduceOnly=true` market order
+    /// and replaces the symbol's `STOP_MARKET` at `req.stop_price` (e.g. 2R partial TP & breakeven ratchet).
+    pub async fn reduce_position_with_stop(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        req: &TestnetOrderRequest<'_>,
+        remaining_qty: f64,
+    ) -> Result<TestnetOrderReceipt, TestnetOrderError> {
+        let prep = Self::prepare_order_params(req)?;
+        let (reduce_order_id, executed_reduce_qty, avg_price) = self
+            .submit_market_order(
+                api_key,
+                api_secret,
+                &prep,
+                MarketOrderKind::ReduceOnly,
+                req.client_order_id,
+            )
+            .await?;
+
+        let stop_order_id = self
+            .replace_symbol_stop_or_compensate(
+                api_key,
+                api_secret,
+                &prep,
+                reduce_order_id,
+                remaining_qty.max(0.0),
+            )
+            .await?;
+
+        Ok(TestnetOrderReceipt {
+            symbol: prep.sym_upper,
+            client_order_id: req.client_order_id.to_string(),
+            entry_order_id: reduce_order_id,
+            stop_order_id: Some(stop_order_id),
+            executed_qty: executed_reduce_qty,
+            avg_price,
+        })
+    }
+
+    /// Cancels and re-places the protective `STOP_MARKET` at `req.stop_price` when position size is unchanged.
+    pub async fn replace_protective_stop(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        req: &TestnetOrderRequest<'_>,
+    ) -> Result<i64, TestnetOrderError> {
+        let prep = Self::prepare_order_params(req)?;
+        self.replace_symbol_stop_or_compensate(api_key, api_secret, &prep, 0, prep.quantized_qty)
+            .await
     }
 
     /// Cancels open orders and closes active Testnet positions strictly for `symbols`.
@@ -1277,5 +1370,73 @@ mod tests {
             !err.contains("signature=") && !err.contains("timestamp=") && !err.contains(&addr.to_string()),
             "Testnet error must strip signed URL and signature query, got: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_reduce_position_with_stop_sends_reduce_only_and_updates_stop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let body = if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        r#"{"code":200,"msg":"success"}"#
+                    } else if line.contains("type=STOP_MARKET") {
+                        r#"{"orderId":8002}"#
+                    } else {
+                        r#"{"orderId":8001,"status":"FILLED","executedQty":"0.025","avgPrice":"52000"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("mock exec");
+        let receipt = exec
+            .reduce_position_with_stop(
+                "tn_key",
+                "tn_sec",
+                &TestnetOrderRequest {
+                    symbol: "BTCUSDT",
+                    side: PositionSideLabel::Long,
+                    qty: 0.025,
+                    stop_price: 50_000.0,
+                    client_order_id: "bcm_2r_btcusdt_1",
+                    spec: None,
+                },
+                0.025,
+            )
+            .await
+            .expect("2R partial reduce + breakeven stop must succeed");
+        assert_eq!(receipt.entry_order_id, 8001);
+        assert_eq!(receipt.stop_order_id, Some(8002));
+
+        let recorded = requests.lock().unwrap();
+        assert!(recorded.iter().any(|l| {
+            l.contains("POST /fapi/v1/order")
+                && l.contains("side=SELL")
+                && l.contains("reduceOnly=true")
+                && l.contains("quantity=0.025")
+        }));
+        assert!(recorded.iter().any(|l| l.contains("DELETE /fapi/v1/allOpenOrders")));
+        assert!(recorded.iter().any(|l| {
+            l.contains("type=STOP_MARKET")
+                && l.contains("side=SELL")
+                && l.contains("stopPrice=50000.0")
+        }));
     }
 }

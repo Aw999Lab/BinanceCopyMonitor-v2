@@ -698,7 +698,7 @@ export const defaultBridge: BcmBridge = {
     symbol: string,
     interval: string,
     preset: StrategyPreset,
-    limit = 240,
+    limit = 500,
   ) {
     if (isTauriRuntime()) {
       return invoke<import('./types').BacktestReport>('run_strategy_backtest', {
@@ -709,10 +709,10 @@ export const defaultBridge: BcmBridge = {
       });
     }
     const { buildDemoBacktestReport } = await loadDemoFixtures();
-    return buildDemoBacktestReport(symbol, interval, preset);
+    return buildDemoBacktestReport(symbol, interval, preset, limit);
   },
 
-  async compareStrategyPresets(symbol: string, interval: string, limit = 240) {
+  async compareStrategyPresets(symbol: string, interval: string, limit = 500) {
     if (isTauriRuntime()) {
       return invoke<import('./types').BacktestReport[]>('compare_strategy_presets', {
         symbol,
@@ -727,7 +727,7 @@ export const defaultBridge: BcmBridge = {
       'MeanReversion',
       'CompoundRollingExp',
     ];
-    return presets.map((p) => buildDemoBacktestReport(symbol, interval, p));
+    return presets.map((p) => buildDemoBacktestReport(symbol, interval, p, limit));
   },
 
   async resetPaperPortfolio(initialCapitalUsdt: number) {

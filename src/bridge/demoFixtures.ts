@@ -1055,6 +1055,7 @@ export function buildDemoStrategyState(): StrategyDashboardState {
           margin_used_usdt: 228.29,
           unrealized_pnl_usdt: 15.61,
           pyramid_count: 0,
+          partial_taken: true,
           opened_at_ms: BASE_NOW - 5_400_000,
         },
         {
@@ -1070,10 +1071,42 @@ export function buildDemoStrategyState(): StrategyDashboardState {
           margin_used_usdt: 199.81,
           unrealized_pnl_usdt: 14.63,
           pyramid_count: 0,
+          partial_taken: false,
           opened_at_ms: BASE_NOW - 3_600_000,
         },
       ],
-      closed_trades: [],
+      closed_trades: [
+        {
+          id: 'demo-paper-1',
+          symbol: 'BTCUSDT',
+          side: 'Long',
+          entry_price: 95120.0,
+          exit_price: 97660.0,
+          qty: 0.012,
+          leverage: 5,
+          pnl_usdt: 29.32,
+          pnl_pct: 12.84,
+          fee_usdt: 1.16,
+          close_reason: '2R 减半保本',
+          opened_at_ms: BASE_NOW - 5_400_000,
+          closed_at_ms: BASE_NOW - 1_800_000,
+        },
+        {
+          id: 'demo-paper-2',
+          symbol: 'SOLUSDT',
+          side: 'Short',
+          entry_price: 192.4,
+          exit_price: 194.2,
+          qty: 3.0,
+          leverage: 5,
+          pnl_usdt: -5.98,
+          pnl_pct: -5.18,
+          fee_usdt: 0.58,
+          close_reason: '止损离场',
+          opened_at_ms: BASE_NOW - 14_400_000,
+          closed_at_ms: BASE_NOW - 9_000_000,
+        },
+      ],
       last_regime: 'Trending',
     },
     logs: [
@@ -1197,18 +1230,32 @@ const PRESET_FIXTURES: Record<StrategyPreset, PresetFixtureSpec> = {
   },
 };
 
+const INTERVAL_MS_MAP: Record<string, number> = {
+  '1m': 60_000,
+  '5m': 300_000,
+  '15m': 900_000,
+  '1h': 3_600_000,
+  '4h': 14_400_000,
+  '1d': 86_400_000,
+};
+
 export function buildDemoBacktestReport(
   symbol: string,
   interval: string,
   preset: StrategyPreset,
+  limit = 500,
 ): BacktestReport {
   const spec = PRESET_FIXTURES[preset];
+  const barCount = Math.min(1500, Math.max(80, Math.round(limit)));
+  const stepMs = INTERVAL_MS_MAP[interval] ?? 900_000;
+  const spanMs = Math.max(1, barCount - 1) * stepMs;
   let peak = spec.equities[0];
   const equity_curve = spec.equities.map((eq, idx) => {
     peak = Math.max(peak, eq);
     const dd = peak > 0 ? Number((((peak - eq) / peak) * 100).toFixed(2)) : 0;
+    const progress = spec.equities.length <= 1 ? 1 : idx / (spec.equities.length - 1);
     return {
-      timestamp_ms: BASE_NOW - (spec.equities.length - 1 - idx) * 3_600_000,
+      timestamp_ms: Math.round(BASE_NOW - (1 - progress) * spanMs),
       equity_usdt: eq,
       drawdown_pct: dd,
     };
@@ -1239,7 +1286,7 @@ export function buildDemoBacktestReport(
     preset,
     preset_label: spec.label,
     high_risk: preset === 'CompoundRollingExp',
-    bar_count: 240,
+    bar_count: barCount,
     initial_capital_usdt: 1000,
     final_equity_usdt: Number((1000 * (1 + spec.retPct / 100)).toFixed(2)),
     total_return_pct: spec.retPct,

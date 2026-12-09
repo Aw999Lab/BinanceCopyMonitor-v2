@@ -1,4 +1,5 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { defaultBridge } from '../../bridge/client';
 import type { BcmBridge } from '../../bridge/types';
@@ -67,5 +68,113 @@ describe('AutoStrategyView RiskGuard layout (#215)', () => {
     expect(symbolsField?.parentElement?.classList.contains('as-risk-grid')).toBe(true);
     expect(symbolsField?.classList.contains('as-risk-symbols-field')).toBe(true);
     expect(getComputedStyle(symbolsField!).gridColumn).toBe('1 / -1');
+  });
+});
+
+describe('AutoStrategyView backtest credibility, config controls & closed ledger (#241)', () => {
+  it('supports custom backtest symbol, sample window selection, time-span/short-sample warnings & ∞ profit factor', async () => {
+    const user = userEvent.setup();
+    const baseState = await defaultBridge.getStrategyState();
+    const baseReport = await defaultBridge.runStrategyBacktest('SOLUSDT', '1h', 'TrendBreakout');
+    const shortSampleReport = {
+      ...baseReport,
+      symbol: 'SOLUSDT',
+      interval: '1h',
+      bar_count: 1000,
+      total_trades: 2,
+      profit_factor: 99.0,
+      sharpe_ratio: 14.5,
+    };
+    const compareStrategyPresets = vi.fn().mockResolvedValue([shortSampleReport]);
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(baseState),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+      compareStrategyPresets,
+    };
+
+    render(<AutoStrategyView bridge={bridge} />);
+
+    const symInput = await screen.findByLabelText('回测合约标的');
+    await user.clear(symInput);
+    await user.type(symInput, 'solusdt');
+
+    const limitSelect = screen.getByLabelText('回测样本K线数');
+    await user.selectOptions(limitSelect, '1000');
+
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 4 套策略' }));
+
+    await waitFor(() => {
+      expect(compareStrategyPresets).toHaveBeenCalledWith('SOLUSDT', '15m', 1000);
+    });
+
+    expect(await screen.findByText(/未计入/)).toBeInTheDocument();
+    expect(screen.getByText(/样本区间/)).toBeInTheDocument();
+    expect(screen.getByText(/不足 5 笔/)).toBeInTheDocument();
+    expect(screen.getByText(/∞/)).toBeInTheDocument();
+  });
+
+  it('allows configuring interval and max_open_positions and renders closed_trades ledger', async () => {
+    const user = userEvent.setup();
+    const baseState = await defaultBridge.getStrategyState();
+    const stateWithClosed = {
+      ...baseState,
+      portfolio: {
+        ...baseState.portfolio,
+        open_positions: baseState.portfolio.open_positions.map((pos, idx) =>
+          idx === 0 ? { ...pos, partial_taken: true } : pos,
+        ),
+        closed_trades: [
+          {
+            id: 'paper-closed-1',
+            symbol: 'SOLUSDT',
+            side: 'Long' as const,
+            entry_price: 180.0,
+            exit_price: 192.0,
+            qty: 2.5,
+            leverage: 5,
+            pnl_usdt: 28.9,
+            pnl_pct: 32.1,
+            fee_usdt: 1.1,
+            close_reason: '2R 减半保本',
+            opened_at_ms: 1796500000000,
+            closed_at_ms: 1796503600000,
+          },
+        ],
+      },
+    };
+    const saveStrategyConfig = vi.fn().mockImplementation(async (cfg) => ({
+      ...stateWithClosed,
+      config: cfg,
+    }));
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(stateWithClosed),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+      saveStrategyConfig,
+    };
+
+    render(<AutoStrategyView bridge={bridge} />);
+
+    const intervalSelect = await screen.findByLabelText('托管执行周期');
+    await user.selectOptions(intervalSelect, '4h');
+
+    const maxPosInput = screen.getByLabelText(/最大同时持仓数/);
+    fireEvent.change(maxPosInput, { target: { value: '4' } });
+
+    await user.click(screen.getByRole('button', { name: '仅保存配置 / 停止托管' }));
+    await waitFor(() => {
+      expect(saveStrategyConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          interval: '4h',
+          risk: expect.objectContaining({ max_open_positions: 4 }),
+        }),
+      );
+    });
+
+    expect(screen.getByText(/历史已平仓复盘/)).toBeInTheDocument();
+    expect(screen.getByText('2R已减半保本')).toBeInTheDocument();
+    expect(screen.getByText('2R 减半保本')).toBeInTheDocument();
+    expect(screen.getByText(/\+28\.90U \(32\.1%\)/)).toBeInTheDocument();
   });
 });
