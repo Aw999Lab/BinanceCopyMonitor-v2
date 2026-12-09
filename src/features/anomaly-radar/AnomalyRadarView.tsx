@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
+import { HelpTip } from '../../design-system/HelpTip';
 import type {
   AnomalyKind,
   AnomalyRuleConfig,
@@ -7,10 +8,18 @@ import type {
   DerivativesOverview,
   ElfAnomalyItem,
   LiquidationOrderTick,
-  OiSeriesPoint,
   PriceAlertRule,
   PriceCondition,
 } from '../../bridge/types';
+import {
+  buildOiChartModel,
+  formatCompactUsd,
+  formatOiTimestamp,
+  formatSignedCompactUsd,
+  formatSignedPct,
+  pickNearestOiPointIndex,
+  type OiChartModel,
+} from './oiChartMath';
 import {
   dedupeExtremeFundingBySymbol,
   isElfItemBullish,
@@ -98,13 +107,8 @@ function parseAnomalyNumericField(
   return Math.max(field.min, normalized);
 }
 
-function formatCompactUsd(val: number): string {
-  const abs = Math.abs(val);
-  if (abs >= 1_000_000_000) return `$${(val / 1_000_000_000).toFixed(2)}B`;
-  if (abs >= 1_000_000) return `$${(val / 1_000_000).toFixed(2)}M`;
-  if (abs >= 1_000) return `$${(val / 1_000).toFixed(1)}K`;
-  return `$${val.toFixed(0)}`;
-}
+const LIQ_1H_HELP_TEXT =
+  '默认仅累计客户端本次启动后经 !forceOrder@arr WebSocket 实时捕获的最近 1 小时爆仓金额，刚打开时显示 $0 不代表启动前全网零强平；在设置中配置 CoinGlass API Key 后可补全全网 1H 历史爆仓统计。';
 
 function formatSmartPrice(val: number): string {
   if (val >= 1000) return val.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 });
@@ -151,35 +155,186 @@ function matchesFilter(kind: AnomalyKind, filter: ElfFilter): boolean {
   return kind === 'PriceTargetHit';
 }
 
-function OiMiniAreaChart({ points }: { points: OiSeriesPoint[] }) {
-  if (points.length < 2) {
+function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    setHoverIdx(null);
+  }, [model]);
+
+  if (!model) {
     return (
-      <div style={{ height: 112, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--color-TertiaryText)' }}>
+      <div style={{ height: 132, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--color-TertiaryText)' }}>
         等待持仓量序列数据...
       </div>
     );
   }
+
   const w = 360;
   const h = 112;
-  const vals = points.map((p) => p.open_interest_usdt);
-  const minV = Math.min(...vals);
-  const maxV = Math.max(...vals);
-  const span = Math.max(maxV - minV, maxV * 0.002, 1);
-
-  const coords = points.map((pt, idx) => {
-    const x = 8 + (idx / (points.length - 1)) * (w - 16);
-    const y = h - 14 - ((pt.open_interest_usdt - minV) / span) * (h - 28);
+  const plotPad = 6;
+  const plotSpan = h - plotPad * 2;
+  const coords = model.points.map((pt) => {
+    const x = (pt.xPct / 100) * w;
+    const y = plotPad + (pt.yPct / 100) * plotSpan;
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   });
-  const rising = points[points.length - 1].open_interest_usdt >= points[0].open_interest_usdt;
-  const stroke = rising ? '#2EBD85' : '#F6465D';
-  const poly = `8,${h - 8} ${coords.join(' ')} ${w - 8},${h - 8}`;
+  const stroke = model.rising ? 'var(--color-Buy)' : 'var(--color-Sell)';
+  const fill = model.rising ? 'rgba(46,189,133,0.14)' : 'rgba(246,70,93,0.14)';
+  const poly = `0,${h - 2} ${coords.join(' ')} ${w},${h - 2}`;
+  const hoveredPt = hoverIdx !== null ? (model.points[hoverIdx] ?? null) : null;
+  const showMidTick = model.points.length >= 3;
+  const updateHoverByClientX = (clientX: number, el: HTMLDivElement) => {
+    const rect = el.getBoundingClientRect();
+    const idx = pickNearestOiPointIndex(clientX, rect.left, rect.width, model.points.length);
+    setHoverIdx(idx);
+  };
 
   return (
-    <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 112, display: 'block' }}>
-      <polygon points={poly} fill={rising ? 'rgba(46,189,133,0.14)' : 'rgba(246,70,93,0.14)'} />
-      <polyline points={coords.join(' ')} fill="none" stroke={stroke} strokeWidth="2" />
-    </svg>
+    <div style={{ display: 'flex', gap: 6, alignItems: 'stretch' }}>
+      <div
+        style={{
+          minWidth: 58,
+          height: h,
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'space-between',
+          alignItems: 'flex-end',
+          fontSize: 10,
+          lineHeight: '12px',
+          color: 'var(--color-TertiaryText)',
+          userSelect: 'none',
+        }}
+      >
+        <span>{model.maxTickLabel}</span>
+        <span>{model.midTickLabel}</span>
+        <span>{model.minTickLabel}</span>
+      </div>
+
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div
+          aria-label="合约持仓量 (OI) 趋势图"
+          style={{ position: 'relative', height: h, cursor: 'crosshair', touchAction: 'none' }}
+          onMouseMove={(e) => updateHoverByClientX(e.clientX, e.currentTarget)}
+          onMouseLeave={() => setHoverIdx(null)}
+          onTouchStart={(e) => {
+            if (e.touches[0]) updateHoverByClientX(e.touches[0].clientX, e.currentTarget);
+          }}
+          onTouchMove={(e) => {
+            if (e.touches[0]) updateHoverByClientX(e.touches[0].clientX, e.currentTarget);
+          }}
+          onTouchEnd={() => setHoverIdx(null)}
+        >
+          <svg
+            viewBox={`0 0 ${w} ${h}`}
+            preserveAspectRatio="none"
+            style={{ width: '100%', height: '100%', display: 'block' }}
+          >
+            {[plotPad, h / 2, h - plotPad].map((gy) => (
+              <line
+                key={gy}
+                x1={0}
+                y1={gy}
+                x2={w}
+                y2={gy}
+                stroke="var(--color-LineSubtle)"
+                strokeWidth="1"
+                strokeDasharray="3 3"
+                vectorEffect="non-scaling-stroke"
+              />
+            ))}
+            <polygon points={poly} fill={fill} />
+            <polyline
+              points={coords.join(' ')}
+              fill="none"
+              stroke={stroke}
+              strokeWidth="2"
+              vectorEffect="non-scaling-stroke"
+            />
+          </svg>
+
+          {hoveredPt && (
+            <>
+              <div
+                style={{
+                  position: 'absolute',
+                  left: `${hoveredPt.xPct}%`,
+                  top: plotPad,
+                  bottom: plotPad,
+                  width: 1,
+                  borderLeft: '1px dashed var(--color-TertiaryText)',
+                  pointerEvents: 'none',
+                }}
+              />
+              <div
+                style={{
+                  position: 'absolute',
+                  left: `${hoveredPt.xPct}%`,
+                  top: plotPad + (hoveredPt.yPct / 100) * plotSpan,
+                  width: 8,
+                  height: 8,
+                  borderRadius: '50%',
+                  background: stroke,
+                  border: '2px solid var(--color-BasicBg)',
+                  transform: 'translate(-50%, -50%)',
+                  pointerEvents: 'none',
+                }}
+              />
+              <div
+                role="status"
+                style={{
+                  position: 'absolute',
+                  ...(hoveredPt.yPct < 42 ? { bottom: 4 } : { top: 4 }),
+                  left: `${hoveredPt.xPct}%`,
+                  transform: `translateX(-${hoveredPt.xPct.toFixed(1)}%)`,
+                  maxWidth: '100%',
+                  background: 'var(--color-CardBg)',
+                  border: '1px solid var(--color-Line)',
+                  borderRadius: 6,
+                  padding: '5px 8px',
+                  fontSize: 11,
+                  lineHeight: '16px',
+                  color: 'var(--color-PrimaryText)',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  pointerEvents: 'none',
+                  zIndex: 10,
+                }}
+              >
+                <div style={{ color: 'var(--color-TertiaryText)', fontSize: 10 }}>
+                  {formatOiTimestamp(hoveredPt.timestampMs, true)}
+                </div>
+                <div style={{ fontWeight: 600 }}>
+                  持仓 {formatCompactUsd(hoveredPt.openInterestUsdt)}
+                </div>
+                <div style={{ color: hoveredPt.changePct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                  单期 {formatSignedPct(hoveredPt.changePct)}
+                </div>
+                <div style={{ color: hoveredPt.cumulativeDeltaUsd >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                  较起点 {formatSignedPct(hoveredPt.cumulativeDeltaPct)} ({formatSignedCompactUsd(hoveredPt.cumulativeDeltaUsd)})
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            marginTop: 4,
+            fontSize: 10,
+            lineHeight: '14px',
+            color: 'var(--color-TertiaryText)',
+          }}
+        >
+          <span>{model.startTimeLabel}</span>
+          {showMidTick && <span>{model.midTimeLabel}</span>}
+          <span>{model.endTimeLabel}</span>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -360,6 +515,10 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   );
   const longBands = useMemo(
     () => (overview?.liquidation_bands ?? []).filter((b) => !b.is_short_liquidation),
+    [overview],
+  );
+  const oiChartModel = useMemo(
+    () => buildOiChartModel(overview?.oi_series ?? []),
     [overview],
   );
 
@@ -679,26 +838,42 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               </div>
             </div>
 
-            <div className="ar-kpi-card">
-              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>1H 多单强平爆仓</span>
-              <b style={{ fontSize: 16, color: 'var(--color-Sell)' }}>
-                {overview ? formatCompactUsd(overview.liq_long_1h_usdt) : '--'}
-              </b>
-              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>多头被动止损砸盘</span>
-            </div>
-
-            <div className="ar-kpi-card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>1H 空单强平爆仓</span>
-                {overview?.coinglass_api_enhanced && (
-                  <span className="bn-badge-tag">CG增强</span>
-                )}
+            {[
+              {
+                key: 'long',
+                title: '1H 多单强平爆仓',
+                value: overview?.liq_long_1h_usdt ?? 0,
+                color: 'var(--color-Sell)',
+                liveCaption: '启动后实时累计 · 多头止损',
+                cgCaption: '全网 1H 汇总 · 多头止损',
+              },
+              {
+                key: 'short',
+                title: '1H 空单强平爆仓',
+                value: overview?.liq_short_1h_usdt ?? 0,
+                color: 'var(--color-Buy)',
+                liveCaption: '启动后实时累计 · 空头轧空',
+                cgCaption: '全网 1H 汇总 · 空头轧空',
+              },
+            ].map((card) => (
+              <div key={card.key} className="ar-kpi-card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                    <span>{card.title}</span>
+                    <HelpTip label={card.title} text={LIQ_1H_HELP_TEXT} />
+                  </span>
+                  {overview?.coinglass_api_enhanced && (
+                    <span className="bn-badge-tag">CG增强</span>
+                  )}
+                </div>
+                <b style={{ fontSize: 16, color: card.color }}>
+                  {overview ? formatCompactUsd(card.value) : '--'}
+                </b>
+                <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                  {overview?.coinglass_api_enhanced ? card.cgCaption : card.liveCaption}
+                </span>
               </div>
-              <b style={{ fontSize: 16, color: 'var(--color-Buy)' }}>
-                {overview ? formatCompactUsd(overview.liq_short_1h_usdt) : '--'}
-              </b>
-              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>空头燃料轧空拉升</span>
-            </div>
+            ))}
           </div>
 
           <div className="ar-split-grid">
@@ -815,13 +990,39 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               {/* OI Curve + Long/Short Ratio Dual Cards */}
               <div className="ar-two-col num">
                 <div className="ar-card">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
-                    <span style={{ fontWeight: 700 }}>合约持仓量 (OI) 趋势 ({period})</span>
-                    <span style={{ color: 'var(--color-TertiaryText)' }}>
-                      {overview ? formatCompactUsd(overview.current_oi_usdt) : '--'}
-                    </span>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 8,
+                      marginBottom: 8,
+                    }}
+                  >
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <span style={{ fontWeight: 700 }}>合约持仓量 (OI) 趋势 ({period})</span>
+                      {oiChartModel && (
+                        <span className="micro-badge">{oiChartModel.spanLabel}</span>
+                      )}
+                    </div>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                      <span style={{ color: 'var(--color-TertiaryText)' }}>
+                        {overview ? formatCompactUsd(overview.current_oi_usdt) : '--'}
+                      </span>
+                      {oiChartModel && (
+                        <span
+                          style={{
+                            fontWeight: 600,
+                            color: oiChartModel.rising ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                          }}
+                        >
+                          区间 {formatSignedPct(oiChartModel.deltaPct)} ({formatSignedCompactUsd(oiChartModel.deltaUsd)})
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <OiMiniAreaChart points={overview?.oi_series ?? []} />
+                  <OiMiniAreaChart model={oiChartModel} />
                 </div>
 
                 <div className="ar-card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>

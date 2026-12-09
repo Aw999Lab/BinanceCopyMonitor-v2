@@ -1,0 +1,91 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildOiChartModel,
+  formatCompactUsd,
+  formatOiAxisLabels,
+  formatOiDurationSpanZh,
+  formatSignedCompactUsd,
+  formatSignedPct,
+  pickNearestOiPointIndex,
+} from './oiChartMath';
+
+describe('oiChartMath', () => {
+  it('returns null when fewer than 2 valid positive OI points are provided', () => {
+    expect(buildOiChartModel([])).toBeNull();
+    expect(
+      buildOiChartModel([
+        { timestamp_ms: 1796450000000, open_interest_qty: 100, open_interest_usdt: 1_000_000, change_pct: 0 },
+      ]),
+    ).toBeNull();
+    expect(
+      buildOiChartModel([
+        { timestamp_ms: 1796450000000, open_interest_qty: 0, open_interest_usdt: 0, change_pct: 0 },
+        { timestamp_ms: 1796450300000, open_interest_qty: 100, open_interest_usdt: 1_000_000, change_pct: 0 },
+      ]),
+    ).toBeNull();
+  });
+
+  it('formats signed compact USD and percentages without producing $-X or -0.00% artifacts', () => {
+    expect(formatCompactUsd(-54_100_000)).toBe('-$54.10M');
+    expect(formatCompactUsd(-0.4)).toBe('$0');
+    expect(formatSignedCompactUsd(-54_100_000)).toBe('-$54.10M');
+    expect(formatSignedCompactUsd(275_000_000)).toBe('+$275.00M');
+    expect(formatSignedCompactUsd(0)).toBe('$0');
+    expect(formatSignedPct(-0.001)).toBe('+0.00%');
+    expect(formatSignedPct(-0.3)).toBe('-0.30%');
+    expect(formatOiAxisLabels(-10, -20, -30)).toEqual(['-$10', '-$20', '-$30']);
+  });
+
+  it('guards non-positive timestamps in duration span and date detection', () => {
+    const now = new Date(2026, 11, 8, 12, 0, 0).getTime();
+    expect(formatOiDurationSpanZh(0, now)).toBe('区间序列');
+    expect(formatOiDurationSpanZh(-100, now)).toBe('区间序列');
+    const model = buildOiChartModel([
+      { timestamp_ms: 0, open_interest_qty: 1000, open_interest_usdt: 500_000_000, change_pct: 0 },
+      { timestamp_ms: now, open_interest_qty: 1010, open_interest_usdt: 505_000_000, change_pct: 1 },
+    ]);
+    expect(model).not.toBeNull();
+    expect(model!.spanLabel).toBe('区间序列');
+    expect(model!.startTimeLabel).toBe('--');
+    expect(model!.endTimeLabel).toBe('12:00');
+  });
+
+  it('increases decimal precision on Y-axis labels when OI spread is narrow so max and min ticks stay distinct', () => {
+    const [top, mid, bot] = formatOiAxisLabels(19_314_000_000, 19_312_500_000, 19_311_000_000);
+    expect(top).toBe('$19.314B');
+    expect(mid).toBe('$19.313B');
+    expect(bot).toBe('$19.311B');
+    expect(top).not.toBe(bot);
+  });
+
+  it('centers flat OI series and computes accurate time span labels across 5m..4h ranges', () => {
+    const t0 = new Date(2026, 11, 4, 12, 0, 0).getTime();
+    const flat = buildOiChartModel([
+      { timestamp_ms: t0, open_interest_qty: 1000, open_interest_usdt: 500_000_000, change_pct: 0 },
+      { timestamp_ms: t0 + 300_000, open_interest_qty: 1000, open_interest_usdt: 500_000_000, change_pct: 0 },
+    ]);
+    expect(flat).not.toBeNull();
+    expect(flat!.deltaPct).toBe(0);
+    expect(flat!.points[0].yPct).toBeCloseTo(50, 5);
+    expect(flat!.points[1].yPct).toBeCloseTo(50, 5);
+
+    expect(formatOiDurationSpanZh(t0, t0 + 2 * 3_600_000)).toBe('近 2h');
+    expect(formatOiDurationSpanZh(t0, t0 + 4 * 86_400_000)).toBe('近 4天');
+
+    const fourDay = buildOiChartModel([
+      { timestamp_ms: t0, open_interest_qty: 1000, open_interest_usdt: 500_000_000, change_pct: 0 },
+      { timestamp_ms: t0 + 4 * 86_400_000, open_interest_qty: 850, open_interest_usdt: 425_000_000, change_pct: -15 },
+    ]);
+    expect(fourDay!.rising).toBe(false);
+    expect(fourDay!.deltaPct).toBeCloseTo(-15, 2);
+    expect(fourDay!.startTimeLabel).toBe('12-04 12:00');
+    expect(fourDay!.endTimeLabel).toBe('12-08 12:00');
+  });
+
+  it('clamps hover pointer coordinates cleanly when picking nearest OI point', () => {
+    expect(pickNearestOiPointIndex(-20, 0, 300, 24)).toBe(0);
+    expect(pickNearestOiPointIndex(150, 0, 300, 3)).toBe(1);
+    expect(pickNearestOiPointIndex(999, 0, 300, 24)).toBe(23);
+    expect(pickNearestOiPointIndex(100, 0, 0, 24)).toBeNull();
+  });
+});
