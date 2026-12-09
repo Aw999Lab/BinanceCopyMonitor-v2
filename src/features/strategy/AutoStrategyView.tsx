@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import { interactiveRowProps } from '../../design-system/a11y';
+import { HelpTip } from '../../design-system/HelpTip';
 import { formatTimeZh } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
@@ -681,22 +682,28 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void handleKillSwitch()}
-          style={{
-            background: '#F6465D',
-            color: '#FFFFFF',
-            border: 'none',
-            borderRadius: 6,
-            padding: '10px 16px',
-            fontWeight: 700,
-            fontSize: 13,
-            cursor: 'pointer',
-          }}
-        >
-          紧急一键全平 (Kill Switch)
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <button
+            type="button"
+            onClick={() => void handleKillSwitch()}
+            style={{
+              background: '#F6465D',
+              color: '#FFFFFF',
+              border: 'none',
+              borderRadius: 6,
+              padding: '10px 16px',
+              fontWeight: 700,
+              fontSize: 13,
+              cursor: 'pointer',
+            }}
+          >
+            紧急一键全平 (Kill Switch)
+          </button>
+          <HelpTip
+            label="紧急全平熔断 (Kill Switch)"
+            text="立即平掉当前模拟盘或测试网的全部持仓并停止自动托管，防止行情极端插针或策略失控扩大亏损；触发后需手动重置模拟盘才可恢复。"
+          />
+        </div>
       </div>
 
       {(statusMessage || errorMessage) && (
@@ -846,8 +853,24 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
                     <th style={{ padding: '8px 6px' }}>总收益率</th>
                     <th style={{ padding: '8px 6px' }}>最大回撤</th>
                     <th style={{ padding: '8px 6px' }}>胜率</th>
-                    <th style={{ padding: '8px 6px' }}>盈亏比</th>
-                    <th style={{ padding: '8px 6px' }}>夏普</th>
+                    <th style={{ padding: '8px 6px' }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <span>盈亏比</span>
+                        <HelpTip
+                          label="盈亏比 (Profit Factor)"
+                          text="所有盈利交易的总利润 ÷ 所有亏损交易的总亏损；大于 1.5 说明赚多亏少，∞ 表示回测期间无亏损单。"
+                        />
+                      </span>
+                    </th>
+                    <th style={{ padding: '8px 6px' }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <span>夏普</span>
+                        <HelpTip
+                          label="夏普比率"
+                          text="衡量每承担一份波动风险换取的超额收益；数值越高代表资金曲线越平稳。"
+                        />
+                      </span>
+                    </th>
                     <th style={{ padding: '8px 6px' }}>成交笔数</th>
                     <th style={{ padding: '8px 6px' }}>强平次数</th>
                   </tr>
@@ -1138,8 +1161,12 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', fontSize: 12, paddingTop: 4 }}>
-            <span style={{ color: 'var(--color-TertiaryText)', minWidth: 0 }}>
-              {PRESET_OPTIONS.find((o) => o.id === draftConfig.preset)?.desc}
+            <span style={{ color: 'var(--color-TertiaryText)', minWidth: 0, display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span>{PRESET_OPTIONS.find((o) => o.id === draftConfig.preset)?.desc}</span>
+              <HelpTip
+                label="量化指标与 2R 保本"
+                text="R 代表单笔开仓的初始止损风险额（1R）；盈利达到 2 倍止损额（+2R）时先平掉一半仓位并把剩余仓位止损移到开仓成本价，锁定保本。ADX 衡量趋势强弱，ATR 衡量近期价格波动幅度，唐奇安通道用于判断高低点突破。"
+              />
             </span>
             <div style={{ marginLeft: 'auto', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', maxWidth: '100%' }}>
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }}>

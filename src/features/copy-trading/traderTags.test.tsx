@@ -206,7 +206,7 @@ describe('Copy-Trading detail back label & localized trader tags (#103)', () => 
       const bottom = card.querySelector('.ct-card-bottom');
       expect(bottom).not.toBeNull();
       expect(bottom?.textContent).toContain('收益率 (30D)');
-      expect(bottom?.textContent).toContain('AUM');
+      expect(bottom?.textContent).toContain('资产规模');
       expect(bottom?.querySelector('.ct-card-actions')).not.toBeNull();
     }
   });

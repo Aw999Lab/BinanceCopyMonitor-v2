@@ -197,6 +197,14 @@ export const SquareView = memo(function SquareView({
   const [manualNameInput, setManualNameInput] = useState<string>('');
   const [manualPhoneCall, setManualPhoneCall] = useState<boolean>(false);
   const [creatorStatusMsg, setCreatorStatusMsg] = useState<string | null>(null);
+  const [creatorErrorMsg, setCreatorErrorMsg] = useState<string | null>(null);
+  const [actionErrorMsg, setActionErrorMsg] = useState<string | null>(null);
+  const [pendingBookmarkIds, setPendingBookmarkIds] = useState<Record<string, boolean>>({});
+  const [pendingWatchKeys, setPendingWatchKeys] = useState<Record<string, boolean>>({});
+  const [addingManualCreator, setAddingManualCreator] = useState<boolean>(false);
+  const pendingBookmarkRef = useRef<Set<string>>(new Set());
+  const pendingWatchRef = useRef<Set<string>>(new Set());
+  const addingManualCreatorRef = useRef<boolean>(false);
 
   const feedSeqRef = useRef<number>(0);
   const commentSeqRef = useRef<number>(0);
@@ -282,6 +290,8 @@ export const SquareView = memo(function SquareView({
   // Capture feed scroll in layout cleanup before parent App's section effect resets window scroll.
   useLayoutEffect(() => {
     return () => {
+      feedSeqRef.current += 1;
+      commentSeqRef.current += 1;
       if (detailPostRef.current === null && pendingRestoreScrollYRef.current === null) {
         feedScrollYRef.current = getWindowScrollTop();
       }
@@ -462,6 +472,12 @@ export const SquareView = memo(function SquareView({
   };
 
   const closePostDetail = useCallback(() => {
+    commentSeqRef.current += 1;
+    setLoadingComments(false);
+    setCommentsError(null);
+    setComments([]);
+    setCommentPage(1);
+    setHasMoreComments(false);
     pendingDetailScrollResetRef.current = false;
     pendingRestoreScrollYRef.current = feedScrollYRef.current;
     feedScrollYRef.current = 0;
@@ -484,6 +500,14 @@ export const SquareView = memo(function SquareView({
 
   const navigateFeedList = (nextTab: SquareLeftTab, nextCoin?: string) => {
     const wasInDetail = detailPost !== null;
+    if (wasInDetail) {
+      commentSeqRef.current += 1;
+      setLoadingComments(false);
+      setCommentsError(null);
+      setComments([]);
+      setCommentPage(1);
+      setHasMoreComments(false);
+    }
     pendingDetailScrollResetRef.current = false;
     pendingRestoreScrollYRef.current = null;
     feedScrollYRef.current = 0;
@@ -519,8 +543,23 @@ export const SquareView = memo(function SquareView({
   const bookmarkedIds = useMemo(() => new Set(bookmarks.map((b) => b.id)), [bookmarks]);
 
   const handleToggleBookmark = async (post: SquarePost) => {
-    const next = await bridge.toggleSquareBookmark(post);
-    onRefreshBookmarks(next);
+    if (pendingBookmarkRef.current.has(post.id)) return;
+    pendingBookmarkRef.current.add(post.id);
+    setPendingBookmarkIds((prev) => ({ ...prev, [post.id]: true }));
+    setActionErrorMsg(null);
+    try {
+      const next = await bridge.toggleSquareBookmark(post);
+      onRefreshBookmarks(next);
+    } catch (err) {
+      setActionErrorMsg(`书签操作失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
+    } finally {
+      pendingBookmarkRef.current.delete(post.id);
+      setPendingBookmarkIds((prev) => {
+        const next = { ...prev };
+        delete next[post.id];
+        return next;
+      });
+    }
   };
 
   const isPostAuthorWatched = useCallback(
@@ -528,50 +567,104 @@ export const SquareView = memo(function SquareView({
     [watchedCreators],
   );
 
+  const getPostWatchLockKey = (post: SquarePost) => post.author_id || post.username;
+
   const handleToggleWatchFromPost = async (post: SquarePost) => {
     const existing = watchedCreators.find((c) => matchesCreatorRecord(post, c));
-    if (existing) {
-      const next = await bridge.removeWatchedSquareCreator(existing.author_id);
+    const lockKey = existing?.author_id ?? getPostWatchLockKey(post);
+    if (pendingWatchRef.current.has(lockKey)) return;
+    pendingWatchRef.current.add(lockKey);
+    setPendingWatchKeys((prev) => ({ ...prev, [lockKey]: true }));
+    setActionErrorMsg(null);
+    try {
+      if (existing) {
+        const next = await bridge.removeWatchedSquareCreator(existing.author_id);
+        onRefreshWatchedCreators(next);
+        return;
+      }
+      const next = await bridge.upsertWatchedSquareCreator({
+        author_id: post.author_id,
+        username: post.username,
+        author_name: post.author_name,
+        avatar_url: post.author_avatar,
+        alerts_enabled: true,
+        phone_call_enabled: false,
+        last_seen_post_id: post.id,
+        last_seen_post_ts: post.published_at_sec,
+        added_at_ms: Date.now(),
+      });
       onRefreshWatchedCreators(next);
-      return;
+    } catch (err) {
+      setActionErrorMsg(`监控博主操作失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
+    } finally {
+      pendingWatchRef.current.delete(lockKey);
+      setPendingWatchKeys((prev) => {
+        const next = { ...prev };
+        delete next[lockKey];
+        return next;
+      });
     }
-    const next = await bridge.upsertWatchedSquareCreator({
-      author_id: post.author_id,
-      username: post.username,
-      author_name: post.author_name,
-      avatar_url: post.author_avatar,
-      alerts_enabled: true,
-      phone_call_enabled: false,
-      last_seen_post_id: post.id,
-      last_seen_post_ts: post.published_at_sec,
-      added_at_ms: Date.now(),
-    });
-    onRefreshWatchedCreators(next);
   };
 
   const handleAddManualCreator = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (addingManualCreatorRef.current) return;
     const rawId = manualAuthorInput.trim().replace(/^@/, '');
     const rawName = manualNameInput.trim() || rawId;
     if (!rawId) {
+      setCreatorErrorMsg(null);
       setCreatorStatusMsg('请输入广场作者 ID 或 @用户名');
       return;
     }
-    const next = await bridge.upsertWatchedSquareCreator({
-      author_id: rawId,
-      username: rawId,
-      author_name: rawName,
-      avatar_url: null,
-      alerts_enabled: true,
-      phone_call_enabled: manualPhoneCall,
-      last_seen_post_id: null,
-      last_seen_post_ts: null,
-      added_at_ms: Date.now(),
-    });
-    onRefreshWatchedCreators(next);
-    setManualAuthorInput('');
-    setManualNameInput('');
-    setCreatorStatusMsg(`已加入监控：${rawName}（新帖将自动弹窗提醒）`);
+    addingManualCreatorRef.current = true;
+    setAddingManualCreator(true);
+    setCreatorErrorMsg(null);
+    setCreatorStatusMsg(null);
+    try {
+      const next = await bridge.upsertWatchedSquareCreator({
+        author_id: rawId,
+        username: rawId,
+        author_name: rawName,
+        avatar_url: null,
+        alerts_enabled: true,
+        phone_call_enabled: manualPhoneCall,
+        last_seen_post_id: null,
+        last_seen_post_ts: null,
+        added_at_ms: Date.now(),
+      });
+      onRefreshWatchedCreators(next);
+      setManualAuthorInput('');
+      setManualNameInput('');
+      setCreatorStatusMsg(`已加入监控：${rawName}（新帖将自动弹窗提醒）`);
+    } catch (err) {
+      setCreatorErrorMsg(`添加监控博主失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
+    } finally {
+      addingManualCreatorRef.current = false;
+      setAddingManualCreator(false);
+    }
+  };
+
+  const handleSidebarCreatorMutation = async (
+    authorId: string,
+    op: () => Promise<WatchedSquareCreatorRecord[]>,
+  ) => {
+    if (pendingWatchRef.current.has(authorId)) return;
+    pendingWatchRef.current.add(authorId);
+    setPendingWatchKeys((prev) => ({ ...prev, [authorId]: true }));
+    setCreatorErrorMsg(null);
+    try {
+      const next = await op();
+      onRefreshWatchedCreators(next);
+    } catch (err) {
+      setCreatorErrorMsg(`更新监控设置失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
+    } finally {
+      pendingWatchRef.current.delete(authorId);
+      setPendingWatchKeys((prev) => {
+        const next = { ...prev };
+        delete next[authorId];
+        return next;
+      });
+    }
   };
 
   const visiblePosts = useMemo(() => {
@@ -849,6 +942,7 @@ export const SquareView = memo(function SquareView({
           type="button"
           className="bn-pill-tab"
           aria-label={isSaved ? '取消书签收藏' : '加入书签收藏'}
+          disabled={Boolean(pendingBookmarkIds[post.id])}
           onClick={(ev) => {
             ev.stopPropagation();
             void handleToggleBookmark(post);
@@ -1109,11 +1203,34 @@ export const SquareView = memo(function SquareView({
                     type="button"
                     className={isPostAuthorWatched(detailPost) ? 'bn-btn-yellow' : 'bn-btn-gray'}
                     style={{ height: 30, fontSize: 12 }}
+                    disabled={Boolean(
+                      pendingWatchKeys[
+                        watchedCreators.find((c) => matchesCreatorRecord(detailPost, c))?.author_id ??
+                          getPostWatchLockKey(detailPost)
+                      ],
+                    )}
                     onClick={() => void handleToggleWatchFromPost(detailPost)}
                   >
                     {isPostAuthorWatched(detailPost) ? '已监控新帖弹窗' : '+ 监控博主'}
                   </button>
                 </div>
+
+                {actionErrorMsg && (
+                  <div
+                    role="alert"
+                    style={{
+                      marginTop: 10,
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      background: 'var(--color-DepthSellBg)',
+                      border: '1px solid var(--color-Sell)',
+                      color: 'var(--color-Sell)',
+                      fontSize: 12,
+                    }}
+                  >
+                    {actionErrorMsg}
+                  </div>
+                )}
 
                 {(() => {
                   const title = detailPost.title ? formatSquareText(detailPost.title) : '';
@@ -1315,6 +1432,23 @@ export const SquareView = memo(function SquareView({
                 </div>
               )}
 
+              {actionErrorMsg && (
+                <div
+                  role="alert"
+                  style={{
+                    margin: '10px 20px 0',
+                    padding: '8px 12px',
+                    borderRadius: 6,
+                    background: 'var(--color-DepthSellBg)',
+                    border: '1px solid var(--color-Sell)',
+                    color: 'var(--color-Sell)',
+                    fontSize: 12,
+                  }}
+                >
+                  {actionErrorMsg}
+                </div>
+              )}
+
               {feedError && (leftTab === 'discover' || leftTab === 'news' || leftTab === 'watched') && (
                 <div
                   style={{
@@ -1388,6 +1522,12 @@ export const SquareView = memo(function SquareView({
                         type="button"
                         className={watched ? 'bn-btn-yellow' : 'bn-tiny-btn'}
                         style={{ height: 26, fontSize: 11, padding: '0 10px', flexShrink: 0 }}
+                        disabled={Boolean(
+                          pendingWatchKeys[
+                            watchedCreators.find((c) => matchesCreatorRecord(post, c))?.author_id ??
+                              getPostWatchLockKey(post)
+                          ],
+                        )}
                         onClick={(ev) => {
                           ev.stopPropagation();
                           void handleToggleWatchFromPost(post);
@@ -1475,7 +1615,7 @@ export const SquareView = memo(function SquareView({
               </span>
             </div>
             <div style={{ fontSize: 11, color: 'var(--color-SecondaryText)', marginTop: 4 }}>
-              添加带单员关联广场号或重点博主，发新帖时触发桌面置顶信号卡与通知总线。
+              添加带单员关联广场号或重点博主，发新帖时触发桌面置顶信号卡与弹窗、语音电话通知。
             </div>
 
             <form
@@ -1510,14 +1650,24 @@ export const SquareView = memo(function SquareView({
                 />
                 <span>新帖同时联动语音电话直呼</span>
               </label>
-              <button type="submit" className="bn-btn-yellow" style={{ height: 32, fontSize: 12 }}>
-                添加监控博主
+              <button
+                type="submit"
+                className="bn-btn-yellow"
+                disabled={addingManualCreator}
+                style={{ height: 32, fontSize: 12 }}
+              >
+                {addingManualCreator ? '添加中...' : '添加监控博主'}
               </button>
             </form>
 
             {creatorStatusMsg && (
               <div style={{ marginTop: 8, fontSize: 11, color: 'var(--color-Buy)' }}>
                 {creatorStatusMsg}
+              </div>
+            )}
+            {creatorErrorMsg && (
+              <div role="alert" style={{ marginTop: 8, fontSize: 11, color: 'var(--color-Sell)' }}>
+                {creatorErrorMsg}
               </div>
             )}
 
@@ -1547,18 +1697,19 @@ export const SquareView = memo(function SquareView({
                           <div style={{ fontSize: 10, color: 'var(--color-TertiaryText)' }}>
                             {creator.last_seen_post_ts
                               ? `最近捕获 ${formatSquareTime(creator.last_seen_post_ts)}`
-                              : '等待首次基线校准'}
+                              : '等待首次同步最新动态'}
                           </div>
                         </div>
                       </div>
                       <button
                         type="button"
                         className="bn-tiny-btn"
+                        disabled={Boolean(pendingWatchKeys[creator.author_id])}
                         style={{ color: 'var(--color-Sell)' }}
                         onClick={() =>
-                          void bridge
-                            .removeWatchedSquareCreator(creator.author_id)
-                            .then(onRefreshWatchedCreators)
+                          void handleSidebarCreatorMutation(creator.author_id, () =>
+                            bridge.removeWatchedSquareCreator(creator.author_id),
+                          )
                         }
                       >
                         移除
@@ -1569,14 +1720,16 @@ export const SquareView = memo(function SquareView({
                         <input
                           type="checkbox"
                           checked={creator.alerts_enabled}
-                          onChange={(e) =>
-                            void bridge
-                              .upsertWatchedSquareCreator({
+                          disabled={Boolean(pendingWatchKeys[creator.author_id])}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            void handleSidebarCreatorMutation(creator.author_id, () =>
+                              bridge.upsertWatchedSquareCreator({
                                 ...creator,
-                                alerts_enabled: e.target.checked,
-                              })
-                              .then(onRefreshWatchedCreators)
-                          }
+                                alerts_enabled: checked,
+                              }),
+                            );
+                          }}
                         />
                         <span>弹窗提醒</span>
                       </label>
@@ -1584,14 +1737,16 @@ export const SquareView = memo(function SquareView({
                         <input
                           type="checkbox"
                           checked={creator.phone_call_enabled}
-                          onChange={(e) =>
-                            void bridge
-                              .upsertWatchedSquareCreator({
+                          disabled={Boolean(pendingWatchKeys[creator.author_id])}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            void handleSidebarCreatorMutation(creator.author_id, () =>
+                              bridge.upsertWatchedSquareCreator({
                                 ...creator,
-                                phone_call_enabled: e.target.checked,
-                              })
-                              .then(onRefreshWatchedCreators)
-                          }
+                                phone_call_enabled: checked,
+                              }),
+                            );
+                          }}
                         />
                         <span>语音电话</span>
                       </label>
@@ -1653,6 +1808,12 @@ export const SquareView = memo(function SquareView({
                         type="button"
                         className={watched ? 'bn-btn-yellow' : 'bn-tiny-btn'}
                         style={{ height: 24, fontSize: 11, flexShrink: 0 }}
+                        disabled={Boolean(
+                          pendingWatchKeys[
+                            watchedCreators.find((c) => matchesCreatorRecord(p, c))?.author_id ??
+                              getPostWatchLockKey(p)
+                          ],
+                        )}
                         onClick={() => void handleToggleWatchFromPost(p)}
                       >
                         {watched ? '已监控' : '+ 监控'}

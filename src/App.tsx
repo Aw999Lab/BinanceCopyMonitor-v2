@@ -23,6 +23,7 @@ import type {
   WatchedTraderRecord,
 } from './bridge/types';
 import { ErrorBoundary } from './design-system/ErrorBoundary';
+import { HelpTip } from './design-system/HelpTip';
 import {
   BinanceLogoSvg,
   MobileTabIcon,
@@ -302,9 +303,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const hasPersistedUserSaveRef = useRef(false);
   const lastPersistedSeqRef = useRef(0);
   const settingsHydratedRef = useRef(false);
+  const [settingsReady, setSettingsReady] = useState(false);
   const settingsDirtyRef = useRef(false);
   const pendingThemeOverrideRef = useRef<AppSettings['theme'] | null>(null);
   const settingsSaveSeqRef = useRef(0);
+  const settingsSaveInFlightRef = useRef(0);
+  const alertsSeqRef = useRef(0);
+  const priceRulesSeqRef = useRef(0);
   const endpointsUpdatedByUserRef = useRef(false);
   const [section, setSection] = useState<NavSection>('futures');
   const [squareResetSeq, setSquareResetSeq] = useState(0);
@@ -460,6 +465,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       .then((s) => {
         if (!mounted) return;
         settingsHydratedRef.current = true;
+        setSettingsReady(true);
         const pendingTheme = pendingThemeOverrideRef.current;
         if (pendingTheme !== null) {
           pendingThemeOverrideRef.current = null;
@@ -503,6 +509,9 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       })
       .catch(() => {});
 
+    const startupAlertsSeq = ++alertsSeqRef.current;
+    const startupPriceRulesSeq = ++priceRulesSeqRef.current;
+
     void Promise.allSettled([
       bridge.getInitialTicks(),
       bridge.listAlerts(10),
@@ -534,7 +543,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       if (initialRes.status === 'fulfilled') {
         tickerStore.setInitial(initialRes.value);
       }
-      if (rowsRes.status === 'fulfilled') {
+      if (rowsRes.status === 'fulfilled' && startupAlertsSeq === alertsSeqRef.current) {
         setAlertHistory(rowsRes.value);
       }
       if (epsRes.status === 'fulfilled') {
@@ -573,7 +582,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       if (elfsRes.status === 'fulfilled') {
         setElfAnomalies((prev) => mergeElfAnomalies(elfsRes.value, prev, 120));
       }
-      if (pRulesRes.status === 'fulfilled') {
+      if (pRulesRes.status === 'fulfilled' && startupPriceRulesSeq === priceRulesSeqRef.current) {
         setPriceRules(pRulesRes.value);
       }
       if (aCfgRes.status === 'fulfilled') {
@@ -623,10 +632,11 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         if (settingsRef.current.tts_enabled) {
           speakAlertIfAvailable(ev);
         }
+        const alertsSeq = ++alertsSeqRef.current;
         void bridge
           .listAlerts(10)
           .then((rows) => {
-            if (mounted) setAlertHistory(rows);
+            if (mounted && alertsSeq === alertsSeqRef.current) setAlertHistory(rows);
           })
           .catch(() => {});
       })
@@ -647,10 +657,11 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
           }
           return { event: ev, explicitDemo: prev.explicitDemo };
         });
+        const alertsSeq = ++alertsSeqRef.current;
         void bridge
           .listAlerts(10)
           .then((rows) => {
-            if (mounted) setAlertHistory(rows);
+            if (mounted && alertsSeq === alertsSeqRef.current) setAlertHistory(rows);
           })
           .catch(() => {});
       })
@@ -674,10 +685,11 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         if (!mounted) return;
         setElfAnomalies((prev) => mergeElfAnomaly(prev, item, 120));
         if (item.kind === 'PriceTargetHit') {
+          const rulesSeq = ++priceRulesSeqRef.current;
           void bridge
             .listPriceAlertRules()
             .then((nextRules) => {
-              if (mounted) setPriceRules(nextRules);
+              if (mounted && rulesSeq === priceRulesSeqRef.current) setPriceRules(nextRules);
             })
             .catch(() => {});
         }
@@ -819,14 +831,17 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
 
   const handleSaveSettings = useCallback(
     async (next: AppSettings) => {
+      if (!settingsHydratedRef.current) {
+        throw new Error('本地配置尚在加载中，请稍候再试');
+      }
       const seq = ++settingsSaveSeqRef.current;
       settingsRef.current = next;
       setSettings(next);
       applyThemeAttribute(next.theme);
       settingsDirtyRef.current = true;
-      settingsHydratedRef.current = true;
       pendingThemeOverrideRef.current = null;
       try {
+        settingsSaveInFlightRef.current += 1;
         await bridge.saveSettings(next);
         hasPersistedUserSaveRef.current = true;
         if (seq > lastPersistedSeqRef.current) {
@@ -841,6 +856,17 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
           applyThemeAttribute(rollback.theme);
         }
         throw err;
+      } finally {
+        settingsSaveInFlightRef.current = Math.max(0, settingsSaveInFlightRef.current - 1);
+        if (
+          settingsSaveInFlightRef.current === 0 &&
+          settingsRef.current !== lastPersistedSettingsRef.current
+        ) {
+          const confirmed = lastPersistedSettingsRef.current;
+          settingsRef.current = confirmed;
+          setSettings(confirmed);
+          applyThemeAttribute(confirmed.theme);
+        }
       }
     },
     [applyThemeAttribute, bridge],
@@ -895,8 +921,11 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const handleTriggerDemo = async () => {
     try {
       await bridge.triggerDemoAlert();
+      const alertsSeq = ++alertsSeqRef.current;
       const rows = await bridge.listAlerts(10);
-      setAlertHistory(rows);
+      if (alertsSeq === alertsSeqRef.current) {
+        setAlertHistory(rows);
+      }
       const overlayHandlesIt =
         settingsRef.current.popup_enabled && runtimeProfileRef.current.has_alert_overlay;
       if (!overlayHandlesIt) {
@@ -1088,6 +1117,10 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const handleProxySwitchingChange = useCallback((switching: boolean) => {
     proxySwitchingRef.current = switching;
     setProxySwitching(switching);
+  }, []);
+  const handleRefreshPriceRules = useCallback((next: PriceAlertRule[]) => {
+    priceRulesSeqRef.current += 1;
+    setPriceRules(next);
   }, []);
 
   const handleDismissToast = useCallback(() => setActiveToast(null), []);
@@ -1312,7 +1345,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
               ruleConfig={anomalyConfig}
               voicePhoneEnabled={settings.voice_phone_enabled}
               onOpenSettingsDrawer={handleOpenSettingsDrawer}
-              onRefreshRules={setPriceRules}
+              onRefreshRules={handleRefreshPriceRules}
               onRefreshConfig={setAnomalyConfig}
               onOverviewLoaded={setBtcDerivatives}
               initialBtcOverview={btcDerivatives}
@@ -1427,7 +1460,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
               <span>
                 语音电话直呼: {settings.voice_phone_enabled ? '已开启' : '待启用'}
               </span>
-              <span>冷却锁: {settings.phone_cooldown_secs}s</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span>冷却锁: {settings.phone_cooldown_secs}s</span>
+                <HelpTip
+                  label="同币种电话冷却锁"
+                  text="触发某币种语音电话通知后进入冷却期（默认 300 秒），期间同币种不再重复拨号，避免插针行情造成语音电话连环轰炸。"
+                />
+              </span>
             </div>
           </footer>
         )
@@ -1440,7 +1479,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             onClick={() => setSection('data')}
           >
             <MobileTabIcon kind="data" />
-            <span>异动电话</span>
+            <span>数据与异动</span>
           </button>
           <button
             type="button"
@@ -1449,7 +1488,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             onClick={() => setSection('copy')}
           >
             <MobileTabIcon kind="copy" />
-            <span>跟单穿透</span>
+            <span>跟单交易</span>
           </button>
           <button
             type="button"
@@ -1512,6 +1551,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             initialTab={drawerTab}
             onClose={handleCloseDrawer}
             settings={settings}
+            settingsReady={settingsReady}
             onSaveSettings={handleSaveSettings}
             bridge={bridge}
             initialEndpoints={endpoints}

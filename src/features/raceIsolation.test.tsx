@@ -1,19 +1,28 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { defaultBridge } from '../bridge/client';
-import type {
+import {
+  AlertEvent,
   BcmBridge,
   DerivativesOverview,
+  ElfAnomalyItem,
   FuturesMarketSnapshot,
   LobbyPage,
   LobbyTraderCard,
+  PriceAlertRule,
+  SquareCommentsPage,
+  SquarePost,
+  StoredAlertRecord,
   TraderFullSnapshot,
 } from '../bridge/types';
+import { App } from '../App';
 import { AnomalyRadarView } from './anomaly-radar/AnomalyRadarView';
 import { CopyTradingView } from './copy-trading/CopyTradingView';
 import { FuturesWorkspaceView } from './futures/FuturesWorkspaceView';
+import { NotificationAndNetDrawer } from './settings/NotificationAndNetDrawer';
+import { SquareView, type SquareViewContext } from './square/SquareView';
 
 function createDeferred<T>() {
   let resolve!: (val: T) => void;
@@ -612,4 +621,728 @@ describe('Issue #89 in-flight race & cross-symbol state isolation', () => {
     expect(screen.queryByText('$5.12B')).not.toBeInTheDocument();
     expect(screen.queryByText(/50x 空单强平磁吸带/)).not.toBeInTheDocument();
   });
+});
+
+describe('Issue #267 async lifecycle, seq cleanup, cache persistence & re-entrancy locks', () => {
+  it('persists live WS-updated klines to cache when switching Futures symbol or timeframe', async () => {
+    const btcSnap = makeSnapshot('BTCUSDT', 95000, 1);
+    const ethSnap = makeSnapshot('ETHUSDT', 3200, 2);
+    let onKlineCb: ((u: { symbol: string; interval: string; bar: FuturesMarketSnapshot['klines'][0] }) => void) | undefined;
+    const onCacheMarket = vi.fn();
+    const settings = await defaultBridge.getSettings();
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getFuturesMarketSnapshot: vi.fn().mockImplementation(async (sym: string, tf: string) => {
+        const base = sym === 'ETHUSDT' ? ethSnap : btcSnap;
+        return { ...base, interval: tf as FuturesMarketSnapshot['interval'] };
+      }),
+      subscribeFuturesMarket: vi.fn().mockResolvedValue(undefined),
+      getDerivativesOverview: vi.fn().mockImplementation(async (sym: string) =>
+        makeDerivatives(sym, sym === 'ETHUSDT' ? 3200 : 95000, 1_000_000_000, sym === 'ETHUSDT' ? 3300 : 97000),
+      ),
+      onFuturesKlineUpdate: vi.fn().mockImplementation(async (cb) => {
+        onKlineCb = cb;
+        return () => {};
+      }),
+      onFuturesDepthUpdate: vi.fn().mockResolvedValue(() => {}),
+      onFuturesTradeTick: vi.fn().mockResolvedValue(() => {}),
+    };
+
+    const { rerender } = render(
+      <FuturesWorkspaceView
+        bridge={bridge}
+        settings={settings}
+        activeSymbol="BTCUSDT"
+        onChangeSymbol={vi.fn()}
+        interval="15m"
+        onChangeInterval={vi.fn()}
+        onCacheMarket={onCacheMarket}
+        tickMap={{}}
+        alertHistory={[]}
+        watchedTraders={[]}
+        traderSnapshots={{}}
+        benchmarkTraderId={null}
+        onChangeBenchmarkTrader={vi.fn()}
+        elfAnomalies={[]}
+        btcDerivatives={null}
+        onBtcDerivativesLoaded={vi.fn()}
+        bottomTab="alerts"
+        onChangeBottomTab={vi.fn()}
+        onNavigateData={vi.fn()}
+        onNavigateCopy={vi.fn()}
+        onOpenDrawer={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText(/95,010\.0/)).toBeInTheDocument();
+
+    // Push a live WS bar update on BTCUSDT:15m after snapshot fetch
+    const liveBar = {
+      ...btcSnap.klines[0],
+      close: 95888.8,
+      high: 96000,
+    };
+    await act(async () => {
+      onKlineCb?.({ symbol: 'BTCUSDT', interval: '15m', bar: liveBar });
+    });
+
+    onCacheMarket.mockClear();
+
+    // Switch symbol to ETHUSDT: cleanup must persist the WS-updated BTCUSDT:15m bar!
+    rerender(
+      <FuturesWorkspaceView
+        bridge={bridge}
+        settings={settings}
+        activeSymbol="ETHUSDT"
+        onChangeSymbol={vi.fn()}
+        interval="15m"
+        onChangeInterval={vi.fn()}
+        onCacheMarket={onCacheMarket}
+        tickMap={{}}
+        alertHistory={[]}
+        watchedTraders={[]}
+        traderSnapshots={{}}
+        benchmarkTraderId={null}
+        onChangeBenchmarkTrader={vi.fn()}
+        elfAnomalies={[]}
+        btcDerivatives={null}
+        onBtcDerivativesLoaded={vi.fn()}
+        bottomTab="alerts"
+        onChangeBottomTab={vi.fn()}
+        onNavigateData={vi.fn()}
+        onNavigateCopy={vi.fn()}
+        onOpenDrawer={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(onCacheMarket).toHaveBeenCalledWith(
+        'BTCUSDT:15m',
+        expect.objectContaining({
+          snap: expect.objectContaining({
+            symbol: 'BTCUSDT',
+            interval: '15m',
+            klines: [expect.objectContaining({ close: 95888.8 })],
+          }),
+        }),
+      );
+    });
+  });
+
+  it('debounces rapid copyRatio clicks for personal comparison and ignores stale responses after unmount', async () => {
+    const baseSettings = await defaultBridge.getSettings();
+    const settings = { ...baseSettings, personal_readonly_api_enabled: true };
+    const traderSnap = makeTraderSnapshot('p1', '领航员', '30D', 42.5);
+    const deferredCompare = createDeferred<Awaited<ReturnType<BcmBridge['comparePersonalWithTrader']>>>();
+    const compareSpy = vi.fn().mockImplementation(() => deferredCompare.promise);
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getFuturesMarketSnapshot: vi.fn().mockResolvedValue(makeSnapshot('BTCUSDT', 95000, 1)),
+      subscribeFuturesMarket: vi.fn().mockResolvedValue(undefined),
+      getDerivativesOverview: vi.fn().mockResolvedValue(makeDerivatives('BTCUSDT', 95000, 5e9, 97000)),
+      comparePersonalWithTrader: compareSpy,
+      onFuturesKlineUpdate: vi.fn().mockResolvedValue(() => {}),
+      onFuturesDepthUpdate: vi.fn().mockResolvedValue(() => {}),
+      onFuturesTradeTick: vi.fn().mockResolvedValue(() => {}),
+    };
+
+    const { unmount } = render(
+      <FuturesWorkspaceView
+        bridge={bridge}
+        settings={settings}
+        activeSymbol="BTCUSDT"
+        onChangeSymbol={vi.fn()}
+        tickMap={{}}
+        alertHistory={[]}
+        watchedTraders={[
+          {
+            portfolio_id: 'p1',
+            nickname: '领航员',
+            avatar_url: null,
+            tier: 'VipSubSecond',
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            added_at_ms: 1,
+          },
+        ]}
+        traderSnapshots={{ p1: traderSnap }}
+        benchmarkTraderId="p1"
+        onChangeBenchmarkTrader={vi.fn()}
+        elfAnomalies={[]}
+        btcDerivatives={null}
+        onBtcDerivativesLoaded={vi.fn()}
+        bottomTab="personal_compare"
+        onChangeBottomTab={vi.fn()}
+        onNavigateData={vi.fn()}
+        onNavigateCopy={vi.fn()}
+        onOpenDrawer={vi.fn()}
+      />,
+    );
+
+    // Rapidly click copyRatio stops 0.25 -> 0.5 -> 0.75 -> 1 -> 1.25 within debounce window
+    fireEvent.click(screen.getByRole('button', { name: '跟单比例 0.25' }));
+    fireEvent.click(screen.getByRole('button', { name: '跟单比例 0.75' }));
+    fireEvent.click(screen.getByRole('button', { name: '跟单比例 1' }));
+    fireEvent.click(screen.getByRole('button', { name: '跟单比例 1.25' }));
+
+    await waitFor(
+      () => {
+        expect(compareSpy).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 1000 },
+    );
+    expect(compareSpy).toHaveBeenCalledWith('p1', 1.25, '30D');
+
+    // Unmount while compare request is still in flight; resolving later must not throw or leak state
+    unmount();
+    await act(async () => {
+      deferredCompare.resolve({
+        trader_portfolio_id: 'p1',
+        trader_nickname: '领航员',
+        copy_ratio: 1.25,
+        personal_margin_balance_usdt: 1000,
+        trader_margin_balance_usdt: 50000,
+        personal_effective_leverage: 2,
+        trader_effective_leverage: 2.5,
+        matched_count: 1,
+        warning_count: 0,
+        rows: [],
+        computed_at_ms: Date.now(),
+      });
+    });
+  }, 15000);
+
+  it('cancels in-flight Square comments on closePostDetail & unmount and enforces re-entrancy locks with error handling', async () => {
+    const user = userEvent.setup();
+    const post: SquarePost = {
+      id: 'post-1',
+      card_type: 'NORMAL',
+      author_id: 'author-1',
+      username: 'alpha_trader',
+      author_name: 'Alpha博主',
+      author_avatar: null,
+      author_verified: true,
+      author_verification_type: 1,
+      title: '测试长文标题',
+      body: '测试正文内容',
+      images: [],
+      coin_tags: [
+        {
+          code: 'BTC',
+          futures_symbol: 'BTCUSDT',
+          price: null,
+          price_change_pct: null,
+          logo_url: null,
+        },
+      ],
+      hashtags: [],
+      futures_share: null,
+      quote_post: null,
+      like_count: 10,
+      comment_count: 3,
+      quote_count: 1,
+      share_count: 0,
+      view_count: 100,
+      published_at_sec: 1796450000,
+      is_long_article: false,
+      web_link: 'https://www.binance.com/zh-CN/square/post/post-1',
+    };
+    const deferredComments = createDeferred<SquareCommentsPage>();
+    const deferredWatch = createDeferred<never[]>();
+    const toggleBookmarkSpy = vi.fn().mockRejectedValue(new Error('sqlite write busy'));
+    const upsertCreatorSpy = vi.fn().mockImplementation(() => deferredWatch.promise);
+    const contextSpy = vi.fn();
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockResolvedValue({
+        tab: 'Discover',
+        page_index: 1,
+        has_more: false,
+        posts: [post],
+      }),
+      getSquareComments: vi.fn().mockImplementation(() => deferredComments.promise),
+      toggleSquareBookmark: toggleBookmarkSpy,
+      upsertWatchedSquareCreator: upsertCreatorSpy,
+    };
+
+    const { unmount } = render(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onContextChange={contextSpy}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('测试长文标题')).toBeInTheDocument();
+
+    // Double-click '+ 监控博主' rapidly -> only 1 IPC call while in flight
+    const watchBtn = screen.getByRole('button', { name: '+ 监控博主' });
+    await user.click(watchBtn);
+    expect(watchBtn).toBeDisabled();
+    await user.click(watchBtn);
+    expect(upsertCreatorSpy).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      deferredWatch.resolve([]);
+    });
+
+    // Bookmark failure is caught cleanly and shows Chinese error banner (no unhandled rejection)
+    await user.click(screen.getByRole('button', { name: '加入书签收藏' }));
+    expect(await screen.findByText(/sqlite write busy|操作失败/)).toBeInTheDocument();
+
+    // Open post detail, then immediately click '← 返回广场' before comments resolve
+    await user.click(screen.getByText('测试长文标题'));
+    expect(await screen.findByRole('button', { name: /返回广场/ })).toBeInTheDocument();
+    contextSpy.mockClear();
+    await user.click(screen.getByRole('button', { name: /返回广场/ }));
+
+    // Resolve stale comments AFTER closing detail -> must NOT pollute squareContextRef with stale comments
+    await act(async () => {
+      deferredComments.resolve({
+        post_id: 'post-1',
+        page_index: 1,
+        has_more: false,
+        comments: [
+          {
+            comment_id: 'c1',
+            post_id: 'post-1',
+            square_uid: 'u-c1',
+            nickname: '路人甲',
+            username: 'passerby',
+            avatar_url: null,
+            verified_type: 0,
+            comment: '迟到的脏评论',
+            like_count: 0,
+            reply_count: 0,
+            is_author: false,
+            is_pinned: false,
+            is_ai_reply: false,
+            comment_time_label: '刚刚',
+            comment_timestamp_ms: 1796450100000,
+            parent_comment_id: null,
+            parent_display_name: null,
+          },
+        ],
+      });
+    });
+
+    const lastCtx = contextSpy.mock.calls.at(-1)?.[0] as SquareViewContext | undefined;
+    expect(lastCtx?.detailPost).toBeNull();
+    expect(lastCtx?.comments).toEqual([]);
+    unmount();
+  }, 15000);
+
+  it('ignores in-flight AnomalyRadarView overview callback after unmount', async () => {
+    const deferredOverview = createDeferred<DerivativesOverview>();
+    const onOverviewLoaded = vi.fn();
+    const ruleConfig = await defaultBridge.getAnomalyRuleConfig();
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getDerivativesOverview: vi.fn().mockImplementation(() => deferredOverview.promise),
+      onDerivativesOverviewUpdated: vi.fn().mockResolvedValue(() => {}),
+    };
+
+    const { unmount } = render(
+      <AnomalyRadarView
+        bridge={bridge}
+        elfItems={[]}
+        liveLiqs={[]}
+        rules={[]}
+        ruleConfig={ruleConfig}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        onOverviewLoaded={onOverviewLoaded}
+      />,
+    );
+
+    unmount();
+    await act(async () => {
+      deferredOverview.resolve(makeDerivatives('BTCUSDT', 95000, 5e9, 97000));
+    });
+    expect(onOverviewLoaded).not.toHaveBeenCalled();
+  });
+
+  it('guards NotificationAndNetDrawer before settings hydrate, resets feedback on reopen, rolls back failed multi-save, and guards event alert/rule refreshes', async () => {
+    const user = userEvent.setup();
+    const baseSettings = await defaultBridge.getSettings();
+
+    // 1) App + Drawer guard: opening drawer while getSettings() is pending disables toggles so disk settings are never overwritten
+    const deferredSettings = createDeferred<typeof baseSettings>();
+    const earlyBridge: BcmBridge = {
+      ...defaultBridge,
+      getSettings: vi.fn().mockImplementation(() => deferredSettings.promise),
+      saveSettings: vi.fn().mockResolvedValue(undefined),
+    };
+    const earlyApp = render(<App bridge={earlyBridge} />);
+    await user.click(await screen.findByRole('button', { name: '通知与语音电话配置' }));
+    const earlyTtsCheckbox = await screen.findByLabelText('自然语音 TTS 实时念单');
+    expect(earlyTtsCheckbox).toBeDisabled();
+    expect(earlyBridge.saveSettings).not.toHaveBeenCalled();
+    await act(async () => {
+      deferredSettings.resolve(baseSettings);
+    });
+    await waitFor(() => {
+      expect(earlyTtsCheckbox).not.toBeDisabled();
+    });
+    earlyApp.unmount();
+
+    // 2) NotificationAndNetDrawer unit checks: feedback reset on reopen, rollback to confirmed on double failure & out-of-order settle, and disabled API clear before ready
+    const preReadyDrawer = render(
+      <NotificationAndNetDrawer
+        open={true}
+        initialTab="api"
+        onClose={vi.fn()}
+        settings={baseSettings}
+        settingsReady={false}
+        onSaveSettings={vi.fn()}
+        bridge={defaultBridge}
+      />,
+    );
+    expect(screen.getByRole('button', { name: '清除个人 API 密钥' })).toBeDisabled();
+    preReadyDrawer.unmount();
+
+    const deferredFail1 = createDeferred<void>();
+    const deferredFail2 = createDeferred<void>();
+    const deferredResolveFirst = createDeferred<void>();
+    const deferredRejectSecond = createDeferred<void>();
+    const saveMock = vi
+      .fn()
+      .mockImplementationOnce(() => deferredFail1.promise)
+      .mockImplementationOnce(() => deferredFail2.promise)
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => deferredResolveFirst.promise)
+      .mockImplementationOnce(() => deferredRejectSecond.promise)
+      .mockResolvedValue(undefined);
+
+    const drawerView = render(
+      <NotificationAndNetDrawer
+        open={true}
+        onClose={vi.fn()}
+        settings={baseSettings}
+        onSaveSettings={saveMock}
+        bridge={defaultBridge}
+      />,
+    );
+
+    const ttsCheckbox = screen.getByLabelText('自然语音 TTS 实时念单');
+    // Trigger two concurrent saves that both fail (tts_enabled=false, popup_enabled=true)
+    await user.click(ttsCheckbox);
+    await user.click(screen.getByLabelText('开启桌面信号弹窗（默认关闭，仅右下角单处弹出）'));
+    await act(async () => {
+      deferredFail1.reject(new Error('fail 1'));
+      deferredFail2.reject(new Error('fail 2'));
+    });
+    expect(await screen.findByText(/保存配置失败/)).toBeInTheDocument();
+
+    // Next save (feishu_enabled=true) must use confirmed settings (tts_enabled=true, popup_enabled=false), NOT polluted by failed first toggle!
+    await user.click(screen.getByLabelText(/飞书机器人富文本卡片/));
+    expect(saveMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        tts_enabled: true,
+        popup_enabled: false,
+        feishu_enabled: true,
+      }),
+    );
+
+    // Out-of-order settle: Save A (wechat_pushplus_enabled=true) & Save B (voice_phone_enabled=true), Save B rejects FIRST then Save A resolves SECOND -> must settle to Save A's confirmed state!
+    await user.click(screen.getByLabelText('个人微信推送 (PushPlus)'));
+    await user.click(screen.getByLabelText('启用紧急语音电话呼叫'));
+    await act(async () => {
+      deferredRejectSecond.reject(new Error('save B failed'));
+    });
+    await act(async () => {
+      deferredResolveFirst.resolve(undefined);
+    });
+    await user.click(screen.getByLabelText('自然语音 TTS 实时念单'));
+    expect(saveMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        wechat_pushplus_enabled: true,
+        voice_phone_enabled: false,
+        tts_enabled: false,
+      }),
+    );
+
+    // Closing and reopening clears stale feedbackMsg
+    drawerView.rerender(
+      <NotificationAndNetDrawer
+        open={false}
+        onClose={vi.fn()}
+        settings={baseSettings}
+        onSaveSettings={saveMock}
+        bridge={defaultBridge}
+      />,
+    );
+    drawerView.rerender(
+      <NotificationAndNetDrawer
+        open={true}
+        onClose={vi.fn()}
+        settings={baseSettings}
+        onSaveSettings={saveMock}
+        bridge={defaultBridge}
+      />,
+    );
+    expect(screen.queryByText(/保存配置失败/)).not.toBeInTheDocument();
+    drawerView.unmount();
+
+    // 3) App event-driven listAlerts & listPriceAlertRules seq guards
+    const alerts1 = createDeferred<StoredAlertRecord[]>();
+    const alerts2 = createDeferred<StoredAlertRecord[]>();
+    const rules1 = createDeferred<PriceAlertRule[]>();
+    const rules2 = createDeferred<PriceAlertRule[]>();
+    let alertCb: ((ev: AlertEvent) => void) | undefined;
+    let elfCb: ((ev: ElfAnomalyItem) => void) | undefined;
+    let alertCalls = 0;
+    let ruleCalls = 0;
+
+    const appBridge: BcmBridge = {
+      ...defaultBridge,
+      getSettings: vi.fn().mockResolvedValue(baseSettings),
+      listAlerts: vi.fn().mockImplementation(() => {
+        alertCalls += 1;
+        if (alertCalls === 1) return Promise.resolve([]);
+        if (alertCalls === 2) return alerts1.promise;
+        return alerts2.promise;
+      }),
+      listPriceAlertRules: vi.fn().mockImplementation(() => {
+        ruleCalls += 1;
+        if (ruleCalls === 1) return Promise.resolve([]);
+        if (ruleCalls === 2) return rules1.promise;
+        return rules2.promise;
+      }),
+      onAlertEvent: vi.fn().mockImplementation(async (cb) => {
+        alertCb = cb;
+        return () => {};
+      }),
+      onElfAnomalyEvent: vi.fn().mockImplementation(async (cb) => {
+        elfCb = cb;
+        return () => {};
+      }),
+      getFuturesMarketSnapshot: vi.fn().mockResolvedValue(makeSnapshot('BTCUSDT', 95000, 1)),
+      subscribeFuturesMarket: vi.fn().mockResolvedValue(undefined),
+      getDerivativesOverview: vi.fn().mockResolvedValue(makeDerivatives('BTCUSDT', 95000, 5e9, 97000)),
+      onFuturesKlineUpdate: vi.fn().mockResolvedValue(() => {}),
+      onFuturesDepthUpdate: vi.fn().mockResolvedValue(() => {}),
+      onFuturesTradeTick: vi.fn().mockResolvedValue(() => {}),
+    };
+
+    render(<App bridge={appBridge} />);
+    await waitFor(() => {
+      expect(alertCb).toBeDefined();
+      expect(elfCb).toBeDefined();
+    });
+
+    await act(async () => {
+      alertCb?.({
+        id: 'a1',
+        category: 'TraderAction',
+        severity: 'Info',
+        cooldown_key: 'k1',
+        title: '事件1',
+        summary: '摘要1',
+        symbol: 'BTCUSDT',
+        timestamp_ms: 1,
+      });
+      alertCb?.({
+        id: 'a2',
+        category: 'TraderAction',
+        severity: 'Info',
+        cooldown_key: 'k2',
+        title: '事件2',
+        summary: '摘要2',
+        symbol: 'BTCUSDT',
+        timestamp_ms: 2,
+      });
+    });
+
+    await user.click(screen.getByRole('tab', { name: /最近信号与电话触发日志/ }));
+    await act(async () => {
+      alerts2.resolve([
+        {
+          event: {
+            id: 'newer-alert',
+            category: 'TraderAction',
+            severity: 'Info',
+            cooldown_key: 'k-new',
+            title: '最新告警记录',
+            summary: '来自最新响应',
+            symbol: 'BTCUSDT',
+            timestamp_ms: 20,
+          },
+          delivered_channels: ['Toast'],
+        },
+      ]);
+    });
+    expect(await screen.findByText('最新告警记录')).toBeInTheDocument();
+
+    await act(async () => {
+      alerts1.resolve([
+        {
+          event: {
+            id: 'stale-alert',
+            category: 'TraderAction',
+            severity: 'Info',
+            cooldown_key: 'k-old',
+            title: '过时旧告警记录',
+            summary: '不应覆盖',
+            symbol: 'BTCUSDT',
+            timestamp_ms: 10,
+          },
+          delivered_channels: ['Toast'],
+        },
+      ]);
+    });
+    expect(screen.getByText('最新告警记录')).toBeInTheDocument();
+    expect(screen.queryByText('过时旧告警记录')).not.toBeInTheDocument();
+
+    // Rapid PriceTargetHit events
+    await act(async () => {
+      elfCb?.({
+        id: 'e1',
+        symbol: 'BTCUSDT',
+        kind: 'PriceTargetHit',
+        is_bullish: true,
+        headline: '到价1',
+        detail: 'd1',
+        price: 95000,
+        delta_pct: 1,
+        notional_usdt: 1e6,
+        phone_triggered: false,
+        timestamp_ms: 1,
+      });
+      elfCb?.({
+        id: 'e2',
+        symbol: 'BTCUSDT',
+        kind: 'PriceTargetHit',
+        is_bullish: true,
+        headline: '到价2',
+        detail: 'd2',
+        price: 96000,
+        delta_pct: 2,
+        notional_usdt: 2e6,
+        phone_triggered: false,
+        timestamp_ms: 2,
+      });
+    });
+    await act(async () => {
+      rules2.resolve([
+        {
+          id: 'r-new',
+          symbol: 'BTCUSDT',
+          condition: 'CrossAbove',
+          target_price: 99999,
+          one_shot: true,
+          phone_call_enabled: false,
+          enabled: true,
+          note: '最新规则',
+          created_at_ms: 2,
+          triggered_at_ms: null,
+        },
+      ]);
+    });
+    await act(async () => {
+      rules1.resolve([
+        {
+          id: 'r-old',
+          symbol: 'BTCUSDT',
+          condition: 'CrossAbove',
+          target_price: 88888,
+          one_shot: true,
+          phone_call_enabled: false,
+          enabled: true,
+          note: '过时旧规则',
+          created_at_ms: 1,
+          triggered_at_ms: null,
+        },
+      ]);
+    });
+    await user.click(within(screen.getByRole('navigation', { name: '主导航' })).getByRole('button', { name: '数据与异动' }));
+    await user.click(await screen.findByRole('tab', { name: /电话预警与异动阈值/ }));
+    expect(await screen.findByText(/99,?999/)).toBeInTheDocument();
+    expect(screen.queryByText(/88,?888/)).not.toBeInTheDocument();
+  }, 15000);
+
+  it('locks CopyTradingView & LeadTraderDetailView watch buttons against rapid double-click and catches IPC errors cleanly', async () => {
+    const user = userEvent.setup();
+    const deferredCardWatch = createDeferred<never[]>();
+    const card = makeLobbyCard('p-lock', '防重入测试员', 35);
+    const snap = makeTraderSnapshot('p-lock', '防重入测试员', '30D', 35);
+    const upsertSpy = vi
+      .fn()
+      .mockImplementationOnce(() => deferredCardWatch.promise)
+      .mockRejectedValueOnce(new Error('network down'));
+
+    const lobbyPage: LobbyPage = { total: 1, items: [card] };
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      queryCopyLobby: vi.fn().mockResolvedValue(lobbyPage),
+      getTraderSnapshot: vi.fn().mockResolvedValue(snap),
+      upsertWatchedTrader: upsertSpy,
+    };
+
+    function CopyWatchHarness() {
+      const [cached, setCached] = useState<Record<string, TraderFullSnapshot>>({});
+      return (
+        <CopyTradingView
+          bridge={bridge}
+          watched={[]}
+          cachedSnapshots={cached}
+          onRefreshWatched={vi.fn()}
+          onCacheSnapshot={(s) => setCached((prev) => ({ ...prev, [s.portfolio_id]: s }))}
+          onSelectTraderForFutures={vi.fn()}
+        />
+      );
+    }
+
+    render(<CopyWatchHarness />);
+
+    const watchBtn = await screen.findByRole('button', { name: '加入监控' });
+    await user.click(watchBtn);
+    expect(watchBtn).toBeDisabled();
+    await user.click(watchBtn);
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      deferredCardWatch.resolve([]);
+    });
+
+    // Enter detail view and verify watch error is caught and rendered inline
+    await user.click(screen.getByRole('button', { name: '穿透详情' }));
+    await user.click(await screen.findByRole('button', { name: '加入重点监控 (1s)' }));
+    expect(await screen.findByText(/network down|操作失败/)).toBeInTheDocument();
+
+    // Unmount while switching to uncached trader detail -> late getTraderSnapshot must NOT call onCacheSnapshot
+    const deferredDetail = createDeferred<TraderFullSnapshot>();
+    const cacheSpy = vi.fn();
+    const unmountView = render(
+      <CopyTradingView
+        bridge={{
+          ...bridge,
+          getTraderSnapshot: vi.fn().mockImplementation(() => deferredDetail.promise),
+        }}
+        watched={[]}
+        cachedSnapshots={{}}
+        onRefreshWatched={vi.fn()}
+        onCacheSnapshot={cacheSpy}
+        onSelectTraderForFutures={vi.fn()}
+      />,
+    );
+    const detailBtns = await screen.findAllByRole('button', { name: '穿透详情' });
+    await user.click(detailBtns[detailBtns.length - 1]);
+    unmountView.unmount();
+    await act(async () => {
+      deferredDetail.resolve(snap);
+    });
+    expect(cacheSpy).not.toHaveBeenCalled();
+  }, 15000);
 });

@@ -121,6 +121,9 @@ export const CopyTradingView = memo(function CopyTradingView({
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [removingPids, setRemovingPids] = useState<Record<string, boolean>>({});
+  const [pendingCardWatchPids, setPendingCardWatchPids] = useState<Record<string, boolean>>({});
+  const pendingCardWatchRef = useRef<Set<string>>(new Set());
+  const pendingRemoveRef = useRef<Set<string>>(new Set());
   const [watchedActionError, setWatchedActionError] = useState<string | null>(null);
 
   const lobbyReqSeqRef = useRef(0);
@@ -233,6 +236,12 @@ export const CopyTradingView = memo(function CopyTradingView({
       lobbyReqSeqRef.current += 1;
     };
   }, [loadLobby, timeRange, dataType, debouncedNickname]);
+
+  useEffect(() => {
+    return () => {
+      detailReqSeqRef.current += 1;
+    };
+  }, []);
 
   const handleBackToLobby = () => {
     // Invalidate any in-flight detail fetch so stale responses cannot mutate lobby/next detail state.
@@ -349,20 +358,28 @@ export const CopyTradingView = memo(function CopyTradingView({
             }}
             watchedRecord={watchedRec}
             onUpsertWatch={async (tier: WatchTier, phoneEnabled: boolean) => {
-              const nextList = await bridge.upsertWatchedTrader({
-                portfolio_id: activeSnap.portfolio_id,
-                nickname: activeSnap.nickname,
-                avatar_url: activeSnap.avatar_url,
-                tier,
-                alerts_enabled: true,
-                phone_call_enabled: phoneEnabled,
-                added_at_ms: watchedRec?.added_at_ms ?? Date.now(),
-              });
-              onRefreshWatched(nextList);
+              try {
+                const nextList = await bridge.upsertWatchedTrader({
+                  portfolio_id: activeSnap.portfolio_id,
+                  nickname: activeSnap.nickname,
+                  avatar_url: activeSnap.avatar_url,
+                  tier,
+                  alerts_enabled: true,
+                  phone_call_enabled: phoneEnabled,
+                  added_at_ms: watchedRec?.added_at_ms ?? Date.now(),
+                });
+                onRefreshWatched(nextList);
+              } catch (err) {
+                throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+              }
             }}
             onRemoveWatch={async () => {
-              const nextList = await bridge.removeWatchedTrader(activeSnap.portfolio_id);
-              onRefreshWatched(nextList);
+              try {
+                const nextList = await bridge.removeWatchedTrader(activeSnap.portfolio_id);
+                onRefreshWatched(nextList);
+              } catch (err) {
+                throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+              }
             }}
             onBack={handleBackToLobby}
             onJumpToFuturesChart={() => onSelectTraderForFutures(activeSnap.portfolio_id)}
@@ -385,6 +402,10 @@ export const CopyTradingView = memo(function CopyTradingView({
   }
 
   const handleToggleCardWatch = async (card: LobbyTraderCard, isWatched: boolean) => {
+    if (pendingCardWatchRef.current.has(card.portfolio_id)) return;
+    pendingCardWatchRef.current.add(card.portfolio_id);
+    setPendingCardWatchPids((prev) => ({ ...prev, [card.portfolio_id]: true }));
+    setLobbyError(null);
     try {
       const nextList = isWatched
         ? await bridge.removeWatchedTrader(card.portfolio_id)
@@ -399,19 +420,29 @@ export const CopyTradingView = memo(function CopyTradingView({
           });
       onRefreshWatched(nextList);
     } catch (err) {
-      setLobbyError(formatUserErrorZh(err));
+      setLobbyError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+    } finally {
+      pendingCardWatchRef.current.delete(card.portfolio_id);
+      setPendingCardWatchPids((prev) => {
+        const next = { ...prev };
+        delete next[card.portfolio_id];
+        return next;
+      });
     }
   };
 
   const handleQuickUnwatch = async (portfolioId: string) => {
+    if (pendingRemoveRef.current.has(portfolioId)) return;
+    pendingRemoveRef.current.add(portfolioId);
     setRemovingPids((prev) => ({ ...prev, [portfolioId]: true }));
     setWatchedActionError(null);
     try {
       const nextList = await bridge.removeWatchedTrader(portfolioId);
       onRefreshWatched(nextList);
     } catch (err) {
-      setWatchedActionError(formatUserErrorZh(err));
+      setWatchedActionError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
+      pendingRemoveRef.current.delete(portfolioId);
       setRemovingPids((prev) => {
         const next = { ...prev };
         delete next[portfolioId];
@@ -507,7 +538,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                 {roiText}
               </div>
               <div style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
-                PnL {pnlText}
+                净盈亏 {pnlText}
               </div>
             </div>
             <MiniDualSparkline points={card.sparkline} />
@@ -524,15 +555,21 @@ export const CopyTradingView = memo(function CopyTradingView({
             }}
           >
             <div>
-              <div style={{ color: 'var(--color-TertiaryText)' }}>AUM</div>
-              <b>{aumText}</b>
+              <div style={{ color: 'var(--color-TertiaryText)', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                <span>资产规模</span>
+                <HelpTip
+                  label="资产规模"
+                  text="带单员当前带单项目管理的资金体量（含跟单资金），反映策略承载容量，不等于带单员个人自有保证金。"
+                />
+              </div>
+              <div><b>{aumText}</b></div>
             </div>
             <div>
               <div style={{ color: 'var(--color-TertiaryText)' }}>最大回撤</div>
               <b>{mddText}</b>
             </div>
             <div style={{ textAlign: 'right' }}>
-              <div style={{ color: 'var(--color-TertiaryText)' }}>夏普</div>
+              <div style={{ color: 'var(--color-TertiaryText)' }}>夏普比率</div>
               <b>{formatFixed(card.sharp_ratio, 2)}</b>
             </div>
           </div>
@@ -541,6 +578,7 @@ export const CopyTradingView = memo(function CopyTradingView({
             <button
               type="button"
               className="bn-btn-gray"
+              disabled={Boolean(pendingCardWatchPids[card.portfolio_id])}
               style={{ height: 34, fontWeight: 600 }}
               onClick={() => void handleToggleCardWatch(card, isWatched)}
             >
@@ -623,7 +661,7 @@ export const CopyTradingView = memo(function CopyTradingView({
       <div
         className="bn-line-tabs ct-tabs-bar"
         role="tablist"
-        aria-label="跟单广场分类"
+        aria-label="跟单列表分类"
         onKeyDown={handleTablistKeyDown}
         style={{ paddingLeft: 0, paddingRight: 0 }}
       >
@@ -675,10 +713,10 @@ export const CopyTradingView = memo(function CopyTradingView({
                 value={dataType}
                 onChange={(e) => setDataType(e.target.value)}
               >
-                <option value="PNL">盈亏额</option>
-                <option value="ROI">收益率</option>
-                <option value="MDD">最大回撤</option>
-                <option value="AUM">资产规模</option>
+                <option value="PNL">盈亏额（由高到低）</option>
+                <option value="ROI">收益率（由高到低）</option>
+                <option value="MDD">最大回撤（由低到高）</option>
+                <option value="AUM">资产规模（由高到低）</option>
               </select>
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                 <input

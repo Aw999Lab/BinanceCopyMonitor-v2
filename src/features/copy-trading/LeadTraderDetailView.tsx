@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   SparklinePoint,
   TimelineActionKind,
@@ -7,6 +8,7 @@ import type {
   WatchTier,
 } from '../../bridge/types';
 import { Avatar } from '../../design-system/Avatar';
+import { HelpTip } from '../../design-system/HelpTip';
 import { handleTablistKeyDown } from '../../design-system/a11y';
 import {
   formatFixed,
@@ -134,6 +136,35 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
   );
 }
 
+function DashedTipLabel({
+  label,
+  tipLabel,
+  tipText,
+  asBlock = false,
+  alignRight = false,
+}: {
+  label: string;
+  tipLabel?: string;
+  tipText: string;
+  asBlock?: boolean;
+  alignRight?: boolean;
+}) {
+  return (
+    <span
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 4,
+        ...(asBlock ? {} : { minWidth: 0 }),
+        ...(alignRight ? { marginLeft: 'auto' } : {}),
+      }}
+    >
+      <span className="dashed-lbl">{label}</span>
+      <HelpTip label={tipLabel ?? label} text={tipText} />
+    </span>
+  );
+}
+
 export function LeadTraderDetailView({
   snapshot,
   timeRange,
@@ -147,6 +178,24 @@ export function LeadTraderDetailView({
   const [bottomTab, setBottomTab] = useState<'positions' | 'timeline' | 'pos_hist' | 'orders'>(
     'positions',
   );
+  const [watchPending, setWatchPending] = useState(false);
+  const [watchError, setWatchError] = useState<string | null>(null);
+  const watchPendingRef = useRef(false);
+
+  const runWatchAction = async (op: () => Promise<void>) => {
+    if (watchPendingRef.current) return;
+    watchPendingRef.current = true;
+    setWatchPending(true);
+    setWatchError(null);
+    try {
+      await op();
+    } catch (err) {
+      setWatchError(formatUserErrorZh(err));
+    } finally {
+      watchPendingRef.current = false;
+      setWatchPending(false);
+    }
+  };
 
   const nomLev = snapshot.leverage_summary.nominal_leverage;
   const effLev = snapshot.leverage_summary.effective_leverage;
@@ -266,15 +315,17 @@ export function LeadTraderDetailView({
               <button
                 type="button"
                 className="bn-btn-yellow"
+                disabled={watchPending}
                 style={{ flex: 1 }}
-                onClick={() => void onUpsertWatch('VipSubSecond', true)}
+                onClick={() => void runWatchAction(() => onUpsertWatch('VipSubSecond', true))}
               >
                 加入重点监控 (1s)
               </button>
               <button
                 type="button"
                 className="bn-btn-gray"
-                onClick={() => void onUpsertWatch('StandardSilent', false)}
+                disabled={watchPending}
+                onClick={() => void runWatchAction(() => onUpsertWatch('StandardSilent', false))}
               >
                 观察池
               </button>
@@ -284,32 +335,59 @@ export function LeadTraderDetailView({
               <div style={{ display: 'flex', gap: 6 }}>
                 <button
                   type="button"
+                  disabled={watchPending}
                   className={
                     watchedRecord.tier === 'VipSubSecond' ? 'bn-btn-yellow' : 'bn-btn-gray'
                   }
                   style={{ flex: 1 }}
                   onClick={() =>
-                    void onUpsertWatch(
-                      watchedRecord.tier === 'VipSubSecond' ? 'StandardSilent' : 'VipSubSecond',
-                      watchedRecord.phone_call_enabled,
+                    void runWatchAction(() =>
+                      onUpsertWatch(
+                        watchedRecord.tier === 'VipSubSecond' ? 'StandardSilent' : 'VipSubSecond',
+                        watchedRecord.phone_call_enabled,
+                      ),
                     )
                   }
                 >
                   {watchedRecord.tier === 'VipSubSecond' ? '重点监控中 (1s)' : '观察池 (15s)'}
                 </button>
-                <button type="button" className="bn-btn-gray" onClick={() => void onRemoveWatch()}>
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  disabled={watchPending}
+                  onClick={() => void runWatchAction(onRemoveWatch)}
+                >
                   取消监控
                 </button>
               </div>
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
+                  disabled={watchPending}
                   checked={watchedRecord.phone_call_enabled}
-                  onChange={(e) => void onUpsertWatch(watchedRecord.tier, e.target.checked)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    void runWatchAction(() => onUpsertWatch(watchedRecord.tier, checked));
+                  }}
                   style={{ accentColor: '#FCD535' }}
                 />
                 <span style={{ color: 'var(--color-SecondaryText)' }}>开平仓触发国内语音电话直呼</span>
               </label>
+            </div>
+          )}
+          {watchError && (
+            <div
+              role="alert"
+              style={{
+                padding: '6px 8px',
+                borderRadius: 6,
+                background: 'var(--color-DepthSellBg)',
+                border: '1px solid var(--color-Sell)',
+                color: 'var(--color-Sell)',
+                fontSize: 11,
+              }}
+            >
+              {watchError}
             </div>
           )}
           <button
@@ -348,7 +426,11 @@ export function LeadTraderDetailView({
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 18 }}>
             <div>
-              <div className="dashed-lbl">收益率</div>
+              <DashedTipLabel
+                asBlock
+                label="收益率"
+                tipText="统计周期内带单账户净值的累计回报百分比；仅代表历史表现，不代表未来收益。"
+              />
               <div
                 style={{
                   fontSize: 20,
@@ -365,8 +447,14 @@ export function LeadTraderDetailView({
               </div>
             </div>
             <div style={{ textAlign: 'right' }}>
-              <div className="dashed-lbl" style={{ marginLeft: 'auto' }}>
-                盈亏
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <DashedTipLabel
+                  asBlock
+                  alignRight
+                  label="盈亏"
+                  tipLabel="带单员盈亏"
+                  tipText="带单员自己账户在统计周期内的已实现与未实现净盈亏金额（USDT），区别于跟单者盈亏。"
+                />
               </div>
               <div
                 style={{
@@ -387,7 +475,10 @@ export function LeadTraderDetailView({
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 13, fontSize: 13 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span className="dashed-lbl">跟单者盈亏</span>
+              <DashedTipLabel
+                label="跟单者盈亏"
+                tipText="所有跟随该带单员的跟单用户合计赚取或亏损的金额；带单员自己赚钱时，跟单者仍可能因滑点、分批进出或本金比例差异而亏损。"
+              />
               <b
                 style={{
                   color: isFiniteNumber(snapshot.copier_pnl_usdt)
@@ -403,23 +494,38 @@ export function LeadTraderDetailView({
               </b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span className="dashed-lbl">夏普比率</span>
+              <DashedTipLabel
+                label="夏普比率"
+                tipText="衡量承担每单位波动风险换取的超额收益；数值越高通常代表收益越稳健，大于 1.5 较优，负值说明跑输无风险基准。"
+              />
               <b>{formatFixed(snapshot.sharp_ratio, 2)}</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span className="dashed-lbl">最大回撤</span>
+              <DashedTipLabel
+                label="最大回撤"
+                tipText="统计周期内账户净值从最高点跌到后续最低点的最大跌幅百分比；数值越小代表抗风险与回撤控制能力越强。"
+              />
               <b>{formatPct(snapshot.mdd_30d, 2)}</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span className="dashed-lbl">胜率</span>
+              <DashedTipLabel
+                label="胜率"
+                tipText="盈利平仓单数占总已平仓单数的比例；高胜率若伴随单笔大亏仍可能总体亏损，需结合最大回撤与盈亏比一起看。"
+              />
               <b>{formatPct(snapshot.win_rate_30d, 2)}</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span className="dashed-lbl">获胜仓位</span>
+              <DashedTipLabel
+                label="获胜仓位"
+                tipText="统计周期内最终以正收益平仓结算的仓位笔数。"
+              />
               <b>{snapshot.win_orders}</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span className="dashed-lbl">总仓位数量</span>
+              <DashedTipLabel
+                label="总仓位数量"
+                tipText="统计周期内带单员已完成开平仓结算的全部仓位笔数。"
+              />
               <b>{snapshot.total_orders}</b>
             </div>
           </div>
@@ -439,19 +545,31 @@ export function LeadTraderDetailView({
           <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 18 }}>带单员总览</div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 13, fontSize: 13 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
-              <span className="dashed-lbl">资产管理规模</span>
+              <DashedTipLabel
+                label="资产管理规模"
+                tipText="带单员自有保证金与名义带单资产合计规模，反映策略体量，不等于带单员个人可用于抗爆仓的自有保证金。"
+              />
               <b style={{ marginLeft: 'auto', textAlign: 'right' }}>{formatUsd(snapshot.aum_usdt)} USDT</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
-              <span className="dashed-lbl">跟单者总资产</span>
+              <DashedTipLabel
+                label="跟单者总资产"
+                tipText="当前所有正在跟随该带单员的跟单账户资金总额；规模过大时开平仓更容易产生滑点。"
+              />
               <b style={{ marginLeft: 'auto', textAlign: 'right' }}>{formatUsd(snapshot.copy_aum_usdt)} USDT</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
-              <span className="dashed-lbl">带单保证金余额 (实时净值)</span>
+              <DashedTipLabel
+                label="带单保证金余额 (实时净值)"
+                tipText="带单员当前带单账户中真正可用于抗波动、防爆仓的实时保证金净值（含未实现盈亏），算仓对标以此为准。"
+              />
               <b style={{ marginLeft: 'auto', textAlign: 'right' }}>{formatUsd(snapshot.margin_balance_usdt)} USDT</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
-              <span className="dashed-lbl">名义杠杆 (总仓位÷静态本金)</span>
+              <DashedTipLabel
+                label="名义杠杆 (总仓位÷静态本金)"
+                tipText="全部持仓名义价值除以初始静态本金；若本金已被大幅提取只留浮盈持仓，可能显示为纯浮盈 (∞)。"
+              />
               <b style={{ color: 'var(--color-PrimaryYellow)', marginLeft: 'auto', textAlign: 'right' }}>
                 {isFiniteNumber(nomLev)
                   ? `${levPrefix}${nomLev.toFixed(2)}x`
@@ -461,7 +579,10 @@ export function LeadTraderDetailView({
               </b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
-              <span className="dashed-lbl">实际动态杠杆 (总仓位÷实时净值)</span>
+              <DashedTipLabel
+                label="实际动态杠杆 (总仓位÷实时净值)"
+                tipText="全部持仓名义价值除以当前实时保证金净值，直接决定真实爆仓风险（一般 ≥ 10x 属于高危杠杆）。"
+              />
               <b
                 style={{
                   color:
@@ -481,11 +602,17 @@ export function LeadTraderDetailView({
               </b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
-              <span className="dashed-lbl">分润比例</span>
+              <DashedTipLabel
+                label="分润比例"
+                tipText="跟单产生净盈利时，需按该比例分成给带单员作为带单报酬。"
+              />
               <b style={{ marginLeft: 'auto', textAlign: 'right' }}>{formatPct(snapshot.profit_sharing_rate, 2)}</b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
-              <span className="dashed-lbl">最小跟单金额</span>
+              <DashedTipLabel
+                label="最小跟单金额"
+                tipText="跟随该带单员所需投入的最低保证金门槛（USDT）。"
+              />
               <b style={{ marginLeft: 'auto', textAlign: 'right' }}>
                 {isFiniteNumber(snapshot.min_copy_usdt) ? `${snapshot.min_copy_usdt.toFixed(0)} USDT` : '--'}
               </b>

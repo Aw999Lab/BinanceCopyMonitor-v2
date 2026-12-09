@@ -19,7 +19,7 @@ export const PAGES = [
     officialUrl: 'https://www.binance.com/zh-CN/copy-trading',
     oursTabs: {
       desktop: '跟单交易',
-      mobile: '跟单穿透',
+      mobile: '跟单交易',
     },
   },
   {

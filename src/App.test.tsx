@@ -890,8 +890,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       await waitFor(() => {
         expect(screen.getByRole('navigation', { name: '手机端底部导航' })).toBeInTheDocument();
       });
-      expect(screen.getByRole('button', { name: '异动电话' })).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: '跟单穿透' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '数据与异动' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '跟单交易' })).toBeInTheDocument();
     } finally {
       window.matchMedia = origMatchMedia;
     }
@@ -1902,7 +1902,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       });
 
       // Mobile Copy-Trading exposes compact mobile header/tab classes
-      await user.click(screen.getByRole('button', { name: '跟单穿透' }));
+      await user.click(screen.getByRole('button', { name: '跟单交易' }));
       expect(await screen.findByText('鎏渊')).toBeInTheDocument();
       expect(document.querySelector('.ct-hero-card-head')).toBeInTheDocument();
       expect(document.querySelector('.ct-hero-sub')).toBeInTheDocument();
@@ -4877,10 +4877,11 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const radarInitial = document.querySelector('.ar-container') as HTMLElement;
     expect(within(radarInitial).getByRole('button', { name: 'BTCUSDT' })).toHaveClass('active');
 
-    // 2) Return to 合约, switch to ETHUSDT, and click 交易数据
+    // 2) Return to 合约, switch to ETHUSDT, and click 查看数据与异动 toolbar button
     await user.click(screen.getByRole('button', { name: '合约' }));
     await user.click(await screen.findByRole('button', { name: /ETHUSDT/ }));
-    await user.click(await screen.findByRole('button', { name: '交易数据' }));
+    const futuresEth = document.querySelector('.futures-workspace') as HTMLElement;
+    await user.click(await within(futuresEth).findByRole('button', { name: '查看数据与异动' }));
 
     expect(await screen.findByText('ETHUSDT 合约持仓量 (OI)')).toBeInTheDocument();
     expect((await screen.findAllByText('$1.85B')).length).toBeGreaterThanOrEqual(1);
@@ -4913,10 +4914,11 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(screen.getByRole('button', { name: '数据与异动' }));
     expect(await screen.findByText('DOGEUSDT 合约持仓量 (OI)')).toBeInTheDocument();
 
-    // 5) Non-quick symbol (XRPUSDT) on 合约 also syncs when clicking 交易数据
+    // 5) Non-quick symbol (XRPUSDT) on 合约 also syncs when clicking 查看数据与异动 toolbar button
     await user.click(screen.getByRole('button', { name: '合约' }));
     await user.click(await screen.findByRole('button', { name: /XRPUSDT/ }));
-    await user.click(await screen.findByRole('button', { name: '交易数据' }));
+    const futuresXrp = document.querySelector('.futures-workspace') as HTMLElement;
+    await user.click(await within(futuresXrp).findByRole('button', { name: '查看数据与异动' }));
     expect(await screen.findByText('XRPUSDT 合约持仓量 (OI)')).toBeInTheDocument();
     expect((await screen.findAllByText('$410.00M')).length).toBeGreaterThanOrEqual(1);
     const radarAfterXrp = document.querySelector('.ar-container') as HTMLElement;

@@ -840,6 +840,9 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
   useEffect(() => {
     void fetchOverview(symbol, period);
+    return () => {
+      reqSeqRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [symbol, period]);
 
@@ -1099,7 +1102,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             <svg width="18" height="18" viewBox="0 0 24 24" fill="var(--color-PrimaryYellow)" aria-hidden="true">
               <path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z" />
             </svg>
-            <span style={{ fontSize: 16, fontWeight: 700 }}>衍生品筹码与短线精灵</span>
+            <span style={{ fontSize: 16, fontWeight: 700 }}>数据与异动 · 衍生品筹码与短线精灵</span>
           </div>
 
           {QUICK_SYMBOLS.map((sym) => (

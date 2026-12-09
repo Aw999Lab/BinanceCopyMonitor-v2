@@ -681,17 +681,41 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const marketReqSeq = useRef(0);
   const derivReqSeq = useRef(0);
   const compareReqSeq = useRef(0);
+  const compareDebounceTimerRef = useRef<number | null>(null);
   const lastTradeFlushAtRef = useRef(0);
   const pendingTradesRef = useRef<PublicTradeTick[]>([]);
   const tradeFlushTimerRef = useRef<number | null>(null);
-  const latestMarketRef = useRef<{
+  type MarketCacheEntryState = {
     snap: FuturesMarketSnapshot | null;
     klines: KlineBar[];
     depth: OrderBookSnapshot | null;
     recentTrades: PublicTradeTick[];
     spec: SymbolTradeSpec;
     fetchedAtMs: number;
-  }>({
+  };
+  const fetchedAtMsByKeyRef = useRef<Map<string, number>>(
+    initialMarket
+      ? new Map([[`${initialMarket.snap.symbol}:${initialMarket.snap.interval}`, initialMarket.updatedAtMs]])
+      : new Map(),
+  );
+  const marketByKeyRef = useRef<Map<string, MarketCacheEntryState>>(
+    initialMarket
+      ? new Map([
+          [
+            `${initialMarket.snap.symbol}:${initialMarket.snap.interval}`,
+            {
+              snap: initialMarket.snap,
+              klines: initialMarket.snap.klines,
+              depth: initialMarket.snap.depth,
+              recentTrades: initialMarket.snap.recent_trades,
+              spec: initialMarket.snap.spec,
+              fetchedAtMs: initialMarket.updatedAtMs,
+            },
+          ],
+        ])
+      : new Map(),
+  );
+  const latestMarketRef = useRef<MarketCacheEntryState>({
     snap: initialMarket?.snap ?? null,
     klines: initialMarket?.snap.klines ?? [],
     depth: initialMarket?.snap.depth ?? null,
@@ -713,14 +737,33 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     stopLossPctInput,
   });
 
+  const currentMarketKey = `${activeSymbolNorm}:${interval}`;
+  const currentFetchedAtMs =
+    fetchedAtMsByKeyRef.current.get(currentMarketKey) ?? latestMarketRef.current.fetchedAtMs;
+
   latestMarketRef.current = {
     snap: marketSnap,
     klines,
     depth,
     recentTrades,
     spec: symbolSpec,
-    fetchedAtMs: latestMarketRef.current.fetchedAtMs,
+    fetchedAtMs: currentFetchedAtMs,
   };
+  if (
+    marketSnap &&
+    klines.length > 0 &&
+    marketSnap.symbol === symbolSpec.symbol &&
+    marketSnap.interval === interval
+  ) {
+    marketByKeyRef.current.set(`${marketSnap.symbol}:${marketSnap.interval}`, {
+      snap: marketSnap,
+      klines,
+      depth,
+      recentTrades,
+      spec: symbolSpec,
+      fetchedAtMs: currentFetchedAtMs,
+    });
+  }
   viewPrefsRef.current = {
     visibleCount,
     showTraderOverlay,
@@ -736,8 +779,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   };
 
   const persistLiveMarketToCache = (expectedSym?: string, expectedTf?: FuturesInterval) => {
-    const cur = latestMarketRef.current;
-    if (!onCacheMarket || !cur.snap || cur.klines.length === 0) return;
+    const cur =
+      expectedSym && expectedTf
+        ? marketByKeyRef.current.get(`${expectedSym}:${expectedTf}`)
+        : latestMarketRef.current;
+    if (!onCacheMarket || !cur?.snap || cur.klines.length === 0) return;
     if (cur.snap.symbol !== cur.spec.symbol) return;
     if (expectedSym && cur.snap.symbol !== expectedSym) return;
     if (expectedTf && cur.snap.interval !== expectedTf) return;
@@ -767,6 +813,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       setDepthState({ symbol: symNorm, depth: cached.snap.depth });
       setTradesState({ symbol: symNorm, trades: cached.snap.recent_trades });
       setSpecState({ symbol: symNorm, spec: cached.snap.spec });
+      fetchedAtMsByKeyRef.current.set(cacheKey, cached.updatedAtMs);
       latestMarketRef.current.fetchedAtMs = cached.updatedAtMs;
       setLoadingChart(false);
       setChartErrorState(null);
@@ -782,6 +829,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const snap = await bridge.getFuturesMarketSnapshot(symNorm, tf);
       if (seq !== marketReqSeq.current) return;
       const now = Date.now();
+      fetchedAtMsByKeyRef.current.set(cacheKey, now);
       latestMarketRef.current.fetchedAtMs = now;
       setMarketSnapState({ symbol: symNorm, interval: tf, snap });
       setKlineState({ symbol: symNorm, interval: tf, bars: sanitizeKlineBars(snap.klines) });
@@ -955,6 +1003,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     return () => {
       marketReqSeq.current += 1;
       derivReqSeq.current += 1;
+      compareReqSeq.current += 1;
+      if (compareDebounceTimerRef.current !== null) {
+        window.clearTimeout(compareDebounceTimerRef.current);
+        compareDebounceTimerRef.current = null;
+      }
       onChangeViewPrefs?.(viewPrefsRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2225,6 +2278,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       : null;
 
   const runPersonalComparison = async () => {
+    if (compareDebounceTimerRef.current !== null) {
+      window.clearTimeout(compareDebounceTimerRef.current);
+      compareDebounceTimerRef.current = null;
+    }
     if (!settings.personal_readonly_api_enabled) {
       setCompareError('个人只读 API 仓位对照默认关闭，请先在抽屉中开启。');
       return;
@@ -2265,7 +2322,19 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       settings.personal_readonly_api_enabled &&
       targetComparePid
     ) {
-      void runPersonalComparison();
+      if (compareDebounceTimerRef.current !== null) {
+        window.clearTimeout(compareDebounceTimerRef.current);
+      }
+      compareDebounceTimerRef.current = window.setTimeout(() => {
+        compareDebounceTimerRef.current = null;
+        void runPersonalComparison();
+      }, 150);
+      return () => {
+        if (compareDebounceTimerRef.current !== null) {
+          window.clearTimeout(compareDebounceTimerRef.current);
+          compareDebounceTimerRef.current = null;
+        }
+      };
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bottomTab, settings.personal_readonly_api_enabled, targetComparePid, copyRatio]);
@@ -2418,8 +2487,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               </div>
 
               <div className="sym-stat">
-                <span className="sym-stat-k dashed-lbl">
-                  资金费率{derivatives ? `(${sanitizeFundingIntervalHours(derivatives.funding_interval_hours)}h)` : ''}
+                <span className="sym-stat-k" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <span className="dashed-lbl">
+                    资金费率{derivatives ? `(${sanitizeFundingIntervalHours(derivatives.funding_interval_hours)}h)` : ''}
+                  </span>
+                  <HelpTip
+                    label="资金费率"
+                    text="永续合约多空双方定期互付的费用：正费率代表多头付给空头（市场偏多拥挤），负费率代表空头付给多头。"
+                  />
                 </span>
                 <span
                   className="sym-stat-v"
@@ -2453,7 +2528,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               </div>
 
               <div className="sym-stat">
-                <span className="sym-stat-k dashed-lbl">持仓量(USDT)</span>
+                <span className="sym-stat-k" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <span className="dashed-lbl">持仓量(USDT)</span>
+                  <HelpTip
+                    label="持仓量 (OI)"
+                    text="全市场当前尚未平仓的永续合约总价值（USDT）；持仓量急升通常意味着大资金正在集中建仓或加杠杆博弈。"
+                  />
+                </span>
                 <span className="sym-stat-v">
                   {derivatives ? `$${formatCompactUsd(derivatives.current_oi_usdt)}` : '--'}
                 </span>
@@ -2492,7 +2573,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 图表
               </button>
               <button type="button" className="bn-pill-tab" onClick={() => onNavigateData(activeSymbolNorm)}>
-                交易数据
+                查看数据与异动
               </button>
             </div>
             <div style={{ display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -3086,11 +3167,27 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     <tr>
                       <th>带单员</th>
                       <th>合约</th>
-                      <th>方向 · 面板杠杆</th>
+                      <th>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <span>方向 · 面板杠杆</span>
+                          <HelpTip
+                            label="方向 · 面板杠杆"
+                            text="面板杠杆仅决定初始保证金占用，不等于账户真实风控杠杆；数字前带 ~ 波浪号表示带单员隐藏了配置，该倍数为反推估算。"
+                          />
+                        </span>
+                      </th>
                       <th>持仓数量</th>
                       <th>开仓均价</th>
                       <th>标记价格</th>
-                      <th>未实现盈亏 (ROE)</th>
+                      <th>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <span>未实现盈亏 (保证金回报率)</span>
+                          <HelpTip
+                            label="未实现盈亏 (保证金回报率)"
+                            text="按当前标记价格估算的浮动盈亏金额；括号内百分比按面板杠杆占用保证金计算，面板杠杆越高百分比越放大，不代表真实账户总收益率。"
+                          />
+                        </span>
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -3109,7 +3206,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                         <td>
                           <b>{row.pos.symbol}</b>{' '}
                           {row.pos.is_hidden_penetrated && (
-                            <span className="bn-badge-tag">隐藏已穿透</span>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <span className="bn-badge-tag">隐藏已穿透</span>
+                              <HelpTip
+                                label="隐藏已穿透"
+                                text="带单员关闭了公开持仓展示；本终端通过回放近 60 天历史成交与平仓流水反推还原其当前疑似在途持仓。"
+                              />
+                            </span>
                           )}
                         </td>
                         <td
@@ -3279,10 +3382,26 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                         <tr>
                           <th>合约</th>
                           <th>方向</th>
-                          <th>状态</th>
+                          <th>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <span>状态</span>
+                              <HelpTip
+                                label="持仓偏差状态"
+                                text="已对齐：仓位比例一致；漏跟缺口：带单已开而您未跟；防漏平：带单员已平仓但您仍持有，需防忘记平仓；超配重仓/欠配少跟：实际仓位高于或低于目标比例。"
+                              />
+                            </span>
+                          </th>
                           <th>带单仓位 (占比)</th>
                           <th>个人仓位 (占比)</th>
-                          <th>占比偏差</th>
+                          <th>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                              <span>占比偏差</span>
+                              <HelpTip
+                                label="占比偏差"
+                                text="对比您的个人持仓占比与带单员目标跟单比例之间的差异：超出为超配重仓，不足为欠配少跟。"
+                              />
+                            </span>
+                          </th>
                           <th>均价滑点</th>
                           <th>诊断建议</th>
                         </tr>

@@ -77,6 +77,7 @@ interface DrawerProps {
   initialTab?: DrawerTabKind;
   onClose: () => void;
   settings: AppSettings;
+  settingsReady?: boolean;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   bridge: BcmBridge;
   initialEndpoints?: EndpointHealth[];
@@ -103,6 +104,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   initialTab = 'notify',
   onClose,
   settings,
+  settingsReady = true,
   onSaveSettings,
   bridge,
   initialEndpoints,
@@ -144,6 +146,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const [savingProxy, setSavingProxy] = useState(false);
   const [proxySwitchPending, setProxySwitchPending] = useState(false);
   const latestSettingsRef = useRef(settings);
+  const confirmedSettingsRef = useRef(settings);
+  const confirmedSeqRef = useRef(0);
+  const settingsSaveInFlightRef = useRef(0);
   const probingRef = useRef(false);
   const savingProxyRef = useRef(false);
   const proxySwitchPendingRef = useRef(false);
@@ -162,7 +167,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
   useEffect(() => {
     latestSettingsRef.current = settings;
-  }, [settings]);
+    if (settingsReady && settingsSaveInFlightRef.current === 0) {
+      confirmedSettingsRef.current = settings;
+    }
+  }, [settings, settingsReady]);
 
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -200,6 +208,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
   useEffect(() => {
     if (open) return;
+    setFeedbackMsg(null);
     setCustomProxyDraftSelected(false);
     if (latestSettingsRef.current.proxy_mode.kind === 'custom_proxy') {
       setCustomProxyUrl(latestSettingsRef.current.proxy_mode.url);
@@ -209,9 +218,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    void bridge.getSecretStatus().then((st) => {
-      if (!cancelled) setSecretStatus(st);
-    });
+    void bridge
+      .getSecretStatus()
+      .then((st) => {
+        if (!cancelled) setSecretStatus(st);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -395,6 +407,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   };
 
   const handleClearPersonalReadOnlyApi = async () => {
+    if (!settingsReady) {
+      setFeedbackMsg('本地配置尚在加载中，请稍候再试');
+      return;
+    }
     try {
       await bridge.saveSecret('binance_readonly_api_key', '');
       await bridge.saveSecret('binance_readonly_api_secret', '');
@@ -503,22 +519,36 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     patch: Partial<AppSettings>,
     successFeedback: string | null = null,
   ): Promise<boolean> => {
+    if (!settingsReady) {
+      setFeedbackMsg('本地配置尚在加载中，请稍候再试');
+      return false;
+    }
     const seq = ++settingsSaveSeqRef.current;
-    const prev = latestSettingsRef.current;
-    const next: AppSettings = { ...prev, ...patch };
+    const base = latestSettingsRef.current;
+    const next: AppSettings = { ...base, ...patch };
     latestSettingsRef.current = next;
+    settingsSaveInFlightRef.current += 1;
     try {
       await onSaveSettings(next);
+      if (seq > confirmedSeqRef.current) {
+        confirmedSeqRef.current = seq;
+        confirmedSettingsRef.current = next;
+      }
       if (seq === settingsSaveSeqRef.current) {
         setFeedbackMsg(successFeedback);
       }
       return true;
     } catch (err) {
       if (seq === settingsSaveSeqRef.current) {
-        latestSettingsRef.current = prev;
+        latestSettingsRef.current = confirmedSettingsRef.current;
         setFeedbackMsg(`保存配置失败：${formatUserErrorZh(err)}`);
       }
       return false;
+    } finally {
+      settingsSaveInFlightRef.current = Math.max(0, settingsSaveInFlightRef.current - 1);
+      if (settingsSaveInFlightRef.current === 0) {
+        latestSettingsRef.current = confirmedSettingsRef.current;
+      }
     }
   };
 
@@ -526,6 +556,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     nextProxy: ProxyMode,
     options?: { successFeedback?: string | null; autoProbe?: boolean },
   ) => {
+    if (!settingsReady) {
+      setFeedbackMsg('本地配置尚在加载中，请稍候再试');
+      return;
+    }
     // Invalidate any in-flight probe started under the previous proxy mode so stale
     // responses never overwrite newer results or keep the re-probe button locked.
     probeSeqRef.current += 1;
@@ -731,6 +765,22 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         </div>
 
         <div className="bn-drawer-body">
+        {!settingsReady && (
+          <div
+            role="status"
+            style={{
+              margin: '12px 18px 0',
+              padding: '8px 12px',
+              borderRadius: 6,
+              background: 'var(--color-CardBg)',
+              border: '1px solid var(--color-Line)',
+              color: 'var(--color-SecondaryText)',
+              fontSize: 12,
+            }}
+          >
+            正在读取本地已保存配置，就绪后即可修改...
+          </div>
+        )}
         {feedbackMsg && (
           <div
             style={{
@@ -764,6 +814,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <span>启用紧急语音电话呼叫</span>
                 <input
                   type="checkbox"
+                  disabled={!settingsReady}
                   checked={settings.voice_phone_enabled}
                   onChange={(e) =>
                     void applySettingsSafely({ voice_phone_enabled: e.target.checked })
@@ -774,6 +825,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span style={{ color: 'var(--color-SecondaryText)' }}>运营商通道</span>
                 <select
+                  disabled={!settingsReady}
                   value={settings.voice_phone_provider}
                   onChange={(e) =>
                     void applySettingsSafely({
@@ -800,6 +852,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   inputMode="numeric"
                   maxLength={6}
                   aria-label="同标的防轰炸冷却秒数"
+                  disabled={!settingsReady}
                   value={cooldownText}
                   onChange={(e) => setCooldownText(e.target.value)}
                   onBlur={() => {
@@ -953,6 +1006,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <span>开启桌面信号弹窗（默认关闭，仅右下角单处弹出）</span>
                 <input
                   type="checkbox"
+                  disabled={!settingsReady}
                   checked={settings.popup_enabled}
                   onChange={(e) =>
                     void applySettingsSafely({ popup_enabled: e.target.checked })
@@ -964,6 +1018,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <span>自然语音 TTS 实时念单</span>
                 <input
                   type="checkbox"
+                  disabled={!settingsReady}
                   checked={settings.tts_enabled}
                   onChange={(e) =>
                     void applySettingsSafely({ tts_enabled: e.target.checked })
@@ -975,6 +1030,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <span>个人微信推送 (PushPlus)</span>
                 <input
                   type="checkbox"
+                  disabled={!settingsReady}
                   checked={settings.wechat_pushplus_enabled}
                   onChange={(e) =>
                     void applySettingsSafely({ wechat_pushplus_enabled: e.target.checked })
@@ -986,6 +1042,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <span>飞书机器人富文本卡片（当前：{formatSecretStatusLabel(secretStatus?.feishu_webhook_masked)}）</span>
                 <input
                   type="checkbox"
+                  disabled={!settingsReady}
                   checked={settings.feishu_enabled}
                   onChange={(e) =>
                     void applySettingsSafely({ feishu_enabled: e.target.checked })
@@ -1040,6 +1097,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 </span>
                 <input
                   type="checkbox"
+                  disabled={!settingsReady}
                   checked={settings.wxpusher_enabled}
                   onChange={(e) =>
                     void applySettingsSafely({ wxpusher_enabled: e.target.checked })
@@ -1151,6 +1209,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <input
                   type="radio"
                   name="proxy_mode"
+                  disabled={!settingsReady}
                   checked={!customProxyDraftSelected && settings.proxy_mode.kind === 'direct_first_auto'}
                   onChange={() => void selectNonCustomProxyMode('direct_first_auto')}
                   style={{ accentColor: '#FCD535' }}
@@ -1161,6 +1220,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <input
                   type="radio"
                   name="proxy_mode"
+                  disabled={!settingsReady}
                   checked={!customProxyDraftSelected && settings.proxy_mode.kind === 'system_proxy'}
                   onChange={() => void selectNonCustomProxyMode('system_proxy')}
                   style={{ accentColor: '#FCD535' }}
@@ -1171,6 +1231,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <input
                   type="radio"
                   name="proxy_mode"
+                  disabled={!settingsReady}
                   checked={showingCustomProxy}
                   onChange={() => setCustomProxyDraftSelected(true)}
                   style={{ accentColor: '#FCD535' }}
@@ -1184,6 +1245,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       <input
                         ref={customProxyInputRef}
                         aria-label="自定义代理地址"
+                        disabled={!settingsReady}
                         value={customProxyUrl}
                         onChange={(e) => setCustomProxyUrl(e.target.value)}
                         onKeyDown={(e) => {
@@ -1197,6 +1259,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     </div>
                     <button
                       type="button"
+                      disabled={!settingsReady}
                       className={hasUnappliedCustomProxy ? 'bn-btn-yellow' : 'bn-btn-gray'}
                       onClick={() => void handleApplyCustomProxy()}
                     >
@@ -1267,6 +1330,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                         <button
                           key={act.kind}
                           type="button"
+                          disabled={!settingsReady}
                           className="bn-tiny-btn"
                           onClick={() => handleQuickNetworkAction(act.kind)}
                         >
@@ -1395,6 +1459,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <input
                   type="checkbox"
                   aria-label="启用个人只读 API 仓位对照"
+                  disabled={!settingsReady}
                   checked={settings.personal_readonly_api_enabled}
                   onChange={(e) =>
                     void applySettingsSafely({
@@ -1463,6 +1528,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 </button>
                 <button
                   type="button"
+                  disabled={!settingsReady}
                   className="bn-btn-gray"
                   onClick={() => void handleClearPersonalReadOnlyApi()}
                 >
