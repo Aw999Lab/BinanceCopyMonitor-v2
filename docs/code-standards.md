@@ -14,6 +14,7 @@ Every change, PR review, and release in `BinanceCopyMonitor-v2` is checked again
 | **Failed read means "unknown", never "empty"** | A network timeout, HTTP `451`/`429`, or JSON parse error must return `Err`, never `Ok(vec![])` or default state that could trigger false close/reopen phone calls or wipe cached SQLite state. |
 | **Never block under a lock or hot WS select loop** | Never `.await` HTTP/disk I/O while holding a mutex/write lock or inside a real-time WebSocket frame `select!` loop. |
 | **Never override user-saved settings** | Schema additions use `#[serde(default = "...")]` and preserve all existing user configuration and DPAPI-encrypted secrets. |
+| **Unified rate-limit & IP-ban backoff** | Centralize `429`/`90801003`/`11012005` and `418` detection in `BinanceNetError`, abort sibling-mirror switching on same-egress IP bans/throttles, share cooldowns per egress channel across FAPI/BAPI pools, and align backoff across `EndpointPool`, `copy_poller`, `square_poller`, `anomaly_worker`, and prefetch paths. |
 
 ---
 
