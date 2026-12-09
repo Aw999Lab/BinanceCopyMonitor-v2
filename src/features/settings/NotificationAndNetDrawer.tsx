@@ -75,6 +75,7 @@ interface DrawerProps {
   bridge: BcmBridge;
   initialEndpoints?: EndpointHealth[];
   onEndpointsUpdated?: (next: EndpointHealth[]) => void;
+  onProxySwitchingChange?: (switching: boolean) => void;
   updateInfo?: AppUpdateInfo | null;
   appVersion?: string | null;
   checkingUpdate?: boolean;
@@ -98,6 +99,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   bridge,
   initialEndpoints,
   onEndpointsUpdated,
+  onProxySwitchingChange,
   updateInfo = null,
   appVersion = null,
   checkingUpdate = false,
@@ -131,8 +133,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   );
   const [probing, setProbing] = useState(false);
   const [savingProxy, setSavingProxy] = useState(false);
+  const [proxySwitchPending, setProxySwitchPending] = useState(false);
   const latestSettingsRef = useRef(settings);
   const probingRef = useRef(false);
+  const savingProxyRef = useRef(false);
+  const proxySwitchPendingRef = useRef(false);
   const probeSeqRef = useRef(0);
   const settingsSaveSeqRef = useRef(0);
   const proxySaveSeqRef = useRef(0);
@@ -156,7 +161,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   }, [settings.proxy_mode]);
 
   useEffect(() => {
-    if (!hasLocalProbeRef.current && initialEndpoints && initialEndpoints.length > 0) {
+    if (
+      !hasLocalProbeRef.current &&
+      !proxySwitchPendingRef.current &&
+      initialEndpoints &&
+      initialEndpoints.length > 0
+    ) {
       setEndpoints(sortEndpointsStable(initialEndpoints));
     }
   }, [initialEndpoints]);
@@ -396,6 +406,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         ? '跟随本机系统代理'
         : `自定义代理 (${settings.proxy_mode.url})`;
 
+  const setProxySwitchState = (switching: boolean) => {
+    proxySwitchPendingRef.current = switching;
+    setProxySwitchPending(switching);
+    onProxySwitchingChange?.(switching);
+  };
+
   const handleProbe = async (options?: { successFeedback?: string | null }) => {
     if (probingRef.current) return;
     const seq = ++probeSeqRef.current;
@@ -408,6 +424,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       hasLocalProbeRef.current = true;
       setEndpoints(sorted);
       onEndpointsUpdated?.(sorted);
+      if (!savingProxyRef.current) {
+        setProxySwitchState(false);
+      }
       if (options && 'successFeedback' in options) {
         setFeedbackMsg(options.successFeedback ?? null);
       } else if (hasUnappliedCustomProxy) {
@@ -419,6 +438,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       }
     } catch (err) {
       if (seq !== probeSeqRef.current) return;
+      if (!savingProxyRef.current) {
+        setProxySwitchState(false);
+      }
       const errPrefix = options?.successFeedback
         ? `${options.successFeedback}，但节点测速失败`
         : '节点测速失败';
@@ -464,13 +486,20 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     probingRef.current = false;
     setProbing(false);
     const saveSeq = ++proxySaveSeqRef.current;
+    savingProxyRef.current = true;
     setSavingProxy(true);
+    setProxySwitchState(true);
     try {
       const ok = await applySettingsSafely(
         { proxy_mode: nextProxy },
         options?.successFeedback ?? null,
       );
-      if (!ok || saveSeq !== proxySaveSeqRef.current) return;
+      if (saveSeq !== proxySaveSeqRef.current) return;
+      if (!ok) {
+        savingProxyRef.current = false;
+        setProxySwitchState(false);
+        return;
+      }
       // Supersede any manual probe started while saveSettings was still in flight.
       probeSeqRef.current += 1;
       probingRef.current = false;
@@ -479,11 +508,17 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         lastSyncedCustomProxyUrlRef.current = nextProxy.url;
         setCustomProxyDraftSelected(false);
       }
+      savingProxyRef.current = false;
+      setSavingProxy(false);
       if (options?.autoProbe) {
+        setProxySwitchState(true);
         void handleProbe({ successFeedback: options.successFeedback ?? null });
+      } else {
+        setProxySwitchState(false);
       }
     } finally {
       if (saveSeq === proxySaveSeqRef.current) {
+        savingProxyRef.current = false;
         setSavingProxy(false);
       }
     }
@@ -495,7 +530,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       setFeedbackMsg(null);
       return;
     }
-    await applyProxyModeNonBlocking({ kind });
+    const modeLabel = kind === 'direct_first_auto' ? '免梯直连优先' : '跟随本机系统代理';
+    await applyProxyModeNonBlocking(
+      { kind },
+      { successFeedback: `已切换至${modeLabel}`, autoProbe: true },
+    );
   };
 
   const handleApplyCustomProxy = async () => {
@@ -1141,15 +1180,23 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                         </td>
                         <td
                           className="bn-net-col-status"
-                          style={{ color: ep.healthy ? 'var(--color-Buy)' : 'var(--color-Sell)' }}
+                          style={{
+                            color: proxySwitchPending
+                              ? 'var(--color-PrimaryYellow)'
+                              : ep.healthy
+                                ? 'var(--color-Buy)'
+                                : 'var(--color-Sell)',
+                          }}
                         >
-                          {ep.healthy
-                            ? ep.via_proxy
-                              ? '代理连通'
-                              : '免梯直连'
-                            : ep.last_error
-                              ? formatUserErrorZh(ep.last_error)
-                              : '不可达'}
+                          {proxySwitchPending
+                            ? '切换重测中...'
+                            : ep.healthy
+                              ? ep.via_proxy
+                                ? '代理连通'
+                                : '免梯直连'
+                              : ep.last_error
+                                ? formatUserErrorZh(ep.last_error)
+                                : '不可达'}
                         </td>
                         <td
                           className="bn-net-col-latency"
@@ -1160,16 +1207,22 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                             fontVariantNumeric: 'tabular-nums',
                           }}
                         >
-                          {ep.latency_ms !== null ? `${ep.latency_ms} ms` : '--'}
+                          {proxySwitchPending
+                            ? '--'
+                            : ep.latency_ms !== null
+                              ? `${ep.latency_ms} ms`
+                              : '--'}
                         </td>
                       </tr>
                     ))}
                     {endpoints.length === 0 && (
                       <tr>
                         <td colSpan={3} style={{ color: 'var(--color-TertiaryText)' }}>
-                          {probing
-                            ? '正在并发检测全部主备节点延迟...'
-                            : '点击上方“立即并发重测”测量全部主备节点延迟'}
+                          {proxySwitchPending
+                            ? '切换重测中，正在并发检测全部主备节点延迟...'
+                            : probing
+                              ? '正在并发检测全部主备节点延迟...'
+                              : '点击上方“立即并发重测”测量全部主备节点延迟'}
                         </td>
                       </tr>
                     )}

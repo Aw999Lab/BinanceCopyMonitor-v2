@@ -333,6 +333,8 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   } | null>(null);
   const [alertHistory, setAlertHistory] = useState<StoredAlertRecord[]>([]);
   const [endpoints, setEndpoints] = useState<EndpointHealth[]>([]);
+  const [proxySwitching, setProxySwitching] = useState(false);
+  const proxySwitchingRef = useRef(false);
   const [watchedTraders, setWatchedTraders] = useState<WatchedTraderRecord[]>([]);
   const [traderSnapshots, setTraderSnapshots] = useState<Record<string, TraderFullSnapshot>>({});
   const [cachedCopyLobby, setCachedCopyLobby] = useState<LobbyPage | null>(null);
@@ -502,7 +504,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         }
         tickerStore.setInitial(initial);
         setAlertHistory(rows);
-        if (!endpointsUpdatedByUserRef.current) {
+        if (!endpointsUpdatedByUserRef.current && !proxySwitchingRef.current) {
           setEndpoints(eps);
         }
         setWatchedTraders(watched);
@@ -921,6 +923,10 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     endpointsUpdatedByUserRef.current = true;
     setEndpoints(next);
   }, []);
+  const handleProxySwitchingChange = useCallback((switching: boolean) => {
+    proxySwitchingRef.current = switching;
+    setProxySwitching(switching);
+  }, []);
 
   const handleDismissToast = useCallback(() => setActiveToast(null), []);
 
@@ -1172,7 +1178,9 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         section === 'futures' && (
           <footer className="bn-footer num">
             <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-              {allEndpointsUnhealthy ? (
+              {proxySwitching ? (
+                <span style={{ color: 'var(--color-PrimaryYellow)' }}>● 网络策略切换重测中...</span>
+              ) : allEndpointsUnhealthy ? (
                 <span style={{ color: 'var(--color-Sell)' }}>● 网络连接异常 (点击右上角诊断节点)</span>
               ) : (
                 <span style={{ color: 'var(--color-Buy)' }}>
@@ -1277,6 +1285,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             bridge={bridge}
             initialEndpoints={endpoints}
             onEndpointsUpdated={handleEndpointsUpdated}
+            onProxySwitchingChange={handleProxySwitchingChange}
             updateInfo={updateInfo}
             appVersion={runtimeProfile.app_version}
             checkingUpdate={checkingUpdate}
