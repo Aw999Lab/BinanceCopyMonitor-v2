@@ -1,7 +1,10 @@
 param(
+    [ValidatePattern('^$|^v\d+\.\d+\.\d+$')]
     [string]$Tag = "",
     [string]$Exe = "",
+    [ValidateRange(1, 65535)]
     [int]$Port = 9333,
+    [ValidateRange(1, 3600)]
     [int]$Seconds = 10,
     [int]$WaitConcurrentSeconds = 90,
     [int]$PollConcurrentSeconds = 5
@@ -39,12 +42,16 @@ if ([string]::IsNullOrWhiteSpace($exePath)) {
     $exePath = [string]$installInfo.exe_path
 }
 
-$smokeScript = Join-Path $PSScriptRoot "launch-smoke.ps1"
+$smokeScript = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "launch-smoke.ps1")).Path
+$resolvedExePath = (Resolve-Path -LiteralPath $exePath).Path
+if ($smokeScript -match '["\r\n]' -or $resolvedExePath -match '["\r\n]') {
+    throw "Unsafe path characters detected in smoke invocation path"
+}
 $smokeArgs = @(
-    "-NoProfile", "-File", "`"$smokeScript`"",
-    "-Exe", "`"$exePath`"",
-    "-Seconds", $Seconds,
-    "-Port", $Port,
+    "-NoProfile", "-File", ('"{0}"' -f $smokeScript),
+    "-Exe", ('"{0}"' -f $resolvedExePath),
+    "-Seconds", "$Seconds",
+    "-Port", "$Port",
     "-Sandbox"
 )
 $waitDeadline = (Get-Date).AddSeconds([Math]::Max(0, $WaitConcurrentSeconds))

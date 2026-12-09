@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { redact } from './lib/redact.mjs';
@@ -62,9 +63,9 @@ export function compareSemverTags(a, b) {
   return 0;
 }
 
-function getLatestReleaseTag() {
+function getLatestReleaseTag(ghRunner = defaultGh) {
   try {
-    const raw = gh(['release', 'list', '--repo', REPO, '--limit', '1', '--json', 'tagName']);
+    const raw = ghRunner(['release', 'list', '--repo', REPO, '--limit', '1', '--json', 'tagName']);
     const list = JSON.parse(raw || '[]');
     return String(list[0]?.tagName || '').trim();
   } catch {
@@ -72,8 +73,21 @@ function getLatestReleaseTag() {
   }
 }
 
-function gh(args) {
+function defaultGh(args) {
   return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function ghWithBodyFile(baseArgs, bodyContent, ghRunner = defaultGh) {
+  const tmpFile = path.join(
+    os.tmpdir(),
+    `bcm-gh-body-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.md`,
+  );
+  fs.writeFileSync(tmpFile, bodyContent, 'utf8');
+  try {
+    return ghRunner([...baseArgs, '--body-file', tmpFile]);
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
 }
 
 function stripAnsi(text) {
@@ -115,9 +129,9 @@ export function computeSignature(scenario, assertion, version) {
     .slice(0, 12);
 }
 
-function findMatchingIssue(sig, scenario, version) {
+function findMatchingIssue(sig, scenario, version, ghRunner = defaultGh) {
   // 1. Check exact signature in open dogfood issues
-  const bySigRaw = gh([
+  const bySigRaw = ghRunner([
     'issue', 'list',
     '--repo', REPO,
     '--state', 'open',
@@ -132,7 +146,7 @@ function findMatchingIssue(sig, scenario, version) {
 
   // 2. For launch-smoke failures, check existing bug (open or closed) matching the exact release version (e.g. #15 for v0.4.0)
   if (scenario === 'launch-smoke' && version && version !== 'unknown') {
-    const bugsRaw = gh([
+    const bugsRaw = ghRunner([
       'issue', 'list',
       '--repo', REPO,
       '--state', 'all',
@@ -154,7 +168,8 @@ function findMatchingIssue(sig, scenario, version) {
   return null;
 }
 
-export function runCli(argv = process.argv.slice(2)) {
+export function runCli(argv = process.argv.slice(2), options = {}) {
+const ghRunner = options.ghRunner || defaultGh;
 const { reportPath, dryRun, latestTagOverride, skipReleaseCheck } = parseArgs(argv);
 const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
 const version = report.version || 'unknown';
@@ -207,7 +222,7 @@ if (realFailures.length === 0) {
 const isSemverVersion = /^v?\d+\.\d+\.\d+/.test(version);
 const latestReleaseTag = !isSemverVersion || skipReleaseCheck
   ? ''
-  : (latestTagOverride || (dryRun ? '' : getLatestReleaseTag()));
+  : (latestTagOverride || (dryRun ? '' : getLatestReleaseTag(ghRunner)));
 if (latestReleaseTag && compareSemverTags(version, latestReleaseTag) < 0) {
   for (const fail of realFailures) {
     actions.push({
@@ -224,7 +239,7 @@ if (latestReleaseTag && compareSemverTags(version, latestReleaseTag) < 0) {
 for (const fail of realFailures) {
   const norm = normalizeError(fail.error);
   const sig = computeSignature(fail.name, norm, version);
-  const existing = findMatchingIssue(sig, fail.name, version);
+  const existing = findMatchingIssue(sig, fail.name, version, ghRunner);
 
   const consoleSnippet = (fail.consoleErrors || [])
     .slice(0, 8)
@@ -266,11 +281,11 @@ for (const fail of realFailures) {
     if (dryRun) {
       actions.push({ action: 'would-comment', issueNumber: existing.number, sig, count });
     } else {
-      const commentUrl = gh([
-        'issue', 'comment', String(existing.number),
-        '--repo', REPO,
-        '--body', commentBody,
-      ]);
+      const commentUrl = ghWithBodyFile(
+        ['issue', 'comment', String(existing.number), '--repo', REPO],
+        commentBody,
+        ghRunner,
+      );
       actions.push({ action: 'commented', issueNumber: existing.number, sig, count, url: commentUrl });
     }
   } else {
@@ -307,13 +322,11 @@ for (const fail of realFailures) {
     if (dryRun) {
       actions.push({ action: 'would-create', title, sig, labels });
     } else {
-      const issueUrl = gh([
-        'issue', 'create',
-        '--repo', REPO,
-        '--title', title,
-        '--label', labels,
-        '--body', body,
-      ]);
+      const issueUrl = ghWithBodyFile(
+        ['issue', 'create', '--repo', REPO, '--title', title, '--label', labels],
+        body,
+        ghRunner,
+      );
       actions.push({ action: 'created', sig, url: issueUrl });
     }
   }
