@@ -17,6 +17,6 @@ pub use risk::{
 };
 pub use strategies::{evaluate_signal_at, MarketRegime, SignalAction, StrategySignal};
 pub use testnet::{
-    TestnetExecutor, TestnetOrderError, TestnetOrderReceipt, TestnetOrderRequest, TestnetPosition,
-    BINANCE_FUTURES_TESTNET_URL,
+    TestnetBalanceInfo, TestnetExecutor, TestnetOrderError, TestnetOrderReceipt,
+    TestnetOrderRequest, TestnetPosition, BINANCE_FUTURES_TESTNET_URL,
 };

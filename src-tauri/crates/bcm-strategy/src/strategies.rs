@@ -147,7 +147,9 @@ pub fn evaluate_signal_at(
 
             if ema20 > ema50 && bar.close > prev_high && rsi < 82.0 {
                 let stop = bar.close - 2.0 * atr;
-                let tp = bar.close + 4.0 * atr;
+                // Keep fixed take-profit (~3R) strictly beyond 2R partial-breakeven (even after 0.03% entry slippage in ultra-low ATR)
+                let tp_dist = (6.0 * atr).max(4.0 * atr + bar.close * 0.0015);
+                let tp = bar.close + tp_dist;
                 return StrategySignal {
                     action: SignalAction::OpenLong,
                     stop_price: Some(stop),
@@ -158,7 +160,8 @@ pub fn evaluate_signal_at(
             }
             if ema20 < ema50 && bar.close < prev_low && rsi > 18.0 {
                 let stop = bar.close + 2.0 * atr;
-                let tp = bar.close - 4.0 * atr;
+                let tp_dist = (6.0 * atr).max(4.0 * atr + bar.close * 0.0015);
+                let tp = (bar.close - tp_dist).max(1e-8);
                 return StrategySignal {
                     action: SignalAction::OpenShort,
                     stop_price: Some(stop),
@@ -197,7 +200,9 @@ pub fn evaluate_signal_at(
 
             if touched_lower && rsi <= 34.0 && bar.close > bar.open && bar.close < bb_mid {
                 let stop = (bar.low.min(prev_bar.low)) - 0.8 * atr;
-                let tp = bb_mid.max(bar.close + 2.2 * (bar.close - stop));
+                let risk_dist = (bar.close - stop).max(1e-8);
+                let min_tp_dist = (2.2 * risk_dist).max(2.0 * risk_dist + bar.close * 0.0015);
+                let tp = bb_mid.max(bar.close + min_tp_dist);
                 return StrategySignal {
                     action: SignalAction::OpenLong,
                     stop_price: Some(stop),
@@ -208,7 +213,9 @@ pub fn evaluate_signal_at(
             }
             if touched_upper && rsi >= 66.0 && bar.close < bar.open && bar.close > bb_mid {
                 let stop = (bar.high.max(prev_bar.high)) + 0.8 * atr;
-                let tp = bb_mid.min(bar.close - 2.2 * (stop - bar.close));
+                let risk_dist = (stop - bar.close).max(1e-8);
+                let min_tp_dist = (2.2 * risk_dist).max(2.0 * risk_dist + bar.close * 0.0015);
+                let tp = bb_mid.min(bar.close - min_tp_dist).max(1e-8);
                 return StrategySignal {
                     action: SignalAction::OpenShort,
                     stop_price: Some(stop),
@@ -270,5 +277,68 @@ mod tests {
         );
         assert_eq!(sig.action, SignalAction::AddPyramid);
         assert!(sig.stop_price.is_some());
+        assert!(sig.take_profit_price.is_none());
+    }
+
+    #[test]
+    fn test_trend_breakout_take_profit_stays_beyond_2r_after_slippage() {
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let trend = (i as f64) * 0.25;
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + trend + wave;
+            bars.push(make_bar(i * 60_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        let last_close = 121.0;
+        bars.push(make_bar(55 * 60_000, 114.5, 121.5, 114.2, last_close));
+
+        let sig = evaluate_signal_at(
+            StrategyPreset::TrendBreakout,
+            &bars,
+            bars.len() - 1,
+            None,
+            0.0,
+            0,
+        );
+        assert_eq!(sig.action, SignalAction::OpenLong);
+        let stop = sig.stop_price.unwrap();
+        let tp = sig.take_profit_price.unwrap();
+        let entry_with_slip = last_close * 1.0003;
+        let target_2r = entry_with_slip + 2.0 * (entry_with_slip - stop);
+        assert!(
+            tp > target_2r,
+            "TrendBreakout take_profit ({tp}) must sit strictly beyond 2R target ({target_2r})"
+        );
+    }
+
+    #[test]
+    fn test_mean_reversion_take_profit_stays_beyond_2r_in_low_atr() {
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let p = 100.0 + (i % 4) as f64 * 0.01;
+            bars.push(make_bar(i * 60_000, p, p + 0.015, p - 0.015, p));
+        }
+        // Oversold sharp dip in ultra-low ATR regime
+        bars.push(make_bar(55 * 60_000, 100.0, 100.0, 99.88, 99.89));
+        bars.push(make_bar(56 * 60_000, 99.88, 99.90, 99.875, 99.895));
+
+        let sig = evaluate_signal_at(
+            StrategyPreset::MeanReversion,
+            &bars,
+            bars.len() - 1,
+            None,
+            0.0,
+            0,
+        );
+        assert_eq!(sig.action, SignalAction::OpenLong);
+        let stop = sig.stop_price.unwrap();
+        let tp = sig.take_profit_price.unwrap();
+        let last_close = bars.last().unwrap().close;
+        let entry_with_slip = last_close * 1.0003;
+        let target_2r = entry_with_slip + 2.0 * (entry_with_slip - stop);
+        assert!(
+            tp > target_2r,
+            "MeanReversion take_profit ({tp}) must sit strictly beyond 2R target ({target_2r})"
+        );
     }
 }

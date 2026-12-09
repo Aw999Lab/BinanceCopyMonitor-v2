@@ -513,6 +513,8 @@ pub fn run_backtest_with_spec(
                                         PositionSideLabel::Long => pos.stop_price.max(new_stop),
                                         PositionSideLabel::Short => pos.stop_price.min(new_stop),
                                     };
+                                    // Clear/update fixed take-profit cap on pyramid add-on so compounded trend runs via trailing stop / MA exit
+                                    pos.take_profit = sig.take_profit_price;
                                     pos.liq_price = RiskGuard::estimate_liq_price(
                                         &sym,
                                         pos.side,
@@ -1039,5 +1041,118 @@ mod tests {
         };
         let (half2, rem2) = compute_partial_2r_split(327.71, &spec_centi).expect("split");
         assert!(((half2 + rem2) - 327.71).abs() < 1e-9, "half2={half2}, rem2={rem2}");
+    }
+
+    #[test]
+    fn test_trend_breakout_2r_partial_breakeven_triggers_without_same_bar_tp_override() {
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        // Bar 55: breakout opens Long near 121.04 (2R ~ 129.08, 3R TP ~ 132.98)
+        bars.push(make_bar(55 * 900_000, 114.5, 121.5, 114.2, 121.0));
+        // Bar 56: reaches 2R (high 129.5 >= 129.08, < 3R TP ~ 132.98)
+        bars.push(make_bar(56 * 900_000, 121.0, 129.5, 120.8, 128.5));
+        // Bar 57: pulls back cleanly to entry (121.04) -> triggers breakeven stop on remaining 50% on a DIFFERENT bar
+        bars.push(make_bar(57 * 900_000, 128.5, 128.6, 120.5, 122.0));
+
+        let report = run_backtest(
+            "SOLUSDT",
+            "15m",
+            StrategyPreset::TrendBreakout,
+            &bars,
+            &StrategyRiskConfig::default(),
+        );
+        let partial = report
+            .trades
+            .iter()
+            .find(|t| t.close_reason == "2R 减半保本")
+            .expect("TrendBreakout must actually execute 2R 减半保本");
+        let remainder = report
+            .trades
+            .iter()
+            .find(|t| t.closed_at_ms > partial.closed_at_ms)
+            .expect("remaining 50% must survive past the 2R bar to close on a later bar");
+        assert!(
+            remainder.close_reason == "止损离场" || remainder.close_reason == "回测期末结算",
+            "expected breakeven stop or end settlement on remainder, got {:?}",
+            remainder
+        );
+    }
+
+    #[test]
+    fn test_compound_rolling_pyramid_clears_stale_take_profit_cap_and_preserves_stop() {
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        // Bar 55: opens Long near 121.04
+        bars.push(make_bar(55 * 900_000, 114.5, 121.5, 114.2, 121.0));
+        // Bar 56: reaches +1.6R (close 127.6 >= +1.5R, high 127.8 < 2R ~ 129.08) -> triggers AddPyramid & raises stop
+        bars.push(make_bar(56 * 900_000, 121.0, 127.8, 120.8, 127.6));
+        // Bar 57: rallies past original 6*ATR (~133) to 136.0; also triggers 2R partial breakeven (~131.5)
+        bars.push(make_bar(57 * 900_000, 127.6, 136.2, 127.0, 136.0));
+
+        let report = run_backtest(
+            "SOLUSDT",
+            "15m",
+            StrategyPreset::CompoundRollingExp,
+            &bars,
+            &StrategyRiskConfig::default(),
+        );
+        assert!(
+            !report.trades.iter().any(|t| t.close_reason == "止盈目标"),
+            "pyramided position must clear old fixed take_profit cap instead of exiting at 止盈目标: {:?}",
+            report.trades
+        );
+        let final_trade = report.trades.last().expect("final settled trade");
+        assert!(
+            final_trade.exit_price > 134.0,
+            "pyramided position should ride trend to 136.0 settlement instead of capping near 131, got {}",
+            final_trade.exit_price
+        );
+
+        // Bar 57 also triggers 2nd AddPyramid (moving weighted entry ~128, 2R ~150).
+        // Bar 58 spikes past 150 to 155.0 -> triggers 2R partial breakeven; Bar 59 pulls back to 121.0 -> must exit at tighter AddPyramid stop (> entry + 1.0), NOT loosened to entry_price
+        let mut bars2 = bars.clone();
+        bars2.push(make_bar(58 * 900_000, 136.0, 155.0, 135.5, 153.0));
+        bars2.push(make_bar(59 * 900_000, 153.0, 153.2, 121.0, 121.5));
+        let report2 = run_backtest(
+            "SOLUSDT",
+            "15m",
+            StrategyPreset::CompoundRollingExp,
+            &bars2,
+            &StrategyRiskConfig {
+                daily_max_drawdown_pct: 25.0,
+                ..Default::default()
+            },
+        );
+        let partial2 = report2
+            .trades
+            .iter()
+            .find(|t| t.close_reason == "2R 减半保本")
+            .unwrap_or_else(|| {
+                panic!(
+                    "should execute 2R partial breakeven on bar 58, trades={:?}",
+                    report2.trades
+                )
+            });
+        let sl_after_2r = report2
+            .trades
+            .iter()
+            .find(|t| t.closed_at_ms > partial2.closed_at_ms && t.close_reason == "止损离场")
+            .expect("should exit at trailing stop on bar 59");
+        assert!(
+            sl_after_2r.exit_price > partial2.entry_price + 1.0,
+            "2R partial breakeven must not loosen AddPyramid trailing stop ({}) back down to entry ({})",
+            sl_after_2r.exit_price,
+            partial2.entry_price
+        );
+        assert!((ratchet_breakeven_stop(PositionSideLabel::Long, 126.0, 123.0) - 126.0).abs() < 1e-9);
+        assert!((ratchet_breakeven_stop(PositionSideLabel::Short, 120.0, 123.0) - 120.0).abs() < 1e-9);
     }
 }

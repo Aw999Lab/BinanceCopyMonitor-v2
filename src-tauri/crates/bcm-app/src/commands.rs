@@ -24,8 +24,8 @@ use bcm_storage::{
     StoredAlertRecord, WatchedSquareCreatorRecord, WatchedTraderRecord,
 };
 use bcm_strategy::{
-    run_backtest_with_spec, BacktestReport, ExecutionMode, PaperPortfolio, RiskGuard, StrategyConfig,
-    StrategyPreset, TestnetExecutor,
+    run_backtest_with_spec, BacktestReport, ExecutionMode, PaperPortfolio, RiskGuard,
+    StrategyConfig, StrategyPreset, StrategyRiskConfig, TestnetExecutor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -381,6 +381,8 @@ pub struct AppCoreState {
     pub paper_portfolio: RwLock<PaperPortfolio>,
     pub strategy_logs: RwLock<VecDeque<StrategyLogEntry>>,
     pub testnet_failed_bar_guard: RwLock<HashMap<String, i64>>,
+    pub strategy_epoch: AtomicU64,
+    pub strategy_cycle_lock: tokio::sync::Mutex<()>,
     pub save_settings_lock: tokio::sync::Mutex<()>,
     pub settings_cache: StdRwLock<AppSettings>,
     pub anomaly_config_cache: StdRwLock<AnomalyRuleConfig>,
@@ -508,6 +510,8 @@ impl AppCoreState {
             paper_portfolio: RwLock::new(hydrated_portfolio),
             strategy_logs: RwLock::new(VecDeque::new()),
             testnet_failed_bar_guard: RwLock::new(HashMap::new()),
+            strategy_epoch: AtomicU64::new(0),
+            strategy_cycle_lock: tokio::sync::Mutex::new(()),
             save_settings_lock: tokio::sync::Mutex::new(()),
             settings_cache: StdRwLock::new(settings),
             anomaly_config_cache: StdRwLock::new(initial_anomaly_cfg),
@@ -3150,21 +3154,56 @@ impl AppCoreState {
             bcm_strategy::validate_ai_endpoint_url(&config.ai_filter.endpoint_url)?;
         }
         let clean = RiskGuard::sanitize_config(config);
-        if clean.auto_enabled && self.paper_portfolio.read().await.kill_switch_triggered {
-            return Err("Kill Switch 已激活，请先点击「重置模拟盘 / 解除熔断」后再启动".into());
-        }
-        let interval_changed = {
-            let mut guard = self.strategy_config.write().await;
-            let changed = guard.interval != clean.interval;
-            *guard = clean.clone();
-            changed
-        };
-        if interval_changed {
-            self.paper_portfolio
-                .write()
-                .await
-                .last_bar_open_time_ms
-                .clear();
+        {
+            // Lock order everywhere: strategy_config -> paper_portfolio, zero .await inside.
+            let mut cfg_guard = self.strategy_config.write().await;
+            let mut paper = self.paper_portfolio.write().await;
+            if clean.auto_enabled && paper.kill_switch_triggered {
+                return Err("Kill Switch 已激活，请先点击「重置模拟盘 / 解除熔断」后再启动".into());
+            }
+            let prev_mode = cfg_guard.mode;
+            let mode_changed = prev_mode != clean.mode;
+            if mode_changed && !paper.open_positions.is_empty() {
+                let open_syms: Vec<String> = paper
+                    .open_positions
+                    .iter()
+                    .map(|p| p.symbol.clone())
+                    .collect();
+                let joined = open_syms.join("、");
+                let msg = match (prev_mode, clean.mode) {
+                    (ExecutionMode::Paper, ExecutionMode::BinanceTestnet) => format!(
+                        "本地模拟盘仍有 {} 个未平仓位（{}），切换至币安测试网 Testnet 前请先点击「紧急一键全平」或「重置模拟盘 / 解除熔断」清理持仓",
+                        open_syms.len(),
+                        joined
+                    ),
+                    (ExecutionMode::BinanceTestnet, ExecutionMode::Paper) => format!(
+                        "Testnet 托管账本仍有 {} 个未平仓位（{}），切回本地模拟盘前请先点击「紧急一键全平」平仓并解除绑定",
+                        open_syms.len(),
+                        joined
+                    ),
+                    _ => "请先清理当前未平仓位后再切换执行模式".into(),
+                };
+                return Err(msg);
+            }
+            let interval_changed = cfg_guard.interval != clean.interval;
+            *cfg_guard = clean.clone();
+            if interval_changed || mode_changed {
+                paper.last_bar_open_time_ms.clear();
+                if mode_changed {
+                    paper.testnet_balance_synced = false;
+                    paper.testnet_unpnl_in_avail = 0.0;
+                    paper.testnet_cross_unpnl_tracked = false;
+                    if !paper.kill_switch_triggered {
+                        paper.circuit_breaker_reason = None;
+                    }
+                    if clean.mode == ExecutionMode::Paper {
+                        paper.available_margin_usdt = clean.risk.initial_capital_usdt;
+                        paper.daily_anchor_equity_usdt = clean.risk.initial_capital_usdt;
+                        paper.refresh_equity();
+                    }
+                }
+            }
+            self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
         }
         self.testnet_failed_bar_guard.write().await.clear();
         self.append_strategy_log(
@@ -3192,15 +3231,16 @@ impl AppCoreState {
             .unwrap_or(0);
         let cap = {
             let mut cfg = self.strategy_config.write().await;
+            let mut paper = self.paper_portfolio.write().await;
             cfg.risk.initial_capital_usdt = initial_capital_usdt;
             *cfg = RiskGuard::sanitize_config(cfg.clone());
-            cfg.risk.initial_capital_usdt
+            let clean_cap = cfg.risk.initial_capital_usdt;
+            *paper = PaperPortfolio::new(clean_cap, now_ms);
+            self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+            clean_cap
         };
-        {
-            let mut paper = self.paper_portfolio.write().await;
-            *paper = PaperPortfolio::new(cap, now_ms);
-        }
         self.testnet_failed_bar_guard.write().await.clear();
+        self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
         self.append_strategy_log(
             "INFO",
             "SYSTEM",
@@ -3216,14 +3256,18 @@ impl AppCoreState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let cfg = {
+        let (cfg, closed_paper, open_syms) = {
             let mut guard = self.strategy_config.write().await;
-            guard.auto_enabled = false;
-            guard.clone()
-        };
-        let closed_paper = {
             let mut paper = self.paper_portfolio.write().await;
-            paper.emergency_close_all("用户触发紧急一键全平 (Kill Switch)", now_ms)
+            self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+            guard.auto_enabled = false;
+            let syms: Vec<String> = paper
+                .open_positions
+                .iter()
+                .map(|p| p.symbol.clone())
+                .collect();
+            let closed = paper.emergency_close_all("用户触发紧急一键全平 (Kill Switch)", now_ms);
+            (guard.clone(), closed, syms)
         };
         self.append_strategy_log(
             "WARN",
@@ -3240,10 +3284,12 @@ impl AppCoreState {
             ) {
                 (Ok(Some(key)), Ok(Some(sec))) => {
                     let specs = self.get_futures_specs_snapshot().await;
+                    let mut cancel_syms = cfg.symbols.clone();
+                    cancel_syms.extend(open_syms);
                     match TestnetExecutor::new(None) {
                         Ok(exec) => {
                             match exec
-                                .emergency_close_all(&key, &sec, &cfg.symbols, &specs)
+                                .emergency_close_all(&key, &sec, &cancel_syms, &specs)
                                 .await
                             {
                                 Ok(actions) => {
@@ -3289,6 +3335,83 @@ impl AppCoreState {
         }
         Ok(self.get_strategy_dashboard_state().await)
     }
+    pub async fn run_strategy_backtest_sync(
+        &self,
+        symbol: &str,
+        interval: &str,
+        preset: StrategyPreset,
+        limit: Option<usize>,
+        risk: Option<StrategyRiskConfig>,
+    ) -> Result<BacktestReport, String> {
+        let (sym, int, bars, spec) =
+            fetch_closed_backtest_bars_and_spec(self, symbol, interval, limit).await?;
+        let effective_risk = match risk {
+            Some(draft) => draft,
+            None => self.strategy_config.read().await.risk.clone(),
+        };
+        Ok(run_backtest_with_spec(
+            &sym,
+            int,
+            preset,
+            &bars,
+            &effective_risk,
+            Some(&spec),
+        ))
+    }
+
+    pub async fn compare_strategy_presets_sync(
+        &self,
+        symbol: &str,
+        interval: &str,
+        limit: Option<usize>,
+        risk: Option<StrategyRiskConfig>,
+    ) -> Result<Vec<BacktestReport>, String> {
+        let (sym, int, bars, spec) =
+            fetch_closed_backtest_bars_and_spec(self, symbol, interval, limit).await?;
+        let effective_risk = match risk {
+            Some(draft) => draft,
+            None => self.strategy_config.read().await.risk.clone(),
+        };
+        Ok(StrategyPreset::all()
+            .iter()
+            .map(|&preset| {
+                run_backtest_with_spec(&sym, int, preset, &bars, &effective_risk, Some(&spec))
+            })
+            .collect())
+    }
+}
+
+pub(crate) fn extract_closed_bars(mut bars: Vec<KlineBar>) -> Vec<KlineBar> {
+    while bars.last().is_some_and(|b| !b.is_closed) {
+        bars.pop();
+    }
+    bars
+}
+
+async fn fetch_closed_backtest_bars_and_spec(
+    state: &AppCoreState,
+    symbol: &str,
+    interval: &str,
+    limit: Option<usize>,
+) -> Result<(String, &'static str, Vec<KlineBar>, SymbolTradeSpec), String> {
+    let sym = validate_futures_symbol(symbol).map_err(|e| e.to_string())?;
+    let int = normalize_kline_interval(interval).map_err(|e| e.to_string())?;
+    let target_closed = limit.unwrap_or(500).clamp(80, 1499);
+    let fetch_lim = (target_closed + 1).min(1500);
+    let client = state.futures_client().await;
+    let (bars_res, spec) = tokio::join!(
+        client.fetch_klines(&sym, int, fetch_lim),
+        client.get_or_fetch_spec(&sym)
+    );
+    let raw_bars = bars_res.map_err(|e| format!("拉取 {sym} {int} 历史K线失败: {e}"))?;
+    let closed_bars = extract_closed_bars(raw_bars);
+    if closed_bars.len() < 55 {
+        return Err(format!(
+            "拉取 {sym} {int} 已收盘历史K线不足（仅 {} 根）",
+            closed_bars.len()
+        ));
+    }
+    Ok((sym, int, closed_bars, spec))
 }
 
 #[tauri::command]
@@ -3312,19 +3435,12 @@ pub async fn run_strategy_backtest(
     interval: String,
     preset: StrategyPreset,
     limit: Option<usize>,
+    risk: Option<StrategyRiskConfig>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<BacktestReport, String> {
-    let sym = validate_futures_symbol(&symbol).map_err(|e| e.to_string())?;
-    let int = normalize_kline_interval(&interval).map_err(|e| e.to_string())?;
-    let lim = limit.unwrap_or(500).clamp(80, 1500);
-    let client = state.futures_client().await;
-    let (bars_res, spec) = tokio::join!(
-        client.fetch_klines(&sym, int, lim),
-        client.get_or_fetch_spec(&sym)
-    );
-    let bars = bars_res.map_err(|e| format!("拉取 {sym} {int} 历史K线失败: {e}"))?;
-    let risk = state.strategy_config.read().await.risk.clone();
-    Ok(run_backtest_with_spec(&sym, int, preset, &bars, &risk, Some(&spec)))
+    state
+        .run_strategy_backtest_sync(&symbol, &interval, preset, limit, risk)
+        .await
 }
 
 #[tauri::command]
@@ -3332,23 +3448,12 @@ pub async fn compare_strategy_presets(
     symbol: String,
     interval: String,
     limit: Option<usize>,
+    risk: Option<StrategyRiskConfig>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<BacktestReport>, String> {
-    let sym = validate_futures_symbol(&symbol).map_err(|e| e.to_string())?;
-    let int = normalize_kline_interval(&interval).map_err(|e| e.to_string())?;
-    let lim = limit.unwrap_or(500).clamp(80, 1500);
-    let client = state.futures_client().await;
-    let (bars_res, spec) = tokio::join!(
-        client.fetch_klines(&sym, int, lim),
-        client.get_or_fetch_spec(&sym)
-    );
-    let bars = bars_res.map_err(|e| format!("拉取 {sym} {int} 历史K线失败: {e}"))?;
-    let risk = state.strategy_config.read().await.risk.clone();
-    let reports = StrategyPreset::all()
-        .iter()
-        .map(|&preset| run_backtest_with_spec(&sym, int, preset, &bars, &risk, Some(&spec)))
-        .collect();
-    Ok(reports)
+    state
+        .compare_strategy_presets_sync(&symbol, &interval, limit, risk)
+        .await
 }
 
 #[tauri::command]
@@ -5443,5 +5548,164 @@ mod tests {
         );
         assert_eq!((l_fb.x, l_fb.y), (1920 - 380 - 20, 1080 - 116 - 64));
         assert_eq!((l_fb.width, l_fb.height), (380, 116));
+    }
+
+    #[tokio::test]
+    async fn test_save_strategy_config_rejects_mode_switch_with_open_positions() {
+        let state = AppCoreState::new_in_memory().expect("in-memory");
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.open_positions.push(bcm_strategy::AutoPosition {
+                symbol: "BTCUSDT".into(),
+                side: bcm_core::PositionSideLabel::Long,
+                qty: 0.02,
+                entry_price: 50_000.0,
+                mark_price: 50_100.0,
+                initial_stop: 49_000.0,
+                stop_price: 49_000.0,
+                take_profit_price: None,
+                liquidation_price: 40_000.0,
+                leverage: 5,
+                margin_used_usdt: 200.0,
+                unrealized_pnl_usdt: 2.0,
+                pyramid_count: 0,
+                partial_taken: false,
+                opened_at_ms: 1_000,
+                entry_fee_usdt: 0.5,
+                opened_bar_open_time_ms: None,
+            });
+        }
+
+        let err = state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::BinanceTestnet,
+                ..Default::default()
+            })
+            .await
+            .expect_err("switching Paper -> BinanceTestnet with open positions must be rejected");
+        assert!(err.contains("未平仓位") && err.contains("BTCUSDT"));
+        assert_eq!(state.strategy_config.read().await.mode, ExecutionMode::Paper);
+
+        state.paper_portfolio.write().await.open_positions.clear();
+        state.paper_portfolio.write().await.circuit_breaker_reason = Some("旧模式日内熔断".into());
+        let saved = state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::BinanceTestnet,
+                ..Default::default()
+            })
+            .await
+            .expect("switching mode with flat portfolio must succeed");
+        assert_eq!(saved.config.mode, ExecutionMode::BinanceTestnet);
+        assert!(!state.paper_portfolio.read().await.testnet_balance_synced);
+        assert!(state
+            .paper_portfolio
+            .read()
+            .await
+            .circuit_breaker_reason
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn test_run_strategy_backtest_excludes_unclosed_bar_and_uses_supplied_risk_draft() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let mut klines = Vec::new();
+        for i in 0..81_i64 {
+            let open_ms = i * 900_000;
+            let close_ms = open_ms + 899_999;
+            let base = 100.0 + (i as f64) * 0.4;
+            let close_px = if i == 80 { 999.0 } else { base + 0.2 };
+            klines.push(serde_json::json!([
+                open_ms,
+                format!("{base:.2}"),
+                format!("{:.2}", close_px + 0.5),
+                format!("{:.2}", base - 0.5),
+                format!("{close_px:.2}"),
+                "1000.0",
+                close_ms,
+                "100000.0"
+            ]));
+        }
+        let klines_body = serde_json::to_string(&klines).unwrap();
+        let ex_body = serde_json::json!({
+            "symbols": [{
+                "symbol": "BTCUSDT",
+                "baseAsset": "BTC",
+                "quoteAsset": "USDT",
+                "filters": [
+                    {"filterType":"PRICE_FILTER","tickSize":"0.1"},
+                    {"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001"},
+                    {"filterType":"MIN_NOTIONAL","notional":"5.0"}
+                ],
+                "pricePrecision": 1,
+                "quantityPrecision": 3
+            }]
+        })
+        .to_string();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let kb = klines_body.clone();
+                let eb = ex_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let line = req.lines().next().unwrap_or("");
+                    let body = if line.contains("/fapi/v1/exchangeInfo") {
+                        eb
+                    } else {
+                        kb
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = AppCoreState::new_in_memory().expect("in-memory");
+        let mock_pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(5),
+            )
+            .expect("pool"),
+        );
+        *state.endpoint_pool.write().await = mock_pool;
+
+        let draft_risk = StrategyRiskConfig {
+            initial_capital_usdt: 5_000.0,
+            max_leverage: 12,
+            risk_per_trade_pct: 2.0,
+            daily_max_drawdown_pct: 5.0,
+            max_open_positions: 2,
+        };
+        let report = state
+            .run_strategy_backtest_sync(
+                "BTCUSDT",
+                "15m",
+                StrategyPreset::TrendBreakout,
+                Some(80),
+                Some(draft_risk),
+            )
+            .await
+            .expect("backtest");
+
+        assert_eq!(report.bar_count, 80);
+        assert!((report.initial_capital_usdt - 5_000.0).abs() < 1e-6);
+        assert!(
+            report.trades.iter().all(|t| t.exit_price < 500.0 && t.leverage == 12),
+            "backtest must exclude unclosed 999.0 candle and apply draft leverage=12: {:?}",
+            report.trades
+        );
     }
 }
