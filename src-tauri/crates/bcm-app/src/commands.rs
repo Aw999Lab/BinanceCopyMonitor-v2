@@ -36,6 +36,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 #[cfg(desktop)]
 use tauri::{Manager, PhysicalPosition};
+#[cfg(all(desktop, target_os = "macos"))]
+use tauri::LogicalSize;
+#[cfg(all(desktop, not(target_os = "macos")))]
+use tauri::PhysicalSize;
 use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
@@ -1976,6 +1980,75 @@ impl AppCoreState {
     }
 }
 
+#[cfg(any(desktop, test))]
+pub(crate) const ALERT_OVERLAY_LOGICAL_WIDTH: f64 = 380.0;
+#[cfg(any(desktop, test))]
+pub(crate) const ALERT_OVERLAY_LOGICAL_HEIGHT: f64 = 116.0;
+#[cfg(any(desktop, test))]
+const ALERT_OVERLAY_MARGIN_X_LOGICAL: f64 = 20.0;
+#[cfg(any(desktop, test))]
+const ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL: f64 = 16.0;
+#[cfg(any(desktop, test))]
+const ALERT_OVERLAY_FALLBACK_MARGIN_Y_LOGICAL: f64 = 64.0;
+
+#[cfg(any(desktop, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AlertOverlayLayout {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Compute the physical `(x, y, width, height)` layout for the desktop `#alert-overlay`
+/// window inside the target monitor's area, accounting for DPI `scale_factor` and
+/// negative multi-monitor origins using `i64` intermediate math.
+#[cfg(any(desktop, test))]
+pub(crate) fn compute_alert_overlay_position(
+    area_x: i32,
+    area_y: i32,
+    area_width: u32,
+    area_height: u32,
+    scale_factor: f64,
+    margin_x_logical: f64,
+    margin_y_logical: f64,
+) -> AlertOverlayLayout {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let win_w = ((ALERT_OVERLAY_LOGICAL_WIDTH * scale).round() as i64).clamp(1, i32::MAX as i64);
+    let win_h = ((ALERT_OVERLAY_LOGICAL_HEIGHT * scale).round() as i64).clamp(1, i32::MAX as i64);
+    let margin_x = ((margin_x_logical * scale).round() as i64).max(0);
+    let margin_y = ((margin_y_logical * scale).round() as i64).max(0);
+
+    let area_x64 = area_x as i64;
+    let area_y64 = area_y as i64;
+    let area_w64 = area_width as i64;
+    let area_h64 = area_height as i64;
+
+    let max_x = area_x64 + (area_w64 - win_w).max(0);
+    let max_y = area_y64 + (area_h64 - win_h).max(0);
+
+    let desired_x = area_x64 + area_w64 - win_w - margin_x;
+    let desired_y = area_y64 + area_h64 - win_h - margin_y;
+
+    let x = desired_x
+        .clamp(area_x64, max_x)
+        .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let y = desired_y
+        .clamp(area_y64, max_y)
+        .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+
+    AlertOverlayLayout {
+        x,
+        y,
+        width: win_w as u32,
+        height: win_h as u32,
+    }
+}
+
 pub fn present_alert_on_host(
     app: &AppHandle,
     state: &AppCoreState,
@@ -2002,12 +2075,60 @@ pub fn present_alert_on_host(
 
     #[cfg(desktop)]
     if let Some(overlay) = app.get_webview_window("alert-overlay") {
-        if let Ok(Some(monitor)) = overlay.primary_monitor() {
-            let size = monitor.size();
-            let pos = monitor.position();
-            let x = pos.x + (size.width as i32) - 400;
-            let y = pos.y + (size.height as i32) - 180;
-            let _ = overlay.set_position(PhysicalPosition::new(x.max(0), y.max(0)));
+        let target_monitor = app
+            .get_webview_window("main")
+            .and_then(|main_win| main_win.current_monitor().ok().flatten())
+            .or_else(|| overlay.current_monitor().ok().flatten())
+            .or_else(|| overlay.primary_monitor().ok().flatten());
+        if let Some(monitor) = target_monitor {
+            let work_area = monitor.work_area();
+            let (area_x, area_y, area_w, area_h, margin_y_logical) =
+                if work_area.size.width > 0 && work_area.size.height > 0 {
+                    (
+                        work_area.position.x,
+                        work_area.position.y,
+                        work_area.size.width,
+                        work_area.size.height,
+                        ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
+                    )
+                } else {
+                    let size = monitor.size();
+                    let pos = monitor.position();
+                    (
+                        pos.x,
+                        pos.y,
+                        size.width,
+                        size.height,
+                        ALERT_OVERLAY_FALLBACK_MARGIN_Y_LOGICAL,
+                    )
+                };
+            let layout = compute_alert_overlay_position(
+                area_x,
+                area_y,
+                area_w,
+                area_h,
+                monitor.scale_factor(),
+                ALERT_OVERLAY_MARGIN_X_LOGICAL,
+                margin_y_logical,
+            );
+            #[cfg(target_os = "macos")]
+            {
+                let _ = overlay.set_position(PhysicalPosition::new(layout.x, layout.y));
+                let _ = overlay.set_size(LogicalSize::new(
+                    ALERT_OVERLAY_LOGICAL_WIDTH,
+                    ALERT_OVERLAY_LOGICAL_HEIGHT,
+                ));
+                let _ = overlay.set_position(PhysicalPosition::new(layout.x, layout.y));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let target_size = PhysicalSize::new(layout.width, layout.height);
+                let target_pos = PhysicalPosition::new(layout.x, layout.y);
+                let _ = overlay.set_size(target_size);
+                let _ = overlay.set_position(target_pos);
+                let _ = overlay.set_size(target_size);
+                let _ = overlay.set_position(target_pos);
+            }
         }
         let _ = overlay.show();
         let gen_id = state.overlay_gen.bump();
@@ -5181,5 +5302,146 @@ mod tests {
             dl_msg.contains("无法连接到 GitHub 更新服务器"),
             "HTTP 403/network download error must map to Chinese guidance, got: {dl_msg}"
         );
+    }
+
+    #[test]
+    fn test_compute_alert_overlay_position_handles_high_dpi_and_negative_monitors() {
+        // 1.0x: 1920x1032 work area at (0, 0) -> 380x116 overlay with (20, 16) margin
+        let l_1x = compute_alert_overlay_position(
+            0,
+            0,
+            1920,
+            1032,
+            1.0,
+            ALERT_OVERLAY_MARGIN_X_LOGICAL,
+            ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
+        );
+        assert_eq!(l_1x.x, 1920 - 380 - 20);
+        assert_eq!(l_1x.y, 1032 - 116 - 16);
+        assert_eq!((l_1x.width, l_1x.height), (380, 116));
+
+        // 1.25x, 1.333x, 1.75x fractional DPI scales
+        for (scale, exp_w, exp_h, exp_mx, exp_my) in [
+            (1.25, 475, 145, 25, 20),
+            (1.333, 507, 155, 27, 21),
+            (1.75, 665, 203, 35, 28),
+        ] {
+            let layout = compute_alert_overlay_position(
+                0,
+                0,
+                2560,
+                1380,
+                scale,
+                ALERT_OVERLAY_MARGIN_X_LOGICAL,
+                ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
+            );
+            assert_eq!((layout.width, layout.height), (exp_w, exp_h));
+            assert_eq!(layout.x + exp_w as i32, 2560 - exp_mx);
+            assert_eq!(layout.y + exp_h as i32, 1380 - exp_my);
+        }
+
+        // 1.5x Windows scaling: 2880x1548 work area at (0, 0) -> 570x174 overlay with (30, 24) margin
+        let l_15x = compute_alert_overlay_position(
+            0,
+            0,
+            2880,
+            1548,
+            1.5,
+            ALERT_OVERLAY_MARGIN_X_LOGICAL,
+            ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
+        );
+        assert_eq!(l_15x.x + 570, 2880 - 30);
+        assert_eq!(l_15x.y + 174, 1548 - 24);
+        assert_eq!((l_15x.width, l_15x.height), (570, 174));
+
+        // 2.0x macOS Retina / 4K scaling: 3840x2064 work area at (0, 0) -> 760x232 overlay with (40, 32) margin
+        let l_2x = compute_alert_overlay_position(
+            0,
+            0,
+            3840,
+            2064,
+            2.0,
+            ALERT_OVERLAY_MARGIN_X_LOGICAL,
+            ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
+        );
+        assert_eq!(l_2x.x + 760, 3840 - 40);
+        assert_eq!(l_2x.y + 232, 2064 - 32);
+        assert_eq!((l_2x.width, l_2x.height), (760, 232));
+
+        // 150% DPI on 1920x1080 physical display: 1920x1020 work area -> must NOT clip off right/bottom
+        let l_1080_15x = compute_alert_overlay_position(
+            0,
+            0,
+            1920,
+            1020,
+            1.5,
+            ALERT_OVERLAY_MARGIN_X_LOGICAL,
+            ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
+        );
+        assert_eq!(l_1080_15x.x + 570, 1920 - 30);
+        assert_eq!(l_1080_15x.y + 174, 1020 - 24);
+
+        // Secondary monitor to the left/above primary with negative physical origin
+        let l_neg = compute_alert_overlay_position(
+            -2560,
+            -300,
+            2560,
+            1368,
+            1.5,
+            ALERT_OVERLAY_MARGIN_X_LOGICAL,
+            ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
+        );
+        assert_eq!(l_neg.x, -2560 + 2560 - 570 - 30);
+        assert_eq!(l_neg.y, -300 + 1368 - 174 - 24);
+        assert!(l_neg.x >= -2560 && l_neg.x + 570 <= 0);
+        assert!(l_neg.y >= -300 && l_neg.y + 174 <= -300 + 1368);
+
+        // Very small monitor & zero work area -> clamp cleanly to monitor origin
+        let l_tiny = compute_alert_overlay_position(
+            -500,
+            100,
+            300,
+            120,
+            2.0,
+            ALERT_OVERLAY_MARGIN_X_LOGICAL,
+            ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
+        );
+        assert_eq!((l_tiny.x, l_tiny.y), (-500, 100));
+
+        let l_zero = compute_alert_overlay_position(
+            -100,
+            -50,
+            0,
+            0,
+            1.5,
+            ALERT_OVERLAY_MARGIN_X_LOGICAL,
+            ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
+        );
+        assert_eq!((l_zero.x, l_zero.y), (-100, -50));
+
+        // Large u32::MAX area with positive origin does not skew via premature i32 saturation
+        let l_huge = compute_alert_overlay_position(
+            500,
+            300,
+            u32::MAX,
+            u32::MAX,
+            1.0,
+            ALERT_OVERLAY_MARGIN_X_LOGICAL,
+            ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
+        );
+        assert_eq!((l_huge.x, l_huge.y), (i32::MAX, i32::MAX));
+
+        // Fallback full-monitor margin & invalid scale_factor guard
+        let l_fb = compute_alert_overlay_position(
+            0,
+            0,
+            1920,
+            1080,
+            f64::NAN,
+            ALERT_OVERLAY_MARGIN_X_LOGICAL,
+            ALERT_OVERLAY_FALLBACK_MARGIN_Y_LOGICAL,
+        );
+        assert_eq!((l_fb.x, l_fb.y), (1920 - 380 - 20, 1080 - 116 - 64));
+        assert_eq!((l_fb.width, l_fb.height), (380, 116));
     }
 }

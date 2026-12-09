@@ -108,7 +108,10 @@ fn setup_desktop_alert_overlay(app: &tauri::App) {
         tauri::WebviewUrl::App("index.html#alert-overlay".into()),
     )
     .title("Binance Signal")
-    .inner_size(380.0, 116.0)
+    .inner_size(
+        commands::ALERT_OVERLAY_LOGICAL_WIDTH,
+        commands::ALERT_OVERLAY_LOGICAL_HEIGHT,
+    )
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)
