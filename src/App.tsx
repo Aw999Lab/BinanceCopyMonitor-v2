@@ -40,6 +40,7 @@ import type { DrawerTabKind } from './features/settings/NotificationAndNetDrawer
 import type { SquareViewContext } from './features/square/SquareView';
 import type { StrategyViewCache } from './features/strategy/AutoStrategyView';
 import { createTickerStore, type TickerStore, useTicker } from './stores/tickerStore';
+import { resetWindowScrollTop } from './utils/scroll';
 import { parseFuturesSymbolInput } from './utils/symbolInput';
 
 const AlertOverlayApp = lazy(() =>
@@ -305,6 +306,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const settingsSaveSeqRef = useRef(0);
   const endpointsUpdatedByUserRef = useRef(false);
   const [section, setSection] = useState<NavSection>('futures');
+  const prevSectionRef = useRef<NavSection>(section);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerMounted, setDrawerMounted] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTabKind>('notify');
@@ -386,8 +388,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   activeSymbolRef.current = activeSymbol;
 
   useEffect(() => {
-    if (typeof document === 'undefined') return;
-    document.body.setAttribute('data-section', section);
+    if (typeof document !== 'undefined') {
+      document.body.setAttribute('data-section', section);
+    }
+    if (prevSectionRef.current !== section) {
+      prevSectionRef.current = section;
+      resetWindowScrollTop();
+    }
   }, [section]);
 
   useEffect(() => {

@@ -9,6 +9,7 @@ import type {
 } from '../../bridge/types';
 import { Avatar } from '../../design-system/Avatar';
 import { SquareActionSvg, SquareVerifiedBadgeSvg } from '../../design-system/icons';
+import { resetWindowScrollTop, setWindowScrollTop } from '../../utils/scroll';
 import {
   formatSquareText,
   parseSquareTextSegments,
@@ -183,6 +184,9 @@ export const SquareView = memo(function SquareView({
 
   const feedSeqRef = useRef<number>(0);
   const commentSeqRef = useRef<number>(0);
+  const feedScrollYRef = useRef<number>(0);
+  const pendingRestoreScrollYRef = useRef<number | null>(null);
+  const commentsSectionRef = useRef<HTMLElement | null>(null);
   const onCachePostsRef = useRef(onCachePosts);
   onCachePostsRef.current = onCachePosts;
   const onContextChangeRef = useRef(onContextChange);
@@ -361,12 +365,46 @@ export const SquareView = memo(function SquareView({
   );
 
   const openPostDetail = (post: SquarePost) => {
+    if (detailPost?.id === post.id) {
+      commentsSectionRef.current?.scrollIntoView?.({ block: 'start' });
+      return;
+    }
+    feedScrollYRef.current = typeof window !== 'undefined' ? window.scrollY : 0;
+    pendingRestoreScrollYRef.current = null;
     setDetailPost(post);
     setComments([]);
     setCommentPage(1);
     setHasMoreComments(false);
+    resetWindowScrollTop();
     void loadComments(post.id, 1, false);
   };
+
+  const closePostDetail = () => {
+    pendingRestoreScrollYRef.current = feedScrollYRef.current;
+    setDetailPost(null);
+  };
+
+  const navigateFeedList = (nextTab: SquareLeftTab, nextCoin?: string) => {
+    const wasInDetail = detailPost !== null;
+    pendingRestoreScrollYRef.current = null;
+    setDetailPost(null);
+    setMobileFiltersOpen(false);
+    if (nextCoin !== undefined) {
+      setSelectedCoin(nextCoin);
+    }
+    setLeftTab(nextTab);
+    if (wasInDetail) {
+      resetWindowScrollTop();
+    }
+  };
+
+  useEffect(() => {
+    if (detailPost !== null) return;
+    const savedY = pendingRestoreScrollYRef.current;
+    if (savedY === null) return;
+    pendingRestoreScrollYRef.current = null;
+    setWindowScrollTop(savedY);
+  }, [detailPost]);
 
   const bookmarkedIds = useMemo(() => new Set(bookmarks.map((b) => b.id)), [bookmarks]);
 
@@ -632,6 +670,34 @@ export const SquareView = memo(function SquareView({
     );
   };
 
+  const renderImageThumbnails = (images: string[], maxCount?: number) => {
+    if (images.length === 0) return null;
+    const visibleImages = maxCount ? images.slice(0, maxCount) : images;
+    return (
+      <div className="sq-img-grid">
+        {visibleImages.map((imgUrl, idx) => (
+          <button
+            key={`${imgUrl}-${idx}`}
+            type="button"
+            className="sq-img-thumb-btn"
+            aria-label={`查看大图 ${idx + 1}`}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              setLightboxImages(images);
+              setLightboxIdx(idx);
+            }}
+          >
+            <img
+              src={imgUrl}
+              alt={`配图 ${idx + 1}`}
+              className="sq-img-thumb"
+            />
+          </button>
+        ))}
+      </div>
+    );
+  };
+
   const renderEngagementBar = (post: SquarePost) => {
     const isSaved = bookmarkedIds.has(post.id);
     return (
@@ -652,6 +718,10 @@ export const SquareView = memo(function SquareView({
           aria-label={`查看评论 (${post.comment_count})`}
           onClick={(ev) => {
             ev.stopPropagation();
+            if (detailPost?.id === post.id) {
+              commentsSectionRef.current?.scrollIntoView?.({ block: 'start' });
+              return;
+            }
             openPostDetail(post);
           }}
           style={{ gap: 5, padding: '2px 6px' }}
@@ -698,10 +768,7 @@ export const SquareView = memo(function SquareView({
         <button
           type="button"
           className={`sq-mobile-tab ${leftTab === 'discover' ? 'active' : ''}`}
-          onClick={() => {
-            setDetailPost(null);
-            setLeftTab('discover');
-          }}
+          onClick={() => navigateFeedList('discover')}
         >
           发现
         </button>
@@ -709,33 +776,21 @@ export const SquareView = memo(function SquareView({
           type="button"
           className={`sq-mobile-tab ${leftTab === 'watched' ? 'active' : ''}`}
           aria-label={`监控博主 (${watchedCreators.length})`}
-          onClick={() => {
-            setDetailPost(null);
-            setMobileFiltersOpen(false);
-            setLeftTab('watched');
-          }}
+          onClick={() => navigateFeedList('watched')}
         >
           监控 ({watchedCreators.length})
         </button>
         <button
           type="button"
           className={`sq-mobile-tab ${leftTab === 'news' ? 'active' : ''}`}
-          onClick={() => {
-            setDetailPost(null);
-            setMobileFiltersOpen(false);
-            setLeftTab('news');
-          }}
+          onClick={() => navigateFeedList('news')}
         >
           新闻
         </button>
         <button
           type="button"
           className={`sq-mobile-tab ${leftTab === 'bookmarks' ? 'active' : ''}`}
-          onClick={() => {
-            setDetailPost(null);
-            setMobileFiltersOpen(false);
-            setLeftTab('bookmarks');
-          }}
+          onClick={() => navigateFeedList('bookmarks')}
         >
           书签 ({bookmarks.length})
         </button>
@@ -776,12 +831,7 @@ export const SquareView = memo(function SquareView({
               key={`mob-${coin}`}
               type="button"
               className={`bn-pill-tab ${selectedCoin === coin ? 'active' : ''}`}
-              onClick={() => {
-                setDetailPost(null);
-                setSelectedCoin(coin);
-                setMobileFiltersOpen(false);
-                if (leftTab !== 'discover') setLeftTab('discover');
-              }}
+              onClick={() => navigateFeedList('discover', coin)}
             >
               {coin}
             </button>
@@ -802,40 +852,28 @@ export const SquareView = memo(function SquareView({
           <button
             type="button"
             className={`sq-nav-btn ${leftTab === 'discover' ? 'active' : ''}`}
-            onClick={() => {
-              setDetailPost(null);
-              setLeftTab('discover');
-            }}
+            onClick={() => navigateFeedList('discover')}
           >
             <span>发现</span>
           </button>
           <button
             type="button"
             className={`sq-nav-btn ${leftTab === 'watched' ? 'active' : ''}`}
-            onClick={() => {
-              setDetailPost(null);
-              setLeftTab('watched');
-            }}
+            onClick={() => navigateFeedList('watched')}
           >
             <span>监控博主 ({watchedCreators.length})</span>
           </button>
           <button
             type="button"
             className={`sq-nav-btn ${leftTab === 'news' ? 'active' : ''}`}
-            onClick={() => {
-              setDetailPost(null);
-              setLeftTab('news');
-            }}
+            onClick={() => navigateFeedList('news')}
           >
             <span>新闻</span>
           </button>
           <button
             type="button"
             className={`sq-nav-btn ${leftTab === 'bookmarks' ? 'active' : ''}`}
-            onClick={() => {
-              setDetailPost(null);
-              setLeftTab('bookmarks');
-            }}
+            onClick={() => navigateFeedList('bookmarks')}
           >
             <span>书签 ({bookmarks.length})</span>
           </button>
@@ -850,11 +888,7 @@ export const SquareView = memo(function SquareView({
                   key={coin}
                   type="button"
                   className={`bn-pill-tab ${selectedCoin === coin ? 'active' : ''}`}
-                  onClick={() => {
-                    setDetailPost(null);
-                    setSelectedCoin(coin);
-                    if (leftTab !== 'discover') setLeftTab('discover');
-                  }}
+                  onClick={() => navigateFeedList('discover', coin)}
                 >
                   {coin}
                 </button>
@@ -898,7 +932,7 @@ export const SquareView = memo(function SquareView({
                   <button
                     type="button"
                     className="bn-tiny-btn"
-                    onClick={() => setDetailPost(null)}
+                    onClick={closePostDetail}
                   >
                     ← 返回广场
                   </button>
@@ -962,22 +996,7 @@ export const SquareView = memo(function SquareView({
                   <SquareRichText segments={parseSquareTextSegments(detailPost.body)} />
                 </div>
 
-                {detailPost.images.length > 0 && (
-                  <div className="sq-img-grid">
-                    {detailPost.images.map((imgUrl, idx) => (
-                      <img
-                        key={imgUrl}
-                        src={imgUrl}
-                        alt={`配图 ${idx + 1}`}
-                        className="sq-img-thumb"
-                        onClick={() => {
-                          setLightboxImages(detailPost.images);
-                          setLightboxIdx(idx);
-                        }}
-                      />
-                    ))}
-                  </div>
-                )}
+                {renderImageThumbnails(detailPost.images)}
 
                 {renderFuturesShareCard(detailPost)}
                 {renderQuoteCard(detailPost)}
@@ -986,7 +1005,7 @@ export const SquareView = memo(function SquareView({
               </article>
 
               {/* Public Comments & Replies Section (Strictly Read-Only: ZERO Comment Input Box) */}
-              <section aria-label="公开评论与回复区">
+              <section ref={commentsSectionRef} aria-label="公开评论与回复区">
                 <div
                   style={{
                     padding: '12px 20px',
@@ -1254,28 +1273,21 @@ export const SquareView = memo(function SquareView({
                       <SquareRichText segments={previewSegments} />
                     </p>
                     {isBodyTruncated && (
-                      <div style={{ color: 'var(--color-PrimaryYellow)', fontSize: 12, marginTop: 4 }}>
-                        展开全文与公开评论 ({post.comment_count}) →
+                      <div>
+                        <button
+                          type="button"
+                          className="sq-expand-btn"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            openPostDetail(post);
+                          }}
+                        >
+                          展开全文与公开评论 ({post.comment_count}) →
+                        </button>
                       </div>
                     )}
 
-                    {post.images.length > 0 && (
-                      <div className="sq-img-grid">
-                        {post.images.slice(0, 4).map((imgUrl, idx) => (
-                          <img
-                            key={imgUrl}
-                            src={imgUrl}
-                            alt={`配图 ${idx + 1}`}
-                            className="sq-img-thumb"
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              setLightboxImages(post.images);
-                              setLightboxIdx(idx);
-                            }}
-                          />
-                        ))}
-                      </div>
-                    )}
+                    {renderImageThumbnails(post.images, 4)}
 
                     {renderFuturesShareCard(post)}
                     {renderQuoteCard(post)}
