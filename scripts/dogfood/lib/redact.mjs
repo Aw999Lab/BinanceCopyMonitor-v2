@@ -25,7 +25,7 @@ const LINUX_HOME_RE = new RegExp(
   'g',
 );
 
-export function redact(text) {
+export function redactHomePaths(text) {
   if (text == null) {
     return '';
   }
@@ -44,11 +44,18 @@ export function redact(text) {
     }
   }
 
-  out = out
+  return out
     .replace(WIN_HOME_BACKSLASH_RE, '<HOME>')
     .replace(WIN_HOME_SLASH_RE, '<HOME>')
     .replace(MAC_HOME_RE, '<HOME>')
     .replace(LINUX_HOME_RE, '<HOME>');
+}
+
+export function redact(text) {
+  let out = redactHomePaths(text);
+  if (!out) {
+    return out;
+  }
 
   let username = '';
   try {

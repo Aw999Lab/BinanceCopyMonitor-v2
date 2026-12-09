@@ -1,0 +1,210 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { redactHomePaths } from './dogfood/lib/redact.mjs';
+import { DEFAULT_REPO, normalizeTagAndVersion } from './generate-updater-manifest.mjs';
+
+export function readAndroidSigningMode(dir) {
+  if (!dir) return 'unknown';
+  const modeFile = path.join(dir, 'android-signing-mode.txt');
+  if (!fs.existsSync(modeFile)) return 'unknown';
+  const raw = fs.readFileSync(modeFile, 'utf8').trim();
+  if (raw === 'persistent' || raw === 'ephemeral') {
+    return raw;
+  }
+  return 'unknown';
+}
+
+export function collectReleaseAssets(dir) {
+  if (!dir || !fs.existsSync(dir)) {
+    return [];
+  }
+  return fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isFile() &&
+        entry.name.startsWith('BinanceCopyMonitor-v2-') &&
+        !entry.name.endsWith('.sig'),
+    )
+    .map((entry) => entry.name)
+    .sort();
+}
+
+export function findPreviousTag(currentTag) {
+  try {
+    let targetRef = 'HEAD';
+    try {
+      execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${currentTag}`], {
+        stdio: 'ignore',
+      });
+      targetRef = `${currentTag}^`;
+    } catch {
+      targetRef = 'HEAD';
+    }
+    const prev = execFileSync(
+      'git',
+      ['describe', '--tags', '--abbrev=0', '--match', 'v*', targetRef],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    ).trim();
+    if (prev && prev !== currentTag) {
+      return prev;
+    }
+  } catch {
+    // Fallback to sorted tag list below
+  }
+
+  try {
+    const out = execFileSync('git', ['tag', '--list', 'v*', '--sort=-v:refname'], {
+      encoding: 'utf8',
+    });
+    const tags = out
+      .split(/\r?\n/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const idx = tags.indexOf(currentTag);
+    if (idx >= 0) {
+      return tags[idx + 1] || '';
+    }
+    return tags.find((t) => t !== currentTag) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function collectCommitsSince(prevTag, currentTag = '', limit = 30) {
+  try {
+    let endRef = 'HEAD';
+    if (currentTag) {
+      try {
+        execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${currentTag}`], {
+          stdio: 'ignore',
+        });
+        endRef = currentTag;
+      } catch {
+        endRef = 'HEAD';
+      }
+    }
+    const range = prevTag ? `${prevTag}..${endRef}` : endRef;
+    const out = execFileSync(
+      'git',
+      ['log', '--no-merges', `-n`, String(limit), '--pretty=format:%H%x09%s', range],
+      { encoding: 'utf8' },
+    );
+    return out
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => {
+        const tabIdx = line.indexOf('\t');
+        if (tabIdx === -1) return { sha: '', subject: line.trim() };
+        return {
+          sha: line.slice(0, tabIdx).trim(),
+          subject: line.slice(tabIdx + 1).trim(),
+        };
+      })
+      .filter((c) => c.subject.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function formatCommitBullet({ sha, subject }) {
+  const cleanSubject = redactHomePaths(String(subject || '').trim());
+  const shortSha = String(sha || '').trim().slice(0, 7);
+  return shortSha ? `- ${cleanSubject} (\`${shortSha}\`)` : `- ${cleanSubject}`;
+}
+
+export function buildReleaseNotes({
+  tag: rawTag,
+  prevTag = '',
+  commits = [],
+  dir = '',
+  repo = DEFAULT_REPO,
+  androidSigningMode = 'unknown',
+}) {
+  const { tag } = normalizeTagAndVersion(rawTag);
+  const assets = collectReleaseAssets(dir);
+
+  const lines = ['## 本版核心更新', ''];
+  if (Array.isArray(commits) && commits.length > 0) {
+    for (const commit of commits) {
+      lines.push(formatCommitBullet(commit));
+    }
+  } else {
+    lines.push('- 常规稳定性、性能与跨端体验优化。');
+  }
+
+  if (androidSigningMode === 'persistent') {
+    lines.push(
+      '',
+      '## Android 签名与升级说明',
+      '',
+      '- Android APK 已使用持久化签名证书签名，支持保留本地 SQLite 数据直接覆盖升级。',
+    );
+  } else if (androidSigningMode === 'ephemeral') {
+    lines.push(
+      '',
+      '## Android 签名与升级说明',
+      '',
+      '> [!WARNING]',
+      '> 本次构建未配置持久化 Android 签名密钥（`ANDROID_KEYSTORE_BASE64`），APK 暂由临时密钥签名。若手机端覆盖安装出现签名冲突（`INSTALL_FAILED_UPDATE_INCOMPATIBLE`），请先备份本地配置后再卸载重装。',
+    );
+  }
+
+  lines.push('', '## 下载与校验说明', '');
+  lines.push(
+    '- Windows 安装包（推荐）：`BinanceCopyMonitor-v2-windows-amd64-setup.exe`（便携单文件：`BinanceCopyMonitor-v2-windows-amd64.exe`）',
+  );
+  lines.push('- Android 客户端（arm64）：`BinanceCopyMonitor-v2-android-arm64.apk`');
+
+  if (assets.length > 0) {
+    lines.push(`- 本次随附构建产物（共 ${assets.length} 项）：${assets.map((a) => `\`${a}\``).join('、')}`);
+  } else {
+    lines.push(
+      '- 同步提供 Windows arm64、macOS（arm64 / amd64 `.dmg` / `.zip`）、Linux（amd64 / arm64 二进制与 `.deb`）。',
+    );
+  }
+
+  lines.push('- 完整文件哈希校验与桌面端在线更新清单：`SHA256SUMS`、`latest.json`');
+  lines.push(`- 发布地址：https://github.com/${repo}/releases/tag/${tag}`);
+  if (prevTag) {
+    lines.push(`- 完整代码对比：https://github.com/${repo}/compare/${prevTag}...${tag}`);
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+function parseCliArgs(argv) {
+  const parsed = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg.startsWith('--') && i + 1 < argv.length) {
+      parsed[arg.slice(2)] = argv[i + 1];
+      i += 1;
+    }
+  }
+  return parsed;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const args = parseCliArgs(process.argv.slice(2));
+  const rawTag = args.tag || process.env.GITHUB_REF_NAME || process.env.RELEASE_TAG;
+  const { tag } = normalizeTagAndVersion(rawTag);
+  const dir = args.dir || 'release-assets';
+  const prevTag = args['prev-tag'] !== undefined ? args['prev-tag'] : findPreviousTag(tag);
+  const androidSigningMode = args['android-signing'] || readAndroidSigningMode(dir);
+  const commits = collectCommitsSince(prevTag, tag);
+  const markdown = buildReleaseNotes({
+    tag,
+    prevTag,
+    commits,
+    dir,
+    repo: args.repo || process.env.GITHUB_REPOSITORY || DEFAULT_REPO,
+    androidSigningMode,
+  });
+
+  const outPath = args.out || 'release-notes.md';
+  fs.writeFileSync(outPath, markdown, 'utf8');
+  console.log(`Generated ${outPath} for ${tag} (prev=${prevTag || 'none'}, androidSigning=${androidSigningMode})`);
+}

@@ -14,8 +14,104 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  detect-changes:
+    name: Detect Changed Subsystems
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.filter.outputs.docs_only }}
+      run_frontend: ${{ steps.filter.outputs.run_frontend }}
+      run_rust: ${{ steps.filter.outputs.run_rust }}
+      run_android: ${{ steps.filter.outputs.run_android }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          else
+            BASE_SHA="${{ github.event.before }}"
+            HEAD_SHA="${{ github.sha }}"
+          fi
+          node scripts/ci-path-filter.mjs \
+            --event "${{ github.event_name }}" \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
+  verify-privacy:
+    name: Privacy & Redaction Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run redaction unit test & tracked file privacy grep
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/dogfood/lib/redact.test.mjs
+          node --input-type=module <<'EOF'
+          import { spawnSync } from 'node:child_process';
+          const pattern = '[A-Za-z]:\\\\' + 'U' + 'sers\\\\[A-Za-z0-9._-]+|/' + 'U' + 'sers/[A-Za-z0-9._-]+/|/' + 'h' + 'ome/[A-Za-z0-9._-]+/';
+          const res = spawnSync(
+            'git',
+            ['grep', '-n', '-I', '-E', pattern, '--', '.', ':!src-tauri/Cargo.lock', ':!package-lock.json'],
+            { encoding: 'utf8' },
+          );
+          if (res.status > 1) {
+            console.error('PRIVACY GATE ERROR:', res.stderr || res.status);
+            process.exit(res.status || 2);
+          }
+          if (res.status === 0 && res.stdout.trim()) {
+            console.error('PRIVACY GATE FAILED: local user path detected in tracked files:\n' + res.stdout);
+            process.exit(1);
+          }
+          EOF
+
+  verify-frontend:
+    name: Frontend & Scripts Gate
+    needs: detect-changes
+    if: needs.detect-changes.outputs.run_frontend == 'true' && needs.detect-changes.outputs.run_rust != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies & run frontend gates
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
   verify-windows:
     name: Windows (amd64 + arm64) Gates
+    needs: detect-changes
+    if: needs.detect-changes.outputs.run_rust == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -41,7 +137,7 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Run 5-stage quality gates
+      - name: Run 6-stage quality gates
         shell: pwsh
         run: ./scripts/check.ps1
 
@@ -52,6 +148,8 @@ jobs:
 
   verify-linux:
     name: Linux (Ubuntu WebKitGTK) Gates
+    needs: detect-changes
+    if: needs.detect-changes.outputs.run_rust == 'true'
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -98,6 +196,8 @@ jobs:
 
   verify-macos:
     name: macOS (Apple Silicon + Intel) Gates
+    needs: detect-changes
+    if: needs.detect-changes.outputs.run_rust == 'true'
     runs-on: macos-latest
     steps:
       - name: Checkout repository
@@ -131,3 +231,75 @@ jobs:
           cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
           cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin -p bcm-app --bin binance-copy-monitor --release --features custom-protocol
           cargo check --manifest-path src-tauri/Cargo.toml --target x86_64-apple-darwin -p bcm-app --bin binance-copy-monitor --release --features custom-protocol
+
+  verify-android:
+    name: Android (aarch64-linux-android) Clippy & Check Gate
+    needs: detect-changes
+    if: needs.detect-changes.outputs.run_android == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure preinstalled Android NDK toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [ -n "${ANDROID_NDK_LATEST_HOME:-}" ] && [ -d "$ANDROID_NDK_LATEST_HOME" ]; then
+            NDK_DIR="$ANDROID_NDK_LATEST_HOME"
+          else
+            NDK_DIR=$(ls -d "$SDK_DIR"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            echo "::error::Preinstalled Android NDK not found under $SDK_DIR" >&2
+            exit 1
+          fi
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          if [ -x "$TOOLCHAIN/aarch64-linux-android24-clang" ]; then
+            CC_BIN="$TOOLCHAIN/aarch64-linux-android24-clang"
+            CXX_BIN="$TOOLCHAIN/aarch64-linux-android24-clang++"
+          else
+            CC_BIN=$(ls "$TOOLCHAIN"/aarch64-linux-android*-clang | sort -V | tail -n 1)
+            CXX_BIN=$(ls "$TOOLCHAIN"/aarch64-linux-android*-clang++ | sort -V | tail -n 1)
+          fi
+          AR_BIN="$TOOLCHAIN/llvm-ar"
+          RANLIB_BIN="$TOOLCHAIN/llvm-ranlib"
+          echo "$TOOLCHAIN" >> "$GITHUB_PATH"
+          {
+            echo "CC_aarch64_linux_android=$CC_BIN"
+            echo "CXX_aarch64_linux_android=$CXX_BIN"
+            echo "AR_aarch64_linux_android=$AR_BIN"
+            echo "RANLIB_aarch64_linux_android=$RANLIB_BIN"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_BIN"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_AR=$AR_BIN"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install Rust stable toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          key: ci-android-arm64
+
+      - name: Install & build frontend dist
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Android workspace check, Clippy (-D warnings), and release custom-protocol check
+        run: |
+          cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --workspace --lib
+          cargo clippy --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --workspace --lib -- -D warnings
+          cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android -p bcm-app --lib --release --features custom-protocol
