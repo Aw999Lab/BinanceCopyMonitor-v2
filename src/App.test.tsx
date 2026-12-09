@@ -1266,6 +1266,121 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByRole('button', { name: '重开' })).toBeInTheDocument();
   });
 
+  it('displays tactical notes in price alert table and supports pausing and re-enabling individual rules (#141)', async () => {
+    const user = userEvent.setup();
+    let ruleStore: Awaited<ReturnType<BcmBridge['listPriceAlertRules']>> = [
+      {
+        id: 'rule-existing-1',
+        symbol: 'BTCUSDT',
+        condition: 'CrossAbove',
+        target_price: 98500,
+        note: '突破前高追多',
+        phone_call_enabled: true,
+        one_shot: false,
+        enabled: true,
+        triggered_at_ms: 1500,
+        created_at_ms: 1000,
+      },
+      {
+        id: 'rule-empty-note',
+        symbol: 'SOLUSDT',
+        condition: 'CrossBelow',
+        target_price: 180,
+        note: '   ',
+        phone_call_enabled: false,
+        one_shot: true,
+        enabled: true,
+        triggered_at_ms: null,
+        created_at_ms: 900,
+      },
+    ];
+    const bridge = createMockBridge({
+      listPriceAlertRules: vi.fn().mockImplementation(async () => [...ruleStore]),
+      upsertPriceAlertRule: vi.fn().mockImplementation(async (rule) => {
+        const idx = ruleStore.findIndex((item) => item.id === rule.id);
+        if (idx >= 0) {
+          ruleStore = ruleStore.map((item) => (item.id === rule.id ? rule : item));
+        } else {
+          ruleStore = [rule, ...ruleStore];
+        }
+        return [...ruleStore];
+      }),
+      deletePriceAlertRule: vi.fn().mockImplementation(async (id) => {
+        ruleStore = ruleStore.filter((item) => item.id !== id);
+        return [...ruleStore];
+      }),
+    });
+
+    const { container } = render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '数据与异动' }));
+    await user.click(await screen.findByRole('button', { name: /电话预警与异动阈值/ }));
+
+    // Table exposes tactical note column, shows filled note, and shows concise placeholder '--' when note is blank
+    const table = container.querySelector('.bn-table-scroll table.bn-tbl') as HTMLTableElement;
+    expect(table).toBeTruthy();
+    expect(within(table).getByRole('columnheader', { name: '战术备注' })).toBeInTheDocument();
+    expect(within(table).getByText('突破前高追多')).toBeInTheDocument();
+    const solRow = within(table).getByText('SOLUSDT').closest('tr') as HTMLTableRowElement;
+    expect(within(solRow).getByText('--')).toBeInTheDocument();
+
+    // Add a new ETHUSDT rule with tactical note
+    const symInput = screen.getByLabelText('预警合约代码');
+    await user.clear(symInput);
+    await user.type(symInput, 'ETHUSDT');
+    await user.selectOptions(screen.getByLabelText('预警触发方向'), 'CrossBelow');
+    const priceInput = screen.getByPlaceholderText(/输入预警目标价/);
+    await user.clear(priceInput);
+    await user.type(priceInput, '1350.25');
+    const noteInput = screen.getByPlaceholderText(/如：突破周线追多/);
+    await user.clear(noteInput);
+    await user.type(noteInput, 'AI用户测试');
+    await user.click(screen.getByRole('button', { name: '添加点位电话预警' }));
+
+    const ethRow = (await screen.findByText('AI用户测试')).closest('tr') as HTMLTableRowElement;
+    expect(within(ethRow).getByText('ETHUSDT')).toBeInTheDocument();
+    expect(within(ethRow).getByText('监控中')).toBeInTheDocument();
+
+    // Pause the ETHUSDT rule -> preserves target price and tactical note, shows 已暂停 and 启用 button
+    await user.click(within(ethRow).getByRole('button', { name: '暂停' }));
+    expect(bridge.upsertPriceAlertRule).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        symbol: 'ETHUSDT',
+        target_price: 1350.25,
+        note: 'AI用户测试',
+        enabled: false,
+      }),
+    );
+    const pausedEthRow = (await screen.findByText('AI用户测试')).closest('tr') as HTMLTableRowElement;
+    expect(within(pausedEthRow).getByText('已暂停')).toBeInTheDocument();
+    expect(within(pausedEthRow).getByRole('button', { name: '启用' })).toBeInTheDocument();
+
+    // Pause the recurring BTCUSDT rule that had previously triggered -> must show 已暂停 (not 已触发关闭)
+    const btcRow = screen.getByText('突破前高追多').closest('tr') as HTMLTableRowElement;
+    await user.click(within(btcRow).getByRole('button', { name: '暂停' }));
+    const pausedBtcRow = (await screen.findByText('突破前高追多')).closest('tr') as HTMLTableRowElement;
+    expect(within(pausedBtcRow).getByText('已暂停')).toBeInTheDocument();
+    expect(within(pausedBtcRow).getByRole('button', { name: '启用' })).toBeInTheDocument();
+
+    // Re-enable ETHUSDT rule -> returns to 监控中 and 暂停 button
+    await user.click(within(pausedEthRow).getByRole('button', { name: '启用' }));
+    expect(bridge.upsertPriceAlertRule).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        symbol: 'ETHUSDT',
+        note: 'AI用户测试',
+        enabled: true,
+        triggered_at_ms: null,
+      }),
+    );
+    const resumedEthRow = (await screen.findByText('AI用户测试')).closest('tr') as HTMLTableRowElement;
+    expect(within(resumedEthRow).getByText('监控中')).toBeInTheDocument();
+    expect(within(resumedEthRow).getByRole('button', { name: '暂停' })).toBeInTheDocument();
+
+    // Error handling when toggling fails
+    vi.mocked(bridge.upsertPriceAlertRule).mockRejectedValueOnce(new Error('SQLite busy'));
+    await user.click(within(resumedEthRow).getByRole('button', { name: '暂停' }));
+    expect(await screen.findByText(/更新失败：.*SQLite busy/)).toBeInTheDocument();
+  }, 15000);
+
   it('sorts out-of-order live elf-anomaly-event items descending by timestamp and renders StageExtreme bullish/bearish colors accurately', async () => {
     const user = userEvent.setup();
     const hooks: { emitElf?: (item: Awaited<ReturnType<BcmBridge['listElfAnomalies']>>[number]) => void } = {};

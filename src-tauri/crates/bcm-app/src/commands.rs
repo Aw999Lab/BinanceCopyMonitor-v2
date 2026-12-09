@@ -2360,6 +2360,7 @@ pub async fn upsert_price_alert_rule(
     }
     rule.id = rule.id.trim().to_string();
     rule.symbol = sym.to_ascii_uppercase();
+    rule.note = rule.note.trim().to_string();
     state.upsert_price_alert_rule_sync(&rule)
 }
 

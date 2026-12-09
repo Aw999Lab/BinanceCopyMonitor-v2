@@ -116,6 +116,33 @@ function formatSmartPrice(val: number): string {
   return val.toFixed(5);
 }
 
+/** Derive status text, semantic color, and toggle button label for a price alert rule. */
+function getPriceRuleStatusMeta(rule: PriceAlertRule): {
+  label: '监控中' | '已触发关闭' | '已暂停';
+  color: string;
+  toggleLabel: '暂停' | '重开' | '启用';
+} {
+  if (rule.enabled) {
+    return {
+      label: '监控中',
+      color: 'var(--color-Buy)',
+      toggleLabel: '暂停',
+    };
+  }
+  if (rule.one_shot && rule.triggered_at_ms !== null) {
+    return {
+      label: '已触发关闭',
+      color: 'var(--color-TertiaryText)',
+      toggleLabel: '重开',
+    };
+  }
+  return {
+    label: '已暂停',
+    color: 'var(--color-TertiaryText)',
+    toggleLabel: '启用',
+  };
+}
+
 function kindBadgeLabel(kind: AnomalyKind): string {
   switch (kind) {
     case 'RapidPump':
@@ -398,6 +425,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const [rulePhone, setRulePhone] = useState(true);
   const [ruleOneShot, setRuleOneShot] = useState(true);
   const [ruleStatusMsg, setRuleStatusMsg] = useState<string | null>(null);
+  const [busyRuleId, setBusyRuleId] = useState<string | null>(null);
 
   // Editable AnomalyRuleConfig draft
   const [cfgDraft, setCfgDraft] = useState<AnomalyRuleConfig>(ruleConfig);
@@ -576,6 +604,44 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       );
     } catch (err) {
       setRuleStatusMsg(`保存失败：${formatUserErrorZh(err)}`);
+    }
+  };
+
+  const handleTogglePriceRule = async (rule: PriceAlertRule) => {
+    if (busyRuleId) return;
+    setBusyRuleId(rule.id);
+    try {
+      const nextEnabled = !rule.enabled;
+      const next = await bridge.upsertPriceAlertRule({
+        ...rule,
+        enabled: nextEnabled,
+        triggered_at_ms: nextEnabled ? null : rule.triggered_at_ms,
+        created_at_ms: nextEnabled ? Date.now() : rule.created_at_ms,
+      });
+      onRefreshRules(next);
+      setRuleStatusMsg(
+        nextEnabled
+          ? `已启用 ${rule.symbol} 点位预警`
+          : `已暂停 ${rule.symbol} 点位预警（规则已保留，可随时恢复）`,
+      );
+    } catch (err) {
+      setRuleStatusMsg(`更新失败：${formatUserErrorZh(err)}`);
+    } finally {
+      setBusyRuleId((curr) => (curr === rule.id ? null : curr));
+    }
+  };
+
+  const handleDeletePriceRule = async (rule: PriceAlertRule) => {
+    if (busyRuleId) return;
+    setBusyRuleId(rule.id);
+    try {
+      const next = await bridge.deletePriceAlertRule(rule.id);
+      onRefreshRules(next);
+      setRuleStatusMsg(`已删除 ${rule.symbol} 点位预警`);
+    } catch (err) {
+      setRuleStatusMsg(`删除失败：${formatUserErrorZh(err)}`);
+    } finally {
+      setBusyRuleId((curr) => (curr === rule.id ? null : curr));
     }
   };
 
@@ -1381,6 +1447,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>预警目标价格 (USDT)</div>
                 <div className="bn-field num" style={{ height: 36 }}>
                   <input
+                    aria-label="预警目标价格"
                     placeholder="输入预警目标价"
                     value={rulePrice}
                     onChange={(e) => setRulePrice(e.target.value)}
@@ -1391,6 +1458,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>战术备注 (选填)</div>
                 <div className="bn-field" style={{ height: 36 }}>
                   <input
+                    aria-label="战术备注"
                     placeholder="如：突破周线追多"
                     value={ruleNote}
                     onChange={(e) => setRuleNote(e.target.value)}
@@ -1429,72 +1497,88 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               添加点位电话预警
             </button>
 
-            <table className="bn-tbl num" style={{ marginTop: 6 }}>
-              <thead>
-                <tr>
-                  <th>合约</th>
-                  <th>条件与目标价</th>
-                  <th>电话</th>
-                  <th>状态</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rules.map((r) => (
-                  <tr key={r.id}>
-                    <td><b>{r.symbol}</b></td>
-                    <td
-                      style={{
-                        color: r.condition === 'CrossAbove' ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                        fontWeight: 600,
-                      }}
-                    >
-                      {r.condition === 'CrossAbove' ? '>=' : '<='} {formatSmartPrice(r.target_price)}
-                    </td>
-                    <td>{r.phone_call_enabled ? '直呼开启' : '仅弹窗'}</td>
-                    <td style={{ color: r.enabled ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
-                      {r.enabled ? '监控中' : '已触发关闭'}
-                    </td>
-                    <td style={{ display: 'flex', gap: 6 }}>
-                      {!r.enabled && (
-                        <button
-                          type="button"
-                          className="bn-tiny-btn"
-                          onClick={async () => {
-                            const next = await bridge.upsertPriceAlertRule({
-                              ...r,
-                              enabled: true,
-                              triggered_at_ms: null,
-                              created_at_ms: Date.now(),
-                            });
-                            onRefreshRules(next);
+            <div className="bn-table-scroll" style={{ marginTop: 6 }}>
+              <table className="bn-tbl num">
+                <thead>
+                  <tr>
+                    <th>合约</th>
+                    <th>条件与目标价</th>
+                    <th>战术备注</th>
+                    <th>电话</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rules.map((r) => {
+                    const noteText = r.note.trim();
+                    const status = getPriceRuleStatusMeta(r);
+                    const isBusy = busyRuleId !== null;
+                    return (
+                      <tr key={r.id}>
+                        <td style={{ whiteSpace: 'nowrap' }}><b>{r.symbol}</b></td>
+                        <td
+                          style={{
+                            whiteSpace: 'nowrap',
+                            color: r.condition === 'CrossAbove' ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                            fontWeight: 600,
                           }}
                         >
-                          重开
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="bn-tiny-btn"
-                        onClick={async () => {
-                          const next = await bridge.deletePriceAlertRule(r.id);
-                          onRefreshRules(next);
-                        }}
-                      >
-                        删除
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-                {rules.length === 0 && (
-                  <tr>
-                    <td colSpan={5} style={{ color: 'var(--color-TertiaryText)' }}>
-                      暂无自定义点位闹钟，上方输入目标价即可设置半夜破位电话叫醒。
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
+                          {r.condition === 'CrossAbove' ? '>=' : '<='} {formatSmartPrice(r.target_price)}
+                        </td>
+                        <td
+                          style={{
+                            minWidth: 96,
+                            maxWidth: 180,
+                            overflowWrap: 'anywhere',
+                            wordBreak: 'break-word',
+                            color: noteText ? 'var(--color-SecondaryText)' : 'var(--color-TertiaryText)',
+                          }}
+                          title={noteText || undefined}
+                        >
+                          {noteText || '--'}
+                        </td>
+                        <td style={{ whiteSpace: 'nowrap' }}>
+                          {r.phone_call_enabled ? '直呼开启' : '仅弹窗'}
+                        </td>
+                        <td style={{ whiteSpace: 'nowrap', color: status.color }}>
+                          {status.label}
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'nowrap' }}>
+                            <button
+                              type="button"
+                              className="bn-tiny-btn"
+                              style={{ whiteSpace: 'nowrap' }}
+                              disabled={isBusy}
+                              onClick={() => void handleTogglePriceRule(r)}
+                            >
+                              {status.toggleLabel}
+                            </button>
+                            <button
+                              type="button"
+                              className="bn-tiny-btn"
+                              style={{ whiteSpace: 'nowrap' }}
+                              disabled={isBusy}
+                              onClick={() => void handleDeletePriceRule(r)}
+                            >
+                              删除
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {rules.length === 0 && (
+                    <tr>
+                      <td colSpan={6} style={{ color: 'var(--color-TertiaryText)' }}>
+                        暂无自定义点位闹钟，上方输入目标价即可设置半夜破位电话叫醒。
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
 
           <div className="ar-card num" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
