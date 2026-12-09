@@ -402,14 +402,35 @@ pub fn parse_anomaly_ws_frame(raw: &str, min_whale_usdt: f64) -> Option<AnomalyW
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?
                 .to_ascii_uppercase();
-            let qty = parse_finite_f64(ord.get("q")).filter(|&q| q > 0.0)?;
-            let price = parse_finite_f64(ord.get("ap"))
+            let status = ord
+                .get("X")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .map(str::to_ascii_uppercase);
+            if matches!(
+                status.as_deref(),
+                Some("NEW" | "CANCELED" | "CANCELLED" | "EXPIRED" | "REJECTED" | "EXPIRED_IN_MATCH")
+            ) {
+                return None;
+            }
+            // Prefer last filled qty ("l"); fall back to accumulated filled qty ("z"),
+            // and allow "q" only when synthetic/legacy FILLED fixtures omit both "l" and "z".
+            let has_l = !matches!(ord.get("l"), None | Some(serde_json::Value::Null));
+            let has_z = !matches!(ord.get("z"), None | Some(serde_json::Value::Null));
+            let qty = if has_l {
+                parse_f64_val(ord.get("l")).filter(|&q| q > 0.0)?
+            } else if has_z {
+                parse_f64_val(ord.get("z")).filter(|&q| q > 0.0)?
+            } else if status.as_deref() == Some("FILLED") {
+                parse_f64_val(ord.get("q")).filter(|&q| q > 0.0)?
+            } else {
+                return None;
+            };
+            let price = parse_f64_val(ord.get("ap"))
                 .filter(|&p| p > 0.0)
-                .or_else(|| parse_finite_f64(ord.get("p")).filter(|&p| p > 0.0))?;
-            let timestamp_ms = ord
-                .get("T")
-                .or_else(|| data.get("E"))
-                .and_then(|v| v.as_i64())
+                .or_else(|| parse_f64_val(ord.get("p")).filter(|&p| p > 0.0))?;
+            let timestamp_ms = parse_i64_val(ord.get("T"))
+                .or_else(|| parse_i64_val(data.get("E")))
                 .unwrap_or(0);
             let notional_usdt = compute_futures_notional_usdt(&symbol, price, qty);
             if !notional_usdt.is_finite() || notional_usdt <= 0.0 {
@@ -431,17 +452,15 @@ pub fn parse_anomaly_ws_frame(raw: &str, min_whale_usdt: f64) -> Option<AnomalyW
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?
                 .to_ascii_uppercase();
-            let price = parse_finite_f64(data.get("p")).filter(|&p| p > 0.0)?;
-            let qty = parse_finite_f64(data.get("q")).filter(|&q| q > 0.0)?;
+            let price = parse_f64_val(data.get("p")).filter(|&p| p > 0.0)?;
+            let qty = parse_f64_val(data.get("q")).filter(|&q| q > 0.0)?;
             let notional = compute_futures_notional_usdt(&symbol, price, qty);
             if !notional.is_finite() || notional < min_whale_usdt.max(1.0) {
                 return None;
             }
             let is_buyer_maker = data.get("m").and_then(|v| v.as_bool()).unwrap_or(false);
-            let timestamp_ms = data
-                .get("T")
-                .or_else(|| data.get("E"))
-                .and_then(|v| v.as_i64())
+            let timestamp_ms = parse_i64_val(data.get("T"))
+                .or_else(|| parse_i64_val(data.get("E")))
                 .unwrap_or(0);
             Some(AnomalyWsEvent::WhaleAggTrade(AggTradeSample {
                 symbol,
@@ -726,20 +745,6 @@ pub fn spawn_anomaly_ws_stream_with_idle_timeout_and_status(
     })
 }
 
-fn parse_finite_f64(val: Option<&serde_json::Value>) -> Option<f64> {
-    let raw = val?;
-    let parsed = match raw {
-        serde_json::Value::String(s) => s.parse::<f64>().ok()?,
-        serde_json::Value::Number(n) => n.as_f64()?,
-        _ => return None,
-    };
-    if parsed.is_finite() {
-        Some(parsed)
-    } else {
-        None
-    }
-}
-
 pub fn parse_mini_ticker_frame(raw_json: &str) -> Vec<TickerTick> {
     let Ok(root) = serde_json::from_str::<serde_json::Value>(raw_json) else {
         return Vec::new();
@@ -760,28 +765,29 @@ pub fn parse_mini_ticker_frame(raw_json: &str) -> Vec<TickerTick> {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase)
         else {
             continue;
         };
-        let Some(last_price) = parse_finite_f64(item.get("c")) else {
+        let Some(last_price) = parse_f64_val(item.get("c")).filter(|&v| v > 0.0) else {
             continue;
         };
-        let Some(open_price) = parse_finite_f64(item.get("o")) else {
+        let Some(open_price) = parse_f64_val(item.get("o")).filter(|&v| v >= 0.0) else {
             continue;
         };
-        let Some(high_price) = parse_finite_f64(item.get("h")) else {
+        let Some(high_price) = parse_f64_val(item.get("h")).filter(|&v| v >= 0.0) else {
             continue;
         };
-        let Some(low_price) = parse_finite_f64(item.get("l")) else {
+        let Some(low_price) = parse_f64_val(item.get("l")).filter(|&v| v >= 0.0) else {
             continue;
         };
-        let Some(quote_volume) = parse_finite_f64(item.get("q")) else {
+        let Some(quote_volume) = parse_f64_val(item.get("q")).filter(|&v| v >= 0.0) else {
             continue;
         };
-        let event_time_ms = item.get("E").and_then(|v| v.as_i64()).unwrap_or(0);
+        let event_time_ms = parse_i64_val(item.get("E")).unwrap_or(0);
 
         out.push(TickerTick {
-            symbol: symbol.to_string(),
+            symbol,
             last_price,
             open_price,
             high_price,
@@ -2453,5 +2459,77 @@ mod tests {
             }
             _ => panic!("expected Liquidation"),
         }
+    }
+
+    #[test]
+    fn test_force_order_uses_last_filled_qty_filters_unfilled_and_parses_string_ts() {
+        // Partial fill #1: original q=100, last filled l=2, accumulated z=2 -> must use l=2 ($180k, not $9M)
+        let partial_1 = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":"1796454000000","o":{"s":"btcusdt","S":"sell","o":"LIMIT","q":"100.0","l":"2.0","z":"2.0","p":"90000.0","ap":"90000.0","X":"PARTIALLY_FILLED","T":"1796454000005"}}}"#;
+        let ev1 = parse_anomaly_ws_frame(partial_1, 250_000.0).expect("partial 1");
+        match ev1 {
+            AnomalyWsEvent::Liquidation(l) => {
+                assert_eq!(l.symbol, "BTCUSDT");
+                assert_eq!(l.side, "SELL");
+                assert!((l.qty - 2.0).abs() < 1e-9);
+                assert!((l.notional_usdt - 180_000.0).abs() < 1e-6);
+                assert_eq!(l.timestamp_ms, 1_796_454_000_005);
+            }
+            _ => panic!("expected Liquidation"),
+        }
+
+        // Partial fill #2: original q=100, last filled l=3, accumulated z=5 -> must use l=3 ($270k)
+        let partial_2 = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1796454001000,"o":{"s":"BTCUSDT","S":"SELL","o":"LIMIT","q":"100.0","l":"3.0","z":"5.0","p":"90000.0","ap":"90000.0","X":"PARTIALLY_FILLED","T":1796454001005}}}"#;
+        let ev2 = parse_anomaly_ws_frame(partial_2, 250_000.0).expect("partial 2");
+        match ev2 {
+            AnomalyWsEvent::Liquidation(l) => {
+                assert!((l.qty - 3.0).abs() < 1e-9);
+                assert!((l.notional_usdt - 270_000.0).abs() < 1e-6);
+            }
+            _ => panic!("expected Liquidation"),
+        }
+
+        // Unfilled NEW / EXPIRED (l=0) must be ignored
+        let unfilled_new = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1796454002000,"o":{"s":"BTCUSDT","S":"SELL","o":"LIMIT","q":"100.0","l":"0","z":"0","p":"90000.0","ap":"0","X":"NEW","T":1796454002005}}}"#;
+        assert!(parse_anomaly_ws_frame(unfilled_new, 250_000.0).is_none());
+
+        let expired_zero_fill = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1796454003000,"o":{"s":"BTCUSDT","S":"SELL","o":"LIMIT","q":"100.0","l":"0","z":"5.0","p":"90000.0","ap":"90000.0","X":"EXPIRED","T":1796454003005}}}"#;
+        assert!(parse_anomaly_ws_frame(expired_zero_fill, 250_000.0).is_none());
+
+        // NEW without l must also be ignored
+        let new_no_l = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1796454003500,"o":{"s":"BTCUSDT","S":"SELL","o":"LIMIT","q":"100.0","p":"90000.0","ap":"90000.0","X":"NEW","T":1796454003505}}}"#;
+        assert!(parse_anomaly_ws_frame(new_no_l, 250_000.0).is_none());
+
+        // Fallback to z when l is omitted or null on valid PARTIALLY_FILLED/FILLED status
+        let only_z = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1796454004000,"o":{"s":"BTCUSDT","S":"SELL","o":"LIMIT","q":"100.0","l":null,"z":"4.0","p":"90000.0","ap":"90000.0","X":"PARTIALLY_FILLED","T":1796454004005}}}"#;
+        let ev_z = parse_anomaly_ws_frame(only_z, 250_000.0).expect("only_z");
+        match ev_z {
+            AnomalyWsEvent::Liquidation(l) => assert!((l.qty - 4.0).abs() < 1e-9),
+            _ => panic!("expected Liquidation"),
+        }
+
+        // aggTrade string timestamp T/E must also parse
+        let agg_str_ts = r#"{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":"1796454005000","s":"btcusdt","p":"90000.0","q":"5.0","T":"1796454005005","m":false}}"#;
+        match parse_anomaly_ws_frame(agg_str_ts, 250_000.0).expect("aggTrade string ts") {
+            AnomalyWsEvent::WhaleAggTrade(w) => {
+                assert_eq!(w.symbol, "BTCUSDT");
+                assert_eq!(w.timestamp_ms, 1_796_454_005_005);
+            }
+            _ => panic!("expected WhaleAggTrade"),
+        }
+    }
+
+    #[test]
+    fn test_parse_mini_ticker_frame_filters_invalid_prices_uppercases_and_parses_string_e() {
+        let raw = r#"[
+            {"e":"24hrMiniTicker","E":"1700000001000","s":"btcusdt","c":"95000.5","o":"94000.0","h":"96000.0","l":"93000.0","q":"1000000.0"},
+            {"e":"24hrMiniTicker","E":1700000001001,"s":"ZEROUSDT","c":"0","o":"10.0","h":"10.0","l":"10.0","q":"100.0"},
+            {"e":"24hrMiniTicker","E":1700000001002,"s":"NEGUSDT","c":"-5.0","o":"10.0","h":"10.0","l":"10.0","q":"100.0"},
+            {"e":"24hrMiniTicker","E":1700000001003,"s":"NEGVOLUSDT","c":"10.0","o":"10.0","h":"10.0","l":"10.0","q":"-1.0"},
+            {"e":"24hrMiniTicker","E":1700000001004,"s":"NEGOPENUSDT","c":"10.0","o":"-1.0","h":"10.0","l":"10.0","q":"10.0"}
+        ]"#;
+        let ticks = parse_mini_ticker_frame(raw);
+        assert_eq!(ticks.len(), 1, "only valid positive tick should pass, got {:?}", ticks);
+        assert_eq!(ticks[0].symbol, "BTCUSDT");
+        assert_eq!(ticks[0].event_time_ms, 1_700_000_001_000);
     }
 }

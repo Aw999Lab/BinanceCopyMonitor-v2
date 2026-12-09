@@ -245,6 +245,31 @@ fn major_integer_step(symbol: &str, price: f64) -> Option<f64> {
     }
 }
 
+fn crossed_tier_boundary(symbol: &str, anchor_p: f64, price: f64) -> Option<f64> {
+    let sym = symbol.trim().to_ascii_uppercase();
+    let boundaries: &[f64] = if sym.starts_with("BTC") || sym.starts_with("ETH") {
+        &[]
+    } else if sym.starts_with("SOL") || sym.starts_with("BNB") {
+        &[100.0]
+    } else {
+        &[10_000.0, 1_000.0, 100.0]
+    };
+    if price > anchor_p {
+        boundaries
+            .iter()
+            .copied()
+            .find(|&b| anchor_p < b && price >= b)
+    } else if price < anchor_p {
+        boundaries
+            .iter()
+            .rev()
+            .copied()
+            .find(|&b| anchor_p >= b && price < b)
+    } else {
+        None
+    }
+}
+
 fn is_on_integer_fence(price: f64, step: f64) -> bool {
     let nearest_k = (price / step).round() as i64;
     let nearest_lvl = (nearest_k as f64) * step;
@@ -654,10 +679,23 @@ impl ShortTermElfEngine {
                         }
                     }
                     _ => {
+                        let prev_bucket = win.minute_vols.back().map(|x| x.0);
+                        let mut gap_tainted = false;
+                        if let Some(prev_b) = prev_bucket {
+                            if min_bucket > prev_b + 1 {
+                                gap_tainted = true;
+                                let missing = (min_bucket - prev_b - 1).min(8);
+                                for b in (min_bucket - missing)..min_bucket {
+                                    win.minute_vols.push_back((b, 0.0, true));
+                                }
+                            } else if min_bucket < prev_b {
+                                gap_tainted = true;
+                            }
+                        }
                         win.minute_vols.push_back((
                             min_bucket,
                             qv_delta,
-                            is_initial_tick || rolloff_tainted,
+                            is_initial_tick || rolloff_tainted || gap_tainted,
                         ));
                         while win.minute_vols.len() > 8 {
                             win.minute_vols.pop_front();
@@ -855,15 +893,24 @@ impl ShortTermElfEngine {
                 };
 
                 if let Some(anchor_p) = anchor_opt {
-                    let prev_idx = (anchor_p / step).floor() as i64;
-                    let curr_idx = (price / step).floor() as i64;
-                    if curr_idx != prev_idx {
-                        let is_up = price > anchor_p;
-                        let crossed_level = if is_up {
-                            (curr_idx as f64) * step
+                    let is_up = price > anchor_p;
+                    let crossed_opt =
+                        if let Some(tier_lvl) = crossed_tier_boundary(&sym, anchor_p, price) {
+                            Some(tier_lvl)
                         } else {
-                            (prev_idx as f64) * step
+                            let prev_idx = (anchor_p / step).floor() as i64;
+                            let curr_idx = (price / step).floor() as i64;
+                            if curr_idx != prev_idx {
+                                Some(if is_up {
+                                    (curr_idx as f64) * step
+                                } else {
+                                    (prev_idx as f64) * step
+                                })
+                            } else {
+                                None
+                            }
                         };
+                    if let Some(crossed_level) = crossed_opt {
                         let lvl_i64 = crossed_level.round() as i64;
                         let int_cd_ms = cd_ms.max(INTEGER_BREAKOUT_MIN_COOLDOWN_MS);
                         let state_key = (sym.clone(), lvl_i64);
@@ -2642,5 +2689,181 @@ mod tests {
             &cfg,
         );
         assert!(small_agg.is_none());
+    }
+
+    #[test]
+    fn test_volume_surge_taints_multi_minute_silence_gap() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![];
+
+        // Seed initial minute (bucket 1) + 3 clean consecutive 1m buckets (buckets 2, 3, 4) with +100k/min
+        for (idx, qv) in [
+            1_000_000.0,
+            1_100_000.0,
+            1_200_000.0,
+            1_300_000.0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = 60_000 * ((idx as i64) + 1);
+            let out = engine.ingest_ticker(
+                &mk_tick("ALTUSDT", 10.0, 10.5, 9.5, qv, ts),
+                &cfg,
+                &mut rules,
+            );
+            assert!(
+                !out.iter().any(|e| e.item.kind == AnomalyKind::VolumeSurge),
+                "Normal 1m baseline must not emit VolumeSurge at step {idx}"
+            );
+        }
+
+        // 5-minute silence gap (skip buckets 5, 6, 7, 8), next tick arrives at bucket 9 with +500k accumulated over 5 mins
+        let gap_out = engine.ingest_ticker(
+            &mk_tick("ALTUSDT", 10.05, 10.5, 9.5, 1_800_000.0, 60_000 * 9),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            !gap_out.iter().any(|e| e.item.kind == AnomalyKind::VolumeSurge),
+            "Multi-minute silence gap aggregating 5m volume into 1 bucket must NOT emit false VolumeSurge"
+        );
+
+        // Three clean consecutive 1m buckets (10, 11, 12 at +100k) re-establish a 3-minute baseline
+        for b in [10_i64, 11, 12] {
+            let clean_out = engine.ingest_ticker(
+                &mk_tick(
+                    "ALTUSDT",
+                    10.05 + (b - 9) as f64 * 0.01,
+                    10.5,
+                    9.5,
+                    1_800_000.0 + (b - 9) as f64 * 100_000.0,
+                    60_000 * b,
+                ),
+                &cfg,
+                &mut rules,
+            );
+            assert!(
+                !clean_out
+                    .iter()
+                    .any(|e| e.item.kind == AnomalyKind::VolumeSurge),
+                "Normal +100k at bucket {b} must not emit VolumeSurge"
+            );
+        }
+
+        // A genuine single-minute surge (+600k in bucket 13 vs clean 100k/min baseline) MUST emit VolumeSurge
+        let real_surge = engine.ingest_ticker(
+            &mk_tick("ALTUSDT", 10.09, 10.5, 9.5, 2_700_000.0, 60_000 * 13),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            real_surge
+                .iter()
+                .any(|e| e.item.kind == AnomalyKind::VolumeSurge),
+            "Genuine single-minute surge after recovering clean baseline must emit VolumeSurge"
+        );
+    }
+
+    #[test]
+    fn test_integer_breakout_tier_boundary_crossing_emits_tier_milestone() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![];
+
+        // 1) SOLUSDT drops across $100 tier boundary (115 -> 95): must report 100, NOT 110
+        assert!(engine
+            .ingest_ticker(
+                &mk_tick("SOLUSDT", 115.0, 120.0, 90.0, 1e8, 10_000),
+                &cfg,
+                &mut rules,
+            )
+            .is_empty());
+        let sol_drop = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 95.0, 120.0, 90.0, 1.01e8, 20_000),
+            &cfg,
+            &mut rules,
+        );
+        let sol_int = sol_drop
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::IntegerBreakout)
+            .expect("SOLUSDT 115 -> 95 must emit IntegerBreakout");
+        assert!(!sol_int.item.is_bullish);
+        assert!(
+            sol_int.item.headline.contains("向下失守整数关口 100"),
+            "SOLUSDT 115 -> 95 must report 100 (not 110): {}",
+            sol_int.item.headline
+        );
+
+        // 2) Generic symbol drops across $1,000 tier boundary (1050 -> 953): must report 1,000 (not 1,050)
+        assert!(engine
+            .ingest_ticker(
+                &mk_tick("AVAXUSDT", 1_050.0, 1_100.0, 900.0, 1e8, 10_000),
+                &cfg,
+                &mut rules,
+            )
+            .is_empty());
+        let avax_drop_1k = engine.ingest_ticker(
+            &mk_tick("AVAXUSDT", 953.0, 1_100.0, 900.0, 1.01e8, 20_000),
+            &cfg,
+            &mut rules,
+        );
+        let avax_int_1k = avax_drop_1k
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::IntegerBreakout)
+            .expect("AVAXUSDT 1050 -> 953 must emit IntegerBreakout");
+        assert!(
+            avax_int_1k.item.headline.contains("向下失守整数关口 1,000"),
+            "AVAXUSDT 1050 -> 953 must report 1,000: {}",
+            avax_int_1k.item.headline
+        );
+
+        // 3) Generic symbol drops across $10,000 tier boundary (10,500 -> 9,530): must report 10,000 (not 10,500)
+        assert!(engine
+            .ingest_ticker(
+                &mk_tick("YFIUSDT", 10_500.0, 11_000.0, 9_000.0, 1e8, 10_000),
+                &cfg,
+                &mut rules,
+            )
+            .is_empty());
+        let yfi_drop_10k = engine.ingest_ticker(
+            &mk_tick("YFIUSDT", 9_530.0, 11_000.0, 9_000.0, 1.01e8, 20_000),
+            &cfg,
+            &mut rules,
+        );
+        let yfi_int_10k = yfi_drop_10k
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::IntegerBreakout)
+            .expect("YFIUSDT 10500 -> 9530 must emit IntegerBreakout");
+        assert!(
+            yfi_int_10k
+                .item
+                .headline
+                .contains("向下失守整数关口 10,000"),
+            "YFIUSDT 10500 -> 9530 must report 10,000: {}",
+            yfi_int_10k.item.headline
+        );
+    }
+
+    #[test]
+    fn test_ingest_liquidation_rejects_non_positive_timestamp() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+
+        let zero_ts = engine.ingest_liquidation(
+            &LiquidationOrderTick {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                price: 90_000.0,
+                qty: 5.0,
+                notional_usdt: 450_000.0,
+                timestamp_ms: 0,
+            },
+            &cfg,
+        );
+        assert!(zero_ts.is_none());
+        assert_eq!(engine.liq_cascades_len(), 0);
+        assert_eq!(engine.cooldowns_len(), 0);
     }
 }
