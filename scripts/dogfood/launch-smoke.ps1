@@ -22,7 +22,7 @@ if (-not (Find-PlaywrightCoreDir -RepoRoot $RepoRoot) -and $env:BCM_DOGFOOD_NO_N
     exit 2
 }
 
-$activePeer = Get-ConcurrentDogfoodProcess
+$activePeer = Get-ConcurrentDogfoodProcess -Port $Port
 if ($activePeer.Count -gt 0) {
     Write-Host ("BLOCKED: Concurrent dogfood/smoke process detected (PID={0})." -f (($activePeer | ForEach-Object { $_.ProcessId }) -join ",")) -ForegroundColor Yellow
     exit 2
