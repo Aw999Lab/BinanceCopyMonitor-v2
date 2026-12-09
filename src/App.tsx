@@ -1154,6 +1154,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             bridge={bridge}
             activeSymbol={dataSymbol}
             onChangeSymbol={setDataSymbol}
+            onJumpToFuturesChart={handleJumpToFuturesChart}
             elfItems={elfAnomalies}
             liveLiqs={liveLiqs}
             rules={priceRules}
