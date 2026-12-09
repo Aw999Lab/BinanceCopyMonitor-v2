@@ -1682,8 +1682,30 @@ html.bn-drawer-open body {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 760px;
+  position: sticky;
+  top: 76px;
+  max-height: clamp(320px, calc(100vh - 280px), 760px);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-Line) transparent;
+}
+
+.ac-syllabus::-webkit-scrollbar {
+  width: 6px;
+}
+
+.ac-syllabus::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ac-syllabus::-webkit-scrollbar-thumb {
+  background: var(--color-Line);
+  border-radius: 3px;
+}
+
+.ac-syllabus::-webkit-scrollbar-thumb:hover {
+  background: var(--color-InputLine);
 }
 
 .ac-lesson-item {
@@ -1694,6 +1716,7 @@ html.bn-drawer-open body {
   text-align: left;
   color: var(--color-PrimaryText);
   cursor: pointer;
+  flex-shrink: 0;
 }
 
 .ac-lesson-item:hover {
@@ -1748,6 +1771,7 @@ html.bn-drawer-open body {
     grid-template-columns: 1fr;
   }
   .ac-syllabus {
+    position: static;
     max-height: 280px;
   }
 }
