@@ -1581,6 +1581,47 @@ html.bn-drawer-open body {
   gap: 5px;
 }
 
+.ar-elf-card-clickable {
+  cursor: pointer;
+  transition: border-color 150ms linear, background-color 150ms linear;
+}
+
+.ar-elf-card-clickable:hover {
+  border-color: var(--color-PrimaryYellow);
+}
+
+.ar-elf-card-active {
+  border-color: var(--color-PrimaryYellow);
+}
+
+.ar-sym-btn {
+  appearance: none;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: var(--color-PrimaryText);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  text-decoration: underline;
+  text-decoration-color: var(--color-Line);
+  text-underline-offset: 2px;
+}
+
+.ar-sym-btn:hover,
+.ar-sym-btn:focus-visible {
+  color: var(--color-PrimaryYellow);
+  text-decoration-color: var(--color-PrimaryYellow);
+}
+
+table.bn-tbl.ar-compact-tbl th,
+table.bn-tbl.ar-compact-tbl td {
+  padding: 8px 6px;
+}
+
 @media (max-width: 767px) {
   .ar-container {
     padding: 12px 12px calc(74px + env(safe-area-inset-bottom));

@@ -41,6 +41,7 @@ interface AnomalyRadarProps {
   bridge: BcmBridge;
   activeSymbol?: string;
   onChangeSymbol?: (symbol: string) => void;
+  onJumpToFuturesChart?: (symbol: string) => void;
   elfItems: ElfAnomalyItem[];
   liveLiqs: LiquidationOrderTick[];
   rules: PriceAlertRule[];
@@ -111,8 +112,116 @@ function parseAnomalyNumericField(
   return Math.max(field.min, normalized);
 }
 
+const OI_HELP_TEXT =
+  '统计全市场未平仓合约总名义价值（USDT）及近 5m / 1h 变化。量价组合口诀：价涨增仓（新多进场趋势延续）、价涨减仓（空头平仓反抽易衰竭）、价跌增仓（新空压盘抛压加重）、价跌减仓（多头出清接近尾声）。';
+const FUNDING_HELP_TEXT =
+  '永续合约锚定现货的周期性资金费用，按合约真实结算周期（1h / 4h / 8h）折算年化。正费率由多头向空头付费，高正年化提示多头拥挤与回落风险；负费率由空头向多头付费，高负年化提示空头拥挤与轧空风险。';
+const TOP_TRADER_LS_HELP_TEXT =
+  '统计口径：币安 topLongShortPositionRatio 接口（按保证金前 20% 大户的「持仓量」多空占比计算，而非账户人数口径），多空比 = 多头持仓占比 ÷ 空头持仓占比，用于观察头部资金真实仓位偏向。';
+const TAKER_BS_HELP_TEXT =
+  '统计口径：Taker 主动买入成交量 ÷ 主动卖出成交量（反映市价吃单即时攻防力度，非挂单盘口深度）。比值 > 1 表示主动买盘占优；< 1 表示主动砸盘卖压占优。';
+const LIQ_MAGNET_HELP_TEXT =
+  '基于当前合约持仓量（OI）、大户持仓多空比与标记价，估算 10x~100x 高倍多空仓位最集中的强平价格区间。价格靠近密集区时易触发连环强平扫流动性（插针/磁吸效应），仅供避开扎堆止损位参考，非实盘挂单簿。';
 const LIQ_1H_HELP_TEXT =
   '默认仅累计客户端本次启动后经 !forceOrder@arr WebSocket 实时捕获的最近 1 小时爆仓金额，刚打开时显示 $0 不代表启动前全网零强平；在设置中配置 CoinGlass API Key 后可补全全网 1H 历史爆仓统计。';
+
+function FundingLeaderboardCard({
+  title,
+  items,
+  positive,
+  onSelectSymbol,
+  onJumpToFuturesChart,
+}: {
+  title: string;
+  items: DerivativesOverview['funding_top_positive'];
+  positive: boolean;
+  onSelectSymbol: (symbol: string) => void;
+  onJumpToFuturesChart?: (symbol: string) => void;
+}) {
+  return (
+    <div className="ar-card">
+      <div style={{ fontWeight: 700, marginBottom: 8 }}>{title}</div>
+      <div className="bn-table-scroll">
+        <table className="bn-tbl ar-compact-tbl">
+          <thead>
+            <tr>
+              <th>永续合约</th>
+              <th>周期</th>
+              <th>标记价</th>
+              <th>当期费率</th>
+              <th>年化</th>
+              {onJumpToFuturesChart && <th>操作</th>}
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((item) => {
+              const annualized = computeAnnualizedFundingPct(
+                item.funding_rate_pct,
+                item.funding_interval_hours,
+              ).toFixed(1);
+              return (
+                <tr
+                  key={item.symbol}
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => onSelectSymbol(item.symbol)}
+                >
+                  <td>
+                    <button
+                      type="button"
+                      className="ar-sym-btn"
+                      aria-label={`切换雷达至 ${item.symbol}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectSymbol(item.symbol);
+                      }}
+                    >
+                      <b>{item.symbol}</b>
+                    </button>
+                  </td>
+                  <td>
+                    <span className="bn-badge-tag">
+                      {sanitizeFundingIntervalHours(item.funding_interval_hours)}h
+                    </span>
+                  </td>
+                  <td>{formatSmartPrice(item.mark_price, undefined, item.symbol)}</td>
+                  <td
+                    style={{
+                      color: getFundingRateVisualMeta(item.funding_rate_pct).color,
+                      fontWeight: 600,
+                    }}
+                  >
+                    {positive ? '+' : ''}
+                    {item.funding_rate_pct.toFixed(4)}%
+                  </td>
+                  <td>
+                    {positive ? '+' : ''}
+                    {annualized}%
+                  </td>
+                  {onJumpToFuturesChart && (
+                    <td>
+                      <button
+                        type="button"
+                        className="bn-tiny-btn"
+                        style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                        aria-label={`查看 ${item.symbol} 合约K线`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onJumpToFuturesChart(item.symbol);
+                        }}
+                      >
+                        K线→
+                      </button>
+                    </td>
+                  )}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
 
 function renderLiquidationBandRow(
   b: DerivativesOverview['liquidation_bands'][number],
@@ -426,6 +535,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   bridge,
   activeSymbol,
   onChangeSymbol,
+  onJumpToFuturesChart,
   elfItems,
   liveLiqs,
   rules,
@@ -843,6 +953,15 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           >
             {loading ? '同步中...' : '刷新'}
           </button>
+          {onJumpToFuturesChart && (
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              onClick={() => onJumpToFuturesChart(symbol)}
+            >
+              {symbol} K线→
+            </button>
+          )}
         </div>
       </div>
 
@@ -892,8 +1011,18 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           {/* 6-Metric CoinGlass KPI Strip in 1:1 Binance Cards */}
           <div className="ar-kpi-grid num">
             <div className="ar-kpi-card">
-              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                {symbol} 合约持仓量 (OI)
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  flexWrap: 'wrap',
+                  color: 'var(--color-TertiaryText)',
+                  fontSize: 11,
+                }}
+              >
+                <span>{symbol} 合约持仓量 (OI)</span>
+                <HelpTip label="合约持仓量 (OI)" text={OI_HELP_TEXT} />
               </span>
               <b style={{ fontSize: 16 }}>
                 {overview ? formatCompactUsd(overview.current_oi_usdt) : '--'}
@@ -926,7 +1055,10 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
             <div className="ar-kpi-card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
-                <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>实时资金费率 / 年化</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                  <span>实时资金费率 / 年化</span>
+                  <HelpTip label="实时资金费率 / 年化" text={FUNDING_HELP_TEXT} />
+                </span>
                 {overview && (
                   <span className="bn-badge-tag">
                     {sanitizeFundingIntervalHours(overview.funding_interval_hours)}h结算
@@ -953,7 +1085,13 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             </div>
 
             <div className="ar-kpi-card">
-              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>大户持仓多空比</span>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                  <span>大户持仓多空比</span>
+                  <HelpTip label="大户持仓多空比" text={TOP_TRADER_LS_HELP_TEXT} />
+                </span>
+                <span className="bn-badge-tag">持仓量口径</span>
+              </div>
               <b style={{ fontSize: 16 }}>{overview ? overview.top_trader_ls_ratio.toFixed(2) : '--'}</b>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
                 <span style={{ color: 'var(--color-Buy)' }}>
@@ -966,7 +1104,10 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             </div>
 
             <div className="ar-kpi-card">
-              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>主动吃单买卖比</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                <span>主动吃单买卖比</span>
+                <HelpTip label="主动吃单买卖比" text={TAKER_BS_HELP_TEXT} />
+              </span>
               <b style={{ fontSize: 16 }}>{overview ? overview.taker_bs_ratio.toFixed(2) : '--'}</b>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
                 <span style={{ color: 'var(--color-Buy)' }}>
@@ -1031,8 +1172,9 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                     marginBottom: 12,
                   }}
                 >
-                  <span style={{ fontSize: 15, fontWeight: 700 }}>
-                    {symbol} 清算密集磁吸墙 (本地 OI × 多空比高倍筹码分布估算)
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 15, fontWeight: 700 }}>
+                    <span>{symbol} 清算密集磁吸墙 (本地 OI × 多空比高倍筹码分布估算)</span>
+                    <HelpTip label="清算密集磁吸墙" text={LIQ_MAGNET_HELP_TEXT} />
                   </span>
                   <span style={{ color: 'var(--color-TertiaryText)', fontSize: 12 }}>
                     已同步至合约 K 线叠图图层
@@ -1148,98 +1290,20 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
               {/* Extreme Positive & Negative Funding Leaderboards */}
               <div className="ar-two-col num">
-                <div className="ar-card">
-                  <div style={{ fontWeight: 700, marginBottom: 8 }}>
-                    正向资金费率极值排行 (多头拥挤)
-                  </div>
-                  <div className="bn-table-scroll">
-                    <table className="bn-tbl">
-                      <thead>
-                        <tr>
-                          <th>永续合约</th>
-                          <th>周期</th>
-                          <th>标记价</th>
-                          <th>当期费率</th>
-                          <th>年化</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {(overview?.funding_top_positive ?? []).map((item) => (
-                          <tr
-                            key={item.symbol}
-                            style={{ cursor: 'pointer' }}
-                            onClick={() => selectSymbol(item.symbol)}
-                          >
-                            <td><b>{item.symbol}</b></td>
-                            <td>
-                              <span className="bn-badge-tag">
-                                {sanitizeFundingIntervalHours(item.funding_interval_hours)}h
-                              </span>
-                            </td>
-                            <td>{formatSmartPrice(item.mark_price, undefined, item.symbol)}</td>
-                            <td style={{ color: getFundingRateVisualMeta(item.funding_rate_pct).color, fontWeight: 600 }}>
-                              +{item.funding_rate_pct.toFixed(4)}%
-                            </td>
-                            <td>
-                              +
-                              {computeAnnualizedFundingPct(
-                                item.funding_rate_pct,
-                                item.funding_interval_hours,
-                              ).toFixed(1)}
-                              %
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-
-                <div className="ar-card">
-                  <div style={{ fontWeight: 700, marginBottom: 8 }}>
-                    负向资金费率极值排行 (空头付费 / 防轧空)
-                  </div>
-                  <div className="bn-table-scroll">
-                    <table className="bn-tbl">
-                      <thead>
-                        <tr>
-                          <th>永续合约</th>
-                          <th>周期</th>
-                          <th>标记价</th>
-                          <th>当期费率</th>
-                          <th>年化</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {(overview?.funding_top_negative ?? []).map((item) => (
-                          <tr
-                            key={item.symbol}
-                            style={{ cursor: 'pointer' }}
-                            onClick={() => selectSymbol(item.symbol)}
-                          >
-                            <td><b>{item.symbol}</b></td>
-                            <td>
-                              <span className="bn-badge-tag">
-                                {sanitizeFundingIntervalHours(item.funding_interval_hours)}h
-                              </span>
-                            </td>
-                            <td>{formatSmartPrice(item.mark_price, undefined, item.symbol)}</td>
-                            <td style={{ color: getFundingRateVisualMeta(item.funding_rate_pct).color, fontWeight: 600 }}>
-                              {item.funding_rate_pct.toFixed(4)}%
-                            </td>
-                            <td>
-                              {computeAnnualizedFundingPct(
-                                item.funding_rate_pct,
-                                item.funding_interval_hours,
-                              ).toFixed(1)}
-                              %
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
+                <FundingLeaderboardCard
+                  title="正向资金费率极值排行 (多头拥挤)"
+                  items={overview?.funding_top_positive ?? []}
+                  positive
+                  onSelectSymbol={selectSymbol}
+                  onJumpToFuturesChart={onJumpToFuturesChart}
+                />
+                <FundingLeaderboardCard
+                  title="负向资金费率极值排行 (空头付费 / 防轧空)"
+                  items={overview?.funding_top_negative ?? []}
+                  positive={false}
+                  onSelectSymbol={selectSymbol}
+                  onJumpToFuturesChart={onJumpToFuturesChart}
+                />
               </div>
 
               {/* Live Forced Liquidations Stream */}
@@ -1248,7 +1312,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   全市场实时强平爆仓流水 (!forceOrder@arr)
                 </div>
                 <div className="bn-table-scroll">
-                  <table className="bn-tbl">
+                  <table className="bn-tbl ar-compact-tbl">
                     <thead>
                       <tr>
                         <th>时间</th>
@@ -1256,15 +1320,32 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                         <th>强平类型</th>
                         <th>执行价格</th>
                         <th>强平名义金额</th>
+                        {onJumpToFuturesChart && <th>操作</th>}
                       </tr>
                     </thead>
                     <tbody>
                       {mergedLiqs.map((liq, idx) => {
                         const isLongLiq = liq.side.toUpperCase() === 'SELL';
                         return (
-                          <tr key={`${liq.symbol}-${liq.timestamp_ms}-${idx}`}>
+                          <tr
+                            key={`${liq.symbol}-${liq.timestamp_ms}-${idx}`}
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => selectSymbol(liq.symbol)}
+                          >
                             <td>{new Date(liq.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}</td>
-                            <td><b>{liq.symbol}</b></td>
+                            <td>
+                              <button
+                                type="button"
+                                className="ar-sym-btn"
+                                aria-label={`切换雷达至 ${liq.symbol}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  selectSymbol(liq.symbol);
+                                }}
+                              >
+                                <b>{liq.symbol}</b>
+                              </button>
+                            </td>
                             <td
                               style={{
                                 color: isLongLiq ? 'var(--color-Sell)' : 'var(--color-Buy)',
@@ -1275,12 +1356,28 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                             </td>
                             <td>{formatSmartPrice(liq.price, undefined, liq.symbol)}</td>
                             <td style={{ fontWeight: 600 }}>{formatCompactUsd(liq.notional_usdt)}</td>
+                            {onJumpToFuturesChart && (
+                              <td>
+                                <button
+                                  type="button"
+                                  className="bn-tiny-btn"
+                                  style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                                  aria-label={`查看 ${liq.symbol} 合约K线`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onJumpToFuturesChart(liq.symbol);
+                                  }}
+                                >
+                                  K线→
+                                </button>
+                              </td>
+                            )}
                           </tr>
                         );
                       })}
                       {mergedLiqs.length === 0 && (
                         <tr>
-                          <td colSpan={5} style={{ color: 'var(--color-TertiaryText)' }}>
+                          <td colSpan={onJumpToFuturesChart ? 6 : 5} style={{ color: 'var(--color-TertiaryText)' }}>
                             已连接全网强平 WebSocket 流，捕获到大额爆仓时将实时滚动展示。
                           </td>
                         </tr>
@@ -1328,8 +1425,13 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               <div className="ar-elf-list num">
                 {filteredElf.map((item) => {
                   const bullish = isElfItemBullish(item);
+                  const isActiveSym = symbol === item.symbol;
                   return (
-                  <div key={item.id} className="ar-elf-card">
+                  <div
+                    key={item.id}
+                    className={`ar-elf-card ar-elf-card-clickable ${isActiveSym ? 'ar-elf-card-active' : ''}`}
+                    onClick={() => selectSymbol(item.symbol)}
+                  >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <span
@@ -1346,16 +1448,42 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                         >
                           {kindBadgeLabel(item.kind)}
                         </span>
-                        <b>{item.symbol}</b>
+                        <button
+                          type="button"
+                          className="ar-sym-btn"
+                          aria-label={`切换雷达至 ${item.symbol}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            selectSymbol(item.symbol);
+                          }}
+                        >
+                          <b>{item.symbol}</b>
+                        </button>
                         {item.phone_triggered && (
                           <span className="bn-badge-tag" style={{ color: 'var(--color-PrimaryYellow)' }}>
                             语音电话联动
                           </span>
                         )}
                       </div>
-                      <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                        {new Date(item.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
-                      </span>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        {onJumpToFuturesChart && (
+                          <button
+                            type="button"
+                            className="bn-tiny-btn"
+                            style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                            aria-label={`查看 ${item.symbol} 合约K线`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onJumpToFuturesChart(item.symbol);
+                            }}
+                          >
+                            K线→
+                          </button>
+                        )}
+                        <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                          {new Date(item.timestamp_ms).toLocaleTimeString('zh-CN', { hour12: false })}
+                        </span>
+                      </div>
                     </div>
                     <div
                       style={{

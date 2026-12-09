@@ -128,18 +128,30 @@ struct SymbolWindow {
     stage_low_anchor: Option<f64>,
     prev_quote_vol: Option<f64>,
     minute_vols: VecDeque<(i64, f64, bool)>,
+    int_last_price: Option<f64>,
 }
 
 const STAGE_EXTREME_MIN_BREAKOUT_RATIO: f64 = 0.0001;
+const INTEGER_BREAKOUT_CONFIRM_RATIO: f64 = 0.0001;
+const INTEGER_BREAKOUT_HYSTERESIS_RATIO: f64 = 0.0025;
+const INTEGER_BREAKOUT_MIN_COOLDOWN_MS: i64 = 20 * 60_000;
 const MAX_ELF_WINDOWS: usize = 128;
 const MAX_ELF_COOLDOWNS: usize = 2048;
 const MAX_FUNDING_STATES: usize = 1024;
+const MAX_INTEGER_STATES: usize = 1024;
 const ELF_WINDOW_IDLE_EVICT_MS: i64 = 3_600_000;
 const ELF_LIQ_CASCADE_WINDOW_MS: i64 = 60_000;
 const ELF_PRUNE_INTERVAL_MS: i64 = 60_000;
 const EXTREME_FUNDING_SIGNIFICANT_DELTA_PCT: f64 = 0.05;
 const EXTREME_FUNDING_HYSTERESIS_RATIO: f64 = 0.8;
 pub const EXTREME_FUNDING_RECHECK_MS: i64 = 4 * 3_600_000;
+
+#[derive(Debug, Clone, Copy)]
+struct IntegerLevelState {
+    last_emitted_ms: i64,
+    last_seen_ms: i64,
+    left_band: bool,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct FundingAlertState {
@@ -164,6 +176,7 @@ pub struct ShortTermElfEngine {
     liq_cascades: HashMap<(String, bool), VecDeque<(i64, f64)>>,
     cooldowns: HashMap<String, i64>,
     funding_states: HashMap<String, FundingAlertState>,
+    integer_states: HashMap<(String, i64), IntegerLevelState>,
     last_prune_ms: i64,
     seq: u64,
 }
@@ -189,6 +202,12 @@ fn major_integer_step(symbol: &str, price: f64) -> Option<f64> {
     } else {
         None
     }
+}
+
+fn is_on_integer_fence(price: f64, step: f64) -> bool {
+    let nearest_k = (price / step).round() as i64;
+    let nearest_lvl = (nearest_k as f64) * step;
+    nearest_k > 0 && (price - nearest_lvl).abs() < nearest_lvl * INTEGER_BREAKOUT_CONFIRM_RATIO
 }
 
 impl ShortTermElfEngine {
@@ -314,6 +333,22 @@ impl ShortTermElfEngine {
                 break;
             }
         }
+
+        let keep_int_ms = keep_cd_ms.max(ELF_WINDOW_IDLE_EVICT_MS);
+        self.integer_states
+            .retain(|_, st| now_ms.saturating_sub(st.last_seen_ms) <= keep_int_ms);
+        while self.integer_states.len() > MAX_INTEGER_STATES {
+            if let Some(oldest_key) = self
+                .integer_states
+                .iter()
+                .min_by_key(|(_, st)| st.last_seen_ms)
+                .map(|(k, _)| k.clone())
+            {
+                self.integer_states.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
     }
 
     fn maybe_prune(&mut self, now_ms: i64, config: &AnomalyRuleConfig) {
@@ -325,14 +360,17 @@ impl ShortTermElfEngine {
             && (self.cooldowns.len() > 512
                 || self.liq_cascades.len() > 256
                 || self.windows.len() > MAX_ELF_WINDOWS
-                || self.funding_states.len() > MAX_FUNDING_STATES);
+                || self.funding_states.len() > MAX_FUNDING_STATES
+                || self.integer_states.len() > MAX_INTEGER_STATES);
         if need_periodic
             || over_soft_cap
             || self.cooldowns.len() > MAX_ELF_COOLDOWNS
             || self.windows.len() > MAX_ELF_WINDOWS
             || self.funding_states.len() > MAX_FUNDING_STATES
+            || self.integer_states.len() > MAX_INTEGER_STATES
         {
-            let cd_ms = (config.symbol_cooldown_secs.max(5) as i64) * 1_000;
+            let cd_ms = ((config.symbol_cooldown_secs.max(5) as i64) * 1_000)
+                .max(INTEGER_BREAKOUT_MIN_COOLDOWN_MS);
             self.prune_stale(now_ms, cd_ms);
         }
     }
@@ -585,6 +623,13 @@ impl ShortTermElfEngine {
             if !is_stale_price {
                 win.samples.push_back((ts, price));
                 win.prev_price = Some(price);
+                if win.int_last_price.is_none() {
+                    let on_fence = major_integer_step(&sym, price)
+                        .is_some_and(|step| is_on_integer_fence(price, step));
+                    if !on_fence {
+                        win.int_last_price = Some(price);
+                    }
+                }
                 if ts > 0 {
                     win.last_price_ts = Some(ts);
                 }
@@ -694,37 +739,84 @@ impl ShortTermElfEngine {
             }
         }
 
-        // 3) IntegerBreakout with hysteresis/cooldown (Review Focus #1)
-        if let Some(step) = major_integer_step(&sym, price) {
-            let prev_idx = (prev_p / step).floor() as i64;
-            let curr_idx = (price / step).floor() as i64;
-            if curr_idx != prev_idx {
-                let is_up = price > prev_p;
-                let crossed_level = if is_up {
-                    (curr_idx as f64) * step
-                } else {
-                    (prev_idx as f64) * step
-                };
-                let lvl_i64 = crossed_level.round() as i64;
-                let key = format!("elf:{sym}:int:{lvl_i64}");
-                if self.try_claim_cooldown(&key, ts, cd_ms) {
-                    let act = if is_up { "向上突破整数关口" } else { "向下失守整数关口" };
-                    out.push(self.build_emission(
-                        AnomalyKind::IntegerBreakout,
-                        &sym,
-                        is_up,
-                        format!("[短线精灵] {sym} {act} {crossed_level:.0}"),
-                        format!("最新成交价 {price:.4}"),
-                        price,
-                        None,
-                        None,
-                        false,
-                        key,
-                        ts,
-                        None,
-                    ));
+        // 3) IntegerBreakout with confirmation margin, hysteresis band, and >=20m cooldown
+        for (&(ref s, lvl), st) in &mut self.integer_states {
+            if s == &sym {
+                st.last_seen_ms = ts;
+                let lvl_f = lvl as f64;
+                let hyst = lvl_f * INTEGER_BREAKOUT_HYSTERESIS_RATIO;
+                if (price - lvl_f).abs() >= hyst {
+                    st.left_band = true;
                 }
             }
+        }
+
+        if let Some(step) = major_integer_step(&sym, price) {
+            let on_boundary_fence = is_on_integer_fence(price, step);
+
+            if !on_boundary_fence {
+                let anchor_opt = {
+                    let win = self.windows.entry(sym.clone()).or_default();
+                    let prev_anchor = win.int_last_price;
+                    win.int_last_price = Some(price);
+                    prev_anchor
+                };
+
+                if let Some(anchor_p) = anchor_opt {
+                    let prev_idx = (anchor_p / step).floor() as i64;
+                    let curr_idx = (price / step).floor() as i64;
+                    if curr_idx != prev_idx {
+                        let is_up = price > anchor_p;
+                        let crossed_level = if is_up {
+                            (curr_idx as f64) * step
+                        } else {
+                            (prev_idx as f64) * step
+                        };
+                        let lvl_i64 = crossed_level.round() as i64;
+                        let int_cd_ms = cd_ms.max(INTEGER_BREAKOUT_MIN_COOLDOWN_MS);
+                        let state_key = (sym.clone(), lvl_i64);
+                        let can_emit_hysteresis = match self.integer_states.get(&state_key) {
+                            Some(st) => {
+                                st.left_band
+                                    && ts.saturating_sub(st.last_emitted_ms) >= int_cd_ms
+                            }
+                            None => true,
+                        };
+                        let key = format!("elf:{sym}:int:{lvl_i64}");
+                        if can_emit_hysteresis && self.try_claim_cooldown(&key, ts, int_cd_ms) {
+                            self.integer_states.insert(
+                                state_key,
+                                IntegerLevelState {
+                                    last_emitted_ms: ts,
+                                    last_seen_ms: ts,
+                                    left_band: false,
+                                },
+                            );
+                            let act = if is_up {
+                                "向上突破整数关口"
+                            } else {
+                                "向下失守整数关口"
+                            };
+                            out.push(self.build_emission(
+                                AnomalyKind::IntegerBreakout,
+                                &sym,
+                                is_up,
+                                format!("[短线精灵] {sym} {act} {crossed_level:.0}"),
+                                format!("最新成交价 {price:.4}"),
+                                price,
+                                None,
+                                None,
+                                false,
+                                key,
+                                ts,
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        } else if let Some(win) = self.windows.get_mut(&sym) {
+            win.int_last_price = Some(price);
         }
 
         // 4) StageExtreme (rolling 24h High / 24h Low breakout with >= 1bps confirmation)
@@ -1610,14 +1702,14 @@ mod tests {
         assert!(!down_em.item.is_bullish);
         assert!(down_em.item.headline.contains("向下失守整数关口 60"));
 
-        // After cooldown, break up from 59.95 to 60.05 -> bullish (is_bullish = true)
+        // After exiting hysteresis band (59.80 <= 59.85) and 20m integer cooldown, break up -> bullish (is_bullish = true)
         let _ = engine.ingest_ticker(
-            &mk_tick("SOLUSDT", 59.95, 61.0, 59.5, 1.02e8, 400_000),
+            &mk_tick("SOLUSDT", 59.80, 61.0, 59.5, 1.02e8, 1_300_000),
             &cfg,
             &mut rules,
         );
         let break_up = engine.ingest_ticker(
-            &mk_tick("SOLUSDT", 60.05, 61.0, 59.5, 1.03e8, 410_000),
+            &mk_tick("SOLUSDT", 60.05, 61.0, 59.5, 1.03e8, 1_310_000),
             &cfg,
             &mut rules,
         );
@@ -1798,5 +1890,209 @@ mod tests {
         let flipped =
             engine.ingest_funding_and_oi("VANAUSDT", 0.61, 0.1300, 4, 0.0, 0.0, 1_500_000, &cfg);
         assert_eq!(flipped.len(), 1, "Funding sign flip must emit");
+    }
+
+    #[test]
+    fn test_integer_breakout_hysteresis_and_cooldown_prevents_oscillation_spam() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default(); // symbol_cooldown_secs = 300
+        let mut rules = vec![];
+
+        // 1) Exact boundary touch (59.99 -> 60.0000) must NOT fire IntegerBreakout
+        assert!(engine
+            .ingest_ticker(
+                &mk_tick("SOLUSDT", 59.99, 61.0, 59.0, 1e8, 10_000),
+                &cfg,
+                &mut rules
+            )
+            .is_empty());
+        let exact_touch = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 60.0000, 61.0, 59.0, 1.001e8, 20_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            !exact_touch
+                .iter()
+                .any(|e| e.item.kind == AnomalyKind::IntegerBreakout),
+            "Exact boundary touch 60.0000 without confirmation margin must not emit IntegerBreakout"
+        );
+
+        // 2) Confirmed crossing to 60.02 emits once
+        let first_up = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 60.02, 61.0, 59.0, 1.002e8, 30_000),
+            &cfg,
+            &mut rules,
+        );
+        assert_eq!(
+            first_up
+                .iter()
+                .filter(|e| e.item.kind == AnomalyKind::IntegerBreakout)
+                .count(),
+            1,
+            "Confirmed crossing above 60.0 (59.99 -> 60.0000 -> 60.02) must emit IntegerBreakout once"
+        );
+
+        // 3) Narrow oscillation 59.92 ~ 60.02 at 5m24s later (reproducing 14:44:00 -> 14:49:24) must NOT repeat
+        let _ = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 59.92, 61.0, 59.0, 1.003e8, 200_000),
+            &cfg,
+            &mut rules,
+        );
+        let repeat_5m = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 60.02, 61.0, 59.0, 1.004e8, 354_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            !repeat_5m
+                .iter()
+                .any(|e| e.item.kind == AnomalyKind::IntegerBreakout),
+            "Oscillating 59.92~60.02 within 5m24s must not repeat IntegerBreakout"
+        );
+
+        // 4) Even after 25 minutes (1_530_000ms), staying inside hysteresis band [59.85, 60.15] must NOT repeat
+        let dip_25m = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 59.92, 61.0, 59.0, 1.005e8, 1_520_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            !dip_25m
+                .iter()
+                .any(|e| e.item.kind == AnomalyKind::IntegerBreakout),
+            "Dipping to 59.92 inside hysteresis band after 25m must not emit IntegerBreakout"
+        );
+        let repeat_25m = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 60.02, 61.0, 59.0, 1.006e8, 1_530_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            !repeat_25m
+                .iter()
+                .any(|e| e.item.kind == AnomalyKind::IntegerBreakout),
+            "Staying inside hysteresis deadband around 60 must not re-emit even after 25m"
+        );
+
+        // 5) Genuine exit beyond hysteresis (<= 59.85, e.g. 59.80) AND past 20m cooldown re-arms level 60
+        let exited = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 59.80, 61.0, 59.0, 1.007e8, 1_600_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            exited
+                .iter()
+                .any(|e| e.item.kind == AnomalyKind::IntegerBreakout && !e.item.is_bullish),
+            "Genuine break down to 59.80 after 20m cooldown must emit bearish IntegerBreakout"
+        );
+
+        // 6) Immediate bounce back across 60 within 20m cooldown after 59.80 must still be suppressed
+        let fast_bounce = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 60.20, 61.0, 59.0, 1.008e8, 1_800_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            !fast_bounce
+                .iter()
+                .any(|e| e.item.kind == AnomalyKind::IntegerBreakout),
+            "Re-crossing level 60 within 20m cooldown must be suppressed"
+        );
+
+        // 7) After waiting 20m+ AND having left hysteresis band (60.20), breaking down again emits
+        let valid_next = engine.ingest_ticker(
+            &mk_tick("SOLUSDT", 59.95, 61.0, 59.0, 1.009e8, 2_900_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            valid_next
+                .iter()
+                .any(|e| e.item.kind == AnomalyKind::IntegerBreakout && !e.item.is_bullish),
+            "Crossing after both 20m cooldown and hysteresis exit must emit IntegerBreakout"
+        );
+    }
+
+    #[test]
+    fn test_integer_breakout_sub_100_boundary_keeps_anchor_and_hysteresis() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![];
+
+        // 1) LTCUSDT drops from 110.5 below $100 (99.5), then rebounds to 101.0:
+        //    must NOT emit false bearish 110; must emit bullish 100.
+        assert!(engine
+            .ingest_ticker(
+                &mk_tick("LTCUSDT", 110.5, 112.0, 99.0, 1e8, 10_000),
+                &cfg,
+                &mut rules,
+            )
+            .is_empty());
+        let below_100 = engine.ingest_ticker(
+            &mk_tick("LTCUSDT", 99.5, 112.0, 99.0, 1.01e8, 20_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            !below_100
+                .iter()
+                .any(|e| e.item.kind == AnomalyKind::IntegerBreakout),
+            "Below-$100 step=None price must not emit IntegerBreakout"
+        );
+        let rebound = engine.ingest_ticker(
+            &mk_tick("LTCUSDT", 101.0, 112.0, 99.0, 1.02e8, 30_000),
+            &cfg,
+            &mut rules,
+        );
+        let up_100 = rebound
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::IntegerBreakout)
+            .expect("99.5 -> 101.0 rebound must emit bullish IntegerBreakout at 100");
+        assert!(up_100.item.is_bullish);
+        assert!(up_100.item.headline.contains("向上突破整数关口 100"));
+
+        // 2) Fresh symbol seeded below $100 (99.5) breaking above $100 (100.5) must emit 100 breakout
+        assert!(engine
+            .ingest_ticker(
+                &mk_tick("AAVEUSDT", 99.5, 102.0, 98.0, 1e8, 10_000),
+                &cfg,
+                &mut rules,
+            )
+            .is_empty());
+        let aave_up = engine.ingest_ticker(
+            &mk_tick("AAVEUSDT", 100.5, 102.0, 98.0, 1.01e8, 20_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            aave_up
+                .iter()
+                .any(|e| e.item.kind == AnomalyKind::IntegerBreakout
+                    && e.item.is_bullish
+                    && e.item.headline.contains("向上突破整数关口 100")),
+            "Fresh symbol 99.5 -> 100.5 must seed anchor at 99.5 and emit 100 breakout"
+        );
+
+        // 3) Dipping below $100 (99.5 <= 99.75) updates left_band=true for level 100, so after 20m cooldown 99.5 -> 100.5 re-emits
+        let _ = engine.ingest_ticker(
+            &mk_tick("AAVEUSDT", 99.5, 102.0, 98.0, 1.02e8, 500_000),
+            &cfg,
+            &mut rules,
+        );
+        let aave_rearm = engine.ingest_ticker(
+            &mk_tick("AAVEUSDT", 100.5, 102.0, 98.0, 1.03e8, 1_300_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            aave_rearm
+                .iter()
+                .any(|e| e.item.kind == AnomalyKind::IntegerBreakout
+                    && e.item.is_bullish
+                    && e.item.headline.contains("向上突破整数关口 100")),
+            "Sub-$100 excursion must re-arm level 100 hysteresis after 20m cooldown"
+        );
     }
 }

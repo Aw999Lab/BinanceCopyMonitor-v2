@@ -187,3 +187,142 @@ describe('AnomalyRadarView OI trend scales & 1H liquidation scope (#139)', () =>
     expect(screen.getAllByText(/全网 1H 汇总/)).toHaveLength(2);
   });
 });
+
+describe('AnomalyRadarView KPI HelpTips & symbol linkage (#206, #207)', () => {
+  it('provides ? HelpTip jargon & methodology tooltips for all 6 KPI cards and liquidation magnet wall (#207)', async () => {
+    const user = userEvent.setup();
+    const overview = makeOverview();
+    renderRadar(overview);
+
+    await screen.findByText('BTCUSDT 合约持仓量 (OI)');
+
+    const oiTipBtn = screen.getByRole('button', { name: '解释：合约持仓量 (OI)' });
+    await user.click(oiTipBtn);
+    const oiTip = await screen.findByRole('tooltip');
+    expect(oiTip).toHaveTextContent(/增仓|减仓/);
+
+    const fundingTipBtn = screen.getByRole('button', { name: '解释：实时资金费率 / 年化' });
+    await user.click(fundingTipBtn);
+    const fundingTip = await screen.findByRole('tooltip');
+    expect(fundingTip).toHaveTextContent(/多头.*空头|付费/);
+
+    const lsTipBtn = screen.getByRole('button', { name: '解释：大户持仓多空比' });
+    await user.click(lsTipBtn);
+    const lsTip = await screen.findByRole('tooltip');
+    expect(lsTip).toHaveTextContent(/持仓量/);
+    expect(lsTip).toHaveTextContent(/topLongShortPositionRatio|账户/);
+
+    const takerTipBtn = screen.getByRole('button', { name: '解释：主动吃单买卖比' });
+    await user.click(takerTipBtn);
+    const takerTip = await screen.findByRole('tooltip');
+    expect(takerTip).toHaveTextContent(/Taker|主动买入/);
+
+    const magnetTipBtn = screen.getByRole('button', { name: '解释：清算密集磁吸墙' });
+    await user.click(magnetTipBtn);
+    const magnetTip = await screen.findByRole('tooltip');
+    expect(magnetTip).toHaveTextContent(/强平|磁吸|10x/);
+  });
+
+  it('allows clicking elf anomaly cards, funding leaderboard rows, and liquidation tape symbols to switch radar or jump to Futures K-line (#206)', async () => {
+    const user = userEvent.setup();
+    const overview = makeOverview({
+      funding_top_positive: [
+        {
+          symbol: 'KOMAUSDT',
+          mark_price: 0.0425,
+          index_price: 0.0424,
+          funding_rate_pct: 0.185,
+          annualized_pct: 405.15,
+          funding_interval_hours: 4,
+          next_funding_time_ms: Date.now() + 3_600_000,
+        },
+      ],
+      funding_top_negative: [
+        {
+          symbol: 'NATGASUSDT',
+          mark_price: 3.415,
+          index_price: 3.412,
+          funding_rate_pct: -0.5,
+          annualized_pct: -1095.0,
+          funding_interval_hours: 4,
+          next_funding_time_ms: Date.now() + 3_600_000,
+        },
+      ],
+      recent_liquidations: [
+        {
+          symbol: 'BNBUSDT',
+          side: 'SELL',
+          price: 620.5,
+          qty: 100,
+          notional_usdt: 62050,
+          timestamp_ms: Date.now(),
+        },
+      ],
+    });
+    const bridge = makeBridge(overview);
+    const onChangeSymbol = vi.fn();
+    const onJumpToFuturesChart = vi.fn();
+
+    render(
+      <AnomalyRadarView
+        bridge={bridge}
+        activeSymbol="BTCUSDT"
+        onChangeSymbol={onChangeSymbol}
+        onJumpToFuturesChart={onJumpToFuturesChart}
+        elfItems={[
+          {
+            id: 'elf-wif-1',
+            kind: 'StageExtreme',
+            symbol: 'WIFUSDT',
+            is_bullish: false,
+            headline: '[短线精灵] WIFUSDT 跌破 24H 阶段新低',
+            detail: '最新成交价 0.3120',
+            price: 0.312,
+            delta_pct: null,
+            notional_usdt: null,
+            phone_triggered: false,
+            timestamp_ms: Date.now(),
+          },
+        ]}
+        liveLiqs={[]}
+        rules={[]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={overview}
+      />,
+    );
+
+    await screen.findByText('BTCUSDT 合约持仓量 (OI)');
+
+    // 1) Clicking Elf feed card symbol button switches left radar to WIFUSDT
+    const wifSwitchBtn = screen.getByRole('button', { name: '切换雷达至 WIFUSDT' });
+    await user.click(wifSwitchBtn);
+    expect(onChangeSymbol).toHaveBeenCalledWith('WIFUSDT');
+
+    // 2) Clicking K-line jump button on Elf feed card jumps directly to Futures K-line without switching radar
+    const wifJumpBtn = screen.getByRole('button', { name: '查看 WIFUSDT 合约K线' });
+    await user.click(wifJumpBtn);
+    expect(onJumpToFuturesChart).toHaveBeenCalledWith('WIFUSDT');
+
+    // 3) Clicking funding leaderboard symbol switches radar; clicking K-line button jumps to Futures K-line
+    const komaSwitchBtn = screen.getByRole('button', { name: '切换雷达至 KOMAUSDT' });
+    await user.click(komaSwitchBtn);
+    expect(onChangeSymbol).toHaveBeenCalledWith('KOMAUSDT');
+
+    const natgasJumpBtn = screen.getByRole('button', { name: '查看 NATGASUSDT 合约K线' });
+    await user.click(natgasJumpBtn);
+    expect(onJumpToFuturesChart).toHaveBeenCalledWith('NATGASUSDT');
+
+    // 4) Clicking liquidation tape symbol switches radar & K-line button jumps
+    const bnbSwitchBtn = screen.getByRole('button', { name: '切换雷达至 BNBUSDT' });
+    await user.click(bnbSwitchBtn);
+    expect(onChangeSymbol).toHaveBeenCalledWith('BNBUSDT');
+
+    const bnbJumpBtn = screen.getByRole('button', { name: '查看 BNBUSDT 合约K线' });
+    await user.click(bnbJumpBtn);
+    expect(onJumpToFuturesChart).toHaveBeenCalledWith('BNBUSDT');
+  });
+});

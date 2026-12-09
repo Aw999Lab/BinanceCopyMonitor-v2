@@ -5791,4 +5791,63 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(ethFundingVal).toHaveStyle({ color: 'var(--color-EmphasizeText)' });
     expect(screen.getByText(/极端多头拥挤/)).toBeInTheDocument();
   }, 15000);
+
+  it('links AnomalyRadarView elf cards & funding tables to radar symbol switching and Futures K-line jump (#206, #207)', async () => {
+    const user = userEvent.setup();
+    const baseOv = await createMockBridge().getDerivativesOverview('BTCUSDT', '5m');
+    const bridge = createMockBridge({
+      listElfAnomalies: vi.fn().mockResolvedValue([
+        {
+          id: 'elf-wif-206',
+          kind: 'StageExtreme',
+          symbol: 'WIFUSDT',
+          is_bullish: false,
+          headline: '[短线精灵] WIFUSDT 跌破 24H 阶段新低',
+          detail: '最新成交价 0.3120',
+          price: 0.312,
+          delta_pct: null,
+          notional_usdt: null,
+          phone_triggered: false,
+          timestamp_ms: Date.now(),
+        },
+      ]),
+      getDerivativesOverview: vi.fn().mockImplementation(async (sym: string, per: string) => ({
+        ...baseOv,
+        symbol: sym,
+        period: per,
+        funding_top_positive: [
+          {
+            symbol: 'KOMAUSDT',
+            mark_price: 0.0425,
+            index_price: 0.0424,
+            funding_rate_pct: 0.185,
+            annualized_pct: 405.15,
+            funding_interval_hours: 4,
+            next_funding_time_ms: Date.now() + 3_600_000,
+          },
+        ],
+      })),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(screen.getByRole('button', { name: '数据与异动' }));
+    expect(await screen.findByText('BTCUSDT 合约持仓量 (OI)')).toBeInTheDocument();
+
+    // Verify HelpTip for 大户持仓多空比 explains position-based ratio口径 (#207)
+    await user.click(screen.getByRole('button', { name: '解释：大户持仓多空比' }));
+    expect(await screen.findByRole('tooltip')).toHaveTextContent(/持仓量/);
+
+    // Clicking Elf anomaly card switches left radar to WIFUSDT (#206)
+    await user.click(screen.getByText('[短线精灵] WIFUSDT 跌破 24H 阶段新低'));
+    expect(await screen.findByText('WIFUSDT 合约持仓量 (OI)')).toBeInTheDocument();
+
+    // Clicking K线→ on KOMAUSDT funding leaderboard row jumps directly to 合约 view on KOMAUSDT (#206)
+    await user.click(screen.getByRole('button', { name: '查看 KOMAUSDT 合约K线' }));
+    const futuresNav = screen.getByRole('button', { name: '合约' });
+    expect(futuresNav).toHaveClass('active');
+    await waitFor(() => {
+      expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('KOMAUSDT', '15m');
+    });
+    expect(await screen.findByText('KOMAUSDT 等比跟单仓位计算器')).toBeInTheDocument();
+  }, 15000);
 });
