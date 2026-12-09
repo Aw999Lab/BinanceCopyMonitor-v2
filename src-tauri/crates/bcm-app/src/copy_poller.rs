@@ -57,6 +57,12 @@ impl PollerAlertTracker {
         self.live_baselines.retain(|k, _| active_ids.contains(k));
     }
 
+    pub fn seed_baseline_if_absent(&mut self, portfolio_id: &str, positions: &[TraderPosition]) {
+        self.live_baselines
+            .entry(portfolio_id.to_string())
+            .or_insert_with(|| positions.to_vec());
+    }
+
     pub fn ingest_poll(
         &mut self,
         trader: &WatchedTraderRecord,
@@ -166,6 +172,47 @@ fn current_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+pub struct PollerSeedWindow {
+    pub full_positions_ts: Option<i64>,
+    pub process_started_ms: i64,
+    pub now_ms: i64,
+}
+
+pub fn try_seed_from_fresh_cache(
+    alert_tracker: &mut PollerAlertTracker,
+    last_polled: &mut HashMap<String, i64>,
+    last_full_hydration: &mut HashMap<String, i64>,
+    trader: &WatchedTraderRecord,
+    cached_snap: Option<&TraderFullSnapshot>,
+    window: PollerSeedWindow,
+) -> bool {
+    if last_polled.contains_key(&trader.portfolio_id) {
+        return false;
+    }
+    let Some(snap) = cached_snap else {
+        return false;
+    };
+    // Only seed from snapshots fetched within the current process so a fast restart
+    // never turns pre-restart SQLite state into a baseline and fires false alerts.
+    if snap.fetched_at_ms < window.process_started_ms
+        || snap.fetched_at_ms <= 0
+        || snap.fetched_at_ms > window.now_ms
+        || window.now_ms.saturating_sub(snap.fetched_at_ms) >= 30_000
+    {
+        return false;
+    }
+    alert_tracker.seed_baseline_if_absent(&trader.portfolio_id, &snap.positions);
+    if let Some(pts) = window.full_positions_ts.filter(|&pts| {
+        pts >= window.process_started_ms
+            && pts <= window.now_ms
+            && window.now_ms.saturating_sub(pts) < 30_000
+    }) {
+        last_full_hydration.insert(trader.portfolio_id.clone(), pts);
+    }
+    last_polled.insert(trader.portfolio_id.clone(), snap.fetched_at_ms);
+    true
 }
 
 pub fn compute_next_poll_delay(
@@ -289,6 +336,7 @@ pub(crate) async fn process_polled_snapshot(
 
 pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
     tauri::async_runtime::spawn(async move {
+        let process_started_ms = current_epoch_ms();
         let mut alert_tracker = PollerAlertTracker::new(15_000);
         let mut last_polled: HashMap<String, i64> = HashMap::new();
         let mut last_full_hydration: HashMap<String, i64> = HashMap::new();
@@ -330,7 +378,6 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 continue;
             }
 
-            let now_ms = current_epoch_ms();
             let mark_prices = state.snapshot_mark_prices().await;
             let client = state.copy_client().await;
 
@@ -338,14 +385,39 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 if state.shutdown.is_cancelled() {
                     return;
                 }
+                let mut cached_snap_opt: Option<Option<TraderFullSnapshot>> = None;
+                if !last_polled.contains_key(&trader.portfolio_id) {
+                    let cached = state.load_latest_trader_snapshot(&trader.portfolio_id).await;
+                    let full_pts = state
+                        .fresh_trader_positions_ts_in_memory(&trader.portfolio_id)
+                        .await;
+                    let seed_now_ms = current_epoch_ms();
+                    try_seed_from_fresh_cache(
+                        &mut alert_tracker,
+                        &mut last_polled,
+                        &mut last_full_hydration,
+                        &trader,
+                        cached.as_ref(),
+                        PollerSeedWindow {
+                            full_positions_ts: full_pts,
+                            process_started_ms,
+                            now_ms: seed_now_ms,
+                        },
+                    );
+                    cached_snap_opt = Some(cached);
+                }
+                let trader_now_ms = current_epoch_ms();
                 let prev_poll = last_polled.get(&trader.portfolio_id).copied();
-                if !is_trader_poll_due(trader.tier, prev_poll, now_ms) {
+                if !is_trader_poll_due(trader.tier, prev_poll, trader_now_ms) {
                     continue;
                 }
                 let poll_started = current_epoch_ms();
                 last_polled.insert(trader.portfolio_id.clone(), poll_started);
 
-                let cached_snap = state.load_latest_trader_snapshot(&trader.portfolio_id).await;
+                let cached_snap = match cached_snap_opt {
+                    Some(c) => c,
+                    None => state.load_latest_trader_snapshot(&trader.portfolio_id).await,
+                };
 
                 let needs_full = cached_snap.is_none()
                     || last_full_hydration
@@ -784,5 +856,148 @@ mod tests {
         assert!(persist4);
         assert_eq!(state.storage.read_ops_count(), reads_after_first);
         assert_eq!(state.storage.write_ops_count(), writes_after_first + 1);
+    }
+
+    #[test]
+    fn test_copy_poller_seeds_fresh_cache_without_redundant_poll_and_detects_subsequent_change() {
+        use bcm_core::{PortfolioStatus, PositionSideLabel, ThreeTierLeverage};
+
+        let mut tracker = PollerAlertTracker::new(15_000);
+        let mut last_polled: HashMap<String, i64> = HashMap::new();
+        let mut last_full: HashMap<String, i64> = HashMap::new();
+
+        let trader = WatchedTraderRecord {
+            portfolio_id: "p_seed".into(),
+            nickname: "测试带单".into(),
+            avatar_url: None,
+            tier: WatchTier::StandardSilent,
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            added_at_ms: 100_000,
+        };
+
+        let make_snap = |ts: i64, qty: f64| TraderFullSnapshot {
+            portfolio_id: "p_seed".into(),
+            nickname: "测试带单".into(),
+            avatar_url: None,
+            status: PortfolioStatus::Active,
+            position_show: false,
+            time_range: "30D".into(),
+            current_copy_count: 10,
+            max_copy_count: 100,
+            total_copy_count: 20,
+            close_lead_count: 0,
+            aum_usdt: 100_000.0,
+            copy_aum_usdt: 50_000.0,
+            margin_balance_usdt: 50_000.0,
+            copier_pnl_usdt: 0.0,
+            profit_sharing_rate: 10.0,
+            min_copy_usdt: 100.0,
+            roi_30d: 10.0,
+            pnl_30d: 1_000.0,
+            mdd_30d: 2.0,
+            win_rate_30d: 70.0,
+            sharp_ratio: Some(2.0),
+            win_orders: 7,
+            total_orders: 10,
+            tags: vec![],
+            roi_curve: vec![],
+            coin_preferences: vec![],
+            leverage_summary: ThreeTierLeverage {
+                static_wallet_usdt: 50_000.0,
+                dynamic_equity_usdt: 50_000.0,
+                total_notional_usdt: qty * 90_000.0,
+                total_unrealized_pnl_usdt: 0.0,
+                nominal_leverage: Some(1.8),
+                effective_leverage: Some(1.8),
+            },
+            positions: vec![TraderPosition {
+                symbol: "BTCUSDT".into(),
+                side: PositionSideLabel::Long,
+                qty,
+                entry_price: 90_000.0,
+                mark_price: 90_000.0,
+                unrealized_pnl: 0.0,
+                roe_pct: 0.0,
+                leverage: Some(10),
+                leverage_inferred: false,
+                is_hidden_penetrated: false,
+            }],
+            timeline: vec![],
+            recent_orders: vec![],
+            position_history: vec![],
+            fetched_at_ms: ts,
+        };
+
+        // 0) Pre-restart SQLite snapshot (even <30s old) must NOT seed baseline
+        let process_started = 190_000;
+        let pre_restart_snap = make_snap(188_000, 1.0);
+        assert!(
+            !try_seed_from_fresh_cache(
+                &mut tracker,
+                &mut last_polled,
+                &mut last_full,
+                &trader,
+                Some(&pre_restart_snap),
+                PollerSeedWindow {
+                    full_positions_ts: Some(188_000),
+                    process_started_ms: process_started,
+                    now_ms: 200_000,
+                },
+            ),
+            "pre-restart snapshot (< process_started_ms) must not be seeded"
+        );
+        assert!(!last_polled.contains_key("p_seed"));
+
+        // 1) Stale cache (>30s old) must NOT seed baseline or suppress immediate poll
+        let stale_snap = make_snap(100_000, 1.0);
+        assert!(
+            !try_seed_from_fresh_cache(
+                &mut tracker,
+                &mut last_polled,
+                &mut last_full,
+                &trader,
+                Some(&stale_snap),
+                PollerSeedWindow {
+                    full_positions_ts: Some(100_000),
+                    process_started_ms: 90_000,
+                    now_ms: 145_000,
+                },
+            ),
+            "stale cache >30s must not be seeded"
+        );
+        assert!(!last_polled.contains_key("p_seed"));
+
+        // 2) Fresh in-process cache (fetched 500ms ago right before user clicked watch, with older positions_ts) MUST seed baseline & true positions_ts
+        let fresh_snap = make_snap(199_500, 1.0);
+        assert!(
+            try_seed_from_fresh_cache(
+                &mut tracker,
+                &mut last_polled,
+                &mut last_full,
+                &trader,
+                Some(&fresh_snap),
+                PollerSeedWindow {
+                    full_positions_ts: Some(195_000),
+                    process_started_ms: process_started,
+                    now_ms: 200_000,
+                },
+            ),
+            "fresh cache <30s should seed poller baseline & schedules"
+        );
+        assert!(!is_trader_poll_due(
+            WatchTier::StandardSilent,
+            last_polled.get("p_seed").copied(),
+            200_000
+        ));
+        assert_eq!(last_full.get("p_seed").copied(), Some(195_000));
+
+        // 3) Because baseline was seeded at qty=1.0, next poll with qty=2.0 must fire an alert rather than treating 2.0 as silent baseline
+        let alerts = tracker.ingest_poll(&trader, &make_snap(215_000, 2.0));
+        assert_eq!(
+            alerts.len(),
+            1,
+            "seeded baseline must allow detecting subsequent position increases"
+        );
     }
 }

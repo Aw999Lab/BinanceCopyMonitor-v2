@@ -747,7 +747,7 @@ mod tests {
         });
         let hang_url = format!("http://{hang_addr}");
 
-        // Pool configured with 10s request timeout (like BAPI pool), yet probe_all must stay bounded (~4s)
+        // Pool configured with 10s request timeout (like BAPI pool), yet probe_all must stay bounded (~2.5s)
         let pool = EndpointPool::new(
             vec![hang_url.clone(), fast_url.clone()],
             ProxyMode::DirectFirstAuto,
@@ -761,7 +761,7 @@ mod tests {
 
         assert!(
             elapsed < Duration::from_secs(6),
-            "probe_all should bound hanging endpoints within ~4s instead of waiting full 10s pool timeout (took {elapsed:?})"
+            "probe_all should bound hanging endpoints within ~2.5s instead of waiting full 10s pool timeout (took {elapsed:?})"
         );
         assert_eq!(report.len(), 2);
         assert_eq!(report[0].base_url, fast_url);
@@ -791,9 +791,9 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 2048];
                     let _ = s.read(&mut buf).await;
-                    // Sleep 3s so serial execution (4s + 3s = 7s) would exceed the 6s assertion,
-                    // whereas concurrent primary + fallback finishes in ~4s.
-                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    // Sleep 1.5s so serial execution (2.5s + 1.5s = 4.0s) would exceed the 3.2s assertion,
+                    // whereas concurrent primary + fallback finishes in ~2.5s.
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
                     let resp = "HTTP/1.1 418 I'm a teapot\r\nRetry-After: 45\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = s.write_all(resp.as_bytes()).await;
                 });
@@ -816,8 +816,8 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert!(
-            elapsed < Duration::from_secs(6),
-            "concurrent primary + fallback probe_all must finish in ~4s (took {elapsed:?})"
+            elapsed < Duration::from_millis(3400),
+            "concurrent primary + fallback probe_all must finish in ~2.5s (took {elapsed:?})"
         );
         assert_eq!(report.len(), 1);
         assert!(!report[0].healthy);
