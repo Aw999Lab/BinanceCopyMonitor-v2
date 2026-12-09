@@ -1491,8 +1491,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       // MA(7 / 25 / 99) curves
       const drawMa = (series: (number | null)[], stroke: string) => {
+        ctx.save();
         ctx.strokeStyle = stroke;
-        ctx.lineWidth = 1.25;
+        ctx.lineWidth = isLight ? 1.6 : 1.25;
         ctx.beginPath();
         let started = false;
         let prevCy: number | null = null;
@@ -1519,6 +1520,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           prevCy = cy;
         }
         if (started) ctx.stroke();
+        ctx.restore();
       };
       drawMa(ma7All, isLight ? '#8A6100' : '#F0B90B');
       drawMa(ma25All, '#EB40B5');
@@ -2426,7 +2428,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     </span>
                     <span>量 {inspectedBar.volume.toFixed(1)}</span>
                   </div>
-                  <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontWeight: 600 }}>
                     {inspectedMa7 !== null && (
                       <span style={{ color: 'var(--color-PrimaryYellow)' }}>
                         MA(7) {formatByPrecision(inspectedMa7, symbolSpec.price_precision)}
@@ -3501,16 +3503,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             gap: 7,
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span style={{ color: 'var(--color-TertiaryText)' }}>带单员保证金余额</span>
-            <span>
+          <div className="f-sizer-row">
+            <span className="f-sizer-label">带单员保证金余额</span>
+            <span style={{ marginLeft: 'auto', textAlign: 'right' }}>
               {activeBenchSnap
                 ? `${activeBenchSnap.margin_balance_usdt.toLocaleString('en-US', { maximumFractionDigits: 2 })} USDT`
                 : '--'}
             </span>
           </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-            <span style={{ color: 'var(--color-TertiaryText)', display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+          <div className="f-sizer-row">
+            <span className="f-sizer-label">
               <span>全账户动态杠杆</span>
               <HelpTip
                 label="全账户动态杠杆"
@@ -3519,24 +3521,24 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             </span>
             {activeBenchSnap ? (
               benchmarkEffLev > 0 ? (
-                <b style={{ color: 'var(--color-Buy)', flexShrink: 0, whiteSpace: 'nowrap' }}>~{benchmarkEffLev.toFixed(2)}x</b>
+                <b style={{ color: 'var(--color-Buy)', flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto' }}>~{benchmarkEffLev.toFixed(2)}x</b>
               ) : (
-                <span style={{ color: 'var(--color-TertiaryText)', flexShrink: 0, whiteSpace: 'nowrap' }}>0.00x (按 1.00x 估算)</span>
+                <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>0.00x (按 1.00x 估算)</span>
               )
             ) : (
-              <span style={{ color: 'var(--color-TertiaryText)', flexShrink: 0, whiteSpace: 'nowrap' }}>未选带单员 (按 1.00x 估算)</span>
+              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>未选带单员 (按 1.00x 估算)</span>
             )}
           </div>
           {activeBenchSymPos && symbolEffLev !== null && symbolEffLev > 0 && (
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-              <span style={{ color: 'var(--color-TertiaryText)', display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+            <div className="f-sizer-row">
+              <span className="f-sizer-label">
                 <span>本币等效杠杆</span>
                 <HelpTip
                   label="本币等效杠杆"
                   text="当前单币持仓名义价值 ÷ 带单员保证金余额；右侧同时列出按跟单比例折算后的实际开仓倍数（折合名义价值 ÷ 我的参考本金）。"
                 />
               </span>
-              <span style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
+              <span style={{ flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>
                 <b style={{ color: 'var(--color-PrimaryYellow)' }}>{symbolEffLev.toFixed(2)}x</b>
                 {capitalNum > 0 && (
                   <span style={{ color: 'var(--color-SecondaryText)', marginLeft: 4 }}>
@@ -3591,36 +3593,36 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               </button>
             </div>
           )}
-          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span style={{ color: 'var(--color-TertiaryText)' }}>建议开仓数量</span>
-            <b style={{ color: 'var(--color-PrimaryYellow)', fontSize: 13 }}>
+          <div className="f-sizer-row">
+            <span className="f-sizer-label">建议开仓数量</span>
+            <b style={{ color: 'var(--color-PrimaryYellow)', fontSize: 13, marginLeft: 'auto', textAlign: 'right' }}>
               {refPrice > 0
                 ? `${sizingResult.suggested_qty.toFixed(symbolSpec.quantity_precision)} ${symbolSpec.base_asset}`
                 : '--'}
             </b>
           </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span style={{ color: 'var(--color-TertiaryText)' }}>折合名义价值</span>
-            <span>
+          <div className="f-sizer-row">
+            <span className="f-sizer-label">折合名义价值</span>
+            <span style={{ marginLeft: 'auto', textAlign: 'right' }}>
               {sizingResult.suggested_notional_usdt.toLocaleString('en-US', {
                 maximumFractionDigits: 2,
               })}{' '}
               USDT
             </span>
           </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-            <span style={{ color: 'var(--color-TertiaryText)' }}>止损风险额</span>
-            <b style={{ color: 'var(--color-Sell)' }}>
+          <div className="f-sizer-row">
+            <span className="f-sizer-label">止损风险额</span>
+            <b style={{ color: 'var(--color-Sell)', marginLeft: 'auto', textAlign: 'right' }}>
               -{sizingResult.stop_loss_risk_usdt.toLocaleString('en-US', { maximumFractionDigits: 2 })} USDT (占本金{' '}
               {sizingResult.stop_loss_capital_pct.toFixed(2)}%)
             </b>
           </div>
           {entryDiffPct !== null && activeBenchSymPos && (
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <span style={{ color: 'var(--color-TertiaryText)' }}>
+            <div className="f-sizer-row">
+              <span className="f-sizer-label">
                 距带单均价 ({formatByPrecision(activeBenchSymPos.entry_price, symbolSpec.price_precision)})
               </span>
-              <span style={{ color: entryDiffPct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+              <span style={{ color: entryDiffPct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)', marginLeft: 'auto', textAlign: 'right' }}>
                 {entryDiffPct >= 0 ? '+' : ''}
                 {entryDiffPct.toFixed(2)}%
               </span>

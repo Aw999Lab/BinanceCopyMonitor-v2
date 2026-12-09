@@ -24,8 +24,10 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
   const fillRectCalls: RecordedRectCall[] = [];
   const roundRectCalls: RecordedRectCall[] = [];
   const strokeStyles: string[] = [];
+  const strokeCalls: Array<{ strokeStyle: string; lineWidth: number }> = [];
   let currentFillStyle = '#000000';
   let currentStrokeStyle = '#000000';
+  let currentLineWidth = 1;
   let lastClearTextIdx = 0;
   let lastClearFillIdx = 0;
   let lastClearRoundIdx = 0;
@@ -44,7 +46,12 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
     set strokeStyle(val: string) {
       currentStrokeStyle = val;
     },
-    lineWidth: 1,
+    get lineWidth() {
+      return currentLineWidth;
+    },
+    set lineWidth(val: number) {
+      currentLineWidth = val;
+    },
     font: '11px Arial',
     textBaseline: 'alphabetic',
     clearRect() {
@@ -62,6 +69,7 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
     lineTo: vi.fn(),
     stroke() {
       strokeStyles.push(currentStrokeStyle);
+      strokeCalls.push({ strokeStyle: currentStrokeStyle, lineWidth: currentLineWidth });
     },
     fill: vi.fn(),
     save: vi.fn(),
@@ -90,6 +98,7 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
     getLatestFrameRoundRectCalls: () => roundRectCalls.slice(lastClearRoundIdx),
     getLatestFrameStrokeStyles: () => strokeStyles.slice(lastClearStrokeIdx),
     allStrokeStyles: strokeStyles,
+    strokeCalls,
   };
 }
 
@@ -706,10 +715,22 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
 
       const ma7El = await screen.findByText(/^MA\(7\)/);
       expect(ma7El).toHaveStyle({ color: 'var(--color-PrimaryYellow)' });
+      expect(ma7El.parentElement).toHaveStyle({ fontWeight: '600' });
+
+      // Copy sizer label keeps nowrap class inside wrap-safe row so "全账户动态杠杆" never orphan-wraps (#253)
+      const dynLevText = screen.getByText('全账户动态杠杆');
+      expect(dynLevText.parentElement).toHaveClass('f-sizer-label');
+      expect(dynLevText.parentElement?.parentElement).toHaveClass('f-sizer-row');
+      const unchosenFallback = screen.getByText('未选带单员 (按 1.00x 估算)');
+      expect(unchosenFallback).toHaveStyle({ fontSize: '11px' });
 
       await waitFor(() => {
         expect(recorder.allStrokeStyles).toContain('#8A6100');
         expect(recorder.allStrokeStyles).not.toContain('#F0B90B');
+        const lightMa7Stroke = recorder.strokeCalls.find(
+          (s) => s.strokeStyle === '#8A6100' && s.lineWidth >= 1.5,
+        );
+        expect(lightMa7Stroke).toBeDefined();
         // Light-mode live price dashed line & right-axis badge must use high-contrast #09794D / #CF304A
         const lightLiveBadge = recorder.fillRectCalls.find(
           (r) =>

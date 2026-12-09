@@ -6427,7 +6427,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(notifySecondaryBtn).not.toHaveClass('bn-btn-yellow');
     expect(notifySecondaryBtn).toHaveClass('bn-btn-gray');
 
-    // 3) CoinGlass 8-band strip stays on a single horizontal scroll row instead of wrapping 3 lines
+    // 3) CoinGlass 8-band strip uses .liq-strip-row so all 8 badges wrap cleanly without right-edge clipping (#253)
     const liqLabel = await screen.findByText('CoinGlass 8档清算带:');
     expect(liqLabel.parentElement).toHaveClass('liq-strip-row');
 

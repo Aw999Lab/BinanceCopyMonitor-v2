@@ -684,4 +684,34 @@ describe('Binance design-system layout tokens', () => {
     const mobileCss = css.slice(mobileIdx);
     expect(mobileCss).toMatch(/\.sq-mid\s*\{[^}]*border-left:\s*none;[^}]*border-right:\s*none;/s);
   });
+
+  it('wraps .liq-strip-row without clipping, prevents sizer label orphan wrapping, and adds .ohlc-overlay backdrop (#253)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const liqMatch = css.match(/\.liq-strip-row\s*\{([^}]*)\}/s);
+    expect(liqMatch).not.toBeNull();
+    expect(liqMatch![1]).toMatch(/flex-wrap:\s*wrap;/);
+    expect(liqMatch![1]).not.toMatch(/flex-wrap:\s*nowrap;/);
+    expect(liqMatch![1]).not.toMatch(/overflow-x:\s*auto;/);
+
+    const sizerRowMatch = css.match(/\.f-sizer-row\s*\{([^}]*)\}/s);
+    expect(sizerRowMatch).not.toBeNull();
+    expect(sizerRowMatch![1]).toMatch(/flex-wrap:\s*wrap;/);
+
+    const sizerLabelMatch = css.match(/\.f-sizer-label\s*\{([^}]*)\}/s);
+    expect(sizerLabelMatch).not.toBeNull();
+    expect(sizerLabelMatch![1]).toMatch(/white-space:\s*nowrap;/);
+    expect(sizerLabelMatch![1]).toMatch(/flex-shrink:\s*0;/);
+
+    const ohlcMatch = css.match(/\.ohlc-overlay\s*\{([^}]*)\}/s);
+    expect(ohlcMatch).not.toBeNull();
+    expect(ohlcMatch![1]).toMatch(/background:\s*rgba\(/);
+    expect(ohlcMatch![1]).toMatch(/max-width:\s*calc\(100%\s*-\s*88px\);/);
+
+    const ohlcLightMatch = css.match(/\[data-theme='light'\]\s+\.ohlc-overlay\s*\{([^}]*)\}/s);
+    expect(ohlcLightMatch).not.toBeNull();
+    expect(ohlcLightMatch![1]).toMatch(/background:\s*rgba\(255,\s*255,\s*255,/);
+  });
 });
