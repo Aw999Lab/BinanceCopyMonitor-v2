@@ -1,0 +1,212 @@
+import type { OiSeriesPoint } from '../../bridge/types';
+
+export interface OiChartPoint {
+  index: number;
+  timestampMs: number;
+  openInterestUsdt: number;
+  changePct: number;
+  cumulativeDeltaUsd: number;
+  cumulativeDeltaPct: number;
+  xPct: number;
+  yPct: number;
+}
+
+export interface OiChartModel {
+  points: OiChartPoint[];
+  rising: boolean;
+  startUsdt: number;
+  endUsdt: number;
+  minUsdt: number;
+  maxUsdt: number;
+  axisMinUsdt: number;
+  axisMidUsdt: number;
+  axisMaxUsdt: number;
+  deltaUsd: number;
+  deltaPct: number;
+  amplitudePct: number;
+  maxTickLabel: string;
+  midTickLabel: string;
+  minTickLabel: string;
+  startTimeLabel: string;
+  midTimeLabel: string;
+  endTimeLabel: string;
+  spanLabel: string;
+}
+
+export function formatCompactUsd(val: number): string {
+  if (!Number.isFinite(val) || Math.abs(val) < 0.5) return '$0';
+  const sign = val < 0 ? '-' : '';
+  const abs = Math.abs(val);
+  if (abs >= 1_000_000_000) return `${sign}$${(abs / 1_000_000_000).toFixed(2)}B`;
+  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(1)}K`;
+  return `${sign}$${abs.toFixed(0)}`;
+}
+
+export function formatSignedCompactUsd(val: number): string {
+  if (!Number.isFinite(val) || Math.abs(val) < 0.5) return '$0';
+  const prefix = val > 0 ? '+' : '-';
+  return `${prefix}${formatCompactUsd(Math.abs(val))}`;
+}
+
+export function formatSignedPct(pct: number): string {
+  if (!Number.isFinite(pct) || Math.abs(pct) < 0.005) return '+0.00%';
+  return `${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`;
+}
+
+export function formatOiAxisLabels(
+  maxV: number,
+  midV: number,
+  minV: number,
+): [string, string, string] {
+  const ref = Math.max(Math.abs(maxV), Math.abs(minV), 1);
+  let divisor = 1;
+  let suffix = '';
+  if (ref >= 1_000_000_000) {
+    divisor = 1_000_000_000;
+    suffix = 'B';
+  } else if (ref >= 1_000_000) {
+    divisor = 1_000_000;
+    suffix = 'M';
+  } else if (ref >= 1_000) {
+    divisor = 1_000;
+    suffix = 'K';
+  }
+
+  let decimals = divisor === 1 ? 0 : 2;
+  const fmt = (v: number, d: number) => {
+    const scaled = Math.abs(v) / divisor;
+    const formatted = scaled.toFixed(d);
+    const isZero = Number(formatted) === 0;
+    const sign = !isZero && v < 0 ? '-' : '';
+    return `${sign}$${formatted}${suffix}`;
+  };
+
+  if (maxV > minV) {
+    while (decimals < 4 && fmt(maxV, decimals) === fmt(minV, decimals)) {
+      decimals += 1;
+    }
+  }
+
+  return [fmt(maxV, decimals), fmt(midV, decimals), fmt(minV, decimals)];
+}
+
+export function formatOiTimestamp(tsMs: number, includeDate: boolean): string {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return '--';
+  const d = new Date(tsMs);
+  if (Number.isNaN(d.getTime())) return '--';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const timePart = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (!includeDate) return timePart;
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${timePart}`;
+}
+
+export function formatOiDurationSpanZh(startMs: number, endMs: number): string {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs <= 0 || endMs <= 0) {
+    return '区间序列';
+  }
+  const diff = endMs - startMs;
+  if (diff <= 0) return '区间序列';
+  if (diff < 60_000) return '近 1m 内';
+  if (diff < 3_600_000) return `近 ${Math.max(1, Math.round(diff / 60_000))}m`;
+  if (diff < 86_400_000) {
+    const hours = (diff / 3_600_000).toFixed(1).replace(/\.0$/, '');
+    return `近 ${hours}h`;
+  }
+  const days = (diff / 86_400_000).toFixed(1).replace(/\.0$/, '');
+  return `近 ${days}天`;
+}
+
+export function pickNearestOiPointIndex(
+  clientX: number,
+  rectLeft: number,
+  rectWidth: number,
+  count: number,
+): number | null {
+  if (count <= 0 || !Number.isFinite(clientX) || !Number.isFinite(rectLeft) || !Number.isFinite(rectWidth) || rectWidth <= 0) {
+    return null;
+  }
+  if (count === 1) return 0;
+  const rawRatio = (clientX - rectLeft) / rectWidth;
+  const clamped = Math.min(1, Math.max(0, rawRatio));
+  return Math.round(clamped * (count - 1));
+}
+
+export function buildOiChartModel(rawPoints: OiSeriesPoint[]): OiChartModel | null {
+  const valid = rawPoints.filter(
+    (p) => Number.isFinite(p.open_interest_usdt) && p.open_interest_usdt > 0,
+  );
+  if (valid.length < 2) return null;
+
+  const vals = valid.map((p) => p.open_interest_usdt);
+  const startUsdt = vals[0];
+  const endUsdt = vals[vals.length - 1];
+  const minUsdt = Math.min(...vals);
+  const maxUsdt = Math.max(...vals);
+
+  const deltaUsd = endUsdt - startUsdt;
+  const deltaPct = startUsdt > 1e-6 ? (deltaUsd / startUsdt) * 100 : 0;
+  const amplitudePct = minUsdt > 1e-6 ? ((maxUsdt - minUsdt) / minUsdt) * 100 : 0;
+
+  let axisMinUsdt = minUsdt;
+  let axisMaxUsdt = maxUsdt;
+  if (maxUsdt === minUsdt) {
+    const halfPad = Math.max(maxUsdt * 0.001, 1e-6);
+    axisMinUsdt = Math.max(0, minUsdt - halfPad);
+    axisMaxUsdt = maxUsdt + halfPad;
+  }
+  const axisMidUsdt = (axisMinUsdt + axisMaxUsdt) / 2;
+  const axisSpan = Math.max(axisMaxUsdt - axisMinUsdt, 1e-9);
+
+  const points: OiChartPoint[] = valid.map((pt, idx) => {
+    const cumUsd = pt.open_interest_usdt - startUsdt;
+    const cumPct = startUsdt > 1e-6 ? (cumUsd / startUsdt) * 100 : 0;
+    const xPct = (idx / (valid.length - 1)) * 100;
+    const yPct = (1 - (pt.open_interest_usdt - axisMinUsdt) / axisSpan) * 100;
+    return {
+      index: idx,
+      timestampMs: pt.timestamp_ms,
+      openInterestUsdt: pt.open_interest_usdt,
+      changePct: Number.isFinite(pt.change_pct) ? pt.change_pct : 0,
+      cumulativeDeltaUsd: cumUsd,
+      cumulativeDeltaPct: cumPct,
+      xPct,
+      yPct,
+    };
+  });
+
+  const [maxTickLabel, midTickLabel, minTickLabel] = formatOiAxisLabels(
+    axisMaxUsdt,
+    axisMidUsdt,
+    axisMinUsdt,
+  );
+
+  const startTs = valid[0].timestamp_ms;
+  const midTs = valid[Math.floor((valid.length - 1) / 2)].timestamp_ms;
+  const endTs = valid[valid.length - 1].timestamp_ms;
+  const validRange = Number.isFinite(startTs) && Number.isFinite(endTs) && startTs > 0 && endTs > 0;
+  const spanMs = validRange ? endTs - startTs : 0;
+  const includeDate = validRange && spanMs >= 20 * 3_600_000;
+
+  return {
+    points,
+    rising: endUsdt >= startUsdt,
+    startUsdt,
+    endUsdt,
+    minUsdt,
+    maxUsdt,
+    axisMinUsdt,
+    axisMidUsdt,
+    axisMaxUsdt,
+    deltaUsd,
+    deltaPct,
+    amplitudePct,
+    maxTickLabel,
+    midTickLabel,
+    minTickLabel,
+    startTimeLabel: formatOiTimestamp(startTs, includeDate),
+    midTimeLabel: formatOiTimestamp(midTs, includeDate),
+    endTimeLabel: formatOiTimestamp(endTs, includeDate),
+    spanLabel: formatOiDurationSpanZh(startTs, endTs),
+  };
+}
