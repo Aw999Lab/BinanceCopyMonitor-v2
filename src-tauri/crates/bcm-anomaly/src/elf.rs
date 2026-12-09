@@ -1,7 +1,8 @@
 use crate::coinglass::LiquidationOrderTick;
 use bcm_core::{
-    default_symbol_trade_spec, format_by_precision, format_smart_price, smart_price_decimals,
-    AlertCategory, AlertEvent, AlertSeverity, TickerTick,
+    coin_m_contract_size_usd, compute_futures_notional_usdt, default_symbol_trade_spec,
+    format_by_precision, format_smart_price, smart_price_decimals, AlertCategory, AlertEvent,
+    AlertSeverity, TickerTick,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -251,6 +252,15 @@ fn is_on_integer_fence(price: f64, step: f64) -> bool {
 }
 
 fn format_anomaly_qty(qty: f64, symbol: &str) -> String {
+    if coin_m_contract_size_usd(symbol).is_some() {
+        let abs = if qty.is_finite() { qty.abs() } else { 0.0 };
+        let decimals = if (abs - abs.round()).abs() < 1e-6 {
+            0
+        } else {
+            2
+        };
+        return format!("{} 张", format_by_precision(qty, decimals));
+    }
     let spec_prec = default_symbol_trade_spec(symbol).quantity_precision;
     let abs = if qty.is_finite() { qty.abs() } else { 0.0 };
     let decimals = if abs >= 1_000.0 {
@@ -1046,12 +1056,12 @@ impl ShortTermElfEngine {
         {
             return None;
         }
-        let notional = trade.price * trade.qty;
+        let sym = trade.symbol.trim().to_ascii_uppercase();
+        let notional = compute_futures_notional_usdt(&sym, trade.price, trade.qty);
         if !notional.is_finite() || notional < config.whale_trade_usdt {
             self.maybe_prune(trade.timestamp_ms, config);
             return None;
         }
-        let sym = trade.symbol.trim().to_ascii_uppercase();
         // In Binance aggTrade, `is_buyer_maker == false` means Taker is BUYER (active market buy)
         let is_taker_buy = !trade.is_buyer_maker;
         let key = format!("elf:{sym}:whale:{is_taker_buy}");
@@ -2578,5 +2588,59 @@ mod tests {
             second.is_empty(),
             "u64::MAX cooldown must suppress back-to-back emission instead of overflowing i64: {second:?}"
         );
+    }
+
+    #[test]
+    fn test_coin_m_liquidation_below_threshold_stays_silent_and_large_formats_contracts() {
+        let mut engine = ShortTermElfEngine::default();
+        let cfg = AnomalyRuleConfig::default();
+
+        // 235 contracts of BTCUSD_PERP = $23,500 (< $100K threshold) -> must NOT emit alert
+        let small_coinm = engine.ingest_liquidation(
+            &LiquidationOrderTick {
+                symbol: "BTCUSD_PERP".into(),
+                side: "SELL".into(),
+                price: 49_767.4,
+                qty: 235.0,
+                notional_usdt: 23_500.0,
+                timestamp_ms: 1_796_454_000_000,
+            },
+            &cfg,
+        );
+        assert!(small_coinm.is_none());
+
+        // 1,500 contracts of BTCUSD_PERP = $150,000 (>= $100K) -> formats quantity in 张
+        let large_coinm = engine
+            .ingest_liquidation(
+                &LiquidationOrderTick {
+                    symbol: "BTCUSD_PERP".into(),
+                    side: "SELL".into(),
+                    price: 50_000.0,
+                    qty: 1_500.0,
+                    notional_usdt: 150_000.0,
+                    timestamp_ms: 1_796_454_005_000,
+                },
+                &cfg,
+            )
+            .expect("genuine >=100K COIN-M liquidation must emit");
+        assert!(large_coinm.item.headline.contains("$150.0K"));
+        assert!(
+            large_coinm.item.detail.contains("1,500 张"),
+            "detail should label Coin-M qty in 张: {}",
+            large_coinm.item.detail
+        );
+
+        // Coin-M aggTrade uses contract face value too (235 contracts * $100 = $23,500 < $250K)
+        let small_agg = engine.ingest_agg_trade(
+            &AggTradeSample {
+                symbol: "BTCUSD_PERP".into(),
+                price: 50_000.0,
+                qty: 235.0,
+                is_buyer_maker: false,
+                timestamp_ms: 1_796_454_010_000,
+            },
+            &cfg,
+        );
+        assert!(small_agg.is_none());
     }
 }

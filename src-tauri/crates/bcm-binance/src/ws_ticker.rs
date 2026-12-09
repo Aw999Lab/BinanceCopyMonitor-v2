@@ -2,7 +2,8 @@ use crate::ensure_rustls_provider;
 use crate::futures_api::{parse_depth_levels, parse_f64_val, parse_i64_val};
 use bcm_anomaly::{AggTradeSample, LiquidationOrderTick};
 use bcm_core::{
-    FuturesMarkPriceUpdate, KlineBar, OrderBookSnapshot, ProxyMode, PublicTradeTick, TickerTick,
+    compute_futures_notional_usdt, FuturesMarkPriceUpdate, KlineBar, OrderBookSnapshot, ProxyMode,
+    PublicTradeTick, TickerTick,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::pin::Pin;
@@ -394,13 +395,13 @@ pub fn parse_anomaly_ws_frame(raw: &str, min_whale_usdt: f64) -> Option<AnomalyW
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?
-                .to_string();
+                .to_ascii_uppercase();
             let side = ord
                 .get("S")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?
-                .to_string();
+                .to_ascii_uppercase();
             let qty = parse_finite_f64(ord.get("q")).filter(|&q| q > 0.0)?;
             let price = parse_finite_f64(ord.get("ap"))
                 .filter(|&p| p > 0.0)
@@ -410,7 +411,7 @@ pub fn parse_anomaly_ws_frame(raw: &str, min_whale_usdt: f64) -> Option<AnomalyW
                 .or_else(|| data.get("E"))
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
-            let notional_usdt = price * qty;
+            let notional_usdt = compute_futures_notional_usdt(&symbol, price, qty);
             if !notional_usdt.is_finite() || notional_usdt <= 0.0 {
                 return None;
             }
@@ -429,10 +430,10 @@ pub fn parse_anomaly_ws_frame(raw: &str, min_whale_usdt: f64) -> Option<AnomalyW
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?
-                .to_string();
+                .to_ascii_uppercase();
             let price = parse_finite_f64(data.get("p")).filter(|&p| p > 0.0)?;
             let qty = parse_finite_f64(data.get("q")).filter(|&q| q > 0.0)?;
-            let notional = price * qty;
+            let notional = compute_futures_notional_usdt(&symbol, price, qty);
             if !notional.is_finite() || notional < min_whale_usdt.max(1.0) {
                 return None;
             }
@@ -2394,5 +2395,63 @@ mod tests {
             (1..=4).contains(&total_accepts),
             "rapid-disconnect backoff must throttle reconnects (got {total_accepts} accepts in 700ms)"
         );
+    }
+
+    #[test]
+    fn test_coin_m_force_order_uses_contract_face_value_instead_of_price_times_qty() {
+        // BTCUSD_PERP: 1 contract = $100 USD -> 235 contracts = $23,500 (not 235 * 49,767.4 = $11.695M)
+        let btc_coin_m = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1796454000000,"o":{"s":"BTCUSD_PERP","S":"SELL","o":"LIMIT","q":"235.0","p":"49767.4","ap":"49767.4","X":"FILLED","T":1796454000005}}}"#;
+        let parsed_btc = parse_anomaly_ws_frame(btc_coin_m, 250_000.0).expect("btcusd_perp frame");
+        match parsed_btc {
+            AnomalyWsEvent::Liquidation(l) => {
+                assert_eq!(l.symbol, "BTCUSD_PERP");
+                assert!(
+                    (l.notional_usdt - 23_500.0).abs() < 1e-6,
+                    "BTCUSD_PERP 235 contracts must equal $23,500, got {}",
+                    l.notional_usdt
+                );
+            }
+            _ => panic!("expected Liquidation"),
+        }
+
+        // ETHUSD_PERP: 1 contract = $10 USD -> 319 contracts = $3,190 (not 319 * 1,484.84 = $473.66K)
+        let eth_coin_m = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1796454000000,"o":{"s":"ethusd_perp","S":"BUY","o":"LIMIT","q":"319.0","p":"1484.84","ap":"1484.84","X":"FILLED","T":1796454000010}}}"#;
+        let parsed_eth = parse_anomaly_ws_frame(eth_coin_m, 250_000.0).expect("ethusd_perp frame");
+        match parsed_eth {
+            AnomalyWsEvent::Liquidation(l) => {
+                assert_eq!(l.symbol, "ETHUSD_PERP");
+                assert!(
+                    (l.notional_usdt - 3_190.0).abs() < 1e-6,
+                    "ETHUSD_PERP 319 contracts must equal $3,190, got {}",
+                    l.notional_usdt
+                );
+            }
+            _ => panic!("expected Liquidation"),
+        }
+
+        // Coin-M quarterly delivery contract SOLUSD_260327: 1 contract = $10 USD -> 20 contracts = $200
+        let sol_delivery = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1796454000000,"o":{"s":"SOLUSD_260327","S":"SELL","o":"LIMIT","q":"20","p":"61.078","ap":"61.078","X":"FILLED","T":1796454000020}}}"#;
+        let parsed_sol = parse_anomaly_ws_frame(sol_delivery, 250_000.0).expect("solusd delivery frame");
+        match parsed_sol {
+            AnomalyWsEvent::Liquidation(l) => {
+                assert_eq!(l.symbol, "SOLUSD_260327");
+                assert!(
+                    (l.notional_usdt - 200.0).abs() < 1e-6,
+                    "SOLUSD_260327 20 contracts must equal $200, got {}",
+                    l.notional_usdt
+                );
+            }
+            _ => panic!("expected Liquidation"),
+        }
+
+        // USD-M contracts still use price * qty
+        let eth_usdt = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1796454000000,"o":{"s":"ETHUSDT","S":"SELL","o":"LIMIT","q":"10","p":"3000.0","ap":"3000.0","X":"FILLED","T":1796454000030}}}"#;
+        let parsed_usdm = parse_anomaly_ws_frame(eth_usdt, 250_000.0).expect("ethusdt frame");
+        match parsed_usdm {
+            AnomalyWsEvent::Liquidation(l) => {
+                assert!((l.notional_usdt - 30_000.0).abs() < 1e-6);
+            }
+            _ => panic!("expected Liquidation"),
+        }
     }
 }

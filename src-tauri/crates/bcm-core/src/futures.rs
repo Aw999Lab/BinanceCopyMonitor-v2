@@ -193,6 +193,40 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
     }
 }
 
+/// Returns the fixed USD face value per contract if `symbol` is a Binance COIN-M
+/// inverse contract (`*USD_PERP` or `*USD_YYMMDD`), where `qty` is in contracts.
+pub fn coin_m_contract_size_usd(symbol: &str) -> Option<f64> {
+    let upper = symbol.trim().to_ascii_uppercase();
+    let (pair, suffix) = upper.split_once('_')?;
+    let valid_suffix =
+        suffix == "PERP" || (suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_digit()));
+    if !valid_suffix {
+        return None;
+    }
+    if !pair.ends_with("USD")
+        || pair.len() <= 3
+        || matches!(pair, "BUSD" | "TUSD" | "FDUSD" | "USDT" | "USDC" | "USDS")
+    {
+        return None;
+    }
+    if pair == "BTCUSD" {
+        Some(100.0)
+    } else {
+        Some(10.0)
+    }
+}
+
+/// Computes notional USD value for a futures fill/liquidation tick:
+/// COIN-M inverse contracts multiply contract count by fixed USD face value (`100` for BTC, `10` otherwise),
+/// while linear USD-M contracts multiply `price * qty`.
+pub fn compute_futures_notional_usdt(symbol: &str, price: f64, qty: f64) -> f64 {
+    if let Some(contract_size) = coin_m_contract_size_usd(symbol) {
+        qty * contract_size
+    } else {
+        price * qty
+    }
+}
+
 /// Format a numeric price to an exact fixed decimal precision with thousands separators.
 pub fn format_by_precision(val: f64, precision: u32) -> String {
     if !val.is_finite() {
@@ -622,5 +656,27 @@ mod tests {
         assert_eq!(flat.suggested_notional_usdt, 0.0);
         assert_eq!(flat.effective_ratio_leverage, 0.0);
         assert!(flat.warning.as_deref().is_some_and(|w| w.contains("空仓")));
+    }
+
+    #[test]
+    fn test_coin_m_contract_size_and_notional_computation() {
+        assert_eq!(coin_m_contract_size_usd("BTCUSD_PERP"), Some(100.0));
+        assert_eq!(coin_m_contract_size_usd("btcusd_260327"), Some(100.0));
+        assert_eq!(coin_m_contract_size_usd("ETHUSD_PERP"), Some(10.0));
+        assert_eq!(coin_m_contract_size_usd("BNBUSD_PERP"), Some(10.0));
+        assert_eq!(coin_m_contract_size_usd("DOTUSD_PERP"), Some(10.0));
+        assert_eq!(coin_m_contract_size_usd("SOLUSD_260626"), Some(10.0));
+        assert_eq!(coin_m_contract_size_usd("1000SHIBUSD_PERP"), Some(10.0));
+        assert_eq!(coin_m_contract_size_usd("1000PEPEUSD_PERP"), Some(10.0));
+        assert_eq!(coin_m_contract_size_usd("BTCUSDT"), None);
+        assert_eq!(coin_m_contract_size_usd("ETHUSDC"), None);
+        assert_eq!(coin_m_contract_size_usd("BTCUSDT_260327"), None);
+        assert_eq!(coin_m_contract_size_usd("BUSD_PERP"), None);
+        assert_eq!(coin_m_contract_size_usd("TUSD_PERP"), None);
+        assert_eq!(coin_m_contract_size_usd("FDUSD_PERP"), None);
+
+        assert!((compute_futures_notional_usdt("BTCUSD_PERP", 49_767.4, 235.0) - 23_500.0).abs() < 1e-9);
+        assert!((compute_futures_notional_usdt("ETHUSD_PERP", 1_484.84, 319.0) - 3_190.0).abs() < 1e-9);
+        assert!((compute_futures_notional_usdt("BTCUSDT", 90_000.0, 2.5) - 225_000.0).abs() < 1e-9);
     }
 }

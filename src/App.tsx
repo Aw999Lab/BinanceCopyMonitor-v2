@@ -46,7 +46,7 @@ import type { StrategyViewCache } from './features/strategy/AutoStrategyView';
 import { createTickerStore, type TickerStore, useTicker } from './stores/tickerStore';
 import { formatFixed, formatSymbolPrice } from './utils/priceFormat';
 import { resetWindowScrollTop } from './utils/scroll';
-import { parseFuturesSymbolInput } from './utils/symbolInput';
+import { mapSymbolToUsdmChart, parseFuturesSymbolInput } from './utils/symbolInput';
 
 const AlertOverlayApp = lazy(() =>
   import('./windows/alert-overlay/AlertOverlayApp').then((m) => ({
@@ -1084,7 +1084,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     setCachedSquarePosts((prev) => mergeSquarePosts(posts, prev, 60));
   }, []);
   const handleJumpToFuturesChart = useCallback((sym: string) => {
-    setActiveSymbol(parseFuturesSymbolInput(sym) ?? 'BTCUSDT');
+    setActiveSymbol(mapSymbolToUsdmChart(sym) ?? 'BTCUSDT');
     setSection('futures');
   }, []);
   const handleNavigateFromAcademy = useCallback((target: AcademyJumpTarget) => {
