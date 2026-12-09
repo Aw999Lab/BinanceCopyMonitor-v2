@@ -4349,7 +4349,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // Re-open drawer -> stale probe #3 must NOT have overwritten the table
     await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(screen.getByRole('button', { name: '免梯网络' }));
+    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
     expect(screen.queryByText('9999 ms')).not.toBeInTheDocument();
   }, 15000);
 
@@ -4668,7 +4668,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(within(drawer).getByLabelText('固定自定义代理地址'));
     await user.click(within(drawer).getByRole('button', { name: '关闭' }));
     await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
-    await user.click(screen.getByRole('button', { name: '免梯网络' }));
+    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
     const reopenedDrawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     expect(
       (within(reopenedDrawer).getByLabelText('免梯子官方多域名并发测速直连优先（阻断自动故障转移）') as HTMLInputElement).checked,
@@ -5202,5 +5202,149 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     } finally {
       Object.defineProperty(window, 'scrollTo', { value: origScrollTo, configurable: true, writable: true });
     }
+  }, 15000);
+
+  it('auto-probes and marks transitioning status in table and footer when switching between direct_first_auto and system_proxy (#218)', async () => {
+    const user = userEvent.setup();
+    let resolveSave1!: () => void;
+    let resolveSave2!: () => void;
+    let resolveProbe1!: (
+      v: Array<{ base_url: string; latency_ms: number | null; healthy: boolean; via_proxy: boolean; last_error: string | null }>,
+    ) => void;
+    let resolveProbe2!: (
+      v: Array<{ base_url: string; latency_ms: number | null; healthy: boolean; via_proxy: boolean; last_error: string | null }>,
+    ) => void;
+
+    let saveCount = 0;
+    let probeCount = 0;
+    const saveSettings = vi.fn().mockImplementation(() => {
+      saveCount += 1;
+      return new Promise<void>((resolve) => {
+        if (saveCount === 1) resolveSave1 = resolve;
+        else resolveSave2 = resolve;
+      });
+    });
+    const probeEndpoints = vi.fn().mockImplementation(() => {
+      probeCount += 1;
+      return new Promise((resolve) => {
+        if (probeCount === 1) resolveProbe1 = resolve;
+        else resolveProbe2 = resolve;
+      });
+    });
+
+    const bridge = createMockBridge({
+      getEndpointHealth: vi.fn().mockResolvedValue([
+        { base_url: 'https://www.binance.com', latency_ms: 926, healthy: true, via_proxy: false, last_error: null },
+        { base_url: 'https://www.binance.info', latency_ms: 318, healthy: true, via_proxy: false, last_error: null },
+        { base_url: 'https://fapi.binance.com', latency_ms: null, healthy: false, via_proxy: false, last_error: 'HTTP 451' },
+      ]),
+      saveSettings,
+      probeEndpoints,
+    });
+
+    render(<App bridge={bridge} />);
+    expect(await screen.findByText(/系统连接稳定 \(免梯直连 318ms\)/)).toBeInTheDocument();
+
+    // Open drawer -> 免梯网络
+    await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
+    expect(within(drawer).getAllByText('免梯直连').length).toBe(2);
+
+    // 1) Switch to system_proxy -> table immediately masks stale 免梯直连 with 切换重测中... and footer updates too
+    await user.click(within(drawer).getByLabelText('跟随本机系统代理'));
+    expect(within(drawer).queryByText('免梯直连')).not.toBeInTheDocument();
+    expect(within(drawer).queryByText('926 ms')).not.toBeInTheDocument();
+    expect(within(drawer).getAllByText('切换重测中...').length).toBe(3);
+    expect(screen.getByText(/网络策略切换重测中/)).toBeInTheDocument();
+    expect(probeEndpoints).not.toHaveBeenCalled();
+
+    // Once saveSettings completes, auto-probe triggers automatically without manual click
+    await act(async () => {
+      resolveSave1();
+    });
+    await waitFor(() => {
+      expect(probeEndpoints).toHaveBeenCalledTimes(1);
+    });
+    expect(within(drawer).getAllByText('切换重测中...').length).toBe(3);
+
+    // Resolve probe #1 -> both drawer table and footer update to 代理连通 302ms
+    await act(async () => {
+      resolveProbe1([
+        { base_url: 'https://www.binance.com', latency_ms: 302, healthy: true, via_proxy: true, last_error: null },
+        { base_url: 'https://www.binance.info', latency_ms: 321, healthy: true, via_proxy: true, last_error: null },
+        { base_url: 'https://fapi.binance.com', latency_ms: 280, healthy: true, via_proxy: true, last_error: null },
+      ]);
+    });
+    expect(within(drawer).queryByText('切换重测中...')).not.toBeInTheDocument();
+    expect(within(drawer).getAllByText('代理连通').length).toBe(3);
+    expect(within(drawer).getByText('302 ms')).toBeInTheDocument();
+    expect(screen.getByText(/系统连接稳定 \(代理连通 280ms\)/)).toBeInTheDocument();
+
+    // 2) Draft custom proxy radio does NOT trigger saveSettings, probeEndpoints, or 切换重测中...
+    await user.click(within(drawer).getByLabelText('固定自定义代理地址'));
+    expect(saveSettings).toHaveBeenCalledTimes(1);
+    expect(probeEndpoints).toHaveBeenCalledTimes(1);
+    expect(within(drawer).queryByText('切换重测中...')).not.toBeInTheDocument();
+    expect(within(drawer).getAllByText('代理连通').length).toBe(3);
+
+    // 3) Switch back to direct_first_auto and immediately close drawer while save+probe are in flight
+    await user.click(
+      within(drawer).getByLabelText('免梯子官方多域名并发测速直连优先（阻断自动故障转移）'),
+    );
+    await user.click(within(drawer).getByRole('button', { name: '关闭' }));
+    expect(screen.queryByRole('dialog', { name: '通知与网络配置抽屉' })).not.toBeInTheDocument();
+    expect(screen.getByText(/网络策略切换重测中/)).toBeInTheDocument();
+    expect(screen.queryByText(/代理连通 280ms/)).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveSave2();
+    });
+    await waitFor(() => {
+      expect(probeEndpoints).toHaveBeenCalledTimes(2);
+    });
+    await act(async () => {
+      resolveProbe2([
+        { base_url: 'https://www.binance.com', latency_ms: 351, healthy: true, via_proxy: false, last_error: null },
+        { base_url: 'https://www.binance.info', latency_ms: 365, healthy: true, via_proxy: false, last_error: null },
+        { base_url: 'https://fapi.binance.com', latency_ms: null, healthy: false, via_proxy: false, last_error: 'HTTP 451' },
+      ]);
+    });
+    expect(await screen.findByText(/系统连接稳定 \(免梯直连 351ms\)/)).toBeInTheDocument();
+
+    // Reopen drawer -> table shows fresh 免梯直连 351 ms, never stale 代理连通
+    await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    const reopened = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
+    expect(within(reopened).getAllByText('免梯直连').length).toBe(2);
+    expect(within(reopened).getByText('351 ms')).toBeInTheDocument();
+    expect(within(reopened).queryByText('代理连通')).not.toBeInTheDocument();
+  }, 15000);
+
+  it('clears transitioning state if saveSettings fails during proxy mode switch (#218)', async () => {
+    const user = userEvent.setup();
+    const saveSettings = vi.fn().mockRejectedValue(new Error('保存异常'));
+    const probeEndpoints = vi.fn();
+    const bridge = createMockBridge({
+      getEndpointHealth: vi.fn().mockResolvedValue([
+        { base_url: 'https://www.binance.com', latency_ms: 410, healthy: true, via_proxy: false, last_error: null },
+      ]),
+      saveSettings,
+      probeEndpoints,
+    });
+
+    render(<App bridge={bridge} />);
+    expect(await screen.findByText(/系统连接稳定 \(免梯直连 410ms\)/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('button', { name: '免梯网络' }));
+    const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
+
+    await user.click(within(drawer).getByLabelText('跟随本机系统代理'));
+    expect(await within(drawer).findByText(/保存配置失败/)).toBeInTheDocument();
+    expect(within(drawer).queryByText('切换重测中...')).not.toBeInTheDocument();
+    expect(within(drawer).getByText('免梯直连')).toBeInTheDocument();
+    expect(probeEndpoints).not.toHaveBeenCalled();
+    expect(screen.getByText(/系统连接稳定 \(免梯直连 410ms\)/)).toBeInTheDocument();
   }, 15000);
 });
