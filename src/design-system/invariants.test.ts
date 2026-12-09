@@ -4,6 +4,8 @@ import appTsx from '../App.tsx?raw';
 import drawerTsx from '../features/settings/NotificationAndNetDrawer.tsx?raw';
 import copyLobbyTsx from '../features/copy-trading/CopyTradingView.tsx?raw';
 import copyDetailTsx from '../features/copy-trading/LeadTraderDetailView.tsx?raw';
+import academyTsx from '../features/academy/AcademyView.tsx?raw';
+import futuresTsx from '../features/futures/FuturesWorkspaceView.tsx?raw';
 
 function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.trim().replace(/^#/, '');
@@ -61,9 +63,10 @@ describe('Correct-by-Construction UI Invariants', () => {
   });
 
   it('enforces global slim themed scrollbars for both light and dark modes (#188)', () => {
-    expect(tokensCss).toMatch(/html,\s*body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--color-Line\)\s+transparent;/s);
+    expect(tokensCss).toMatch(/html,\s*body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--color-ScrollThumb\)\s+transparent;/s);
     expect(tokensCss).toMatch(/html::-webkit-scrollbar,\s*body::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/s);
-    expect(tokensCss).toMatch(/html::-webkit-scrollbar-thumb,\s*body::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-Line\);/s);
+    expect(tokensCss).toMatch(/html::-webkit-scrollbar-thumb,\s*body::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-ScrollThumb\);/s);
+    expect(tokensCss).toMatch(/html::-webkit-scrollbar-thumb:hover,\s*body::-webkit-scrollbar-thumb:hover\s*\{[^}]*background:\s*var\(--color-ScrollThumbHover\);/s);
   });
 
   it('forbids leaking raw untranslated placeholder/system tokens in UI components', () => {
@@ -72,6 +75,8 @@ describe('Correct-by-Construction UI Invariants', () => {
       ['src/features/settings/NotificationAndNetDrawer.tsx', drawerTsx],
       ['src/features/copy-trading/CopyTradingView.tsx', copyLobbyTsx],
       ['src/features/copy-trading/LeadTraderDetailView.tsx', copyDetailTsx],
+      ['src/features/academy/AcademyView.tsx', academyTsx],
+      ['src/features/futures/FuturesWorkspaceView.tsx', futuresTsx],
     ];
     for (const [name, content] of uiFiles) {
       expect(content, `${name} must not expose raw "<empty>" placeholder`).not.toContain('<empty>');

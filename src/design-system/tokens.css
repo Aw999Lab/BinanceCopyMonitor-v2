@@ -105,7 +105,7 @@
 html,
 body {
   scrollbar-width: thin;
-  scrollbar-color: var(--color-Line) transparent;
+  scrollbar-color: var(--color-ScrollThumb) transparent;
 }
 
 html::-webkit-scrollbar,
@@ -121,8 +121,13 @@ body::-webkit-scrollbar-track {
 
 html::-webkit-scrollbar-thumb,
 body::-webkit-scrollbar-thumb {
-  background: var(--color-Line);
+  background: var(--color-ScrollThumb);
   border-radius: 999px;
+}
+
+html::-webkit-scrollbar-thumb:hover,
+body::-webkit-scrollbar-thumb:hover {
+  background: var(--color-ScrollThumbHover);
 }
 
 body {

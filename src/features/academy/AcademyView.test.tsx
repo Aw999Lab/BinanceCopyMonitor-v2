@@ -176,6 +176,13 @@ describe('AcademyView track sync, empty search reset, bottom completion, and Les
     expect(searchInput.value).toBe('');
     expect(syllabus.querySelectorAll('button.ac-lesson-item')).toHaveLength(4);
 
+    // Search again and click empty-state 仅清空关键词 -> stays in 杠杆三口径 and restores its 4 lessons
+    await user.type(searchInput, '不存在XYZ');
+    await user.click(within(syllabus).getByRole('button', { name: '仅清空关键词' }));
+    expect(searchInput.value).toBe('');
+    expect(syllabus.querySelectorAll('button.ac-lesson-item')).toHaveLength(4);
+    expect(screen.getByRole('button', { name: '杠杆三口径' })).toHaveClass('active');
+
     // Search again and click one-click reset -> restores all 12 lessons and clears search
     await user.type(searchInput, '不存在XYZ');
     await user.click(within(syllabus).getByRole('button', { name: '重置筛选并查看全部 12 课' }));

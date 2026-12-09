@@ -461,7 +461,9 @@ describe('Binance design-system layout tokens', () => {
     const htmlStyle = getComputedStyle(document.documentElement);
     expect(htmlStyle.scrollbarWidth).toBe('thin');
 
-    expect(css).toMatch(/html,\s*body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--color-Line\)\s*transparent;/s);
+    expect(css).toMatch(/html,\s*body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--color-ScrollThumb\)\s*transparent;/s);
+    expect(css).toMatch(/html::-webkit-scrollbar-thumb,\s*body::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-ScrollThumb\);/s);
+    expect(css).toMatch(/html::-webkit-scrollbar-thumb:hover,\s*body::-webkit-scrollbar-thumb:hover\s*\{[^}]*background:\s*var\(--color-ScrollThumbHover\);/s);
     expect(css).toMatch(/\*::-webkit-scrollbar[\s\S]*?width:\s*6px;/s);
     expect(css).toMatch(/\*::-webkit-scrollbar-track[\s\S]*?background:\s*transparent;/s);
     expect(css).toMatch(/\*::-webkit-scrollbar-thumb[\s\S]*?background:\s*var\(--color-ScrollThumb\);/s);
