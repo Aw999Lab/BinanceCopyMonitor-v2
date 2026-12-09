@@ -69,9 +69,13 @@ function createCheckStubFiles() {
   };
 }
 
+function makeTmpBase(prefix) {
+  return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+}
+
 describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolution', () => {
   it('returns empty for main repo and resolves shared src-tauri/target for worktrees including spaces/Unicode paths regardless of PWD', () => {
-    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-check-env-'));
+    const tmpBase = makeTmpBase('bcm-check-env-');
     try {
       const mainRepo = path.join(tmpBase, '测试 目录', 'main repo');
       initGitRepoWithCommit(mainRepo, {
@@ -166,7 +170,7 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
   }, 30000);
 
   it('ignores bare-repo worktrees (including bare dirs named .git) instead of pointing CARGO_TARGET_DIR outside the repo', () => {
-    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-check-bare-'));
+    const tmpBase = makeTmpBase('bcm-check-bare-');
     try {
       const seedRepo = path.join(tmpBase, 'seed');
       initGitRepoWithCommit(seedRepo, createCheckStubFiles());
@@ -197,7 +201,7 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
   }, 60000);
 
   it('end-to-end: scripts/check.ps1 sets shared CARGO_TARGET_DIR in worktree, restores caller env, skips in main, and respects caller override', () => {
-    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-check-e2e-'));
+    const tmpBase = makeTmpBase('bcm-check-e2e-');
     try {
       const mainRepo = path.join(tmpBase, 'repo-main');
       initGitRepoWithCommit(mainRepo, createCheckStubFiles());
