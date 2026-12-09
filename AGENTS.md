@@ -32,7 +32,7 @@ Before changing code, read [LESSONS.md](LESSONS.md): what recent merged work got
    - **主干快车道（纯前端 `src/**` / 文档 / 样式 / 前端测试）**：通过本地 `./scripts/check.ps1`（含构建期不变量门禁）与独立对抗式审查后，直接 rebase 推送合入 `main`，由发版列车统一走三端云端 CI 打包发布，省去单单等待 PR CI 的空转；
    - **核心严谨车道（`src-tauri/**` / `.github/**` / 发版与安全脚本）**：必须走 PR + 三端云端 CI 全绿 Squash 合并，再由发版列车交付。
 4. **Public Privacy Redline**: Never post absolute local paths, OS usernames, hostnames, PIDs, IPs, tokens or screenshots containing personal data to GitHub (issues, PRs, comments, release notes, commits); use `%LOCALAPPDATA%`-style placeholders.
-5. **GitHub 全中文规范（硬红线）**: 发往 GitHub 的所有 Issue 标题与正文、PR 标题与正文、评论、周报与 Release Notes **一律使用简洁自然的简体中文**（专有技术名词如 `WebView2`、`SQLite`、`BTCUSDT` 除外），禁止提交纯英文 Issue/PR 标题或混用英文模板小节。
+5. **GitHub 全中文与防乱码规范（硬红线）**: 发往 GitHub 的所有 Issue 标题与正文、PR 标题与正文、评论、周报与 Release Notes **一律使用简洁自然的简体中文**（专有技术名词如 `WebView2`、`SQLite`、`BTCUSDT` 除外），禁止提交纯英文 Issue/PR 标题或混用英文模板小节；在 PowerShell 中调用 `gh issue/pr` 发送含反引号或中文的正文/评论时，**一律使用 UTF-8 临时文件 `--body-file` 或单引号**，严禁在双引号内直接拼反引号（避免 `` `v ``/`` `f ``/`` `b `` 被吞成控制字符乱码）。
 
 ## 6. Continuous Dogfooding & Autonomous Development Policy
 
