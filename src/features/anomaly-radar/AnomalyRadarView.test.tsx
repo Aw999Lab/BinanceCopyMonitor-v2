@@ -527,4 +527,79 @@ describe('AnomalyRadarView liquidation stream telemetry, clean titles, and categ
 
     expect(await screen.findByText('$346.0K')).toBeInTheDocument();
   });
+
+  it('maps Coin-M liquidation/elf symbols (*USD_PERP) to USD-M perpetual symbols on radar select and K-line jump (#321)', async () => {
+    const user = userEvent.setup();
+    const overview = makeOverview({
+      recent_liquidations: [
+        {
+          symbol: 'ETHUSD_PERP',
+          side: 'BUY',
+          price: 1484.84,
+          qty: 319,
+          notional_usdt: 3190,
+          timestamp_ms: Date.now(),
+        },
+        {
+          symbol: 'ETHUSDT_260327',
+          side: 'SELL',
+          price: 1500,
+          qty: 2,
+          notional_usdt: 3000,
+          timestamp_ms: Date.now() - 500,
+        },
+      ],
+    });
+    const onChangeSymbol = vi.fn();
+    const onJumpToFuturesChart = vi.fn();
+
+    render(
+      <AnomalyRadarView
+        bridge={makeBridge(overview)}
+        activeSymbol="BTCUSDT"
+        onChangeSymbol={onChangeSymbol}
+        onJumpToFuturesChart={onJumpToFuturesChart}
+        elfItems={[
+          {
+            id: 'elf-sol-coinm',
+            kind: 'LargeLiquidation',
+            symbol: 'SOLUSD_PERP',
+            is_bullish: false,
+            headline: '[大额爆仓] SOLUSD_PERP 多单爆仓 $120.0K',
+            detail: '强平执行价 61.078 · 数量 12,000 张',
+            price: 61.078,
+            delta_pct: null,
+            notional_usdt: 120_000,
+            phone_triggered: false,
+            timestamp_ms: Date.now(),
+          },
+        ]}
+        liveLiqs={[]}
+        rules={[]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={overview}
+      />,
+    );
+
+    await screen.findByText('BTCUSDT 合约持仓量 (OI)');
+
+    await user.click(screen.getByRole('button', { name: '查看 ETHUSD_PERP 合约K线' }));
+    expect(onJumpToFuturesChart).toHaveBeenCalledWith('ETHUSDT');
+
+    await user.click(screen.getByRole('button', { name: '切换雷达至 ETHUSD_PERP' }));
+    expect(onChangeSymbol).toHaveBeenCalledWith('ETHUSDT');
+
+    await user.click(screen.getByRole('button', { name: '查看 ETHUSDT_260327 合约K线' }));
+    expect(onJumpToFuturesChart).toHaveBeenCalledWith('ETHUSDT');
+
+    await user.click(screen.getByRole('button', { name: '切换雷达至 ETHUSDT_260327' }));
+    expect(onChangeSymbol).toHaveBeenCalledWith('ETHUSDT');
+
+    await user.click(screen.getByRole('button', { name: '查看 SOLUSD_PERP 合约K线' }));
+    expect(onJumpToFuturesChart).toHaveBeenCalledWith('SOLUSDT');
+  });
 });

@@ -43,6 +43,7 @@ import {
 } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
+  mapSymbolToUsdmChart,
   parseFuturesSymbolInput,
 } from '../../utils/symbolInput';
 
@@ -216,7 +217,9 @@ function FundingLeaderboardCard({
                         aria-label={`查看 ${item.symbol} 合约K线`}
                         onClick={(e) => {
                           e.stopPropagation();
-                          onJumpToFuturesChart(item.symbol);
+                          onJumpToFuturesChart(
+                            mapSymbolToUsdmChart(item.symbol) ?? item.symbol,
+                          );
                         }}
                       >
                         K线→
@@ -680,7 +683,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
   const propSymbolNorm = useMemo(
-    () => (activeSymbol ? (parseFuturesSymbolInput(activeSymbol) ?? 'BTCUSDT') : undefined),
+    () => (activeSymbol ? (mapSymbolToUsdmChart(activeSymbol) ?? 'BTCUSDT') : undefined),
     [activeSymbol],
   );
   const [symbol, setSymbol] = useState<string>(() => propSymbolNorm ?? 'BTCUSDT');
@@ -965,7 +968,11 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   }, [overview?.mark_price, shortBands, longBands, symbol]);
 
   const selectSymbol = (nextSym: string) => {
-    const symNorm = nextSym.trim().toUpperCase();
+    const symNorm = mapSymbolToUsdmChart(nextSym) ?? parseFuturesSymbolInput(nextSym);
+    if (!symNorm) {
+      setSymbolInputError(FUTURES_SYMBOL_FORMAT_ERROR);
+      return;
+    }
     setSymbolInputError(null);
     setSymbol(symNorm);
     setRuleSym(symNorm);
@@ -975,7 +982,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const handleApplyCustomSymbol = () => {
     const trimmed = customSymbol.trim();
     if (!trimmed) return;
-    const valid = parseFuturesSymbolInput(trimmed);
+    const valid = mapSymbolToUsdmChart(trimmed);
     if (!valid) {
       setSymbolInputError(FUTURES_SYMBOL_FORMAT_ERROR);
       return;
@@ -1637,9 +1644,17 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                                   className="bn-tiny-btn"
                                   style={{ height: 22, padding: '0 6px', fontSize: 11 }}
                                   aria-label={`查看 ${liq.symbol} 合约K线`}
+                                  title={(() => {
+                                    const target = mapSymbolToUsdmChart(liq.symbol);
+                                    return target && target !== liq.symbol
+                                      ? `查看对应 U 本位 ${target} 合约K线`
+                                      : undefined;
+                                  })()}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    onJumpToFuturesChart(liq.symbol);
+                                    onJumpToFuturesChart(
+                                      mapSymbolToUsdmChart(liq.symbol) ?? liq.symbol,
+                                    );
                                   }}
                                 >
                                   K线→
@@ -1699,7 +1714,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               <div className="ar-elf-list num">
                 {filteredElf.map((item) => {
                   const bullish = isElfItemBullish(item);
-                  const isActiveSym = symbol === item.symbol;
+                  const isActiveSym =
+                    symbol === (mapSymbolToUsdmChart(item.symbol) ?? item.symbol);
                   return (
                   <div
                     key={item.id}
@@ -1746,9 +1762,17 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                             className="bn-tiny-btn"
                             style={{ height: 22, padding: '0 7px', fontSize: 11 }}
                             aria-label={`查看 ${item.symbol} 合约K线`}
+                            title={(() => {
+                              const target = mapSymbolToUsdmChart(item.symbol);
+                              return target && target !== item.symbol
+                                ? `查看对应 U 本位 ${target} 合约K线`
+                                : undefined;
+                            })()}
                             onClick={(e) => {
                               e.stopPropagation();
-                              onJumpToFuturesChart(item.symbol);
+                              onJumpToFuturesChart(
+                                mapSymbolToUsdmChart(item.symbol) ?? item.symbol,
+                              );
                             }}
                           >
                             K线→
