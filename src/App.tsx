@@ -320,6 +320,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateNotice, setUpdateNotice] = useState<string | null>(null);
   const [activeToast, setActiveToast] = useState<{
     event: AlertEvent;
     explicitDemo: boolean;
@@ -908,6 +909,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const handleCheckUpdate = useCallback(async () => {
     setCheckingUpdate(true);
     setUpdateError(null);
+    setUpdateNotice(null);
     try {
       const info = await bridge.checkAppUpdate();
       setUpdateInfo(info);
@@ -921,12 +923,30 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const handleInstallUpdate = useCallback(async () => {
     setInstallingUpdate(true);
     setUpdateError(null);
+    setUpdateNotice(null);
     setUpdateProgress({ downloaded_bytes: 0, total_bytes: null, percent: 0 });
     try {
-      await bridge.installAppUpdate();
+      const installed = await bridge.installAppUpdate();
+      if (!installed) {
+        setInstallingUpdate(false);
+        setUpdateProgress(null);
+        setUpdateInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                update_available: false,
+                latest_version: null,
+                release_notes: null,
+                published_at: null,
+              }
+            : prev,
+        );
+        setUpdateNotice('当前暂无可安装的在线更新（远端版本清单未返回可用更新或已是最新版本）');
+      }
     } catch (err) {
       setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode }));
       setInstallingUpdate(false);
+      setUpdateProgress(null);
     }
   }, [bridge]);
 
@@ -1400,6 +1420,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             installingUpdate={installingUpdate}
             updateProgress={updateProgress}
             updateError={updateError}
+            updateNotice={updateNotice}
             onCheckUpdate={handleCheckUpdate}
             onInstallUpdate={handleInstallUpdate}
           />

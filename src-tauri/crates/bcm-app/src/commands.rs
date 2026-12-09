@@ -2584,6 +2584,11 @@ fn format_updater_error_zh(action: &str, err: &tauri_plugin_updater::Error) -> S
         || lower.contains("connect")
         || lower.contains("dns")
         || lower.contains("network")
+        || lower.contains("download request failed")
+        || lower.contains("status:")
+        || lower.contains("socks")
+        || lower.contains("proxy")
+        || lower.contains("scheme")
     {
         format!("{action}：无法连接到 GitHub 更新服务器，可在「免梯网络」配置代理或前往 Releases 页面下载")
     } else if lower.contains("signature") || lower.contains("verify") {
@@ -2596,28 +2601,160 @@ fn format_updater_error_zh(action: &str, err: &tauri_plugin_updater::Error) -> S
 }
 
 #[cfg(desktop)]
-fn build_desktop_updater(
-    app: &AppHandle,
-    state: &AppCoreState,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdaterProxyStrategy {
+    Direct,
+    System,
+    Custom(tauri::Url),
+}
+
+#[cfg(desktop)]
+fn has_effective_system_proxy() -> bool {
+    cfg!(target_os = "macos") || bcm_binance::current_system_proxy_signature().is_some()
+}
+
+#[cfg(desktop)]
+fn plan_updater_passes(
+    proxy_mode: &ProxyMode,
+    has_system_proxy: bool,
+) -> Result<Vec<UpdaterProxyStrategy>, String> {
+    match proxy_mode {
+        ProxyMode::DirectFirstAuto => {
+            let mut passes = vec![UpdaterProxyStrategy::Direct];
+            if has_system_proxy {
+                passes.push(UpdaterProxyStrategy::System);
+            }
+            Ok(passes)
+        }
+        ProxyMode::SystemProxy => Ok(vec![UpdaterProxyStrategy::System]),
+        ProxyMode::CustomProxy { url } => {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                return Err(
+                    "在线更新代理地址不能为空，请填写 http://、https:// 或 socks5:// 开头的代理地址"
+                        .into(),
+                );
+            }
+            let has_scheme = trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+                || trimmed.starts_with("socks5://")
+                || trimmed.starts_with("socks5h://");
+            if !has_scheme {
+                return Err(
+                    "在线更新代理地址必须以 http://、https:// 或 socks5:// 开头".into(),
+                );
+            }
+            let parsed = tauri::Url::parse(trimmed)
+                .map_err(|e| format!("在线更新代理地址无效 ({trimmed}): {e}"))?;
+            Ok(vec![UpdaterProxyStrategy::Custom(parsed)])
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn is_retryable_updater_error(err: &tauri_plugin_updater::Error) -> bool {
+    matches!(
+        err,
+        tauri_plugin_updater::Error::Reqwest(_)
+            | tauri_plugin_updater::Error::Network(_)
+            | tauri_plugin_updater::Error::ReleaseNotFound
+    )
+}
+
+#[cfg(desktop)]
+fn build_desktop_updater_for_strategy<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    strategy: &UpdaterProxyStrategy,
+    endpoints_override: Option<Vec<tauri::Url>>,
+    on_before_exit: Option<tokio_util::sync::CancellationToken>,
 ) -> Result<tauri_plugin_updater::Updater, String> {
     use tauri_plugin_updater::UpdaterExt;
 
-    let proxy_mode = state
-        .get_settings_sync()
-        .map(|s| s.proxy_mode)
-        .unwrap_or_default();
-    let mut builder = app.updater_builder();
-    if let ProxyMode::CustomProxy { url } = proxy_mode {
-        let trimmed = url.trim();
-        if !trimmed.is_empty() {
-            let parsed = tauri::Url::parse(trimmed)
-                .map_err(|e| format!("在线更新代理地址无效 ({trimmed}): {e}"))?;
-            builder = builder.proxy(parsed);
+    let mut builder = app.updater_builder().configure_client(|client| {
+        client
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(30))
+    });
+    if let Some(shutdown) = on_before_exit {
+        #[cfg(windows)]
+        {
+            builder = builder.on_before_exit(move || {
+                shutdown.cancel();
+            });
         }
+        #[cfg(not(windows))]
+        let _ = shutdown;
     }
+    if let Some(endpoints) = endpoints_override {
+        builder = builder
+            .endpoints(endpoints)
+            .map_err(|e| format_updater_error_zh("初始化在线更新器失败", &e))?;
+    }
+    builder = match strategy {
+        UpdaterProxyStrategy::Direct => builder.no_proxy(),
+        UpdaterProxyStrategy::System => builder,
+        UpdaterProxyStrategy::Custom(url) => builder.proxy(url.clone()),
+    };
     builder
         .build()
         .map_err(|e| format_updater_error_zh("初始化在线更新器失败", &e))
+}
+
+#[cfg(desktop)]
+async fn check_desktop_updater_with_passes<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    passes: Vec<UpdaterProxyStrategy>,
+    endpoints_override: Option<Vec<tauri::Url>>,
+    on_before_exit: Option<tokio_util::sync::CancellationToken>,
+) -> Result<(Option<tauri_plugin_updater::Update>, UpdaterProxyStrategy), String> {
+    const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
+    let total_passes = passes.len();
+    let mut last_err: Option<String> = None;
+
+    for (idx, strategy) in passes.into_iter().enumerate() {
+        let updater = build_desktop_updater_for_strategy(
+            app,
+            &strategy,
+            endpoints_override.clone(),
+            on_before_exit.clone(),
+        )?;
+        let has_next = idx + 1 < total_passes;
+        match tokio::time::timeout(CHECK_TIMEOUT, updater.check()).await {
+            Ok(Ok(update)) => return Ok((update, strategy)),
+            Ok(Err(err)) => {
+                let can_fallback = has_next && is_retryable_updater_error(&err);
+                let msg = format_updater_error_zh("检查版本更新失败", &err);
+                if can_fallback {
+                    last_err = Some(msg);
+                    continue;
+                }
+                return Err(msg);
+            }
+            Err(_) => {
+                let msg =
+                    "检查版本更新失败：连接更新服务器超时，可在「免梯网络」配置代理后重试".to_string();
+                if has_next {
+                    last_err = Some(msg);
+                    continue;
+                }
+                return Err(msg);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| "检查版本更新失败：未能完成更新检查".into()))
+}
+
+#[cfg(desktop)]
+async fn check_desktop_updater<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    proxy_mode: &ProxyMode,
+    has_system_proxy: bool,
+    endpoints_override: Option<Vec<tauri::Url>>,
+    on_before_exit: Option<tokio_util::sync::CancellationToken>,
+) -> Result<(Option<tauri_plugin_updater::Update>, UpdaterProxyStrategy), String> {
+    let passes = plan_updater_passes(proxy_mode, has_system_proxy)?;
+    check_desktop_updater_with_passes(app, passes, endpoints_override, on_before_exit).await
 }
 
 #[tauri::command]
@@ -2642,11 +2779,18 @@ pub async fn check_app_update(
 
     #[cfg(desktop)]
     {
-        let updater = build_desktop_updater(&app, &state)?;
-        let update = updater
-            .check()
-            .await
-            .map_err(|e| format_updater_error_zh("检查版本更新失败", &e))?;
+        let proxy_mode = state
+            .get_settings_sync()
+            .map(|s| s.proxy_mode)
+            .unwrap_or_default();
+        let (update, _) = check_desktop_updater(
+            &app,
+            &proxy_mode,
+            has_effective_system_proxy(),
+            None,
+            None,
+        )
+        .await?;
         if let Some(u) = update {
             let release_url = format!(
                 "https://github.com/Aw999Lab/bcm-terminal/releases/tag/v{}",
@@ -2675,6 +2819,47 @@ pub async fn check_app_update(
     }
 }
 
+#[cfg(desktop)]
+async fn run_desktop_download_and_install(
+    update: tauri_plugin_updater::Update,
+    app: &AppHandle,
+) -> Result<(), (tauri_plugin_updater::Error, bool)> {
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let last_emitted_pct = Arc::new(AtomicI64::new(-1));
+    let download_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app_for_progress = app.clone();
+    let download_finished_cb = Arc::clone(&download_finished);
+
+    update
+        .download_and_install(
+            move |chunk_len, content_len| {
+                let done = downloaded.fetch_add(chunk_len as u64, Ordering::Relaxed)
+                    + chunk_len as u64;
+                let pct = content_len
+                    .filter(|&total| total > 0)
+                    .map(|total| ((done.saturating_mul(100)) / total).min(100) as u8);
+                let pct_i64 = pct.map(i64::from).unwrap_or(-2);
+                let prev = last_emitted_pct.load(Ordering::Relaxed);
+                if prev != pct_i64 || pct_i64 < 0 {
+                    last_emitted_pct.store(pct_i64, Ordering::Relaxed);
+                    let _ = app_for_progress.emit(
+                        "app-update-progress",
+                        AppUpdateProgress {
+                            downloaded_bytes: done,
+                            total_bytes: content_len,
+                            percent: pct,
+                        },
+                    );
+                }
+            },
+            move || {
+                download_finished_cb.store(true, Ordering::SeqCst);
+            },
+        )
+        .await
+        .map_err(|err| (err, download_finished.load(Ordering::SeqCst)))
+}
+
 #[tauri::command]
 pub async fn install_app_update(
     app: AppHandle,
@@ -2688,51 +2873,59 @@ pub async fn install_app_update(
 
     #[cfg(desktop)]
     {
-        let updater = build_desktop_updater(&app, &state)?;
-        let Some(update) = updater
-            .check()
-            .await
-            .map_err(|e| format_updater_error_zh("检查版本更新失败", &e))?
+        let proxy_mode = state
+            .get_settings_sync()
+            .map(|s| s.proxy_mode)
+            .unwrap_or_default();
+        let has_sys_proxy = has_effective_system_proxy();
+        let (Some(update), used_strategy) = check_desktop_updater(
+            &app,
+            &proxy_mode,
+            has_sys_proxy,
+            None,
+            Some(state.shutdown.clone()),
+        )
+        .await?
         else {
             return Ok(false);
         };
 
-        let app_for_progress = app.clone();
-        let downloaded = Arc::new(AtomicU64::new(0));
-        let last_emitted_pct = Arc::new(AtomicI64::new(-1));
-        let shutdown = state.shutdown.clone();
-
-        update
-            .download_and_install(
-                move |chunk_len, content_len| {
-                    let done = downloaded.fetch_add(chunk_len as u64, Ordering::Relaxed)
-                        + chunk_len as u64;
-                    let pct = content_len
-                        .filter(|&total| total > 0)
-                        .map(|total| ((done.saturating_mul(100)) / total).min(100) as u8);
-                    let pct_i64 = pct.map(i64::from).unwrap_or(-2);
-                    let prev = last_emitted_pct.load(Ordering::Relaxed);
-                    if prev != pct_i64 || pct_i64 < 0 {
-                        last_emitted_pct.store(pct_i64, Ordering::Relaxed);
-                        let _ = app_for_progress.emit(
-                            "app-update-progress",
-                            AppUpdateProgress {
-                                downloaded_bytes: done,
-                                total_bytes: content_len,
-                                percent: pct,
-                            },
-                        );
-                    }
+        if let Err((err, finished_download)) =
+            run_desktop_download_and_install(update, &app).await
+        {
+            let can_fallback = used_strategy == UpdaterProxyStrategy::Direct
+                && has_sys_proxy
+                && !finished_download
+                && is_retryable_updater_error(&err);
+            if !can_fallback {
+                return Err(format_updater_error_zh("下载并安装更新失败", &err));
+            }
+            let _ = app.emit(
+                "app-update-progress",
+                AppUpdateProgress {
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    percent: Some(0),
                 },
-                move || {
-                    shutdown.cancel();
-                },
+            );
+            let (Some(fallback_update), _) = check_desktop_updater_with_passes(
+                &app,
+                vec![UpdaterProxyStrategy::System],
+                None,
+                Some(state.shutdown.clone()),
             )
-            .await
-            .map_err(|e| format_updater_error_zh("下载并安装更新失败", &e))?;
+            .await?
+            else {
+                return Ok(false);
+            };
+            run_desktop_download_and_install(fallback_update, &app)
+                .await
+                .map_err(|(e, _)| format_updater_error_zh("下载并安装更新失败", &e))?;
+        }
 
         #[cfg(not(target_os = "windows"))]
         {
+            state.shutdown.cancel();
             app.restart()
         }
 
@@ -4653,5 +4846,300 @@ mod tests {
             "kill switch MUST persist auto_enabled=false even if Testnet secret decrypt fails"
         );
         assert!(persisted_port.kill_switch_triggered);
+    }
+
+    #[cfg(desktop)]
+    async fn spawn_mock_http_204_server() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock http");
+        let addr = listener.local_addr().expect("mock http addr");
+        let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_clone = Arc::clone(&hit);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hit_inner = Arc::clone(&hit_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    hit_inner.store(true, Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        (addr, hit)
+    }
+
+    #[cfg(desktop)]
+    async fn spawn_mock_socks5_relay(
+        target: std::net::SocketAddr,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock socks5");
+        let addr = listener.local_addr().expect("mock socks5 addr");
+        let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_clone = Arc::clone(&hit);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                let hit_inner = Arc::clone(&hit_clone);
+                tokio::spawn(async move {
+                    let mut greeting = [0u8; 2];
+                    if client.read_exact(&mut greeting).await.is_err() || greeting[0] != 0x05 {
+                        return;
+                    }
+                    let mut methods = vec![0u8; greeting[1] as usize];
+                    if client.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    if client.write_all(&[0x05, 0x00]).await.is_err() {
+                        return;
+                    }
+                    let mut req_head = [0u8; 4];
+                    if client.read_exact(&mut req_head).await.is_err() {
+                        return;
+                    }
+                    match req_head[3] {
+                        0x01 => {
+                            let mut dst = [0u8; 6];
+                            if client.read_exact(&mut dst).await.is_err() {
+                                return;
+                            }
+                        }
+                        0x03 => {
+                            let mut len = [0u8; 1];
+                            if client.read_exact(&mut len).await.is_err() {
+                                return;
+                            }
+                            let mut dst = vec![0u8; len[0] as usize + 2];
+                            if client.read_exact(&mut dst).await.is_err() {
+                                return;
+                            }
+                        }
+                        0x04 => {
+                            let mut dst = [0u8; 18];
+                            if client.read_exact(&mut dst).await.is_err() {
+                                return;
+                            }
+                        }
+                        _ => return,
+                    }
+                    hit_inner.store(true, Ordering::SeqCst);
+                    if let Ok(mut upstream) = tokio::net::TcpStream::connect(target).await {
+                        let _ = client
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                            .await;
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    }
+                });
+            }
+        });
+        (addr, hit)
+    }
+
+    #[cfg(desktop)]
+    fn build_mock_updater_app() -> tauri::App<tauri::test::MockRuntime> {
+        let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
+        ctx.config_mut().plugins.0.insert(
+            "updater".into(),
+            serde_json::json!({
+                "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAwMDAwMDAwMDAwMDAwMDAKUldTQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUEK",
+                "endpoints": []
+            }),
+        );
+        tauri::test::mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(ctx)
+            .expect("build mock tauri app")
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn test_updater_supports_socks5_custom_proxy_end_to_end() {
+        let (http_addr, http_hit) = spawn_mock_http_204_server().await;
+        let (socks_addr, socks_hit) = spawn_mock_socks5_relay(http_addr).await;
+
+        let app = build_mock_updater_app();
+        let endpoint: tauri::Url = format!("http://{http_addr}/latest.json")
+            .parse()
+            .expect("endpoint url");
+
+        for scheme in ["socks5", "socks5h"] {
+            http_hit.store(false, Ordering::SeqCst);
+            socks_hit.store(false, Ordering::SeqCst);
+            let mode = ProxyMode::CustomProxy {
+                url: format!("{scheme}://{socks_addr}"),
+            };
+            let res = check_desktop_updater(
+                app.handle(),
+                &mode,
+                true,
+                Some(vec![endpoint.clone()]),
+                None,
+            )
+            .await
+            .map(|(opt, strat)| (opt.is_some(), strat));
+
+            assert!(
+                res.is_ok(),
+                "updater check via {scheme}:// proxy must succeed, got: {res:?}"
+            );
+            assert!(
+                socks_hit.load(Ordering::SeqCst),
+                "updater must connect through the configured {scheme}:// proxy"
+            );
+            assert!(
+                http_hit.load(Ordering::SeqCst),
+                "{scheme}:// relay must reach the mock update endpoint"
+            );
+        }
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn test_updater_plan_passes_direct_first_and_proxy_validation() {
+        assert_eq!(
+            plan_updater_passes(&ProxyMode::DirectFirstAuto, false).unwrap(),
+            vec![UpdaterProxyStrategy::Direct]
+        );
+        assert_eq!(
+            plan_updater_passes(&ProxyMode::DirectFirstAuto, true).unwrap(),
+            vec![UpdaterProxyStrategy::Direct, UpdaterProxyStrategy::System]
+        );
+        assert_eq!(
+            plan_updater_passes(&ProxyMode::SystemProxy, false).unwrap(),
+            vec![UpdaterProxyStrategy::System]
+        );
+        assert_eq!(
+            plan_updater_passes(
+                &ProxyMode::CustomProxy {
+                    url: " socks5://127.0.0.1:1080 ".into()
+                },
+                true
+            )
+            .unwrap(),
+            vec![UpdaterProxyStrategy::Custom(
+                "socks5://127.0.0.1:1080".parse().unwrap()
+            )]
+        );
+        assert!(
+            plan_updater_passes(
+                &ProxyMode::CustomProxy {
+                    url: "ftp://127.0.0.1:21".into()
+                },
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            plan_updater_passes(&ProxyMode::CustomProxy { url: "  ".into() }, true).is_err()
+        );
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn test_updater_direct_first_auto_prefers_direct_and_falls_back_on_error() {
+        let (http_addr, http_hit) = spawn_mock_http_204_server().await;
+        let (socks_addr, socks_hit) = spawn_mock_socks5_relay(http_addr).await;
+        let app = build_mock_updater_app();
+        let proxy_url: tauri::Url = format!("socks5://{socks_addr}").parse().unwrap();
+
+        // 1. Direct succeeds -> does not touch fallback proxy.
+        let direct_endpoint: tauri::Url = format!("http://{http_addr}/latest.json").parse().unwrap();
+        let (update, used) = check_desktop_updater_with_passes(
+            app.handle(),
+            vec![
+                UpdaterProxyStrategy::Direct,
+                UpdaterProxyStrategy::Custom(proxy_url.clone()),
+            ],
+            Some(vec![direct_endpoint]),
+            None,
+        )
+        .await
+        .expect("direct pass should succeed");
+        assert!(update.is_none());
+        assert_eq!(used, UpdaterProxyStrategy::Direct);
+        assert!(http_hit.load(Ordering::SeqCst));
+        assert!(
+            !socks_hit.load(Ordering::SeqCst),
+            "DirectFirstAuto must not touch fallback proxy when direct succeeds"
+        );
+
+        // 2. Direct fails (closed local port) -> falls back to proxy pass and succeeds.
+        http_hit.store(false, Ordering::SeqCst);
+        socks_hit.store(false, Ordering::SeqCst);
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind closed listener");
+        let closed_addr = closed_listener.local_addr().expect("closed addr");
+        drop(closed_listener);
+
+        let closed_endpoint: tauri::Url =
+            format!("http://{closed_addr}/latest.json").parse().unwrap();
+        let (update, used) = check_desktop_updater_with_passes(
+            app.handle(),
+            vec![
+                UpdaterProxyStrategy::Direct,
+                UpdaterProxyStrategy::Custom(proxy_url.clone()),
+            ],
+            Some(vec![closed_endpoint]),
+            None,
+        )
+        .await
+        .expect("fallback proxy pass should succeed after direct failure");
+        assert!(update.is_none());
+        assert_eq!(used, UpdaterProxyStrategy::Custom(proxy_url));
+        assert!(socks_hit.load(Ordering::SeqCst));
+        assert!(http_hit.load(Ordering::SeqCst));
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn test_updater_custom_proxy_never_falls_back_to_direct() {
+        let (http_addr, http_hit) = spawn_mock_http_204_server().await;
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind closed listener");
+        let closed_proxy_addr = closed_listener.local_addr().expect("closed proxy addr");
+        drop(closed_listener);
+
+        let app = build_mock_updater_app();
+        let endpoint: tauri::Url = format!("http://{http_addr}/latest.json").parse().unwrap();
+        let mode = ProxyMode::CustomProxy {
+            url: format!("socks5://{closed_proxy_addr}"),
+        };
+        let err = check_desktop_updater(app.handle(), &mode, true, Some(vec![endpoint]), None)
+            .await
+            .err()
+            .expect("dead custom proxy must fail rather than falling back to direct");
+        assert!(
+            err.contains("无法连接到 GitHub 更新服务器") || err.contains("检查版本更新失败"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !http_hit.load(Ordering::SeqCst),
+            "CustomProxy must never bypass directly to endpoint when proxy fails"
+        );
+
+        let dl_msg = format_updater_error_zh(
+            "下载并安装更新失败",
+            &tauri_plugin_updater::Error::Network(
+                "Download request failed with status: 403 Forbidden".into(),
+            ),
+        );
+        assert!(
+            dl_msg.contains("无法连接到 GitHub 更新服务器"),
+            "HTTP 403/network download error must map to Chinese guidance, got: {dl_msg}"
+        );
     }
 }
