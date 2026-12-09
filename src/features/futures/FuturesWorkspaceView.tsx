@@ -52,8 +52,12 @@ import {
   layoutRightAxisPriceTicks,
 } from './priceAxisLayout';
 import { isElfItemBullish, sortElfAnomaliesDesc } from '../anomaly-radar/elfFeed';
-import { sanitizeFundingIntervalHours } from '../anomaly-radar/fundingMath';
+import {
+  getFundingRateVisualMeta,
+  sanitizeFundingIntervalHours,
+} from '../anomaly-radar/fundingMath';
 import { type TickerStore, useTicker } from '../../stores/tickerStore';
+import { formatByPrecision, formatSymbolPrice } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
   parseFuturesSymbolInput,
@@ -141,14 +145,6 @@ interface FuturesWorkspaceProps {
   onNavigateCopy: () => void;
   onNavigateData: (symbol?: string) => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
-}
-
-function formatByPrecision(val: number, precision: number): string {
-  if (!Number.isFinite(val)) return '--';
-  return val.toLocaleString('en-US', {
-    minimumFractionDigits: precision,
-    maximumFractionDigits: precision,
-  });
 }
 
 function formatCompactUsd(val: number): string {
@@ -1935,13 +1931,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 </span>
                 <span
                   className="sym-stat-v"
+                  title={getFundingRateVisualMeta(activeFundingRatePct).label || undefined}
                   style={{
-                    color:
-                      activeFundingRatePct !== null
-                        ? activeFundingRatePct >= 0
-                          ? 'var(--color-EmphasizeText)'
-                          : 'var(--color-Buy)'
-                        : 'var(--color-PrimaryText)',
+                    color: getFundingRateVisualMeta(activeFundingRatePct).color,
                   }}
                 >
                   {activeFundingRatePct !== null
@@ -2626,16 +2618,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                           })}
                         </td>
                         <td>
-                          {row.pos.entry_price.toLocaleString('en-US', {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 4,
-                          })}
+                          {formatSymbolPrice(row.pos.entry_price, row.pos.symbol)}
                         </td>
                         <td>
-                          {row.pos.mark_price.toLocaleString('en-US', {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 4,
-                          })}
+                          {formatSymbolPrice(row.pos.mark_price, row.pos.symbol)}
                         </td>
                         <td
                           style={{

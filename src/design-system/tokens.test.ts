@@ -77,11 +77,11 @@ describe('Binance design-system layout tokens', () => {
     expect(mobileIdx).toBeGreaterThan(-1);
     const mobileCss = css.slice(mobileIdx);
 
-    // Mobile sym-header stacks pair row above price+stats row without clipping latest price
+    // Mobile sym-header stacks pair row above price+wrapping stats without clipping 持仓量(USDT) (#63, #165)
     expect(mobileCss).toMatch(/\.sym-header\s*\{[^}]*height:\s*auto;[^}]*flex-wrap:\s*wrap;/s);
     expect(mobileCss).toMatch(/\.sym-header-pair\s*\{[^}]*flex:\s*1\s+1\s+100%/s);
     expect(mobileCss).toMatch(/\.sym-header-price\s*\{[^}]*flex-shrink:\s*0/s);
-    expect(mobileCss).toMatch(/\.sym-header-stats\s*\{[^}]*overflow-x:\s*auto/s);
+    expect(mobileCss).toMatch(/\.sym-header-stats\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow-x:\s*visible/s);
 
     // Mobile horizontal strips hide native scrollbars while preserving touch scroll
     expect(mobileCss).toMatch(/\.ticker-tape[\s\S]*scrollbar-width:\s*none;/);
@@ -217,8 +217,8 @@ describe('Binance design-system layout tokens', () => {
       const asideStyle = getComputedStyle(aside);
       const listStyle = getComputedStyle(list);
       expect(asideStyle.position).toBe('sticky');
-      expect(asideStyle.top).toBe('76px');
-      expect(asideStyle.maxHeight).toBe('calc(100vh - 92px)');
+      expect(parseFloat(asideStyle.top)).toBeGreaterThanOrEqual(78);
+      expect(asideStyle.maxHeight).toBe('calc(100vh - 144px)');
       expect(listStyle.overflowY).toBe('auto');
       expect(listStyle.minHeight).toMatch(/^0(px)?$/);
     } finally {
@@ -308,9 +308,9 @@ describe('Binance design-system layout tokens', () => {
     expect(tabletCss).toMatch(/\.sym-header\s*\{[^}]*flex-wrap:\s*wrap;/s);
     expect(tabletCss).toMatch(/\.sym-header-pair\s*\{[^}]*flex:\s*1\s+1\s+100%/s);
 
-    // Mobile retains single-line horizontal swipeable stats strip and resets desktop right divider
+    // Mobile wraps stats cleanly so 持仓量(USDT) is never clipped at 390px and resets desktop divider (#165)
     expect(mobileCss).toMatch(/\.sym-header-price\s*\{[^}]*padding-right:\s*0;[^}]*border-right:\s*none;/s);
-    expect(mobileCss).toMatch(/\.sym-header-stats\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*auto;/s);
+    expect(mobileCss).toMatch(/\.sym-header-stats\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow-x:\s*visible;/s);
   });
 
   it('constrains .ar-two-col narrow grid track and .ar-card min-width so .bn-table-scroll scrolls horizontally on mobile (#141)', () => {
@@ -481,5 +481,40 @@ describe('Binance design-system layout tokens', () => {
     expect(mobileIdx).toBeGreaterThan(-1);
     const mobileCss = css.slice(mobileIdx);
     expect(mobileCss).toMatch(/\.f-bottom-panel\s*\{[^}]*scroll-margin-top:\s*calc\(58px \+ env\(safe-area-inset-top\)\);/s);
+  });
+
+  it('prevents 390px mobile header button wrapping and AnomalyRadar horizontal page overflow (#165)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    // .bn-tiny-btn never wraps mid-label ("AI策 / 略")
+    const tinyBtn = document.createElement('button');
+    tinyBtn.className = 'bn-tiny-btn';
+    tinyBtn.textContent = 'AI策略';
+    document.body.append(tinyBtn);
+    try {
+      const st = getComputedStyle(tinyBtn);
+      expect(st.whiteSpace).toBe('nowrap');
+      expect(st.flexShrink).toBe('0');
+    } finally {
+      tinyBtn.remove();
+    }
+
+    // Mobile header compacts logo, gaps, and utility icons to keep breathing space at 390px
+    const mobileIdx = css.indexOf('@media (max-width: 767px)');
+    expect(mobileIdx).toBeGreaterThan(-1);
+    const mobileCss = css.slice(mobileIdx);
+    expect(mobileCss).toMatch(/\.bn-h-right\s+\.bn-tiny-btn[^{]*\{[^}]*padding:\s*0\s+[5-8]px;/s);
+    expect(mobileCss).toMatch(/\.bn-h-right\s+\.bn-update-btn[^{]*\{[^}]*padding:\s*0\s+[5-8]px;/s);
+    expect(mobileCss).toMatch(/\.bn-h-right\s+\.util-icon\s*\{[^}]*width:\s*(?:2[89]|30)px;/s);
+    expect(mobileCss).toMatch(/\.sym-header\s*\{[^}]*overflow:\s*visible;/s);
+
+    // Narrow AnomalyRadar grid constrains tracks with minmax(0, 1fr) and clips container overflow without breaking sticky
+    const narrowIdx = css.indexOf('@media (max-width: 1080px)');
+    expect(narrowIdx).toBeGreaterThan(-1);
+    const narrowCss = css.slice(narrowIdx);
+    expect(narrowCss).toMatch(/\.ar-split-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/s);
+    expect(css).toMatch(/\.ar-container\s*\{[^}]*overflow-x:\s*clip;/s);
   });
 });
