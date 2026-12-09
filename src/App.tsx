@@ -336,6 +336,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const [benchmarkTraderId, setBenchmarkTraderId] = useState<string | null>(null);
   const [elfAnomalies, setElfAnomalies] = useState<ElfAnomalyItem[]>([]);
   const [liveLiqs, setLiveLiqs] = useState<LiquidationOrderTick[]>([]);
+  const [anomalyWsStatus, setAnomalyWsStatus] = useState<import('./bridge/types').AnomalyWsStatus | null>(null);
   const [priceRules, setPriceRules] = useState<PriceAlertRule[]>([]);
   const [anomalyConfig, setAnomalyConfig] = useState<AnomalyRuleConfig>(DEFAULT_ANOMALY_CONFIG);
   const [btcDerivatives, setBtcDerivatives] = useState<DerivativesOverview | null>(null);
@@ -438,6 +439,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     let unlistenSnapshots: (() => void) | undefined;
     let unlistenElf: (() => void) | undefined;
     let unlistenLiq: (() => void) | undefined;
+    let unlistenAnomalyWsStatus: (() => void) | undefined;
     let unlistenDeriv: (() => void) | undefined;
     let unlistenSquarePost: (() => void) | undefined;
     let unlistenUpdateProgress: (() => void) | undefined;
@@ -676,6 +678,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       });
 
     void bridge
+      .getAnomalyWsStatus?.()
+      .then((status) => {
+        if (mounted && status) setAnomalyWsStatus(status);
+      })
+      .catch(() => {});
+
+    void bridge
       .onLiquidationTick((liq) => {
         if (!mounted) return;
         setLiveLiqs((prev) => [liq, ...prev].slice(0, 60));
@@ -683,6 +692,16 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       .then((fn) => {
         if (!mounted) fn();
         else unlistenLiq = fn;
+      });
+
+    void bridge
+      .onAnomalyWsStatus?.((status) => {
+        if (!mounted) return;
+        setAnomalyWsStatus(status);
+      })
+      .then((fn) => {
+        if (!mounted) fn();
+        else unlistenAnomalyWsStatus = fn;
       });
 
     void bridge
@@ -761,6 +780,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       unlistenSnapshots?.();
       unlistenElf?.();
       unlistenLiq?.();
+      unlistenAnomalyWsStatus?.();
       unlistenDeriv?.();
       unlistenSquarePost?.();
       unlistenUpdateProgress?.();
@@ -1231,6 +1251,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             onJumpToFuturesChart={handleJumpToFuturesChart}
             elfItems={elfAnomalies}
             liveLiqs={liveLiqs}
+            anomalyWsStatus={anomalyWsStatus}
             rules={priceRules}
             ruleConfig={anomalyConfig}
             voicePhoneEnabled={settings.voice_phone_enabled}

@@ -30,6 +30,7 @@ import type { SimulatedTrade } from '../../src-tauri/crates/bcm-strategy/binding
 import type { StrategyConfig } from '../../src-tauri/crates/bcm-strategy/bindings/StrategyConfig';
 import type { StrategyPreset } from '../../src-tauri/crates/bcm-strategy/bindings/StrategyPreset';
 import type { StrategyRiskConfig } from '../../src-tauri/crates/bcm-strategy/bindings/StrategyRiskConfig';
+import type { AnomalyWsStatus } from '../../src-tauri/crates/bcm-binance/bindings/AnomalyWsStatus';
 import type { CoinPreferenceItem } from '../../src-tauri/crates/bcm-binance/bindings/CoinPreferenceItem';
 import type { FuturesMarketSnapshot } from '../../src-tauri/crates/bcm-binance/bindings/FuturesMarketSnapshot';
 import type { LobbyPage } from '../../src-tauri/crates/bcm-binance/bindings/LobbyPage';
@@ -89,6 +90,7 @@ export type {
   AlertSeverity,
   AnomalyKind,
   AnomalyRuleConfig,
+  AnomalyWsStatus,
   AppSettings,
   AppUpdateInfo,
   AppUpdateProgress,
@@ -210,12 +212,14 @@ export interface BcmBridge {
   getDerivativesOverview(symbol: string, period?: string): Promise<DerivativesOverview>;
   listElfAnomalies(limit: number): Promise<ElfAnomalyItem[]>;
   getAnomalyRuleConfig(): Promise<AnomalyRuleConfig>;
+  getAnomalyWsStatus?(): Promise<AnomalyWsStatus>;
   saveAnomalyRuleConfig(config: AnomalyRuleConfig): Promise<AnomalyRuleConfig>;
   listPriceAlertRules(): Promise<PriceAlertRule[]>;
   upsertPriceAlertRule(rule: PriceAlertRule): Promise<PriceAlertRule[]>;
   deletePriceAlertRule(id: string): Promise<PriceAlertRule[]>;
   onElfAnomalyEvent(cb: (item: ElfAnomalyItem) => void): Promise<() => void>;
   onLiquidationTick(cb: (tick: LiquidationOrderTick) => void): Promise<() => void>;
+  onAnomalyWsStatus?(cb: (status: AnomalyWsStatus) => void): Promise<() => void>;
   onDerivativesOverviewUpdated(cb: (ov: DerivativesOverview) => void): Promise<() => void>;
 
   getFuturesMarketSnapshot(symbol: string, interval: string): Promise<FuturesMarketSnapshot>;

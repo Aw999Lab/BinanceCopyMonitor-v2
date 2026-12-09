@@ -357,6 +357,24 @@ export const defaultBridge: BcmBridge = {
     };
   },
 
+  async getAnomalyWsStatus() {
+    if (isTauriRuntime()) {
+      return invoke<import('./types').AnomalyWsStatus>('get_anomaly_ws_status');
+    }
+    const now = Date.now();
+    return {
+      connected: true,
+      active_endpoint: 'fstream.binance.com/market',
+      using_proxy: false,
+      last_error: null,
+      connected_at_ms: now - 60_000,
+      last_frame_at_ms: now - 1_000,
+      last_liq_at_ms: now - 15_000,
+      total_frames: 120,
+      total_liq_events: 4,
+    };
+  },
+
   async saveAnomalyRuleConfig(config: AnomalyRuleConfig) {
     if (isTauriRuntime()) {
       return invoke<AnomalyRuleConfig>('save_anomaly_rule_config', { config });
@@ -399,6 +417,16 @@ export const defaultBridge: BcmBridge = {
   async onLiquidationTick(cb: (tick: LiquidationOrderTick) => void) {
     if (isTauriRuntime()) {
       const unlisten = await listen<LiquidationOrderTick>('liquidation-tick', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
+  async onAnomalyWsStatus(cb: (status: import('./types').AnomalyWsStatus) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<import('./types').AnomalyWsStatus>('anomaly-ws-status', (ev) => {
         cb(ev.payload);
       });
       return unlisten;

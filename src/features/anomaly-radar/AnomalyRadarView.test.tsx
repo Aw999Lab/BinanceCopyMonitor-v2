@@ -326,3 +326,205 @@ describe('AnomalyRadarView KPI HelpTips & symbol linkage (#206, #207)', () => {
     expect(onJumpToFuturesChart).toHaveBeenCalledWith('BNBUSDT');
   });
 });
+
+describe('AnomalyRadarView liquidation stream telemetry, clean titles, and category empty state (#238, #239)', () => {
+  it('removes raw stream syntax and third-party brand names from headings and shows honest WS disconnect/frame telemetry (#238, #239)', async () => {
+    const overview = makeOverview();
+    const { rerender } = render(
+      <AnomalyRadarView
+        bridge={makeBridge(overview)}
+        activeSymbol="BTCUSDT"
+        elfItems={[]}
+        liveLiqs={[]}
+        anomalyWsStatus={{
+          connected: false,
+          active_endpoint: 'fstream.binance.com/market',
+          using_proxy: false,
+          last_error: '直连超时且未检测到可用系统代理',
+          connected_at_ms: null,
+          last_frame_at_ms: null,
+          last_liq_at_ms: null,
+          total_frames: 0,
+          total_liq_events: 0,
+        }}
+        rules={[]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={overview}
+      />,
+    );
+
+    // #238: Panel heading must not expose !forceOrder@arr; threshold clarity must be visible
+    expect(await screen.findByText('全市场实时强平爆仓流水')).toBeInTheDocument();
+    expect(screen.queryByText(/全市场实时强平爆仓流水 \(!forceOrder@arr\)/)).not.toBeInTheDocument();
+    expect(screen.getByText(/全量强平实时入流（无金额过滤门槛）/)).toBeInTheDocument();
+    expect(screen.getByText(/单笔 >= \$200K \/ 60s 连环 >= \$500K/)).toBeInTheDocument();
+
+    // #238: Disconnected WS status must NOT claim to be connected
+    expect(screen.getByText('断连重连中')).toBeInTheDocument();
+    expect(screen.getByText(/强平实时流未连接（直连超时且未检测到可用系统代理）/)).toBeInTheDocument();
+    expect(screen.queryByText(/已连接全网强平 WebSocket 流/)).not.toBeInTheDocument();
+
+    // #239: Right panel heading must not contain third-party "币coin"
+    expect(screen.getByText('短线精灵实时异动流')).toBeInTheDocument();
+    expect(screen.queryByText(/币coin/i)).not.toBeInTheDocument();
+
+    // Connected but waiting for first frame vs connected & receiving frames
+    rerender(
+      <AnomalyRadarView
+        bridge={makeBridge(overview)}
+        activeSymbol="BTCUSDT"
+        elfItems={[]}
+        liveLiqs={[]}
+        anomalyWsStatus={{
+          connected: true,
+          active_endpoint: 'fstream.binance.com/market',
+          using_proxy: true,
+          last_error: null,
+          connected_at_ms: Date.now(),
+          last_frame_at_ms: null,
+          last_liq_at_ms: null,
+          total_frames: 0,
+          total_liq_events: 0,
+        }}
+        rules={[]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={overview}
+      />,
+    );
+    expect(screen.getByText('已握手 (代理) · 等待首包')).toBeInTheDocument();
+    expect(screen.getByText(/暂未收到任何行情帧/)).toBeInTheDocument();
+
+    rerender(
+      <AnomalyRadarView
+        bridge={makeBridge(overview)}
+        activeSymbol="BTCUSDT"
+        elfItems={[]}
+        liveLiqs={[]}
+        anomalyWsStatus={{
+          connected: true,
+          active_endpoint: 'fstream.binance.com/market',
+          using_proxy: true,
+          last_error: null,
+          connected_at_ms: Date.now() - 5000,
+          last_frame_at_ms: Date.now() - 500,
+          last_liq_at_ms: null,
+          total_frames: 42,
+          total_liq_events: 0,
+        }}
+        rules={[]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={overview}
+      />,
+    );
+    expect(screen.getByText('已连通 (代理) · 实时收包中')).toBeInTheDocument();
+    expect(screen.getByText(/已收包 42 帧/)).toBeInTheDocument();
+  });
+
+  it('distinguishes empty filter state with threshold guidance from initial scanning state (#239)', async () => {
+    const user = userEvent.setup();
+    const overview = makeOverview();
+    render(
+      <AnomalyRadarView
+        bridge={makeBridge(overview)}
+        activeSymbol="BTCUSDT"
+        elfItems={[
+          {
+            id: 'elf-fund-1',
+            kind: 'ExtremeFunding',
+            symbol: 'PIPPINUSDT',
+            is_bullish: true,
+            headline: '[极端费率] PIPPINUSDT 资金费率 -0.1800%',
+            detail: '年化 -394.2%',
+            price: 0.082,
+            delta_pct: -0.18,
+            notional_usdt: null,
+            phone_triggered: false,
+            timestamp_ms: Date.now(),
+          },
+        ]}
+        liveLiqs={[]}
+        rules={[]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={overview}
+      />,
+    );
+
+    await screen.findByText('短线精灵实时异动流');
+    await user.click(screen.getByRole('button', { name: '大单/放量' }));
+
+    expect(screen.getByText(/当前「大单\/放量」筛选暂无命中记录/)).toBeInTheDocument();
+    expect(screen.getByText(/单笔主力大单 >= \$500K 或 1m 放量 >= 3.5x/)).toBeInTheDocument();
+    expect(screen.queryByText(/短线精灵引擎正在实时扫描/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '查看全部异动 (1)' }));
+    expect(screen.getByText('[极端费率] PIPPINUSDT 资金费率 -0.1800%')).toBeInTheDocument();
+  });
+
+  it('adds incremental liveLiqs matching active symbol after overview.fetched_at_ms to 1H liquidation KPI cards (#238)', async () => {
+    const now = Date.now();
+    const overview = makeOverview({
+      symbol: 'BTCUSDT',
+      liq_long_1h_usdt: 100_000,
+      liq_short_1h_usdt: 50_000,
+      fetched_at_ms: now - 10_000,
+    });
+    render(
+      <AnomalyRadarView
+        bridge={makeBridge(overview)}
+        activeSymbol="BTCUSDT"
+        elfItems={[]}
+        liveLiqs={[
+          {
+            symbol: 'BTCUSDT',
+            side: 'SELL',
+            price: 96_000,
+            qty: 2,
+            notional_usdt: 150_000,
+            timestamp_ms: now - 2_000,
+          },
+          {
+            symbol: 'BTCUSDT',
+            side: 'SELL',
+            price: 96_000,
+            qty: 1,
+            notional_usdt: 96_000,
+            timestamp_ms: now - 2_000,
+          },
+          {
+            symbol: 'ETHUSDT',
+            side: 'SELL',
+            price: 3_000,
+            qty: 10,
+            notional_usdt: 30_000,
+            timestamp_ms: now - 1_000,
+          },
+        ]}
+        rules={[]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={overview}
+      />,
+    );
+
+    expect(await screen.findByText('$346.0K')).toBeInTheDocument();
+  });
+});
