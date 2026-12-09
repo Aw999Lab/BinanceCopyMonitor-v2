@@ -12,6 +12,7 @@ import { Avatar } from '../../design-system/Avatar';
 import { SquareActionSvg, SquareVerifiedBadgeSvg } from '../../design-system/icons';
 import { getWindowScrollTop, resetWindowScrollTop, setWindowScrollTop } from '../../utils/scroll';
 import {
+  formatSquareShareNumber,
   formatSquareText,
   parseSquareTextSegments,
   truncateSquareSegments,
@@ -56,6 +57,7 @@ interface SquareViewProps {
   onCachePosts?: (posts: SquarePost[]) => void;
   onJumpToFuturesChart: (symbol: string) => void;
   proxyMode?: ProxyMode;
+  resetToFeedSeq?: number;
 }
 
 function SquareRichText({ segments }: { segments: SquareTextSegment[] }) {
@@ -136,6 +138,7 @@ export const SquareView = memo(function SquareView({
   onCachePosts,
   onJumpToFuturesChart,
   proxyMode,
+  resetToFeedSeq,
 }: SquareViewProps) {
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
@@ -456,12 +459,26 @@ export const SquareView = memo(function SquareView({
     void loadComments(post.id, 1, false);
   };
 
-  const closePostDetail = () => {
+  const closePostDetail = useCallback(() => {
     pendingDetailScrollResetRef.current = false;
     pendingRestoreScrollYRef.current = feedScrollYRef.current;
     feedScrollYRef.current = 0;
     setDetailPost(null);
-  };
+  }, []);
+
+  const prevResetSeqRef = useRef(resetToFeedSeq ?? 0);
+  useEffect(() => {
+    const nextSeq = resetToFeedSeq ?? 0;
+    if (nextSeq === prevResetSeqRef.current) return;
+    prevResetSeqRef.current = nextSeq;
+    lightboxTriggerRef.current = null;
+    setLightboxImages(null);
+    if (detailPostRef.current !== null) {
+      closePostDetail();
+    } else {
+      resetWindowScrollTop();
+    }
+  }, [resetToFeedSeq, closePostDetail]);
 
   const navigateFeedList = (nextTab: SquareLeftTab, nextCoin?: string) => {
     const wasInDetail = detailPost !== null;
@@ -673,6 +690,9 @@ export const SquareView = memo(function SquareView({
     const isLong = fs.position_side === 'LONG';
     const roe = fs.return_rate_pct;
     const roePositive = roe === null || roe >= 0;
+    const entryPriceText = fs.entry_price ? formatSquareShareNumber(fs.entry_price) : '';
+    const markPriceText = fs.mark_price ? formatSquareShareNumber(fs.mark_price) : '';
+    const pnlText = fs.pnl ? formatSquareShareNumber(fs.pnl) : '';
     return (
       <div
         style={{
@@ -721,9 +741,9 @@ export const SquareView = memo(function SquareView({
             flexWrap: 'wrap',
           }}
         >
-          {fs.entry_price && <span>开仓均价 {fs.entry_price}</span>}
-          {fs.mark_price && <span>标记价 {fs.mark_price}</span>}
-          {fs.pnl && <span>盈亏 {fs.pnl} USDT</span>}
+          {entryPriceText && <span>开仓均价 {entryPriceText}</span>}
+          {markPriceText && <span>标记价 {markPriceText}</span>}
+          {pnlText && <span>盈亏 {pnlText} USDT</span>}
         </div>
       </div>
     );

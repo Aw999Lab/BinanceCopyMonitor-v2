@@ -5,9 +5,13 @@ function createFakePage({
   feedText = '发现广场',
   commentsText = '回复 0\n暂无公开评论',
   backClickError = null,
+  startInDetail = false,
+  startLightboxOpen = false,
 } = {}) {
-  let inDetail = false;
-  let cardWaitCalls = 0;
+  let inDetail = startInDetail;
+  let lightboxOpen = startLightboxOpen;
+  let preResetBackClicks = 0;
+  let lightboxCloseClicks = 0;
 
   const makeLocator = (selector) => {
     if (selector === '.sq-shell') {
@@ -23,12 +27,14 @@ function createFakePage({
         count: vi.fn(async () => (inDetail ? 0 : 2)),
         first: () => ({
           waitFor: vi.fn(async () => {
-            cardWaitCalls += 1;
-            if (cardWaitCalls >= 2 && inDetail) {
-              throw new Error('locator.waitFor: Timeout 8000ms exceeded: waiting for .sq-post-card');
+            if (inDetail) {
+              throw new Error('locator.waitFor: Timeout 20000ms exceeded: waiting for .sq-post-card');
             }
           }),
           click: vi.fn(async () => {
+            if (lightboxOpen) {
+              throw new Error('lightbox backdrop intercepts pointer events');
+            }
             inDetail = true;
           }),
         }),
@@ -42,8 +48,11 @@ function createFakePage({
     }
     if (selector === '.sq-lightbox-backdrop button') {
       return {
-        isVisible: vi.fn(async () => false),
-        click: vi.fn(async () => {}),
+        isVisible: vi.fn(async () => lightboxOpen),
+        click: vi.fn(async () => {
+          lightboxCloseClicks += 1;
+          lightboxOpen = false;
+        }),
       };
     }
     return {
@@ -54,17 +63,30 @@ function createFakePage({
   };
 
   return {
+    state: () => ({ inDetail, lightboxOpen, preResetBackClicks, lightboxCloseClicks }),
     getByRole: vi.fn((_role, opts) => {
       if (opts?.name === '广场') {
-        return { click: vi.fn(async () => {}) };
+        return {
+          click: vi.fn(async () => {
+            if (lightboxOpen) {
+              throw new Error('lightbox backdrop intercepts 广场 nav click');
+            }
+          }),
+        };
       }
       if (opts?.name === '← 返回广场') {
         return {
           waitFor: vi.fn(async () => {}),
           isVisible: vi.fn(async () => inDetail),
           click: vi.fn(async () => {
+            if (lightboxOpen) {
+              throw new Error('lightbox backdrop intercepts ← 返回广场 click');
+            }
             if (backClickError) {
               throw backClickError;
+            }
+            if (startInDetail && preResetBackClicks === 0) {
+              preResetBackClicks += 1;
             }
             inDetail = false;
           }),
@@ -113,5 +135,20 @@ describe('04-square dogfood scenario', () => {
     const res = await runSquareScenario(page, { screenshot });
     expect(res).toEqual({ feedPostCount: 2 });
     expect(screenshot).toHaveBeenCalledWith('04-square-detail');
+  });
+
+  it('resets residual lightbox and post detail view left open from a previous session before waiting for feed cards (#248)', async () => {
+    const page = createFakePage({
+      startInDetail: true,
+      startLightboxOpen: true,
+      commentsText: '回复 0\n暂无公开评论',
+    });
+    const screenshot = vi.fn(async () => {});
+    const res = await runSquareScenario(page, { screenshot });
+    expect(res).toEqual({ feedPostCount: 2 });
+    expect(page.state().lightboxCloseClicks).toBeGreaterThanOrEqual(1);
+    expect(page.state().preResetBackClicks).toBe(1);
+    expect(page.state().inDetail).toBe(false);
+    expect(page.state().lightboxOpen).toBe(false);
   });
 });

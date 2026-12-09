@@ -6524,4 +6524,118 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByRole('button', { name: /我的监控 \(0\)/ })).toBeInTheDocument();
     expect(screen.getByText(/尚未添加监控带单员/)).toBeInTheDocument();
   }, 15000);
+
+  it('formats large entry_price, mark_price, and pnl with thousands separators while preserving low-price decimals in Square futures_share cards (#245)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge({
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [
+          {
+            id: 'sq-fmt-1',
+            card_type: 'TEXT',
+            is_long_article: false,
+            title: null,
+            body: 'BTC 大额实盘持仓复盘',
+            author_id: 'u-fmt-1',
+            username: 'tianqing_eth',
+            author_name: '天晴ETH',
+            author_avatar: null,
+            author_verified: true,
+            author_verification_type: 1,
+            published_at_sec: 1796539100,
+            images: [],
+            coin_tags: [],
+            hashtags: [],
+            futures_share: {
+              symbol: 'BTCUSDC',
+              position_side: 'LONG',
+              leverage: 20,
+              entry_price: '64195.0',
+              mark_price: '48168.9',
+              pnl: '-1200290.82',
+              return_rate_pct: -24.96,
+            },
+            quote_post: null,
+            like_count: 10,
+            comment_count: 2,
+            quote_count: 1,
+            share_count: 0,
+            view_count: 500,
+            web_link: null,
+          },
+          {
+            id: 'sq-fmt-2',
+            card_type: 'TEXT',
+            is_long_article: false,
+            title: null,
+            body: '低价山寨币精度验证',
+            author_id: 'u-fmt-2',
+            username: 'micro_cap',
+            author_name: '微盘观察',
+            author_avatar: null,
+            author_verified: false,
+            author_verification_type: 0,
+            published_at_sec: 1796539050,
+            images: [],
+            coin_tags: [],
+            hashtags: [],
+            futures_share: {
+              symbol: 'DOGEUSDT',
+              position_side: 'SHORT',
+              leverage: 5,
+              entry_price: '0.099000',
+              mark_price: '0.088500',
+              pnl: '18420.00',
+              return_rate_pct: 53.03,
+            },
+            quote_post: null,
+            like_count: 5,
+            comment_count: 1,
+            quote_count: 0,
+            share_count: 0,
+            view_count: 200,
+            web_link: null,
+          },
+        ],
+        has_more: false,
+        fetched_at_ms: 1796539100000,
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '广场' }));
+
+    expect(await screen.findByText('开仓均价 64,195.0')).toBeInTheDocument();
+    expect(screen.getByText('标记价 48,168.9')).toBeInTheDocument();
+    expect(screen.getByText('盈亏 -1,200,290.82 USDT')).toBeInTheDocument();
+    expect(screen.getByText('开仓均价 0.099000')).toBeInTheDocument();
+    expect(screen.getByText('标记价 0.088500')).toBeInTheDocument();
+    expect(screen.getByText('盈亏 18,420.00 USDT')).toBeInTheDocument();
+
+    // Detail view uses the same card renderer and must keep formatting consistent
+    await user.click(screen.getByRole('button', { name: /查看评论 \(2\)/ }));
+    expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+    expect(screen.getByText('开仓均价 64,195.0')).toBeInTheDocument();
+    expect(screen.getByText('盈亏 -1,200,290.82 USDT')).toBeInTheDocument();
+  }, 15000);
+
+  it('exits Square detail view and lightbox back to feed when clicking already-active 广场 nav button (#248)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    const squareNavBtn = await screen.findByRole('button', { name: '广场' });
+    await user.click(squareNavBtn);
+    await user.click(await screen.findByRole('button', { name: /查看评论 \(27\)/ }));
+    expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+
+    await user.click(await screen.findByRole('button', { name: /查看大图 1/ }));
+    expect(await screen.findByRole('dialog', { name: '广场图片预览' })).toBeInTheDocument();
+
+    // Clicking already-active 广场 nav closes lightbox & detail back to feed list
+    await user.click(screen.getByRole('button', { name: '广场' }));
+    expect(screen.queryByRole('dialog', { name: '广场图片预览' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '← 返回广场' })).not.toBeInTheDocument();
+    expect(document.querySelectorAll('.sq-post-card').length).toBeGreaterThan(0);
+  }, 15000);
 });

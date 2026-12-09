@@ -1,8 +1,27 @@
 export const name = 'square';
 
+async function dismissLightboxIfOpen(page) {
+  const lightboxClose = page.locator('.sq-lightbox-backdrop button', { hasText: '关闭' });
+  if (await lightboxClose.isVisible().catch(() => false)) {
+    await lightboxClose.click({ timeout: 5000 });
+  }
+}
+
+async function exitDetailIfOpen(page) {
+  const backBtn = page.getByRole('button', { name: '← 返回广场' });
+  if (await backBtn.isVisible().catch(() => false)) {
+    await backBtn.click({ timeout: 5000 });
+  }
+}
+
 export async function run(page, ctx) {
+  // Dismiss any residual z-index:120 lightbox backdrop before clicking top-level nav
+  await dismissLightboxIfOpen(page);
   await page.getByRole('button', { name: '广场', exact: true }).click();
   await page.locator('.sq-shell').waitFor({ state: 'visible', timeout: 10000 });
+
+  // Reset residual post detail left open by a prior session before waiting for feed cards
+  await exitDetailIfOpen(page);
 
   // Wait for feed fetch to settle even when cached posts render immediately, and fail fast on API error banners
   await page.waitForFunction(
@@ -60,21 +79,12 @@ export async function run(page, ctx) {
 
     await ctx.screenshot('04-square-detail');
 
-    const lightboxClose = page.locator('.sq-lightbox-backdrop button', { hasText: '关闭' });
-    if (await lightboxClose.isVisible().catch(() => false)) {
-      await lightboxClose.click({ timeout: 5000 });
-    }
+    await dismissLightboxIfOpen(page);
     await backBtn.click({ timeout: 8000 });
     await page.locator('.sq-post-card').first().waitFor({ state: 'visible', timeout: 8000 });
   } finally {
-    const lightboxClose = page.locator('.sq-lightbox-backdrop button', { hasText: '关闭' });
-    if (await lightboxClose.isVisible().catch(() => false)) {
-      await lightboxClose.click({ timeout: 5000 }).catch(() => {});
-    }
-    const backBtn = page.getByRole('button', { name: '← 返回广场' });
-    if (await backBtn.isVisible().catch(() => false)) {
-      await backBtn.click({ timeout: 5000 }).catch(() => {});
-    }
+    await dismissLightboxIfOpen(page).catch(() => {});
+    await exitDetailIfOpen(page).catch(() => {});
   }
 
   return { feedPostCount: cardCount };

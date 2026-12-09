@@ -628,4 +628,60 @@ describe('Binance design-system layout tokens', () => {
     const mobileCss = css.slice(mobileIdx);
     expect(mobileCss).toMatch(/\.ac-toolbar\s*\{[^}]*top:\s*calc\(52px \+ env\(safe-area-inset-top\)\);/s);
   });
+
+  it('keeps desktop Square left and right sidebars sticky below 64px header with independent scroll and resets sq-right below 1140px (#244)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const grid = document.createElement('div');
+    grid.className = 'sq-grid';
+    const left = document.createElement('aside');
+    left.className = 'sq-left';
+    const mid = document.createElement('main');
+    mid.className = 'sq-mid';
+    const right = document.createElement('aside');
+    right.className = 'sq-right';
+    grid.append(left, mid, right);
+    document.body.append(grid);
+
+    try {
+      const leftStyle = getComputedStyle(left);
+      const rightStyle = getComputedStyle(right);
+
+      expect(leftStyle.position).toBe('sticky');
+      expect(leftStyle.top).toBe('64px');
+      expect(leftStyle.alignSelf).toBe('start');
+      expect(leftStyle.maxHeight).toBe('calc(100vh - 64px)');
+      expect(leftStyle.overflowY).toBe('auto');
+      expect(leftStyle.overscrollBehavior).toBe('contain');
+
+      expect(rightStyle.position).toBe('sticky');
+      expect(rightStyle.top).toBe('64px');
+      expect(rightStyle.alignSelf).toBe('start');
+      expect(rightStyle.maxHeight).toBe('calc(100vh - 64px)');
+      expect(rightStyle.overflowY).toBe('auto');
+      expect(rightStyle.overscrollBehavior).toBe('contain');
+    } finally {
+      grid.remove();
+    }
+
+    // Full-height left/right column divider belongs to .sq-mid so sticky .sq-left never ends mid-feed
+    const desktopIdx = css.indexOf('@media (max-width: 1140px)');
+    expect(desktopIdx).toBeGreaterThan(-1);
+    const sqDesktopCss = css.slice(0, desktopIdx);
+    expect(sqDesktopCss).toMatch(/\.sq-mid\s*\{[^}]*border-left:\s*1px\s+solid\s+var\(--color-LineSubtle\);/s);
+    expect(sqDesktopCss).not.toMatch(/\.sq-left\s*\{[^}]*border-right:/s);
+
+    const sq1140Idx = css.indexOf('@media (max-width: 1140px)');
+    expect(sq1140Idx).toBeGreaterThan(-1);
+    const sq1140Css = css.slice(sq1140Idx);
+    expect(sq1140Css).toMatch(/\.sq-right\s*\{[^}]*position:\s*static;[^}]*max-height:\s*none;[^}]*overflow-y:\s*visible;/s);
+    expect(sq1140Css).toMatch(/\.sq-mid\s*\{[^}]*border-right:\s*none;/s);
+
+    const mobileIdx = css.indexOf('@media (max-width: 767px)', sq1140Idx);
+    expect(mobileIdx).toBeGreaterThan(sq1140Idx);
+    const mobileCss = css.slice(mobileIdx);
+    expect(mobileCss).toMatch(/\.sq-mid\s*\{[^}]*border-left:\s*none;[^}]*border-right:\s*none;/s);
+  });
 });

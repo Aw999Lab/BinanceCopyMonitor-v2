@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  formatSquareShareNumber,
   formatSquareText,
   parseSquareTextSegments,
   truncateSquareSegments,
@@ -92,5 +93,20 @@ describe('formatSquareText', () => {
     expect(parseSquareTextSegments(leadingWidgetPost)).toEqual([
       { kind: 'text', text: 'Bullish on $EVAA' },
     ]);
+  });
+
+  it('formats Square futures share numbers with thousands separators while preserving precision and sign (#245)', () => {
+    expect(formatSquareShareNumber('-1200290.82')).toBe('-1,200,290.82');
+    expect(formatSquareShareNumber('64195.0')).toBe('64,195.0');
+    expect(formatSquareShareNumber('48168.9')).toBe('48,168.9');
+    expect(formatSquareShareNumber('-160260.99')).toBe('-160,260.99');
+    expect(formatSquareShareNumber('18420.00')).toBe('18,420.00');
+    expect(formatSquareShareNumber('+17,945.75')).toBe('+17,945.75');
+    expect(formatSquareShareNumber('0.099000')).toBe('0.099000');
+    expect(formatSquareShareNumber('108.06691')).toBe('108.06691');
+    expect(formatSquareShareNumber('1000')).toBe('1,000');
+    expect(formatSquareShareNumber('999.99')).toBe('999.99');
+    expect(formatSquareShareNumber('  ')).toBe('');
+    expect(formatSquareShareNumber('--')).toBe('--');
   });
 });

@@ -299,6 +299,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const settingsSaveSeqRef = useRef(0);
   const endpointsUpdatedByUserRef = useRef(false);
   const [section, setSection] = useState<NavSection>('futures');
+  const [squareResetSeq, setSquareResetSeq] = useState(0);
   const prevSectionRef = useRef<NavSection>(section);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerMounted, setDrawerMounted] = useState(false);
@@ -1043,6 +1044,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const handleSquareContextChange = useCallback((next: SquareViewContext) => {
     squareContextRef.current = next;
   }, []);
+  const handleSelectSquareSection = useCallback(() => {
+    if (section === 'square') {
+      setSquareResetSeq((n) => n + 1);
+      return;
+    }
+    setSection('square');
+  }, [section]);
   const handleEndpointsUpdated = useCallback((next: EndpointHealth[]) => {
     endpointsUpdatedByUserRef.current = true;
     setEndpoints(next);
@@ -1104,7 +1112,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
               <button
                 type="button"
                 className={`bn-nav-item ${section === 'square' ? 'active' : ''}`}
-                onClick={() => setSection('square')}
+                onClick={handleSelectSquareSection}
               >
                 广场
               </button>
@@ -1281,6 +1289,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             onCachePosts={handleCachePosts}
             onJumpToFuturesChart={handleJumpToFuturesChart}
             proxyMode={settings.proxy_mode}
+            resetToFeedSeq={squareResetSeq}
           />
         </Suspense>
       )}
@@ -1386,7 +1395,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             type="button"
             className={`m-tab ${section === 'square' ? 'active' : ''}`}
             aria-current={section === 'square' ? 'page' : undefined}
-            onClick={() => setSection('square')}
+            onClick={handleSelectSquareSection}
           >
             <MobileTabIcon kind="square" />
             <span>广场</span>

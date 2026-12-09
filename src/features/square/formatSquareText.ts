@@ -389,6 +389,20 @@ export function formatSquareText(raw: string): string {
     .trim();
 }
 
+/**
+ * Formats a numeric string on Square futures-share cards with thousands separators
+ * while preserving original sign and decimal precision (including trailing zeros).
+ */
+export function formatSquareShareNumber(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const match = /^([+-]?)(\d+|\d{1,3}(?:,\d{3})+)(?:\.(\d+))?$/.exec(trimmed);
+  if (!match) return trimmed;
+  const [, sign, intPart, fracPart] = match;
+  const groupedInt = intPart.replace(/,/g, '').replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return fracPart !== undefined ? `${sign}${groupedInt}.${fracPart}` : `${sign}${groupedInt}`;
+}
+
 export function truncateSquareSegments(
   segments: SquareTextSegment[],
   maxChars: number,
