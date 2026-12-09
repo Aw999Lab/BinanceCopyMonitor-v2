@@ -864,7 +864,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({ bridge, initial
               />
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+            <label className="as-risk-symbols-field" style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>托管标的 (逗号分隔)</span>
               <input
                 type="text"

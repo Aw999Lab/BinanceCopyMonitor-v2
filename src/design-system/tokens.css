@@ -2232,6 +2232,10 @@ html.bn-drawer-open body {
   font-size: 12px;
 }
 
+.as-risk-symbols-field {
+  grid-column: 1 / -1;
+}
+
 .as-api-grid {
   margin-top: 6px;
   padding: 12px;
