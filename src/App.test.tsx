@@ -5356,6 +5356,113 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     }
   }, 15000);
 
+  it('preserves Square feed scroll position when switching to Futures via top nav or coin tag K-line jump and returning (#211)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge({
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [
+          {
+            id: '396800211101',
+            card_type: 'BUZZ_SHORT',
+            is_long_article: false,
+            title: null,
+            body: '早盘结构分析，关注主流币回踩承接表现。',
+            author_id: 'creator-211-a',
+            username: 'creator211a',
+            author_name: 'Trader Alpha',
+            author_avatar: null,
+            author_verified: false,
+            author_verification_type: 0,
+            published_at_sec: 1796540100,
+            images: [],
+            coin_tags: [
+              {
+                code: 'BTC',
+                futures_symbol: 'BTCUSDT',
+                price: '96000',
+                price_change_pct: -0.73,
+                logo_url: null,
+              },
+            ],
+            hashtags: [],
+            futures_share: null,
+            quote_post: null,
+            like_count: 5,
+            comment_count: 1,
+            quote_count: 0,
+            share_count: 0,
+            view_count: 300,
+            web_link: 'https://www.binance.com/zh-CN/square/post/396800211101',
+          },
+        ],
+        has_more: false,
+        fetched_at_ms: 1796540200000,
+      }),
+    });
+
+    const scrollToMock = vi.fn((xOrOpts?: number | ScrollToOptions, y?: number) => {
+      const nextY = xOrOpts !== null && typeof xOrOpts === 'object' ? (xOrOpts.top ?? 0) : (y ?? 0);
+      document.documentElement.scrollTop = nextY;
+      Object.defineProperty(window, 'scrollY', { value: nextY, configurable: true, writable: true });
+    });
+    const origScrollTo = window.scrollTo;
+    Object.defineProperty(window, 'scrollTo', { value: scrollToMock, configurable: true, writable: true });
+
+    try {
+      render(<App bridge={bridge} />);
+      await user.click(await screen.findByRole('button', { name: '广场' }));
+      expect((await screen.findAllByText('Trader Alpha')).length).toBeGreaterThan(0);
+
+      // Guard: when Square feed is at top (scrollY = 0), scrolling on Futures must NOT leak into Square on return
+      document.documentElement.scrollTop = 0;
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true });
+      await user.click(screen.getByRole('button', { name: '合约' }));
+      document.documentElement.scrollTop = 450;
+      Object.defineProperty(window, 'scrollY', { value: 450, configurable: true, writable: true });
+      scrollToMock.mockClear();
+      await user.click(screen.getByRole('button', { name: '广场' }));
+      expect((await screen.findAllByText('Trader Alpha')).length).toBeGreaterThan(0);
+      expect(window.scrollY).toBe(0);
+      expect(document.documentElement.scrollTop).toBe(0);
+
+      // Path A: Scroll Square feed to 752px, switch to 合约 via top nav (resets to 0), then return to 广场 (restores 752px)
+      document.documentElement.scrollTop = 752;
+      Object.defineProperty(window, 'scrollY', { value: 752, configurable: true, writable: true });
+      scrollToMock.mockClear();
+      await user.click(screen.getByRole('button', { name: '合约' }));
+      expect(window.scrollY).toBe(0);
+
+      scrollToMock.mockClear();
+      await user.click(screen.getByRole('button', { name: '广场' }));
+      expect((await screen.findAllByText('Trader Alpha')).length).toBeGreaterThan(0);
+      expect(scrollToMock).toHaveBeenCalledWith(0, 752);
+      expect(window.scrollY).toBe(752);
+      expect(document.documentElement.scrollTop).toBe(752);
+
+      // Path B: Scroll Square feed to 600px, click $BTC K线→ tag inside post (jumps to 合约 at 0), then return to 广场 (restores 600px)
+      document.documentElement.scrollTop = 600;
+      Object.defineProperty(window, 'scrollY', { value: 600, configurable: true, writable: true });
+      scrollToMock.mockClear();
+      await user.click(screen.getByRole('button', { name: /\$BTC.*K线→/ }));
+      await waitFor(() => {
+        expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('BTCUSDT', '15m');
+        expect(window.scrollY).toBe(0);
+      });
+
+      scrollToMock.mockClear();
+      await user.click(screen.getByRole('button', { name: '广场' }));
+      expect((await screen.findAllByText('Trader Alpha')).length).toBeGreaterThan(0);
+      expect(scrollToMock).toHaveBeenCalledWith(0, 600);
+      expect(window.scrollY).toBe(600);
+      expect(document.documentElement.scrollTop).toBe(600);
+    } finally {
+      Object.defineProperty(window, 'scrollTo', { value: origScrollTo, configurable: true, writable: true });
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true });
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+    }
+  }, 15000);
+
   it('auto-probes and marks transitioning status in table and footer when switching between direct_first_auto and system_proxy (#218)', async () => {
     const user = userEvent.setup();
     let resolveSave1!: () => void;

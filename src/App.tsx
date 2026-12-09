@@ -391,9 +391,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     }
     if (prevSectionRef.current !== section) {
       prevSectionRef.current = section;
+      const restoringSquareFeed =
+        section === 'square' &&
+        squareContextRef.current.detailPost === null &&
+        (squareContextRef.current.feedScrollY ?? 0) > 0;
       if (skipNextSectionScrollResetRef.current) {
         skipNextSectionScrollResetRef.current = false;
-      } else {
+      } else if (!restoringSquareFeed) {
         resetWindowScrollTop();
       }
     }

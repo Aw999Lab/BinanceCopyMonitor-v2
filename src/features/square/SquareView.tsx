@@ -190,9 +190,14 @@ export const SquareView = memo(function SquareView({
 
   const feedSeqRef = useRef<number>(0);
   const commentSeqRef = useRef<number>(0);
-  const feedScrollYRef = useRef<number>(initialContext?.feedScrollY ?? 0);
-  const pendingRestoreScrollYRef = useRef<number | null>(null);
+  const initialFeedScrollY = initialContext?.feedScrollY ?? 0;
+  const feedScrollYRef = useRef<number>(initialFeedScrollY);
+  const pendingRestoreScrollYRef = useRef<number | null>(
+    initialContext?.detailPost == null && initialFeedScrollY > 0 ? initialFeedScrollY : null,
+  );
   const pendingDetailScrollResetRef = useRef<boolean>(false);
+  const detailPostRef = useRef<SquarePost | null>(detailPost);
+  detailPostRef.current = detailPost;
   const commentsSectionRef = useRef<HTMLElement | null>(null);
   const onCachePostsRef = useRef(onCachePosts);
   onCachePostsRef.current = onCachePosts;
@@ -255,7 +260,25 @@ export const SquareView = memo(function SquareView({
   ]);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleScroll = () => {
+      if (detailPostRef.current !== null || pendingRestoreScrollYRef.current !== null) return;
+      feedScrollYRef.current = getWindowScrollTop();
+    };
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleScroll);
+  }, []);
+
+  // Capture feed scroll in layout cleanup before parent App's section effect resets window scroll.
+  useLayoutEffect(() => {
     return () => {
+      if (detailPostRef.current === null && pendingRestoreScrollYRef.current === null) {
+        feedScrollYRef.current = getWindowScrollTop();
+      }
+      contextSnapshotRef.current = {
+        ...contextSnapshotRef.current,
+        feedScrollY: feedScrollYRef.current,
+      };
       onContextChangeRef.current?.(contextSnapshotRef.current);
     };
   }, []);
@@ -423,6 +446,7 @@ export const SquareView = memo(function SquareView({
     const savedY = pendingRestoreScrollYRef.current;
     if (savedY === null) return;
     pendingRestoreScrollYRef.current = null;
+    feedScrollYRef.current = savedY;
     setWindowScrollTop(savedY);
   }, [detailPost]);
 
