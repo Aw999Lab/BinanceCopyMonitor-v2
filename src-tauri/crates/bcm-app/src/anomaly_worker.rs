@@ -38,6 +38,36 @@ pub fn push_recent_liquidation(
     liq
 }
 
+pub fn normalize_ws_event_and_record(
+    liqs: Option<&mut VecDeque<LiquidationOrderTick>>,
+    ws_ev: AnomalyWsEvent,
+    now_ms: i64,
+) -> (Option<LiquidationOrderTick>, AnomalyWsEvent) {
+    match ws_ev {
+        AnomalyWsEvent::Liquidation(mut liq) => {
+            let normalized_liq = match liqs {
+                Some(buf) => push_recent_liquidation(buf, liq, now_ms),
+                None => {
+                    if liq.timestamp_ms <= 0 {
+                        liq.timestamp_ms = now_ms;
+                    }
+                    liq
+                }
+            };
+            (
+                Some(normalized_liq.clone()),
+                AnomalyWsEvent::Liquidation(normalized_liq),
+            )
+        }
+        AnomalyWsEvent::WhaleAggTrade(mut tr) => {
+            if tr.timestamp_ms <= 0 {
+                tr.timestamp_ms = now_ms;
+            }
+            (None, AnomalyWsEvent::WhaleAggTrade(tr))
+        }
+    }
+}
+
 fn should_emit_ws_status(
     prev: Option<&AnomalyWsStatus>,
     next: &AnomalyWsStatus,
@@ -494,18 +524,23 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                     }
                 }
                 Some(ws_ev) = ws_rx.recv() => {
-                    if let AnomalyWsEvent::Liquidation(ref liq) = ws_ev {
-                        let now_ms = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_millis() as i64)
-                            .unwrap_or(0);
-                        let normalized_liq = {
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let (maybe_liq, effective_ev) = match ws_ev {
+                        AnomalyWsEvent::Liquidation(_) => {
                             let mut liqs = state.recent_liquidations.write().await;
-                            push_recent_liquidation(&mut liqs, liq.clone(), now_ms)
-                        };
+                            normalize_ws_event_and_record(Some(&mut liqs), ws_ev, now_ms)
+                        }
+                        AnomalyWsEvent::WhaleAggTrade(_) => {
+                            normalize_ws_event_and_record(None, ws_ev, now_ms)
+                        }
+                    };
+                    if let Some(normalized_liq) = maybe_liq {
                         let _ = app.emit("liquidation-tick", &normalized_liq);
                     }
-                    if let Some(em) = coord.process_ws_event_with_state(&state, &ws_ev) {
+                    if let Some(em) = coord.process_ws_event_with_state(&state, &effective_ev) {
                         emit_and_dispatch_nonblocking(&app, &state, vec![em]);
                     }
                 }
@@ -1050,5 +1085,33 @@ mod tests {
             liqs.iter().any(|l| l.symbol == "BTCUSDT"),
             "BTCUSDT liquidation from 58m ago inside 1H window must not be evicted at 200"
         );
+    }
+
+    #[test]
+    fn test_normalized_zero_timestamp_liquidation_reaches_elf_engine() {
+        let storage = Storage::open_in_memory(Arc::new(DpapiCipher)).expect("storage");
+        let mut coord = AnomalyRuntimeCoordinator::new();
+        let mut liqs = VecDeque::new();
+        let now_ms = 1_796_454_000_000_i64;
+        let raw_ev = AnomalyWsEvent::Liquidation(LiquidationOrderTick {
+            symbol: "BTCUSDT".into(),
+            side: "SELL".into(),
+            price: 90_000.0,
+            qty: 3.0,
+            notional_usdt: 270_000.0,
+            timestamp_ms: 0,
+        });
+
+        let (maybe_liq, effective_ev) =
+            normalize_ws_event_and_record(Some(&mut liqs), raw_ev, now_ms);
+        assert_eq!(maybe_liq.expect("liq").timestamp_ms, now_ms);
+
+        let em = coord
+            .process_ws_event(&storage, &effective_ev)
+            .expect("normalized zero-timestamp large liquidation must reach ELF engine");
+        assert_eq!(em.item.timestamp_ms, now_ms);
+        let stored = storage.list_elf_anomalies(10).expect("stored");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].timestamp_ms, now_ms);
     }
 }

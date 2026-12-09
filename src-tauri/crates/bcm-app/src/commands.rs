@@ -2450,7 +2450,11 @@ pub fn merge_ticker_into_map(map: &mut HashMap<String, TickerTick>, tick: Ticker
                 }
                 return;
             }
-            if tick.open_price <= 0.0 {
+            if tick.open_price <= 0.0
+                && tick.high_price <= 0.0
+                && tick.low_price <= 0.0
+                && tick.quote_volume <= 0.0
+            {
                 // Trade-derived update: keep 24h open/volume while rolling live price & 24h bounds.
                 existing.last_price = tick.last_price;
                 if existing.high_price > 0.0 {
@@ -4410,6 +4414,24 @@ mod tests {
             },
         );
         assert!((map.get("BTCUSDT").unwrap().last_price - 45200.0).abs() < 1e-6);
+
+        // 4) A full 24h tick with open_price == 0.0 but positive high/low/quote_volume must update 24h fields
+        merge_ticker_into_map(
+            &mut map,
+            TickerTick {
+                symbol: "BTCUSDT".into(),
+                last_price: 45300.0,
+                open_price: 0.0,
+                high_price: 45500.0,
+                low_price: 43000.0,
+                quote_volume: 1_900_000_000.0,
+                event_time_ms: 1_796_554_010_000,
+            },
+        );
+        let after_zero_open_full = map.get("BTCUSDT").expect("btc zero-open full");
+        assert!((after_zero_open_full.high_price - 45500.0).abs() < 1e-6);
+        assert!((after_zero_open_full.low_price - 43000.0).abs() < 1e-6);
+        assert!((after_zero_open_full.quote_volume - 1_900_000_000.0).abs() < 1e-6);
     }
 
     #[test]
