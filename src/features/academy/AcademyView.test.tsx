@@ -89,12 +89,12 @@ describe('AcademyView scroll and syllabus positioning (#154)', () => {
     // Clicking 上一课 (第 09 课) resets window scroll to top and keeps 第 09 课 visible in syllabus
     const windowScrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
     await user.click(screen.getByRole('button', { name: '上一课' }));
-    expect(windowScrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ top: 0, left: 0 }));
+    expect(windowScrollToSpy).toHaveBeenCalledWith(0, 0);
 
     // Clicking 下一课 (第 10 课) also resets window scroll to top
     windowScrollToSpy.mockClear();
     await user.click(screen.getByRole('button', { name: '下一课' }));
-    expect(windowScrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ top: 0, left: 0 }));
+    expect(windowScrollToSpy).toHaveBeenCalledWith(0, 0);
 
     // Search with 0 hits then clear -> still safely scrolls active 第 10 课 back into view
     await user.type(searchInput, '不存在的关键词xyz');
