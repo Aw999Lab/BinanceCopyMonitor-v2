@@ -69,6 +69,7 @@ if ($usePortable) {
     }
 
     Copy-Item -LiteralPath $dlExe.FullName -Destination $targetExe -Force
+    Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
     $state = [ordered]@{
         tag = $targetTag
         exe_path = $targetExe
@@ -76,7 +77,9 @@ if ($usePortable) {
         mode = "portable"
         downloaded_at = (Get-Date).ToUniversalTime().ToString("o")
     }
-    $state | ConvertTo-Json | Set-Content -Path $StateFile -Encoding UTF8
+    $stateTmp = "$StateFile.tmp.$PID"
+    $state | ConvertTo-Json | Set-Content -LiteralPath $stateTmp -Encoding UTF8
+    Move-Item -LiteralPath $stateTmp -Destination $StateFile -Force
 
     $out = [ordered]@{
         tag = $targetTag
@@ -161,6 +164,7 @@ if ($proc.ExitCode -ne 0) {
 }
 
 $exePath = Resolve-InstalledExe -Product $productName
+Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
 if (-not $exePath) {
     throw "Installed binary binance-copy-monitor.exe not found under LOCALAPPDATA or ProgramFiles for product '$productName'"
 }
@@ -172,7 +176,9 @@ $state = [ordered]@{
     mode = "installer"
     installed_at = (Get-Date).ToUniversalTime().ToString("o")
 }
-$state | ConvertTo-Json | Set-Content -Path $StateFile -Encoding UTF8
+$stateTmp = "$StateFile.tmp.$PID"
+$state | ConvertTo-Json | Set-Content -LiteralPath $stateTmp -Encoding UTF8
+Move-Item -LiteralPath $stateTmp -Destination $StateFile -Force
 
 $out = [ordered]@{
     tag = $targetTag

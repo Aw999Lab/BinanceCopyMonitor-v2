@@ -26,6 +26,7 @@ jobs:
       run_frontend: ${{ steps.filter.outputs.run_frontend }}
       run_rust: ${{ steps.filter.outputs.run_rust }}
       run_android: ${{ steps.filter.outputs.run_android }}
+      run_windows_scripts: ${{ steps.filter.outputs.run_windows_scripts }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -73,10 +74,11 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run redaction unit test & tracked file privacy grep
+      - name: Run redaction unit test, static invariants & tracked file privacy grep
         shell: bash
         run: |
           set -euo pipefail
+          node scripts/check-invariants.mjs
           node scripts/dogfood/lib/redact.test.mjs
           node --input-type=module <<'EOF'
           import { spawnSync } from 'node:child_process';
@@ -114,9 +116,31 @@ jobs:
       - name: Install dependencies & run frontend gates
         run: |
           npm ci
+          node scripts/check-invariants.mjs
           npm run typecheck
           npm test
           npm run build
+
+  verify-windows-scripts:
+    name: Windows Scripts Gate (No Rust)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.run_windows_scripts == 'true' && needs.detect-changes.outputs.run_rust != 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies & run PowerShell/script tests on Windows
+        shell: pwsh
+        run: |
+          npm ci
+          npx vitest run scripts/
 
   verify-windows:
     name: Windows (amd64 + arm64) Gates

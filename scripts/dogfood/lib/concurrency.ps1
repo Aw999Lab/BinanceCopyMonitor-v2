@@ -253,7 +253,9 @@ function Write-SandboxInstance {
         exe_path = $ExePath
         started_at = (Get-Date).ToUniversalTime().ToString("o")
     }
-    $payload | ConvertTo-Json | Set-Content -LiteralPath $instPath -Encoding UTF8
+    $instTmp = "$instPath.tmp.$PID"
+    $payload | ConvertTo-Json | Set-Content -LiteralPath $instTmp -Encoding UTF8
+    Move-Item -LiteralPath $instTmp -Destination $instPath -Force
 }
 
 function Stop-SandboxProcess {
@@ -370,7 +372,7 @@ function Get-SandboxExeProcesses {
 function Test-AiUserLockActive {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRoot,
-        [int]$MaxAgeMinutes = 20
+        [int]$MaxAgeMinutes = 25
     )
     $lockPath = Join-Path $RepoRoot "dogfood-runs\ai-user\.ai-user.lock"
     if (-not (Test-Path -LiteralPath $lockPath)) {

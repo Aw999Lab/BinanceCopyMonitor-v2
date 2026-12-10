@@ -10,6 +10,8 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $hadCargoTargetDir = Test-Path Env:CARGO_TARGET_DIR
 $prevCargoTargetDir = $env:CARGO_TARGET_DIR
+$hadSccacheBaseDirs = Test-Path Env:SCCACHE_BASEDIRS
+$prevSccacheBaseDirs = $env:SCCACHE_BASEDIRS
 $hadCargoBuildJobs = Test-Path Env:CARGO_BUILD_JOBS
 $prevCargoBuildJobs = $env:CARGO_BUILD_JOBS
 $hadVitestMaxWorkers = Test-Path Env:BCM_VITEST_MAX_WORKERS
@@ -23,6 +25,10 @@ try {
     if ($sharedTarget) {
         $env:CARGO_TARGET_DIR = $sharedTarget
         Write-Host ("==> [cache] Auto-reusing shared CARGO_TARGET_DIR: {0}" -f $sharedTarget) -ForegroundColor Cyan
+    }
+    $sccacheBase = Resolve-SccacheBaseDirs -RepoRoot $RepoRoot -CurrentBaseDirs $env:SCCACHE_BASEDIRS
+    if ($sccacheBase) {
+        $env:SCCACHE_BASEDIRS = $sccacheBase
     }
     if ($bgThrottle -and -not $hadCargoBuildJobs) {
         $env:CARGO_BUILD_JOBS = "2"
@@ -77,7 +83,7 @@ try {
                 foreach ($cf in $changedFiles) {
                     if ($cf -match '^src-tauri/crates/([^/]+)/') {
                         $cr = $matches[1]
-                        if ($cr -in @('bcm-core', 'bcm-binance')) {
+                        if ($cr -in @('bcm-core', 'bcm-binance', 'bcm-anomaly')) {
                             $onlyLeafCrates = $false
                             break
                         }
@@ -88,11 +94,12 @@ try {
                     }
                 }
                 if ($onlyLeafCrates -and $crateSet.Count -gt 0) {
+                    [void]$crateSet.Add('bcm-app')
                     $rustScopeArgs = @()
                     foreach ($cr in ($crateSet | Sort-Object)) {
                         $rustScopeArgs += @("-p", $cr)
                     }
-                    Write-Host ("==> [-Fast] Crate-scoped Rust checks: {0}" -f (($crateSet | Sort-Object) -join ', ')) -ForegroundColor Cyan
+                    Write-Host ("==> [-Fast] Crate-scoped Rust checks (+bcm-app): {0}" -f (($crateSet | Sort-Object) -join ', ')) -ForegroundColor Cyan
                 }
             }
         }
@@ -224,6 +231,11 @@ try {
         $env:CARGO_TARGET_DIR = $prevCargoTargetDir
     } else {
         Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+    }
+    if ($hadSccacheBaseDirs) {
+        $env:SCCACHE_BASEDIRS = $prevSccacheBaseDirs
+    } else {
+        Remove-Item Env:SCCACHE_BASEDIRS -ErrorAction SilentlyContinue
     }
     if ($hadCargoBuildJobs) {
         $env:CARGO_BUILD_JOBS = $prevCargoBuildJobs
