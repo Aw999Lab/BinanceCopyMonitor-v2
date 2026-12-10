@@ -1044,7 +1044,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   const isRunning = state?.config.auto_enabled && !isKilled;
 
   return (
-    <div className="as-container">
+    <main className="as-container">
       {/* Top Sub-Tab Switcher: Quant/Event-Driven vs On-Chain Meme Radar */}
       <div
         role="tablist"
@@ -1415,6 +1415,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                     return (
                       <tr
                         key={rep.preset}
+                        aria-current={active ? 'true' : undefined}
                         {...interactiveRowProps(`查看 ${rep.preset_label} 策略曲线与模拟成交`, () =>
                           setSelectedReportPreset(rep.preset),
                         )}
@@ -2285,6 +2286,6 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       </section>
         </>
       )}
-    </div>
+    </main>
   );
 });

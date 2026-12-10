@@ -36,13 +36,18 @@ export function collectReleaseAssets(dir) {
 export function findPreviousTag(currentTag) {
   try {
     let targetRef = 'HEAD';
-    try {
-      execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${currentTag}`], {
-        stdio: 'ignore',
-      });
-      targetRef = `${currentTag}^`;
-    } catch {
-      targetRef = 'HEAD';
+    if (currentTag) {
+      try {
+        execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${currentTag}`], {
+          stdio: 'ignore',
+        });
+        targetRef = `${currentTag}^`;
+      } catch {
+        console.warn(
+          `[generate-release-notes] Tag refs/tags/${currentTag} not found locally; resolving previous tag from HEAD`,
+        );
+        targetRef = 'HEAD';
+      }
     }
     const prev = execFileSync(
       'git',
@@ -52,8 +57,10 @@ export function findPreviousTag(currentTag) {
     if (prev && prev !== currentTag) {
       return prev;
     }
-  } catch {
-    // Fallback to sorted tag list below
+  } catch (err) {
+    console.warn(
+      `[generate-release-notes] git describe failed (${redactHomePaths(err instanceof Error ? err.message : String(err))}); falling back to sorted tags`,
+    );
   }
 
   try {
@@ -69,7 +76,10 @@ export function findPreviousTag(currentTag) {
       return tags[idx + 1] || '';
     }
     return tags.find((t) => t !== currentTag) || '';
-  } catch {
+  } catch (err) {
+    console.warn(
+      `[generate-release-notes] git tag --list failed: ${redactHomePaths(err instanceof Error ? err.message : String(err))}`,
+    );
     return '';
   }
 }
@@ -84,6 +94,9 @@ export function collectCommitsSince(prevTag, currentTag = '', limit = 100) {
         });
         endRef = currentTag;
       } catch {
+        console.warn(
+          `[generate-release-notes] Tag refs/tags/${currentTag} not found locally; collecting commits up to HEAD`,
+        );
         endRef = 'HEAD';
       }
     }
@@ -105,7 +118,10 @@ export function collectCommitsSince(prevTag, currentTag = '', limit = 100) {
         };
       })
       .filter((c) => c.subject.length > 0);
-  } catch {
+  } catch (err) {
+    console.warn(
+      `[generate-release-notes] git log failed: ${redactHomePaths(err instanceof Error ? err.message : String(err))}`,
+    );
     return [];
   }
 }

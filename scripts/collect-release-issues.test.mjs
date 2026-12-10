@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  collectCommitsWithBodiesSince,
   extractCandidateIssueNumbers,
   formatPendingIssuesMarkdown,
 } from './collect-release-issues.mjs';
@@ -59,5 +60,12 @@ describe('collect-release-issues', () => {
 
     expect(md).toContain('未能在线查询 Issue 状态');
     expect(md).toContain('#374');
+  });
+
+  it('rejects unknown currentTag unless allowHeadFallback is explicitly enabled (#500)', () => {
+    const nonexistentTag = 'v99.99.99-nonexistent-tag';
+    expect(() => collectCommitsWithBodiesSince('', nonexistentTag, 5)).toThrow(/nonexistent-tag|not found|allow-head-fallback/i);
+    const fallbackCommits = collectCommitsWithBodiesSince('', nonexistentTag, 2, { allowHeadFallback: true });
+    expect(Array.isArray(fallbackCommits)).toBe(true);
   });
 });

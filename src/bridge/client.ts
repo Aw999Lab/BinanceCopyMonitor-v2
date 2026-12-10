@@ -98,6 +98,23 @@ const rawDefaultBridge: BcmBridge = {
     return localSettings.theme;
   },
 
+  async getOverlayPendingAlerts() {
+    if (isTauriRuntime()) {
+      return invoke<AlertEvent[]>('get_overlay_pending_alerts');
+    }
+    return [];
+  },
+
+  async onAlertOverlaySync(cb: (alerts: AlertEvent[]) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<AlertEvent[]>('alert-overlay-sync', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
   async saveSettings(settings: AppSettings) {
     if (isTauriRuntime()) {
       await invoke('save_settings', { settings });
@@ -213,9 +230,9 @@ const rawDefaultBridge: BcmBridge = {
     };
   },
 
-  async dismissOverlay() {
+  async dismissOverlay(alertId?: string) {
     if (isTauriRuntime()) {
-      await invoke('dismiss_alert_overlay');
+      await invoke('dismiss_alert_overlay', alertId ? { alertId } : {});
     }
   },
 

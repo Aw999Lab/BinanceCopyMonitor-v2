@@ -556,4 +556,35 @@ fi
     expect(verifyMacosBlock).toContain('macos-latest');
     expect(verifyMacosBlock).toContain('self-hosted');
   });
+
+  it('enforces release.yml top-level concurrency lock, success-gated issue summary, and unique atomic-fs tmp paths (#500)', async () => {
+    const releaseYml = fs
+      .readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8')
+      .replace(/\r\n/g, '\n');
+
+    expect(releaseYml).toMatch(/^concurrency:\n\s+group:\s*release-\$\{\{\s*github\.ref\s*\}\}\n\s+cancel-in-progress:\s*false\b/m);
+    expect(releaseYml).not.toMatch(/Summarize Pending Linked Issues[\s\S]{0,120}if:\s*always\(\)/);
+    expect(releaseYml).toMatch(/Summarize Pending Linked Issues[\s\S]{0,120}if:\s*success\(\)/);
+
+    const os = await import('node:os');
+    const { writeFileAtomic } = await import('./lib/atomic-fs.mjs');
+    const atomicSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'lib', 'atomic-fs.mjs'), 'utf8');
+    expect(atomicSrc).toMatch(/randomUUID|randomBytes|tmpSeq|counter/i);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-atomic-fs-'));
+    try {
+      const target = path.join(tmpDir, 'state.json');
+      await Promise.all(
+        Array.from({ length: 25 }, (_, i) =>
+          Promise.resolve().then(() => writeFileAtomic(target, JSON.stringify({ seq: i }), 'utf8')),
+        ),
+      );
+      const finalObj = JSON.parse(fs.readFileSync(target, 'utf8'));
+      expect(typeof finalObj.seq).toBe('number');
+      const leftoverTmp = fs.readdirSync(tmpDir).filter((f) => f.includes('.tmp.'));
+      expect(leftoverTmp).toEqual([]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

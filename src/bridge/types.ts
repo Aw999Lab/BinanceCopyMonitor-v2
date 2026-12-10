@@ -226,6 +226,8 @@ export interface MobileMonitoringStatus {
 export interface BcmBridge {
   getSettings(): Promise<AppSettings>;
   getOverlayTheme?(): Promise<ThemeMode>;
+  getOverlayPendingAlerts?(): Promise<AlertEvent[]>;
+  onAlertOverlaySync?(cb: (alerts: AlertEvent[]) => void): Promise<() => void>;
   saveSettings(settings: AppSettings): Promise<void>;
   onSettingsUpdated?(cb: (settings: AppSettings) => void): Promise<() => void>;
   saveSecret(key: SecretKey, value: string): Promise<void>;
@@ -235,7 +237,7 @@ export interface BcmBridge {
   getEndpointHealth(): Promise<EndpointHealth[]>;
   listAlerts(limit: number): Promise<StoredAlertRecord[]>;
   triggerDemoAlert(): Promise<DispatchOutcome>;
-  dismissOverlay(): Promise<void>;
+  dismissOverlay(alertId?: string): Promise<void>;
   getInitialTicks(): Promise<TickerTick[]>;
   onTickerBatch(cb: (ticks: TickerTick[]) => void): Promise<() => void>;
   onAlertEvent(cb: (ev: AlertEvent) => void): Promise<() => void>;

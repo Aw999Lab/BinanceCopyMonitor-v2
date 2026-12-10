@@ -28,7 +28,6 @@ import {
   handleTablistKeyDown,
   hasBlockingOverlayOpen,
   hasModifierKey,
-  interactiveCardProps,
   isEditableKeyboardTarget,
   isGlobalSearchShortcut,
   isImeComposing,
@@ -78,7 +77,7 @@ function LeadDetailLoadingSkeleton({
   }, [focusOnMount]);
 
   return (
-    <div className="ct-container">
+    <main className="ct-container">
       <button
         ref={backBtnRef}
         type="button"
@@ -132,7 +131,7 @@ function LeadDetailLoadingSkeleton({
           <div className="ct-skeleton-line" style={{ width: '100%', height: 180 }} />
         </div>
       </div>
-    </div>
+    </main>
   );
 }
 
@@ -729,7 +728,7 @@ export const CopyTradingView = memo(function CopyTradingView({
               : target.kind === 'search'
                 ? searchInputRef.current
                 : target.kind === 'card'
-                  ? cardRootRefs.current[target.pid]
+                  ? cardDetailBtnRefs.current[target.pid]
                   : cardDetailBtnRefs.current[target.pid]) ??
           cardDetailBtnRefs.current[target.pid] ??
           cardRootRefs.current[target.pid] ??
@@ -1047,9 +1046,8 @@ export const CopyTradingView = memo(function CopyTradingView({
           }
         }}
         className="ct-card"
-        {...interactiveCardProps(`查看带单员 ${card.nickname} 详情`, () =>
-          void openTraderDetail(card.portfolio_id, '30D', 'card'),
-        )}
+        style={{ cursor: 'pointer' }}
+        onClick={() => void openTraderDetail(card.portfolio_id, '30D', 'card')}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
           <div style={{ display: 'flex', gap: 10, alignItems: 'center', minWidth: 0, flex: 1 }}>
@@ -1239,10 +1237,10 @@ export const CopyTradingView = memo(function CopyTradingView({
   };
 
   return (
-    <div ref={lobbyContainerRef} tabIndex={-1} className="ct-container ct-lobby" style={{ outline: 'none' }}>
+    <main ref={lobbyContainerRef} tabIndex={-1} className="ct-container ct-lobby" style={{ outline: 'none' }}>
       <div className="ct-hero">
         <div>
-          <div className="ct-hero-title">合约跟单交易</div>
+          <h1 className="ct-hero-title">合约跟单交易</h1>
           <div className="ct-hero-sub" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             <span>公开仓位直读 + 隐藏仓位通过 60 天成交与历史平仓记录自动回放穿透 · 三层真实杠杆透视</span>
             <HelpTip
@@ -1773,6 +1771,6 @@ export const CopyTradingView = memo(function CopyTradingView({
           </div>
         </div>
       )}
-    </div>
+    </main>
   );
 });

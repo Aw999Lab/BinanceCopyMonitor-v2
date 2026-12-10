@@ -173,12 +173,90 @@ export function computeSignature(scenario, assertion, _version) {
     .slice(0, 12);
 }
 
-function extractErrorDetailBlock(body) {
-  const m = /####\s*(?:失败详情|错误摘要)\s*\r?\n```text\r?\n([\s\S]*?)\r?\n```/.exec(String(body || ''));
-  return m ? m[1] : '';
+const GLOBAL_RUNTIME_SCOPE = 'global-runtime';
+
+export function classifyGlobalRuntimeFailure(fail, norm) {
+  const combined = `${stripAnsi(fail?.error || '')}\n${norm || ''}`;
+  if (
+    fail?.name === 'app-alive-after-scenarios' ||
+    /target page, context or browser has been closed|browser has been closed|browser disconnected/i.test(combined) ||
+    /exited during\/after scenarios|sandbox process exited/i.test(combined)
+  ) {
+    return {
+      scope: GLOBAL_RUNTIME_SCOPE,
+      kind: 'process-or-window-closed',
+      canonicalNorm: 'global-runtime:process-or-window-closed',
+    };
+  }
+  if (/panicked at/i.test(combined)) {
+    return {
+      scope: GLOBAL_RUNTIME_SCOPE,
+      kind: 'backend-panic',
+      canonicalNorm: `global-runtime:backend-panic:${norm}`,
+    };
+  }
+  if (/cdp endpoint .* unreachable|#root empty/i.test(combined)) {
+    return {
+      scope: GLOBAL_RUNTIME_SCOPE,
+      kind: 'cdp-unreachable',
+      canonicalNorm: `global-runtime:cdp-unreachable:${norm}`,
+    };
+  }
+  return null;
 }
 
-function findMatchingIssue(sig, scenario, version, ghRunner = defaultGh, norm = '') {
+export function coalesceFailures(realFailures, version) {
+  const grouped = new Map();
+  for (const fail of realFailures) {
+    const norm = normalizeError(fail.error);
+    const globalInfo = classifyGlobalRuntimeFailure(fail, norm);
+    const scope = globalInfo ? globalInfo.scope : fail.name;
+    const sigInput = globalInfo ? globalInfo.canonicalNorm : norm;
+    const sig = computeSignature(scope, sigInput, version);
+    const key = globalInfo ? `global:${sig}` : `scenario:${fail.name}:${sig}`;
+
+    const existing = grouped.get(key);
+    if (existing) {
+      if (!existing.affectedScenarios.includes(fail.name)) {
+        existing.affectedScenarios.push(fail.name);
+      }
+      if (!existing.primary.screenshot && fail.screenshot) {
+        existing.primary = { ...existing.primary, screenshot: fail.screenshot };
+      }
+      for (const cErr of fail.consoleErrors || []) {
+        if (existing.consoleErrors.length >= 8) break;
+        if (!existing.consoleErrors.some((x) => x.text === cErr.text && x.at === cErr.at)) {
+          existing.consoleErrors.push(cErr);
+        }
+      }
+      existing.secondaryFailures.push(fail);
+      if (fail.name === 'launch-smoke') {
+        existing.isP0 = true;
+      }
+    } else {
+      grouped.set(key, {
+        primary: fail,
+        norm,
+        sig,
+        scope,
+        globalKind: globalInfo?.kind || null,
+        affectedScenarios: [fail.name],
+        secondaryFailures: [],
+        consoleErrors: [...(fail.consoleErrors || []).slice(0, 8)],
+        isP0: fail.name === 'launch-smoke',
+      });
+    }
+  }
+  return [...grouped.values()];
+}
+
+function extractErrorDetailBlock(body) {
+  const m = /####\s*(?:失败详情|错误摘要)\s*\r?\n```text\r?\n([\s\S]*?)\r?\n```/.exec(String(body || ''));
+  if (!m) return '';
+  return m[1].replace(/\r?\n\r?\n\[同轮关联崩溃\][\s\S]*$/, '');
+}
+
+function findMatchingIssue(sig, scenario, version, ghRunner = defaultGh, norm = '', globalKind = null) {
   // 1. Check cross-version signature in open dogfood issues
   const bySigRaw = ghRunner([
     'issue', 'list',
@@ -193,8 +271,8 @@ function findMatchingIssue(sig, scenario, version, ghRunner = defaultGh, norm = 
     return bySig[0];
   }
 
-  // 2. Fallback: converge open dogfood issues filed under older versioned signatures with matching scenario + normalized error
-  if (norm) {
+  // 2. Fallback: converge open dogfood issues filed under older signatures with matching scope/scenario + normalized error
+  if (norm || globalKind) {
     const openDogfoodRaw = ghRunner([
       'issue', 'list',
       '--repo', REPO,
@@ -206,9 +284,17 @@ function findMatchingIssue(sig, scenario, version, ghRunner = defaultGh, norm = 
     const openDogfood = JSON.parse(openDogfoodRaw || '[]');
     const matchedOpen = openDogfood.find((it) => {
       const body = String(it.body || '');
+      const detail = extractErrorDetailBlock(body);
+      if (globalKind) {
+        if (!detail) return false;
+        const detailNorm = normalizeError(detail);
+        const detailGlobal = classifyGlobalRuntimeFailure({ name: '', error: detail }, detailNorm);
+        if (!detailGlobal || detailGlobal.kind !== globalKind) return false;
+        if (globalKind === 'process-or-window-closed') return true;
+        return Boolean(norm && detailNorm === norm);
+      }
       const hasScenario = body.includes(`(${scenario})`) || body.includes(`（${scenario}）`);
       if (!hasScenario) return false;
-      const detail = extractErrorDetailBlock(body);
       return Boolean(detail && normalizeError(detail) === norm);
     });
     if (matchedOpen) {
@@ -309,15 +395,33 @@ if (latestReleaseTag && compareSemverTags(version, latestReleaseTag) < 0) {
   return;
 }
 
-for (const fail of realFailures) {
-  const norm = normalizeError(fail.error);
-  const sig = computeSignature(fail.name, norm, version);
-  const existing = findMatchingIssue(sig, fail.name, version, ghRunner, norm);
+const coalescedFailures = coalesceFailures(realFailures, version);
 
-  const consoleSnippet = (fail.consoleErrors || [])
+for (const item of coalescedFailures) {
+  const fail = item.primary;
+  const norm = item.norm;
+  const sig = item.sig;
+  const existing = findMatchingIssue(sig, fail.name, version, ghRunner, norm, item.globalKind);
+
+  const consoleSnippet = (item.consoleErrors || [])
     .slice(0, 8)
     .map((c) => `- [${c.at}] ${redact(c.text)}`)
     .join('\n');
+
+  const secondaryDetails = item.secondaryFailures
+    .map((sec) => `- [${sec.name}] ${redact(stripAnsi(sec.error)).slice(0, 300)}`)
+    .join('\n');
+  const combinedDetailText = secondaryDetails
+    ? `${redact(stripAnsi(fail.error)).slice(0, 1800)}\n\n[同轮关联崩溃]\n${secondaryDetails}`
+    : redact(stripAnsi(fail.error)).slice(0, 2500);
+  const affectedLine =
+    item.scope === GLOBAL_RUNTIME_SCOPE || item.affectedScenarios.length > 1
+      ? `- **受影响场景**：${redact(item.affectedScenarios.map(scenarioLabel).join('、'))}`
+      : null;
+  const scopeLine =
+    item.scope === GLOBAL_RUNTIME_SCOPE
+      ? `- **根因作用域**：\`${GLOBAL_RUNTIME_SCOPE}\``
+      : null;
 
   if (existing) {
     if (existing.state === 'CLOSED') {
@@ -337,14 +441,16 @@ for (const fail of realFailures) {
       `### 持续试用复现：再次出现 ${count}×`,
       ``,
       `- **去重签名**：\`dogfood-sig:${sig}\``,
+      scopeLine,
       `- **运行编号**：\`${redact(report.runId)}\``,
       `- **版本号**：\`${redact(version)}\``,
       `- **测试场景**：${redact(scenarioLabel(fail.name))}`,
+      affectedLine,
       fail.screenshot ? `- **截图路径**：\`${redact(fail.screenshot)}\`` : null,
       ``,
       `#### 错误摘要`,
       '```text',
-      redact(stripAnsi(fail.error)).slice(0, 2000),
+      combinedDetailText.slice(0, 2000),
       '```',
       consoleSnippet ? `\n#### 控制台报错\n${consoleSnippet}` : null,
     ]
@@ -363,9 +469,9 @@ for (const fail of realFailures) {
     }
   } else {
     const zhSummary = summarizeErrorZh(norm);
-    const zhScene = SCENARIO_ZH_LABELS[fail.name] || fail.name;
+    const zhScene = item.scope === GLOBAL_RUNTIME_SCOPE ? '全局运行环境' : (SCENARIO_ZH_LABELS[fail.name] || fail.name);
     const title = redact(`[自动巡检] ${zhScene}异常 (${version})：${zhSummary}`);
-    const labels = fail.name === 'launch-smoke'
+    const labels = item.isP0
       ? 'agent-found,dogfood,bug,P0'
       : 'agent-found,dogfood,bug';
     const body = redact([
@@ -373,14 +479,16 @@ for (const fail of realFailures) {
       `### 持续试用自动发现异常`,
       ``,
       `- **去重签名**：\`dogfood-sig:${sig}\``,
+      scopeLine,
       `- **运行编号**：\`${redact(report.runId)}\``,
       `- **版本号**：\`${redact(version)}\``,
       `- **测试场景**：${redact(scenarioLabel(fail.name))}`,
+      affectedLine,
       fail.screenshot ? `- **截图路径**：\`${redact(fail.screenshot)}\`` : null,
       ``,
       `#### 失败详情`,
       '```text',
-      redact(stripAnsi(fail.error)).slice(0, 2500),
+      combinedDetailText,
       '```',
       consoleSnippet ? `\n#### 控制台报错\n${consoleSnippet}` : null,
       ``,

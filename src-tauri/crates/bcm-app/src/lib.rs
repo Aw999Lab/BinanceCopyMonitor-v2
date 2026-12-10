@@ -38,7 +38,10 @@ pub fn should_hide_on_window_close(label: &str) -> bool {
 
 pub(crate) fn is_command_allowed_for_window(window_label: &str, command: &str) -> bool {
     match window_label {
-        "alert-overlay" => matches!(command, "get_overlay_theme" | "dismiss_alert_overlay"),
+        "alert-overlay" => matches!(
+            command,
+            "get_overlay_theme" | "get_overlay_pending_alerts" | "dismiss_alert_overlay"
+        ),
         "main" => true,
         _ => false,
     }
@@ -892,6 +895,7 @@ pub fn run() {
         .invoke_handler(invoke_with_window_acl(tauri::generate_handler![
             commands::get_settings,
             commands::get_overlay_theme,
+            commands::get_overlay_pending_alerts,
             commands::save_settings,
             commands::save_secret,
             commands::get_secret_status,
@@ -1330,6 +1334,10 @@ mod tests {
         assert!(super::is_command_allowed_for_window(
             "alert-overlay",
             "get_overlay_theme"
+        ));
+        assert!(super::is_command_allowed_for_window(
+            "alert-overlay",
+            "get_overlay_pending_alerts"
         ));
         assert!(super::is_command_allowed_for_window(
             "alert-overlay",

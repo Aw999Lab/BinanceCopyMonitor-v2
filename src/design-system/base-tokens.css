@@ -169,6 +169,19 @@ select {
   font-family: inherit;
 }
 
+:where(
+  button,
+  a[href],
+  input,
+  select,
+  textarea,
+  [role='button'],
+  [tabindex]:not([tabindex='-1'])
+):focus-visible {
+  outline: 2px solid var(--color-PrimaryYellow);
+  outline-offset: 2px;
+}
+
 .micro-badge {
   display: inline-flex;
   align-items: center;

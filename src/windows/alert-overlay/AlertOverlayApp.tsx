@@ -4,16 +4,47 @@ import type { AlertEvent, BcmBridge } from '../../bridge/types';
 import '../../design-system/base-tokens.css';
 import { SignalToast } from './SignalToast';
 
+const MAX_OVERLAY_QUEUE = 20;
+
+function enqueueOverlayAlert(prev: AlertEvent[], incoming: AlertEvent): AlertEvent[] {
+  const existingIdx = prev.findIndex((item) => item.id === incoming.id);
+  if (existingIdx >= 0) {
+    const next = [...prev];
+    next[existingIdx] = incoming;
+    return next;
+  }
+  const next = [...prev, incoming];
+  return next.length > MAX_OVERLAY_QUEUE ? next.slice(next.length - MAX_OVERLAY_QUEUE) : next;
+}
+
+function normalizeOverlayQueue(alerts: AlertEvent[]): AlertEvent[] {
+  const deduped: AlertEvent[] = [];
+  for (const incoming of alerts) {
+    const idx = deduped.findIndex((item) => item.id === incoming.id);
+    if (idx >= 0) {
+      deduped[idx] = incoming;
+    } else {
+      deduped.push(incoming);
+    }
+  }
+  return deduped.length > MAX_OVERLAY_QUEUE
+    ? deduped.slice(deduped.length - MAX_OVERLAY_QUEUE)
+    : deduped;
+}
+
 /**
  * Lightweight standalone window entry for `#alert-overlay`.
  * Isolated from main terminal feature modules so the overlay window never parses or loads them.
  */
 export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
-  const [activeToast, setActiveToast] = useState<AlertEvent | null>(null);
+  const [queue, setQueue] = useState<AlertEvent[]>([]);
+  const [hydrated, setHydrated] = useState(() => typeof bridge.getOverlayPendingAlerts !== 'function');
 
   useEffect(() => {
     let mounted = true;
     let settingsEventReceived = false;
+    let syncReceived = false;
+    let unlistenOverlaySync: (() => void) | undefined;
     let unlistenAlerts: (() => void) | undefined;
     let unlistenSilentAlerts: (() => void) | undefined;
     let unlistenSettingsUpdated: (() => void) | undefined;
@@ -62,47 +93,110 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
         },
       );
 
-    void bridge
-      .onAlertEvent((ev) => {
-        if (mounted) setActiveToast(ev);
-      })
-      .then(
-        (fn) => {
-          if (!mounted) {
-            fn();
-          } else {
-            unlistenAlerts = fn;
+    if (typeof bridge.onAlertOverlaySync === 'function') {
+      void bridge
+        .onAlertOverlaySync((alerts) => {
+          if (!mounted) return;
+          syncReceived = true;
+          setHydrated(true);
+          setQueue(Array.isArray(alerts) ? normalizeOverlayQueue(alerts) : []);
+        })
+        .then(
+          (fn) => {
+            if (!mounted) {
+              fn();
+            } else {
+              unlistenOverlaySync = fn;
+            }
+          },
+          (err) => {
+            console.warn('[bcm] alert-overlay onAlertOverlaySync subscribe failed:', err);
+          },
+        );
+    } else {
+      void bridge
+        .onAlertEvent((ev) => {
+          if (mounted) {
+            setHydrated(true);
+            setQueue((prev) => enqueueOverlayAlert(prev, ev));
           }
-        },
-        (err) => {
-          console.warn('[bcm] alert-overlay onAlertEvent subscribe failed:', err);
-        },
-      );
+        })
+        .then(
+          (fn) => {
+            if (!mounted) {
+              fn();
+            } else {
+              unlistenAlerts = fn;
+            }
+          },
+          (err) => {
+            console.warn('[bcm] alert-overlay onAlertEvent subscribe failed:', err);
+          },
+        );
 
-    void bridge
-      .onAlertToastSilentUpdate((ev) => {
-        if (mounted) setActiveToast(ev);
-      })
-      .then(
-        (fn) => {
-          if (!mounted) {
-            fn();
-          } else {
-            unlistenSilentAlerts = fn;
+      void bridge
+        .onAlertToastSilentUpdate((ev) => {
+          if (!mounted) return;
+          setHydrated(true);
+          setQueue((prev) =>
+            prev.some((item) => item.id === ev.id) ? enqueueOverlayAlert(prev, ev) : prev,
+          );
+        })
+        .then(
+          (fn) => {
+            if (!mounted) {
+              fn();
+            } else {
+              unlistenSilentAlerts = fn;
+            }
+          },
+          (err) => {
+            console.warn('[bcm] alert-overlay onAlertToastSilentUpdate subscribe failed:', err);
+          },
+        );
+    }
+
+    if (bridge.getOverlayPendingAlerts) {
+      void bridge
+        .getOverlayPendingAlerts()
+        .then((pending) => {
+          if (!mounted || syncReceived) return;
+          if (Array.isArray(pending) && pending.length > 0) {
+            // Preserve Rust pending queue order as base, then re-apply any live events queued earlier
+            setQueue((prev) => normalizeOverlayQueue([...pending, ...prev]));
           }
-        },
-        (err) => {
-          console.warn('[bcm] alert-overlay onAlertToastSilentUpdate subscribe failed:', err);
-        },
-      );
+        })
+        .catch((err) => {
+          console.warn('[bcm] alert-overlay getOverlayPendingAlerts failed:', err);
+        })
+        .finally(() => {
+          if (mounted) setHydrated(true);
+        });
+    }
 
     return () => {
       mounted = false;
       unlistenSettingsUpdated?.();
+      unlistenOverlaySync?.();
       unlistenAlerts?.();
       unlistenSilentAlerts?.();
     };
   }, [bridge]);
+
+  const activeToast = queue[0] ?? null;
+
+  if (!activeToast && !hydrated) {
+    return (
+      <div
+        aria-busy="true"
+        style={{
+          minHeight: '100vh',
+          width: '100%',
+          background: 'var(--color-CardBg)',
+        }}
+      />
+    );
+  }
 
   const fallbackAlert: AlertEvent = activeToast ?? {
     id: 'overlay-ready',
@@ -119,11 +213,21 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
     <SignalToast
       event={fallbackAlert}
       standalone
-      onDismiss={() =>
+      pendingQueueCount={queue.length > 1 ? queue.length - 1 : 0}
+      onDismiss={() => {
+        if (queue.length > 1 && activeToast) {
+          const dismissedId = activeToast.id;
+          setQueue((prev) => prev.filter((item) => item.id !== dismissedId));
+          void bridge.dismissOverlay(dismissedId).catch((err) => {
+            console.warn('[bcm] alert-overlay dismissOverlay(item) failed:', err);
+          });
+          return;
+        }
+        setQueue([]);
         void bridge.dismissOverlay().catch((err) => {
           console.warn('[bcm] alert-overlay dismissOverlay failed:', err);
-        })
-      }
+        });
+      }}
     />
   );
 }

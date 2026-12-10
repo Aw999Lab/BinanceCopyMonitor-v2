@@ -373,4 +373,167 @@ describe('dogfood file-issues deduplication', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('coalesces cross-scenario browser/window close and app-alive-after-scenarios crashes into one global-runtime issue (#469)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-file-issues-global-'));
+    const reportPath = path.join(tmpDir, 'report.json');
+    const report2Path = path.join(tmpDir, 'report2.json');
+    const createdIssues = [];
+    const commentedIssues = [];
+
+    try {
+      // Round 1: futures-kline hits Target closed AND app-alive-after-scenarios hits Sandbox process exited
+      fs.writeFileSync(
+        reportPath,
+        JSON.stringify({
+          runId: '20261211-020001',
+          version: 'v0.5.26',
+          status: 'failed',
+          scenarios: [
+            {
+              name: 'futures-kline',
+              status: 'failed',
+              error: 'page.waitForFunction: Target page, context or browser has been closed',
+              consoleErrors: [],
+            },
+            {
+              name: 'app-alive-after-scenarios',
+              status: 'failed',
+              error: 'Sandbox process exited during/after scenarios',
+              consoleErrors: [],
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      const fakeGhRound1 = (args) => {
+        if (args[0] === 'release' && args[1] === 'list') {
+          return JSON.stringify([{ tagName: 'v0.5.26' }]);
+        }
+        if (args[0] === 'issue' && args[1] === 'list') {
+          return '[]';
+        }
+        const idx = args.indexOf('--body-file');
+        const body = idx >= 0 ? fs.readFileSync(args[idx + 1], 'utf8') : '';
+        createdIssues.push({ args: [...args], body });
+        return 'https://github.com/Aw999Lab/bcm-terminal/issues/901';
+      };
+
+      const logs1 = [];
+      const spy1 = vi.spyOn(console, 'log').mockImplementation((m) => logs1.push(String(m)));
+      try {
+        runCli(['--report', reportPath], { ghRunner: fakeGhRound1 });
+      } finally {
+        spy1.mockRestore();
+      }
+
+      // Must coalesce into 1 created issue (not 2 separate issues for futures-kline + app-alive-after-scenarios)
+      expect(createdIssues).toHaveLength(1);
+      const sigMatch = /<!-- dogfood-sig:([a-f0-9]+) -->/.exec(createdIssues[0].body);
+      expect(sigMatch).not.toBeNull();
+      const round1Sig = sigMatch[1];
+      expect(createdIssues[0].body).toContain('global-runtime');
+      expect(createdIssues[0].body).toContain('futures-kline');
+      expect(createdIssues[0].body).toContain('app-alive-after-scenarios');
+
+      // Round 2: another scenario (square) crashes with browser closed -> must produce identical signature and comment on #901
+      fs.writeFileSync(
+        report2Path,
+        JSON.stringify({
+          runId: '20261211-021501',
+          version: 'v0.5.27',
+          status: 'failed',
+          scenarios: [
+            {
+              name: 'square',
+              status: 'failed',
+              error: 'locator.click: Target page, context or browser has been closed',
+              consoleErrors: [],
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      const fakeGhRound2 = (args) => {
+        if (args[0] === 'release' && args[1] === 'list') {
+          return JSON.stringify([{ tagName: 'v0.5.27' }]);
+        }
+        if (args[0] === 'issue' && args[1] === 'list') {
+          if (args.includes(`dogfood-sig:${round1Sig}`)) {
+            return JSON.stringify([{ number: 901, title: 'existing global crash', comments: [] }]);
+          }
+          return '[]';
+        }
+        const idx = args.indexOf('--body-file');
+        const body = idx >= 0 ? fs.readFileSync(args[idx + 1], 'utf8') : '';
+        commentedIssues.push({ args: [...args], body });
+        return 'https://github.com/Aw999Lab/bcm-terminal/issues/901#issuecomment-1';
+      };
+
+      const logs2 = [];
+      const spy2 = vi.spyOn(console, 'log').mockImplementation((m) => logs2.push(String(m)));
+      try {
+        runCli(['--report', report2Path], { ghRunner: fakeGhRound2 });
+      } finally {
+        spy2.mockRestore();
+      }
+
+      expect(commentedIssues).toHaveLength(1);
+      expect(commentedIssues[0].args.slice(0, 3)).toEqual(['issue', 'comment', '901']);
+      expect(commentedIssues[0].body).toContain(`dogfood-sig:${round1Sig}`);
+
+      // Round 3: distinct backend panic locations must NOT be falsely collapsed together in fallback dedup
+      const panic2ReportPath = path.join(tmpDir, 'report-panic2.json');
+      fs.writeFileSync(
+        panic2ReportPath,
+        JSON.stringify({
+          runId: '20261211-021600',
+          version: 'v0.5.27',
+          status: 'failed',
+          scenarios: [
+            {
+              name: 'strategy',
+              status: 'failed',
+              error: "thread 'tokio-runtime-worker' panicked at crates/bcm-strategy/src/onchain.rs:88:12",
+              consoleErrors: [],
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const panicCreated = [];
+      const fakeGhPanicFallback = (args) => {
+        if (args[0] === 'release' && args[1] === 'list') {
+          return JSON.stringify([{ tagName: 'v0.5.27' }]);
+        }
+        if (args[0] === 'issue' && args[1] === 'list') {
+          if (args.includes('--search')) return '[]';
+          return JSON.stringify([
+            {
+              number: 950,
+              title: '[自动巡检] 全局运行时异常 (v0.5.27)',
+              body: "#### 失败详情\n```text\nthread 'main' panicked at crates/bcm-app/src/commands.rs:120:5\n\n[同轮关联崩溃]\n- (futures) timeout\n```",
+              comments: [],
+            },
+          ]);
+        }
+        const idx = args.indexOf('--body-file');
+        const body = idx >= 0 ? fs.readFileSync(args[idx + 1], 'utf8') : '';
+        panicCreated.push({ args: [...args], body });
+        return 'https://github.com/Aw999Lab/bcm-terminal/issues/951';
+      };
+      const spy3 = vi.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        runCli(['--report', panic2ReportPath], { ghRunner: fakeGhPanicFallback });
+      } finally {
+        spy3.mockRestore();
+      }
+      expect(panicCreated).toHaveLength(1);
+      expect(panicCreated[0].args.slice(0, 2)).toEqual(['issue', 'create']);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

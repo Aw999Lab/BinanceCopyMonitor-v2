@@ -92,7 +92,7 @@ if ($usePortable) {
                 exit 0
             }
         } catch {
-            # Re-download if state file is corrupted
+            Write-Warning ("Corrupted sandbox state file '{0}' will be ignored and re-downloaded: {1}" -f $StateFile, $_)
         }
     }
 
@@ -214,7 +214,7 @@ if (-not $Force -and (Test-Path $StateFile)) {
             exit 0
         }
     } catch {
-        # Re-install if state file is corrupted
+        Write-Warning ("Corrupted installed state file '{0}' will be ignored and re-installed: {1}" -f $StateFile, $_)
     }
 }
 

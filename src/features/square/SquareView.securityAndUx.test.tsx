@@ -528,7 +528,7 @@ describe('SquareView security, detail images, cross-tab coin filter, live ticker
     // 3) Select creator chip 'BTC观测站', then remove 'BTC观测站' from sidebar -> filter clears and '趋势猎手' post stays visible (no fake blank)
     await user.click(screen.getByRole('button', { name: 'BTC观测站' }));
     expect(screen.queryByText(/回踩支撑位观察/)).not.toBeInTheDocument();
-    const removeBtns = screen.getAllByRole('button', { name: '移除' });
+    const removeBtns = screen.getAllByRole('button', { name: /移除监控博主/ });
     await user.click(removeBtns[0]);
     expect(await screen.findByText(/回踩支撑位观察/)).toBeInTheDocument();
 

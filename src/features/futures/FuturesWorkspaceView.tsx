@@ -1446,7 +1446,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
             <button
               key={r}
               type="button"
-              aria-label={`跟单比例 ${r}`}
+              aria-label={`跟单比例 ${Math.round(r * 100)}%`}
               aria-pressed={Math.abs(copyRatio - r) < 1e-6}
               className={`d-stop ${copyRatio >= r ? 'active' : ''}`}
               onClick={() => onChangeCopyRatio(r)}
@@ -2070,15 +2070,26 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                   return (
                     <tr
                       key={`${row.portfolioId}-${row.pos.symbol}-${row.pos.side}`}
-                      {...interactiveRowProps(
-                        `切换至 ${targetSym} 并对标 ${row.nickname}`,
-                        () => {
-                          onChangeSymbol(targetSym);
-                          onChangeBenchmarkTrader(row.portfolioId);
-                        },
-                      )}
+                      className="bn-tbl-row-interactive"
+                      onClick={() => {
+                        onChangeSymbol(targetSym);
+                        onChangeBenchmarkTrader(row.portfolioId);
+                      }}
                     >
-                      <td style={{ fontWeight: 600 }}>{row.nickname}</td>
+                      <td style={{ fontWeight: 600 }}>
+                        <button
+                          type="button"
+                          className="ar-sym-btn"
+                          aria-label={`切换至 ${targetSym} 并对标 ${row.nickname}`}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            onChangeSymbol(targetSym);
+                            onChangeBenchmarkTrader(row.portfolioId);
+                          }}
+                        >
+                          {row.nickname}
+                        </button>
+                      </td>
                       <td>
                         <b>{row.pos.symbol}</b>{' '}
                         {row.pos.is_hidden_penetrated && (
@@ -5472,6 +5483,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   return (
     <main className="futures-workspace">
+      <h1 className="sr-only">合约 K 线与跟单风控工作台</h1>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
         <div className="f-panel">
           {/* 60px Symbol Header */}

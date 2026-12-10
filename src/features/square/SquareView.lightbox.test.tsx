@@ -193,17 +193,19 @@ describe('SquareView image lightbox keyboard & focus management (#242)', () => {
 
     await screen.findByText('多图灯箱测试帖');
     const card = container.querySelector('.sq-post-card') as HTMLElement;
-    expect(card).toHaveAttribute('tabindex', '0');
-    expect(card).toHaveAttribute('role', 'button');
+    expect(card.tagName).toBe('ARTICLE');
+    expect(card).not.toHaveAttribute('tabindex');
+    expect(card).not.toHaveAttribute('role', 'button');
 
-    // Pressing Enter on a nested button must not bubble and open post detail
+    // Nested watch button does not bubble and open post detail
     const watchBtn = card.querySelector('button') as HTMLElement;
     fireEvent.keyDown(watchBtn, { key: 'Enter' });
     expect(screen.queryByRole('button', { name: '← 返回广场' })).not.toBeInTheDocument();
 
-    // Pressing Enter directly on the card opens post detail
-    card.focus();
-    fireEvent.keyDown(card, { key: 'Enter' });
+    // Inner comment/detail button opens post detail for keyboard users (#492)
+    const detailBtn = screen.getByRole('button', { name: /查看评论/ });
+    detailBtn.focus();
+    fireEvent.click(detailBtn);
     expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
   }, 15000);
 

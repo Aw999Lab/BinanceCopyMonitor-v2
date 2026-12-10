@@ -1419,7 +1419,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       });
     });
     expect(await screen.findByText('已触发关闭')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '重开' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /重开/ })).toBeInTheDocument();
   });
 
   it('displays tactical notes in price alert table and supports pausing and re-enabling individual rules (#141)', async () => {
@@ -1497,7 +1497,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(within(ethRow).getByText('监控中')).toBeInTheDocument();
 
     // Pause the ETHUSDT rule -> preserves target price and tactical note, shows 已暂停 and 启用 button
-    await user.click(within(ethRow).getByRole('button', { name: '暂停' }));
+    await user.click(within(ethRow).getByRole('button', { name: /暂停/ }));
     expect(bridge.upsertPriceAlertRule).toHaveBeenLastCalledWith(
       expect.objectContaining({
         symbol: 'ETHUSDT',
@@ -1508,17 +1508,17 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     );
     const pausedEthRow = (await screen.findByText('AI用户测试')).closest('tr') as HTMLTableRowElement;
     expect(within(pausedEthRow).getByText('已暂停')).toBeInTheDocument();
-    expect(within(pausedEthRow).getByRole('button', { name: '启用' })).toBeInTheDocument();
+    expect(within(pausedEthRow).getByRole('button', { name: /启用/ })).toBeInTheDocument();
 
     // Pause the recurring BTCUSDT rule that had previously triggered -> must show 已暂停 (not 已触发关闭)
     const btcRow = screen.getByText('突破前高追多').closest('tr') as HTMLTableRowElement;
-    await user.click(within(btcRow).getByRole('button', { name: '暂停' }));
+    await user.click(within(btcRow).getByRole('button', { name: /暂停/ }));
     const pausedBtcRow = (await screen.findByText('突破前高追多')).closest('tr') as HTMLTableRowElement;
     expect(within(pausedBtcRow).getByText('已暂停')).toBeInTheDocument();
-    expect(within(pausedBtcRow).getByRole('button', { name: '启用' })).toBeInTheDocument();
+    expect(within(pausedBtcRow).getByRole('button', { name: /启用/ })).toBeInTheDocument();
 
     // Re-enable ETHUSDT rule -> returns to 监控中 and 暂停 button
-    await user.click(within(pausedEthRow).getByRole('button', { name: '启用' }));
+    await user.click(within(pausedEthRow).getByRole('button', { name: /启用/ }));
     expect(bridge.upsertPriceAlertRule).toHaveBeenLastCalledWith(
       expect.objectContaining({
         symbol: 'ETHUSDT',
@@ -1529,11 +1529,11 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     );
     const resumedEthRow = (await screen.findByText('AI用户测试')).closest('tr') as HTMLTableRowElement;
     expect(within(resumedEthRow).getByText('监控中')).toBeInTheDocument();
-    expect(within(resumedEthRow).getByRole('button', { name: '暂停' })).toBeInTheDocument();
+    expect(within(resumedEthRow).getByRole('button', { name: /暂停/ })).toBeInTheDocument();
 
     // Error handling when toggling fails
     vi.mocked(bridge.upsertPriceAlertRule).mockRejectedValueOnce(new Error('SQLite busy'));
-    await user.click(within(resumedEthRow).getByRole('button', { name: '暂停' }));
+    await user.click(within(resumedEthRow).getByRole('button', { name: /暂停/ }));
     expect(await screen.findByText(/更新失败：.*SQLite busy/)).toBeInTheDocument();
   }, 15000);
 
@@ -1756,7 +1756,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.queryByPlaceholderText(/写评论|发布帖子|说点什么/)).not.toBeInTheDocument();
 
     // Watch creator from post card
-    await user.click(screen.getByRole('button', { name: '+ 监控博主' }));
+    await user.click(screen.getByRole('button', { name: /\+ 监控博主/ }));
     expect(bridge.upsertWatchedSquareCreator).toHaveBeenCalledWith(
       expect.objectContaining({
         author_id: 'UID_CHIEF_1',
@@ -5300,7 +5300,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const stopLossInput = screen.getByLabelText('止损幅度假设') as HTMLInputElement;
     await user.clear(capitalInput);
     await user.type(capitalInput, '2500.5');
-    await user.click(screen.getByRole('button', { name: '跟单比例 1' }));
+    await user.click(screen.getByRole('button', { name: '跟单比例 100%' }));
     await user.clear(stopLossInput);
     await user.type(stopLossInput, '3.5');
 
@@ -5316,12 +5316,12 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const afterTabStopLoss = screen.getByLabelText('止损幅度假设') as HTMLInputElement;
     expect(afterTabCapital.value).toBe('2500.5');
     expect(afterTabStopLoss.value).toBe('3.5');
-    expect(screen.getByRole('button', { name: '跟单比例 1' })).toHaveClass('active');
+    expect(screen.getByRole('button', { name: '跟单比例 100%' })).toHaveClass('active');
 
     // 2) Edit directly on 合约 tab and unmount without switching tabs (simulate app close & restart)
     await user.clear(afterTabCapital);
     await user.type(afterTabCapital, '4200.75');
-    await user.click(screen.getByRole('button', { name: '跟单比例 0.75' }));
+    await user.click(screen.getByRole('button', { name: '跟单比例 75%' }));
     await user.clear(afterTabStopLoss);
     await user.type(afterTabStopLoss, '4.5');
     firstRender.unmount();
@@ -5331,8 +5331,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const restartedStopLoss = screen.getByLabelText('止损幅度假设') as HTMLInputElement;
     expect(restartedCapital.value).toBe('4200.75');
     expect(restartedStopLoss.value).toBe('4.5');
-    expect(screen.getByRole('button', { name: '跟单比例 0.75' })).toHaveClass('active');
-    expect(screen.getByRole('button', { name: '跟单比例 1' })).not.toHaveClass('active');
+    expect(screen.getByRole('button', { name: '跟单比例 75%' })).toHaveClass('active');
+    expect(screen.getByRole('button', { name: '跟单比例 100%' })).not.toHaveClass('active');
   }, 15000);
 
   it('auto-scrolls Academy syllabus to active lesson after search clear and resets window scroll on prev/next and practice jump (#154)', async () => {
@@ -6681,7 +6681,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const capitalInput = screen.getByLabelText('我的参考本金');
     await user.clear(capitalInput);
     await user.type(capitalInput, '2500.5');
-    await user.click(screen.getByRole('button', { name: '跟单比例 1' }));
+    await user.click(screen.getByRole('button', { name: '跟单比例 100%' }));
 
     expect(await screen.findByText('面板 44x')).toBeInTheDocument();
     expect(screen.getByText('全账户动态杠杆')).toBeInTheDocument();
@@ -6691,7 +6691,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText('(实开 1.54x)')).toBeInTheDocument();
 
     // Switching copy ratio to 50% updates user's actual opening leverage while keeping trader's symbol leverage
-    await user.click(screen.getByRole('button', { name: '跟单比例 0.5' }));
+    await user.click(screen.getByRole('button', { name: '跟单比例 50%' }));
     expect(screen.getByText('1.54x')).toBeInTheDocument();
     expect(screen.getByText('(实开 0.77x)')).toBeInTheDocument();
 
@@ -7121,7 +7121,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     );
     expect(await screen.findByText(/3\. 土狗模拟持仓 \(1\)/)).toBeInTheDocument();
 
-    const dexButtons = screen.getAllByRole('button', { name: 'DexScreener ↗' });
+    const dexButtons = screen.getAllByRole('button', { name: /DexScreener/ });
     await user.click(dexButtons[0]);
     expect(bridge.openExternalUrl).toHaveBeenCalledWith(
       'https://dexscreener.com/solana/pair-golddog-sol',
@@ -7148,7 +7148,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       );
     });
 
-    await user.click(screen.getByRole('button', { name: '立即模拟卖出' }));
+    await user.click(screen.getByRole('button', { name: /立即模拟卖出/ }));
     expect(bridge.closePaperMemePosition).toHaveBeenCalled();
     expect(await screen.findByText(/4\. 最近模拟冲狗结算 \(1\)/)).toBeInTheDocument();
   }, 15000);
@@ -7423,12 +7423,13 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     resolveLobby(demoLobby);
     expect(await screen.findByText('收益率 (30天)')).toBeInTheDocument();
 
-    // 4) AnomalyRadarView localizes ws last_error & supports interactiveRowProps + tablist (#312, #369)
+    // 4) AnomalyRadarView localizes ws last_error & exposes single-stop ar-sym-btn without duplicate row tabindex (#312, #369, #492)
     await user.click(screen.getByRole('button', { name: '数据与异动' }));
     expect(await screen.findByText(/代理连接或握手失败/)).toBeInTheDocument();
     expect(screen.getByLabelText('自定义合约代码')).toBeInTheDocument();
-    const radarTables = document.querySelectorAll('.ar-container table.bn-tbl tbody tr[tabindex="0"]');
-    expect(radarTables.length).toBeGreaterThan(0);
+    const radarSymBtns = document.querySelectorAll('.ar-container table.bn-tbl tbody tr button.ar-sym-btn');
+    expect(radarSymBtns.length).toBeGreaterThan(0);
+    expect(document.querySelectorAll('.ar-container table.bn-tbl tbody tr[tabindex="0"]')).toHaveLength(0);
 
     // 5) AutoStrategyView uses Chinese labels, aria-expanded, and role="tablist" (#298, #369)
     await user.click(screen.getByRole('button', { name: 'AI 策略' }));

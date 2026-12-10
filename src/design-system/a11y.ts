@@ -221,24 +221,12 @@ export function interactiveRowProps(label: string, onActivate: () => void) {
 }
 
 /**
- * Builds keyboard and accessibility props for clickable cards so keyboard users
- * can tab to the card, see `:focus-visible` outlines, and activate it via Enter/Space
- * without intercepting nested interactive buttons inside the card.
+ * Builds mouse click delegation props for cards that contain native interactive buttons
+ * (avoiding WAI-ARIA `nested-interactive` `role="button"` masking of inner controls).
  */
-export function interactiveCardProps(label: string, onActivate: () => void) {
+export function interactiveCardProps(_label: string, onActivate: () => void) {
   return {
-    tabIndex: 0,
-    role: 'button' as const,
-    'aria-label': label,
     onClick: onActivate,
-    onKeyDown: (ev: ReactKeyboardEvent<HTMLElement>) => {
-      if (ev.target !== ev.currentTarget) return;
-      if (isImeComposing(ev) || hasModifierKey(ev)) return;
-      if (ev.key === 'Enter' || ev.key === ' ') {
-        ev.preventDefault();
-        onActivate();
-      }
-    },
   };
 }
 

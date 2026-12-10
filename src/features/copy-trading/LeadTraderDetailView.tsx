@@ -355,7 +355,7 @@ export function LeadTraderDetailView({
   const localizedTags = formatTraderTagEntries(snapshot.tags);
 
   return (
-    <div className="ct-container">
+    <main className="ct-container">
       <button
         ref={backBtnRef}
         type="button"
@@ -401,7 +401,7 @@ export function LeadTraderDetailView({
           <Avatar name={snapshot.nickname} url={snapshot.avatar_url} size={64} borderWidth={2} />
           <div style={{ minWidth: 0, flex: 1 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span style={{ fontSize: 22, fontWeight: 700, overflowWrap: 'anywhere' }}>{snapshot.nickname}</span>
+              <h1 style={{ fontSize: 22, fontWeight: 700, overflowWrap: 'anywhere', margin: 0 }}>{snapshot.nickname}</h1>
               <span className="micro-badge" style={{ color: 'var(--color-PrimaryYellow)' }}>
                 {snapshot.position_show ? '公开实盘' : '隐藏穿透'}
               </span>
@@ -1230,6 +1230,6 @@ export function LeadTraderDetailView({
           </div>
         )}
       </div>
-    </div>
+    </main>
   );
 }

@@ -205,10 +205,13 @@ describe('MemeRadarTab', () => {
 
     await user.click(screen.getByRole('button', { name: '模拟冲狗' }));
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: '立即模拟卖出' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '立即模拟卖出 GOLDDOG' })).toBeInTheDocument();
     });
+    expect(screen.getByRole('button', { name: '复制 GOLDDOG CA' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '在 DexScreener 查看 GOLDDOG' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '全链 (SOL/BSC/Base)' })).toHaveAttribute('aria-pressed', 'true');
 
-    await user.click(screen.getByRole('button', { name: '立即模拟卖出' }));
+    await user.click(screen.getByRole('button', { name: '立即模拟卖出 GOLDDOG' }));
     await waitFor(() => {
       expect(screen.getByText(/已模拟卖出 GOLDDOG/)).toBeInTheDocument();
     });
@@ -309,23 +312,23 @@ describe('MemeRadarTab', () => {
 
     // 1) Copy fails -> must display role="alert" (red Sell tone, NOT green role="status") and inline "复制失败", not swallowed by last_error
     copySpy.mockResolvedValueOnce(false);
-    const copyButtons = screen.getAllByRole('button', { name: '复制 CA' });
+    const copyButtons = screen.getAllByRole('button', { name: /复制 .* CA/ });
     await user.click(copyButtons[0]);
 
     const failAlert = await screen.findByRole('alert');
     expect(failAlert).toHaveTextContent(/自动复制失败，请手动复制 GOLDDOG 合约地址/);
     expect(failAlert.style.color).toBe('var(--color-Sell)');
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '复制失败' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '复制 GOLDDOG CA 失败' })).toBeInTheDocument();
 
     // 2) Copy succeeds -> clears temporary copy error, shows green role="status" even while last_error exists, and inline "已复制"
     copySpy.mockResolvedValueOnce(true);
-    await user.click(screen.getByRole('button', { name: '复制失败' }));
+    await user.click(screen.getByRole('button', { name: '复制 GOLDDOG CA 失败' }));
 
     const successStatus = await screen.findByRole('status');
     expect(successStatus).toHaveTextContent(/已复制 GOLDDOG 合约地址/);
     expect(successStatus.style.color).toBe('var(--color-Buy)');
-    expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '已复制 GOLDDOG CA' })).toBeInTheDocument();
     const remainingAlert = screen.getByRole('alert');
     expect(remainingAlert).toHaveTextContent('DexScreener 限流 429');
   }, 15000);
@@ -352,12 +355,12 @@ describe('MemeRadarTab', () => {
     );
     copySpy.mockResolvedValueOnce(true);
 
-    const copyBtns = screen.getAllByRole('button', { name: '复制 CA' });
+    const copyBtns = screen.getAllByRole('button', { name: /复制 .* CA/ });
     await user.click(copyBtns[0]);
     await user.click(copyBtns[1]);
 
     expect(await screen.findByRole('status')).toHaveTextContent(/已复制 HONEYTRAP 合约地址/);
-    expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '已复制 HONEYTRAP CA' })).toBeInTheDocument();
 
     // Late slow failure resolves -> must be ignored by copyCaSeqRef
     resolveSlowFail(false);

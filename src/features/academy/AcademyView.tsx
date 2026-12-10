@@ -779,6 +779,7 @@ export const AcademyView = memo(function AcademyView({
                   <button
                     key={opt}
                     type="button"
+                    aria-pressed={picked}
                     onClick={() => {
                       userMutatedRef.current = true;
                       if (

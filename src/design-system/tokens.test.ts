@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import baseTokensCss from './base-tokens.css?raw';
 import './tokens.css';
 import '../features/copy-trading/copyTrading.css';
 import '../features/anomaly-radar/anomalyRadar.css';
@@ -832,5 +833,23 @@ describe('Binance design-system layout tokens', () => {
     const lineHex = lightBlock.match(/--color-Line:\s*(#[0-9a-fA-F]{6})/)?.[1]?.toLowerCase();
     expect(lineHex).toBeTruthy();
     expect(lineHex).not.toBe('#e6e8ea');
+  });
+
+  it('keeps inset -2px focus-visible rings on clipped containers, includes base-tokens focus-visible, and bounds mobile signal toast height (#490, #492)', () => {
+    expect(baseTokensCss).toMatch(/:where\([\s\S]*?button[\s\S]*?\):focus-visible\s*\{[^}]*outline:\s*2px\s+solid\s+var\(--color-PrimaryYellow\)/s);
+
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    expect(css).toMatch(/\.sq-mobile-tab:focus-visible\s*\{[^}]*outline-offset:\s*-2px;/s);
+    expect(css).toMatch(/\.m-tab:focus-visible\s*\{[^}]*outline-offset:\s*-2px;/s);
+    expect(css).toMatch(/\.bn-footer-btn:focus-visible\s*\{[^}]*outline-offset:\s*-2px;/s);
+    expect(css).toMatch(/\.ar-elf-card-clickable:focus-visible\s*\{[^}]*outline-offset:\s*-2px;/s);
+
+    const mobileIdx = css.indexOf('@media (max-width: 767px)');
+    expect(mobileIdx).toBeGreaterThan(-1);
+    const mobileCss = css.slice(mobileIdx);
+    expect(mobileCss).toMatch(/\.bn-signal-toast\s*\{[^}]*max-height:\s*calc\(100dvh\s*-\s*84px\s*-\s*env\(safe-area-inset-bottom\)\)/s);
   });
 });
