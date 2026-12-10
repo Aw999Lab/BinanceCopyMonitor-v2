@@ -98,7 +98,7 @@ pub struct DispatchOutcome {
 }
 
 pub struct NotificationBus {
-    http: StdRwLock<ProxyHttpClients>,
+    http: StdRwLock<Result<ProxyHttpClients, String>>,
     // `None` = fixed client supplied by test constructor; `Some((mode, sig))` = managed dynamically via `sync_proxy`.
     dynamic_proxy_state: StdRwLock<Option<(ProxyMode, Option<String>)>>,
     endpoints: NotifyEndpointOverrides,
@@ -109,26 +109,14 @@ fn build_notify_http_clients(
     timeout: Duration,
     proxy_mode: &ProxyMode,
     sys_sig: Option<String>,
-) -> ProxyHttpClients {
+) -> Result<ProxyHttpClients, String> {
     ensure_rustls_provider();
-    ProxyHttpClients::build_with_sys_sig(proxy_mode, sys_sig.clone(), timeout, None, false)
-        .unwrap_or_else(|_| {
-            // If an explicit CustomProxy failed to build, fail closed via unreachable loopback proxy
-            // instead of silently bypassing CustomProxy onto DirectFirstAuto.
+    match ProxyHttpClients::build_with_sys_sig(proxy_mode, sys_sig.clone(), timeout, None, false) {
+        Ok(clients) => Ok(clients),
+        Err(err) => {
+            // If an explicit CustomProxy failed to build, fail closed instead of bypassing onto no_proxy/direct.
             if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
-                let dead_proxy = reqwest::Client::builder()
-                    .timeout(timeout)
-                    .connect_timeout(timeout.min(Duration::from_secs(3)))
-                    .proxy(reqwest::Proxy::all("http://127.0.0.1:0").expect("unreachable proxy"))
-                    .build()
-                    .unwrap_or_else(|_| {
-                        reqwest::Client::builder()
-                            .timeout(timeout)
-                            .no_proxy()
-                            .build()
-                            .expect("timeout reqwest client")
-                    });
-                return ProxyHttpClients::from_fixed_client(dead_proxy);
+                return Err(format!("自定义代理配置无效，已阻止通知直连外发：{err}"));
             }
             ProxyHttpClients::build_with_sys_sig(
                 &ProxyMode::DirectFirstAuto,
@@ -137,23 +125,16 @@ fn build_notify_http_clients(
                 None,
                 false,
             )
-            .unwrap_or_else(|_| {
-                let fallback = reqwest::Client::builder()
-                    .timeout(timeout)
-                    .connect_timeout(timeout.min(Duration::from_secs(3)))
-                    .no_proxy()
-                    .build()
-                    .expect("timeout reqwest client");
-                ProxyHttpClients::from_fixed_client(fallback)
-            })
-        })
+            .map_err(|fallback_err| format!("初始化通知网络客户端失败：{fallback_err}"))
+        }
+    }
 }
 
 impl NotificationBus {
     pub fn new_with_endpoints(http: reqwest::Client, endpoints: NotifyEndpointOverrides) -> Self {
         ensure_rustls_provider();
         Self {
-            http: StdRwLock::new(ProxyHttpClients::from_fixed_client(http)),
+            http: StdRwLock::new(Ok(ProxyHttpClients::from_fixed_client(http))),
             dynamic_proxy_state: StdRwLock::new(None),
             endpoints,
             phone_cooldown: CooldownGuard::new(),
@@ -186,16 +167,30 @@ impl NotificationBus {
     pub fn new_with_endpoints_no_proxy(endpoints: NotifyEndpointOverrides) -> Self {
         ensure_rustls_provider();
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .connect_timeout(Duration::from_secs(3))
             .no_proxy()
             .build()
-            .expect("no-proxy notify client");
-        Self::new_with_endpoints(http, endpoints)
+            .map(ProxyHttpClients::from_fixed_client)
+            .map_err(|e| {
+                let redacted = bcm_core::redact_url_userinfo(&e.to_string());
+                format!("初始化直连通知客户端失败：{redacted}")
+            });
+        Self {
+            http: StdRwLock::new(http),
+            dynamic_proxy_state: StdRwLock::new(None),
+            endpoints,
+            phone_cooldown: CooldownGuard::new(),
+        }
     }
 
-    fn http_clients(&self) -> ProxyHttpClients {
-        self.http.read().unwrap_or_else(|p| p.into_inner()).clone()
+    fn http_clients(&self) -> Result<ProxyHttpClients, NotifyError> {
+        self.http
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .map_err(NotifyError::HttpFailed)
     }
 
     /// Rebuilds the internal `ProxyHttpClients` when `ProxyMode` or OS/env system proxy changes.
@@ -290,10 +285,13 @@ impl NotificationBus {
             msg_channels.push(ChannelKind::NtfyPush);
         }
 
-        let http = self.http_clients();
+        let http_res = self.http_clients();
         for kind in msg_channels {
-            match send_channel_payload(&http, &self.endpoints, kind, event, secrets).await {
-                Ok(()) => outcome.delivered.push(kind),
+            match &http_res {
+                Ok(http) => match send_channel_payload(http, &self.endpoints, kind, event, secrets).await {
+                    Ok(()) => outcome.delivered.push(kind),
+                    Err(err) => outcome.errors.push((kind, err.to_string())),
+                },
                 Err(err) => outcome.errors.push((kind, err.to_string())),
             }
         }
@@ -308,6 +306,13 @@ impl NotificationBus {
                 outcome.errors.push((phone_kind, err.to_string()));
                 return outcome;
             }
+            let http = match &http_res {
+                Ok(c) => c,
+                Err(err) => {
+                    outcome.errors.push((phone_kind, err.to_string()));
+                    return outcome;
+                }
+            };
 
             let cooldown_key = if event.cooldown_key.trim().is_empty() {
                 "global:phone".to_string()
@@ -319,7 +324,7 @@ impl NotificationBus {
             match self.phone_cooldown.try_acquire(&cooldown_key, cooldown_dur) {
                 Ok(()) => {
                     match send_channel_payload(
-                        &http,
+                        http,
                         &self.endpoints,
                         phone_kind,
                         event,
@@ -349,6 +354,7 @@ impl NotificationBus {
         secrets: &ChannelSecrets,
     ) -> Result<(), NotifyError> {
         validate_channel_credentials(kind, secrets)?;
+        let http = self.http_clients()?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -363,7 +369,6 @@ impl NotificationBus {
             symbol: Some("BTCUSDT".into()),
             timestamp_ms: now_ms,
         };
-        let http = self.http_clients();
         send_channel_payload(&http, &self.endpoints, kind, &test_event, secrets).await
     }
 }
@@ -437,7 +442,11 @@ mod tests {
 
     fn test_no_proxy_client() -> reqwest::Client {
         ensure_rustls_provider();
-        reqwest::Client::builder().no_proxy().build().unwrap()
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap()
     }
 
     #[tokio::test]
@@ -925,5 +934,76 @@ mod tests {
         let payload2: serde_json::Value =
             serde_json::from_str(&bodies.lock().unwrap()[1]).expect("ntfy json payload 2");
         assert_eq!(payload2["priority"], 4);
+    }
+
+    #[tokio::test]
+    async fn test_invalid_custom_proxy_fails_closed_without_no_proxy_bypass_and_disables_redirects() {
+        let (target_url, target_hits, _) =
+            spawn_capture_server("200 OK", r#"{"code":0,"msg":"ok"}"#, Duration::ZERO).await;
+
+        let bus_bad_proxy = NotificationBus::new_with_proxy(
+            ProxyMode::CustomProxy {
+                url: "socks://127.0.0.1:1080".into(),
+            },
+            None,
+        );
+        let secrets = ChannelSecrets {
+            feishu_webhook_url: Some(format!("{target_url}/hook").into()),
+            ..ChannelSecrets::default()
+        };
+        let err = bus_bad_proxy
+            .send_test(ChannelKind::FeishuWebhook, &secrets)
+            .await
+            .expect_err("invalid CustomProxy must fail closed");
+        assert!(err.to_string().contains("自定义代理配置无效"), "got: {err}");
+
+        let settings = AppSettings {
+            feishu_enabled: true,
+            ..AppSettings::default()
+        };
+        let out = bus_bad_proxy
+            .dispatch(&sample_event(AlertSeverity::Important, "BTCUSDT:test"), &settings, &secrets)
+            .await;
+        assert!(out.delivered.is_empty());
+        assert_eq!(out.errors.len(), 1);
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "invalid CustomProxy must never bypass directly onto target"
+        );
+
+        // Verify no-proxy notify client does not follow 302 redirects
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redir");
+        let redir_addr = redir_listener.local_addr().expect("redir addr");
+        let target_url_for_redir = target_url.clone();
+        let redir_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target_url_for_redir}/hook\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let bus_no_proxy =
+            NotificationBus::new_with_endpoints_no_proxy(NotifyEndpointOverrides::default());
+        let redir_err = bus_no_proxy
+            .send_test(
+                ChannelKind::FeishuWebhook,
+                &ChannelSecrets {
+                    feishu_webhook_url: Some(format!("http://{redir_addr}/hook").into()),
+                    ..ChannelSecrets::default()
+                },
+            )
+            .await
+            .expect_err("302 redirect on webhook must fail rather than follow");
+        assert!(redir_err.to_string().contains("302"), "got: {redir_err}");
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "notification client must not follow HTTP redirects"
+        );
+        redir_srv.abort();
     }
 }

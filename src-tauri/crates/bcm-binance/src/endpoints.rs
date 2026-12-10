@@ -490,7 +490,7 @@ fn summarize_reqwest_error(e: reqwest::Error) -> String {
     } else if e.is_request() {
         "网络请求发送失败，请检查代理配置".to_string()
     } else {
-        e.without_url().to_string()
+        bcm_core::sanitize_error_for_ui(&e.without_url().to_string())
     }
 }
 
@@ -551,6 +551,7 @@ impl ProxyHttpClients {
             ensure_rustls_provider();
             let connect_timeout = timeout.min(Duration::from_secs(3));
             let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(timeout)
                 .connect_timeout(connect_timeout);
             if let Some(ua) = user_agent {
@@ -777,6 +778,7 @@ fn build_client(
     ensure_rustls_provider();
     let connect_timeout = timeout.min(Duration::from_secs(3));
     let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .connect_timeout(connect_timeout)
         .read_timeout(timeout)
@@ -2216,6 +2218,76 @@ mod proxy_client_tests {
             "fail-closed pool must never bypass directly to target server"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_http_clients_disable_redirects_to_prevent_header_and_ssrf_leaks() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use tokio::io::AsyncWriteExt;
+
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_flag = target_hit.clone();
+        let target_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = target_listener.accept().await {
+                target_hit_flag.store(true, AtomicOrdering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirector");
+        let redir_addr = redir_listener.local_addr().expect("redir addr");
+        let redir_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = redir_listener.accept().await {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let clients = ProxyHttpClients::build_with_sys_sig(
+            &ProxyMode::DirectFirstAuto,
+            None,
+            Duration::from_secs(2),
+            None,
+            false,
+        )
+        .expect("clients");
+        let resp = clients
+            .primary
+            .get(format!("http://{redir_addr}/start"))
+            .send()
+            .await
+            .expect("302 response should return directly without following");
+        assert_eq!(resp.status().as_u16(), 302);
+        assert!(
+            !target_hit.load(AtomicOrdering::SeqCst),
+            "ProxyHttpClients must not follow HTTP redirects"
+        );
+
+        let pool = EndpointPool::new(
+            vec![format!("http://{redir_addr}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+        let pool_res = pool.get_json("/start").await;
+        assert!(pool_res.is_err(), "EndpointPool 302 must fail without following");
+        assert!(
+            !target_hit.load(AtomicOrdering::SeqCst),
+            "EndpointPool must not follow HTTP redirects"
+        );
+
+        target_srv.abort();
+        redir_srv.abort();
     }
 }
 

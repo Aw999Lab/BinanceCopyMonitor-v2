@@ -18,17 +18,20 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
     let unlistenSilentAlerts: (() => void) | undefined;
     let unlistenSettingsUpdated: (() => void) | undefined;
 
-    void bridge
-      .getSettings()
-      .then((s) => {
+    const loadTheme = bridge.getOverlayTheme
+      ? bridge.getOverlayTheme()
+      : bridge.getSettings().then((s) => s.theme);
+
+    void loadTheme
+      .then((theme) => {
         if (!mounted || settingsEventReceived) return;
         document.documentElement.setAttribute(
           'data-theme',
-          s.theme === 'Light' ? 'light' : 'dark',
+          theme === 'Light' ? 'light' : 'dark',
         );
       })
       .catch((err) => {
-        console.warn('[bcm] alert-overlay getSettings failed:', err);
+        console.warn('[bcm] alert-overlay getOverlayTheme failed:', err);
         if (!mounted || settingsEventReceived) return;
         const prefersLight =
           typeof window !== 'undefined' &&

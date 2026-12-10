@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { prefersReducedMotion } from '../utils/scroll';
-import { normalizeSafeHttpUrl } from '../utils/url';
+import { normalizeTrustedMediaUrl } from '../utils/url';
 
 const AVATAR_PALETTES = [
   { bg: 'linear-gradient(135deg, #2B3544 0%, #1E242E 100%)', fg: '#FCD535' },
@@ -19,14 +19,9 @@ function pickAvatarPalette(name: string) {
   return AVATAR_PALETTES[hash % AVATAR_PALETTES.length];
 }
 
-/** Normalizes remote avatar URLs (`https://` or safe raster `data:image/*`, no plaintext `http://`) and filters out generic placeholder icons. */
+/** Normalizes remote avatar URLs (`https://` + CSP-aligned Binance CDN allowlist, or safe raster `data:image/*`, no plaintext `http://`) and filters out generic placeholder icons. */
 export function normalizeAvatarUrl(url: string | null | undefined): string | null {
-  const safe = normalizeSafeHttpUrl(url, { allowHttp: false, allowDataImage: true });
-  if (!safe) return null;
-  if (/\/square-default-avatar\./i.test(safe)) {
-    return null;
-  }
-  return safe;
+  return normalizeTrustedMediaUrl(url, { allowDataImage: true });
 }
 
 interface AvatarProps {

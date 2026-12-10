@@ -69,6 +69,7 @@ fn build_cg_http_client_with_sig(
 ) -> reqwest::Client {
     ensure_rustls_provider();
     let mut b = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(2_500))
         .connect_timeout(Duration::from_millis(2_000))
         .read_timeout(Duration::from_millis(2_500))
@@ -106,7 +107,15 @@ fn build_cg_http_client_with_sig(
             }
         }
     }
-    b.build().unwrap_or_default()
+    b.build().unwrap_or_else(|_| {
+        let mut fallback = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            if let Ok(dead_px) = reqwest::Proxy::all("http://127.0.0.1:0") {
+                fallback = fallback.proxy(dead_px);
+            }
+        }
+        fallback.build().unwrap_or_default()
+    })
 }
 
 pub fn build_cg_http_client(proxy_mode: &ProxyMode) -> reqwest::Client {
@@ -488,8 +497,9 @@ impl DerivativesClient {
             .send()
             .await
             .map_err(|e| {
-                eprintln!("[bcm-binance] CoinGlass request failed: {e}");
-                format!("CoinGlass 请求失败: {e}")
+                let clean = bcm_core::redact_url_userinfo(&e.without_url().to_string());
+                eprintln!("[bcm-binance] CoinGlass request failed: {clean}");
+                format!("CoinGlass 请求失败: {clean}")
             })?;
         if !resp.status().is_success() {
             let status = resp.status();
@@ -497,12 +507,14 @@ impl DerivativesClient {
             return Err(format!("CoinGlass 接口返回 HTTP {status}"));
         }
         let json: Value = resp.json().await.map_err(|e| {
-            eprintln!("[bcm-binance] CoinGlass JSON parse failed: {e}");
-            format!("CoinGlass 响应解析失败: {e}")
+            let clean = bcm_core::redact_url_userinfo(&e.without_url().to_string());
+            eprintln!("[bcm-binance] CoinGlass JSON parse failed: {clean}");
+            format!("CoinGlass 响应解析失败: {clean}")
         })?;
         let code = json.get("code").and_then(|v| v.as_str());
         if code != Some("0") {
-            let msg = json.get("msg").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let raw_msg = json.get("msg").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let msg = bcm_core::redact_url_userinfo(raw_msg);
             eprintln!("[bcm-binance] CoinGlass business error code={code:?}: {msg}");
             return Err(format!(
                 "CoinGlass 接口返回异常 (code={}): {msg}",
@@ -673,7 +685,9 @@ impl DerivativesClient {
                     item.next_funding_time_ms,
                 )
             } else {
-                unreachable!("cached_prem is Some when prem_opt is None")
+                return Err(BinanceNetError::InvalidPayload(format!(
+                    "missing premiumIndex snapshot for {sym}"
+                )));
             };
         let annualized_pct =
             compute_annualized_funding_pct(funding_rate_pct, funding_interval_hours);
@@ -704,8 +718,8 @@ impl DerivativesClient {
         let oi_change_1h_pct = if kpi_5m_series.len() >= 13 {
             let lookback_idx = kpi_5m_series.len() - 13;
             let base = kpi_5m_series[lookback_idx].open_interest_usdt;
-            if base > 1e-6 {
-                (kpi_5m_series.last().unwrap().open_interest_usdt - base) / base * 100.0
+            if let (true, Some(latest_oi)) = (base > 1e-6, kpi_5m_series.last()) {
+                (latest_oi.open_interest_usdt - base) / base * 100.0
             } else {
                 0.0
             }
@@ -1376,5 +1390,83 @@ mod tests {
             .expect("stale fallback overview");
         assert_eq!(stale_ov.mark_price, 50_200.0);
         assert_eq!(single_prem_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_coinglass_client_disables_redirects_and_strips_url_from_errors() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target");
+        let target_addr = target_listener.local_addr().expect("target addr");
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_flag = target_hit.clone();
+        let target_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = target_listener.accept().await {
+                target_hit_flag.store(true, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redir");
+        let redir_addr = redir_listener.local_addr().expect("redir addr");
+        let redir_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = redir_listener.accept().await {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/cg-leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{redir_addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
+
+        let err_redir = client
+            .try_fetch_coinglass_1h_liq_with_base(
+                &format!("http://{redir_addr}"),
+                "BTCUSDT",
+                "cg-secret",
+                1_000_000,
+            )
+            .await
+            .expect_err("302 must not follow or succeed");
+        assert!(err_redir.contains("302"), "got: {err_redir}");
+        assert!(!target_hit.load(Ordering::SeqCst));
+
+        // Closed port triggers reqwest transport error; URL must be stripped via without_url()
+        target_srv.abort();
+        redir_srv.abort();
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed_addr = closed_listener.local_addr().expect("addr");
+        drop(closed_listener);
+        let err_conn = client
+            .try_fetch_coinglass_1h_liq_with_base(
+                &format!("http://secretuser:secretpw@{closed_addr}/secret-path"),
+                "BTCUSDT",
+                "cg-secret",
+                1_000_000,
+            )
+            .await
+            .expect_err("closed port must fail");
+        assert!(
+            !err_conn.contains("secretuser")
+                && !err_conn.contains("secretpw")
+                && !err_conn.contains("secret-path"),
+            "CoinGlass error must strip URL and credentials: {err_conn}"
+        );
     }
 }

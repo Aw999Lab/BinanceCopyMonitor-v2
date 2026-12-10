@@ -50,6 +50,23 @@ function replaceChannelAndFieldTokens(text: string): string {
 }
 
 /**
+ * Redacts embedded URL userinfo (`scheme://user:pass@host`) and local Windows/Unix filesystem paths
+ * before surfacing error text in the UI or ErrorBoundary.
+ */
+export function sanitizeUiErrorText(raw: string): string {
+  let out = raw.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s?#@：，（）【】]+@)/gi, '$1***@');
+  out = out.replace(
+    /(^|[\s"'`(\[{=:：，（）【】、])(?:file:\/\/\/?)?(?:\\\\\?\\)?[a-z]:(?:\\|\/)[^\s"'`<>|*?()\[\]{},;：，（）【】]+/gi,
+    '$1[本地路径已脱敏]',
+  );
+  out = out.replace(
+    /(^|[\s"'`(\[{=:：，（）【】、])(?:file:\/\/)?\/(?:Users|home|data|tmp|var|private)\/[^\s"'`<>()\[\]{},;：，（）【】]+/gi,
+    '$1[本地路径已脱敏]',
+  );
+  return out;
+}
+
+/**
  * Translates raw English transport/endpoint/notification/updater errors into actionable
  * Simplified Chinese guidance while preserving already-localized Chinese messages.
  */
@@ -69,7 +86,7 @@ export function formatUserErrorZh(
     return '操作失败，请稍后重试';
   }
 
-  const normalized = replaceChannelAndFieldTokens(raw);
+  const normalized = sanitizeUiErrorText(replaceChannelAndFieldTokens(raw));
   const lower = normalized.toLowerCase();
   const usingProxy =
     options?.proxyMode?.kind === 'system_proxy' ||

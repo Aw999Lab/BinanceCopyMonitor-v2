@@ -24,6 +24,30 @@ pub fn should_hide_on_window_close(label: &str) -> bool {
     label == "main"
 }
 
+pub(crate) fn is_command_allowed_for_window(window_label: &str, command: &str) -> bool {
+    match window_label {
+        "alert-overlay" => matches!(command, "get_overlay_theme" | "dismiss_alert_overlay"),
+        "main" => true,
+        _ => false,
+    }
+}
+
+fn invoke_with_window_acl<R: tauri::Runtime>(
+    inner: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        let label = invoke.message.webview().label().to_string();
+        let cmd = invoke.message.command().to_string();
+        if !is_command_allowed_for_window(&label, &cmd) {
+            invoke
+                .resolver
+                .reject(format!("权限不足：窗口 '{label}' 无权调用命令 '{cmd}'"));
+            return true;
+        }
+        inner(invoke)
+    }
+}
+
 pub fn should_hide_window_on_close(
     label: &str,
     sandbox_mode: bool,
@@ -445,11 +469,16 @@ where
                     s
                 }
                 Err(err) => {
+                    let safe_err = bcm_core::sanitize_error_for_ui(&err);
                     eprintln!(
-                        "[bcm-app] failed to initialize persistent SQLite database ({err}); entering read-only degraded in-memory mode"
+                        "[bcm-app] failed to initialize persistent SQLite database ({safe_err}); entering read-only degraded in-memory mode"
                     );
-                    let fallback = AppCoreState::new_in_memory()
-                        .map_err(|mem_err| format!("初始化内存兜底状态失败: {mem_err}"))?;
+                    let fallback = AppCoreState::new_in_memory().map_err(|mem_err| {
+                        format!(
+                            "初始化内存兜底状态失败: {}",
+                            bcm_core::sanitize_error_for_ui(&mem_err)
+                        )
+                    })?;
                     if let Some(warn) = &resolution.warning {
                         fallback.record_startup_warning(warn.clone());
                     }
@@ -463,8 +492,12 @@ where
             state
         }
         None => {
-            let fallback = AppCoreState::new_in_memory()
-                .map_err(|mem_err| format!("初始化内存兜底状态失败: {mem_err}"))?;
+            let fallback = AppCoreState::new_in_memory().map_err(|mem_err| {
+                format!(
+                    "初始化内存兜底状态失败: {}",
+                    bcm_core::sanitize_error_for_ui(&mem_err)
+                )
+            })?;
             let warn = resolution.warning.clone().unwrap_or_else(|| {
                 "系统应用数据目录不可用（已禁止回退到系统临时目录），当前处于仅内存保护模式；本次会话的设置与持仓不会保存。".to_string()
             });
@@ -811,8 +844,9 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(invoke_with_window_acl(tauri::generate_handler![
             commands::get_settings,
+            commands::get_overlay_theme,
             commands::save_settings,
             commands::save_secret,
             commands::get_secret_status,
@@ -869,7 +903,7 @@ pub fn run() {
             commands::close_paper_meme_position,
             commands::reset_paper_meme_portfolio,
             commands::open_external_url,
-        ])
+        ]))
         .build(tauri::generate_context!());
 
     let app = match app_build {
@@ -1234,5 +1268,38 @@ mod tests {
             offenders.is_empty(),
             "Production Rust code must never call {forbidden}: {offenders:?}"
         );
+    }
+
+    #[test]
+    fn test_window_command_isolation_restricts_alert_overlay_to_readonly_theme_and_dismiss() {
+        assert!(super::is_command_allowed_for_window(
+            "alert-overlay",
+            "get_overlay_theme"
+        ));
+        assert!(super::is_command_allowed_for_window(
+            "alert-overlay",
+            "dismiss_alert_overlay"
+        ));
+
+        for forbidden_cmd in [
+            "get_settings",
+            "save_settings",
+            "save_secret",
+            "get_secret_status",
+            "save_strategy_config",
+            "open_external_url",
+            "test_testnet_connection",
+        ] {
+            assert!(
+                !super::is_command_allowed_for_window("alert-overlay", forbidden_cmd),
+                "alert-overlay must be denied {forbidden_cmd}"
+            );
+            assert!(
+                super::is_command_allowed_for_window("main", forbidden_cmd),
+                "main window must remain allowed for {forbidden_cmd}"
+            );
+        }
+
+        assert!(!super::is_command_allowed_for_window("unknown", "get_overlay_theme"));
     }
 }

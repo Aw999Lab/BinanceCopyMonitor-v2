@@ -17,11 +17,14 @@ describe('Avatar (#99)', () => {
       'https://public.nftstatic.com/static/nft/res/nft-cex/S3/avatar.png',
     );
     expect(normalizeAvatarUrl('data:image/png;base64,AAAA')).toBe('data:image/png;base64,AAAA');
+    expect(normalizeAvatarUrl('https://evil.tracker.example/avatar.png')).toBeNull();
+    expect(normalizeAvatarUrl('https://evil-999999.file.myqcloud.com/avatar.png')).toBeNull();
+    expect(normalizeAvatarUrl('///public.bnbstatic.com/a.jpg')).toBeNull();
   });
 
   it('extracts full Emoji surrogate-pair initial and resets load state atomically on URL change without useEffect race', () => {
     const { rerender } = render(
-      <Avatar name="🚀BTC" url="https://ok.example/first.png" size={44} />
+      <Avatar name="🚀BTC" url="https://public.bnbstatic.com/first.png" size={44} />
     );
 
     expect(screen.getByText('🚀')).toBeInTheDocument();
@@ -31,7 +34,7 @@ describe('Avatar (#99)', () => {
     expect(screen.queryByText('🚀')).not.toBeInTheDocument();
 
     // Switching URL must immediately show fallback while new URL loads (zero stale opacity:1 frame)
-    rerender(<Avatar name="🚀BTC" url="https://ok.example/second.png" size={44} />);
+    rerender(<Avatar name="🚀BTC" url="https://public.bnbstatic.com/second.png" size={44} />);
     expect(screen.getByText('🚀')).toBeInTheDocument();
     const img2 = screen.getByAltText('🚀BTC');
     expect(img2).toHaveStyle({ opacity: '0' });

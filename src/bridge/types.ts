@@ -217,6 +217,7 @@ export interface PollerSyncStatus {
 
 export interface BcmBridge {
   getSettings(): Promise<AppSettings>;
+  getOverlayTheme?(): Promise<ThemeMode>;
   saveSettings(settings: AppSettings): Promise<void>;
   onSettingsUpdated?(cb: (settings: AppSettings) => void): Promise<() => void>;
   saveSecret(key: SecretKey, value: string): Promise<void>;

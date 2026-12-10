@@ -292,39 +292,224 @@ pub fn validate_proxy_url_security(
     Ok(())
 }
 
-/// Sanitizes error strings before returning them to the UI so proxy credentials and local file paths never leak.
-pub fn sanitize_error_for_ui(raw: &str) -> String {
-    let mut tokens: Vec<String> = Vec::new();
-    for token in raw.split_whitespace() {
-        let trimmed_token = token
-            .trim_start_matches(['"', '\'', '(', '[', '{'])
-            .trim_end_matches(['"', '\'', ')', ']', '}', ',', ';']);
-        let cleaned = if trimmed_token.contains("://") {
-            redact_url_userinfo(trimmed_token)
-        } else {
-            trimmed_token.to_string()
-        };
-        let lower = cleaned.to_ascii_lowercase();
-        let is_win_path = cleaned.len() >= 3
-            && cleaned.as_bytes()[0].is_ascii_alphabetic()
-            && cleaned.as_bytes()[1] == b':'
-            && (cleaned.as_bytes()[2] == b'\\' || cleaned.as_bytes()[2] == b'/');
-        let is_unix_path = lower.starts_with("/users/")
-            || lower.starts_with("/home/")
-            || lower.starts_with("/data/")
-            || lower.starts_with("/tmp/")
-            || lower.starts_with("/var/")
-            || lower.starts_with("/private/");
-        if is_win_path || is_unix_path {
-            tokens.push("[本地路径已脱敏]".to_string());
-        } else {
-            tokens.push(if token.contains("://") {
-                redact_url_userinfo(token)
-            } else {
-                token.to_string()
-            });
+/// Official Binance CDN domains aligned with `tauri.conf.json` `img-src` CSP.
+pub const TRUSTED_BINANCE_MEDIA_DOMAINS: &[&str] = &[
+    "bnbstatic.com",
+    "binance.com",
+    "binance.info",
+    "binance.vision",
+    "binance.org",
+    "binancecnt.com",
+    "bsimg.net",
+    "nftstatic.com",
+];
+
+/// Exact CDN hostnames allowed in `tauri.conf.json` `img-src` CSP without subdomain wildcards.
+pub const TRUSTED_BINANCE_MEDIA_EXACT_HOSTS: &[&str] = &[
+    "public-1306379396.file.myqcloud.com",
+];
+
+/// Official Binance link domains permitted for Square permalinks.
+pub const TRUSTED_BINANCE_LINK_DOMAINS: &[&str] = &[
+    "binance.com",
+    "binance.info",
+    "binance.org",
+    "binance.vision",
+];
+
+/// Returns true when `host` equals or is a subdomain of any `allowed_domains`, or matches `allowed_exact_hosts`.
+pub fn is_trusted_domain_or_exact_host(
+    host: &str,
+    allowed_domains: &[&str],
+    allowed_exact_hosts: &[&str],
+) -> bool {
+    let matches_domain = allowed_domains.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    });
+    let matches_exact = allowed_exact_hosts.contains(&host);
+    matches_domain || matches_exact
+}
+
+fn validate_trusted_https_url_inner(
+    raw_str: &str,
+    field_label: &str,
+    max_len: Option<usize>,
+    allowed_domains: &[&str],
+    allowed_exact_hosts: &[&str],
+) -> Result<Option<String>, String> {
+    let raw = raw_str.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if let Some(limit) = max_len {
+        if raw.chars().count() > limit {
+            return Err(format!("{field_label} 长度不得超过 {limit} 个字符"));
         }
     }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("{field_label} 不得包含空格或控制字符"));
+    }
+    let normalized = if raw.starts_with("//") && !raw.starts_with("///") {
+        format!("https:{raw}")
+    } else {
+        raw.to_string()
+    };
+    let parsed = url::Url::parse(&normalized)
+        .map_err(|_| format!("{field_label} 仅支持合法的 https:// 链接"))?;
+    if parsed.scheme() != "https" {
+        return Err(format!("{field_label} 仅支持 https:// 协议"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("{field_label} 不得包含用户名或密码凭据"));
+    }
+    let Some(host) = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+    else {
+        return Err(format!("{field_label} 缺少有效主机名"));
+    };
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+    {
+        return Err(format!("{field_label} 不允许使用 localhost 或 IP 地址"));
+    }
+    if !is_trusted_domain_or_exact_host(&host, allowed_domains, allowed_exact_hosts) {
+        return Err(format!("{field_label} 仅支持受信任的币安官方域名"));
+    }
+    Ok(Some(parsed.as_str().to_string()))
+}
+
+/// Validates and normalizes an optional `https://` URL against an explicit domain/exact-host allowlist.
+pub fn validate_optional_trusted_https_url(
+    raw: Option<&str>,
+    field_label: &str,
+    max_len: usize,
+    allowed_domains: &[&str],
+    allowed_exact_hosts: &[&str],
+) -> Result<Option<String>, String> {
+    let Some(raw_str) = raw else {
+        return Ok(None);
+    };
+    validate_trusted_https_url_inner(
+        raw_str,
+        field_label,
+        Some(max_len),
+        allowed_domains,
+        allowed_exact_hosts,
+    )
+}
+
+/// Validates and normalizes remote Binance media / avatar URLs (`https://` + CSP-aligned CDN allowlist).
+pub fn sanitize_trusted_media_url(raw: &str) -> Option<String> {
+    let url = validate_trusted_https_url_inner(
+        raw,
+        "媒体链接",
+        None,
+        TRUSTED_BINANCE_MEDIA_DOMAINS,
+        TRUSTED_BINANCE_MEDIA_EXACT_HOSTS,
+    )
+    .ok()??;
+    if url.to_ascii_lowercase().contains("/square-default-avatar.") {
+        return None;
+    }
+    Some(url)
+}
+
+/// Sanitizes an optional remote Binance media / avatar URL against `TRUSTED_BINANCE_MEDIA_DOMAINS`.
+pub fn sanitize_trusted_media_url_opt(raw: Option<&str>) -> Option<String> {
+    raw.and_then(sanitize_trusted_media_url)
+}
+
+fn is_raw_local_path(s: &str) -> bool {
+    let stripped_unc = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix(r"\\.\"))
+        .unwrap_or(s);
+    let lower = stripped_unc.to_ascii_lowercase();
+    let is_win_path = stripped_unc.len() >= 3
+        && stripped_unc.as_bytes()[0].is_ascii_alphabetic()
+        && stripped_unc.as_bytes()[1] == b':'
+        && (stripped_unc.as_bytes()[2] == b'\\' || stripped_unc.as_bytes()[2] == b'/');
+    let is_unix_path = lower.starts_with("/users/")
+        || lower.starts_with("/home/")
+        || lower.starts_with("/data/")
+        || lower.starts_with("/tmp/")
+        || lower.starts_with("/var/")
+        || lower.starts_with("/private/");
+    is_win_path || is_unix_path
+}
+
+fn contains_local_filesystem_path(candidate: &str) -> bool {
+    if let Some(after_file) = candidate
+        .strip_prefix("file://")
+        .or_else(|| candidate.strip_prefix("FILE://"))
+    {
+        let trimmed_file = after_file.strip_prefix('/').filter(|s| is_raw_local_path(s)).unwrap_or(after_file);
+        if is_raw_local_path(trimmed_file) || after_file.starts_with('/') {
+            return true;
+        }
+    }
+    if candidate.to_ascii_lowercase().starts_with("file://") {
+        return true;
+    }
+    if is_raw_local_path(candidate) {
+        return true;
+    }
+    for sep in ['=', ':'] {
+        if let Some((_, rhs)) = candidate.split_once(sep) {
+            if is_raw_local_path(rhs) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn redact_token_for_ui(token: &str) -> String {
+    if let Some((lhs, rhs)) = token.split_once('：') {
+        let lhs_clean = if lhs.is_empty() {
+            String::new()
+        } else {
+            redact_token_for_ui(lhs)
+        };
+        let rhs_clean = if rhs.is_empty() {
+            String::new()
+        } else {
+            redact_token_for_ui(rhs)
+        };
+        return format!("{lhs_clean}：{rhs_clean}");
+    }
+    let trimmed_token = token
+        .trim_start_matches(['"', '\'', '(', '[', '{', '（', '【', '、'])
+        .trim_end_matches(['"', '\'', ')', ']', '}', ',', ';', '）', '】', '，', '。']);
+    let cleaned = if trimmed_token.contains("://") {
+        redact_url_userinfo(trimmed_token)
+    } else {
+        trimmed_token.to_string()
+    };
+    if contains_local_filesystem_path(&cleaned) {
+        "[本地路径已脱敏]".to_string()
+    } else if token.contains("://") {
+        redact_url_userinfo(token)
+    } else {
+        token.to_string()
+    }
+}
+
+/// Sanitizes error strings before returning them to the UI so proxy credentials and local file paths never leak.
+pub fn sanitize_error_for_ui(raw: &str) -> String {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .map(redact_token_for_ui)
+        .collect();
     let joined = tokens.join(" ");
     if joined.trim().is_empty() {
         "请稍后重试或检查网络配置".to_string()
@@ -436,5 +621,62 @@ mod tests {
         assert!(!sanitized.contains(win_dir));
         assert!(!sanitized.contains(unix_dir));
         assert!(sanitized.contains("https://***@proxy.example.com:8443"));
+
+        let prefixed = format!(
+            r#"path=\\?\C:\{win_dir}\alice\db.sqlite3 file:///{unix_dir}/alice/x.json 测试未通过：C:\{win_dir}\alice\db.sqlite3 读取失败：/{unix_dir}/alice/x.json file://C:/{win_dir}/alice/y.json"#
+        );
+        let sanitized_prefixed = sanitize_error_for_ui(&prefixed);
+        assert!(!sanitized_prefixed.contains("alice"), "got: {sanitized_prefixed}");
+        assert!(!sanitized_prefixed.contains(win_dir), "got: {sanitized_prefixed}");
+        assert!(!sanitized_prefixed.contains(unix_dir), "got: {sanitized_prefixed}");
+        assert!(sanitized_prefixed.contains("测试未通过：[本地路径已脱敏]"), "got: {sanitized_prefixed}");
+    }
+
+    #[test]
+    fn test_validate_optional_trusted_https_url_and_sanitize_media() {
+        assert_eq!(
+            validate_optional_trusted_https_url(
+                Some(" //public.bnbstatic.com/a.png "),
+                "头像链接",
+                512,
+                TRUSTED_BINANCE_MEDIA_DOMAINS,
+                TRUSTED_BINANCE_MEDIA_EXACT_HOSTS,
+            )
+            .expect("valid protocol-relative trusted CDN"),
+            Some("https://public.bnbstatic.com/a.png".to_string())
+        );
+        assert_eq!(
+            validate_optional_trusted_https_url(
+                Some("https://public-1306379396.file.myqcloud.com/image/pgc/a.png"),
+                "头像链接",
+                512,
+                TRUSTED_BINANCE_MEDIA_DOMAINS,
+                TRUSTED_BINANCE_MEDIA_EXACT_HOSTS,
+            )
+            .expect("exact myqcloud host allowed"),
+            Some("https://public-1306379396.file.myqcloud.com/image/pgc/a.png".to_string())
+        );
+        for bad in [
+            "http://public.bnbstatic.com/a.png",
+            "///public.bnbstatic.com/a.png",
+            "https://user:pass@public.bnbstatic.com/a.png",
+            "https://localhost/a.png",
+            "https://127.0.0.1/a.png",
+            "https://evil.example/a.png",
+            "https://evil-999999.file.myqcloud.com/a.png",
+            "https://sub.public-1306379396.file.myqcloud.com/a.png",
+        ] {
+            assert!(
+                validate_optional_trusted_https_url(
+                    Some(bad),
+                    "头像链接",
+                    512,
+                    TRUSTED_BINANCE_MEDIA_DOMAINS,
+                    TRUSTED_BINANCE_MEDIA_EXACT_HOSTS,
+                )
+                .is_err(),
+                "must reject {bad}"
+            );
+        }
     }
 }
