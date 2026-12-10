@@ -20,6 +20,18 @@ const PRIORITY_SYMBOLS: &[&str] = &[
     "LINKUSDT", "AVAXUSDT",
 ];
 
+pub(crate) fn shutdown_and_checkpoint_storage(
+    shutdown: &tokio_util::sync::CancellationToken,
+    storage: &bcm_storage::Storage,
+    drain_window: Duration,
+) -> Result<(), bcm_storage::StorageError> {
+    shutdown.cancel();
+    if !drain_window.is_zero() {
+        std::thread::sleep(drain_window);
+    }
+    storage.wal_checkpoint_truncate()
+}
+
 pub fn should_hide_on_window_close(label: &str) -> bool {
     label == "main"
 }
@@ -957,8 +969,11 @@ pub fn run() {
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit) {
             if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
-                state.shutdown.cancel();
-                if let Err(err) = state.active_storage().wal_checkpoint_truncate() {
+                if let Err(err) = shutdown_and_checkpoint_storage(
+                    &state.shutdown,
+                    state.active_storage().as_ref(),
+                    Duration::from_millis(60),
+                ) {
                     eprintln!("[bcm-app] exit WAL checkpoint failed: {err}");
                 }
             }
@@ -1341,5 +1356,65 @@ mod tests {
         }
 
         assert!(!super::is_command_allowed_for_window("unknown", "get_overlay_theme"));
+    }
+
+    #[test]
+    fn test_shutdown_and_checkpoint_storage_drains_reader_before_truncate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("exit_drain.sqlite3");
+        let wal_path = dir.path().join("exit_drain.sqlite3-wal");
+        let cipher = bcm_storage::platform_cipher_for_db(&db_path).expect("cipher");
+        let storage = bcm_storage::Storage::open(&db_path, cipher).expect("open storage");
+
+        storage
+            .save_trader_snapshot_json("init", r#"{"portfolio_id":"init"}"#)
+            .expect("seed snapshot");
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let reader_shutdown = shutdown.clone();
+        let db_path_reader = db_path.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let reader_handle = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&db_path_reader).expect("open reader");
+            conn.execute_batch("BEGIN; SELECT COUNT(*) FROM trader_snapshots;")
+                .expect("start read snapshot");
+            ready_tx.send(()).expect("signal reader ready");
+            while !reader_shutdown.is_cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Simulate a brief in-flight teardown before dropping the read snapshot.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _ = conn.execute_batch("COMMIT;");
+        });
+
+        ready_rx.recv().expect("wait for reader snapshot");
+        let pad = "z".repeat(4096);
+        for i in 0..4 {
+            storage
+                .save_trader_snapshot_json(
+                    &format!("post-{i}"),
+                    &format!(r#"{{"portfolio_id":"post-{i}","pad":"{pad}"}}"#),
+                )
+                .expect("write WAL rows");
+        }
+        assert!(
+            std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0,
+            "WAL must be non-empty before shutdown checkpoint"
+        );
+
+        super::shutdown_and_checkpoint_storage(
+            &shutdown,
+            &storage,
+            std::time::Duration::from_millis(60),
+        )
+            .expect("shutdown_and_checkpoint_storage must drain reader and truncate WAL");
+        reader_handle.join().expect("reader thread joined");
+
+        assert!(shutdown.is_cancelled(), "shutdown token must be cancelled");
+        assert_eq!(
+            std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
+            0,
+            "WAL file must be truncated to 0 bytes after exit drain"
+        );
     }
 }
