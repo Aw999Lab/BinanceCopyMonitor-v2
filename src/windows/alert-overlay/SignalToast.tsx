@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import type { AlertEvent } from '../../bridge/types';
+import { isImeComposing } from '../../design-system/a11y';
 import { PhoneWaveIcon } from '../../design-system/icons';
 import { formatTimeZh } from '../../utils/priceFormat';
 
@@ -20,6 +21,20 @@ export function SignalToast({
   onOpenSettings,
   onJumpToSymbol,
 }: SignalToastProps) {
+  useEffect(() => {
+    if (standalone || !onDismiss || typeof document === 'undefined') return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented || isImeComposing(ev)) return;
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        onDismiss();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [standalone, onDismiss]);
+
   const accentColor =
     event.severity === 'CriticalPhone'
       ? 'var(--color-Sell)'
@@ -50,9 +65,10 @@ export function SignalToast({
         ...(standalone ? { top: 0, right: 0 } : { bottom: 24, right: 16 }),
         width: standalone ? '100%' : 'min(368px, calc(100vw - 32px))',
         maxWidth: standalone ? undefined : 'calc(100vw - 32px)',
-        height: standalone ? '100vh' : undefined,
+        minHeight: standalone ? '100vh' : undefined,
         maxHeight: standalone ? '100vh' : 'calc(100vh - 48px)',
         overflowY: 'auto',
+        boxSizing: 'border-box',
         background: 'var(--color-CardBg)',
         border: '1px solid var(--color-Line)',
         borderLeft: `4px solid ${accentColor}`,

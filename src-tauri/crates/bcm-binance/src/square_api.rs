@@ -119,6 +119,9 @@ pub struct SquareFeedPage {
     pub has_more: bool,
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub fetched_at_ms: i64,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub resolved_page_index: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,6 +730,7 @@ pub fn parse_community_feed_response(
         posts,
         has_more,
         fetched_at_ms: current_epoch_ms(),
+        resolved_page_index: None,
     })
 }
 
@@ -743,6 +747,7 @@ pub fn parse_news_feed_response(
         posts,
         has_more,
         fetched_at_ms: current_epoch_ms(),
+        resolved_page_index: None,
     })
 }
 
@@ -839,9 +844,36 @@ impl SquareClient {
                 let mut page = parse_community_feed_response(&json, request_size)?;
                 if let Some(ref coin) = coin_filter {
                     page.posts.retain(|p| post_matches_coin(p, coin));
-                    if page.posts.is_empty() {
-                        page.has_more = false;
+                    // Probe at most 2 subsequent pages if the filtered page returned 0 matches
+                    // while the server still indicates more pages exist, and never force
+                    // `has_more = false` solely because local coin filtering matched 0 items.
+                    let mut probe_page = page_index;
+                    let mut resolved_page = page_index;
+                    let mut probes_remaining = 2_u32;
+                    while page.posts.is_empty() && page.has_more && probes_remaining > 0 {
+                        probe_page = probe_page.saturating_add(1);
+                        probes_remaining -= 1;
+                        let probe_body = json!({
+                            "pageIndex": probe_page,
+                            "pageSize": request_size,
+                            "coin": coin,
+                        });
+                        let Ok(next_json) = self
+                            .pool
+                            .post_json("/bapi/composite/v2/friendly/pgc/feed/community/list", &probe_body)
+                            .await
+                        else {
+                            break;
+                        };
+                        let Ok(mut next_page) = parse_community_feed_response(&next_json, request_size) else {
+                            break;
+                        };
+                        next_page.posts.retain(|p| post_matches_coin(p, coin));
+                        resolved_page = probe_page;
+                        page.posts = next_page.posts;
+                        page.has_more = next_page.has_more;
                     }
+                    page.resolved_page_index = Some(resolved_page);
                 }
                 Ok(page)
             }
@@ -1473,5 +1505,129 @@ mod tests {
 
         let p2 = &page.posts[1];
         assert_eq!(p2.web_link, None);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_feed_coin_filter_preserves_has_more_and_probes_empty_pages() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break None;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    };
+                    let Some(hdr_end) = header_end else {
+                        return;
+                    };
+                    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                    let content_len = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < hdr_end + content_len {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let req_body = String::from_utf8_lossy(&raw[hdr_end..]).to_string();
+                    let page_idx = serde_json::from_str::<Value>(&req_body)
+                        .ok()
+                        .and_then(|v| v.get("pageIndex").and_then(|p| p.as_u64()))
+                        .unwrap_or(1);
+
+                    // Pages 1, 3, 4, 5 have 40 BTC posts each; Page 2 has 39 BTC + 1 XRP post.
+                    let contents: Vec<Value> = (0..40)
+                        .map(|i| {
+                            let is_xrp = page_idx == 2 && i == 0;
+                            json!({
+                                "id": format!("p-{page_idx}-{i}"),
+                                "content": if is_xrp { "XRP 突破走势分析" } else { "BTC 行情跟踪" },
+                                "authorName": "作者",
+                                "coinPairList": [{ "displayCode": if is_xrp { "XRP" } else { "BTC" }, "futuresSymbol": if is_xrp { "XRPUSDT" } else { "BTCUSDT" } }]
+                            })
+                        })
+                        .collect();
+                    let body = json!({
+                        "code": "000000",
+                        "data": { "contents": contents },
+                        "success": true
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = SquareClient::new(pool);
+
+        // Starting at page 1 where 0 XRP posts appear, probe must reach page 2 and preserve has_more
+        let page1 = client
+            .fetch_feed(&SquareFeedQuery {
+                tab: SquareFeedTab::Discover,
+                page_index: 1,
+                page_size: 12,
+                coin: Some("XRP".into()),
+            })
+            .await
+            .expect("fetch page 1");
+        assert!(
+            page1.has_more,
+            "has_more must stay true when server still has pages even if coin_filter matched 0 on page 1"
+        );
+        assert_eq!(page1.posts.len(), 1);
+        assert_eq!(page1.posts[0].id, "p-2-0");
+        assert_eq!(page1.resolved_page_index, Some(2));
+
+        // Starting at page 3 where pages 3, 4, 5 all have 40 non-XRP posts, has_more MUST remain true
+        let page3 = client
+            .fetch_feed(&SquareFeedQuery {
+                tab: SquareFeedTab::Discover,
+                page_index: 3,
+                page_size: 12,
+                coin: Some("XRP".into()),
+            })
+            .await
+            .expect("fetch page 3");
+        assert!(page3.posts.is_empty());
+        assert_eq!(page3.resolved_page_index, Some(5));
+        assert!(
+            page3.has_more,
+            "empty coin_filter result on non-terminal server page must keep has_more=true"
+        );
     }
 }

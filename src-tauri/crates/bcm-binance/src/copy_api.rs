@@ -470,12 +470,40 @@ impl CopyTradeClient {
             None
         } else {
             page.iter()
-                .map(|o| o.order_time_ms.min(o.order_update_time_ms))
+                .map(|o| o.order_update_time_ms)
+                .filter(|&ts| ts > 0)
                 .min()
                 .filter(|&ts| ts > start_ms)
-                .map(|ts| ts - 1)
+                .map(|ts| if ts < cursor_end { ts } else { ts - 1 })
         };
         Ok((page, next_cursor))
+    }
+
+    fn extend_orders_dedup(orders: &mut Vec<RawOrderFill>, next_page: Vec<RawOrderFill>) {
+        if next_page.is_empty() {
+            return;
+        }
+        let mut keep = vec![true; next_page.len()];
+        {
+            let mut seen: HashMap<OrderFillKey<'_>, usize> = HashMap::with_capacity(orders.len());
+            for fill in orders.iter() {
+                *seen.entry(OrderFillKey::from_fill(fill)).or_insert(0) += 1;
+            }
+            for (idx, fill) in next_page.iter().enumerate() {
+                let key = OrderFillKey::from_fill(fill);
+                if let Some(rem) = seen.get_mut(&key) {
+                    if *rem > 0 {
+                        *rem -= 1;
+                        keep[idx] = false;
+                    }
+                }
+            }
+        }
+        for (fill, include) in next_page.into_iter().zip(keep) {
+            if include {
+                orders.push(fill);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -509,11 +537,11 @@ impl CopyTradeClient {
                     self.pool.get_json(coin_path),
                 );
                 let (page2, next_cursor_3) = page2_res?;
-                orders.extend(page2);
+                Self::extend_orders_dedup(&mut orders, page2);
                 if let Some(cursor3) = next_cursor_3 {
                     tokio::time::sleep(WAVE_SPACING).await;
                     let (page3, _) = self.fetch_orders_page(pid, start_ms, cursor3).await?;
-                    orders.extend(page3);
+                    Self::extend_orders_dedup(&mut orders, page3);
                 }
                 (perf_res, chart_res, coin_res)
             }
@@ -529,7 +557,7 @@ impl CopyTradeClient {
                     self.pool.get_json(chart_path),
                 );
                 let (page2, next_cursor_3) = page2_res?;
-                orders.extend(page2);
+                Self::extend_orders_dedup(&mut orders, page2);
                 tokio::time::sleep(WAVE_SPACING).await;
                 let coin_res = if let Some(cursor3) = next_cursor_3 {
                     let (page3_res, coin_res) = tokio::join!(
@@ -537,7 +565,7 @@ impl CopyTradeClient {
                         self.pool.get_json(coin_path),
                     );
                     let (page3, _) = page3_res?;
-                    orders.extend(page3);
+                    Self::extend_orders_dedup(&mut orders, page3);
                     coin_res
                 } else {
                     self.pool.get_json(coin_path).await
@@ -2396,5 +2424,146 @@ mod tests {
         assert_eq!(snap.positions.len(), 1);
         assert_eq!(snap.positions[0].symbol, "BTCUSDT");
         assert!(snap.timeline.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_fetch_orders_page_advances_cursor_by_order_update_time_without_skipping_old_limit_orders() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let now_ms = current_epoch_ms();
+        let ten_days_ago_ms = now_ms - 10 * 86_400_000;
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break None;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    };
+                    let Some(hdr_end) = header_end else {
+                        return;
+                    };
+                    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+                    let content_len = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < hdr_end + content_len {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let first_line = hdr_str.lines().next().unwrap_or("").to_string();
+                    let req_body = String::from_utf8_lossy(&raw[hdr_end..]).to_string();
+
+                    let body = if first_line.contains("lead-portfolio/detail?") {
+                        r#"{"code":"000000","data":{"leadPortfolioId":"5108371059752839168","nickname":"限价单测试","status":"ACTIVE","marginBalance":"100000.0","positionShow":false},"success":true}"#.to_string()
+                    } else if first_line.contains("lead-portfolio/performance?") {
+                        r#"{"code":"000000","data":{"roi":10.0,"pnl":1000.0,"mdd":5.0,"winRate":60.0,"winOrders":3,"totalOrder":5},"success":true}"#.to_string()
+                    } else if first_line.contains("lead-portfolio/chart-data?") {
+                        r#"{"code":"000000","data":[],"success":true}"#.to_string()
+                    } else if first_line.contains("lead-portfolio/performance/coin?") {
+                        r#"{"code":"000000","data":{"data":[]},"success":true}"#.to_string()
+                    } else if first_line.contains("order-history") {
+                        let end_time = serde_json::from_str::<Value>(&req_body)
+                            .ok()
+                            .and_then(|v| v.get("endTime").and_then(|t| t.as_i64()))
+                            .unwrap_or(i64::MAX);
+                        // Page 1 has 100 recent fills (newest at now_ms - 1_000, oldest at now_ms - 100_000),
+                        // including one limit order placed 10 days ago that filled at now_ms - 50_000!
+                        let mut all_orders: Vec<Value> = (0..100)
+                            .map(|idx| {
+                                let update_ts = now_ms - 1_000 - (idx as i64) * 1_000;
+                                let order_ts = if idx == 49 { ten_days_ago_ms } else { update_ts };
+                                json!({
+                                    "symbol": "BTCUSDT",
+                                    "side": "BUY",
+                                    "positionSide": "LONG",
+                                    "executedQty": 0.1,
+                                    "avgPrice": 90000.0 + (idx as f64),
+                                    "totalPnl": 0.0,
+                                    "orderTime": order_ts,
+                                    "orderUpdateTime": update_ts
+                                })
+                            })
+                            .collect();
+                        // Page 2 has an order at now_ms - 200_000 (which must NOT be skipped by 10-day-old orderTime!)
+                        // plus a boundary fill sharing now_ms - 100_000 to verify dedup.
+                        all_orders.push(json!({
+                            "symbol": "SOLUSDT",
+                            "side": "BUY",
+                            "positionSide": "LONG",
+                            "executedQty": 5.0,
+                            "avgPrice": 180.0,
+                            "totalPnl": 0.0,
+                            "orderTime": now_ms - 200_000,
+                            "orderUpdateTime": now_ms - 200_000
+                        }));
+                        let filtered: Vec<Value> = all_orders
+                            .into_iter()
+                            .filter(|item| {
+                                item.get("orderUpdateTime").and_then(|v| v.as_i64()).unwrap_or(0)
+                                    <= end_time
+                            })
+                            .take(ORDER_HISTORY_PAGE_SIZE)
+                            .collect();
+                        json!({
+                            "code": "000000",
+                            "data": { "total": filtered.len(), "list": filtered },
+                            "success": true
+                        })
+                        .to_string()
+                    } else {
+                        r#"{"code":"000000","data":{"total":0,"list":[]},"success":true}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+        let snap = client
+            .fetch_trader_snapshot("5108371059752839168", "30D", &HashMap::new())
+            .await
+            .expect("snapshot fetch");
+        assert!(
+            snap.recent_orders.iter().any(|o| o.symbol == "SOLUSDT"),
+            "old limit order's orderTime must NOT cause page 2 order (SOLUSDT) to be skipped! got {} orders",
+            snap.recent_orders.len()
+        );
+        assert_eq!(
+            snap.recent_orders.len(),
+            101,
+            "boundary deduplication must keep exactly 101 unique fills"
+        );
     }
 }

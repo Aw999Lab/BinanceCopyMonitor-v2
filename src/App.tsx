@@ -372,6 +372,13 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [squareResetSeq, setSquareResetSeq] = useState(0);
   const prevSectionRef = useRef<NavSection>(section);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const appShellRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = appShellRef.current;
+    if (el && 'inert' in el) {
+      el.inert = drawerOpen;
+    }
+  }, [drawerOpen]);
   const [drawerMounted, setDrawerMounted] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTabKind>('notify');
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
@@ -1596,7 +1603,12 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
 
   return (
     <div>
-      <header className="bn-header">
+      <div
+        ref={appShellRef}
+        className="bn-app-shell"
+        aria-hidden={drawerOpen || undefined}
+      >
+        <header className="bn-header">
         <div className="bn-h-left">
           <button
             type="button"
@@ -2086,6 +2098,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           </button>
         </nav>
       )}
+      </div>
 
       {activeToast &&
         !(settings.popup_enabled && runtimeProfile.has_alert_overlay) &&
@@ -2104,6 +2117,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 onDismiss={handleDismissToast}
                 onJumpToSymbol={(sym) => {
                   setActiveToast(null);
+                  setDrawerOpen(false);
                   handleJumpToFuturesChart(sym);
                 }}
                 hint={

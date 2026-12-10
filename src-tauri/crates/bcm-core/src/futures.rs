@@ -188,17 +188,41 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             price_precision: 7,
             quantity_precision: 0,
         },
-        _ => SymbolTradeSpec {
-            symbol: sym,
-            base_asset,
-            quote_asset,
-            tick_size: 0.001,
-            step_size: 0.1,
-            min_qty: 0.1,
-            min_notional: 5.0,
-            price_precision: 3,
-            quantity_precision: 1,
-        },
+        _ => {
+            if let Some(contract_size) = coin_m_contract_size_usd(&sym) {
+                let coin_base = sym
+                    .split_once('_')
+                    .map(|(pair, _)| pair.strip_suffix("USD").unwrap_or(pair))
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or(base_asset.as_str())
+                    .to_string();
+                let tick_size = if coin_base == "BTC" { 0.1 } else { 0.01 };
+                let price_precision = if coin_base == "BTC" { 1 } else { 2 };
+                SymbolTradeSpec {
+                    symbol: sym,
+                    base_asset: coin_base,
+                    quote_asset: "USD".to_string(),
+                    tick_size,
+                    step_size: 1.0,
+                    min_qty: 1.0,
+                    min_notional: contract_size,
+                    price_precision,
+                    quantity_precision: 0,
+                }
+            } else {
+                SymbolTradeSpec {
+                    symbol: sym,
+                    base_asset,
+                    quote_asset,
+                    tick_size: 0.001,
+                    step_size: 0.1,
+                    min_qty: 0.1,
+                    min_notional: 5.0,
+                    price_precision: 3,
+                    quantity_precision: 1,
+                }
+            }
+        }
     }
 }
 
@@ -443,14 +467,20 @@ pub fn calculate_copy_sizing(
         return invalid_result("有效杠杆超出计算上限，请检查对标带单员净值或输入参数");
     }
 
+    let coin_m_face_value = coin_m_contract_size_usd(&spec.symbol);
     let raw_notional = input.user_capital_usdt * input.copy_ratio * target_leverage;
-    let raw_qty = raw_notional / input.ref_price;
+    let raw_qty = if let Some(contract_size) = coin_m_face_value {
+        raw_notional / contract_size
+    } else {
+        raw_notional / input.ref_price
+    };
     if !raw_notional.is_finite() || !raw_qty.is_finite() {
         return invalid_result("有效杠杆或建议开仓数量超出计算上限，请检查对标带单员净值或输入参数");
     }
 
     let suggested_qty = quantize_to_step(raw_qty, spec.step_size, spec.quantity_precision);
-    let suggested_notional_usdt = suggested_qty * input.ref_price;
+    let suggested_notional_usdt =
+        compute_futures_notional_usdt(&spec.symbol, input.ref_price, suggested_qty);
 
     let sl_pct = if input.stop_loss_pct.is_finite() && input.stop_loss_pct > 0.0 {
         input.stop_loss_pct.min(MAX_STOP_LOSS_PCT)
@@ -472,10 +502,15 @@ pub fn calculate_copy_sizing(
 
     let below_min_notional =
         suggested_qty < spec.min_qty || suggested_notional_usdt < spec.min_notional;
+    let qty_unit = if coin_m_face_value.is_some() {
+        "张"
+    } else {
+        spec.base_asset.as_str()
+    };
     let warning = if below_min_notional {
         Some(format!(
             "低于 {} 最小下单要求 (最小数量 {} {} / 最小名义价值 {} USDT)，请调高本金或跟单比例",
-            spec.symbol, spec.min_qty, spec.base_asset, spec.min_notional
+            spec.symbol, spec.min_qty, qty_unit, spec.min_notional
         ))
     } else {
         None
@@ -771,5 +806,52 @@ mod tests {
             (liq_long_200x - 100_000.0 * (1.0 - 1.0 / 200.0) / (1.0 - 0.004)).abs() < 1e-4,
             "200x long liq must not clamp to 0.2% floor, got {liq_long_200x}"
         );
+    }
+
+    #[test]
+    fn test_calculate_copy_sizing_coin_m_inverse_contracts() {
+        // #356: COIN-M *USD_PERP uses fixed USD face value ($100 BTC, $10 altcoins), not ref_price
+        let btc_spec = default_symbol_trade_spec("BTCUSD_PERP");
+        let btc_res = calculate_copy_sizing(
+            &CopySizingInput {
+                user_capital_usdt: 1_000.0,
+                copy_ratio: 1.0,
+                trader_effective_leverage: 2.0,
+                trader_margin_balance_usdt: 0.0,
+                trader_position_notional_usdt: None,
+                ref_price: 100_000.0,
+                stop_loss_pct: 10.0,
+            },
+            &btc_spec,
+        );
+        // 1000 * 1.0 * 2.0 = $2000 notional -> 20 contracts ($100/contract), NOT 0.02!
+        assert!(
+            (btc_res.suggested_qty - 20.0).abs() < 1e-9,
+            "BTCUSD_PERP $2000 notional must suggest 20 contracts, got {}",
+            btc_res.suggested_qty
+        );
+        assert!((btc_res.suggested_notional_usdt - 2_000.0).abs() < 1e-6);
+        assert!(!btc_res.below_min_notional);
+
+        let eth_spec = default_symbol_trade_spec("ETHUSD_PERP");
+        let eth_res = calculate_copy_sizing(
+            &CopySizingInput {
+                user_capital_usdt: 500.0,
+                copy_ratio: 0.5,
+                trader_effective_leverage: 4.0,
+                trader_margin_balance_usdt: 0.0,
+                trader_position_notional_usdt: None,
+                ref_price: 2_500.0,
+                stop_loss_pct: 5.0,
+            },
+            &eth_spec,
+        );
+        // 500 * 0.5 * 4.0 = $1000 notional -> 100 contracts ($10/contract)
+        assert!(
+            (eth_res.suggested_qty - 100.0).abs() < 1e-9,
+            "ETHUSD_PERP $1000 notional must suggest 100 contracts, got {}",
+            eth_res.suggested_qty
+        );
+        assert!((eth_res.suggested_notional_usdt - 1_000.0).abs() < 1e-6);
     }
 }

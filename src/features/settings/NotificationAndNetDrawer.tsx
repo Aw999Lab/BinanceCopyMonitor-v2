@@ -1,7 +1,12 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
-import { handleTablistKeyDown, trapFocusKeyDown } from '../../design-system/a11y';
+import {
+  handleTablistKeyDown,
+  hasModifierKey,
+  isImeComposing,
+  trapFocusKeyDown,
+} from '../../design-system/a11y';
 import { formatLocaleNumber, isFiniteNumber } from '../../utils/priceFormat';
 import { normalizeAlertSoundMode, playAlertAudio, stopAlertAudio } from '../../utils/alertAudio';
 import { prefersReducedMotion } from '../../utils/scroll';
@@ -276,12 +281,16 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       (closeBtnRef.current ?? drawerRef.current).focus({ preventScroll: true });
     }
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented || isImeComposing(ev)) return;
       if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
         onCloseRef.current();
         return;
       }
       if (ev.key === 'Tab' && drawerRef.current) {
-        trapFocusKeyDown(ev, drawerRef.current);
+        const toastEls = Array.from(document.querySelectorAll<HTMLElement>('.bn-signal-toast'));
+        trapFocusKeyDown(ev, drawerRef.current, toastEls);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -1022,6 +1031,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       }
                     }}
                     onKeyDown={(e) => {
+                      if (isImeComposing(e) || hasModifierKey(e)) return;
                       if (e.key === 'Enter') {
                         e.currentTarget.blur();
                       }
@@ -1570,6 +1580,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                         value={customProxyUrl}
                         onChange={(e) => setCustomProxyUrl(e.target.value)}
                         onKeyDown={(e) => {
+                          if (isImeComposing(e) || hasModifierKey(e)) return;
                           if (e.key === 'Enter') {
                             e.preventDefault();
                             void handleApplyCustomProxy();

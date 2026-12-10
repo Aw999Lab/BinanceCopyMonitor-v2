@@ -14,7 +14,7 @@ describe('Binance design-system layout tokens', () => {
       const footerStyle = getComputedStyle(footer);
       expect(wsStyle.gridTemplateColumns).toBe('1fr 260px 300px');
       expect(wsStyle.paddingBottom).toBe('32px');
-      expect(footerStyle.height).toBe('28px');
+      expect(footerStyle.minHeight).toBe('28px');
     } finally {
       workspace.remove();
       footer.remove();
@@ -784,6 +784,25 @@ describe('Binance design-system layout tokens', () => {
     expect(css).toMatch(/\.ac-reader::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/s);
     expect(css).toMatch(
       /@supports\s+not\s+selector\(::-webkit-scrollbar\)\s*\{[\s\S]*\.ac-reader\s*\{[^}]*scrollbar-width:\s*thin;/s,
+    );
+  });
+
+  it('uses min-height for high-DPI/large-font safety, wraps .sym-header at <=1280px, uses 100dvh on .bn-drawer, and offsets .sym-header-search-input (#367, #368)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const mobileIdx = css.indexOf('@media (max-width: 767px)');
+    const desktopCss = mobileIdx > -1 ? css.slice(0, mobileIdx) : css;
+
+    expect(desktopCss).toMatch(/\.bn-header\s*\{[^}]*min-height:\s*64px;/s);
+    expect(desktopCss).toMatch(/\.bn-footer\s*\{[^}]*min-height:\s*28px;/s);
+    expect(desktopCss).toMatch(/\.ob-row\s*\{[^}]*min-height:\s*20px;/s);
+    expect(desktopCss).toMatch(/\.ob-trade-row\s*\{[^}]*min-height:\s*18px;/s);
+    expect(desktopCss).toMatch(/\.bn-drawer\s*\{[^}]*height:\s*100dvh;/s);
+    expect(desktopCss).toMatch(/\.sym-header-search-input\s*\{[^}]*scroll-margin-top:\s*68px;/s);
+    expect(desktopCss).toMatch(
+      /@media\s*\(max-width:\s*1280px\)\s*\{[\s\S]*\.sym-header\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow:\s*visible;/s,
     );
   });
 });

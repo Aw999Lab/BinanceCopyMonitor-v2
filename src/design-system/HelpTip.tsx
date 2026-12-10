@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import { isImeComposing } from './a11y';
 
 interface HelpTipProps {
   label: string;
@@ -98,7 +99,10 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
       updateSharedTipState({ pinnedId: null, hoverId: null });
     };
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented || isImeComposing(ev)) return;
       if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
         updateSharedTipState({ pinnedId: null, hoverId: null });
       }
     };
@@ -106,13 +110,13 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
     if (pinned) {
       document.addEventListener('focusin', onDocFocusIn);
     }
-    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('mousedown', onDocDown);
       if (pinned) {
         document.removeEventListener('focusin', onDocFocusIn);
       }
-      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keydown', onKeyDown);
     };
   }, [open, pinned]);
 

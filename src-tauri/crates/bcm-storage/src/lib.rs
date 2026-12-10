@@ -627,9 +627,12 @@ impl Storage {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let conn = self.lock_conn()?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         if preserve_existing_proxy_secret {
-            let has_secret: bool = conn
+            let has_secret: bool = tx
                 .query_row(
                     "SELECT 1 FROM secrets WHERE key = ?1",
                     params![CUSTOM_PROXY_URL_SECRET_KEY],
@@ -642,26 +645,27 @@ impl Storage {
                 return Err(StorageError::SecretEncryptFailed);
             }
         }
-        conn.execute(
+        tx.execute(
             "INSERT INTO kv_settings (id, json) VALUES (1, ?1)
              ON CONFLICT(id) DO UPDATE SET json = excluded.json",
             params![raw],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         if let Some(sealed) = sealed_proxy_url {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO secrets (key, ciphertext, updated_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(key) DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
                 params![CUSTOM_PROXY_URL_SECRET_KEY, sealed, now_ms],
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         } else if !preserve_existing_proxy_secret {
-            conn.execute(
+            tx.execute(
                 "DELETE FROM secrets WHERE key = ?1",
                 params![CUSTOM_PROXY_URL_SECRET_KEY],
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         }
+        tx.commit().map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
     }
 
@@ -2618,5 +2622,54 @@ mod tests {
             },
             "missing custom_proxy_url secret must retain redacted CustomProxy instead of downgrading to DirectFirstAuto"
         );
+    }
+
+    #[test]
+    fn test_save_settings_rolls_back_kv_settings_when_secrets_write_fails() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("tx_rollback.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher).expect("open");
+
+        // Seed initial clean settings
+        let initial = AppSettings {
+            proxy_mode: ProxyMode::DirectFirstAuto,
+            ..Default::default()
+        };
+        store.save_settings(&initial).expect("initial save");
+
+        // Force failure on secrets write to simulate mid-save disk/IO error
+        {
+            let conn = store.lock_conn().expect("lock");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_secrets_insert BEFORE INSERT ON secrets
+                 BEGIN SELECT RAISE(ABORT, 'simulated disk full'); END;",
+            )
+            .expect("create trigger");
+        }
+
+        let next = AppSettings {
+            proxy_mode: ProxyMode::CustomProxy {
+                url: "http://user:pass@127.0.0.1:7890".into(),
+            },
+            ..Default::default()
+        };
+        let err = store
+            .save_settings(&next)
+            .expect_err("secrets write failure must abort save_settings");
+        assert!(err.to_string().contains("simulated disk full") || matches!(err, StorageError::Sqlite(_)));
+
+        // kv_settings row itself must be rolled back to initial DirectFirstAuto, NOT half-written with ***@
+        let raw_kv: String = {
+            let conn = store.lock_conn().expect("lock");
+            conn.query_row("SELECT json FROM kv_settings WHERE id = 1", [], |r| r.get(0))
+                .expect("read kv_settings")
+        };
+        assert!(
+            !raw_kv.contains("***@") && !raw_kv.contains("custom_proxy"),
+            "kv_settings must be rolled back atomically when secrets write fails, got: {raw_kv}"
+        );
+        let loaded = store.load_settings().expect("load after rollback");
+        assert_eq!(loaded.proxy_mode, ProxyMode::DirectFirstAuto);
     }
 }

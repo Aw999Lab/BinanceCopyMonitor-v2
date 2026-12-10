@@ -301,4 +301,39 @@ describe('copySizerPrefs persistence (#133)', () => {
     );
     expect(long200x!).toBeCloseTo((100_000 * (1 - 1 / 200)) / (1 - 0.004), 4);
   });
+
+  it('computes COIN-M *USD_PERP inverse contract sizing by fixed USD face value (#356)', () => {
+    const btcCoinMSpec = defaultSymbolTradeSpec('BTCUSD_PERP');
+    const btcRes = calculateCopySizing(
+      {
+        user_capital_usdt: 1_000,
+        copy_ratio: 1,
+        trader_effective_leverage: 2,
+        trader_margin_balance_usdt: 0,
+        trader_position_notional_usdt: null,
+        ref_price: 100_000,
+        stop_loss_pct: 10,
+      },
+      btcCoinMSpec,
+    );
+    expect(btcRes.suggested_qty).toBe(20);
+    expect(btcRes.suggested_notional_usdt).toBeCloseTo(2_000, 6);
+    expect(btcRes.below_min_notional).toBe(false);
+
+    const ethCoinMSpec = defaultSymbolTradeSpec('ETHUSD_PERP');
+    const ethRes = calculateCopySizing(
+      {
+        user_capital_usdt: 500,
+        copy_ratio: 0.5,
+        trader_effective_leverage: 4,
+        trader_margin_balance_usdt: 0,
+        trader_position_notional_usdt: null,
+        ref_price: 2_500,
+        stop_loss_pct: 5,
+      },
+      ethCoinMSpec,
+    );
+    expect(ethRes.suggested_qty).toBe(100);
+    expect(ethRes.suggested_notional_usdt).toBeCloseTo(1_000, 6);
+  });
 });

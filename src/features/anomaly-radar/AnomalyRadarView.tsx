@@ -1,7 +1,13 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { HelpTip, dismissHelpTips } from '../../design-system/HelpTip';
-import { handleTablistKeyDown, interactiveCardProps, interactiveRowProps } from '../../design-system/a11y';
+import {
+  handleTablistKeyDown,
+  hasModifierKey,
+  interactiveCardProps,
+  interactiveRowProps,
+  isImeComposing,
+} from '../../design-system/a11y';
 import type {
   AnomalyKind,
   AnomalyRuleConfig,
@@ -568,6 +574,7 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
           onMouseLeave={() => setHoverIdx(null)}
           onBlur={() => setHoverIdx(null)}
           onKeyDown={(e) => {
+            if (isImeComposing(e) || hasModifierKey(e)) return;
             if (model.points.length === 0) return;
             if (e.key === 'ArrowRight') {
               e.preventDefault();
@@ -583,7 +590,9 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
             } else if (e.key === 'End') {
               e.preventDefault();
               setHoverIdx(model.points.length - 1);
-            } else if (e.key === 'Escape') {
+            } else if (e.key === 'Escape' && hoverIdx !== null) {
+              e.preventDefault();
+              e.stopPropagation();
               setHoverIdx(null);
             }
           }}
@@ -660,6 +669,7 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
                   ...(hoveredPt.yPct < 42 ? { bottom: 4 } : { top: 4 }),
                   left: `${hoveredPt.xPct}%`,
                   transform: `translateX(-${hoveredPt.xPct.toFixed(1)}%)`,
+                  minWidth: 168,
                   maxWidth: '100%',
                   background: 'var(--color-CardBg)',
                   border: '1px solid var(--color-Line)',
@@ -668,9 +678,8 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
                   fontSize: 11,
                   lineHeight: '16px',
                   color: 'var(--color-PrimaryText)',
-                  whiteSpace: 'nowrap',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
+                  whiteSpace: 'normal',
+                  overflowWrap: 'anywhere',
                   pointerEvents: 'none',
                   zIndex: 10,
                 }}
@@ -1380,6 +1389,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   if (symbolInputError) setSymbolInputError(null);
                 }}
                 onKeyDown={(e) => {
+                  if (isImeComposing(e) || hasModifierKey(e)) return;
                   if (e.key === 'Enter') {
                     handleApplyCustomSymbol();
                   }

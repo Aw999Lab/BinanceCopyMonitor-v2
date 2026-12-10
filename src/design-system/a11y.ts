@@ -1,5 +1,32 @@
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 
+type KeyboardLikeEvent = {
+  isComposing?: boolean;
+  keyCode?: number;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  nativeEvent?: {
+    isComposing?: boolean;
+    keyCode?: number;
+  };
+};
+
+/** Returns true while an IME composition session is active (e.g. Chinese/Japanese candidate selection). */
+export function isImeComposing(ev: KeyboardLikeEvent): boolean {
+  return Boolean(
+    ev.isComposing ||
+      ev.nativeEvent?.isComposing ||
+      ev.keyCode === 229 ||
+      ev.nativeEvent?.keyCode === 229,
+  );
+}
+
+/** Returns true when Ctrl/Meta/Alt modifiers are held so browser/OS shortcuts are not hijacked. */
+export function hasModifierKey(ev: KeyboardLikeEvent): boolean {
+  return Boolean(ev.ctrlKey || ev.metaKey || ev.altKey);
+}
+
 /**
  * Builds keyboard and accessibility props for clickable data-table rows so pure keyboard users
  * can focus the row (`Tab`) and activate it (`Enter` / `Space`) without altering table layout.
@@ -12,6 +39,7 @@ export function interactiveRowProps(label: string, onActivate: () => void) {
     onClick: onActivate,
     onKeyDown: (ev: ReactKeyboardEvent<HTMLTableRowElement>) => {
       if (ev.target !== ev.currentTarget) return;
+      if (isImeComposing(ev) || hasModifierKey(ev)) return;
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
         onActivate();
@@ -33,6 +61,7 @@ export function interactiveCardProps(label: string, onActivate: () => void) {
     onClick: onActivate,
     onKeyDown: (ev: ReactKeyboardEvent<HTMLElement>) => {
       if (ev.target !== ev.currentTarget) return;
+      if (isImeComposing(ev) || hasModifierKey(ev)) return;
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
         onActivate();
@@ -48,6 +77,7 @@ export function handleTablistKeyDown(
   ev: ReactKeyboardEvent<HTMLElement>,
   options: { orientation?: 'horizontal' | 'vertical' } = {},
 ): void {
+  if (isImeComposing(ev) || hasModifierKey(ev)) return;
   const orientation = options.orientation ?? 'horizontal';
   const nextKeys = orientation === 'vertical' ? ['ArrowDown', 'ArrowRight'] : ['ArrowRight'];
   const prevKeys = orientation === 'vertical' ? ['ArrowUp', 'ArrowLeft'] : ['ArrowLeft'];
@@ -102,9 +132,14 @@ export function getFocusableElements(container: HTMLElement): HTMLElement[] {
 /**
  * Traps `Tab` / `Shift+Tab` keyboard focus inside an open modal dialog/drawer.
  */
-export function trapFocusKeyDown(ev: KeyboardEvent, container: HTMLElement): void {
+export function trapFocusKeyDown(
+  ev: KeyboardEvent,
+  container: HTMLElement,
+  extraContainers: HTMLElement[] = [],
+): void {
   if (ev.key !== 'Tab') return;
-  const focusables = getFocusableElements(container);
+  const containers = [container, ...extraContainers];
+  const focusables = containers.flatMap((c) => getFocusableElements(c));
   if (focusables.length === 0) {
     ev.preventDefault();
     container.focus();
@@ -115,7 +150,7 @@ export function trapFocusKeyDown(ev: KeyboardEvent, container: HTMLElement): voi
   const last = focusables[focusables.length - 1];
   const active = container.ownerDocument.activeElement as HTMLElement | null;
 
-  if (!active || !container.contains(active)) {
+  if (!active || !containers.some((c) => c.contains(active))) {
     ev.preventDefault();
     (ev.shiftKey ? last : first).focus();
     return;

@@ -220,7 +220,8 @@ function formatNum(n: number, digits = 2): string {
 
 function buildEquityPolyline(report: BacktestReport): string {
   const pts = report.equity_curve.filter((p) => Number.isFinite(p.equity_usdt));
-  if (pts.length === 0) return '0,40 320,40';
+  if (pts.length === 0) return '0,42 320,42';
+  if (pts.length === 1) return '0.0,42.0 320.0,42.0';
   let min = pts[0].equity_usdt;
   let max = pts[0].equity_usdt;
   for (let i = 1; i < pts.length; i += 1) {
@@ -228,11 +229,12 @@ function buildEquityPolyline(report: BacktestReport): string {
     if (v < min) min = v;
     if (v > max) max = v;
   }
+  const flatSpan = max - min < 1e-9;
   const span = Math.max(max - min, 1);
   return pts
     .map((p, idx) => {
-      const x = pts.length === 1 ? 160 : (idx / (pts.length - 1)) * 320;
-      const y = 74 - ((p.equity_usdt - min) / span) * 64;
+      const x = (idx / (pts.length - 1)) * 320;
+      const y = flatSpan ? 42 : 74 - ((p.equity_usdt - min) / span) * 64;
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(' ');
@@ -1292,7 +1294,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   <div className="num" style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
                     资金曲线预览 · {activeReport.preset_label}（{formatNum(activeReport.initial_capital_usdt)} → {formatNum(activeReport.final_equity_usdt)} USDT）
                   </div>
-                  <svg viewBox="0 0 320 84" style={{ width: '100%', height: 90 }}>
+                  <svg
+                    viewBox="0 0 320 84"
+                    preserveAspectRatio="none"
+                    style={{ width: '100%', height: 90, display: 'block' }}
+                  >
                     <polyline
                       fill="none"
                       stroke={
@@ -1301,6 +1307,9 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                           : 'var(--color-Sell)'
                       }
                       strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      vectorEffect="non-scaling-stroke"
                       points={activeEquityPolyline}
                     />
                   </svg>
