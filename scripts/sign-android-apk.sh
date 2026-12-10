@@ -36,7 +36,9 @@ if [ -z "$BUILD_TOOLS_DIR" ]; then
 fi
 
 WORK_DIR=$(mktemp -d)
+chmod 700 "$WORK_DIR"
 cleanup() {
+  unset BCM_KS_PASS BCM_KEY_PASS KS_PASS_VALUE KEY_PASS_VALUE || true
   rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
@@ -92,17 +94,28 @@ else
     } >> "$GITHUB_STEP_SUMMARY"
   fi
 
-  KS_PASS_VALUE="bcmrelease"
-  KEY_PASS_VALUE="bcmrelease"
+  if command -v openssl >/dev/null 2>&1; then
+    KS_PASS_VALUE=$(openssl rand -hex 24)
+  else
+    KS_PASS_VALUE=$(dd if=/dev/urandom bs=24 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+  fi
+  if [ -z "$KS_PASS_VALUE" ] || [ "${#KS_PASS_VALUE}" -lt 32 ]; then
+    echo "::error::无法生成足够强度的临时签名密钥口令。" >&2
+    exit 1
+  fi
+  KEY_PASS_VALUE="$KS_PASS_VALUE"
+  export BCM_KS_PASS="$KS_PASS_VALUE"
+  export BCM_KEY_PASS="$KEY_PASS_VALUE"
   keytool -genkeypair -v \
     -keystore "$KEYSTORE_PATH" \
     -alias "$KEY_ALIAS" \
     -keyalg RSA \
     -keysize 2048 \
     -validity 10000 \
-    -storepass "$KS_PASS_VALUE" \
-    -keypass "$KEY_PASS_VALUE" \
+    -storepass:env BCM_KS_PASS \
+    -keypass:env BCM_KEY_PASS \
     -dname "CN=BCM Terminal,O=Aw999Lab,C=US"
+  unset BCM_KS_PASS BCM_KEY_PASS
   SIGNING_MODE="ephemeral"
 fi
 

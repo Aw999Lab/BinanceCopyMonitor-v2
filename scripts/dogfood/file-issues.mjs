@@ -113,16 +113,20 @@ function defaultGh(args) {
   return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
-function ghWithBodyFile(baseArgs, bodyContent, ghRunner = defaultGh) {
-  const tmpFile = path.join(
-    os.tmpdir(),
-    `bcm-gh-body-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.md`,
-  );
-  fs.writeFileSync(tmpFile, bodyContent, 'utf8');
+export function ghWithBodyFile(baseArgs, bodyContent, ghRunner = defaultGh) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-gh-body-'));
+  if (process.platform !== 'win32') {
+    fs.chmodSync(tmpDir, 0o700);
+  }
+  const tmpFile = path.join(tmpDir, 'body.md');
   try {
+    fs.writeFileSync(tmpFile, bodyContent, { encoding: 'utf8', mode: 0o600 });
+    if (process.platform !== 'win32') {
+      fs.chmodSync(tmpFile, 0o600);
+    }
     return ghRunner([...baseArgs, '--body-file', tmpFile]);
   } finally {
-    fs.rmSync(tmpFile, { force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 

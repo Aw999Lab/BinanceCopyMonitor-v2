@@ -298,4 +298,79 @@ describe('dogfood file-issues deduplication', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('writes --body-file inside an isolated 0o700 temp directory with 0o600 permissions and removes the temp dir afterward (#414)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-file-issues-perms-'));
+    const reportPath = path.join(tmpDir, 'report.json');
+    let observed = null;
+    const fakeGh = (args) => {
+      if (args[0] === 'release' && args[1] === 'list') {
+        return JSON.stringify([{ tagName: 'v0.5.16' }]);
+      }
+      if (args[0] === 'issue' && args[1] === 'list') {
+        return '[]';
+      }
+      const idx = args.indexOf('--body-file');
+      const bodyFilePath = args[idx + 1];
+      const bodyDir = path.dirname(bodyFilePath);
+      observed = {
+        bodyFilePath,
+        bodyDir,
+        dirMode: fs.statSync(bodyDir).mode & 0o777,
+        fileMode: fs.statSync(bodyFilePath).mode & 0o777,
+      };
+      return 'https://github.com/Aw999Lab/bcm-terminal/issues/999';
+    };
+
+    try {
+      fs.writeFileSync(
+        reportPath,
+        JSON.stringify({
+          runId: '20261211-010000',
+          version: 'v0.5.16',
+          status: 'failed',
+          scenarios: [
+            { name: 'square', status: 'failed', error: 'locator.waitFor: Timeout 8000ms exceeded.', consoleErrors: [] },
+          ],
+        }),
+        'utf8',
+      );
+      const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        runCli(['--report', reportPath], { ghRunner: fakeGh });
+      } finally {
+        spy.mockRestore();
+      }
+
+      expect(observed).not.toBeNull();
+      expect(path.resolve(observed.bodyDir)).not.toBe(path.resolve(os.tmpdir()));
+      expect(path.basename(observed.bodyDir)).toMatch(/^bcm-gh-body-/);
+      if (process.platform !== 'win32') {
+        expect(observed.dirMode).toBe(0o700);
+        expect(observed.fileMode).toBe(0o600);
+      }
+      expect(fs.existsSync(observed.bodyFilePath)).toBe(false);
+      expect(fs.existsSync(observed.bodyDir)).toBe(false);
+
+      // Also verify finally cleanup when ghRunner throws
+      let failedBodyDir = null;
+      const throwingGh = (args) => {
+        if (args[0] === 'release' && args[1] === 'list') return JSON.stringify([{ tagName: 'v0.5.16' }]);
+        if (args[0] === 'issue' && args[1] === 'list') return '[]';
+        const idx = args.indexOf('--body-file');
+        failedBodyDir = path.dirname(args[idx + 1]);
+        throw new Error('simulated gh failure');
+      };
+      const spyErr = vi.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        expect(() => runCli(['--report', reportPath], { ghRunner: throwingGh })).toThrow('simulated gh failure');
+      } finally {
+        spyErr.mockRestore();
+      }
+      expect(failedBodyDir).toBeTruthy();
+      expect(fs.existsSync(failedBodyDir)).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -441,3 +441,83 @@ describe('Rust release optimization & single-stack reqwest/ts-rs gating (#280)',
     }
   });
 });
+
+describe('Android ephemeral signing security hardening (Issue #414)', () => {
+  it('never hardcodes bcmrelease or passes -storepass/-keypass values as CLI arguments, and passes random env passwords to keytool/apksigner', async () => {
+    const signScriptPath = path.join(REPO_ROOT, 'scripts', 'sign-android-apk.sh');
+    const signScript = fs.readFileSync(signScriptPath, 'utf8');
+
+    expect(signScript).not.toContain('bcmrelease');
+    expect(signScript).not.toMatch(/-storepass\s+["']?\$KS_PASS_VALUE/);
+    expect(signScript).not.toMatch(/-keypass\s+["']?\$KEY_PASS_VALUE/);
+    expect(signScript).toContain('-storepass:env BCM_KS_PASS');
+    expect(signScript).toContain('-keypass:env BCM_KEY_PASS');
+
+    if (process.platform !== 'win32') {
+      const { execFileSync, spawnSync } = await import('node:child_process');
+      const os = await import('node:os');
+      const hasKeytool = spawnSync('which', ['keytool'], { encoding: 'utf8' }).status === 0;
+      if (hasKeytool) {
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-sign-sec-'));
+        try {
+          const buildTools = path.join(tmpRoot, 'android-sdk', 'build-tools', '35.0.0');
+          fs.mkdirSync(buildTools, { recursive: true });
+          const rawApk = path.join(tmpRoot, 'app-release.apk');
+          fs.writeFileSync(rawApk, 'dummy-apk-payload', 'utf8');
+
+          const capturePassFile = path.join(tmpRoot, 'captured-passes.log');
+          fs.writeFileSync(
+            path.join(buildTools, 'zipalign'),
+            '#!/usr/bin/env bash\ncp "$4" "$5"\n',
+            { mode: 0o755 },
+          );
+          fs.writeFileSync(
+            path.join(buildTools, 'apksigner'),
+            `#!/usr/bin/env bash
+if [ "$1" = "sign" ]; then
+  if [ -z "\${BCM_KS_PASS:-}" ] || [ -z "\${BCM_KEY_PASS:-}" ]; then
+    echo "missing env passwords" >&2
+    exit 1
+  fi
+  printf '%s|%s\n' "$BCM_KS_PASS" "$BCM_KEY_PASS" >> "${capturePassFile}"
+  cp "\${@: -1}" "$(printf '%s\n' "$@" | awk '/^--out$/{getline; print}')"
+fi
+`,
+            { mode: 0o755 },
+          );
+
+          const cleanEnv = { ...process.env, ANDROID_HOME: path.join(tmpRoot, 'android-sdk') };
+          delete cleanEnv.ANDROID_KEYSTORE_BASE64;
+          delete cleanEnv.ANDROID_KEYSTORE_PASS;
+          delete cleanEnv.ANDROID_KEY_PASS;
+          delete cleanEnv.REQUIRE_ANDROID_KEYSTORE;
+          delete cleanEnv.GITHUB_REF;
+          delete cleanEnv.GITHUB_STEP_SUMMARY;
+
+          execFileSync(
+            'bash',
+            [signScriptPath, rawApk, path.join(tmpRoot, 'out1.apk'), path.join(tmpRoot, 'mode1.txt')],
+            { env: cleanEnv, stdio: 'pipe' },
+          );
+          execFileSync(
+            'bash',
+            [signScriptPath, rawApk, path.join(tmpRoot, 'out2.apk'), path.join(tmpRoot, 'mode2.txt')],
+            { env: cleanEnv, stdio: 'pipe' },
+          );
+
+          const lines = fs.readFileSync(capturePassFile, 'utf8').trim().split(/\r?\n/);
+          expect(lines).toHaveLength(2);
+          const [ks1, key1] = lines[0].split('|');
+          const [ks2, key2] = lines[1].split('|');
+          expect(ks1.length).toBeGreaterThanOrEqual(32);
+          expect(ks1).toBe(key1);
+          expect(ks1).not.toBe('bcmrelease');
+          expect(ks2).not.toBe(ks1);
+          expect(fs.readFileSync(path.join(tmpRoot, 'mode1.txt'), 'utf8').trim()).toBe('ephemeral');
+        } finally {
+          fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+      }
+    }
+  });
+});

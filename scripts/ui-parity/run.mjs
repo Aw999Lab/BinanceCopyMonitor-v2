@@ -1,4 +1,4 @@
-import { execSync, spawn } from 'node:child_process';
+import { execFileSync, execSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -158,11 +158,13 @@ function startPreviewServer(port) {
   return child;
 }
 
-function stopChild(child) {
+export function stopChild(child, deps = {}) {
   if (!child || child.killed) return;
+  const platform = deps.platform ?? process.platform;
+  const execFile = deps.execFile ?? execFileSync;
   try {
-    if (process.platform === 'win32' && child.pid) {
-      execSync(`taskkill /PID ${child.pid} /T /F`, { stdio: 'ignore' });
+    if (platform === 'win32' && child.pid) {
+      execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
     } else {
       child.kill('SIGTERM');
     }
@@ -317,7 +319,18 @@ async function extractPageProbe(page, tokens) {
   };
 }
 
-function buildWireframeHtml(blocks, vw, vh, title) {
+export function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function buildWireframeHtml(blocks, vw, vh, title) {
+  const safeVw = Math.max(1, Math.round(Number(vw) || 0));
+  const safeVh = Math.max(1, Math.round(Number(vh) || 0));
   const roleColor = {
     topbar: '#FCD535',
     bottombar: '#3861FB',
@@ -326,17 +339,18 @@ function buildWireframeHtml(blocks, vw, vh, title) {
   };
   const divs = blocks
     .map((b) => {
-      const left = Math.round(b.x * vw);
-      const top = Math.round(b.y * vh);
-      const width = Math.max(2, Math.round(b.w * vw));
-      const height = Math.max(2, Math.round(b.h * vh));
-      const color = roleColor[b.role] || '#EAECEF';
-      return `<div style="position:fixed;left:${left}px;top:${top}px;width:${width}px;height:${height}px;border:2px solid ${color};background:${color}1a;box-sizing:border-box;color:#EAECEF;font:600 11px/1.2 monospace;padding:2px 4px;overflow:hidden;">${b.role} ${width}×${height}</div>`;
+      const left = Math.round((Number(b.x) || 0) * safeVw);
+      const top = Math.round((Number(b.y) || 0) * safeVh);
+      const width = Math.max(2, Math.round((Number(b.w) || 0) * safeVw));
+      const height = Math.max(2, Math.round((Number(b.h) || 0) * safeVh));
+      const color = Object.hasOwn(roleColor, b.role) ? roleColor[b.role] : '#EAECEF';
+      const safeRole = escapeHtml(b.role);
+      return `<div style="position:fixed;left:${left}px;top:${top}px;width:${width}px;height:${height}px;border:2px solid ${color};background:${color}1a;box-sizing:border-box;color:#EAECEF;font:600 11px/1.2 monospace;padding:2px 4px;overflow:hidden;">${safeRole} ${width}×${height}</div>`;
     })
     .join('\n');
-  return `<!doctype html><html><body style="margin:0;width:${vw}px;height:${vh}px;background:#0B0E11;overflow:hidden;position:relative;">
+  return `<!doctype html><html><body style="margin:0;width:${safeVw}px;height:${safeVh}px;background:#0B0E11;overflow:hidden;position:relative;">
     ${divs}
-    <div style="position:fixed;right:8px;bottom:6px;background:#181A20CC;color:#EAECEF;font:600 12px monospace;padding:3px 8px;border:1px solid #333B47;border-radius:4px;">${title}</div>
+    <div style="position:fixed;right:8px;bottom:6px;background:#181A20CC;color:#EAECEF;font:600 12px monospace;padding:3px 8px;border:1px solid #333B47;border-radius:4px;">${escapeHtml(title)}</div>
   </body></html>`;
 }
 
@@ -360,6 +374,27 @@ async function launchCrossPlatformChromium() {
   throw lastErr;
 }
 
+export function buildCompareGridHtml(title, quadW, quadH, cells) {
+  const safeQuadW = Math.max(1, Math.round(Number(quadW) || 0));
+  const safeQuadH = Math.max(1, Math.round(Number(quadH) || 0));
+  return `<!doctype html><html><body style="margin:0;padding:12px;background:#0B0E11;color:#EAECEF;font-family:Arial,sans-serif;">
+      <div style="font-size:16px;font-weight:700;margin-bottom:10px;">${escapeHtml(title)}</div>
+      <div style="display:grid;grid-template-columns:${safeQuadW}px ${safeQuadW}px;gap:12px;">
+        ${cells
+          .map(
+            (c) => {
+              const dataUrl = c.dataUrl ?? (c.file ? toDataUrlPng(c.file) : '');
+              return `<div style="border:1px solid #333B47;border-radius:6px;overflow:hidden;background:#181A20;">
+              <div style="padding:5px 8px;font-size:12px;font-weight:600;background:#202630;border-bottom:1px solid #333B47;">${escapeHtml(c.label)}</div>
+              ${dataUrl ? `<img src="${escapeHtml(dataUrl)}" style="display:block;width:${safeQuadW}px;height:${safeQuadH}px;object-fit:contain;background:#0B0E11;" />` : `<div style="width:${safeQuadW}px;height:${safeQuadH}px;display:flex;align-items:center;justify-content:center;color:#F6465D;font-size:14px;">BLOCKED / N/A</div>`}
+            </div>`;
+            },
+          )
+          .join('')}
+      </div>
+    </body></html>`;
+}
+
 async function renderCompareGrid(browser, outPath, title, vp, files) {
   const quadW = vp.width >= 1000 ? 720 : 390;
   const quadH = Math.round((quadW / vp.width) * vp.height);
@@ -375,19 +410,7 @@ async function renderCompareGrid(browser, outPath, title, vp, files) {
       { label: 'Official Wireframe', file: files.officialWire },
       { label: 'Ours Wireframe', file: files.oursWire },
     ];
-    const html = `<!doctype html><html><body style="margin:0;padding:12px;background:#0B0E11;color:#EAECEF;font-family:Arial,sans-serif;">
-      <div style="font-size:16px;font-weight:700;margin-bottom:10px;">${title}</div>
-      <div style="display:grid;grid-template-columns:${quadW}px ${quadW}px;gap:12px;">
-        ${cells
-          .map(
-            (c) => `<div style="border:1px solid #333B47;border-radius:6px;overflow:hidden;background:#181A20;">
-              <div style="padding:5px 8px;font-size:12px;font-weight:600;background:#202630;border-bottom:1px solid #333B47;">${c.label}</div>
-              ${c.file ? `<img src="${toDataUrlPng(c.file)}" style="display:block;width:${quadW}px;height:${quadH}px;object-fit:contain;background:#0B0E11;" />` : `<div style="width:${quadW}px;height:${quadH}px;display:flex;align-items:center;justify-content:center;color:#F6465D;font-size:14px;">BLOCKED / N/A</div>`}
-            </div>`,
-          )
-          .join('')}
-      </div>
-    </body></html>`;
+    const html = buildCompareGridHtml(title, quadW, quadH, cells);
     await page.setContent(html, { waitUntil: 'load' });
     await page.screenshot({ path: outPath, fullPage: true });
   } finally {
