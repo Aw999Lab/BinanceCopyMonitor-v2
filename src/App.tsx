@@ -11,7 +11,6 @@ import type {
   DerivativesOverview,
   ElfAnomalyItem,
   EndpointHealth,
-  LiquidationOrderTick,
   LobbyPage,
   PriceAlertRule,
   RuntimeProfileInfo,
@@ -43,10 +42,11 @@ import type { DrawerTabKind } from './features/settings/NotificationAndNetDrawer
 import { analyzeNetworkHealth } from './features/settings/networkDiagnostics';
 import type { SquareViewContext } from './features/square/SquareView';
 import type { StrategyViewCache } from './features/strategy/AutoStrategyView';
+import { createAnomalyStore } from './stores/anomalyStore';
 import { createTickerStore, type TickerStore, useTicker } from './stores/tickerStore';
 import { formatFixed, formatSymbolPrice, isDisplayNonNegative } from './utils/priceFormat';
 import { resetWindowScrollTop } from './utils/scroll';
-import { mapSymbolToUsdmChart, parseFuturesSymbolInput } from './utils/symbolInput';
+import { mapSymbolToUsdmChart, parseFuturesSymbolInput, resolveFuturesSymbolInput } from './utils/symbolInput';
 
 const AlertOverlayApp = lazy(() =>
   import('./windows/alert-overlay/AlertOverlayApp').then((m) => ({
@@ -323,6 +323,7 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
 
 function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const [tickerStore] = useState(() => createTickerStore());
+  const [anomalyStore] = useState(() => createAnomalyStore());
   const [settings, setSettings] = useState<AppSettings>(INITIAL_SETTINGS);
   const settingsRef = useRef<AppSettings>(INITIAL_SETTINGS);
   const lastPersistedSettingsRef = useRef<AppSettings>(INITIAL_SETTINGS);
@@ -375,8 +376,6 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const traderSnapshotsRef = useRef<Record<string, TraderFullSnapshot>>({});
   const [benchmarkTraderId, setBenchmarkTraderId] = useState<string | null>(null);
   const [elfAnomalies, setElfAnomalies] = useState<ElfAnomalyItem[]>([]);
-  const [liveLiqs, setLiveLiqs] = useState<LiquidationOrderTick[]>([]);
-  const [anomalyWsStatus, setAnomalyWsStatus] = useState<import('./bridge/types').AnomalyWsStatus | null>(null);
   const [priceRules, setPriceRules] = useState<PriceAlertRule[]>([]);
   const [anomalyConfig, setAnomalyConfig] = useState<AnomalyRuleConfig>(DEFAULT_ANOMALY_CONFIG);
   const [btcDerivatives, setBtcDerivatives] = useState<DerivativesOverview | null>(null);
@@ -749,14 +748,14 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     void bridge
       .getAnomalyWsStatus?.()
       .then((status) => {
-        if (mounted && status) setAnomalyWsStatus(status);
+        if (mounted && status) anomalyStore.setWsStatus(status);
       })
       .catch(() => {});
 
     void bridge
       .onLiquidationTick((liq) => {
         if (!mounted) return;
-        setLiveLiqs((prev) => [liq, ...prev].slice(0, 60));
+        anomalyStore.pushLiquidation(liq);
       })
       .then(
         (fn) => {
@@ -769,7 +768,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     void bridge
       .onAnomalyWsStatus?.((status) => {
         if (!mounted) return;
-        setAnomalyWsStatus(status);
+        anomalyStore.setWsStatus(status);
       })
       .then(
         (fn) => {
@@ -1112,9 +1111,9 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   }, []);
   const handleNavigateCopy = useCallback(() => setSection('copy'), []);
   const handleNavigateData = useCallback((sym?: string) => {
-    const parsed = sym ? parseFuturesSymbolInput(sym) : null;
+    const resolved = sym ? (mapSymbolToUsdmChart(sym) ?? resolveFuturesSymbolInput(sym)?.symbol ?? null) : null;
     const fallback = parseFuturesSymbolInput(activeSymbolRef.current) ?? 'BTCUSDT';
-    setDataSymbol(parsed ?? fallback);
+    setDataSymbol(resolved ?? fallback);
     setSection('data');
   }, []);
   const handleOpenFuturesDrawer = useCallback(
@@ -1133,10 +1132,15 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const handleCacheSnapshot = useCallback((snap: TraderFullSnapshot) => {
     setTraderSnapshots((prev) => mergeIncomingTraderSnapshot(prev, snap, false));
   }, []);
-  const handleSelectTraderForFutures = useCallback((pid: string) => {
+  const handleSelectTraderForFutures = useCallback((pid: string, sym?: string) => {
     setBenchmarkTraderId(pid);
+    const preferred = sym
+      ? (mapSymbolToUsdmChart(sym) ?? resolveFuturesSymbolInput(sym)?.symbol ?? null)
+      : null;
     const firstPosSym = traderSnapshotsRef.current[pid]?.positions[0]?.symbol;
-    const validPosSym = firstPosSym ? parseFuturesSymbolInput(firstPosSym) : null;
+    const validPosSym =
+      preferred ??
+      (firstPosSym ? (mapSymbolToUsdmChart(firstPosSym) ?? parseFuturesSymbolInput(firstPosSym)) : null);
     if (validPosSym) {
       setActiveSymbol(validPosSym);
     }
@@ -1423,8 +1427,8 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
               onChangeSymbol={setDataSymbol}
               onJumpToFuturesChart={handleJumpToFuturesChart}
               elfItems={elfAnomalies}
-              liveLiqs={liveLiqs}
-              anomalyWsStatus={anomalyWsStatus}
+              anomalyStore={anomalyStore}
+              tickerStore={tickerStore}
               rules={priceRules}
               ruleConfig={anomalyConfig}
               voicePhoneEnabled={settings.voice_phone_enabled}
@@ -1615,6 +1619,10 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             <SignalToast
               event={activeToast.event}
               onDismiss={handleDismissToast}
+              onJumpToSymbol={(sym) => {
+                setActiveToast(null);
+                handleJumpToFuturesChart(sym);
+              }}
               hint={
                 !settings.popup_enabled
                   ? '后台自动弹窗当前默认关闭，如需实盘自动弹窗可在右上角设置中开启'

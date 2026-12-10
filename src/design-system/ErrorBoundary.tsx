@@ -173,7 +173,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                 borderRadius: 6,
                 background: 'var(--color-SecondaryBg, #0b0e11)',
                 border: '1px solid var(--color-Line, #333b47)',
-                color: 'var(--color-TertiaryText, #707a8a)',
+                color: 'var(--color-TertiaryText, #96a0ad)',
                 wordBreak: 'break-word',
               }}
             >

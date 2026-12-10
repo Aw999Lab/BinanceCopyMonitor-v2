@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatDeliveredChannelsZh, formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   AppSettings,
@@ -82,6 +82,7 @@ import {
 } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
+  mapSymbolToUsdmChart,
   resolveFuturesSymbolInput,
 } from '../../utils/symbolInput';
 
@@ -97,6 +98,22 @@ const QUICK_FUTURES_SYMBOLS = [
   'XRPUSDT',
   'SUIUSDT',
 ] as const;
+
+const SUGGESTED_FUTURES_SYMBOLS = [
+  ...QUICK_FUTURES_SYMBOLS,
+  'PEPEUSDT',
+  '1000PEPEUSDT',
+  'AVAXUSDT',
+  'LINKUSDT',
+  'ARBUSDT',
+  'OPUSDT',
+  'WIFUSDT',
+  'ORDIUSDT',
+  'TONUSDT',
+  'ADAUSDT',
+] as const;
+
+const EMPTY_LIQ_BANDS: DerivativesOverview['liquidation_bands'] = [];
 
 interface TraderOverlayLine {
   portfolioId: string;
@@ -227,6 +244,33 @@ function computeSmaSeries(bars: KlineBar[], period: number): (number | null)[] {
     out.push(validRun === period ? sum / period : null);
   }
   return out;
+}
+
+function computeTailSma(
+  closedBars: readonly KlineBar[],
+  tailBar: KlineBar | null,
+  period: number,
+): number | null {
+  if (!tailBar || !Number.isFinite(tailBar.close)) return null;
+  if (closedBars.length + 1 < period) return null;
+  let sum = tailBar.close;
+  for (let i = closedBars.length - (period - 1); i < closedBars.length; i += 1) {
+    const close = closedBars[i]?.close;
+    if (!Number.isFinite(close)) return null;
+    sum += close;
+  }
+  return sum / period;
+}
+
+function splitBarsToClosedAndTail(bars: KlineBar[]): {
+  closedBars: KlineBar[];
+  tailBar: KlineBar | null;
+} {
+  if (bars.length === 0) return { closedBars: [], tailBar: null };
+  return {
+    closedBars: bars.slice(0, -1),
+    tailBar: bars[bars.length - 1],
+  };
 }
 
 function aggregateOrderBookLevels(
@@ -477,6 +521,1408 @@ function computeChartScale({
   };
 }
 
+interface OrderBookColumnProps {
+  activeSymbolNorm: string;
+  symbolSpec: SymbolTradeSpec;
+  depth: OrderBookSnapshot | null;
+  recentTrades: PublicTradeTick[];
+  depthMode: 'both' | 'bid' | 'ask';
+  onChangeDepthMode: (mode: 'both' | 'bid' | 'ask') => void;
+  tickMult: number;
+  onChangeTickMult: (mult: number) => void;
+  midTab: 'anomaly' | 'trades';
+  onChangeMidTab: (tab: 'anomaly' | 'trades') => void;
+  refPrice: number;
+  priceChangePct: number;
+  elfAnomalies: ElfAnomalyItem[];
+  onNavigateData: (symbol?: string) => void;
+  onChangeSymbol: (symbol: string) => void;
+}
+
+const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
+  activeSymbolNorm,
+  symbolSpec,
+  depth,
+  recentTrades,
+  depthMode,
+  onChangeDepthMode,
+  tickMult,
+  onChangeTickMult,
+  midTab,
+  onChangeMidTab,
+  refPrice,
+  priceChangePct,
+  elfAnomalies,
+  onNavigateData,
+  onChangeSymbol,
+}: OrderBookColumnProps) {
+  const aggTickStep = symbolSpec.tick_size * tickMult;
+  const askRows = useMemo(
+    () =>
+      aggregateOrderBookLevels(
+        depth?.asks ?? [],
+        aggTickStep,
+        true,
+        depthMode === 'ask' ? 12 : 6,
+      ).reverse(),
+    [depth, aggTickStep, depthMode],
+  );
+  const bidRows = useMemo(
+    () =>
+      aggregateOrderBookLevels(
+        depth?.bids ?? [],
+        aggTickStep,
+        false,
+        depthMode === 'bid' ? 12 : 6,
+      ),
+    [depth, aggTickStep, depthMode],
+  );
+  const maxObTotal = useMemo(() => {
+    let maxVal = 1e-9;
+    for (const r of askRows) {
+      if (Number.isFinite(r.total) && r.total > maxVal) maxVal = r.total;
+    }
+    for (const r of bidRows) {
+      if (Number.isFinite(r.total) && r.total > maxVal) maxVal = r.total;
+    }
+    return maxVal;
+  }, [askRows, bidRows]);
+  const topAnomalies = useMemo(
+    () =>
+      sortElfAnomaliesDesc(elfAnomalies)
+        .slice(0, 6)
+        .map((item) => ({
+          item,
+          bullish: isElfItemBullish(item),
+          timeText: formatTimeZh(item.timestamp_ms),
+          targetSym: mapSymbolToUsdmChart(item.symbol) ?? item.symbol.toUpperCase(),
+        })),
+    [elfAnomalies],
+  );
+  const visibleTrades = useMemo(
+    () =>
+      recentTrades.slice(0, 14).map((tr) => ({
+        tr,
+        timeText: formatTimeZh(tr.timestamp_ms),
+      })),
+    [recentTrades],
+  );
+
+  return (
+    <div className="mid-ob-col">
+      <div className="f-panel" style={{ paddingBottom: 6 }}>
+        <div
+          style={{
+            height: 34,
+            padding: '0 12px',
+            borderBottom: '1px solid var(--color-LineSubtle)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <span className="bn-pill-tab active">订单簿</span>
+          <span className="num" style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+            {activeSymbolNorm}
+          </span>
+        </div>
+        <div
+          style={{
+            height: 30,
+            padding: '0 12px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <button
+              type="button"
+              aria-label="买卖盘双显"
+              onClick={() => onChangeDepthMode('both')}
+              style={{
+                background: 'none',
+                border: 'none',
+                cursor: 'pointer',
+                opacity: depthMode === 'both' ? 1 : 0.45,
+              }}
+            >
+              <DepthBothIcon />
+            </button>
+            <button
+              type="button"
+              aria-label="仅看买盘"
+              onClick={() => onChangeDepthMode('bid')}
+              style={{
+                background: 'none',
+                border: 'none',
+                cursor: 'pointer',
+                opacity: depthMode === 'bid' ? 1 : 0.45,
+              }}
+            >
+              <DepthBidOnlyIcon />
+            </button>
+            <button
+              type="button"
+              aria-label="仅看卖盘"
+              onClick={() => onChangeDepthMode('ask')}
+              style={{
+                background: 'none',
+                border: 'none',
+                cursor: 'pointer',
+                opacity: depthMode === 'ask' ? 1 : 0.45,
+              }}
+            >
+              <DepthAskOnlyIcon />
+            </button>
+          </div>
+          <select
+            aria-label="盘口聚合精度"
+            value={tickMult}
+            onChange={(e) => onChangeTickMult(Number(e.target.value))}
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: 'var(--color-PrimaryText)',
+              fontSize: 11,
+              fontWeight: 600,
+            }}
+          >
+            {[1, 10, 100].map((m) => (
+              <option key={m} value={m} style={{ background: 'var(--color-BasicBg)' }}>
+                {formatFixed(
+                  symbolSpec.tick_size * m,
+                  clampPrecision(symbolSpec.price_precision - Math.log10(m), 1, 20),
+                )}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="ob-row ob-head-row" style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+          <span title={`价格(${symbolSpec.quote_asset})`}>价格({symbolSpec.quote_asset})</span>
+          <span style={{ textAlign: 'right' }} title={`数量(${symbolSpec.base_asset})`}>
+            数量({symbolSpec.base_asset})
+          </span>
+          <span style={{ textAlign: 'right' }}>合计</span>
+        </div>
+
+        {depthMode !== 'bid' && (
+          <div className="num">
+            {askRows.map((row) => (
+              <div key={`ask-${row.price}`} className="ob-row">
+                <div
+                  className="ob-bar"
+                  style={{
+                    width: `${Math.min(100, Math.max(0, (row.total / maxObTotal) * 100))}%`,
+                    background: 'var(--color-DepthSellBg)',
+                  }}
+                />
+                <span style={{ color: 'var(--color-Sell)', zIndex: 1 }}>
+                  {formatByPrecision(row.price, symbolSpec.price_precision)}
+                </span>
+                <span style={{ textAlign: 'right', zIndex: 1 }}>
+                  {formatSmartQty(row.qty, activeSymbolNorm, symbolSpec.quantity_precision)}
+                </span>
+                <span style={{ textAlign: 'right', zIndex: 1 }}>
+                  {formatSmartQty(row.total, activeSymbolNorm, symbolSpec.quantity_precision)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div
+          className="num"
+          style={{
+            height: 36,
+            padding: '0 12px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            fontSize: 17,
+            fontWeight: 700,
+            color:
+              refPrice > 0
+                ? isDisplayNonNegative(priceChangePct, 2)
+                  ? 'var(--color-Buy)'
+                  : 'var(--color-Sell)'
+                : 'var(--color-TertiaryText)',
+          }}
+        >
+          {refPrice > 0 ? formatByPrecision(refPrice, symbolSpec.price_precision) : '--'}
+        </div>
+
+        {depthMode !== 'ask' && (
+          <div className="num">
+            {bidRows.map((row) => (
+              <div key={`bid-${row.price}`} className="ob-row">
+                <div
+                  className="ob-bar"
+                  style={{
+                    width: `${Math.min(100, Math.max(0, (row.total / maxObTotal) * 100))}%`,
+                    background: 'var(--color-DepthBuyBg)',
+                  }}
+                />
+                <span style={{ color: 'var(--color-Buy)', zIndex: 1 }}>
+                  {formatByPrecision(row.price, symbolSpec.price_precision)}
+                </span>
+                <span style={{ textAlign: 'right', zIndex: 1 }}>
+                  {formatSmartQty(row.qty, activeSymbolNorm, symbolSpec.quantity_precision)}
+                </span>
+                <span style={{ textAlign: 'right', zIndex: 1 }}>
+                  {formatSmartQty(row.total, activeSymbolNorm, symbolSpec.quantity_precision)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {askRows.length === 0 && bidRows.length === 0 && (
+          <div style={{ padding: '12px', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+            等待 {activeSymbolNorm} 实时盘口深度...
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Middle Box: [市场异动 | 最新成交] */}
+      <div className="f-panel" style={{ flex: 1, padding: '8px 12px', overflowY: 'auto' }}>
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            marginBottom: 8,
+            gap: 4,
+          }}
+        >
+          <div role="tablist" aria-label="盘口动态切换" onKeyDown={handleTablistKeyDown} style={{ display: 'flex', gap: 4 }}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={midTab === 'anomaly'}
+              tabIndex={midTab === 'anomaly' ? 0 : -1}
+              className={`bn-pill-tab ${midTab === 'anomaly' ? 'active' : ''}`}
+              onClick={() => onChangeMidTab('anomaly')}
+            >
+              市场异动
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={midTab === 'trades'}
+              tabIndex={midTab === 'trades' ? 0 : -1}
+              className={`bn-pill-tab ${midTab === 'trades' ? 'active' : ''}`}
+              onClick={() => onChangeMidTab('trades')}
+            >
+              最新成交
+            </button>
+          </div>
+          <button type="button" className="bn-tiny-btn" onClick={() => onNavigateData(activeSymbolNorm)}>
+            全部异动
+          </button>
+        </div>
+
+        {midTab === 'anomaly' ? (
+          <div className="num" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {topAnomalies.map(({ item, bullish, timeText, targetSym }, idx) => (
+              <button
+                key={item.id}
+                type="button"
+                aria-label={`切换至第 ${idx + 1} 条市场异动K线`}
+                onClick={() => onChangeSymbol(targetSym)}
+                title={`点击切换至 ${targetSym} K线`}
+                style={{
+                  padding: '4px 6px',
+                  borderRadius: 4,
+                  background: 'var(--color-CardBg)',
+                  border: '1px solid transparent',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 2,
+                  width: '100%',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, width: '100%' }}>
+                  <b style={{ color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                    {item.symbol}
+                  </b>
+                  <span style={{ color: 'var(--color-TertiaryText)' }}>{timeText}</span>
+                </div>
+                <div
+                  style={{
+                    fontSize: 11,
+                    color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                  }}
+                >
+                  {item.headline}
+                </div>
+              </button>
+            ))}
+            {topAnomalies.length === 0 && (
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span>
+                  <b>{activeSymbolNorm}</b> 实时异动扫描
+                </span>
+                <span
+                  style={{
+                    color: refPrice > 0 ? 'var(--color-Buy)' : 'var(--color-TertiaryText)',
+                  }}
+                >
+                  {refPrice > 0 ? '监控活跃' : '等待行情流...'}
+                </span>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="num" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <div
+              className="ob-trade-row"
+              style={{
+                color: 'var(--color-TertiaryText)',
+                paddingBottom: 2,
+              }}
+            >
+              <span>价格</span>
+              <span style={{ textAlign: 'right' }} title={`数量(${symbolSpec.base_asset})`}>
+                数量({symbolSpec.base_asset})
+              </span>
+              <span style={{ textAlign: 'right' }}>时间</span>
+            </div>
+            {visibleTrades.map(({ tr, timeText }) => (
+              <div
+                key={`${tr.id}-${tr.timestamp_ms}`}
+                className="ob-trade-row"
+              >
+                <span
+                  style={{
+                    color: tr.is_buyer_maker ? 'var(--color-Sell)' : 'var(--color-Buy)',
+                  }}
+                >
+                  {formatByPrecision(tr.price, symbolSpec.price_precision)}
+                </span>
+                <span style={{ textAlign: 'right' }}>
+                  {formatSmartQty(tr.qty, activeSymbolNorm, symbolSpec.quantity_precision)}
+                </span>
+                <span style={{ textAlign: 'right', color: 'var(--color-TertiaryText)' }}>
+                  {timeText}
+                </span>
+              </div>
+            ))}
+            {visibleTrades.length === 0 && (
+              <div style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                等待 {activeSymbolNorm} 逐笔成交流...
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
+interface CopySizerColumnProps {
+  activeSymbolNorm: string;
+  symbolSpec: SymbolTradeSpec;
+  refPrice: number;
+  benchTraderCandidates: { id: string; nickname: string; snap: TraderFullSnapshot; isWatched: boolean }[];
+  activeBenchSnap: TraderFullSnapshot | undefined;
+  isBenchWatched: boolean;
+  onChangeBenchmarkTrader: (pid: string) => void;
+  activeBenchSymPos: TraderPosition | undefined;
+  isBenchInfiniteLev: boolean;
+  rawBenchEffLev: number | null | undefined;
+  benchmarkEffLev: number;
+  symbolEffLev: number | null;
+  capitalInput: string;
+  onChangeCapitalInput: (val: string) => void;
+  capitalValidationError: string | null;
+  capitalNum: number;
+  copyRatio: number;
+  onChangeCopyRatio: (ratio: number) => void;
+  stopLossPctInput: string;
+  onChangeStopLossPctInput: (val: string) => void;
+  stopLossValidationError: string | null;
+  sizingResult: ReturnType<typeof calculateCopySizing>;
+  entryDiffPct: number | null;
+  watchedCount: number;
+  onNavigateCopy: () => void;
+  onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
+}
+
+const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
+  activeSymbolNorm,
+  symbolSpec,
+  refPrice,
+  benchTraderCandidates,
+  activeBenchSnap,
+  isBenchWatched,
+  onChangeBenchmarkTrader,
+  activeBenchSymPos,
+  isBenchInfiniteLev,
+  rawBenchEffLev,
+  benchmarkEffLev,
+  symbolEffLev,
+  capitalInput,
+  onChangeCapitalInput,
+  capitalValidationError,
+  capitalNum,
+  copyRatio,
+  onChangeCopyRatio,
+  stopLossPctInput,
+  onChangeStopLossPctInput,
+  stopLossValidationError,
+  sizingResult,
+  entryDiffPct,
+  watchedCount,
+  onNavigateCopy,
+  onOpenDrawer,
+}: CopySizerColumnProps) {
+  const [copiedQty, setCopiedQty] = useState(false);
+  const copiedQtyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (copiedQtyTimerRef.current !== null) {
+      window.clearTimeout(copiedQtyTimerRef.current);
+    }
+  }, []);
+
+  const suggestedQtyNumStr =
+    refPrice > 0 && isFiniteNumber(sizingResult.suggested_qty)
+      ? formatFixed(sizingResult.suggested_qty, clampPrecision(symbolSpec.quantity_precision, 3, 20))
+      : null;
+
+  const handleCopySuggestedQty = async () => {
+    if (!suggestedQtyNumStr) return;
+    try {
+      await navigator.clipboard?.writeText(suggestedQtyNumStr);
+      setCopiedQty(true);
+      if (copiedQtyTimerRef.current !== null) window.clearTimeout(copiedQtyTimerRef.current);
+      copiedQtyTimerRef.current = window.setTimeout(() => setCopiedQty(false), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  return (
+    <div
+      className="f-panel"
+      style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}
+    >
+      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+        <span className="micro-badge" style={{ height: 22, padding: '0 8px' }}>
+          全仓
+        </span>
+        <span
+          className="micro-badge num"
+          style={{ height: 22, padding: '0 8px' }}
+          title={
+            activeBenchSymPos?.leverage
+              ? '带单员该币种面板杠杆（仅决定初始保证金占用，不等于真实账户风控杠杆）'
+              : '带单员当前无该币种固定面板杠杆，按动态净值比例估算'
+          }
+        >
+          {activeBenchSymPos?.leverage
+            ? `面板 ${activeBenchSymPos.leverage_inferred ? '~' : ''}${activeBenchSymPos.leverage}x`
+            : '动态'}
+        </span>
+        <span
+          className="micro-badge"
+          style={{ height: 22, padding: '0 8px', gap: 4, color: 'var(--color-PrimaryYellow)' }}
+        >
+          <span>纯算仓辅助</span>
+          <HelpTip
+            label="纯算仓辅助"
+            text="仅根据参考本金、跟单比例与实时行情计算建议开仓数量和止损风险额，不会自动下单或动用账户资金。"
+          />
+        </span>
+      </div>
+
+      <div style={{ fontWeight: 700, fontSize: 13 }}>
+        {activeSymbolNorm} 等比跟单仓位计算器
+      </div>
+
+      {benchTraderCandidates.length > 0 && (
+        <div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+            <span style={{ color: 'var(--color-TertiaryText)' }}>对标带单员</span>
+            {activeBenchSnap && !isBenchWatched && (
+              <span
+                className="micro-badge"
+                style={{ color: 'var(--color-PrimaryYellow)', border: '1px solid var(--color-PrimaryYellow)' }}
+              >
+                示例对标（未监控）
+              </span>
+            )}
+          </div>
+          <select
+            aria-label="对标带单员"
+            className="ct-select"
+            style={{ width: '100%', height: 34, fontSize: 12 }}
+            value={activeBenchSnap?.portfolio_id ?? ''}
+            onChange={(e) => onChangeBenchmarkTrader(e.target.value)}
+          >
+            {benchTraderCandidates.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.nickname}
+                {!item.isWatched ? ' [示例/未监控]' : ''} (保证金 {formatCompactDollar(item.snap.margin_balance_usdt)})
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      <div>
+        <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>我的参考本金</div>
+        <div className="bn-field num">
+          <input
+            aria-label="我的参考本金"
+            maxLength={16}
+            value={capitalInput}
+            onChange={(e) => onChangeCapitalInput(e.target.value)}
+          />
+          <span>USDT</span>
+        </div>
+        {capitalValidationError && (
+          <div style={{ color: 'var(--color-Sell)', fontSize: 11, marginTop: 4 }}>
+            {capitalValidationError}
+          </div>
+        )}
+      </div>
+
+      <div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--color-TertiaryText)' }}>
+          <span>跟单比例</span>
+          <span className="num" style={{ color: 'var(--color-PrimaryText)' }}>
+            {Math.round(copyRatio * 100)}%
+          </span>
+        </div>
+        <div className="diamond-slider">
+          {[0.25, 0.5, 0.75, 1.0, 1.25].map((r) => (
+            <button
+              key={r}
+              type="button"
+              aria-label={`跟单比例 ${r}`}
+              className={`d-stop ${copyRatio >= r ? 'active' : ''}`}
+              onClick={() => onChangeCopyRatio(r)}
+            />
+          ))}
+        </div>
+      </div>
+
+      <div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
+          <span>止损幅度假设</span>
+          <span style={{ fontSize: 11 }}>用于估算止损风险额</span>
+        </div>
+        <div className="bn-field num" style={{ height: 34 }}>
+          <input
+            aria-label="止损幅度假设"
+            maxLength={8}
+            value={stopLossPctInput}
+            onChange={(e) => onChangeStopLossPctInput(e.target.value)}
+          />
+          <span>%</span>
+        </div>
+        {stopLossValidationError && (
+          <div style={{ color: 'var(--color-Sell)', fontSize: 11, marginTop: 4 }}>
+            {stopLossValidationError}
+          </div>
+        )}
+      </div>
+
+      <div
+        className="num"
+        style={{
+          background: 'var(--color-CardBg)',
+          borderRadius: 8,
+          padding: 12,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 7,
+        }}
+      >
+        <div className="f-sizer-row">
+          <span className="f-sizer-label">带单员保证金余额</span>
+          <span style={{ marginLeft: 'auto', textAlign: 'right' }}>
+            {activeBenchSnap && isFiniteNumber(activeBenchSnap.margin_balance_usdt)
+              ? `${formatLocaleNumber(activeBenchSnap.margin_balance_usdt, { maximumFractionDigits: 2 })} USDT`
+              : '--'}
+          </span>
+        </div>
+        <div className="f-sizer-row">
+          <span className="f-sizer-label">
+            <span>全账户动态杠杆</span>
+            <HelpTip
+              label="全账户动态杠杆"
+              text="带单员全账户所有持仓名义价值合计 ÷ 动态保证金权益；单币算仓以该币种实际持仓占比为准，未持仓该币时回退按此倍数估算。"
+            />
+          </span>
+          {activeBenchSnap ? (
+            isBenchInfiniteLev ? (
+              <b style={{ color: 'var(--color-Sell)', flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto' }}>高危 (∞)</b>
+            ) : isFiniteNumber(rawBenchEffLev) && rawBenchEffLev > 0 ? (
+              <b
+                style={{
+                  color: rawBenchEffLev >= 10 ? 'var(--color-Sell)' : 'var(--color-Buy)',
+                  flexShrink: 0,
+                  whiteSpace: 'nowrap',
+                  marginLeft: 'auto',
+                }}
+              >
+                ~{formatFixed(rawBenchEffLev, 2)}x
+              </b>
+            ) : (
+              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>0.00x (当前空仓，暂不开仓)</span>
+            )
+          ) : (
+            <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>未选带单员 (按 1.00x 估算)</span>
+          )}
+        </div>
+        {activeBenchSymPos && isFiniteNumber(symbolEffLev) && symbolEffLev > 0 && (
+          <div className="f-sizer-row">
+            <span className="f-sizer-label">
+              <span>本币等效杠杆</span>
+              <HelpTip
+                label="本币等效杠杆"
+                text="当前单币持仓名义价值 ÷ 带单员保证金余额；右侧同时列出按跟单比例折算后的实际开仓倍数（折合名义价值 ÷ 我的参考本金）。"
+              />
+            </span>
+            <span style={{ flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>
+              <b style={{ color: 'var(--color-PrimaryYellow)' }}>{formatFixed(symbolEffLev, 2)}x</b>
+              {capitalNum > 0 && (
+                <span style={{ color: 'var(--color-SecondaryText)', marginLeft: 4 }}>
+                  (实开 {formatFixed(sizingResult.effective_ratio_leverage, 2)}x)
+                </span>
+              )}
+            </span>
+          </div>
+        )}
+        {activeBenchSnap && !activeBenchSymPos && (
+          <div
+            style={{
+              fontSize: 11,
+              lineHeight: '16px',
+              color: isBenchInfiniteLev ? 'var(--color-Sell)' : 'var(--color-PrimaryYellow)',
+              background: 'var(--color-BasicBg)',
+              border: '1px solid var(--color-Line)',
+              borderRadius: 6,
+              padding: '6px 8px',
+            }}
+          >
+            该带单员当前无 {activeSymbolNorm} 持仓；
+            {isBenchInfiniteLev
+              ? '当前账户为纯浮盈/零净值高危状态 (∞)，算仓按 1.00x 保守估算，请谨慎核对爆仓风险'
+              : benchmarkEffLev > 0
+                ? `以下按其全账户总有效杠杆 (~${formatFixed(benchmarkEffLev, 2)}x) 推算，非 ${activeSymbolNorm} 实盘仓位`
+                : '当前账户总有效杠杆为 0.00x（空仓），暂不建议跟随开仓'}
+          </div>
+        )}
+        {!activeBenchSnap && (
+          <div
+            style={{
+              fontSize: 11,
+              lineHeight: '16px',
+              color: 'var(--color-SecondaryText)',
+              background: 'var(--color-BasicBg)',
+              border: '1px solid var(--color-Line)',
+              borderRadius: 6,
+              padding: '6px 8px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 6,
+            }}
+          >
+            <span>未选定对标带单员：当前仅按参考本金 × 跟单比例估算</span>
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              style={{ color: 'var(--color-PrimaryYellow)', flexShrink: 0 }}
+              onClick={onNavigateCopy}
+            >
+              去选带单员
+            </button>
+          </div>
+        )}
+        <div className="f-sizer-row" style={{ gap: '4px 8px' }}>
+          <span className="f-sizer-label">建议开仓数量</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginLeft: 'auto' }}>
+            <b style={{ color: 'var(--color-PrimaryYellow)', fontSize: 13, textAlign: 'right' }}>
+              {suggestedQtyNumStr ? `${suggestedQtyNumStr} ${symbolSpec.base_asset}` : '--'}
+            </b>
+            {suggestedQtyNumStr && (
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                aria-label="复制建议开仓数量"
+                onClick={() => void handleCopySuggestedQty()}
+              >
+                {copiedQty ? '已复制' : '复制'}
+              </button>
+            )}
+          </span>
+        </div>
+        <div className="f-sizer-row" style={{ gap: '4px 8px' }}>
+          <span className="f-sizer-label">折合名义价值</span>
+          <span style={{ marginLeft: 'auto', textAlign: 'right' }}>
+            {isFiniteNumber(sizingResult.suggested_notional_usdt)
+              ? `${formatLocaleNumber(sizingResult.suggested_notional_usdt, {
+                  maximumFractionDigits: 2,
+                })} USDT`
+              : '--'}
+          </span>
+        </div>
+        <div className="f-sizer-row" style={{ gap: '4px 8px' }}>
+          <span className="f-sizer-label">止损风险额</span>
+          {(() => {
+            const hasRisk =
+              isFiniteNumber(sizingResult.stop_loss_risk_usdt) &&
+              !isDisplayZero(sizingResult.stop_loss_risk_usdt, 2) &&
+              sizingResult.stop_loss_risk_usdt > 0;
+            return (
+              <b
+                style={{
+                  color: hasRisk ? 'var(--color-Sell)' : 'var(--color-SecondaryText)',
+                  marginLeft: 'auto',
+                  textAlign: 'right',
+                }}
+              >
+                {isFiniteNumber(sizingResult.stop_loss_risk_usdt) &&
+                isFiniteNumber(sizingResult.stop_loss_capital_pct)
+                  ? `${hasRisk ? '-' : ''}${formatLocaleNumber(sizingResult.stop_loss_risk_usdt, {
+                      maximumFractionDigits: 2,
+                    })} USDT (占本金 ${formatFixed(sizingResult.stop_loss_capital_pct, 2)}%)`
+                  : '--'}
+              </b>
+            );
+          })()}
+        </div>
+        {isFiniteNumber(entryDiffPct) && activeBenchSymPos && (
+          <div className="f-sizer-row" style={{ gap: '4px 8px' }}>
+            <span className="f-sizer-label">
+              距带单均价 ({formatByPrecision(activeBenchSymPos.entry_price, symbolSpec.price_precision)})
+            </span>
+            <span
+              style={{
+                color: isDisplayNonNegative(entryDiffPct, 2)
+                  ? 'var(--color-Buy)'
+                  : 'var(--color-Sell)',
+                marginLeft: 'auto',
+                textAlign: 'right',
+              }}
+            >
+              {formatSignedPct(entryDiffPct, 2)}
+            </span>
+          </div>
+        )}
+        <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+          合约精度: 步长 {symbolSpec.step_size} {symbolSpec.base_asset} · 最小额 {symbolSpec.min_notional} USDT
+        </div>
+      </div>
+
+      {sizingResult.warning && (
+        <div
+          style={{
+            padding: '8px 10px',
+            borderRadius: 6,
+            background: 'var(--color-DepthSellBg)',
+            border: '1px solid var(--color-Sell)',
+            color: 'var(--color-Sell)',
+            fontSize: 11,
+            lineHeight: '16px',
+          }}
+        >
+          {sizingResult.warning}
+        </div>
+      )}
+
+      {watchedCount === 0 ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <button
+            type="button"
+            className="bn-btn-yellow"
+            style={{ width: '100%', height: 36 }}
+            onClick={onNavigateCopy}
+          >
+            第一步：前往跟单交易添加监控
+          </button>
+          <button
+            type="button"
+            className="bn-btn-gray"
+            style={{ width: '100%', height: 34 }}
+            onClick={() => onOpenDrawer('notify')}
+          >
+            配置飞书 / 微信 / 语音电话直呼
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="bn-btn-yellow"
+          style={{ width: '100%', height: 36 }}
+          onClick={() => onOpenDrawer('notify')}
+        >
+          配置飞书 / 微信 / 语音电话直呼
+        </button>
+      )}
+    </div>
+  );
+});
+
+interface WatchedPositionRow {
+  portfolioId: string;
+  nickname: string;
+  effectiveLev: number | null;
+  pos: TraderPosition;
+}
+
+interface FuturesBottomPanelProps {
+  bottomPanelRef: RefObject<HTMLDivElement | null>;
+  bottomTab: 'watched_positions' | 'alerts' | 'personal_compare';
+  onChangeBottomTab: (tab: 'watched_positions' | 'alerts' | 'personal_compare') => void;
+  allWatchedPositions: WatchedPositionRow[];
+  watchedTradersCount: number;
+  alertHistory: StoredAlertRecord[];
+  popupEnabled: boolean;
+  personalReadonlyApiEnabled: boolean;
+  comparisonReport: PositionComparisonReport | null;
+  compareError: string | null;
+  comparingPersonal: boolean;
+  activeBenchNickname: string | null;
+  copyRatio: number;
+  onRunPersonalComparison: () => void;
+  onChangeSymbol: (symbol: string) => void;
+  onChangeBenchmarkTrader: (portfolioId: string) => void;
+  onNavigateCopy: () => void;
+  onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
+}
+
+const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
+  bottomPanelRef,
+  bottomTab,
+  onChangeBottomTab,
+  allWatchedPositions,
+  watchedTradersCount,
+  alertHistory,
+  popupEnabled,
+  personalReadonlyApiEnabled,
+  comparisonReport,
+  compareError,
+  comparingPersonal,
+  activeBenchNickname,
+  copyRatio,
+  onRunPersonalComparison,
+  onChangeSymbol,
+  onChangeBenchmarkTrader,
+  onNavigateCopy,
+  onOpenDrawer,
+}: FuturesBottomPanelProps) {
+  return (
+    <div ref={bottomPanelRef} className="f-panel f-bottom-panel" style={{ minHeight: 150 }}>
+      <div
+        role="tablist"
+        aria-label="合约工作台底部面板"
+        onKeyDown={handleTablistKeyDown}
+        style={{
+          minHeight: 36,
+          padding: '4px 12px',
+          borderBottom: '1px solid var(--color-LineSubtle)',
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          flexWrap: 'wrap',
+        }}
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={bottomTab === 'watched_positions'}
+          tabIndex={bottomTab === 'watched_positions' ? 0 : -1}
+          className={`bn-pill-tab ${bottomTab === 'watched_positions' ? 'active' : ''}`}
+          onClick={() => onChangeBottomTab('watched_positions')}
+        >
+          监控带单持仓 ({allWatchedPositions.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={bottomTab === 'alerts'}
+          tabIndex={bottomTab === 'alerts' ? 0 : -1}
+          className={`bn-pill-tab ${bottomTab === 'alerts' ? 'active' : ''}`}
+          onClick={() => onChangeBottomTab('alerts')}
+        >
+          最近信号与电话触发日志 ({alertHistory.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={bottomTab === 'personal_compare'}
+          tabIndex={bottomTab === 'personal_compare' ? 0 : -1}
+          className={`bn-pill-tab ${bottomTab === 'personal_compare' ? 'active' : ''}`}
+          onClick={() => onChangeBottomTab('personal_compare')}
+        >
+          个人仓位对照
+          {!personalReadonlyApiEnabled
+            ? ' (未启用)'
+            : comparisonReport
+              ? ` (${comparisonReport.warning_count > 0 ? `${comparisonReport.warning_count}偏差` : '已对齐'})`
+              : ''}
+        </button>
+      </div>
+      {bottomTab === 'alerts' && (
+        alertHistory.length === 0 ? (
+          <div style={{ padding: 12 }}>
+            <div
+              style={{
+                background: 'var(--color-CardBg)',
+                border: '1px solid var(--color-Line)',
+                borderRadius: 8,
+                padding: 14,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <b style={{ fontSize: 13 }}>暂无信号与电话触发记录</b>
+                <span style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
+                  先在「跟单交易」添加监控带单员，并在通知中枢配置微信、飞书或语音电话；触发开平仓或异动时会自动记录于此。
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button type="button" className="bn-btn-yellow" onClick={onNavigateCopy}>
+                  前往跟单大厅添加监控
+                </button>
+                <button type="button" className="bn-btn-gray" onClick={() => onOpenDrawer('notify')}>
+                  打开通知配置
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="bn-table-scroll">
+            <table className="bn-tbl num">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>标的</th>
+                  <th>事件标题</th>
+                  <th>摘要</th>
+                  <th>已投递通道</th>
+                </tr>
+              </thead>
+              <tbody>
+                {alertHistory.map((item) => {
+                  const symTarget = item.event.symbol
+                    ? (mapSymbolToUsdmChart(item.event.symbol) ?? item.event.symbol.toUpperCase())
+                    : null;
+                  return (
+                    <tr
+                      key={item.event.id}
+                      {...(symTarget
+                        ? interactiveRowProps(`切换至 ${symTarget} K线`, () => onChangeSymbol(symTarget))
+                        : {})}
+                    >
+                      <td>{formatTimeZh(item.event.timestamp_ms)}</td>
+                      <td>
+                        <b>{item.event.symbol ?? 'SYS'}</b>
+                      </td>
+                      <td style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
+                        {item.event.title}
+                      </td>
+                      <td>{item.event.summary}</td>
+                      <td>{formatDeliveredChannelsZh(item.delivered_channels, popupEnabled)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )
+      )}
+
+      {bottomTab === 'watched_positions' && (
+        allWatchedPositions.length === 0 ? (
+          <div style={{ padding: 12 }}>
+            <div
+              style={{
+                background: 'var(--color-CardBg)',
+                border: '1px solid var(--color-Line)',
+                borderRadius: 8,
+                padding: 14,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <b style={{ fontSize: 13 }}>
+                  {watchedTradersCount === 0
+                    ? '暂未添加监控带单员'
+                    : `已监控 ${watchedTradersCount} 位带单员，当前暂无持仓`}
+                </b>
+                <span style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
+                  {watchedTradersCount === 0
+                    ? '前往「跟单交易」将带单员加入重点监控后，本表会实时汇总其公开与穿透持仓，并在开平仓时毫秒级提醒。'
+                    : '当前监控的带单员暂无未平仓合约，可前往「跟单交易」查看更多带单员或查看历史操作。'}
+                </span>
+              </div>
+              <button type="button" className="bn-btn-yellow" onClick={onNavigateCopy}>
+                前往跟单交易添加监控
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="bn-table-scroll">
+            <table className="bn-tbl num">
+              <thead>
+                <tr>
+                  <th>带单员</th>
+                  <th>合约</th>
+                  <th>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <span>方向 · 面板杠杆</span>
+                      <HelpTip
+                        label="方向 · 面板杠杆"
+                        text="面板杠杆仅决定初始保证金占用，不等于账户真实风控杠杆；数字前带 ~ 波浪号表示带单员隐藏了配置，该倍数为反推估算。"
+                      />
+                    </span>
+                  </th>
+                  <th>持仓数量</th>
+                  <th>开仓均价</th>
+                  <th>标记价格</th>
+                  <th>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <span>未实现盈亏 (保证金回报率)</span>
+                      <HelpTip
+                        label="未实现盈亏 (保证金回报率)"
+                        text="按当前标记价格估算的浮动盈亏金额；括号内百分比按面板杠杆占用保证金计算，面板杠杆越高百分比越放大，不代表真实账户总收益率。"
+                      />
+                    </span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {allWatchedPositions.map((row) => {
+                  const targetSym = mapSymbolToUsdmChart(row.pos.symbol) ?? row.pos.symbol.toUpperCase();
+                  return (
+                    <tr
+                      key={`${row.portfolioId}-${row.pos.symbol}-${row.pos.side}`}
+                      {...interactiveRowProps(
+                        `切换至 ${targetSym} 并对标 ${row.nickname}`,
+                        () => {
+                          onChangeSymbol(targetSym);
+                          onChangeBenchmarkTrader(row.portfolioId);
+                        },
+                      )}
+                    >
+                      <td style={{ fontWeight: 600 }}>{row.nickname}</td>
+                      <td>
+                        <b>{row.pos.symbol}</b>{' '}
+                        {row.pos.is_hidden_penetrated && (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                            <span className="bn-badge-tag">隐藏已穿透</span>
+                            <HelpTip
+                              label="隐藏已穿透"
+                              text="带单员关闭了公开持仓展示；本终端通过回放近 60 天历史成交与平仓流水反推还原其当前疑似在途持仓。"
+                            />
+                          </span>
+                        )}
+                      </td>
+                      <td
+                        style={{
+                          color: row.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                          fontWeight: 600,
+                        }}
+                      >
+                        {row.pos.side === 'Long' ? '做多' : '做空'}{' '}
+                        {row.pos.leverage
+                          ? `${row.pos.leverage_inferred ? '~' : ''}${row.pos.leverage}x`
+                          : '全仓'}
+                      </td>
+                      <td
+                        style={{
+                          color: row.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                        }}
+                      >
+                        {row.pos.side === 'Long' ? '+' : '-'}
+                        {formatSmartQty(row.pos.qty, row.pos.symbol)}
+                      </td>
+                      <td>
+                        {formatSmartPrice(row.pos.entry_price, undefined, row.pos.symbol)}
+                      </td>
+                      <td>
+                        {formatSmartPrice(row.pos.mark_price, undefined, row.pos.symbol)}
+                      </td>
+                      <td
+                        style={{
+                          color:
+                            isFiniteNumber(row.pos.unrealized_pnl) &&
+                            isDisplayNonNegative(row.pos.unrealized_pnl, 2)
+                              ? 'var(--color-Buy)'
+                              : 'var(--color-Sell)',
+                          fontWeight: 600,
+                        }}
+                      >
+                        {isFiniteNumber(row.pos.unrealized_pnl) &&
+                        isDisplayNonNegative(row.pos.unrealized_pnl, 2)
+                          ? '+'
+                          : ''}
+                        {formatLocaleNumber(row.pos.unrealized_pnl, {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}{' '}
+                        USDT ({formatSignedPct(row.pos.roe_pct, 2)})
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )
+      )}
+
+      {bottomTab === 'personal_compare' && (
+        <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {!personalReadonlyApiEnabled ? (
+            <div
+              style={{
+                background: 'var(--color-CardBg)',
+                border: '1px solid var(--color-Line)',
+                borderRadius: 8,
+                padding: 14,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <b style={{ fontSize: 13 }}>个人只读 API 仓位对照默认关闭</b>
+                <span style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
+                  仅在主动开启并配置只读 API Key 后，才会在本机加密沙盒内拉取您的个人持仓并与带单员做等比偏差核对。
+                </span>
+              </div>
+              <button
+                type="button"
+                className="bn-btn-yellow"
+                onClick={() => onOpenDrawer('api')}
+              >
+                配置只读个人 API
+              </button>
+            </div>
+          ) : (
+            <>
+              <div
+                className="num"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <span>
+                    对标带单员：<b>{comparisonReport?.trader_nickname ?? activeBenchNickname ?? '--'}</b>
+                  </span>
+                  <span>
+                    目标比例：<b>{Math.round(copyRatio * 100)}%</b>
+                  </span>
+                  {comparisonReport && (
+                    <>
+                      <span>
+                        个人权益 / 杠杆：
+                        <b>
+                          {formatCompactDollar(comparisonReport.personal_margin_balance_usdt)} ·{' '}
+                          {isFiniteNumber(comparisonReport.personal_effective_leverage)
+                            ? `${formatFixed(comparisonReport.personal_effective_leverage, 2)}x`
+                            : '--'}
+                        </b>
+                      </span>
+                      <span>
+                        带单权益 / 杠杆：
+                        <b>
+                          {formatCompactDollar(comparisonReport.trader_margin_balance_usdt)} ·{' '}
+                          {isFiniteNumber(comparisonReport.trader_effective_leverage)
+                            ? `${formatFixed(comparisonReport.trader_effective_leverage, 2)}x`
+                            : '--'}
+                        </b>
+                      </span>
+                      <span style={{ color: comparisonReport.warning_count > 0 ? 'var(--color-Sell)' : 'var(--color-Buy)', fontWeight: 700 }}>
+                        已对齐 {comparisonReport.matched_count} · 偏差警报 {comparisonReport.warning_count}
+                      </span>
+                    </>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="bn-btn-yellow"
+                    disabled={comparingPersonal}
+                    onClick={onRunPersonalComparison}
+                  >
+                    {comparingPersonal ? '对照中...' : '刷新个人持仓对照'}
+                  </button>
+                  <button
+                    type="button"
+                    className="bn-btn-gray"
+                    onClick={() => onOpenDrawer('api')}
+                  >
+                    API 设置
+                  </button>
+                </div>
+              </div>
+
+              {compareError && (
+                <div
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 6,
+                    background: 'var(--color-DepthSellBg)',
+                    border: '1px solid var(--color-Sell)',
+                    color: 'var(--color-Sell)',
+                    fontSize: 12,
+                  }}
+                >
+                  {compareError}
+                </div>
+              )}
+
+              <div className="bn-table-scroll">
+                <table className="bn-tbl num">
+                  <thead>
+                    <tr>
+                      <th>合约</th>
+                      <th>方向</th>
+                      <th>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <span>状态</span>
+                          <HelpTip
+                            label="持仓偏差状态"
+                            text="已对齐：仓位比例一致；漏跟缺口：带单已开而您未跟；防漏平：带单员已平仓但您仍持有，需防忘记平仓；超配重仓/欠配少跟：实际仓位高于或低于目标比例。"
+                          />
+                        </span>
+                      </th>
+                      <th>带单仓位 (占比)</th>
+                      <th>个人仓位 (占比)</th>
+                      <th>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <span>占比偏差</span>
+                          <HelpTip
+                            label="占比偏差"
+                            text="对比您的个人持仓占比与带单员目标跟单比例之间的差异：超出为超配重仓，不足为欠配少跟。"
+                          />
+                        </span>
+                      </th>
+                      <th>均价滑点</th>
+                      <th>诊断建议</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(comparisonReport?.rows ?? []).map((row) => {
+                      const targetSym = mapSymbolToUsdmChart(row.symbol) ?? row.symbol.toUpperCase();
+                      const statusBadge =
+                        row.status === 'Matched'
+                          ? { text: '已对齐', color: 'var(--color-Buy)', bg: 'var(--color-DepthBuyBg)' }
+                          : row.status === 'DirectionConflict'
+                            ? { text: '方向相反', color: 'var(--color-Sell)', bg: 'var(--color-DepthSellBg)' }
+                            : row.status === 'MissingCopy'
+                              ? { text: '漏跟缺口', color: 'var(--color-PrimaryYellow)', bg: 'var(--color-Input)' }
+                              : row.status === 'ExtraPersonal'
+                                ? { text: '防漏平', color: 'var(--color-Sell)', bg: 'var(--color-DepthSellBg)' }
+                                : row.status === 'OverAllocated'
+                                  ? { text: '超配重仓', color: 'var(--color-Sell)', bg: 'var(--color-DepthSellBg)' }
+                                  : { text: '欠配少跟', color: 'var(--color-PrimaryYellow)', bg: 'var(--color-Input)' };
+                      return (
+                        <tr
+                          key={`${row.symbol}-${row.side}`}
+                          {...interactiveRowProps(`切换至 ${targetSym} 合约图`, () =>
+                            onChangeSymbol(targetSym),
+                          )}
+                        >
+                          <td>
+                            <b>{row.symbol}</b>
+                          </td>
+                          <td
+                            style={{
+                              color: row.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                              fontWeight: 600,
+                            }}
+                          >
+                            {row.side === 'Long' ? '做多' : '做空'}
+                          </td>
+                          <td>
+                            <span
+                              style={{
+                                padding: '2px 7px',
+                                borderRadius: 4,
+                                fontSize: 11,
+                                fontWeight: 700,
+                                color: statusBadge.color,
+                                background: statusBadge.bg,
+                              }}
+                            >
+                              {statusBadge.text}
+                            </span>
+                          </td>
+                          <td>
+                            {isFiniteNumber(row.trader_qty) && row.trader_qty > 0
+                              ? `${formatSmartQty(row.trader_qty, row.symbol)} (${formatPct(row.trader_weight_pct, 1)})`
+                              : '--'}
+                          </td>
+                          <td>
+                            {isFiniteNumber(row.personal_qty) && row.personal_qty > 0
+                              ? `${formatSmartQty(row.personal_qty, row.symbol)} (${formatPct(row.personal_weight_pct, 1)})`
+                              : '--'}
+                          </td>
+                          <td
+                            style={{
+                              color:
+                                isFiniteNumber(row.weight_diff_pct) && Math.abs(row.weight_diff_pct) <= 3
+                                  ? 'var(--color-Buy)'
+                                  : 'var(--color-Sell)',
+                              fontWeight: 600,
+                            }}
+                          >
+                            {formatSignedPct(row.weight_diff_pct, 1)}
+                          </td>
+                          <td>
+                            {formatSignedPct(row.entry_slippage_pct, 2)}
+                          </td>
+                          <td style={{ color: 'var(--color-SecondaryText)', maxWidth: 260 }}>
+                            {row.summary}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {comparisonReport && comparisonReport.rows.length === 0 && (
+                      <tr>
+                        <td colSpan={8} style={{ color: 'var(--color-TertiaryText)' }}>
+                          双方当前均无活跃合约持仓。
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
 export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   bridge,
   settings,
@@ -538,11 +1984,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [klineState, setKlineState] = useState<{
     symbol: string;
     interval: FuturesInterval;
-    bars: KlineBar[];
+    closedBars: KlineBar[];
+    tailBar: KlineBar | null;
   }>(() => ({
     symbol: activeSymbolNorm,
     interval,
-    bars: initialMarket?.snap.klines ?? [],
+    ...splitBarsToClosedAndTail(initialMarket?.snap.klines ?? []),
   }));
   const [depthState, setDepthState] = useState<{
     symbol: string;
@@ -620,6 +2067,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [panOffset, setPanOffset] = useState<number>(0);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [hoverY, setHoverY] = useState<number | null>(null);
+  const [crosshairEnabled, setCrosshairEnabled] = useState<boolean>(true);
+  const [showMaLines, setShowMaLines] = useState<boolean>(true);
 
   const [initialCopySizerPrefs] = useState<CopySizerPrefs>(() => loadCopySizerPrefs());
   const [copyRatio, setCopyRatio] = useState<number>(
@@ -658,10 +2107,21 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     marketSnapState.interval === interval
       ? marketSnapState.snap
       : null;
-  const klines =
+  const closedBars = useMemo(
+    () =>
+      klineState.symbol === activeSymbolNorm && klineState.interval === interval
+        ? klineState.closedBars
+        : ([] as KlineBar[]),
+    [klineState.symbol, klineState.interval, klineState.closedBars, activeSymbolNorm, interval],
+  );
+  const tailBar =
     klineState.symbol === activeSymbolNorm && klineState.interval === interval
-      ? klineState.bars
-      : [];
+      ? klineState.tailBar
+      : null;
+  const klines = useMemo(
+    () => (tailBar ? [...closedBars, tailBar] : closedBars),
+    [closedBars, tailBar],
+  );
   const depth = depthState && depthState.symbol === activeSymbolNorm ? depthState.depth : null;
   const recentTrades = tradesState.symbol === activeSymbolNorm ? tradesState.trades : [];
   const rawSymbolSpec =
@@ -677,9 +2137,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const chartContainerRef = useRef<HTMLDivElement | null>(null);
   const ohlcOverlayRef = useRef<HTMLDivElement | null>(null);
   const symSearchInputRef = useRef<HTMLInputElement | null>(null);
   const traderAxisTagsRef = useRef<TraderAxisTagLayout[]>([]);
+  const baseCanvasDrawnTailRef = useRef<KlineBar | null>(null);
+  const touchDragRef = useRef<{ active: boolean; startX: number; startOffset: number }>({
+    active: false,
+    startX: 0,
+    startOffset: 0,
+  });
   const [ohlcHudHeight, setOhlcHudHeight] = useState<number>(0);
   const [devicePixelRatio, setDevicePixelRatio] = useState<number>(() =>
     getClampedDevicePixelRatio(),
@@ -829,7 +2296,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
     if (cached) {
       setMarketSnapState({ symbol: symNorm, interval: tf, snap: cached.snap });
-      setKlineState({ symbol: symNorm, interval: tf, bars: sanitizeKlineBars(cached.snap.klines) });
+      setKlineState({
+        symbol: symNorm,
+        interval: tf,
+        ...splitBarsToClosedAndTail(sanitizeKlineBars(cached.snap.klines)),
+      });
       setDepthState({ symbol: symNorm, depth: cached.snap.depth });
       setTradesState({ symbol: symNorm, trades: cached.snap.recent_trades });
       setSpecState({ symbol: symNorm, spec: cached.snap.spec });
@@ -852,7 +2323,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       fetchedAtMsByKeyRef.current.set(cacheKey, now);
       latestMarketRef.current.fetchedAtMs = now;
       setMarketSnapState({ symbol: symNorm, interval: tf, snap });
-      setKlineState({ symbol: symNorm, interval: tf, bars: sanitizeKlineBars(snap.klines) });
+      setKlineState({
+        symbol: symNorm,
+        interval: tf,
+        ...splitBarsToClosedAndTail(sanitizeKlineBars(snap.klines)),
+      });
       setDepthState({ symbol: symNorm, depth: snap.depth });
       setTradesState({ symbol: symNorm, trades: snap.recent_trades });
       setSpecState({ symbol: symNorm, spec: snap.spec });
@@ -999,7 +2474,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     const cached = getCachedMarket?.(`${effectSym}:${effectTf}`);
     if (!cached) {
       setMarketSnapState(null);
-      setKlineState({ symbol: effectSym, interval: effectTf, bars: [] });
+      setKlineState({ symbol: effectSym, interval: effectTf, closedBars: [], tailBar: null });
       setDepthState(null);
       setTradesState({ symbol: effectSym, trades: [] });
       setSpecState({ symbol: effectSym, spec: defaultSymbolTradeSpec(effectSym) });
@@ -1086,10 +2561,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         return { symbol: activeSymbolNorm, trades: merged.slice(0, 30) };
       });
       setKlineState((prev) => {
-        if (prev.symbol !== activeSymbolNorm || prev.interval !== interval || prev.bars.length === 0) {
+        if (prev.symbol !== activeSymbolNorm || prev.interval !== interval || !prev.tailBar) {
           return prev;
         }
-        const last = prev.bars[prev.bars.length - 1];
+        const last = prev.tailBar;
         if (latest.timestamp_ms < last.open_time_ms) return prev;
         let high = last.high;
         let low = last.low;
@@ -1102,14 +2577,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         if (last.close === latest.price && last.high === high && last.low === low) {
           return prev;
         }
-        const copy = prev.bars.slice();
-        copy[copy.length - 1] = {
-          ...last,
-          close: latest.price,
-          high,
-          low,
+        return {
+          ...prev,
+          tailBar: {
+            ...last,
+            close: latest.price,
+            high,
+            low,
+          },
         };
-        return { ...prev, bars: copy };
       });
     };
 
@@ -1128,17 +2604,25 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           volume: Number.isFinite(upd.bar.volume) && upd.bar.volume >= 0 ? upd.bar.volume : 0,
         };
         setKlineState((prev) => {
-          if (prev.symbol !== activeSymbolNorm || prev.interval !== interval || prev.bars.length === 0) {
-            return { symbol: activeSymbolNorm, interval, bars: [safeBar] };
+          if (prev.symbol !== activeSymbolNorm || prev.interval !== interval || !prev.tailBar) {
+            return { symbol: activeSymbolNorm, interval, closedBars: [], tailBar: safeBar };
           }
-          const last = prev.bars[prev.bars.length - 1];
+          const last = prev.tailBar;
           if (safeBar.open_time_ms === last.open_time_ms) {
-            const copy = prev.bars.slice();
-            copy[copy.length - 1] = safeBar;
-            return { ...prev, bars: copy };
+            if (
+              last.open === safeBar.open &&
+              last.high === safeBar.high &&
+              last.low === safeBar.low &&
+              last.close === safeBar.close &&
+              last.volume === safeBar.volume
+            ) {
+              return prev;
+            }
+            return { ...prev, tailBar: safeBar };
           }
           if (safeBar.open_time_ms > last.open_time_ms) {
-            return { ...prev, bars: [...prev.bars, safeBar].slice(-200) };
+            const nextClosed = [...prev.closedBars, last].slice(-199);
+            return { ...prev, closedBars: nextClosed, tailBar: safeBar };
           }
           return prev;
         });
@@ -1402,58 +2886,168 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     return reanchorLiquidationBands(baseBands, derivatives.mark_price, activeMarkPrice);
   }, [derivatives, activeMarkPrice]);
 
-  const { visibleBars, startIdx } = useMemo(() => {
-    if (klines.length === 0) return { visibleBars: [] as KlineBar[], startIdx: 0 };
-    const count = Math.min(klines.length, sanitizeVisibleCount(visibleCount));
+  const totalBarsCount = closedBars.length + (tailBar ? 1 : 0);
+  const { startIdx, endIdx } = useMemo(() => {
+    if (totalBarsCount === 0) return { startIdx: 0, endIdx: 0 };
+    const count = Math.min(totalBarsCount, sanitizeVisibleCount(visibleCount));
     const safeOffset = isFiniteNumber(panOffset) && panOffset >= 0 ? panOffset : 0;
-    const maxOffset = Math.max(0, klines.length - count);
+    const maxOffset = Math.max(0, totalBarsCount - count);
     const clampedOffset = Math.min(maxOffset, safeOffset);
-    const end = klines.length - clampedOffset;
+    const end = totalBarsCount - clampedOffset;
     const start = Math.max(0, end - count);
-    return { visibleBars: klines.slice(start, end), startIdx: start };
-  }, [klines, visibleCount, panOffset]);
+    return { startIdx: start, endIdx: end };
+  }, [totalBarsCount, visibleCount, panOffset]);
 
-  const ma7All = useMemo(() => computeSmaSeries(klines, 7), [klines]);
-  const ma25All = useMemo(() => computeSmaSeries(klines, 25), [klines]);
-  const ma99All = useMemo(() => computeSmaSeries(klines, 99), [klines]);
+  const hasLiveTailInView = Boolean(tailBar && endIdx === totalBarsCount);
+  const closedEndIdx = hasLiveTailInView
+    ? Math.min(closedBars.length, endIdx - 1)
+    : Math.min(closedBars.length, endIdx);
+  const closedVisibleBars = useMemo(
+    () => closedBars.slice(startIdx, closedEndIdx),
+    [closedBars, startIdx, closedEndIdx],
+  );
+  const liveTailFallback = closedVisibleBars.length === 0 && hasLiveTailInView ? tailBar : null;
+  const visibleBars = useMemo(
+    () =>
+      hasLiveTailInView && tailBar
+        ? [...closedVisibleBars, tailBar]
+        : closedVisibleBars,
+    [closedVisibleBars, hasLiveTailInView, tailBar],
+  );
+  const visibleBarsCount = visibleBars.length;
+
+  const prefixMa7 = useMemo(() => computeSmaSeries(closedBars, 7), [closedBars]);
+  const prefixMa25 = useMemo(() => computeSmaSeries(closedBars, 25), [closedBars]);
+  const prefixMa99 = useMemo(() => computeSmaSeries(closedBars, 99), [closedBars]);
+  const tailMa7 = useMemo(() => computeTailSma(closedBars, tailBar, 7), [closedBars, tailBar]);
+  const tailMa25 = useMemo(() => computeTailSma(closedBars, tailBar, 25), [closedBars, tailBar]);
+  const tailMa99 = useMemo(() => computeTailSma(closedBars, tailBar, 99), [closedBars, tailBar]);
+  const liveTailSnapshotRef = useRef<{
+    tailBar: KlineBar | null;
+    tailMa7: number | null;
+    tailMa25: number | null;
+    tailMa99: number | null;
+  }>({ tailBar: null, tailMa7: null, tailMa25: null, tailMa99: null });
+  liveTailSnapshotRef.current = { tailBar, tailMa7, tailMa25, tailMa99 };
 
   const inspectedIdx =
     hoverIdx !== null && hoverIdx >= 0 && hoverIdx < visibleBars.length
       ? startIdx + hoverIdx
       : klines.length - 1;
   const inspectedBar = inspectedIdx >= 0 ? klines[inspectedIdx] : null;
-  const inspectedMa7 = inspectedIdx >= 0 ? ma7All[inspectedIdx] : null;
-  const inspectedMa25 = inspectedIdx >= 0 ? ma25All[inspectedIdx] : null;
-  const inspectedMa99 = inspectedIdx >= 0 ? ma99All[inspectedIdx] : null;
+  const inspectedMa7 =
+    inspectedIdx >= 0
+      ? inspectedIdx === closedBars.length
+        ? tailMa7
+        : (prefixMa7[inspectedIdx] ?? null)
+      : null;
+  const inspectedMa25 =
+    inspectedIdx >= 0
+      ? inspectedIdx === closedBars.length
+        ? tailMa25
+        : (prefixMa25[inspectedIdx] ?? null)
+      : null;
+  const inspectedMa99 =
+    inspectedIdx >= 0
+      ? inspectedIdx === closedBars.length
+        ? tailMa99
+        : (prefixMa99[inspectedIdx] ?? null)
+      : null;
 
-  const scaleAnchorPrice = latestBar?.close ?? activeMarkPrice ?? 0;
-  const showEmptyChartLoading = visibleBars.length === 0 && loadingChart;
+  const closedBoundsKey = `${activeSymbolNorm}:${interval}:${startIdx}:${closedEndIdx}:${closedBars.length}`;
+  const [tailEnvelope, setTailEnvelope] = useState<{
+    key: string;
+    min: number;
+    max: number;
+    maxVol: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!hasLiveTailInView || !tailBar) return;
+    const tVol = Number.isFinite(tailBar.volume) ? tailBar.volume : 0;
+    setTailEnvelope((prev) => {
+      if (!prev || prev.key !== closedBoundsKey) {
+        return { key: closedBoundsKey, min: tailBar.low, max: tailBar.high, maxVol: tVol };
+      }
+      if (tailBar.low >= prev.min && tailBar.high <= prev.max && tVol <= prev.maxVol) {
+        return prev;
+      }
+      return {
+        key: closedBoundsKey,
+        min: Math.min(prev.min, tailBar.low),
+        max: Math.max(prev.max, tailBar.high),
+        maxVol: Math.max(prev.maxVol, tVol),
+      };
+    });
+  }, [tailBar, hasLiveTailInView, closedBoundsKey]);
+
+  const activeEnvelope =
+    tailEnvelope && tailEnvelope.key === closedBoundsKey ? tailEnvelope : null;
+  const baseScaleBars = useMemo(() => {
+    if (!hasLiveTailInView) return closedVisibleBars;
+    if (liveTailFallback) return [liveTailFallback];
+    if (!activeEnvelope) return closedVisibleBars;
+    return [
+      ...closedVisibleBars,
+      {
+        open_time_ms: 0,
+        close_time_ms: 0,
+        open: activeEnvelope.min,
+        high: activeEnvelope.max,
+        low: activeEnvelope.min,
+        close: activeEnvelope.max,
+        volume: 0,
+        quote_volume: 0,
+        is_closed: false,
+      },
+    ];
+  }, [closedVisibleBars, hasLiveTailInView, liveTailFallback, activeEnvelope]);
+
+  const closedMaxVol = useMemo(() => {
+    let maxVol = 1e-9;
+    for (const b of closedVisibleBars) {
+      if (Number.isFinite(b.volume) && b.volume > maxVol) {
+        maxVol = b.volume;
+      }
+    }
+    return maxVol;
+  }, [closedVisibleBars]);
+
+  const baseMaxVol = useMemo(() => {
+    const fallbackVol = liveTailFallback && Number.isFinite(liveTailFallback.volume) ? liveTailFallback.volume : 0;
+    const envVol = hasLiveTailInView && activeEnvelope ? activeEnvelope.maxVol : 0;
+    return Math.max(closedMaxVol, fallbackVol, envVol);
+  }, [closedMaxVol, hasLiveTailInView, liveTailFallback, activeEnvelope]);
+
+  const lastClosedBar = closedBars.length > 0 ? closedBars[closedBars.length - 1] : null;
+  const baseScaleAnchorPrice = lastClosedBar?.close ?? activeMarkPrice ?? 0;
+  const showEmptyChartLoading = visibleBarsCount === 0 && loadingChart;
   const effectiveChartHeight =
     chartViewportSize?.height || canvasRef.current?.clientHeight || getDefaultChartHeight();
   const chartScale = useMemo(() => {
-    if (visibleBars.length === 0) return null;
+    if (baseScaleBars.length === 0) return null;
     return computeChartScale({
       width: chartViewportSize?.width || 760,
       height: effectiveChartHeight,
       ohlcHudHeight,
-      visibleBars,
+      visibleBars: baseScaleBars,
       showTraderOverlay,
       fitTraderOverlay,
       traderOverlayLines,
-      scaleAnchorPrice,
+      scaleAnchorPrice: baseScaleAnchorPrice,
       showLiqOverlay,
       fitAllLiqBands,
-      liquidationBands,
+      liquidationBands: fitAllLiqBands ? liquidationBands : EMPTY_LIQ_BANDS,
     });
   }, [
     chartViewportSize,
     effectiveChartHeight,
     ohlcHudHeight,
-    visibleBars,
+    baseScaleBars,
     showTraderOverlay,
     fitTraderOverlay,
     traderOverlayLines,
-    scaleAnchorPrice,
+    baseScaleAnchorPrice,
     showLiqOverlay,
     fitAllLiqBands,
     liquidationBands,
@@ -1650,7 +3244,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Base K-line canvas: redraws only on bar/overlay/theme/size changes, never on crosshair or tick-only updates
+  // Base K-line canvas: redraws only on historical/closed bar, overlay-line, theme, or size changes — never on 12.5 Hz trade ticks or crosshair
   useEffect(() => {
     const cvs = canvasRef.current;
     if (!cvs || typeof cvs.getContext !== 'function') return;
@@ -1692,9 +3286,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       ctx.lineTo(plotW, height);
       ctx.stroke();
 
-      if (visibleBars.length === 0) {
+      const { tailBar: latestTail, tailMa7: curTailMa7, tailMa25: curTailMa25, tailMa99: curTailMa99 } =
+        liveTailSnapshotRef.current;
+      const drawBars =
+        hasLiveTailInView && latestTail ? [...closedVisibleBars, latestTail] : closedVisibleBars;
+      baseCanvasDrawnTailRef.current = hasLiveTailInView ? latestTail : null;
+
+      if (drawBars.length === 0 || !chartScale) {
         traderAxisTagsRef.current = [];
-        ctx.fillStyle = isLight ? '#707A8A' : '#929AA5';
+        ctx.fillStyle = isLight ? '#5E6673' : '#96A0AD';
         ctx.font = '12px Arial';
         ctx.fillText(
           showEmptyChartLoading ? `正在加载 ${activeSymbolNorm} ${interval} K 线数据...` : '暂无 K 线数据',
@@ -1704,63 +3304,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         return;
       }
 
-      const { priceToY } = computeChartScale({
-        width,
-        height,
-        ohlcHudHeight,
-        visibleBars,
-        showTraderOverlay,
-        fitTraderOverlay,
-        traderOverlayLines,
-        scaleAnchorPrice,
-        showLiqOverlay,
-        fitAllLiqBands,
-        liquidationBands,
-      });
-
-      // CoinGlass 8-band Liquidation Magnet Overlay (base bands across plot; gutter pills rendered on overlay layer)
-      if (showLiqOverlay && liquidationBands.length > 0) {
-        ctx.font = '10px Arial';
-        const { bandRects } = layoutLiquidationBandOverlays({
-          bands: liquidationBands,
-          candlePlotW,
-          plotW,
-          topPad,
-          plotBot,
-          priceToY,
-          hoverY: null,
-          isLight,
-          formatCompactUsd,
-          measureTextWidth: (text) => ctx.measureText(text).width,
-        });
-        for (const rect of bandRects) {
-          ctx.fillStyle = rect.fillStyle;
-          ctx.fillRect(0, rect.clampedTop, plotW, rect.bandH);
-
-          ctx.save();
-          ctx.setLineDash([3, 3]);
-          ctx.strokeStyle = rect.guideColor;
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(candlePlotW, rect.centerY);
-          ctx.lineTo(plotW, rect.centerY);
-          ctx.stroke();
-          ctx.restore();
-        }
-      }
-
-      // Volume bars
-      let maxVol = 1e-9;
-      for (const b of visibleBars) {
-        if (Number.isFinite(b.volume) && b.volume > maxVol) {
-          maxVol = b.volume;
-        }
-      }
-      const slotW = candlePlotW / visibleBars.length;
+      const { priceToY } = chartScale;
+      const totalSlots = Math.max(1, drawBars.length);
+      const slotW = candlePlotW / totalSlots;
       const bodyW = Math.max(2, Math.min(14, slotW * 0.68));
       const volBaseY = plotBot + volH - 4;
-      for (let i = 0; i < visibleBars.length; i += 1) {
-        const b = visibleBars[i];
+
+      // Volume bars
+      const maxVol = Math.max(1e-9, baseMaxVol);
+      for (let i = 0; i < drawBars.length; i += 1) {
+        const b = drawBars[i];
         const bull = b.close >= b.open;
         const cx = i * slotW + slotW * 0.5;
         const vh = (b.volume / maxVol) * (volH - 8);
@@ -1772,17 +3325,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const timeTickCount = Math.min(5, Math.max(2, Math.floor(candlePlotW / 110)));
       const timeAxisY = plotBot + volH + 12;
       ctx.save();
-      ctx.fillStyle = isLight ? '#707A8A' : '#848E9C';
+      ctx.fillStyle = isLight ? '#5E6673' : '#96A0AD';
       ctx.font = '10px Arial';
       for (let t = 0; t < timeTickCount; t += 1) {
         const idx =
           timeTickCount === 1
             ? 0
             : Math.min(
-                visibleBars.length - 1,
-                Math.round((t / (timeTickCount - 1)) * (visibleBars.length - 1)),
+                drawBars.length - 1,
+                Math.round((t / (timeTickCount - 1)) * (drawBars.length - 1)),
               );
-        const bar = visibleBars[idx];
+        const bar = drawBars[idx];
         const cx = idx * slotW + slotW * 0.5;
         const label = formatAxisTimestamp(bar.open_time_ms, interval);
         const w = ctx.measureText(label).width;
@@ -1793,8 +3346,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       // Candlesticks & obstacle bounding boxes for overlay label avoidance
       const obstacles: ChartObstacleBox[] = [];
-      for (let i = 0; i < visibleBars.length; i += 1) {
-        const b = visibleBars[i];
+      for (let i = 0; i < drawBars.length; i += 1) {
+        const b = drawBars[i];
         const bull = b.close >= b.open;
         const color = bull ? '#2EBD85' : '#F6465D';
         const cx = i * slotW + slotW * 0.5;
@@ -1820,12 +3373,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       }
 
       // Visible High / Low extreme markers inside candlePlotW
-      if (visibleBars.length > 0) {
+      if (drawBars.length > 0) {
         let hiIdx = 0;
         let loIdx = 0;
-        for (let i = 1; i < visibleBars.length; i += 1) {
-          if (visibleBars[i].high > visibleBars[hiIdx].high) hiIdx = i;
-          if (visibleBars[i].low < visibleBars[loIdx].low) loIdx = i;
+        for (let i = 1; i < drawBars.length; i += 1) {
+          if (drawBars[i].high > drawBars[hiIdx].high) hiIdx = i;
+          if (drawBars[i].low < drawBars[loIdx].low) loIdx = i;
         }
         const drawExtreme = (idx: number, price: number, isHigh: boolean) => {
           const cx = idx * slotW + slotW * 0.5;
@@ -1842,46 +3395,51 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           ctx.fillText(label, lx, ly);
           ctx.restore();
         };
-        drawExtreme(hiIdx, visibleBars[hiIdx].high, true);
-        drawExtreme(loIdx, visibleBars[loIdx].low, false);
+        drawExtreme(hiIdx, drawBars[hiIdx].high, true);
+        drawExtreme(loIdx, drawBars[loIdx].low, false);
       }
 
       // MA(7 / 25 / 99) curves
-      const drawMa = (series: (number | null)[], stroke: string) => {
-        ctx.save();
-        ctx.strokeStyle = stroke;
-        ctx.lineWidth = isLight ? 1.6 : 1.25;
-        ctx.beginPath();
-        let started = false;
-        let prevCy: number | null = null;
-        for (let i = 0; i < visibleBars.length; i += 1) {
-          const v = series[startIdx + i];
-          if (v === null || v === undefined) {
-            prevCy = null;
-            continue;
+      if (showMaLines) {
+        const drawMa = (series: (number | null)[], tailVal: number | null, stroke: string) => {
+          ctx.save();
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = isLight ? 1.6 : 1.25;
+          ctx.beginPath();
+          let started = false;
+          let prevCy: number | null = null;
+          for (let i = 0; i < drawBars.length; i += 1) {
+            const v =
+              hasLiveTailInView && i === drawBars.length - 1
+                ? tailVal
+                : series[startIdx + i];
+            if (v === null || v === undefined) {
+              prevCy = null;
+              continue;
+            }
+            const cx = i * slotW + slotW * 0.5;
+            const cy = priceToY(v);
+            if (!started) {
+              ctx.moveTo(cx, cy);
+              started = true;
+            } else {
+              ctx.lineTo(cx, cy);
+            }
+            obstacles.push({
+              x1: cx - slotW * 0.5,
+              x2: cx + slotW * 0.5,
+              y1: (prevCy !== null ? Math.min(prevCy, cy) : cy) - 2,
+              y2: (prevCy !== null ? Math.max(prevCy, cy) : cy) + 2,
+            });
+            prevCy = cy;
           }
-          const cx = i * slotW + slotW * 0.5;
-          const cy = priceToY(v);
-          if (!started) {
-            ctx.moveTo(cx, cy);
-            started = true;
-          } else {
-            ctx.lineTo(cx, cy);
-          }
-          obstacles.push({
-            x1: cx - slotW * 0.5,
-            x2: cx + slotW * 0.5,
-            y1: (prevCy !== null ? Math.min(prevCy, cy) : cy) - 2,
-            y2: (prevCy !== null ? Math.max(prevCy, cy) : cy) + 2,
-          });
-          prevCy = cy;
-        }
-        if (started) ctx.stroke();
-        ctx.restore();
-      };
-      drawMa(ma7All, isLight ? '#8A6100' : '#F0B90B');
-      drawMa(ma25All, '#EB40B5');
-      drawMa(ma99All, '#7358FF');
+          if (started) ctx.stroke();
+          ctx.restore();
+        };
+        drawMa(prefixMa7, curTailMa7, isLight ? '#8A6100' : '#F0B90B');
+        drawMa(prefixMa25, curTailMa25, isLight ? '#B81D8A' : '#EB40B5');
+        drawMa(prefixMa99, curTailMa99, '#7358FF');
+      }
 
       // Watched Trader Entry Avg + Liquidation Estimate Lines & Pill Labels
       traderAxisTagsRef.current = [];
@@ -2015,23 +3573,23 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           traderAxisTagsRef.current = axisTags;
         }
       }
-
     });
     return () => window.cancelAnimationFrame(rafId);
   }, [
-    visibleBars,
+    closedVisibleBars,
+    hasLiveTailInView,
+    visibleBarsCount,
     startIdx,
-    ma7All,
-    ma25All,
-    ma99All,
+    prefixMa7,
+    prefixMa25,
+    prefixMa99,
+    showMaLines,
     settings.theme,
     showTraderOverlay,
     fitTraderOverlay,
-    showLiqOverlay,
-    fitAllLiqBands,
     traderOverlayLines,
-    liquidationBands,
-    scaleAnchorPrice,
+    chartScale,
+    baseMaxVol,
     symbolSpec.price_precision,
     showEmptyChartLoading,
     activeSymbolNorm,
@@ -2041,7 +3599,152 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     devicePixelRatio,
   ]);
 
-  // Lightweight overlay canvas: redraws only hovered band highlight, live price reference line, and crosshair
+  // Incremental live tail-bar patch on base canvas: redraws ONLY the clipped rightmost slot on 12.5 Hz trade ticks
+  useEffect(() => {
+    const cvs = canvasRef.current;
+    if (!cvs || typeof cvs.getContext !== 'function') return;
+    if (!hasLiveTailInView || !tailBar || !chartScale || visibleBarsCount < 1) return;
+    if (tailBar === baseCanvasDrawnTailRef.current) return;
+    const rafId = window.requestAnimationFrame(() => {
+      if (tailBar === baseCanvasDrawnTailRef.current) return;
+      let ctx: CanvasRenderingContext2D | null = null;
+      try {
+        ctx = cvs.getContext('2d');
+      } catch {
+        return;
+      }
+      if (!ctx) return;
+
+      const isLight = settings.theme === 'Light';
+      const { candlePlotW, topPad, volH, plotH, plotBot, priceToY } = chartScale;
+      const slotW = candlePlotW / visibleBarsCount;
+      const bodyW = Math.max(2, Math.min(14, slotW * 0.68));
+      const volBaseY = plotBot + volH - 4;
+      const idx = visibleBarsCount - 1;
+      const cx = idx * slotW + slotW * 0.5;
+      const slotLeft = Math.max(0, Math.floor(cx - bodyW / 2 - 1));
+      const slotClearW = Math.max(2, Math.ceil(bodyW) + 2);
+
+      ctx.save();
+      if (typeof ctx.rect === 'function' && typeof ctx.clip === 'function') {
+        ctx.beginPath();
+        ctx.rect(slotLeft, topPad, slotClearW, plotBot + volH - topPad);
+        ctx.clip();
+      }
+      ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
+      ctx.fillRect(slotLeft, topPad, slotClearW, plotBot + volH - topPad);
+
+      // Re-stroke horizontal grid lines across the clipped rightmost slot
+      ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(193,204,219,0.07)';
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= 4; i += 1) {
+        const y = topPad + (plotH / 4) * i;
+        ctx.beginPath();
+        ctx.moveTo(slotLeft, y);
+        ctx.lineTo(slotLeft + slotClearW, y);
+        ctx.stroke();
+      }
+
+      // Re-stroke trader dashed lines across the clipped slot
+      if (showTraderOverlay) {
+        for (const line of traderOverlayLines) {
+          const entryY = priceToY(line.pos.entry_price);
+          if (entryY >= topPad - 6 && entryY <= plotBot + 6) {
+            const clampedEntryY = Math.min(plotBot, Math.max(topPad, entryY));
+            ctx.save();
+            ctx.setLineDash([6, 4]);
+            ctx.strokeStyle = line.isBenchmark
+              ? (isLight ? '#8A6100' : '#FCD535')
+              : (isLight ? '#1565D8' : '#4DA1FF');
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(slotLeft, clampedEntryY);
+            ctx.lineTo(slotLeft + slotClearW, clampedEntryY);
+            ctx.stroke();
+            ctx.restore();
+          }
+          if (line.liqPrice !== null) {
+            const liqY = priceToY(line.liqPrice);
+            if (liqY >= topPad - 6 && liqY <= plotBot + 6) {
+              const clampedLiqY = Math.min(plotBot, Math.max(topPad, liqY));
+              ctx.save();
+              ctx.setLineDash([3, 3]);
+              ctx.strokeStyle = isLight ? '#D9381E' : '#FF693D';
+              ctx.lineWidth = 1.25;
+              ctx.beginPath();
+              ctx.moveTo(slotLeft, clampedLiqY);
+              ctx.lineTo(slotLeft + slotClearW, clampedLiqY);
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
+        }
+      }
+
+      // Tail volume bar + candle
+      const bull = tailBar.close >= tailBar.open;
+      const color = bull ? '#2EBD85' : '#F6465D';
+      const vh = (tailBar.volume / Math.max(1e-9, baseMaxVol)) * (volH - 8);
+      ctx.fillStyle = bull ? 'rgba(46,189,133,0.38)' : 'rgba(246,70,93,0.38)';
+      ctx.fillRect(cx - bodyW / 2, volBaseY - vh, bodyW, vh);
+
+      const yHigh = priceToY(tailBar.high);
+      const yLow = priceToY(tailBar.low);
+      const yOpen = priceToY(tailBar.open);
+      const yClose = priceToY(tailBar.close);
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(cx, yHigh);
+      ctx.lineTo(cx, yLow);
+      ctx.stroke();
+      ctx.fillRect(cx - bodyW / 2, Math.min(yOpen, yClose), bodyW, Math.max(1.5, Math.abs(yClose - yOpen)));
+
+      // Re-stroke rightmost MA(7/25/99) segment across the clipped slot
+      if (showMaLines && idx > 0) {
+        const prevGlobalIdx = startIdx + idx - 1;
+        const prevCx = (idx - 1) * slotW + slotW * 0.5;
+        const drawTailMaSegment = (series: (number | null)[], curVal: number | null, stroke: string) => {
+          const prevVal = series[prevGlobalIdx];
+          if (prevVal === null || prevVal === undefined || curVal === null || curVal === undefined) return;
+          ctx!.save();
+          ctx!.strokeStyle = stroke;
+          ctx!.lineWidth = isLight ? 1.6 : 1.25;
+          ctx!.beginPath();
+          ctx!.moveTo(prevCx, priceToY(prevVal));
+          ctx!.lineTo(cx, priceToY(curVal));
+          ctx!.stroke();
+          ctx!.restore();
+        };
+        drawTailMaSegment(prefixMa7, tailMa7, isLight ? '#8A6100' : '#F0B90B');
+        drawTailMaSegment(prefixMa25, tailMa25, isLight ? '#B81D8A' : '#EB40B5');
+        drawTailMaSegment(prefixMa99, tailMa99, '#7358FF');
+      }
+
+      ctx.restore();
+      baseCanvasDrawnTailRef.current = tailBar;
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    tailBar,
+    hasLiveTailInView,
+    visibleBarsCount,
+    startIdx,
+    settings.theme,
+    chartScale,
+    baseMaxVol,
+    showMaLines,
+    prefixMa7,
+    prefixMa25,
+    prefixMa99,
+    tailMa7,
+    tailMa25,
+    tailMa99,
+    showTraderOverlay,
+    traderOverlayLines,
+  ]);
+
+  // Lightweight overlay canvas: redraws liquidation bands/pills, live price reference line, axis ticks, and crosshair
   useEffect(() => {
     const cvs = overlayCanvasRef.current;
     if (!cvs || typeof cvs.getContext !== 'function') return;
@@ -2062,23 +3765,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         cvs.clientHeight ||
         getDefaultChartHeight();
       prepareHiDpiCanvas(cvs, ctx, width, height, devicePixelRatio);
-      if (visibleBars.length === 0) return;
+      if (visibleBarsCount === 0 || !chartScale) return;
 
       const isLight = settings.theme === 'Light';
       const { axisW, plotW, candlePlotW, topPad, volH, plotH, plotBot, minP, maxP, priceToY } =
-        computeChartScale({
-          width,
-          height,
-          ohlcHudHeight,
-          visibleBars,
-          showTraderOverlay,
-          fitTraderOverlay,
-          traderOverlayLines,
-          scaleAnchorPrice,
-          showLiqOverlay,
-          fitAllLiqBands,
-          liquidationBands,
-        });
+        chartScale;
 
       const livePriceY =
         refPrice > 0 ? Math.min(plotBot, Math.max(topPad, priceToY(refPrice))) : null;
@@ -2119,16 +3810,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           measureTextWidth: (text) => ctx.measureText(text).width,
         });
         for (const rect of overlayLiq.bandRects) {
-          if (!rect.isHovered) continue;
           ctx.fillStyle = rect.fillStyle;
           ctx.fillRect(0, rect.clampedTop, plotW, rect.bandH);
 
           ctx.save();
           ctx.setLineDash([3, 3]);
           ctx.strokeStyle = rect.guideColor;
-          ctx.lineWidth = 1.25;
+          ctx.lineWidth = rect.isHovered ? 1.25 : 1;
           ctx.beginPath();
-          ctx.moveTo(0, rect.centerY);
+          ctx.moveTo(rect.isHovered ? 0 : candlePlotW, rect.centerY);
           ctx.lineTo(plotW, rect.centerY);
           ctx.stroke();
           ctx.restore();
@@ -2145,7 +3835,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
           drawRoundedPillFrame(ctx, pill.x, pill.y, pill.w, pill.h, 4, pill.bgColor, pill.borderColor);
           ctx.fillStyle = pill.textColor;
-          ctx.fillText(pill.text, pill.textX, pill.textY);
+          ctx.fillText(pill.text, pill.textX, pill.textY, Math.max(20, pill.w - 6));
           ctx.restore();
         }
       }
@@ -2168,7 +3858,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         plotH,
         avoidRanges: axisAvoidRanges,
       });
-      ctx.fillStyle = '#707A8A';
+      ctx.fillStyle = isLight ? '#5E6673' : '#96A0AD';
       for (const tick of visibleAxisTicks) {
         drawFittedAxisText(
           ctx,
@@ -2189,11 +3879,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         ctx.restore();
       }
 
-      // Last price right-axis badge
+      // Last price right-axis badge (WCAG AA >= 4.5:1 text contrast on both dark & light badges)
       if (livePriceY !== null) {
         ctx.fillStyle = livePriceColor;
         ctx.fillRect(plotW + 2, livePriceY - 9, axisW - 4, 18);
-        ctx.fillStyle = '#FFFFFF';
+        ctx.fillStyle = isLight ? '#FFFFFF' : '#0B0E11';
         drawFittedAxisText(
           ctx,
           formatByPrecision(refPrice, symbolSpec.price_precision),
@@ -2206,8 +3896,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       }
 
       // Crosshair + hovered price/time axis pills
-      if (hoverIdx !== null && hoverIdx >= 0 && hoverIdx < visibleBars.length && hoverY !== null) {
-        const slotW = candlePlotW / visibleBars.length;
+      if (
+        crosshairEnabled &&
+        hoverIdx !== null &&
+        hoverIdx >= 0 &&
+        hoverIdx < visibleBarsCount &&
+        hoverY !== null
+      ) {
+        const slotW = candlePlotW / visibleBarsCount;
         const cx = hoverIdx * slotW + slotW * 0.5;
         const cy = Math.min(plotBot, Math.max(topPad, hoverY));
         ctx.save();
@@ -2255,23 +3951,21 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     });
     return () => window.cancelAnimationFrame(rafId);
   }, [
+    visibleBarsCount,
     visibleBars,
+    chartScale,
     settings.theme,
     showTraderOverlay,
-    fitTraderOverlay,
     showLiqOverlay,
-    fitAllLiqBands,
-    traderOverlayLines,
     liquidationBands,
-    scaleAnchorPrice,
     refPrice,
     latestBar,
     interval,
     symbolSpec.price_precision,
     hoverIdx,
     hoverY,
+    crosshairEnabled,
     chartViewportSize,
-    ohlcHudHeight,
     devicePixelRatio,
   ]);
 
@@ -2414,6 +4108,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     }
   };
 
+  const runPersonalComparisonRef = useRef(runPersonalComparison);
+  runPersonalComparisonRef.current = runPersonalComparison;
+  const stableRunPersonalComparison = useCallback(() => {
+    void runPersonalComparisonRef.current();
+  }, []);
+
   useEffect(() => {
     if (!scrollToBottomSeq) return;
     bottomPanelRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
@@ -2453,37 +4153,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     targetCompareTimeRange,
   ]);
 
-  const aggTickStep = symbolSpec.tick_size * tickMult;
-  const askRows = useMemo(
-    () =>
-      aggregateOrderBookLevels(
-        depth?.asks ?? [],
-        aggTickStep,
-        true,
-        depthMode === 'ask' ? 12 : 6,
-      ).reverse(),
-    [depth, aggTickStep, depthMode],
-  );
-  const bidRows = useMemo(
-    () =>
-      aggregateOrderBookLevels(
-        depth?.bids ?? [],
-        aggTickStep,
-        false,
-        depthMode === 'bid' ? 12 : 6,
-      ),
-    [depth, aggTickStep, depthMode],
-  );
-  const maxObTotal = useMemo(() => {
-    let maxVal = 1e-9;
-    for (const r of askRows) {
-      if (Number.isFinite(r.total) && r.total > maxVal) maxVal = r.total;
-    }
-    for (const r of bidRows) {
-      if (Number.isFinite(r.total) && r.total > maxVal) maxVal = r.total;
-    }
-    return maxVal;
-  }, [askRows, bidRows]);
+  useEffect(() => {
+    const el = chartContainerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const delta = e.deltaY > 0 ? 10 : -10;
+      setVisibleCount((prev) => Math.min(200, Math.max(20, prev + delta)));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
   const handleSymbolSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -2535,9 +4215,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               <form onSubmit={handleSymbolSubmit} className="sym-header-search-form">
                 <input
                   ref={symSearchInputRef}
+                  list="futures-symbol-suggestions"
                   aria-label="输入合约代码"
                   aria-keyshortcuts="/"
-                  title="快捷键：/ 聚焦搜索，Esc 失焦；←/→ 平移 K 线，+/- 缩放"
+                  title="支持简称如 SUI / BTC；快捷键：/ 聚焦搜索，Esc 失焦；←/→ 平移 K 线，+/- 缩放"
                   placeholder="搜合约 SUIUSDT"
                   className="sym-header-search-input"
                   value={customSymInput}
@@ -2552,6 +4233,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     }
                   }}
                 />
+                <datalist id="futures-symbol-suggestions">
+                  {SUGGESTED_FUTURES_SYMBOLS.map((sym) => (
+                    <option key={sym} value={sym} />
+                  ))}
+                </datalist>
               </form>
             </div>
 
@@ -2839,10 +4525,23 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           {/* Chart Body */}
           <div className="chart-body">
             <div className="draw-bar">
-              <DrawBarIcons />
+              <DrawBarIcons
+                crosshairEnabled={crosshairEnabled}
+                onToggleCrosshair={() => setCrosshairEnabled((v) => !v)}
+                showMaLines={showMaLines}
+                onToggleMaLines={() => setShowMaLines((v) => !v)}
+                onZoomIn={() => setVisibleCount((prev) => Math.max(20, prev - 10))}
+                onZoomOut={() => setVisibleCount((prev) => Math.min(200, prev + 10))}
+                canResetView={panOffset > 0 || visibleCount !== 80}
+                onResetView={() => {
+                  setPanOffset(0);
+                  setVisibleCount(80);
+                }}
+              />
             </div>
             <div
-              style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden', cursor: 'crosshair' }}
+              ref={chartContainerRef}
+              style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden', cursor: crosshairEnabled ? 'crosshair' : 'grab', touchAction: 'pan-y' }}
               onMouseDown={(e) => {
                 dragRef.current = {
                   dragging: true,
@@ -2888,9 +4587,28 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   setHoverY(null);
                 }
               }}
-              onWheel={(e) => {
-                const delta = e.deltaY > 0 ? 10 : -10;
-                setVisibleCount((prev) => Math.min(200, Math.max(20, prev + delta)));
+              onTouchStart={(e) => {
+                if (e.touches.length !== 1) return;
+                touchDragRef.current = {
+                  active: true,
+                  startX: e.touches[0].clientX,
+                  startOffset: panOffset,
+                };
+              }}
+              onTouchMove={(e) => {
+                if (!touchDragRef.current.active || e.touches.length !== 1 || visibleBars.length === 0) return;
+                const rect = (canvasRef.current ?? e.currentTarget).getBoundingClientRect();
+                const plotW = Math.max(120, rect.width - 72);
+                const { candlePlotW } = computeChartPlotGeometry(plotW);
+                const dx = e.touches[0].clientX - touchDragRef.current.startX;
+                const barShift = Math.round((dx / candlePlotW) * visibleBars.length);
+                const maxOff = Math.max(0, klines.length - visibleCount);
+                setPanOffset(
+                  Math.min(maxOff, Math.max(0, touchDragRef.current.startOffset + barShift)),
+                );
+              }}
+              onTouchEnd={() => {
+                touchDragRef.current.active = false;
               }}
             >
               <canvas
@@ -2908,6 +4626,29 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   pointerEvents: 'none',
                 }}
               />
+
+              {(panOffset > 0 || visibleCount !== 80) && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => {
+                    setPanOffset(0);
+                    setVisibleCount(80);
+                  }}
+                  style={{
+                    position: 'absolute',
+                    right: 84,
+                    bottom: 84,
+                    zIndex: 3,
+                    background: 'var(--color-BasicBg)',
+                    borderColor: 'var(--color-PrimaryYellow)',
+                    color: 'var(--color-PrimaryYellow)',
+                  }}
+                >
+                  回到最新
+                </button>
+              )}
 
               {/* OHLCV + MA HUD */}
               {inspectedBar && (
@@ -2963,7 +4704,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                       </span>
                     )}
                     {inspectedMa25 !== null && (
-                      <span style={{ color: '#EB40B5' }}>
+                      <span style={{ color: settings.theme === 'Light' ? '#B81D8A' : '#EB40B5' }}>
                         MA(25) {formatByPrecision(inspectedMa25, symbolSpec.price_precision)}
                       </span>
                     )}
@@ -3129,1172 +4870,76 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         </div>
 
         {/* Bottom Panel */}
-        <div ref={bottomPanelRef} className="f-panel f-bottom-panel" style={{ minHeight: 150 }}>
-          <div
-            role="tablist"
-            aria-label="合约工作台底部面板"
-            onKeyDown={handleTablistKeyDown}
-            style={{
-              minHeight: 36,
-              padding: '4px 12px',
-              borderBottom: '1px solid var(--color-LineSubtle)',
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              flexWrap: 'wrap',
-            }}
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={bottomTab === 'watched_positions'}
-              tabIndex={bottomTab === 'watched_positions' ? 0 : -1}
-              className={`bn-pill-tab ${bottomTab === 'watched_positions' ? 'active' : ''}`}
-              onClick={() => onChangeBottomTab('watched_positions')}
-            >
-              监控带单持仓 ({allWatchedPositions.length})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={bottomTab === 'alerts'}
-              tabIndex={bottomTab === 'alerts' ? 0 : -1}
-              className={`bn-pill-tab ${bottomTab === 'alerts' ? 'active' : ''}`}
-              onClick={() => onChangeBottomTab('alerts')}
-            >
-              最近信号与电话触发日志 ({alertHistory.length})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={bottomTab === 'personal_compare'}
-              tabIndex={bottomTab === 'personal_compare' ? 0 : -1}
-              className={`bn-pill-tab ${bottomTab === 'personal_compare' ? 'active' : ''}`}
-              onClick={() => onChangeBottomTab('personal_compare')}
-            >
-              个人仓位对照
-              {!settings.personal_readonly_api_enabled
-                ? ' (未启用)'
-                : comparisonReport
-                  ? ` (${comparisonReport.warning_count > 0 ? `${comparisonReport.warning_count}偏差` : '已对齐'})`
-                  : ''}
-            </button>
-          </div>
-          {bottomTab === 'alerts' && (
-            alertHistory.length === 0 ? (
-              <div style={{ padding: 12 }}>
-                <div
-                  style={{
-                    background: 'var(--color-CardBg)',
-                    border: '1px solid var(--color-Line)',
-                    borderRadius: 8,
-                    padding: 14,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 12,
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <b style={{ fontSize: 13 }}>暂无信号与电话触发记录</b>
-                    <span style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
-                      先在「跟单交易」添加监控带单员，并在通知中枢配置微信、飞书或语音电话；触发开平仓或异动时会自动记录于此。
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    <button
-                      type="button"
-                      className="bn-btn-yellow"
-                      onClick={onNavigateCopy}
-                    >
-                      前往跟单大厅添加监控
-                    </button>
-                    <button
-                      type="button"
-                      className="bn-btn-gray"
-                      onClick={() => onOpenDrawer('notify')}
-                    >
-                      打开通知配置
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="bn-table-scroll">
-                <table className="bn-tbl num">
-                  <thead>
-                    <tr>
-                      <th>时间</th>
-                      <th>标的</th>
-                      <th>事件标题</th>
-                      <th>摘要</th>
-                      <th>已投递通道</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {alertHistory.map((item) => (
-                      <tr key={item.event.id}>
-                        <td>
-                          {formatTimeZh(item.event.timestamp_ms)}
-                        </td>
-                        <td>
-                          <b>{item.event.symbol ?? 'SYS'}</b>
-                        </td>
-                        <td style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
-                          {item.event.title}
-                        </td>
-                        <td>{item.event.summary}</td>
-                        <td>{formatDeliveredChannelsZh(item.delivered_channels, settings.popup_enabled)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )
-          )}
-
-          {bottomTab === 'watched_positions' && (
-            allWatchedPositions.length === 0 ? (
-              <div style={{ padding: 12 }}>
-                <div
-                  style={{
-                    background: 'var(--color-CardBg)',
-                    border: '1px solid var(--color-Line)',
-                    borderRadius: 8,
-                    padding: 14,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 12,
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <b style={{ fontSize: 13 }}>
-                      {watchedTraders.length === 0
-                        ? '暂未添加监控带单员'
-                        : `已监控 ${watchedTraders.length} 位带单员，当前暂无持仓`}
-                    </b>
-                    <span style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
-                      {watchedTraders.length === 0
-                        ? '前往「跟单交易」将带单员加入重点监控后，本表会实时汇总其公开与穿透持仓，并在开平仓时毫秒级提醒。'
-                        : '当前监控的带单员暂无未平仓合约，可前往「跟单交易」查看更多带单员或查看历史操作。'}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="bn-btn-yellow"
-                    onClick={onNavigateCopy}
-                  >
-                    前往跟单交易添加监控
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="bn-table-scroll">
-                <table className="bn-tbl num">
-                  <thead>
-                    <tr>
-                      <th>带单员</th>
-                      <th>合约</th>
-                      <th>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          <span>方向 · 面板杠杆</span>
-                          <HelpTip
-                            label="方向 · 面板杠杆"
-                            text="面板杠杆仅决定初始保证金占用，不等于账户真实风控杠杆；数字前带 ~ 波浪号表示带单员隐藏了配置，该倍数为反推估算。"
-                          />
-                        </span>
-                      </th>
-                      <th>持仓数量</th>
-                      <th>开仓均价</th>
-                      <th>标记价格</th>
-                      <th>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          <span>未实现盈亏 (保证金回报率)</span>
-                          <HelpTip
-                            label="未实现盈亏 (保证金回报率)"
-                            text="按当前标记价格估算的浮动盈亏金额；括号内百分比按面板杠杆占用保证金计算，面板杠杆越高百分比越放大，不代表真实账户总收益率。"
-                          />
-                        </span>
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {allWatchedPositions.map((row) => (
-                      <tr
-                        key={`${row.portfolioId}-${row.pos.symbol}-${row.pos.side}`}
-                        {...interactiveRowProps(
-                          `切换至 ${row.pos.symbol} 并对标 ${row.nickname}`,
-                          () => {
-                            onChangeSymbol(row.pos.symbol.toUpperCase());
-                            onChangeBenchmarkTrader(row.portfolioId);
-                          },
-                        )}
-                      >
-                        <td style={{ fontWeight: 600 }}>{row.nickname}</td>
-                        <td>
-                          <b>{row.pos.symbol}</b>{' '}
-                          {row.pos.is_hidden_penetrated && (
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                              <span className="bn-badge-tag">隐藏已穿透</span>
-                              <HelpTip
-                                label="隐藏已穿透"
-                                text="带单员关闭了公开持仓展示；本终端通过回放近 60 天历史成交与平仓流水反推还原其当前疑似在途持仓。"
-                              />
-                            </span>
-                          )}
-                        </td>
-                        <td
-                          style={{
-                            color: row.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                            fontWeight: 600,
-                          }}
-                        >
-                          {row.pos.side === 'Long' ? '做多' : '做空'}{' '}
-                          {row.pos.leverage
-                            ? `${row.pos.leverage_inferred ? '~' : ''}${row.pos.leverage}x`
-                            : '全仓'}
-                        </td>
-                        <td
-                          style={{
-                            color: row.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                          }}
-                        >
-                          {row.pos.side === 'Long' ? '+' : '-'}
-                          {formatSmartQty(row.pos.qty, row.pos.symbol)}
-                        </td>
-                        <td>
-                          {formatSmartPrice(row.pos.entry_price, undefined, row.pos.symbol)}
-                        </td>
-                        <td>
-                          {formatSmartPrice(row.pos.mark_price, undefined, row.pos.symbol)}
-                        </td>
-                        <td
-                          style={{
-                            color:
-                              isFiniteNumber(row.pos.unrealized_pnl) &&
-                              isDisplayNonNegative(row.pos.unrealized_pnl, 2)
-                                ? 'var(--color-Buy)'
-                                : 'var(--color-Sell)',
-                            fontWeight: 600,
-                          }}
-                        >
-                          {isFiniteNumber(row.pos.unrealized_pnl) &&
-                          isDisplayNonNegative(row.pos.unrealized_pnl, 2)
-                            ? '+'
-                            : ''}
-                          {formatLocaleNumber(row.pos.unrealized_pnl, {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })}{' '}
-                          USDT ({formatSignedPct(row.pos.roe_pct, 2)})
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )
-          )}
-
-          {bottomTab === 'personal_compare' && (
-            <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {!settings.personal_readonly_api_enabled ? (
-                <div
-                  style={{
-                    background: 'var(--color-CardBg)',
-                    border: '1px solid var(--color-Line)',
-                    borderRadius: 8,
-                    padding: 14,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 12,
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <b style={{ fontSize: 13 }}>个人只读 API 仓位对照默认关闭</b>
-                    <span style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
-                      仅在主动开启并配置只读 API Key 后，才会在本机加密沙盒内拉取您的个人持仓并与带单员做等比偏差核对。
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="bn-btn-yellow"
-                    onClick={() => onOpenDrawer('api')}
-                  >
-                    配置只读个人 API
-                  </button>
-                </div>
-              ) : (
-                <>
-                  <div
-                    className="num"
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
-                      <span>
-                        对标带单员：<b>{comparisonReport?.trader_nickname ?? activeBenchSnap?.nickname ?? '--'}</b>
-                      </span>
-                      <span>
-                        目标比例：<b>{Math.round(copyRatio * 100)}%</b>
-                      </span>
-                      {comparisonReport && (
-                        <>
-                          <span>
-                            个人权益 / 杠杆：
-                            <b>
-                              {formatCompactDollar(comparisonReport.personal_margin_balance_usdt)} ·{' '}
-                              {isFiniteNumber(comparisonReport.personal_effective_leverage)
-                                ? `${formatFixed(comparisonReport.personal_effective_leverage, 2)}x`
-                                : '--'}
-                            </b>
-                          </span>
-                          <span>
-                            带单权益 / 杠杆：
-                            <b>
-                              {formatCompactDollar(comparisonReport.trader_margin_balance_usdt)} ·{' '}
-                              {isFiniteNumber(comparisonReport.trader_effective_leverage)
-                                ? `${formatFixed(comparisonReport.trader_effective_leverage, 2)}x`
-                                : '--'}
-                            </b>
-                          </span>
-                          <span style={{ color: comparisonReport.warning_count > 0 ? 'var(--color-Sell)' : 'var(--color-Buy)', fontWeight: 700 }}>
-                            已对齐 {comparisonReport.matched_count} · 偏差警报 {comparisonReport.warning_count}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <button
-                        type="button"
-                        className="bn-btn-yellow"
-                        disabled={comparingPersonal}
-                        onClick={() => void runPersonalComparison()}
-                      >
-                        {comparingPersonal ? '对照中...' : '刷新个人持仓对照'}
-                      </button>
-                      <button
-                        type="button"
-                        className="bn-btn-gray"
-                        onClick={() => onOpenDrawer('api')}
-                      >
-                        API 设置
-                      </button>
-                    </div>
-                  </div>
-
-                  {compareError && (
-                    <div
-                      style={{
-                        padding: '8px 10px',
-                        borderRadius: 6,
-                        background: 'var(--color-DepthSellBg)',
-                        border: '1px solid var(--color-Sell)',
-                        color: 'var(--color-Sell)',
-                        fontSize: 12,
-                      }}
-                    >
-                      {compareError}
-                    </div>
-                  )}
-
-                  <div className="bn-table-scroll">
-                    <table className="bn-tbl num">
-                      <thead>
-                        <tr>
-                          <th>合约</th>
-                          <th>方向</th>
-                          <th>
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                              <span>状态</span>
-                              <HelpTip
-                                label="持仓偏差状态"
-                                text="已对齐：仓位比例一致；漏跟缺口：带单已开而您未跟；防漏平：带单员已平仓但您仍持有，需防忘记平仓；超配重仓/欠配少跟：实际仓位高于或低于目标比例。"
-                              />
-                            </span>
-                          </th>
-                          <th>带单仓位 (占比)</th>
-                          <th>个人仓位 (占比)</th>
-                          <th>
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                              <span>占比偏差</span>
-                              <HelpTip
-                                label="占比偏差"
-                                text="对比您的个人持仓占比与带单员目标跟单比例之间的差异：超出为超配重仓，不足为欠配少跟。"
-                              />
-                            </span>
-                          </th>
-                          <th>均价滑点</th>
-                          <th>诊断建议</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {(comparisonReport?.rows ?? []).map((row) => {
-                          const statusBadge =
-                            row.status === 'Matched'
-                              ? { text: '已对齐', color: 'var(--color-Buy)', bg: 'var(--color-DepthBuyBg)' }
-                              : row.status === 'DirectionConflict'
-                                ? { text: '方向相反', color: 'var(--color-Sell)', bg: 'var(--color-DepthSellBg)' }
-                                : row.status === 'MissingCopy'
-                                  ? { text: '漏跟缺口', color: 'var(--color-PrimaryYellow)', bg: 'var(--color-Input)' }
-                                  : row.status === 'ExtraPersonal'
-                                    ? { text: '防漏平', color: 'var(--color-Sell)', bg: 'var(--color-DepthSellBg)' }
-                                    : row.status === 'OverAllocated'
-                                      ? { text: '超配重仓', color: 'var(--color-Sell)', bg: 'var(--color-DepthSellBg)' }
-                                      : { text: '欠配少跟', color: 'var(--color-PrimaryYellow)', bg: 'var(--color-Input)' };
-                          return (
-                            <tr
-                              key={`${row.symbol}-${row.side}`}
-                              {...interactiveRowProps(`切换至 ${row.symbol} 合约图`, () =>
-                                onChangeSymbol(row.symbol.toUpperCase()),
-                              )}
-                            >
-                              <td>
-                                <b>{row.symbol}</b>
-                              </td>
-                              <td
-                                style={{
-                                  color: row.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                                  fontWeight: 600,
-                                }}
-                              >
-                                {row.side === 'Long' ? '做多' : '做空'}
-                              </td>
-                              <td>
-                                <span
-                                  style={{
-                                    padding: '2px 7px',
-                                    borderRadius: 4,
-                                    fontSize: 11,
-                                    fontWeight: 700,
-                                    color: statusBadge.color,
-                                    background: statusBadge.bg,
-                                  }}
-                                >
-                                  {statusBadge.text}
-                                </span>
-                              </td>
-                              <td>
-                                {isFiniteNumber(row.trader_qty) && row.trader_qty > 0
-                                  ? `${formatSmartQty(row.trader_qty, row.symbol)} (${formatPct(row.trader_weight_pct, 1)})`
-                                  : '--'}
-                              </td>
-                              <td>
-                                {isFiniteNumber(row.personal_qty) && row.personal_qty > 0
-                                  ? `${formatSmartQty(row.personal_qty, row.symbol)} (${formatPct(row.personal_weight_pct, 1)})`
-                                  : '--'}
-                              </td>
-                              <td
-                                style={{
-                                  color:
-                                    isFiniteNumber(row.weight_diff_pct) && Math.abs(row.weight_diff_pct) <= 3
-                                      ? 'var(--color-Buy)'
-                                      : 'var(--color-Sell)',
-                                  fontWeight: 600,
-                                }}
-                              >
-                                {formatSignedPct(row.weight_diff_pct, 1)}
-                              </td>
-                              <td>
-                                {formatSignedPct(row.entry_slippage_pct, 2)}
-                              </td>
-                              <td style={{ color: 'var(--color-SecondaryText)', maxWidth: 260 }}>
-                                {row.summary}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                        {comparisonReport && comparisonReport.rows.length === 0 && (
-                          <tr>
-                            <td colSpan={8} style={{ color: 'var(--color-TertiaryText)' }}>
-                              双方当前均无活跃合约持仓。
-                            </td>
-                          </tr>
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-        </div>
+        <MemoFuturesBottomPanel
+          bottomPanelRef={bottomPanelRef}
+          bottomTab={bottomTab}
+          onChangeBottomTab={onChangeBottomTab}
+          allWatchedPositions={allWatchedPositions}
+          watchedTradersCount={watchedTraders.length}
+          alertHistory={alertHistory}
+          popupEnabled={settings.popup_enabled}
+          personalReadonlyApiEnabled={settings.personal_readonly_api_enabled}
+          comparisonReport={comparisonReport}
+          compareError={compareError}
+          comparingPersonal={comparingPersonal}
+          activeBenchNickname={activeBenchSnap?.nickname ?? null}
+          copyRatio={copyRatio}
+          onRunPersonalComparison={stableRunPersonalComparison}
+          onChangeSymbol={onChangeSymbol}
+          onChangeBenchmarkTrader={onChangeBenchmarkTrader}
+          onNavigateCopy={onNavigateCopy}
+          onOpenDrawer={onOpenDrawer}
+        />
       </div>
 
       {/* Middle 260px Column: OrderBook + [市场异动 | 最新成交] */}
-      <div className="mid-ob-col" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-        <div className="f-panel" style={{ paddingBottom: 6 }}>
-          <div
-            style={{
-              height: 34,
-              padding: '0 12px',
-              borderBottom: '1px solid var(--color-LineSubtle)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-            }}
-          >
-            <span className="bn-pill-tab active">订单簿</span>
-            <span className="num" style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
-              {activeSymbolNorm}
-            </span>
-          </div>
-          <div
-            style={{
-              height: 30,
-              padding: '0 12px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-            }}
-          >
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              <button
-                type="button"
-                aria-label="买卖盘双显"
-                onClick={() => setDepthMode('both')}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  cursor: 'pointer',
-                  opacity: depthMode === 'both' ? 1 : 0.45,
-                }}
-              >
-                <DepthBothIcon />
-              </button>
-              <button
-                type="button"
-                aria-label="仅看买盘"
-                onClick={() => setDepthMode('bid')}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  cursor: 'pointer',
-                  opacity: depthMode === 'bid' ? 1 : 0.45,
-                }}
-              >
-                <DepthBidOnlyIcon />
-              </button>
-              <button
-                type="button"
-                aria-label="仅看卖盘"
-                onClick={() => setDepthMode('ask')}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  cursor: 'pointer',
-                  opacity: depthMode === 'ask' ? 1 : 0.45,
-                }}
-              >
-                <DepthAskOnlyIcon />
-              </button>
-            </div>
-            <select
-              aria-label="盘口聚合精度"
-              value={tickMult}
-              onChange={(e) => setTickMult(Number(e.target.value))}
-              style={{
-                background: 'transparent',
-                border: 'none',
-                color: 'var(--color-PrimaryText)',
-                fontSize: 11,
-                fontWeight: 600,
-              }}
-            >
-              {[1, 10, 100].map((m) => (
-                <option key={m} value={m} style={{ background: 'var(--color-BasicBg)' }}>
-                  {formatFixed(
-                    symbolSpec.tick_size * m,
-                    clampPrecision(symbolSpec.price_precision - Math.log10(m), 1, 20),
-                  )}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="ob-row ob-head-row" style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-            <span title={`价格(${symbolSpec.quote_asset})`}>价格({symbolSpec.quote_asset})</span>
-            <span style={{ textAlign: 'right' }} title={`数量(${symbolSpec.base_asset})`}>
-              数量({symbolSpec.base_asset})
-            </span>
-            <span style={{ textAlign: 'right' }}>合计</span>
-          </div>
-
-          {depthMode !== 'bid' && (
-            <div className="num">
-              {askRows.map((row) => (
-                <div key={`ask-${row.price}`} className="ob-row">
-                  <div
-                    className="ob-bar"
-                    style={{
-                      width: `${Math.min(100, Math.max(0, (row.total / maxObTotal) * 100))}%`,
-                      background: 'var(--color-DepthSellBg)',
-                    }}
-                  />
-                  <span style={{ color: 'var(--color-Sell)', zIndex: 1 }}>
-                    {formatByPrecision(row.price, symbolSpec.price_precision)}
-                  </span>
-                  <span style={{ textAlign: 'right', zIndex: 1 }}>
-                    {formatSmartQty(row.qty, activeSymbolNorm, symbolSpec.quantity_precision)}
-                  </span>
-                  <span style={{ textAlign: 'right', zIndex: 1 }}>
-                    {formatSmartQty(row.total, activeSymbolNorm, symbolSpec.quantity_precision)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div
-            className="num"
-            style={{
-              height: 36,
-              padding: '0 12px',
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              fontSize: 17,
-              fontWeight: 700,
-              color:
-                refPrice > 0
-                  ? isDisplayNonNegative(priceChangePct, 2)
-                    ? 'var(--color-Buy)'
-                    : 'var(--color-Sell)'
-                  : 'var(--color-TertiaryText)',
-            }}
-          >
-            {refPrice > 0 ? formatByPrecision(refPrice, symbolSpec.price_precision) : '--'}
-          </div>
-
-          {depthMode !== 'ask' && (
-            <div className="num">
-              {bidRows.map((row) => (
-                <div key={`bid-${row.price}`} className="ob-row">
-                  <div
-                    className="ob-bar"
-                    style={{
-                      width: `${Math.min(100, Math.max(0, (row.total / maxObTotal) * 100))}%`,
-                      background: 'var(--color-DepthBuyBg)',
-                    }}
-                  />
-                  <span style={{ color: 'var(--color-Buy)', zIndex: 1 }}>
-                    {formatByPrecision(row.price, symbolSpec.price_precision)}
-                  </span>
-                  <span style={{ textAlign: 'right', zIndex: 1 }}>
-                    {formatSmartQty(row.qty, activeSymbolNorm, symbolSpec.quantity_precision)}
-                  </span>
-                  <span style={{ textAlign: 'right', zIndex: 1 }}>
-                    {formatSmartQty(row.total, activeSymbolNorm, symbolSpec.quantity_precision)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {askRows.length === 0 && bidRows.length === 0 && (
-            <div style={{ padding: '12px', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-              等待 {activeSymbolNorm} 实时盘口深度...
-            </div>
-          )}
-        </div>
-
-        {/* Bottom Middle Box: [市场异动 | 最新成交] */}
-        <div className="f-panel" style={{ flex: 1, padding: '8px 12px', overflowY: 'auto' }}>
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              marginBottom: 8,
-              gap: 4,
-            }}
-          >
-            <div role="tablist" aria-label="盘口动态切换" onKeyDown={handleTablistKeyDown} style={{ display: 'flex', gap: 4 }}>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={midTab === 'anomaly'}
-                tabIndex={midTab === 'anomaly' ? 0 : -1}
-                className={`bn-pill-tab ${midTab === 'anomaly' ? 'active' : ''}`}
-                onClick={() => setMidTab('anomaly')}
-              >
-                市场异动
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={midTab === 'trades'}
-                tabIndex={midTab === 'trades' ? 0 : -1}
-                className={`bn-pill-tab ${midTab === 'trades' ? 'active' : ''}`}
-                onClick={() => setMidTab('trades')}
-              >
-                最新成交
-              </button>
-            </div>
-            <button type="button" className="bn-tiny-btn" onClick={() => onNavigateData(activeSymbolNorm)}>
-              全部异动
-            </button>
-          </div>
-
-          {midTab === 'anomaly' ? (
-            <div className="num" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {sortElfAnomaliesDesc(elfAnomalies)
-                .slice(0, 6)
-                .map((item) => {
-                  const bullish = isElfItemBullish(item);
-                  return (
-                    <div
-                      key={item.id}
-                      style={{
-                        padding: '4px 6px',
-                        borderRadius: 4,
-                        background: 'var(--color-CardBg)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 2,
-                      }}
-                    >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
-                        <b style={{ color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                          {item.symbol}
-                        </b>
-                        <span style={{ color: 'var(--color-TertiaryText)' }}>
-                          {formatTimeZh(item.timestamp_ms)}
-                        </span>
-                      </div>
-                      <div
-                        style={{
-                          fontSize: 11,
-                          color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                        }}
-                      >
-                        {item.headline}
-                      </div>
-                    </div>
-                  );
-                })}
-              {elfAnomalies.length === 0 && (
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>
-                    <b>{activeSymbolNorm}</b> 实时异动扫描
-                  </span>
-                  <span
-                    style={{
-                      color: refPrice > 0 ? 'var(--color-Buy)' : 'var(--color-TertiaryText)',
-                    }}
-                  >
-                    {refPrice > 0 ? '监控活跃' : '等待行情流...'}
-                  </span>
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="num" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-              <div
-                className="ob-trade-row"
-                style={{
-                  color: 'var(--color-TertiaryText)',
-                  paddingBottom: 2,
-                }}
-              >
-                <span>价格</span>
-                <span style={{ textAlign: 'right' }} title={`数量(${symbolSpec.base_asset})`}>
-                  数量({symbolSpec.base_asset})
-                </span>
-                <span style={{ textAlign: 'right' }}>时间</span>
-              </div>
-              {recentTrades.slice(0, 14).map((tr) => (
-                <div
-                  key={`${tr.id}-${tr.timestamp_ms}`}
-                  className="ob-trade-row"
-                >
-                  <span
-                    style={{
-                      color: tr.is_buyer_maker ? 'var(--color-Sell)' : 'var(--color-Buy)',
-                    }}
-                  >
-                    {formatByPrecision(tr.price, symbolSpec.price_precision)}
-                  </span>
-                  <span style={{ textAlign: 'right' }}>
-                    {formatSmartQty(tr.qty, activeSymbolNorm, symbolSpec.quantity_precision)}
-                  </span>
-                  <span style={{ textAlign: 'right', color: 'var(--color-TertiaryText)' }}>
-                    {formatTimeZh(tr.timestamp_ms)}
-                  </span>
-                </div>
-              ))}
-              {recentTrades.length === 0 && (
-                <div style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                  等待 {activeSymbolNorm} 逐笔成交流...
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
+      <MemoOrderBookColumn
+        activeSymbolNorm={activeSymbolNorm}
+        symbolSpec={symbolSpec}
+        depth={depth}
+        recentTrades={recentTrades}
+        depthMode={depthMode}
+        onChangeDepthMode={setDepthMode}
+        tickMult={tickMult}
+        onChangeTickMult={setTickMult}
+        midTab={midTab}
+        onChangeMidTab={setMidTab}
+        refPrice={refPrice}
+        priceChangePct={priceChangePct}
+        elfAnomalies={elfAnomalies}
+        onNavigateData={onNavigateData}
+        onChangeSymbol={onChangeSymbol}
+      />
 
       {/* Right 300px Column: Symbol-Aware Proportional Copy Sizer (Calc Only) */}
-      <div
-        className="f-panel"
-        style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}
-      >
-        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-          <span className="bn-tiny-btn" style={{ display: 'inline-flex', alignItems: 'center' }}>
-            全仓
-          </span>
-          <span
-            className="bn-tiny-btn num"
-            style={{ display: 'inline-flex', alignItems: 'center' }}
-            title={
-              activeBenchSymPos?.leverage
-                ? '带单员该币种面板杠杆（仅决定初始保证金占用，不等于真实账户风控杠杆）'
-                : '带单员当前无该币种固定面板杠杆，按动态净值比例估算'
-            }
-          >
-            {activeBenchSymPos?.leverage
-              ? `面板 ${activeBenchSymPos.leverage_inferred ? '~' : ''}${activeBenchSymPos.leverage}x`
-              : '动态'}
-          </span>
-          <span
-            className="bn-tiny-btn"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--color-PrimaryYellow)' }}
-          >
-            <span>纯算仓辅助</span>
-            <HelpTip
-              label="纯算仓辅助"
-              text="仅根据参考本金、跟单比例与实时行情计算建议开仓数量和止损风险额，不会自动下单或动用账户资金。"
-            />
-          </span>
-        </div>
-
-        <div style={{ fontWeight: 700, fontSize: 13 }}>
-          {activeSymbolNorm} 等比跟单仓位计算器
-        </div>
-
-        {benchTraderCandidates.length > 0 && (
-          <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-              <span style={{ color: 'var(--color-TertiaryText)' }}>对标带单员</span>
-              {activeBenchSnap && !isBenchWatched && (
-                <span
-                  className="micro-badge"
-                  style={{ color: 'var(--color-PrimaryYellow)', border: '1px solid var(--color-PrimaryYellow)' }}
-                >
-                  示例对标（未监控）
-                </span>
-              )}
-            </div>
-            <select
-              aria-label="对标带单员"
-              className="ct-select"
-              style={{ width: '100%', height: 34, fontSize: 12 }}
-              value={activeBenchSnap?.portfolio_id ?? ''}
-              onChange={(e) => onChangeBenchmarkTrader(e.target.value)}
-            >
-              {benchTraderCandidates.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.nickname}
-                  {!item.isWatched ? ' [示例/未监控]' : ''} (保证金 {formatCompactDollar(item.snap.margin_balance_usdt)})
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-
-        <div>
-          <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>我的参考本金</div>
-          <div className="bn-field num">
-              <input
-                aria-label="我的参考本金"
-                maxLength={16}
-                value={capitalInput}
-                onChange={(e) => setCapitalInput(e.target.value)}
-              />
-              <span>USDT</span>
-            </div>
-            {capitalValidationError && (
-              <div style={{ color: 'var(--color-Sell)', fontSize: 11, marginTop: 4 }}>
-                {capitalValidationError}
-              </div>
-            )}
-          </div>
-
-        <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--color-TertiaryText)' }}>
-            <span>跟单比例</span>
-            <span className="num" style={{ color: 'var(--color-PrimaryText)' }}>
-              {Math.round(copyRatio * 100)}%
-            </span>
-          </div>
-          <div className="diamond-slider">
-            {[0.25, 0.5, 0.75, 1.0, 1.25].map((r) => (
-              <button
-                key={r}
-                type="button"
-                aria-label={`跟单比例 ${r}`}
-                className={`d-stop ${copyRatio >= r ? 'active' : ''}`}
-                onClick={() => setCopyRatio(r)}
-              />
-            ))}
-          </div>
-        </div>
-
-        <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
-            <span>止损幅度假设</span>
-            <span style={{ fontSize: 11 }}>用于估算止损风险额</span>
-          </div>
-          <div className="bn-field num" style={{ height: 34 }}>
-            <input
-              aria-label="止损幅度假设"
-              maxLength={8}
-              value={stopLossPctInput}
-              onChange={(e) => setStopLossPctInput(e.target.value)}
-            />
-            <span>%</span>
-          </div>
-          {stopLossValidationError && (
-            <div style={{ color: 'var(--color-Sell)', fontSize: 11, marginTop: 4 }}>
-              {stopLossValidationError}
-            </div>
-          )}
-        </div>
-
-        <div
-          className="num"
-          style={{
-            background: 'var(--color-CardBg)',
-            borderRadius: 8,
-            padding: 12,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 7,
-          }}
-        >
-          <div className="f-sizer-row">
-            <span className="f-sizer-label">带单员保证金余额</span>
-            <span style={{ marginLeft: 'auto', textAlign: 'right' }}>
-              {activeBenchSnap && isFiniteNumber(activeBenchSnap.margin_balance_usdt)
-                ? `${formatLocaleNumber(activeBenchSnap.margin_balance_usdt, { maximumFractionDigits: 2 })} USDT`
-                : '--'}
-            </span>
-          </div>
-          <div className="f-sizer-row">
-            <span className="f-sizer-label">
-              <span>全账户动态杠杆</span>
-              <HelpTip
-                label="全账户动态杠杆"
-                text="带单员全账户所有持仓名义价值合计 ÷ 动态保证金权益；单币算仓以该币种实际持仓占比为准，未持仓该币时回退按此倍数估算。"
-              />
-            </span>
-            {activeBenchSnap ? (
-              isBenchInfiniteLev ? (
-                <b style={{ color: 'var(--color-Sell)', flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto' }}>高危 (∞)</b>
-              ) : isFiniteNumber(rawBenchEffLev) && rawBenchEffLev > 0 ? (
-                <b
-                  style={{
-                    color: rawBenchEffLev >= 10 ? 'var(--color-Sell)' : 'var(--color-Buy)',
-                    flexShrink: 0,
-                    whiteSpace: 'nowrap',
-                    marginLeft: 'auto',
-                  }}
-                >
-                  ~{formatFixed(rawBenchEffLev, 2)}x
-                </b>
-              ) : (
-                <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>0.00x (当前空仓，暂不开仓)</span>
-              )
-            ) : (
-              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>未选带单员 (按 1.00x 估算)</span>
-            )}
-          </div>
-          {activeBenchSymPos && isFiniteNumber(symbolEffLev) && symbolEffLev > 0 && (
-            <div className="f-sizer-row">
-              <span className="f-sizer-label">
-                <span>本币等效杠杆</span>
-                <HelpTip
-                  label="本币等效杠杆"
-                  text="当前单币持仓名义价值 ÷ 带单员保证金余额；右侧同时列出按跟单比例折算后的实际开仓倍数（折合名义价值 ÷ 我的参考本金）。"
-                />
-              </span>
-              <span style={{ flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>
-                <b style={{ color: 'var(--color-PrimaryYellow)' }}>{formatFixed(symbolEffLev, 2)}x</b>
-                {capitalNum > 0 && (
-                  <span style={{ color: 'var(--color-SecondaryText)', marginLeft: 4 }}>
-                    (实开 {formatFixed(sizingResult.effective_ratio_leverage, 2)}x)
-                  </span>
-                )}
-              </span>
-            </div>
-          )}
-          {activeBenchSnap && !activeBenchSymPos && (
-            <div
-              style={{
-                fontSize: 11,
-                lineHeight: '16px',
-                color: isBenchInfiniteLev ? 'var(--color-Sell)' : 'var(--color-PrimaryYellow)',
-                background: 'var(--color-BasicBg)',
-                border: '1px solid var(--color-Line)',
-                borderRadius: 6,
-                padding: '6px 8px',
-              }}
-            >
-              该带单员当前无 {activeSymbolNorm} 持仓；
-              {isBenchInfiniteLev
-                ? '当前账户为纯浮盈/零净值高危状态 (∞)，算仓按 1.00x 保守估算，请谨慎核对爆仓风险'
-                : benchmarkEffLev > 0
-                  ? `以下按其全账户总有效杠杆 (~${formatFixed(benchmarkEffLev, 2)}x) 推算，非 ${activeSymbolNorm} 实盘仓位`
-                  : '当前账户总有效杠杆为 0.00x（空仓），暂不建议跟随开仓'}
-            </div>
-          )}
-          {!activeBenchSnap && (
-            <div
-              style={{
-                fontSize: 11,
-                lineHeight: '16px',
-                color: 'var(--color-SecondaryText)',
-                background: 'var(--color-BasicBg)',
-                border: '1px solid var(--color-Line)',
-                borderRadius: 6,
-                padding: '6px 8px',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                gap: 6,
-              }}
-            >
-              <span>未选定对标带单员：当前仅按参考本金 × 跟单比例估算</span>
-              <button
-                type="button"
-                className="bn-tiny-btn"
-                style={{ color: 'var(--color-PrimaryYellow)', flexShrink: 0 }}
-                onClick={onNavigateCopy}
-              >
-                去选带单员
-              </button>
-            </div>
-          )}
-          <div className="f-sizer-row">
-            <span className="f-sizer-label">建议开仓数量</span>
-            <b style={{ color: 'var(--color-PrimaryYellow)', fontSize: 13, marginLeft: 'auto', textAlign: 'right' }}>
-              {refPrice > 0 && isFiniteNumber(sizingResult.suggested_qty)
-                ? `${formatFixed(sizingResult.suggested_qty, clampPrecision(symbolSpec.quantity_precision, 3, 20))} ${symbolSpec.base_asset}`
-                : '--'}
-            </b>
-          </div>
-          <div className="f-sizer-row">
-            <span className="f-sizer-label">折合名义价值</span>
-            <span style={{ marginLeft: 'auto', textAlign: 'right' }}>
-              {isFiniteNumber(sizingResult.suggested_notional_usdt)
-                ? `${formatLocaleNumber(sizingResult.suggested_notional_usdt, {
-                    maximumFractionDigits: 2,
-                  })} USDT`
-                : '--'}
-            </span>
-          </div>
-          <div className="f-sizer-row">
-            <span className="f-sizer-label">止损风险额</span>
-            {(() => {
-              const hasRisk =
-                isFiniteNumber(sizingResult.stop_loss_risk_usdt) &&
-                !isDisplayZero(sizingResult.stop_loss_risk_usdt, 2) &&
-                sizingResult.stop_loss_risk_usdt > 0;
-              return (
-                <b
-                  style={{
-                    color: hasRisk ? 'var(--color-Sell)' : 'var(--color-SecondaryText)',
-                    marginLeft: 'auto',
-                    textAlign: 'right',
-                  }}
-                >
-                  {isFiniteNumber(sizingResult.stop_loss_risk_usdt) &&
-                  isFiniteNumber(sizingResult.stop_loss_capital_pct)
-                    ? `${hasRisk ? '-' : ''}${formatLocaleNumber(sizingResult.stop_loss_risk_usdt, {
-                        maximumFractionDigits: 2,
-                      })} USDT (占本金 ${formatFixed(sizingResult.stop_loss_capital_pct, 2)}%)`
-                    : '--'}
-                </b>
-              );
-            })()}
-          </div>
-          {isFiniteNumber(entryDiffPct) && activeBenchSymPos && (
-            <div className="f-sizer-row">
-              <span className="f-sizer-label">
-                距带单均价 ({formatByPrecision(activeBenchSymPos.entry_price, symbolSpec.price_precision)})
-              </span>
-              <span
-                style={{
-                  color: isDisplayNonNegative(entryDiffPct, 2)
-                    ? 'var(--color-Buy)'
-                    : 'var(--color-Sell)',
-                  marginLeft: 'auto',
-                  textAlign: 'right',
-                }}
-              >
-                {formatSignedPct(entryDiffPct, 2)}
-              </span>
-            </div>
-          )}
-          <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
-            合约精度: 步长 {symbolSpec.step_size} {symbolSpec.base_asset} · 最小额 {symbolSpec.min_notional} USDT
-          </div>
-        </div>
-
-        {sizingResult.warning && (
-          <div
-            style={{
-              padding: '8px 10px',
-              borderRadius: 6,
-              background: 'var(--color-DepthSellBg)',
-              border: '1px solid var(--color-Sell)',
-              color: 'var(--color-Sell)',
-              fontSize: 11,
-              lineHeight: '16px',
-            }}
-          >
-            {sizingResult.warning}
-          </div>
-        )}
-
-        {watchedTraders.length === 0 ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <button
-              type="button"
-              className="bn-btn-yellow"
-              style={{ width: '100%', height: 36 }}
-              onClick={onNavigateCopy}
-            >
-              第一步：前往跟单交易添加监控
-            </button>
-            <button
-              type="button"
-              className="bn-btn-gray"
-              style={{ width: '100%', height: 34 }}
-              onClick={() => onOpenDrawer('notify')}
-            >
-              配置飞书 / 微信 / 语音电话直呼
-            </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            className="bn-btn-yellow"
-            style={{ width: '100%', height: 36 }}
-            onClick={() => onOpenDrawer('notify')}
-          >
-            配置飞书 / 微信 / 语音电话直呼
-          </button>
-        )}
-      </div>
+      <MemoCopySizerColumn
+        activeSymbolNorm={activeSymbolNorm}
+        symbolSpec={symbolSpec}
+        refPrice={refPrice}
+        benchTraderCandidates={benchTraderCandidates}
+        activeBenchSnap={activeBenchSnap}
+        isBenchWatched={isBenchWatched}
+        onChangeBenchmarkTrader={onChangeBenchmarkTrader}
+        activeBenchSymPos={activeBenchSymPos}
+        isBenchInfiniteLev={isBenchInfiniteLev}
+        rawBenchEffLev={rawBenchEffLev}
+        benchmarkEffLev={benchmarkEffLev}
+        symbolEffLev={symbolEffLev}
+        capitalInput={capitalInput}
+        onChangeCapitalInput={setCapitalInput}
+        capitalValidationError={capitalValidationError}
+        capitalNum={capitalNum}
+        copyRatio={copyRatio}
+        onChangeCopyRatio={setCopyRatio}
+        stopLossPctInput={stopLossPctInput}
+        onChangeStopLossPctInput={setStopLossPctInput}
+        stopLossValidationError={stopLossValidationError}
+        sizingResult={sizingResult}
+        entryDiffPct={entryDiffPct}
+        watchedCount={watchedTraders.length}
+        onNavigateCopy={onNavigateCopy}
+        onOpenDrawer={onOpenDrawer}
+      />
     </main>
   );
 });

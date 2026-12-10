@@ -899,8 +899,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
                   PushPlus Token（微信推送 + 语音电话共用 · 当前：{formatSecretStatusLabel(secretStatus?.pushplus_token_masked)}）
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <div className="bn-field" style={{ flex: 1, height: 34 }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
                     <input
                       type="password"
                       placeholder="输入 PushPlus Token"
@@ -931,8 +931,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
                   喵提醒双保险 ID（当前：{formatSecretStatusLabel(secretStatus?.miaotixing_id_masked)}）
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <div className="bn-field" style={{ flex: 1, height: 34 }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
                     <input
                       type="password"
                       placeholder="输入喵提醒码 ID"
@@ -1057,8 +1057,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 />
               </label>
 
-              <div style={{ display: 'flex', gap: 8 }}>
-                <div className="bn-field" style={{ flex: 1, height: 34 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
                   <input
                     type="password"
                     placeholder="飞书 Webhook 地址"

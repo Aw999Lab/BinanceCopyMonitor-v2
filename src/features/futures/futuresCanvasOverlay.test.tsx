@@ -536,7 +536,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
           (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D'),
       )!;
       const axisTicks = recorder.getLatestFrameTextCalls().filter(
-        (c) => c.x === 694 && c.fillStyle === '#707A8A',
+        (c) => c.x === 694 && (c.fillStyle === '#96A0AD' || c.fillStyle === '#5E6673'),
       );
       // 4 non-colliding grid ticks remain visible, while the colliding middle tick is hidden
       expect(axisTicks.length).toBe(4);
@@ -651,7 +651,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
         ...recorder.getLatestFrameFillRectCalls(),
       ].filter((r) => r.x === 690 && r.w === 68 && (r.h === 18 || r.h === 15));
       const axisTicks = recorder.getLatestFrameTextCalls().filter(
-        (c) => c.x === 694 && c.fillStyle === '#707A8A',
+        (c) => c.x === 694 && (c.fillStyle === '#96A0AD' || c.fillStyle === '#5E6673'),
       );
       // Both the 1/4 tick (trader entry badge) and 3/4 tick (live price badge) must be hidden
       expect(axisTicks.length).toBeLessThanOrEqual(3);

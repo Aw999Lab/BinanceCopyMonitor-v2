@@ -75,7 +75,7 @@ const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
   {
     id: 'CompoundRollingExp',
     name: '小资金浮盈滚仓实验 (高风险)',
-    desc: '⚠️ 实验对比用：顺势浮盈 ≥ +1.5R 时分批金字塔加仓，实测高回撤/高爆仓率',
+    desc: '高风险实验对比用：顺势浮盈 ≥ +1.5R 时分批金字塔加仓，实测高回撤/高爆仓率',
   },
   {
     id: 'EventDrivenAoying',
@@ -440,6 +440,10 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     () =>
       reports.find((r) => r.preset === selectedReportPreset) ?? reports[0] ?? null,
     [reports, selectedReportPreset],
+  );
+  const activeEquityPolyline = useMemo(
+    () => (activeReport ? buildEquityPolyline(activeReport) : ''),
+    [activeReport],
   );
 
   const resolveValidatedRiskDraft = (actionLabel: string): StrategyConfig['risk'] | null => {
@@ -904,7 +908,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             type="button"
             onClick={() => void handleKillSwitch()}
             style={{
-              background: '#F6465D',
+              background: '#C92A42',
               color: '#FFFFFF',
               border: 'none',
               borderRadius: 6,
@@ -930,9 +934,9 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             padding: '8px 12px',
             borderRadius: 6,
             fontSize: 12,
-            background: errorMessage ? 'rgba(246, 70, 93, 0.12)' : 'rgba(46, 189, 133, 0.12)',
+            background: errorMessage ? 'var(--color-DepthSellBg)' : 'var(--color-DepthBuyBg)',
             color: errorMessage ? 'var(--color-Sell)' : 'var(--color-Buy)',
-            border: `1px solid ${errorMessage ? 'rgba(246, 70, 93, 0.35)' : 'rgba(46, 189, 133, 0.35)'}`,
+            border: `1px solid ${errorMessage ? 'var(--color-Sell)' : 'var(--color-Buy)'}`,
           }}
         >
           {errorMessage ?? statusMessage}
@@ -1170,7 +1174,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
 
             {activeReport && (
               <div className="as-backtest-split">
-                <div style={{ background: 'var(--color-Bg)', borderRadius: 6, padding: 12, minWidth: 0 }}>
+                <div style={{ background: 'var(--color-SecondaryBg)', borderRadius: 6, padding: 12, minWidth: 0 }}>
                   <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
                     资金曲线预览 · {activeReport.preset_label}（{formatNum(activeReport.initial_capital_usdt)} → {formatNum(activeReport.final_equity_usdt)} USDT）
                   </div>
@@ -1183,11 +1187,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                           : 'var(--color-Sell)'
                       }
                       strokeWidth="2"
-                      points={buildEquityPolyline(activeReport)}
+                      points={activeEquityPolyline}
                     />
                   </svg>
                 </div>
-                <div style={{ background: 'var(--color-Bg)', borderRadius: 6, padding: 12, maxHeight: 140, overflowY: 'auto', minWidth: 0 }}>
+                <div style={{ background: 'var(--color-SecondaryBg)', borderRadius: 6, padding: 12, maxHeight: 140, overflowY: 'auto', minWidth: 0 }}>
                   <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
                     最近回测模拟成交 ({activeReport.trades.length})
                   </div>

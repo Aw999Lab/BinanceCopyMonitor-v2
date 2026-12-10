@@ -66,6 +66,20 @@ interface SquareViewProps {
   resetToFeedSeq?: number;
 }
 
+const MemoSquareRichText = memo(function MemoSquareRichText({
+  text,
+  maxLen,
+}: {
+  text: string;
+  maxLen?: number;
+}) {
+  const segments = useMemo(() => {
+    const parsed = parseSquareTextSegments(text);
+    return maxLen ? truncateSquareSegments(parsed, maxLen).segments : parsed;
+  }, [text, maxLen]);
+  return <SquareRichText segments={segments} />;
+});
+
 function SquareRichText({ segments }: { segments: SquareTextSegment[] }) {
   return (
     <>
@@ -796,6 +810,25 @@ export const SquareView = memo(function SquareView({
     keywordFilter,
   ]);
 
+  const postPreviewById = useMemo(() => {
+    const map = new Map<
+      string,
+      { segments: SquareTextSegment[]; truncated: boolean; formattedTitle: string }
+    >();
+    for (const post of visiblePosts) {
+      const { segments, truncated } = truncateSquareSegments(
+        parseSquareTextSegments(post.body),
+        260,
+      );
+      map.set(post.id, {
+        segments,
+        truncated,
+        formattedTitle: post.title ? formatSquareText(post.title) : '',
+      });
+    }
+    return map;
+  }, [visiblePosts]);
+
   const discoveredAuthors = useMemo(() => {
     const map = new Map<string, SquarePost>();
     for (const p of [...liveNewPosts, ...feedPosts, ...cachedPosts]) {
@@ -896,10 +929,6 @@ export const SquareView = memo(function SquareView({
   const renderQuoteCard = (post: SquarePost) => {
     const q = post.quote_post;
     if (!q) return null;
-    const { segments: quoteSegments } = truncateSquareSegments(
-      parseSquareTextSegments(q.body),
-      180,
-    );
     return (
       <div
         style={{
@@ -914,12 +943,9 @@ export const SquareView = memo(function SquareView({
         <div style={{ color: 'var(--color-SecondaryText)', fontWeight: 600, marginBottom: 4 }}>
           引用 @{q.author_name}
         </div>
-        {(() => {
-          const title = q.title ? formatSquareText(q.title) : '';
-          return title ? <div style={{ fontWeight: 600, marginBottom: 4 }}>{title}</div> : null;
-        })()}
+        {q.title ? <div style={{ fontWeight: 600, marginBottom: 4 }}>{formatSquareText(q.title)}</div> : null}
         <div style={{ color: 'var(--color-SecondaryText)', lineHeight: '18px' }}>
-          <SquareRichText segments={quoteSegments} />
+          <MemoSquareRichText text={q.body} maxLen={180} />
         </div>
       </div>
     );
@@ -1242,16 +1268,16 @@ export const SquareView = memo(function SquareView({
               </div>
 
               <article style={{ padding: '18px 20px', borderBottom: '1px solid var(--color-LineSubtle)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: '1 1 180px' }}>
                     <AuthorAvatar
                       name={detailPost.author_name}
                       url={detailPost.author_avatar}
                       size={44}
                     />
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 15, fontWeight: 700 }}>
-                        <span>{detailPost.author_name}</span>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 15, fontWeight: 700, flexWrap: 'wrap' }}>
+                        <span style={{ overflowWrap: 'anywhere' }}>{detailPost.author_name}</span>
                         {detailPost.author_verified && <SquareVerifiedBadgeSvg size={14} />}
                       </div>
                       <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }} className="num">
@@ -1312,7 +1338,7 @@ export const SquareView = memo(function SquareView({
                     color: 'var(--color-PrimaryText)',
                   }}
                 >
-                  <SquareRichText segments={parseSquareTextSegments(detailPost.body)} />
+                  <MemoSquareRichText text={detailPost.body} />
                 </div>
 
                 {renderImageThumbnails(detailPost.images, undefined, true)}
@@ -1397,8 +1423,17 @@ export const SquareView = memo(function SquareView({
                           回复 @{cmt.parent_display_name}
                         </div>
                       )}
-                      <p style={{ fontSize: 13, lineHeight: '20px', marginTop: 5, whiteSpace: 'pre-wrap' }}>
-                        <SquareRichText segments={parseSquareTextSegments(cmt.comment)} />
+                      <p
+                        style={{
+                          fontSize: 13,
+                          lineHeight: '20px',
+                          marginTop: 5,
+                          whiteSpace: 'pre-wrap',
+                          overflowWrap: 'anywhere',
+                          wordBreak: 'break-word',
+                        }}
+                      >
+                        <MemoSquareRichText text={cmt.comment} />
                       </p>
                       <div
                         style={{
@@ -1554,14 +1589,19 @@ export const SquareView = memo(function SquareView({
 
               {visiblePosts.map((post) => {
                 const watched = isPostAuthorWatched(post);
-                const { segments: previewSegments, truncated: isBodyTruncated } =
-                  truncateSquareSegments(parseSquareTextSegments(post.body), 260);
+                const preview = postPreviewById.get(post.id);
+                const previewSegments = preview?.segments ?? [];
+                const isBodyTruncated = preview?.truncated ?? false;
+                const formattedTitle = preview?.formattedTitle ?? '';
                 return (
                   <article
                     key={post.id}
                     className="sq-post-card"
                     style={{ cursor: 'pointer' }}
-                    onClick={() => openPostDetail(post)}
+                    onClick={() => {
+                      if (window.getSelection()?.toString().trim()) return;
+                      openPostDetail(post);
+                    }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
@@ -1600,14 +1640,11 @@ export const SquareView = memo(function SquareView({
                       </button>
                     </div>
 
-                    {(() => {
-                      const title = post.title ? formatSquareText(post.title) : '';
-                      return title ? (
-                        <h3 style={{ fontSize: 15, fontWeight: 700, lineHeight: '22px', marginTop: 10 }}>
-                          {title}
-                        </h3>
-                      ) : null;
-                    })()}
+                    {formattedTitle ? (
+                      <h3 style={{ fontSize: 15, fontWeight: 700, lineHeight: '22px', marginTop: 10 }}>
+                        {formattedTitle}
+                      </h3>
+                    ) : null}
 
                     <p
                       style={{

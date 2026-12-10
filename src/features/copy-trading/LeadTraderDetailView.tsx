@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   SparklinePoint,
@@ -39,7 +39,7 @@ interface LeadDetailProps {
   onUpsertWatch: (tier: WatchTier, phoneEnabled: boolean) => Promise<void>;
   onRemoveWatch: () => Promise<void>;
   onBack: () => void;
-  onJumpToFuturesChart: () => void;
+  onJumpToFuturesChart: (symbol?: string) => void;
 }
 
 const DONUT_COLORS = ['#1E80FF', 'var(--color-PrimaryYellow)', 'var(--color-Buy)', 'var(--color-Sell)', '#8C62FF', 'var(--color-EmphasizeText)'];
@@ -112,15 +112,15 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
         strokeWidth="1"
       />
       <line x1={x0} y1={yBot} x2={x1} y2={yBot} stroke="var(--color-LineSubtle)" strokeWidth="1" />
-      <text x={x0 - 6} y={yTop + 4} textAnchor="end" fill="#707A8A" fontSize="11">
+      <text x={x0 - 6} y={yTop + 4} textAnchor="end" fill="var(--color-TertiaryText)" fontSize="11">
         {maxVal.toFixed(1)}%
       </text>
       {showZeroLabel && (
-        <text x={x0 - 6} y={zeroY + 4} textAnchor="end" fill="#707A8A" fontSize="11">
+        <text x={x0 - 6} y={zeroY + 4} textAnchor="end" fill="var(--color-TertiaryText)" fontSize="11">
           0%
         </text>
       )}
-      <text x={x0 - 6} y={yBot + 4} textAnchor="end" fill="#707A8A" fontSize="11">
+      <text x={x0 - 6} y={yBot + 4} textAnchor="end" fill="var(--color-TertiaryText)" fontSize="11">
         {minVal.toFixed(1)}%
       </text>
       {finitePoints.slice(0, -1).map((pt, idx) => {
@@ -191,7 +191,26 @@ export function LeadTraderDetailView({
   );
   const [watchPending, setWatchPending] = useState(false);
   const [watchError, setWatchError] = useState<string | null>(null);
+  const [copiedPid, setCopiedPid] = useState(false);
   const watchPendingRef = useRef(false);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+  }, []);
+
+  const handleCopyPid = async () => {
+    try {
+      await navigator.clipboard?.writeText(snapshot.portfolio_id);
+      setCopiedPid(true);
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => setCopiedPid(false), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const runWatchAction = async (op: () => Promise<void>) => {
     if (watchPendingRef.current) return;
@@ -314,6 +333,17 @@ export function LeadTraderDetailView({
               <span>
                 历史关闭项目 <b style={{ color: 'var(--color-PrimaryText)' }}>{snapshot.close_lead_count}</b>
               </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <span>ID {snapshot.portfolio_id}</span>
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  aria-label="复制 Portfolio ID"
+                  onClick={() => void handleCopyPid()}
+                >
+                  {copiedPid ? '已复制' : '复制ID'}
+                </button>
+              </span>
             </div>
           </div>
         </div>
@@ -403,7 +433,7 @@ export function LeadTraderDetailView({
             type="button"
             className="bn-btn-gray"
             style={{ width: '100%' }}
-            onClick={onJumpToFuturesChart}
+            onClick={() => onJumpToFuturesChart()}
           >
             在合约K线叠图与算仓查看
           </button>
@@ -794,7 +824,15 @@ export function LeadTraderDetailView({
                 {snapshot.positions.map((pos) => (
                   <tr key={pos.symbol + '-' + pos.side}>
                     <td>
-                      <b>{pos.symbol}</b> <span className="micro-badge">永续</span>
+                      <button
+                        type="button"
+                        className="ar-sym-btn"
+                        title={`跳转 ${pos.symbol} K线`}
+                        onClick={() => onJumpToFuturesChart(pos.symbol)}
+                      >
+                        <b>{pos.symbol}</b>
+                      </button>{' '}
+                      <span className="micro-badge">永续</span>
                     </td>
                     <td style={{ color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
                       {pos.side === 'Long' ? '做多' : '做空'}
@@ -866,7 +904,15 @@ export function LeadTraderDetailView({
                       {badge.text}
                       {node.fill_count > 1 ? ` (合并${node.fill_count}笔成交)` : ''}
                     </span>
-                    <b style={{ marginLeft: 8, fontSize: 14 }}>{node.symbol} 永续</b>
+                    <button
+                      type="button"
+                      className="ar-sym-btn"
+                      style={{ marginLeft: 8, fontSize: 14, fontWeight: 700 }}
+                      title={`跳转 ${node.symbol} K线`}
+                      onClick={() => onJumpToFuturesChart(node.symbol)}
+                    >
+                      {node.symbol} 永续
+                    </button>
                     <div style={{ color: 'var(--color-SecondaryText)', marginTop: 5 }}>
                       {timeStr} · 成交数量 {formatSmartQty(node.total_qty, node.symbol)} @ 均价{' '}
                       {formatSmartPrice(node.avg_price, undefined, node.symbol)}
@@ -924,7 +970,16 @@ export function LeadTraderDetailView({
               <tbody>
                 {snapshot.position_history.map((ph, idx) => (
                   <tr key={ph.symbol + '-' + ph.opened_ms + '-' + idx}>
-                    <td><b>{ph.symbol}</b></td>
+                    <td>
+                      <button
+                        type="button"
+                        className="ar-sym-btn"
+                        title={`跳转 ${ph.symbol} K线`}
+                        onClick={() => onJumpToFuturesChart(ph.symbol)}
+                      >
+                        <b>{ph.symbol}</b>
+                      </button>
+                    </td>
                     <td>{formatPositionSide(ph.side)}</td>
                     <td>{isFiniteNumber(ph.leverage) ? `${ph.leverage}x` : '--'}</td>
                     <td>{formatSmartPrice(ph.avg_cost, undefined, ph.symbol)}</td>
@@ -971,7 +1026,16 @@ export function LeadTraderDetailView({
                         ? new Date(ord.order_update_time_ms).toLocaleString('zh-CN', { hour12: false })
                         : '--'}
                     </td>
-                    <td><b>{ord.symbol}</b></td>
+                    <td>
+                      <button
+                        type="button"
+                        className="ar-sym-btn"
+                        title={`跳转 ${ord.symbol} K线`}
+                        onClick={() => onJumpToFuturesChart(ord.symbol)}
+                      >
+                        <b>{ord.symbol}</b>
+                      </button>
+                    </td>
                     <td>{formatOrderDirection(ord.side, ord.position_side)}</td>
                     <td>{formatSmartQty(ord.executed_qty, ord.symbol)}</td>
                     <td>{formatSmartPrice(ord.avg_price, undefined, ord.symbol)}</td>

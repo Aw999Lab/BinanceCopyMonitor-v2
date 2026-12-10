@@ -8,6 +8,7 @@ interface SignalToastProps {
   standalone?: boolean;
   hint?: string;
   onOpenSettings?: () => void;
+  onJumpToSymbol?: (symbol: string) => void;
 }
 
 export function SignalToast({
@@ -16,6 +17,7 @@ export function SignalToast({
   standalone = false,
   hint,
   onOpenSettings,
+  onJumpToSymbol,
 }: SignalToastProps) {
   const accentColor =
     event.severity === 'CriticalPhone'
@@ -29,17 +31,19 @@ export function SignalToast({
   return (
     <div
       role="alert"
+      className={standalone ? undefined : 'bn-signal-toast'}
       style={{
         position: standalone ? 'relative' : 'fixed',
         ...(standalone ? { top: 0, right: 0 } : { bottom: 24, right: 16 }),
-        width: standalone ? '100%' : 368,
+        width: standalone ? '100%' : 'min(368px, calc(100vw - 32px))',
+        maxWidth: standalone ? undefined : 'calc(100vw - 32px)',
         height: standalone ? '100vh' : undefined,
         background: 'var(--color-CardBg)',
         border: '1px solid var(--color-Line)',
         borderLeft: `4px solid ${accentColor}`,
         borderRadius: standalone ? 0 : 8,
         padding: '12px 14px',
-        boxShadow: standalone ? 'none' : '0 12px 32px rgba(0, 0, 0, 0.55)',
+        boxShadow: standalone ? 'none' : '0 4px 16px rgba(0, 0, 0, 0.2)',
         zIndex: 120,
         display: 'flex',
         flexDirection: 'column',
@@ -89,6 +93,18 @@ export function SignalToast({
       <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', lineHeight: '18px' }}>
         {event.summary}
       </div>
+      {event.symbol && onJumpToSymbol && !standalone && (
+        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 2 }}>
+          <button
+            type="button"
+            className="bn-tiny-btn"
+            style={{ color: 'var(--color-PrimaryYellow)', borderColor: 'var(--color-PrimaryYellow)' }}
+            onClick={() => onJumpToSymbol(event.symbol!)}
+          >
+            查看 {event.symbol} K线 →
+          </button>
+        </div>
+      )}
       {hint && !standalone && (
         <div
           style={{

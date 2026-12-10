@@ -61,7 +61,7 @@ export function computeChartPlotGeometry(plotW: number): ChartPlotGeometry {
   const safePlotW = Math.max(120, plotW);
   const desiredGutter =
     safePlotW >= 260
-      ? Math.min(118, Math.max(92, Math.round(safePlotW * 0.16)))
+      ? Math.min(118, Math.max(96, Math.round(safePlotW * 0.16)))
       : Math.min(84, Math.max(56, Math.round(safePlotW * 0.24)));
   const candlePlotW = Math.max(80, safePlotW - desiredGutter);
   return {
@@ -143,7 +143,7 @@ export function layoutLiquidationBandOverlays({
   }
 
   const pillH = 15;
-  const padX = 5;
+  const padX = maxPillW < 96 ? 4 : 5;
   const step = pillH + 3;
   const minY = Math.ceil(topPad + 2);
   const maxY = Math.floor(Math.max(minY, plotBot - pillH - 2));
@@ -158,18 +158,29 @@ export function layoutLiquidationBandOverlays({
   const eligible: EligiblePill[] = [];
   for (const rect of bandRects) {
     const sideLabel = rect.band.is_short_liquidation ? '空' : '多';
-    const fullText = `${rect.band.leverage_tier}x${sideLabel} $${formatCompactUsd(rect.band.intensity_usdt)}`;
+    const usdStr = formatCompactUsd(rect.band.intensity_usdt);
+    const fullText = `${rect.band.leverage_tier}x${sideLabel} $${usdStr}`;
+    const tightUsdText = `${rect.band.leverage_tier}x${sideLabel}$${usdStr}`;
+    const roundedUsd = usdStr.replace(/\.\d+([KMBT])$/i, '$1');
+    const shortUsdText = `${rect.band.leverage_tier}x${sideLabel}$${roundedUsd}`;
     const compactText = `${rect.band.leverage_tier}x${sideLabel}`;
 
-    const fullWidth = Math.ceil(measureTextWidth(fullText)) + padX * 2;
-    const text = fullWidth <= maxPillW ? fullText : compactText;
-    const pillW = Math.min(maxPillW, Math.ceil(measureTextWidth(text)) + padX * 2);
-    if (pillW > maxPillW || Math.ceil(measureTextWidth(text)) + padX * 2 > maxPillW) {
+    const candidates = [fullText, tightUsdText, shortUsdText, compactText];
+    let chosenText = compactText;
+    for (const candidate of candidates) {
+      const w = Math.ceil(measureTextWidth(candidate)) + padX * 2;
+      if (w <= maxPillW) {
+        chosenText = candidate;
+        break;
+      }
+    }
+    const pillW = Math.min(maxPillW, Math.ceil(measureTextWidth(chosenText)) + padX * 2);
+    if (pillW > maxPillW || Math.ceil(measureTextWidth(chosenText)) + padX * 2 > maxPillW) {
       continue;
     }
 
     const idealY = Math.min(maxY, Math.max(minY, Math.round(rect.centerY - pillH / 2)));
-    eligible.push({ rect, text, pillW, idealY });
+    eligible.push({ rect, text: chosenText, pillW, idealY });
   }
 
   if (eligible.length === 0) {

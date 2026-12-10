@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import {
   formatFixed,
@@ -38,7 +38,7 @@ interface CopyTradingProps {
   onCacheLobby?: (page: LobbyPage) => void;
   onRefreshWatched: (list: WatchedTraderRecord[]) => void;
   onCacheSnapshot: (snap: TraderFullSnapshot) => void;
-  onSelectTraderForFutures: (portfolioId: string) => void;
+  onSelectTraderForFutures: (portfolioId: string, symbol?: string) => void;
   proxyMode?: ProxyMode;
 }
 
@@ -66,7 +66,7 @@ function MiniDualSparkline({ points }: { points: SparklinePoint[] }) {
 
   return (
     <svg width="92" height="48" viewBox="0 0 92 48">
-      <line x1="0" y1={zeroY} x2="92" y2={zeroY} stroke="#434C5A" strokeDasharray="2,2" strokeWidth="1" />
+      <line x1="0" y1={zeroY} x2="92" y2={zeroY} stroke="var(--color-InputLine)" strokeDasharray="2,2" strokeWidth="1" />
       {finitePoints.slice(0, -1).map((pt, idx) => {
         const nxt = finitePoints[idx + 1];
         const up = (pt.value + nxt.value) / 2 >= 0;
@@ -108,27 +108,39 @@ export const CopyTradingView = memo(function CopyTradingView({
 
   const [lobbyState, setLobbyState] = useState<{
     items: LobbyTraderCard[];
+    total: number;
+    pageNumber: number;
     timeRange: string;
     dataType: string;
     searchQuery: string;
   }>({
     items: [],
+    total: 0,
+    pageNumber: 1,
     timeRange: '30D',
     dataType: 'PNL',
     searchQuery: '',
   });
   const [hasLiveLobbyResult, setHasLiveLobbyResult] = useState(false);
   const [loadingLobby, setLoadingLobby] = useState(false);
+  const [loadingMoreLobby, setLoadingMoreLobby] = useState(false);
   const [lobbyError, setLobbyError] = useState<string | null>(null);
+  const [watchFeedback, setWatchFeedback] = useState<{
+    card: LobbyTraderCard;
+    message: string;
+  } | null>(null);
+  const [confirmUnwatchPid, setConfirmUnwatchPid] = useState<string | null>(null);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailRange, setDetailRange] = useState('30D');
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [removingPids, setRemovingPids] = useState<Record<string, boolean>>({});
+  const [updatingWatchedPids, setUpdatingWatchedPids] = useState<Record<string, boolean>>({});
   const [pendingCardWatchPids, setPendingCardWatchPids] = useState<Record<string, boolean>>({});
   const pendingCardWatchRef = useRef<Set<string>>(new Set());
   const pendingRemoveRef = useRef<Set<string>>(new Set());
+  const pendingUpdateRef = useRef<Set<string>>(new Set());
   const [watchedActionError, setWatchedActionError] = useState<string | null>(null);
 
   const lobbyReqSeqRef = useRef(0);
@@ -203,6 +215,8 @@ export const CopyTradingView = memo(function CopyTradingView({
         if (reqSeq !== lobbyReqSeqRef.current) return;
         setLobbyState({
           items: page.items,
+          total: page.total,
+          pageNumber: 1,
           timeRange,
           dataType,
           searchQuery: debouncedNickname,
@@ -216,6 +230,8 @@ export const CopyTradingView = memo(function CopyTradingView({
         setHasLiveLobbyResult(false);
         setLobbyState({
           items: [],
+          total: 0,
+          pageNumber: 1,
           timeRange,
           dataType,
           searchQuery: debouncedNickname,
@@ -233,6 +249,8 @@ export const CopyTradingView = memo(function CopyTradingView({
   useEffect(() => {
     setLobbyState({
       items: [],
+      total: 0,
+      pageNumber: 1,
       timeRange,
       dataType,
       searchQuery: debouncedNickname,
@@ -243,6 +261,48 @@ export const CopyTradingView = memo(function CopyTradingView({
       lobbyReqSeqRef.current += 1;
     };
   }, [loadLobby, timeRange, dataType, debouncedNickname]);
+
+  const handleLoadMoreLobby = async () => {
+    if (loadingLobby || loadingMoreLobby) return;
+    const reqSeq = lobbyReqSeqRef.current;
+    const nextPage = lobbyState.pageNumber + 1;
+    setLoadingMoreLobby(true);
+    setLobbyError(null);
+    try {
+      const page = await bridge.queryCopyLobby({
+        page_number: nextPage,
+        page_size: 20,
+        time_range: timeRange,
+        data_type: dataType,
+        nickname: debouncedNickname,
+        hide_full: hideFull,
+      });
+      if (reqSeq !== lobbyReqSeqRef.current) return;
+      setLobbyState((prev) => {
+        const seen = new Set(prev.items.map((it) => it.portfolio_id));
+        const merged = [...prev.items];
+        for (const it of page.items) {
+          if (!seen.has(it.portfolio_id)) {
+            seen.add(it.portfolio_id);
+            merged.push(it);
+          }
+        }
+        return {
+          ...prev,
+          items: merged,
+          total: page.total,
+          pageNumber: nextPage,
+        };
+      });
+    } catch (err) {
+      if (reqSeq !== lobbyReqSeqRef.current) return;
+      setLobbyError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+    } finally {
+      if (reqSeq === lobbyReqSeqRef.current) {
+        setLoadingMoreLobby(false);
+      }
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -318,6 +378,25 @@ export const CopyTradingView = memo(function CopyTradingView({
     pendingRestoreScrollYRef.current = null;
     setWindowScrollTop(savedY);
   }, [selectedId]);
+
+  const displayedItems = hasLiveLobbyResult
+    ? lobbyState.items
+    : !hasLiveLobbyResult && isDefaultLobbyQuery && cachedLobby && cachedLobby.items.length > 0
+      ? cachedLobby.items
+      : [];
+  const displayTimeRange = hasLiveLobbyResult ? lobbyState.timeRange : timeRange;
+  const displayDataType = hasLiveLobbyResult ? lobbyState.dataType : dataType;
+  const displaySearchQuery = hasLiveLobbyResult ? lobbyState.searchQuery : debouncedNickname;
+  const sectionTitle = getLobbySectionTitle(
+    displayDataType,
+    displayTimeRange,
+    displaySearchQuery,
+  );
+  const sortedCards = useMemo(
+    () => sortLobbyCards(displayedItems, displayDataType),
+    [displayedItems, displayDataType],
+  );
+  const hasMoreLobby = hasLiveLobbyResult && lobbyState.total > lobbyState.items.length;
 
   if (selectedId) {
     const activeSnap = cachedSnapshots[selectedId];
@@ -402,7 +481,7 @@ export const CopyTradingView = memo(function CopyTradingView({
               }
             }}
             onBack={handleBackToLobby}
-            onJumpToFuturesChart={() => onSelectTraderForFutures(activeSnap.portfolio_id)}
+            onJumpToFuturesChart={(sym) => onSelectTraderForFutures(activeSnap.portfolio_id, sym)}
           />
         </>
       );
@@ -421,24 +500,66 @@ export const CopyTradingView = memo(function CopyTradingView({
     );
   }
 
-  const handleToggleCardWatch = async (card: LobbyTraderCard, isWatched: boolean) => {
+  const handleConfirmUnwatch = async (portfolioId: string) => {
+    if (pendingCardWatchRef.current.has(portfolioId)) return;
+    pendingCardWatchRef.current.add(portfolioId);
+    setPendingCardWatchPids((prev) => ({ ...prev, [portfolioId]: true }));
+    setLobbyError(null);
+    try {
+      const nextList = await bridge.removeWatchedTrader(portfolioId);
+      onRefreshWatched(nextList);
+      setConfirmUnwatchPid((prev) => (prev === portfolioId ? null : prev));
+      setWatchFeedback((prev) => (prev?.card.portfolio_id === portfolioId ? null : prev));
+    } catch (err) {
+      setLobbyError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+    } finally {
+      pendingCardWatchRef.current.delete(portfolioId);
+      setPendingCardWatchPids((prev) => {
+        const next = { ...prev };
+        delete next[portfolioId];
+        return next;
+      });
+    }
+  };
+
+  const handleToggleCardWatch = async (
+    card: LobbyTraderCard,
+    isWatched: boolean,
+    overrideTier?: WatchTier,
+  ) => {
+    if (isWatched && !overrideTier) {
+      setConfirmUnwatchPid(card.portfolio_id);
+      return;
+    }
     if (pendingCardWatchRef.current.has(card.portfolio_id)) return;
     pendingCardWatchRef.current.add(card.portfolio_id);
     setPendingCardWatchPids((prev) => ({ ...prev, [card.portfolio_id]: true }));
     setLobbyError(null);
+    const existing = watched.find((w) => w.portfolio_id === card.portfolio_id);
+    const tier: WatchTier = overrideTier ?? 'StandardSilent';
     try {
-      const nextList = isWatched
-        ? await bridge.removeWatchedTrader(card.portfolio_id)
-        : await bridge.upsertWatchedTrader({
-            portfolio_id: card.portfolio_id,
-            nickname: card.nickname,
-            avatar_url: card.avatar_url,
-            tier: 'StandardSilent',
-            alerts_enabled: true,
-            phone_call_enabled: false,
-            added_at_ms: Date.now(),
-          });
+      const nextList = await bridge.upsertWatchedTrader({
+        portfolio_id: card.portfolio_id,
+        nickname: card.nickname,
+        avatar_url: card.avatar_url,
+        tier,
+        alerts_enabled: existing?.alerts_enabled ?? true,
+        phone_call_enabled: existing?.phone_call_enabled ?? false,
+        added_at_ms: existing?.added_at_ms ?? Date.now(),
+      });
       onRefreshWatched(nextList);
+      setConfirmUnwatchPid(null);
+      setWatchFeedback(
+        tier === 'VipSubSecond'
+          ? {
+              card,
+              message: `已将「${card.nickname}」升级为 1s 重点监控（可在详情页或「我的监控」开启语音电话提醒）。`,
+            }
+          : {
+              card,
+              message: `已将「${card.nickname}」加入 15s 观察池（未开电话提醒）。如需 1s 重点监控或语音电话叫醒，请升级档位或进入详情页开启。`,
+            },
+      );
     } catch (err) {
       setLobbyError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
@@ -446,6 +567,32 @@ export const CopyTradingView = memo(function CopyTradingView({
       setPendingCardWatchPids((prev) => {
         const next = { ...prev };
         delete next[card.portfolio_id];
+        return next;
+      });
+    }
+  };
+
+  const handleInlineUpdateWatch = async (
+    record: WatchedTraderRecord,
+    patch: Partial<Pick<WatchedTraderRecord, 'tier' | 'phone_call_enabled'>>,
+  ) => {
+    if (pendingUpdateRef.current.has(record.portfolio_id)) return;
+    pendingUpdateRef.current.add(record.portfolio_id);
+    setUpdatingWatchedPids((prev) => ({ ...prev, [record.portfolio_id]: true }));
+    setWatchedActionError(null);
+    try {
+      const nextList = await bridge.upsertWatchedTrader({
+        ...record,
+        ...patch,
+      });
+      onRefreshWatched(nextList);
+    } catch (err) {
+      setWatchedActionError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+    } finally {
+      pendingUpdateRef.current.delete(record.portfolio_id);
+      setUpdatingWatchedPids((prev) => {
+        const next = { ...prev };
+        delete next[record.portfolio_id];
         return next;
       });
     }
@@ -596,15 +743,38 @@ export const CopyTradingView = memo(function CopyTradingView({
           </div>
 
           <div className="ct-card-actions" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              className="bn-btn-gray"
-              disabled={Boolean(pendingCardWatchPids[card.portfolio_id])}
-              style={{ height: 34, fontWeight: 600 }}
-              onClick={() => void handleToggleCardWatch(card, isWatched)}
-            >
-              {isWatched ? '已监控' : '加入监控'}
-            </button>
+            {isWatched && confirmUnwatchPid === card.portfolio_id ? (
+              <div style={{ display: 'flex', gap: 4 }}>
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  disabled={Boolean(pendingCardWatchPids[card.portfolio_id])}
+                  style={{ height: 34, flex: 1, fontWeight: 600, color: 'var(--color-Sell)', border: '1px solid var(--color-Sell)' }}
+                  onClick={() => void handleConfirmUnwatch(card.portfolio_id)}
+                >
+                  确认移除
+                </button>
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  disabled={Boolean(pendingCardWatchPids[card.portfolio_id])}
+                  style={{ height: 34, padding: '0 8px' }}
+                  onClick={() => setConfirmUnwatchPid(null)}
+                >
+                  取消
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="bn-btn-gray"
+                disabled={Boolean(pendingCardWatchPids[card.portfolio_id])}
+                style={{ height: 34, fontWeight: 600 }}
+                onClick={() => void handleToggleCardWatch(card, isWatched)}
+              >
+                {isWatched ? '已监控' : '加入监控'}
+              </button>
+            )}
             <button
               type="button"
               className="bn-btn-yellow"
@@ -618,21 +788,6 @@ export const CopyTradingView = memo(function CopyTradingView({
       </div>
     );
   };
-
-  const displayedItems = hasLiveLobbyResult
-    ? lobbyState.items
-    : !hasLiveLobbyResult && isDefaultLobbyQuery && cachedLobby && cachedLobby.items.length > 0
-      ? cachedLobby.items
-      : [];
-  const displayTimeRange = hasLiveLobbyResult ? lobbyState.timeRange : timeRange;
-  const displayDataType = hasLiveLobbyResult ? lobbyState.dataType : dataType;
-  const displaySearchQuery = hasLiveLobbyResult ? lobbyState.searchQuery : debouncedNickname;
-  const sectionTitle = getLobbySectionTitle(
-    displayDataType,
-    displayTimeRange,
-    displaySearchQuery,
-  );
-  const sortedCards = sortLobbyCards(displayedItems, displayDataType);
 
   return (
     <div className="ct-container ct-lobby">
@@ -659,7 +814,7 @@ export const CopyTradingView = memo(function CopyTradingView({
               </div>
             </div>
             <svg width="36" height="36" viewBox="0 0 36 36" fill="none" aria-hidden="true">
-              <rect x="2" y="2" width="32" height="32" rx="8" fill="#29313D" />
+              <rect x="2" y="2" width="32" height="32" rx="8" fill="var(--color-Input)" />
               <path d="M9 23L15 17L19 20L27 12" stroke="#FCD535" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
               <path d="M22 12H27V17" stroke="#2EBD85" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
@@ -788,6 +943,57 @@ export const CopyTradingView = memo(function CopyTradingView({
             </div>
           </div>
 
+          {watchFeedback && (
+            <div
+              role="status"
+              style={{
+                marginBottom: 14,
+                padding: '10px 14px',
+                borderRadius: 8,
+                background: 'var(--color-CardBg)',
+                border: '1px solid var(--color-PrimaryYellow)',
+                color: 'var(--color-PrimaryText)',
+                fontSize: 12,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span>{watchFeedback.message}</span>
+              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                {!watchFeedback.message.includes('升级为 1s') && (
+                  <button
+                    type="button"
+                    className="bn-btn-yellow"
+                    style={{ height: 26, padding: '0 10px', fontSize: 11 }}
+                    disabled={Boolean(pendingCardWatchPids[watchFeedback.card.portfolio_id])}
+                    onClick={() =>
+                      void handleToggleCardWatch(watchFeedback.card, true, 'VipSubSecond')
+                    }
+                  >
+                    升级 1s 重点监控
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => void openTraderDetail(watchFeedback.card.portfolio_id)}
+                >
+                  打开详情设置
+                </button>
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => setWatchFeedback(null)}
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+          )}
+
           {lobbyError && (
             <div
               className="ct-empty-msg ct-error-banner"
@@ -851,6 +1057,20 @@ export const CopyTradingView = memo(function CopyTradingView({
               <div className="ct-cards-grid num">
                 {sortedCards.map((card) => renderTraderCard(card, displayTimeRange))}
               </div>
+              {hasMoreLobby && (
+                <div style={{ marginTop: 18, textAlign: 'center' }}>
+                  <button
+                    type="button"
+                    className="bn-btn-gray"
+                    disabled={loadingMoreLobby}
+                    onClick={() => void handleLoadMoreLobby()}
+                  >
+                    {loadingMoreLobby
+                      ? '加载更多中...'
+                      : `加载更多带单员 (${lobbyState.items.length}/${lobbyState.total})`}
+                  </button>
+                </div>
+              )}
             </section>
           )}
 
@@ -908,9 +1128,28 @@ export const CopyTradingView = memo(function CopyTradingView({
                         </button>
                       </td>
                       <td>
-                        <span className="micro-badge">
+                        <button
+                          type="button"
+                          className="bn-tiny-btn"
+                          disabled={Boolean(updatingWatchedPids[w.portfolio_id]) || isRemoving}
+                          title="点击切换 1s 重点监控 / 15s 观察池"
+                          style={
+                            w.tier === 'VipSubSecond'
+                              ? {
+                                  color: 'var(--color-PrimaryYellow)',
+                                  borderColor: 'var(--color-PrimaryYellow)',
+                                }
+                              : undefined
+                          }
+                          onClick={() =>
+                            void handleInlineUpdateWatch(w, {
+                              tier:
+                                w.tier === 'VipSubSecond' ? 'StandardSilent' : 'VipSubSecond',
+                            })
+                          }
+                        >
                           {w.tier === 'VipSubSecond' ? '重点 (1s)' : '观察池 (15s)'}
-                        </span>
+                        </button>
                       </td>
                       <td>{snap ? `${snap.positions.length} 个仓位` : '待同步'}</td>
                       <td>
@@ -922,7 +1161,26 @@ export const CopyTradingView = memo(function CopyTradingView({
                           {levDisplay.effectiveText}
                         </b>
                       </td>
-                      <td>{w.phone_call_enabled ? '已开启' : '关闭'}</td>
+                      <td>
+                        <button
+                          type="button"
+                          className="bn-tiny-btn"
+                          disabled={Boolean(updatingWatchedPids[w.portfolio_id]) || isRemoving}
+                          title="点击开关该带单员的语音电话直呼"
+                          style={
+                            w.phone_call_enabled
+                              ? { color: 'var(--color-Buy)', borderColor: 'var(--color-Buy)' }
+                              : undefined
+                          }
+                          onClick={() =>
+                            void handleInlineUpdateWatch(w, {
+                              phone_call_enabled: !w.phone_call_enabled,
+                            })
+                          }
+                        >
+                          {w.phone_call_enabled ? '已开启' : '关闭'}
+                        </button>
+                      </td>
                       <td>
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                           <button

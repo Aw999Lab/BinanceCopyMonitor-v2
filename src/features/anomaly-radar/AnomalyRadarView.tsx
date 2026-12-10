@@ -13,7 +13,8 @@ import type {
   PriceAlertRule,
   PriceCondition,
 } from '../../bridge/types';
-import type { ProxyMode } from '../../bridge/types';
+import { type AnomalyStore, useAnomalyStream } from '../../stores/anomalyStore';
+import { type TickerStore, useTicker } from '../../stores/tickerStore';
 import {
   buildOiChartModel,
   formatCompactUsd,
@@ -49,14 +50,18 @@ import {
   resolveFuturesSymbolInput,
 } from '../../utils/symbolInput';
 
+import type { ProxyMode } from '../../bridge/types';
+
 interface AnomalyRadarProps {
   bridge: BcmBridge;
   activeSymbol?: string;
   onChangeSymbol?: (symbol: string) => void;
   onJumpToFuturesChart?: (symbol: string) => void;
   elfItems: ElfAnomalyItem[];
-  liveLiqs: LiquidationOrderTick[];
+  liveLiqs?: LiquidationOrderTick[];
   anomalyWsStatus?: AnomalyWsStatus | null;
+  anomalyStore?: AnomalyStore;
+  tickerStore?: TickerStore;
   rules: PriceAlertRule[];
   ruleConfig: AnomalyRuleConfig;
   voicePhoneEnabled: boolean;
@@ -474,7 +479,26 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
     });
   }, [model]);
 
-  if (!model) {
+  const w = 360;
+  const h = 112;
+  const plotPad = 6;
+  const plotSpan = h - plotPad * 2;
+  const chartGeom = useMemo(() => {
+    if (!model) return null;
+    const coords = model.points
+      .filter((pt) => Number.isFinite(pt.xPct) && Number.isFinite(pt.yPct))
+      .map((pt) => {
+        const x = (pt.xPct / 100) * w;
+        const y = plotPad + (pt.yPct / 100) * plotSpan;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      });
+    const stroke = model.rising ? 'var(--color-Buy)' : 'var(--color-Sell)';
+    const fill = model.rising ? 'rgba(46,189,133,0.14)' : 'rgba(246,70,93,0.14)';
+    const poly = `0,${h - 2} ${coords.join(' ')} ${w},${h - 2}`;
+    return { coords, stroke, fill, poly };
+  }, [model, plotSpan]);
+
+  if (!model || !chartGeom) {
     return (
       <div style={{ height: 132, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--color-TertiaryText)' }}>
         等待持仓量序列数据...
@@ -482,20 +506,7 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
     );
   }
 
-  const w = 360;
-  const h = 112;
-  const plotPad = 6;
-  const plotSpan = h - plotPad * 2;
-  const coords = model.points
-    .filter((pt) => Number.isFinite(pt.xPct) && Number.isFinite(pt.yPct))
-    .map((pt) => {
-      const x = (pt.xPct / 100) * w;
-      const y = plotPad + (pt.yPct / 100) * plotSpan;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    });
-  const stroke = model.rising ? 'var(--color-Buy)' : 'var(--color-Sell)';
-  const fill = model.rising ? 'rgba(46,189,133,0.14)' : 'rgba(246,70,93,0.14)';
-  const poly = `0,${h - 2} ${coords.join(' ')} ${w},${h - 2}`;
+  const { coords, stroke, fill, poly } = chartGeom;
   const hoveredPt = hoverIdx !== null ? (model.points[hoverIdx] ?? null) : null;
   const showMidTick = model.points.length >= 3;
   const updateHoverByClientX = (clientX: number, el: HTMLDivElement) => {
@@ -725,14 +736,18 @@ function mergeFundingLeaderboards(
   };
 }
 
+const EMPTY_LIQS: LiquidationOrderTick[] = [];
+
 export const AnomalyRadarView = memo(function AnomalyRadarView({
   bridge,
   activeSymbol,
   onChangeSymbol,
   onJumpToFuturesChart,
   elfItems,
-  liveLiqs,
+  liveLiqs: propLiveLiqs,
   anomalyWsStatus: propWsStatus,
+  anomalyStore,
+  tickerStore,
   rules,
   ruleConfig,
   voicePhoneEnabled,
@@ -780,14 +795,21 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const [symbolInputError, setSymbolInputError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const anomalyStream = useAnomalyStream(anomalyStore);
+  const effectiveLiveLiqs = propLiveLiqs ?? anomalyStream?.liveLiqs ?? EMPTY_LIQS;
   const [localWsStatus, setLocalWsStatus] = useState<AnomalyWsStatus | null>(null);
   const reqSeqRef = useRef(0);
   const inFlightOverviewSeqRef = useRef<number | null>(null);
   const failedOverviewSeqRef = useRef<number | null>(null);
-  const effectiveWsStatus = propWsStatus !== undefined ? propWsStatus : localWsStatus;
+  const effectiveWsStatus =
+    propWsStatus !== undefined
+      ? propWsStatus
+      : anomalyStore
+        ? (anomalyStream?.wsStatus ?? localWsStatus)
+        : localWsStatus;
 
   useEffect(() => {
-    if (propWsStatus !== undefined) return;
+    if (propWsStatus !== undefined || anomalyStore) return;
     let active = true;
     let unlisten: (() => void) | undefined;
     void bridge
@@ -811,7 +833,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       active = false;
       unlisten?.();
     };
-  }, [bridge, propWsStatus]);
+  }, [bridge, propWsStatus, anomalyStore]);
 
   const overview =
     overviewState && overviewState.symbol === symbol && overviewState.period === period
@@ -826,32 +848,43 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
   const eventSeqRef = useRef(0);
   const hasMountedRef = useRef(false);
-  const prevOverviewRef = useRef<DerivativesOverview | null>(overview);
-  const overviewSeqRef = useRef(0);
-  const liveLiqSeenSeqRef = useRef<Map<string, number>>(new Map());
+  const prevOverviewRef = useRef<DerivativesOverview | null>(null);
+  const [liqTrackingState, setLiqTrackingState] = useState<{
+    overviewSeq: number;
+    seqMap: ReadonlyMap<string, number>;
+  }>({ overviewSeq: 0, seqMap: new Map() });
 
-  if (prevOverviewRef.current !== overview) {
-    prevOverviewRef.current = overview;
-    overviewSeqRef.current = ++eventSeqRef.current;
-  }
-
-  // Track logical arrival sequence for liveLiqs ticks (avoids exchange-vs-PC clock skew and same-ms ties)
-  const activeLiveKeys = new Set<string>();
-  for (const l of liveLiqs) {
-    const k = liqDedupKey(l);
-    activeLiveKeys.add(k);
-    if (!liveLiqSeenSeqRef.current.has(k)) {
-      liveLiqSeenSeqRef.current.set(k, hasMountedRef.current ? ++eventSeqRef.current : 0);
-    }
-  }
-  for (const k of Array.from(liveLiqSeenSeqRef.current.keys())) {
-    if (!activeLiveKeys.has(k)) {
-      liveLiqSeenSeqRef.current.delete(k);
-    }
-  }
   useEffect(() => {
+    let nextOverviewSeq = liqTrackingState.overviewSeq;
+    let changed = false;
+    if (prevOverviewRef.current !== overview) {
+      prevOverviewRef.current = overview;
+      nextOverviewSeq = ++eventSeqRef.current;
+      changed = true;
+    }
+
+    const nextMap = new Map(liqTrackingState.seqMap);
+    const activeLiveKeys = new Set<string>();
+    for (const l of effectiveLiveLiqs) {
+      const k = liqDedupKey(l);
+      activeLiveKeys.add(k);
+      if (!nextMap.has(k)) {
+        nextMap.set(k, hasMountedRef.current ? ++eventSeqRef.current : 0);
+        changed = true;
+      }
+    }
+    for (const k of Array.from(nextMap.keys())) {
+      if (!activeLiveKeys.has(k)) {
+        nextMap.delete(k);
+        changed = true;
+      }
+    }
     hasMountedRef.current = true;
-  }, []);
+    if (changed) {
+      setLiqTrackingState({ overviewSeq: nextOverviewSeq, seqMap: nextMap });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [overview, effectiveLiveLiqs]);
 
   // Price rule creator form
   const [ruleSym, setRuleSym] = useState<string>(() => propSymbolNorm ?? 'BTCUSDT');
@@ -982,7 +1015,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
   const mergedLiqs = useMemo(() => {
     const base = overview?.recent_liquidations ?? [];
-    const combined = [...liveLiqs, ...base];
+    const combined = [...effectiveLiveLiqs, ...base];
     const seen = new Set<string>();
     const deduped: LiquidationOrderTick[] = [];
     for (const l of combined) {
@@ -994,7 +1027,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       if (deduped.length >= 20) break;
     }
     return deduped;
-  }, [liveLiqs, overview]);
+  }, [effectiveLiveLiqs, overview]);
 
   const { liqLong1hUsdt, liqShort1hUsdt } = useMemo(() => {
     let longSum = overview?.liq_long_1h_usdt ?? 0;
@@ -1004,14 +1037,14 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       const baseKeys = new Set(
         (overview.recent_liquidations ?? []).map(liqDedupKey),
       );
-      const ovSeq = overviewSeqRef.current;
-      for (const l of liveLiqs) {
+      const ovSeq = liqTrackingState.overviewSeq;
+      for (const l of effectiveLiveLiqs) {
         if (l.symbol.toUpperCase() !== symbol || l.timestamp_ms < cutoffMs) {
           continue;
         }
         const k = liqDedupKey(l);
         if (baseKeys.has(k)) continue;
-        const seenSeq = liveLiqSeenSeqRef.current.get(k) ?? 0;
+        const seenSeq = liqTrackingState.seqMap.get(k) ?? 0;
         const isIncremental =
           seenSeq > 0 ? seenSeq > ovSeq : l.timestamp_ms > overview.fetched_at_ms;
         if (!isIncremental) continue;
@@ -1024,7 +1057,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       }
     }
     return { liqLong1hUsdt: longSum, liqShort1hUsdt: shortSum };
-  }, [overview, liveLiqs, symbol]);
+  }, [overview, effectiveLiveLiqs, symbol, liqTrackingState]);
 
   const liqStreamBadge = useMemo(
     () => getLiqStreamBadgeMeta(effectiveWsStatus),
@@ -1032,6 +1065,33 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   );
   const liqDisconnected = Boolean(effectiveWsStatus && !effectiveWsStatus.connected);
   const enabledRuleCount = useMemo(() => rules.filter((r) => r.enabled).length, [rules]);
+  const ruleTabCountLabel =
+    rules.length === 0
+      ? '0'
+      : enabledRuleCount === rules.length
+        ? `${rules.length}`
+        : `${enabledRuleCount}/${rules.length}`;
+  const normRuleSym = useMemo(
+    () =>
+      mapSymbolToUsdmChart(ruleSym) ??
+      resolveFuturesSymbolInput(ruleSym.trim() || symbol)?.symbol ??
+      symbol,
+    [ruleSym, symbol],
+  );
+  const ruleTicker = useTicker(tickerStore, normRuleSym);
+  const ruleRefPrice =
+    ruleTicker && isFiniteNumber(ruleTicker.last_price) && ruleTicker.last_price > 0
+      ? ruleTicker.last_price
+      : overview && overview.symbol === normRuleSym && isFiniteNumber(overview.mark_price) && overview.mark_price > 0
+        ? overview.mark_price
+        : null;
+  const fillRulePrice = (multiplier: number, cond?: PriceCondition) => {
+    if (!ruleRefPrice || ruleRefPrice <= 0) return;
+    const raw = ruleRefPrice * multiplier;
+    const decimals = smartPriceDecimals(raw, normRuleSym);
+    setRulePrice(raw.toFixed(decimals).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, ''));
+    if (cond) setRuleCond(cond);
+  };
   const emptyElfState = useMemo(
     () => getEmptyElfFilterState(elfFilter, elfItems.length, ruleConfig, enabledRuleCount),
     [elfFilter, elfItems.length, ruleConfig, enabledRuleCount],
@@ -1290,7 +1350,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               style={{ height: 30, padding: '0 12px', fontSize: 12 }}
               onClick={() => setSubTab('rules')}
             >
-              电话预警与异动阈值 ({rules.filter((r) => r.enabled).length})
+              电话预警与异动阈值 ({ruleTabCountLabel})
             </button>
           </div>
           <button
@@ -1360,16 +1420,21 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             <div className="ar-kpi-card">
               <span
                 style={{
-                  display: 'inline-flex',
+                  display: 'flex',
                   alignItems: 'center',
                   gap: 4,
-                  flexWrap: 'wrap',
+                  minWidth: 0,
+                  maxWidth: '100%',
                   color: 'var(--color-TertiaryText)',
                   fontSize: 11,
                 }}
               >
-                <span>{symbol} 合约持仓量 (OI)</span>
-                <HelpTip label="合约持仓量 (OI)" text={OI_HELP_TEXT} />
+                <span style={{ whiteSpace: 'normal', overflowWrap: 'anywhere', minWidth: 0 }}>
+                  {symbol} 合约持仓量 (OI)
+                </span>
+                <span style={{ flexShrink: 0, display: 'inline-flex', whiteSpace: 'nowrap' }}>
+                  <HelpTip label="合约持仓量 (OI)" text={OI_HELP_TEXT} />
+                </span>
               </span>
               <b style={{ fontSize: 16 }}>
                 {overview ? formatCompactUsd(overview.current_oi_usdt) : '--'}
@@ -1408,9 +1473,11 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
             <div className="ar-kpi-card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                  <span>实时资金费率 / 年化</span>
-                  <HelpTip label="实时资金费率 / 年化" text={FUNDING_HELP_TEXT} />
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                  <span style={{ whiteSpace: 'normal', minWidth: 0 }}>实时资金费率 / 年化</span>
+                  <span style={{ flexShrink: 0, display: 'inline-flex' }}>
+                    <HelpTip label="实时资金费率 / 年化" text={FUNDING_HELP_TEXT} />
+                  </span>
                 </span>
                 {overview && (
                   <span className="bn-badge-tag">
@@ -1445,9 +1512,11 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
             <div className="ar-kpi-card">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                  <span>大户持仓多空比</span>
-                  <HelpTip label="大户持仓多空比" text={TOP_TRADER_LS_HELP_TEXT} />
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                  <span style={{ whiteSpace: 'normal', minWidth: 0 }}>大户持仓多空比</span>
+                  <span style={{ flexShrink: 0, display: 'inline-flex' }}>
+                    <HelpTip label="大户持仓多空比" text={TOP_TRADER_LS_HELP_TEXT} />
+                  </span>
                 </span>
                 <span className="bn-badge-tag">持仓量口径</span>
               </div>
@@ -1463,9 +1532,11 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             </div>
 
             <div className="ar-kpi-card">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                <span>主动吃单买卖比</span>
-                <HelpTip label="主动吃单买卖比" text={TAKER_BS_HELP_TEXT} />
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                <span style={{ whiteSpace: 'normal', minWidth: 0 }}>主动吃单买卖比</span>
+                <span style={{ flexShrink: 0, display: 'inline-flex' }}>
+                  <HelpTip label="主动吃单买卖比" text={TAKER_BS_HELP_TEXT} />
+                </span>
               </span>
               <b style={{ fontSize: 16 }}>{formatFixed(overview?.taker_bs_ratio, 2)}</b>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
@@ -1498,9 +1569,11 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             ].map((card) => (
               <div key={card.key} className="ar-kpi-card">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                    <span>{card.title}</span>
-                    <HelpTip label={card.title} text={LIQ_1H_HELP_TEXT} />
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                    <span style={{ whiteSpace: 'normal', minWidth: 0 }}>{card.title}</span>
+                    <span style={{ flexShrink: 0, display: 'inline-flex' }}>
+                      <HelpTip label={card.title} text={LIQ_1H_HELP_TEXT} />
+                    </span>
                   </span>
                   {overview?.coinglass_api_enhanced && (
                     <span className="bn-badge-tag">CG增强</span>
@@ -1531,9 +1604,12 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                     marginBottom: 12,
                   }}
                 >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 15, fontWeight: 700 }}>
-                    <span>{symbol} 清算密集磁吸墙 (本地 OI × 多空比高倍筹码分布估算)</span>
-                    <HelpTip label="清算密集磁吸墙" text={LIQ_MAGNET_HELP_TEXT} />
+                  <span style={{ fontSize: 15, fontWeight: 700, lineHeight: '22px' }}>
+                    <span>{symbol} 清算密集磁吸墙 (本地 OI × 多空比高倍筹码分布</span>
+                    <span style={{ whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 6, verticalAlign: 'middle' }}>
+                      <span>估算)</span>
+                      <HelpTip label="清算密集磁吸墙" text={LIQ_MAGNET_HELP_TEXT} />
+                    </span>
                   </span>
                   <span style={{ color: 'var(--color-TertiaryText)', fontSize: 12 }}>
                     已同步至合约 K 线叠图图层
@@ -2008,7 +2084,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               </div>
             )}
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 10 }}>
+            <div className="ar-form-two-col">
               <div style={{ minWidth: 0 }}>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>监控合约</div>
                 <div className="bn-field num" style={{ height: 36 }}>
@@ -2036,9 +2112,14 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 10 }}>
+            <div className="ar-form-two-col">
               <div style={{ minWidth: 0 }}>
-                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>预警目标价格 (USDT)</div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 4 }}>
+                  <span style={{ color: 'var(--color-TertiaryText)' }}>预警目标价格 (USDT)</span>
+                  <span className="num" style={{ fontSize: 11, color: 'var(--color-SecondaryText)' }}>
+                    当前参考价：{ruleRefPrice !== null ? `$${formatSmartPrice(ruleRefPrice, undefined, normRuleSym)}` : '--'}
+                  </span>
+                </div>
                 <div className="bn-field num" style={{ height: 36 }}>
                   <input
                     aria-label="预警目标价格"
@@ -2048,6 +2129,31 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                     onChange={(e) => setRulePrice(e.target.value)}
                   />
                 </div>
+                {ruleRefPrice !== null && (
+                  <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="bn-tiny-btn"
+                      onClick={() => fillRulePrice(1)}
+                    >
+                      填入现价
+                    </button>
+                    <button
+                      type="button"
+                      className="bn-tiny-btn"
+                      onClick={() => fillRulePrice(1.03, 'CrossAbove')}
+                    >
+                      +3% 突破
+                    </button>
+                    <button
+                      type="button"
+                      className="bn-tiny-btn"
+                      onClick={() => fillRulePrice(0.97, 'CrossBelow')}
+                    >
+                      -3% 跌破
+                    </button>
+                  </div>
+                )}
               </div>
               <div style={{ minWidth: 0 }}>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>战术备注 (选填)</div>
@@ -2135,7 +2241,20 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                           {noteText || '--'}
                         </td>
                         <td style={{ whiteSpace: 'nowrap' }}>
-                          {r.phone_call_enabled ? '直呼开启' : '仅弹窗'}
+                          {r.phone_call_enabled ? (
+                            voicePhoneEnabled ? (
+                              '直呼开启'
+                            ) : (
+                              <span
+                                style={{ color: 'var(--color-PrimaryYellow)' }}
+                                title="全局语音电话直呼当前未开启，规则触发时仅本机弹窗"
+                              >
+                                已勾直呼（全局未开）
+                              </span>
+                            )
+                          ) : (
+                            '仅弹窗'
+                          )}
                         </td>
                         <td style={{ whiteSpace: 'nowrap', color: status.color }}>
                           {status.label}
@@ -2182,7 +2301,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               短线精灵异动阈值与防骚扰冷却锁配置
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 10 }}>
+            <div className="ar-form-two-col">
               {ANOMALY_NUMERIC_FIELDS.map((field) => {
                 const inputId = `anomaly-cfg-${field.key}`;
                 return (

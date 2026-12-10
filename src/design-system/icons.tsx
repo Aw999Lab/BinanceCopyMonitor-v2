@@ -74,15 +74,37 @@ export function DepthAskOnlyIcon() {
   );
 }
 
-export function DrawBarIcons() {
+export interface DrawBarIconsProps {
+  crosshairEnabled?: boolean;
+  onToggleCrosshair?: () => void;
+  showMaLines?: boolean;
+  onToggleMaLines?: () => void;
+  onZoomIn?: () => void;
+  onZoomOut?: () => void;
+  onResetView?: () => void;
+  canResetView?: boolean;
+}
+
+export function DrawBarIcons({
+  crosshairEnabled = true,
+  onToggleCrosshair,
+  showMaLines = true,
+  onToggleMaLines,
+  onZoomIn,
+  onZoomOut,
+  onResetView,
+  canResetView = false,
+}: DrawBarIconsProps = {}) {
   return (
     <>
-      <button type="button" className="draw-icon" title="指针">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <path d="M6.818 3.46c.088-1.14 1.458-1.696 2.316-.939l.084.08L20.32 14.024c.835.86.271 2.284-.89 2.372l-.114.004h-5.935l-4.158 4.328c-.874.909-2.41.29-2.41-.97V3.576l.004-.116zm1.795 15.306l3.59-3.736.104-.098a1.4 1.4 0 01.764-.325l.142-.007h5.156L8.613 4.56v14.205z" />
-        </svg>
-      </button>
-      <button type="button" className="draw-icon" title="十字线">
+      <button
+        type="button"
+        className={`draw-icon ${crosshairEnabled ? 'active' : ''}`}
+        title={crosshairEnabled ? '关闭十字准星' : '开启十字准星'}
+        aria-label="切换十字准星"
+        aria-pressed={crosshairEnabled}
+        onClick={onToggleCrosshair}
+      >
         <svg width="18" height="18" viewBox="0 0 25 25" fill="currentColor" aria-hidden="true">
           <path
             fillRule="evenodd"
@@ -90,27 +112,53 @@ export function DrawBarIcons() {
           />
         </svg>
       </button>
-      <button type="button" className="draw-icon" title="趋势线">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <path d="M21 6a3 3 0 11-6 0 3 3 0 016 0zM9 18a3 3 0 11-6 0 3 3 0 016 0z" />
-          <path d="M17.363 5.363a.9.9 0 011.274 1.274l-12 12a.9.9 0 01-1.274-1.274l12-12z" />
+      <button
+        type="button"
+        className={`draw-icon ${showMaLines ? 'active' : ''}`}
+        title={showMaLines ? '隐藏 MA(7/25/99) 均线' : '显示 MA(7/25/99) 均线'}
+        aria-label="切换均线显示"
+        aria-pressed={showMaLines}
+        onClick={onToggleMaLines}
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+          <path d="M3 17l5-6 5 3 8-9" strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M3 12l6-4 5 5 7-4" strokeLinecap="round" strokeLinejoin="round" opacity="0.6" />
         </svg>
       </button>
-      <button type="button" className="draw-icon" title="斐波那契">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <path d="M22.5 6a3 3 0 11-6 0 3 3 0 016 0zM7.5 18a3 3 0 11-6 0 3 3 0 016 0z" />
-          <path d="M19 5.1h-12a.9.9 0 000 1.8h12a.9.9 0 000-1.8zM17 17.1H5a.9.9 0 000 1.8h12a.9.9 0 000-1.8zM17 11.1H7a.9.9 0 000 1.8h10a.9.9 0 000-1.8z" />
+      <button
+        type="button"
+        className="draw-icon"
+        title="放大 K 线 (+)"
+        aria-label="放大 K 线"
+        onClick={onZoomIn}
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" />
+          <path d="M21 21l-4.35-4.35M11 8v6M8 11h6" strokeLinecap="round" />
         </svg>
       </button>
-      <button type="button" className="draw-icon" title="平行通道">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <path d="M6 10.5a3 3 0 110-6 3 3 0 010 6zM6 19.5a3 3 0 110-6 3 3 0 010 6zM18 10.5a3 3 0 110-6 3 3 0 010 6zM18 19.5a3 3 0 110-6 3 3 0 010 6z" />
-          <path d="M5 15.6h12a.9.9 0 010 1.8H5a.9.9 0 010-1.8zM7 6.6h12a.9.9 0 010 1.8H7a.9.9 0 010-1.8z" />
+      <button
+        type="button"
+        className="draw-icon"
+        title="缩小 K 线 (-)"
+        aria-label="缩小 K 线"
+        onClick={onZoomOut}
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" />
+          <path d="M21 21l-4.35-4.35M8 11h6" strokeLinecap="round" />
         </svg>
       </button>
-      <button type="button" className="draw-icon" title="文字标注">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <path d="M18.972 4.8a1.2 1.2 0 011.2 1.2v12a1.2 1.2 0 01-2.4 0V6a1.2 1.2 0 011.2-1.2zm-2.861 3.6h-4.2V19H8.03V8.4H3.85V5h12.26v3.4z" />
+      <button
+        type="button"
+        className={`draw-icon ${canResetView ? 'active' : ''}`}
+        title="回到最新 K 线并重置缩放"
+        aria-label="回到最新"
+        onClick={onResetView}
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+          <path d="M3 12a9 9 0 1 0 3-6.7L3 8" strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M3 3v5h5" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       </button>
     </>
