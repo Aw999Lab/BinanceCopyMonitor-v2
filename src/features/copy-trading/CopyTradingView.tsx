@@ -35,12 +35,15 @@ interface CopyTradingProps {
   watched: WatchedTraderRecord[];
   cachedSnapshots: Record<string, TraderFullSnapshot>;
   cachedLobby?: LobbyPage | null;
-  onCacheLobby?: (page: LobbyPage) => void;
+  cachedLobbyUpdatedAtMs?: number;
+  onCacheLobby?: (page: LobbyPage, isLive?: boolean) => void;
   onRefreshWatched: (list: WatchedTraderRecord[]) => void;
   onCacheSnapshot: (snap: TraderFullSnapshot) => void;
   onSelectTraderForFutures: (portfolioId: string, symbol?: string) => void;
   proxyMode?: ProxyMode;
 }
+
+const COPY_LOBBY_CACHE_TTL_MS = 30_000;
 
 const PRESET_TRADERS = [
   { id: '5108371059752839168', label: '鎏渊' },
@@ -91,6 +94,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   watched,
   cachedSnapshots,
   cachedLobby = null,
+  cachedLobbyUpdatedAtMs = 0,
   onCacheLobby,
   onRefreshWatched,
   onCacheSnapshot,
@@ -154,6 +158,11 @@ export const CopyTradingView = memo(function CopyTradingView({
   const pendingRestoreScrollYRef = useRef<number | null>(null);
   const onCacheLobbyRef = useRef(onCacheLobby);
   onCacheLobbyRef.current = onCacheLobby;
+  const cachedLobbyRef = useRef(cachedLobby);
+  cachedLobbyRef.current = cachedLobby;
+  const cachedLobbyUpdatedAtMsRef = useRef(cachedLobbyUpdatedAtMs);
+  cachedLobbyUpdatedAtMsRef.current = cachedLobbyUpdatedAtMs;
+  const prevLobbyQueryKeyRef = useRef<string | null>(null);
 
   const trimmedSearch = searchInput.trim().slice(0, 256);
   const directPortfolioId = (() => {
@@ -190,7 +199,7 @@ export const CopyTradingView = memo(function CopyTradingView({
       .getCachedCopyLobby?.()
       ?.then((page) => {
         if (active && page && page.items.length > 0) {
-          onCacheLobbyRef.current?.(page);
+          onCacheLobbyRef.current?.(page, false);
         }
       })
       .catch(() => {});
@@ -230,7 +239,7 @@ export const CopyTradingView = memo(function CopyTradingView({
         });
         setHasLiveLobbyResult(true);
         if (isDefaultLobbyQuery && page.items.length > 0) {
-          onCacheLobbyRef.current?.(page);
+          onCacheLobbyRef.current?.(page, true);
         }
       } catch (err) {
         if (reqSeq !== lobbyReqSeqRef.current) return;
@@ -254,20 +263,45 @@ export const CopyTradingView = memo(function CopyTradingView({
   );
 
   useEffect(() => {
-    setLobbyState({
-      items: [],
-      total: 0,
-      pageNumber: 1,
-      timeRange,
-      dataType,
-      searchQuery: debouncedNickname,
-    });
+    const curQueryKey = `${timeRange}:${dataType}:${hideFull}:${debouncedNickname}`;
+    const isFilterSwitch =
+      prevLobbyQueryKeyRef.current !== null && prevLobbyQueryKeyRef.current !== curQueryKey;
+    prevLobbyQueryKeyRef.current = curQueryKey;
+    const warmCached = cachedLobbyRef.current;
+    const warmUpdatedAt = cachedLobbyUpdatedAtMsRef.current;
+    if (!isFilterSwitch && isDefaultLobbyQuery && warmCached && warmCached.items.length > 0) {
+      setLobbyState({
+        items: warmCached.items,
+        total: warmCached.total,
+        pageNumber: 1,
+        timeRange,
+        dataType,
+        searchQuery: debouncedNickname,
+      });
+      if (warmUpdatedAt > 0 && Date.now() - warmUpdatedAt < COPY_LOBBY_CACHE_TTL_MS) {
+        setHasLiveLobbyResult(true);
+        setLoadingLobby(false);
+        setLobbyError(null);
+        return () => {
+          lobbyReqSeqRef.current += 1;
+        };
+      }
+    } else {
+      setLobbyState({
+        items: [],
+        total: 0,
+        pageNumber: 1,
+        timeRange,
+        dataType,
+        searchQuery: debouncedNickname,
+      });
+    }
     setHasLiveLobbyResult(false);
     void loadLobby(false);
     return () => {
       lobbyReqSeqRef.current += 1;
     };
-  }, [loadLobby, timeRange, dataType, debouncedNickname]);
+  }, [loadLobby, timeRange, dataType, debouncedNickname, isDefaultLobbyQuery]);
 
   const handleLoadMoreLobby = async () => {
     if (loadingLobby || loadingMoreLobby) return;

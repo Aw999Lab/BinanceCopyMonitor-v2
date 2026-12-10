@@ -20,6 +20,7 @@ import type {
   WatchedTraderRecord,
 } from '../../bridge/types';
 import { HelpTip } from '../../design-system/HelpTip';
+import { getLruMapEntry, setLruMapEntry } from '../../utils/lruCache';
 import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
 import {
   DepthAskOnlyIcon,
@@ -150,8 +151,11 @@ export interface FuturesViewPrefs {
 }
 
 const MARKET_CACHE_TTL_MS = 5_000;
+const MAX_FUTURES_MARKET_CACHE_ENTRIES = 16;
 const DERIVATIVES_CACHE_TTL_MS = 15_000;
 const DERIVATIVES_REFRESH_INTERVAL_MS = 15_000;
+const DERIVATIVES_MIN_POLL_GAP_MS = 14_000;
+const PERSONAL_COMPARE_CACHE_TTL_MS = 15_000;
 const LIVE_MARK_STALE_MS = 5_000;
 const TRADE_TICK_COALESCE_MS = 80;
 
@@ -2196,6 +2200,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const derivPollSeqRef = useRef(0);
   const compareReqSeq = useRef(0);
   const compareDebounceTimerRef = useRef<number | null>(null);
+  const comparisonCacheRef = useRef<{
+    pid: string;
+    copyRatio: number;
+    timeRange: string;
+    report: PositionComparisonReport;
+    updatedAtMs: number;
+  } | null>(null);
   const lastTradeFlushAtRef = useRef(0);
   const pendingTradesRef = useRef<PublicTradeTick[]>([]);
   const tradeFlushTimerRef = useRef<number | null>(null);
@@ -2269,14 +2280,19 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     marketSnap.symbol === rawSymbolSpec.symbol &&
     marketSnap.interval === interval
   ) {
-    marketByKeyRef.current.set(`${marketSnap.symbol}:${marketSnap.interval}`, {
-      snap: marketSnap,
-      klines,
-      depth,
-      recentTrades,
-      spec: rawSymbolSpec,
-      fetchedAtMs: currentFetchedAtMs,
-    });
+    setLruMapEntry(
+      marketByKeyRef.current,
+      `${marketSnap.symbol}:${marketSnap.interval}`,
+      {
+        snap: marketSnap,
+        klines,
+        depth,
+        recentTrades,
+        spec: rawSymbolSpec,
+        fetchedAtMs: currentFetchedAtMs,
+      },
+      MAX_FUTURES_MARKET_CACHE_ENTRIES,
+    );
   }
   viewPrefsRef.current = {
     visibleCount,
@@ -2295,7 +2311,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const persistLiveMarketToCache = (expectedSym?: string, expectedTf?: FuturesInterval) => {
     const cur =
       expectedSym && expectedTf
-        ? marketByKeyRef.current.get(`${expectedSym}:${expectedTf}`)
+        ? getLruMapEntry(marketByKeyRef.current, `${expectedSym}:${expectedTf}`)
         : latestMarketRef.current;
     if (!onCacheMarket || !cur?.snap || cur.klines.length === 0) return;
     if (cur.snap.symbol !== cur.spec.symbol) return;
@@ -2331,7 +2347,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       setDepthState({ symbol: symNorm, depth: cached.snap.depth });
       setTradesState({ symbol: symNorm, trades: cached.snap.recent_trades });
       setSpecState({ symbol: symNorm, spec: cached.snap.spec });
-      fetchedAtMsByKeyRef.current.set(cacheKey, cached.updatedAtMs);
+      setLruMapEntry(
+        fetchedAtMsByKeyRef.current,
+        cacheKey,
+        cached.updatedAtMs,
+        MAX_FUTURES_MARKET_CACHE_ENTRIES,
+      );
       latestMarketRef.current.fetchedAtMs = cached.updatedAtMs;
       setLoadingChart(false);
       setChartErrorState(null);
@@ -2347,7 +2368,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const snap = await bridge.getFuturesMarketSnapshot(symNorm, tf);
       if (seq !== marketReqSeq.current) return;
       const now = Date.now();
-      fetchedAtMsByKeyRef.current.set(cacheKey, now);
+      setLruMapEntry(
+        fetchedAtMsByKeyRef.current,
+        cacheKey,
+        now,
+        MAX_FUTURES_MARKET_CACHE_ENTRIES,
+      );
       latestMarketRef.current.fetchedAtMs = now;
       setMarketSnapState({ symbol: symNorm, interval: tf, snap });
       setKlineState({
@@ -2399,7 +2425,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       );
     }
 
+    let lastDerivSyncMs = cachedDeriv?.updatedAtMs ?? 0;
+    let derivInFlight = false;
+
     const fetchDerivatives = () => {
+      if (derivInFlight) return;
+      derivInFlight = true;
       const reqStartedAtMs = Date.now();
       const pollSeq = ++derivPollSeqRef.current;
       void bridge
@@ -2407,6 +2438,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         .then((ov) => {
           if (!active || seq !== derivReqSeq.current || pollSeq !== derivPollSeqRef.current) return;
           const now = Date.now();
+          lastDerivSyncMs = now;
           setDerivErrorState(null);
           setDerivativesState({
             symbol: effectSym,
@@ -2427,6 +2459,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           if (effectSym !== 'BTCUSDT' && !getCachedDerivatives?.(effectSym)) {
             setDerivativesState((prev) => (prev?.symbol === effectSym ? prev : null));
           }
+        })
+        .finally(() => {
+          derivInFlight = false;
         });
     };
 
@@ -2434,7 +2469,21 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       fetchDerivatives();
     }
 
-    const refreshTimerId = window.setInterval(fetchDerivatives, DERIVATIVES_REFRESH_INTERVAL_MS);
+    const refreshTimerId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (Date.now() - lastDerivSyncMs < DERIVATIVES_MIN_POLL_GAP_MS) return;
+      fetchDerivatives();
+    }, DERIVATIVES_REFRESH_INTERVAL_MS);
+
+    const handleVisibilityChange = () => {
+      if (typeof document === 'undefined' || document.hidden || !active) return;
+      if (Date.now() - lastDerivSyncMs >= DERIVATIVES_REFRESH_INTERVAL_MS) {
+        fetchDerivatives();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     let unlistenDerivUpdate: (() => void) | undefined;
     void bridge
@@ -2443,6 +2492,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         if (ov.symbol.toUpperCase() !== effectSym || ov.period !== '5m') return;
         derivPollSeqRef.current += 1;
         const now = Date.now();
+        lastDerivSyncMs = now;
         setDerivErrorState(null);
         setDerivativesState({
           symbol: effectSym,
@@ -2489,6 +2539,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       active = false;
       derivReqSeq.current += 1;
       window.clearInterval(refreshTimerId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
       unlistenDerivUpdate?.();
       unlistenMarkPrice?.();
     };
@@ -4081,7 +4134,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       ? compareErrorState.message
       : null;
 
-  const runPersonalComparison = async () => {
+  const runPersonalComparison = async (force = false) => {
     if (compareDebounceTimerRef.current !== null) {
       window.clearTimeout(compareDebounceTimerRef.current);
       compareDebounceTimerRef.current = null;
@@ -4107,12 +4160,32 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       });
       return;
     }
+    const cached = comparisonCacheRef.current;
+    if (
+      !force &&
+      cached &&
+      cached.pid === reqPid &&
+      Math.abs(cached.copyRatio - reqRatio) < 1e-9 &&
+      cached.timeRange === reqRange &&
+      Date.now() - cached.updatedAtMs < PERSONAL_COMPARE_CACHE_TTL_MS
+    ) {
+      setCompareErrorState(null);
+      setComparisonState({ pid: reqPid, copyRatio: reqRatio, timeRange: reqRange, report: cached.report });
+      return;
+    }
     const seq = ++compareReqSeq.current;
     setComparingPersonal(true);
     setCompareErrorState(null);
     try {
       const report = await bridge.comparePersonalWithTrader(reqPid, reqRatio, reqRange);
       if (seq !== compareReqSeq.current) return;
+      comparisonCacheRef.current = {
+        pid: reqPid,
+        copyRatio: reqRatio,
+        timeRange: reqRange,
+        report,
+        updatedAtMs: Date.now(),
+      };
       setComparisonState({ pid: reqPid, copyRatio: reqRatio, timeRange: reqRange, report });
     } catch (err) {
       if (seq !== compareReqSeq.current) return;
@@ -4132,7 +4205,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const runPersonalComparisonRef = useRef(runPersonalComparison);
   runPersonalComparisonRef.current = runPersonalComparison;
   const stableRunPersonalComparison = useCallback(() => {
-    void runPersonalComparisonRef.current();
+    void runPersonalComparisonRef.current(true);
   }, []);
 
   useEffect(() => {
@@ -4151,8 +4224,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       }
       compareDebounceTimerRef.current = window.setTimeout(() => {
         compareDebounceTimerRef.current = null;
-        void runPersonalComparison();
-      }, 150);
+        void runPersonalComparison(false);
+      }, 200);
       return () => {
         if (compareDebounceTimerRef.current !== null) {
           window.clearTimeout(compareDebounceTimerRef.current);

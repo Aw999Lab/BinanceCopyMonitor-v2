@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { formatChannelLabelZh } from './formatZh';
+import { createCoalescedBridge } from './requestCoalescer';
 import type {
   AlertEvent,
   AnomalyRuleConfig,
@@ -69,8 +70,16 @@ const FALLBACK_SETTINGS: AppSettings = {
 };
 
 let localSettings: AppSettings = { ...FALLBACK_SETTINGS };
+const MAX_LOCAL_STRATEGY_LOGS = 120;
 
-export const defaultBridge: BcmBridge = {
+function prependLocalStrategyLog(
+  logs: StrategyDashboardState['logs'],
+  entry: StrategyDashboardState['logs'][number],
+): StrategyDashboardState['logs'] {
+  return [entry, ...logs].slice(0, MAX_LOCAL_STRATEGY_LOGS);
+}
+
+const rawDefaultBridge: BcmBridge = {
   async getSettings() {
     if (isTauriRuntime()) {
       return invoke<AppSettings>('get_settings');
@@ -697,15 +706,12 @@ export const defaultBridge: BcmBridge = {
     localStrategyState = {
       ...baseState,
       config: safeConfig,
-      logs: [
-        {
-          timestamp_ms: Date.now(),
-          level: 'INFO',
-          symbol: 'SYSTEM',
-          message: `[浏览器预览] 已更新策略配置 (${safeConfig.preset})`,
-        },
-        ...baseState.logs,
-      ],
+      logs: prependLocalStrategyLog(baseState.logs, {
+        timestamp_ms: Date.now(),
+        level: 'INFO',
+        symbol: 'SYSTEM',
+        message: `[浏览器预览] 已更新策略配置 (${safeConfig.preset})`,
+      }),
     };
     return structuredClone(localStrategyState);
   },
@@ -780,15 +786,12 @@ export const defaultBridge: BcmBridge = {
         open_positions: [],
         closed_trades: [],
       },
-      logs: [
-        {
-          timestamp_ms: Date.now(),
-          level: 'INFO',
-          symbol: 'SYSTEM',
-          message: `[浏览器预览] 模拟盘本金已重置为 ${safeCap} USDT，熔断锁已解除`,
-        },
-        ...baseState.logs,
-      ],
+      logs: prependLocalStrategyLog(baseState.logs, {
+        timestamp_ms: Date.now(),
+        level: 'INFO',
+        symbol: 'SYSTEM',
+        message: `[浏览器预览] 模拟盘本金已重置为 ${safeCap} USDT，熔断锁已解除`,
+      }),
     };
     return structuredClone(localStrategyState);
   },
@@ -807,15 +810,12 @@ export const defaultBridge: BcmBridge = {
         kill_switch_triggered: true,
         open_positions: [],
       },
-      logs: [
-        {
-          timestamp_ms: Date.now(),
-          level: 'WARN',
-          symbol: 'RISK',
-          message: '[浏览器预览] 已触发 Kill Switch 紧急全平并暂停自动托管',
-        },
-        ...baseState.logs,
-      ],
+      logs: prependLocalStrategyLog(baseState.logs, {
+        timestamp_ms: Date.now(),
+        level: 'WARN',
+        symbol: 'RISK',
+        message: '[浏览器预览] 已触发 Kill Switch 紧急全平并暂停自动托管',
+      }),
     };
     return structuredClone(localStrategyState);
   },
@@ -1020,6 +1020,8 @@ export const defaultBridge: BcmBridge = {
     return () => {};
   },
 };
+
+export const defaultBridge: BcmBridge = createCoalescedBridge(rawDefaultBridge);
 
 let localMemeState: import('./types').MemeRadarDashboardState | null = null;
 let localMemeInitPromise: Promise<import('./types').MemeRadarDashboardState> | null = null;

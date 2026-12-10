@@ -7,7 +7,7 @@ use crate::strategies::{evaluate_signal_at_with_event, MarketRegime, SignalActio
 use crate::testnet::{TestnetBalanceInfo, TestnetPosition};
 use bcm_core::{default_symbol_trade_spec, quantize_to_step, KlineBar, PositionSideLabel, SymbolTradeSpec};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
@@ -210,6 +210,21 @@ impl PaperPortfolio {
     pub fn mark_bar_processed(&mut self, symbol: &str, bar_open_time_ms: i64) {
         self.last_bar_open_time_ms
             .insert(symbol.to_ascii_uppercase(), bar_open_time_ms);
+    }
+
+    pub fn prune_last_bar_symbols(&mut self, active_symbols: &[String]) {
+        let keep: HashSet<String> = active_symbols
+            .iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let open_syms: HashSet<String> = self
+            .open_positions
+            .iter()
+            .map(|p| p.symbol.to_ascii_uppercase())
+            .collect();
+        self.last_bar_open_time_ms
+            .retain(|sym, _| keep.contains(sym) || open_syms.contains(sym));
     }
 
     pub fn refresh_equity(&mut self) {
@@ -2611,6 +2626,29 @@ mod tests {
         assert!(
             (equity_delta - sum_pnl).abs() < 1e-6,
             "equity_delta ({equity_delta}) must equal sum(closed_trades.pnl_usdt) ({sum_pnl})"
+        );
+    }
+
+    #[test]
+    fn test_prune_last_bar_symbols_keeps_active_and_open_position_symbols() {
+        let mut paper = PaperPortfolio::new(1_000.0, 0);
+        paper.mark_bar_processed("BTCUSDT", 100);
+        paper.mark_bar_processed("ETHUSDT", 200);
+        paper.mark_bar_processed("DOGEUSDT", 300);
+        paper.open_positions.push(AutoPosition {
+            symbol: "ETHUSDT".into(),
+            ..AutoPosition::default()
+        });
+
+        paper.prune_last_bar_symbols(&["BTCUSDT".into()]);
+        assert!(paper.last_bar_open_time_ms.contains_key("BTCUSDT"));
+        assert!(
+            paper.last_bar_open_time_ms.contains_key("ETHUSDT"),
+            "open position symbol must be retained even if removed from config.symbols"
+        );
+        assert!(
+            !paper.last_bar_open_time_ms.contains_key("DOGEUSDT"),
+            "unwatched symbol without open position must be pruned"
         );
     }
 }

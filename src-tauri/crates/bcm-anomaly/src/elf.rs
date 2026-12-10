@@ -185,6 +185,7 @@ const INTEGER_BREAKOUT_HYSTERESIS_RATIO: f64 = 0.0025;
 const INTEGER_BREAKOUT_MIN_COOLDOWN_MS: i64 = 20 * 60_000;
 const MAX_ELF_WINDOWS: usize = 128;
 const MAX_ELF_COOLDOWNS: usize = 2048;
+const MAX_LIQ_CASCADES: usize = 256;
 const MAX_FUNDING_STATES: usize = 1024;
 const MAX_INTEGER_STATES: usize = 1024;
 const ELF_WINDOW_IDLE_EVICT_MS: i64 = 3_600_000;
@@ -224,7 +225,7 @@ pub struct ShortTermElfEngine {
     liq_cascades: HashMap<(String, bool), VecDeque<(i64, f64)>>,
     cooldowns: HashMap<String, i64>,
     funding_states: HashMap<String, FundingAlertState>,
-    integer_states: HashMap<(String, i64), IntegerLevelState>,
+    integer_states: HashMap<String, HashMap<i64, IntegerLevelState>>,
     last_prune_ms: i64,
     seq: u64,
 }
@@ -334,6 +335,10 @@ impl ShortTermElfEngine {
         self.funding_states.len()
     }
 
+    fn integer_states_len(&self) -> usize {
+        self.integer_states.values().map(HashMap::len).sum()
+    }
+
     /// Seed persisted ExtremeFunding baseline so process restarts do not re-emit static funding alerts.
     pub fn seed_funding_state(
         &mut self,
@@ -365,25 +370,60 @@ impl ShortTermElfEngine {
     }
 
     pub fn prune_stale(&mut self, now_ms: i64, max_cooldown_ms: i64) {
-        if now_ms <= 0 {
-            return;
-        }
-        self.last_prune_ms = now_ms;
-
-        self.liq_cascades.retain(|_, dq| {
-            while let Some(&(old_ts, _)) = dq.front() {
-                if now_ms.saturating_sub(old_ts) > ELF_LIQ_CASCADE_WINDOW_MS {
-                    dq.pop_front();
-                } else {
-                    break;
-                }
-            }
-            !dq.is_empty()
-        });
-
         let keep_cd_ms = max_cooldown_ms.max(60_000);
-        self.cooldowns
-            .retain(|_, &mut last_ms| now_ms.saturating_sub(last_ms) < keep_cd_ms);
+        if now_ms > 0 {
+            self.last_prune_ms = now_ms;
+
+            self.liq_cascades.retain(|_, dq| {
+                while let Some(&(old_ts, _)) = dq.front() {
+                    if now_ms.saturating_sub(old_ts) > ELF_LIQ_CASCADE_WINDOW_MS {
+                        dq.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                !dq.is_empty()
+            });
+
+            self.cooldowns
+                .retain(|_, &mut last_ms| now_ms.saturating_sub(last_ms) < keep_cd_ms);
+
+            self.windows.retain(|_, win| {
+                let last_ts = match (win.last_price_ts, win.last_full_24h_ts) {
+                    (Some(a), Some(b)) => a.max(b),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => return false,
+                };
+                now_ms.saturating_sub(last_ts) <= ELF_WINDOW_IDLE_EVICT_MS
+            });
+
+            self.funding_states
+                .retain(|_, st| now_ms.saturating_sub(st.last_seen_ms) <= ELF_WINDOW_IDLE_EVICT_MS);
+
+            let keep_int_ms = keep_cd_ms.max(ELF_WINDOW_IDLE_EVICT_MS);
+            self.integer_states.retain(|_, levels| {
+                levels.retain(|_, st| now_ms.saturating_sub(st.last_seen_ms) <= keep_int_ms);
+                !levels.is_empty()
+            });
+        }
+
+        self.enforce_hard_caps();
+    }
+
+    fn enforce_hard_caps(&mut self) {
+        while self.liq_cascades.len() > MAX_LIQ_CASCADES {
+            if let Some(oldest_key) = self
+                .liq_cascades
+                .iter()
+                .min_by_key(|(_, dq)| dq.back().map(|x| x.0).unwrap_or(i64::MIN))
+                .map(|(k, _)| k.clone())
+            {
+                self.liq_cascades.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+
         while self.cooldowns.len() > MAX_ELF_COOLDOWNS {
             if let Some(oldest_key) = self
                 .cooldowns
@@ -397,14 +437,6 @@ impl ShortTermElfEngine {
             }
         }
 
-        self.windows.retain(|_, win| {
-            let last_ts = match (win.last_price_ts, win.last_full_24h_ts) {
-                (Some(a), Some(b)) => a.max(b),
-                (Some(a), None) | (None, Some(a)) => a,
-                (None, None) => return false,
-            };
-            now_ms.saturating_sub(last_ts) <= ELF_WINDOW_IDLE_EVICT_MS
-        });
         while self.windows.len() > MAX_ELF_WINDOWS {
             if let Some(oldest_sym) = self
                 .windows
@@ -422,8 +454,6 @@ impl ShortTermElfEngine {
             }
         }
 
-        self.funding_states
-            .retain(|_, st| now_ms.saturating_sub(st.last_seen_ms) <= ELF_WINDOW_IDLE_EVICT_MS);
         while self.funding_states.len() > MAX_FUNDING_STATES {
             if let Some(oldest_sym) = self
                 .funding_states
@@ -437,17 +467,26 @@ impl ShortTermElfEngine {
             }
         }
 
-        let keep_int_ms = keep_cd_ms.max(ELF_WINDOW_IDLE_EVICT_MS);
-        self.integer_states
-            .retain(|_, st| now_ms.saturating_sub(st.last_seen_ms) <= keep_int_ms);
-        while self.integer_states.len() > MAX_INTEGER_STATES {
-            if let Some(oldest_key) = self
+        let mut int_count = self.integer_states_len();
+        while int_count > MAX_INTEGER_STATES {
+            let oldest = self
                 .integer_states
                 .iter()
-                .min_by_key(|(_, st)| st.last_seen_ms)
-                .map(|(k, _)| k.clone())
-            {
-                self.integer_states.remove(&oldest_key);
+                .flat_map(|(sym, levels)| {
+                    levels
+                        .iter()
+                        .map(move |(&lvl, st)| (sym.as_str(), lvl, st.last_seen_ms))
+                })
+                .min_by_key(|(_, _, seen)| *seen)
+                .map(|(sym, lvl, _)| (sym.to_string(), lvl));
+            if let Some((sym, lvl)) = oldest {
+                if let Some(levels) = self.integer_states.get_mut(&sym) {
+                    levels.remove(&lvl);
+                    if levels.is_empty() {
+                        self.integer_states.remove(&sym);
+                    }
+                }
+                int_count -= 1;
             } else {
                 break;
             }
@@ -455,23 +494,25 @@ impl ShortTermElfEngine {
     }
 
     fn maybe_prune(&mut self, now_ms: i64, config: &AnomalyRuleConfig) {
+        let over_hard_cap = self.cooldowns.len() > MAX_ELF_COOLDOWNS
+            || self.liq_cascades.len() > MAX_LIQ_CASCADES
+            || self.windows.len() > MAX_ELF_WINDOWS
+            || self.funding_states.len() > MAX_FUNDING_STATES
+            || self.integer_states_len() > MAX_INTEGER_STATES;
         if now_ms <= 0 {
+            if over_hard_cap {
+                self.enforce_hard_caps();
+            }
             return;
         }
         let need_periodic = now_ms.saturating_sub(self.last_prune_ms) >= ELF_PRUNE_INTERVAL_MS;
         let over_soft_cap = now_ms != self.last_prune_ms
             && (self.cooldowns.len() > 512
-                || self.liq_cascades.len() > 256
+                || self.liq_cascades.len() > MAX_LIQ_CASCADES
                 || self.windows.len() > MAX_ELF_WINDOWS
                 || self.funding_states.len() > MAX_FUNDING_STATES
-                || self.integer_states.len() > MAX_INTEGER_STATES);
-        if need_periodic
-            || over_soft_cap
-            || self.cooldowns.len() > MAX_ELF_COOLDOWNS
-            || self.windows.len() > MAX_ELF_WINDOWS
-            || self.funding_states.len() > MAX_FUNDING_STATES
-            || self.integer_states.len() > MAX_INTEGER_STATES
-        {
+                || self.integer_states_len() > MAX_INTEGER_STATES);
+        if need_periodic || over_soft_cap || over_hard_cap {
             let cd_ms = cooldown_ms(config.symbol_cooldown_secs)
                 .max(INTEGER_BREAKOUT_MIN_COOLDOWN_MS);
             self.prune_stale(now_ms, cd_ms);
@@ -877,8 +918,8 @@ impl ShortTermElfEngine {
         }
 
         // 3) IntegerBreakout with confirmation margin, hysteresis band, and >=20m cooldown
-        for (&(ref s, lvl), st) in &mut self.integer_states {
-            if s == &sym {
+        if let Some(levels) = self.integer_states.get_mut(&sym) {
+            for (&lvl, st) in levels.iter_mut() {
                 st.last_seen_ms = ts;
                 let lvl_f = lvl as f64;
                 let hyst = lvl_f * INTEGER_BREAKOUT_HYSTERESIS_RATIO;
@@ -920,8 +961,11 @@ impl ShortTermElfEngine {
                     if let Some(crossed_level) = crossed_opt {
                         let lvl_i64 = crossed_level.round() as i64;
                         let int_cd_ms = cd_ms.max(INTEGER_BREAKOUT_MIN_COOLDOWN_MS);
-                        let state_key = (sym.clone(), lvl_i64);
-                        let can_emit_hysteresis = match self.integer_states.get(&state_key) {
+                        let can_emit_hysteresis = match self
+                            .integer_states
+                            .get(&sym)
+                            .and_then(|levels| levels.get(&lvl_i64))
+                        {
                             Some(st) => {
                                 st.left_band
                                     && ts.saturating_sub(st.last_emitted_ms) >= int_cd_ms
@@ -930,8 +974,8 @@ impl ShortTermElfEngine {
                         };
                         let key = format!("elf:{sym}:int:{lvl_i64}");
                         if can_emit_hysteresis && self.try_claim_cooldown(&key, ts, int_cd_ms) {
-                            self.integer_states.insert(
-                                state_key,
+                            self.integer_states.entry(sym.clone()).or_default().insert(
+                                lvl_i64,
                                 IntegerLevelState {
                                     last_emitted_ms: ts,
                                     last_seen_ms: ts,
@@ -2872,5 +2916,27 @@ mod tests {
         assert!(zero_ts.is_none());
         assert_eq!(engine.liq_cascades_len(), 0);
         assert_eq!(engine.cooldowns_len(), 0);
+    }
+
+    #[test]
+    fn test_maybe_prune_non_positive_timestamp_still_enforces_hard_caps() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        for i in 0..150 {
+            engine.windows.insert(
+                format!("SYM{i}USDT"),
+                SymbolWindow {
+                    last_price_ts: Some(10_000 + i as i64),
+                    ..SymbolWindow::default()
+                },
+            );
+        }
+        assert!(engine.windows_len() > MAX_ELF_WINDOWS);
+        engine.maybe_prune(0, &cfg);
+        assert!(
+            engine.windows_len() <= MAX_ELF_WINDOWS,
+            "windows must remain capped at {MAX_ELF_WINDOWS} even when maybe_prune is called with non-positive timestamp, got {}",
+            engine.windows_len()
+        );
     }
 }
