@@ -35,6 +35,33 @@ export function getProxyModeShortLabel(proxyMode: ProxyMode): string {
   }
 }
 
+export function redactProxyUrlUserinfo(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  const schemeIdx = trimmed.indexOf('://');
+  if (schemeIdx < 0) return trimmed;
+  const afterScheme = trimmed.slice(schemeIdx + 3);
+  const authorityEndMatch = afterScheme.search(/[/?#]/);
+  const authorityEnd = authorityEndMatch < 0 ? afterScheme.length : authorityEndMatch;
+  const authority = afterScheme.slice(0, authorityEnd);
+  const atIdx = authority.lastIndexOf('@');
+  if (atIdx < 0) return trimmed;
+  return `${trimmed.slice(0, schemeIdx + 3)}***@${authority.slice(atIdx + 1)}${afterScheme.slice(authorityEnd)}`;
+}
+
+export function hasRedactedProxyPlaceholder(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  const schemeIdx = trimmed.indexOf('://');
+  if (schemeIdx < 0) return false;
+  const afterScheme = trimmed.slice(schemeIdx + 3);
+  const authorityEndMatch = afterScheme.search(/[/?#]/);
+  const authorityEnd = authorityEndMatch < 0 ? afterScheme.length : authorityEndMatch;
+  const authority = afterScheme.slice(0, authorityEnd);
+  const atIdx = authority.lastIndexOf('@');
+  if (atIdx < 0) return false;
+  const userinfo = authority.slice(0, atIdx);
+  return userinfo === '***' || userinfo === '***:***';
+}
+
 export function getProxyModeDetailLabel(proxyMode: ProxyMode): string {
   switch (proxyMode.kind) {
     case 'direct_first_auto':
@@ -42,7 +69,7 @@ export function getProxyModeDetailLabel(proxyMode: ProxyMode): string {
     case 'system_proxy':
       return '跟随本机系统代理';
     case 'custom_proxy':
-      return `自定义代理 (${proxyMode.url})`;
+      return `自定义代理 (${redactProxyUrlUserinfo(proxyMode.url)})`;
   }
 }
 
@@ -151,7 +178,7 @@ export function analyzeNetworkHealth(
         { kind: 'open_custom', label: '配置自定义代理' },
       ];
     } else if (proxyMode.kind === 'custom_proxy') {
-      guidance = `当前自定义代理（${proxyMode.url}）下全部节点不可达，请核对代理软件端口及节点地区，或切换以下策略重试：`;
+      guidance = `当前自定义代理（${redactProxyUrlUserinfo(proxyMode.url)}）下全部节点不可达，请核对代理软件端口及节点地区，或切换以下策略重试：`;
       quickActions = [
         { kind: 'switch_direct', label: '切回免梯直连优先' },
         { kind: 'switch_system', label: '切换跟随系统代理' },

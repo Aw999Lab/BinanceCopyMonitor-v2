@@ -1757,4 +1757,49 @@ mod tests {
             .expect("non-negative gateway JSON 400 must fail over to mirror 2");
         assert_eq!(res["ok"], true);
     }
+
+    #[test]
+    fn test_custom_proxy_validation_blocks_remote_http_credentials_and_redacts_errors() {
+        let remote_http_with_creds = validate_proxy_mode(&ProxyMode::CustomProxy {
+            url: "http://alice:s3cr3t_pass@proxy.example.com:8080".into(),
+        });
+        assert!(
+            remote_http_with_creds.is_err(),
+            "remote plaintext http:// proxy with credentials must be rejected"
+        );
+
+        let loopback_http_with_creds = validate_proxy_mode(&ProxyMode::CustomProxy {
+            url: "http://alice:s3cr3t_pass@127.0.0.1:7890".into(),
+        });
+        assert!(
+            loopback_http_with_creds.is_ok(),
+            "loopback http:// proxy may carry credentials: {loopback_http_with_creds:?}"
+        );
+
+        let remote_https_with_creds = validate_proxy_mode(&ProxyMode::CustomProxy {
+            url: "https://alice:s3cr3t_pass@proxy.example.com:8443".into(),
+        });
+        assert!(
+            remote_https_with_creds.is_ok(),
+            "https:// proxy with credentials should be allowed: {remote_https_with_creds:?}"
+        );
+
+        let malformed_err = validate_proxy_mode(&ProxyMode::CustomProxy {
+            url: "https://alice:s3cr3t_pass@bad host:8443".into(),
+        })
+        .expect_err("malformed url must fail")
+        .to_string();
+        assert!(
+            !malformed_err.contains("alice") && !malformed_err.contains("s3cr3t_pass"),
+            "proxy validation error must never leak credentials: {malformed_err}"
+        );
+
+        assert!(
+            validate_proxy_mode(&ProxyMode::CustomProxy {
+                url: "https://***@proxy.example.com:8443".into(),
+            })
+            .is_err(),
+            "literal redacted ***@ placeholder must be rejected"
+        );
+    }
 }

@@ -5,6 +5,8 @@ import { handleTablistKeyDown, trapFocusKeyDown } from '../../design-system/a11y
 import { formatLocaleNumber, isFiniteNumber } from '../../utils/priceFormat';
 import {
   analyzeNetworkHealth,
+  hasRedactedProxyPlaceholder,
+  redactProxyUrlUserinfo,
   type NetworkQuickActionKind,
 } from './networkDiagnostics';
 import type {
@@ -470,7 +472,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       ? '免梯直连优先'
       : settings.proxy_mode.kind === 'system_proxy'
         ? '跟随本机系统代理'
-        : `自定义代理 (${settings.proxy_mode.url})`;
+        : `自定义代理 (${redactProxyUrlUserinfo(settings.proxy_mode.url)})`;
 
   const setProxySwitchState = (switching: boolean) => {
     proxySwitchPendingRef.current = switching;
@@ -612,6 +614,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
   const selectNonCustomProxyMode = async (kind: 'direct_first_auto' | 'system_proxy') => {
     setCustomProxyDraftSelected(false);
+    if (customProxyUrl.includes('://***@')) {
+      setCustomProxyUrl('');
+    }
     if (latestSettingsRef.current.proxy_mode.kind === kind) {
       setFeedbackMsg(null);
       return;
@@ -629,6 +634,14 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       setFeedbackMsg('自定义代理地址不能为空，请填写 http://、https:// 或 socks5:// 开头的代理地址');
       return;
     }
+    if (
+      hasRedactedProxyPlaceholder(trimmed) &&
+      (latestSettingsRef.current.proxy_mode.kind !== 'custom_proxy' ||
+        trimmed !== latestSettingsRef.current.proxy_mode.url.trim())
+    ) {
+      setFeedbackMsg('代理凭据已脱敏，如需修改自定义代理请重新填写完整的用户名与密码');
+      return;
+    }
     if (!/^(https?|socks5):\/\/\S+$/i.test(trimmed)) {
       setFeedbackMsg('自定义代理地址必须以 http://、https:// 或 socks5:// 开头（例如 http://127.0.0.1:7890）');
       return;
@@ -644,7 +657,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       return;
     }
     setCustomProxyUrl(trimmed);
-    const appliedFeedback = `已应用自定义代理：${trimmed}`;
+    const appliedFeedback = `已应用自定义代理：${redactProxyUrlUserinfo(trimmed)}`;
     await applyProxyModeNonBlocking(
       { kind: 'custom_proxy', url: trimmed },
       { successFeedback: appliedFeedback, autoProbe: true },

@@ -86,11 +86,11 @@
 
 ### 3. 量化 + AI 策略引擎（历史回测 · 模拟盘 · Testnet 托管）
 
-支持 4 套策略预设基于币安实盘 K 线横向回测（含双边吃单费与滑点），提供本地 Paper 模拟盘与 `testnet.binancefuture.com` 自动托管、RiskGuard 硬风控底线、AI 行情共振二次过滤与紧急一键全平（Kill Switch）。
+支持 5 套策略预设（含 AI 自适应、趋势突破、均值回归、浮盈滚仓与熬鹰事件驱动）基于币安实盘 K 线横向回测（含双边吃单费与滑点），提供本地 Paper 模拟盘与 `testnet.binancefuture.com` 自动托管、RiskGuard 硬风控底线、AI 行情共振二次过滤、链上金狗雷达与紧急一键全平（Kill Switch）。
 
 <p align="center">
   <img src="./docs/screenshots/ai-strategy.png" width="100%" alt="AI 策略回测对比与模拟盘托管">
-  <br><sub>▲ AI 策略工作台：4 套策略历史回测对比、资金曲线预览、RiskGuard 硬风控与模拟盘实时持仓</sub>
+  <br><sub>▲ AI 策略工作台：5 套策略历史回测对比、资金曲线预览、RiskGuard 硬风控与模拟盘实时持仓</sub>
 </p>
 
 ### 4. 纯净只读币安广场 & 离线交易学院

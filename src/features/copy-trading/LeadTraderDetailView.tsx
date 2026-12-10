@@ -97,7 +97,8 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
   const toX = (i: number) => x0 + (i / (finitePoints.length - 1)) * (x1 - x0);
   const toY = (v: number) => yBot - ((v - minVal) / span) * (yBot - yTop);
   const zeroY = toY(0);
-  const showZeroLabel = Math.abs(zeroY - yTop) >= 14 && Math.abs(zeroY - yBot) >= 14;
+  const showZeroLabel =
+    minVal < 0 && maxVal > 0 && Math.abs(zeroY - yTop) >= 14 && Math.abs(zeroY - yBot) >= 14;
 
   return (
     <svg viewBox="0 0 720 216" style={{ width: '100%', height: 216, marginTop: 10 }}>

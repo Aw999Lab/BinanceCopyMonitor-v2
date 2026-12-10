@@ -22,6 +22,7 @@ tokio-util.workspace = true
 ts-rs.workspace = true
 url = "2"
 webpki-roots = "0.26"
+zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

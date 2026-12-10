@@ -1248,7 +1248,13 @@ impl AppCoreState {
             }
         };
         let mut ov = client
-            .fetch_derivatives_overview(&key.0, &key.1, &rates, &liqs, cg_key.as_deref())
+            .fetch_derivatives_overview(
+                &key.0,
+                &key.1,
+                &rates,
+                &liqs,
+                cg_key.as_deref().map(String::as_str),
+            )
             .await?;
         if ov.coinglass_error.is_none() {
             ov.coinglass_error = cg_key_err;
@@ -1486,7 +1492,9 @@ impl AppCoreState {
         PersonalAccountClient::new(pool)
     }
 
-    pub fn load_personal_api_credentials_sync(&self) -> Result<(String, String), String> {
+    pub fn load_personal_api_credentials_sync(
+        &self,
+    ) -> Result<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>), String> {
         let settings = self.get_settings_sync()?;
         if !settings.personal_readonly_api_enabled {
             return Err("个人只读 API 仓位对照默认关闭，请在设置抽屉中主动开启后再查询".into());
@@ -1495,14 +1503,14 @@ impl AppCoreState {
             .storage
             .get_secret("binance_readonly_api_key")
             .map_err(|_| "已保存的 Binance 只读 API Key 无法解密（可能更换设备或主密钥已重建），请在设置中重新保存".to_string())?
-            .map(|s| s.trim().to_string())
+            .map(|s| zeroize::Zeroizing::new(s.trim().to_string()))
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "尚未配置加密存储的 Binance 只读 API Key".to_string())?;
         let secret = self
             .storage
             .get_secret("binance_readonly_api_secret")
             .map_err(|_| "已保存的 Binance 只读 API Secret 无法解密（可能更换设备或主密钥已重建），请在设置中重新保存".to_string())?
-            .map(|s| s.trim().to_string())
+            .map(|s| zeroize::Zeroizing::new(s.trim().to_string()))
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "尚未配置加密存储的 Binance 只读 API Secret".to_string())?;
         Ok((key, secret))
@@ -2277,7 +2285,34 @@ impl AppCoreState {
         Ok(self
             .apply_and_save_settings_locked(settings)
             .await?
+            .2
             .map(|(fapi, bapi, _)| (fapi, bapi)))
+    }
+
+    pub fn redact_settings_for_frontend(settings: &AppSettings) -> AppSettings {
+        let mut out = settings.clone();
+        if let ProxyMode::CustomProxy { ref mut url } = out.proxy_mode {
+            *url = bcm_core::redact_url_userinfo(url);
+        }
+        out
+    }
+
+    fn preserve_redacted_custom_proxy(
+        mut incoming: AppSettings,
+        current_proxy: Option<&ProxyMode>,
+    ) -> AppSettings {
+        if let (
+            ProxyMode::CustomProxy { ref mut url },
+            Some(ProxyMode::CustomProxy { url: prev_url }),
+        ) = (&mut incoming.proxy_mode, current_proxy)
+        {
+            if bcm_core::url_has_redacted_userinfo(url)
+                && url.trim() == bcm_core::redact_url_userinfo(prev_url)
+            {
+                *url = prev_url.clone();
+            }
+        }
+        incoming
     }
 
     pub async fn save_settings_with_host_effects(
@@ -2285,12 +2320,10 @@ impl AppCoreState {
         settings: AppSettings,
         app: &AppHandle,
     ) -> Result<(), String> {
-        let popup_enabled = settings.popup_enabled;
-        let settings_for_emit = settings.clone();
         let _save_guard = self.save_settings_lock.lock().await;
-        if let Some((new_fapi, new_bapi, probe_cancel)) =
-            self.apply_and_save_settings_locked(settings).await?
-        {
+        let (popup_enabled, settings_for_emit, maybe_probe) =
+            self.apply_and_save_settings_locked(settings).await?;
+        if let Some((new_fapi, new_bapi, probe_cancel)) = maybe_probe {
             tauri::async_runtime::spawn(async move {
                 tokio::select! {
                     _ = probe_cancel.cancelled() => {}
@@ -2317,7 +2350,14 @@ impl AppCoreState {
     async fn apply_and_save_settings_locked(
         &self,
         settings: AppSettings,
-    ) -> Result<Option<(Arc<EndpointPool>, Arc<EndpointPool>, CancellationToken)>, String> {
+    ) -> Result<
+        (
+            bool,
+            AppSettings,
+            Option<(Arc<EndpointPool>, Arc<EndpointPool>, CancellationToken)>,
+        ),
+        String,
+    > {
         if !(60..=86_400).contains(&settings.phone_cooldown_secs) {
             return Err("同标的防轰炸冷却秒数须在 60 至 86400 秒之间".into());
         }
@@ -2325,6 +2365,9 @@ impl AppCoreState {
             return Err("启动读取基础配置时发生数据库异常，已锁定磁盘写回以保护原配置".into());
         }
         let prev_proxy = self.get_settings_sync().map(|s| s.proxy_mode).ok();
+        let settings = Self::preserve_redacted_custom_proxy(settings, prev_proxy.as_ref());
+        let popup_enabled = settings.popup_enabled;
+        let settings_for_emit = Self::redact_settings_for_frontend(&settings);
         let proxy_changed = prev_proxy.as_ref() != Some(&settings.proxy_mode);
 
         let storage = self.storage.clone();
@@ -2384,11 +2427,15 @@ impl AppCoreState {
             }
             self.restart_ws_stream(settings.proxy_mode);
             let probe_cancel = self.begin_proxy_probe_token();
-            Ok(Some((new_pool, new_bapi, probe_cancel)))
+            Ok((
+                popup_enabled,
+                settings_for_emit,
+                Some((new_pool, new_bapi, probe_cancel)),
+            ))
         } else {
             self.refresh_runtime_system_proxy_pools(settings.proxy_mode)
                 .await;
-            Ok(None)
+            Ok((popup_enabled, settings_for_emit, None))
         }
     }
 
@@ -2414,7 +2461,7 @@ impl AppCoreState {
         &self,
         key: &str,
         decrypt_errors: &mut Vec<(String, String)>,
-    ) -> Option<String> {
+    ) -> Option<zeroize::Zeroizing<String>> {
         match self.storage.get_secret(key) {
             Ok(val) => val,
             Err(err) => {
@@ -2446,31 +2493,43 @@ impl AppCoreState {
 
     pub fn get_secret_status_sync(&self) -> Result<SecretStatus, String> {
         let (secrets, mut decrypt_errors) = self.load_channel_secrets_with_errors()?;
-        let mask_opt = |key: &str, opt: &Option<String>, errs: &[(String, String)]| -> (bool, String) {
+        let mask_opt = |key: &str, opt: Option<&str>, errs: &[(String, String)]| -> (bool, String) {
             if errs.iter().any(|(k, _)| k == key) {
                 return (false, DECRYPT_FAILED_MASK.to_string());
             }
-            match opt.as_deref() {
+            match opt {
                 Some(raw) if !raw.trim().is_empty() => (true, redact_secret(raw)),
                 _ => (false, "<empty>".to_string()),
             }
         };
-        let (has_feishu_webhook, feishu_webhook_masked) =
-            mask_opt("feishu_webhook", &secrets.feishu_webhook_url, &decrypt_errors);
-        let (has_pushplus_token, pushplus_token_masked) =
-            mask_opt("pushplus_token", &secrets.pushplus_token, &decrypt_errors);
-        let (has_wxpusher_app_token, wxpusher_app_token_masked) = mask_opt(
-            "wxpusher_app_token",
-            &secrets.wxpusher_app_token,
+        let (has_feishu_webhook, feishu_webhook_masked) = mask_opt(
+            "feishu_webhook",
+            secrets.feishu_webhook_url.as_deref().map(String::as_str),
             &decrypt_errors,
         );
-        let (has_wxpusher_uid, wxpusher_uid_masked) =
-            mask_opt("wxpusher_uid", &secrets.wxpusher_uid, &decrypt_errors);
-        let (has_miaotixing_id, miaotixing_id_masked) =
-            mask_opt("miaotixing_id", &secrets.miaotixing_id, &decrypt_errors);
+        let (has_pushplus_token, pushplus_token_masked) = mask_opt(
+            "pushplus_token",
+            secrets.pushplus_token.as_deref().map(String::as_str),
+            &decrypt_errors,
+        );
+        let (has_wxpusher_app_token, wxpusher_app_token_masked) = mask_opt(
+            "wxpusher_app_token",
+            secrets.wxpusher_app_token.as_deref().map(String::as_str),
+            &decrypt_errors,
+        );
+        let (has_wxpusher_uid, wxpusher_uid_masked) = mask_opt(
+            "wxpusher_uid",
+            secrets.wxpusher_uid.as_deref().map(String::as_str),
+            &decrypt_errors,
+        );
+        let (has_miaotixing_id, miaotixing_id_masked) = mask_opt(
+            "miaotixing_id",
+            secrets.miaotixing_id.as_deref().map(String::as_str),
+            &decrypt_errors,
+        );
         let mut mask_key = |k: &str| -> (bool, String) {
             let val = self.read_secret_checked(k, &mut decrypt_errors);
-            mask_opt(k, &val, &decrypt_errors)
+            mask_opt(k, val.as_deref().map(String::as_str), &decrypt_errors)
         };
         let (has_coinglass_api_key, coinglass_api_key_masked) = mask_key("coinglass_api_key");
         let (has_binance_readonly_api_key, binance_readonly_api_key_masked) =
@@ -2915,7 +2974,9 @@ pub async fn get_runtime_profile(
 
 #[tauri::command]
 pub async fn get_settings(state: State<'_, Arc<AppCoreState>>) -> Result<AppSettings, String> {
-    state.get_settings_sync()
+    state
+        .get_settings_sync()
+        .map(|s| AppCoreState::redact_settings_for_frontend(&s))
 }
 
 #[tauri::command]
@@ -3497,7 +3558,8 @@ fn format_updater_error_zh(action: &str, err: &tauri_plugin_updater::Error) -> S
     } else if lower.contains("release json") || lower.contains("deserialize") {
         format!("{action}：未能获取到有效的版本更新清单，请稍后重试")
     } else {
-        format!("{action}：{raw}")
+        let sanitized = bcm_core::sanitize_error_for_ui(&raw);
+        format!("{action}：{sanitized}")
     }
 }
 
@@ -3545,8 +3607,19 @@ fn plan_updater_passes(
                     "在线更新代理地址必须以 http://、https:// 或 socks5:// 开头".into(),
                 );
             }
-            let parsed = tauri::Url::parse(trimmed)
-                .map_err(|e| format!("在线更新代理地址无效 ({trimmed}): {e}"))?;
+            if bcm_core::url_has_redacted_userinfo(trimmed) {
+                return Err(
+                    "在线更新代理凭据已脱敏，如需修改代理地址请重新填写完整的用户名与密码".into(),
+                );
+            }
+            let parsed = tauri::Url::parse(trimmed).map_err(|_| {
+                "在线更新代理地址格式无效，请检查协议、主机与端口格式".to_string()
+            })?;
+            bcm_core::validate_proxy_url_security(
+                parsed.scheme(),
+                parsed.host_str(),
+                !parsed.username().is_empty() || parsed.password().is_some(),
+            )?;
             Ok(vec![UpdaterProxyStrategy::Custom(parsed)])
         }
     }
@@ -4934,8 +5007,8 @@ mod tests {
         let (k, s) = state
             .load_personal_api_credentials_sync()
             .expect("enabled personal API loads decrypted keys");
-        assert_eq!(k, "bn_ro_key_1234567890abcd");
-        assert_eq!(s, "bn_ro_sec_0987654321zyxw");
+        assert_eq!(k.as_str(), "bn_ro_key_1234567890abcd");
+        assert_eq!(s.as_str(), "bn_ro_sec_0987654321zyxw");
     }
 
     #[test]
@@ -6122,11 +6195,11 @@ mod tests {
             fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
                 Ok(plaintext.to_vec())
             }
-            fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+            fn open(&self, ciphertext: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
                 if ciphertext.windows(b"feishu".len()).any(|w| w == b"feishu") {
                     return Err(StorageError::SecretDecryptFailed);
                 }
-                Ok(ciphertext.to_vec())
+                Ok(zeroize::Zeroizing::new(ciphertext.to_vec()))
             }
         }
 
@@ -6149,7 +6222,7 @@ mod tests {
             .expect("load_channel_secrets_sync must isolate single undecryptable key");
         assert!(channel_secrets.feishu_webhook_url.is_none());
         assert_eq!(
-            channel_secrets.pushplus_token.as_deref(),
+            channel_secrets.pushplus_token.as_deref().map(String::as_str),
             Some("pp_valid_token_987654")
         );
 
@@ -6186,7 +6259,7 @@ mod tests {
             fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
                 Ok(plaintext.to_vec())
             }
-            fn open(&self, _ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+            fn open(&self, _ciphertext: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
                 Err(StorageError::SecretDecryptFailed)
             }
         }
@@ -7137,11 +7210,11 @@ mod tests {
             fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
                 Ok(plaintext.to_vec())
             }
-            fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+            fn open(&self, ciphertext: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
                 if ciphertext.windows(b"feishu".len()).any(|w| w == b"feishu") {
                     return Err(StorageError::SecretDecryptFailed);
                 }
-                Ok(ciphertext.to_vec())
+                Ok(zeroize::Zeroizing::new(ciphertext.to_vec()))
             }
         }
 
@@ -7358,6 +7431,49 @@ mod tests {
         );
     }
 
+    #[cfg(desktop)]
+    #[test]
+    fn test_updater_errors_and_proxy_validation_never_leak_credentials_or_local_paths() {
+        let bad_url_err = plan_updater_passes(
+            &ProxyMode::CustomProxy {
+                url: "https://alice:s3cr3t_pass@bad host:8443".into(),
+            },
+            false,
+        )
+        .expect_err("malformed updater proxy url must fail");
+        assert!(
+            !bad_url_err.contains("alice") && !bad_url_err.contains("s3cr3t_pass"),
+            "plan_updater_passes must not echo proxy credentials: {bad_url_err}"
+        );
+
+        let remote_http_err = plan_updater_passes(
+            &ProxyMode::CustomProxy {
+                url: "http://alice:s3cr3t_pass@proxy.example.com:8080".into(),
+            },
+            false,
+        );
+        assert!(
+            remote_http_err.is_err(),
+            "remote http:// proxy with credentials must be rejected by updater"
+        );
+
+        let win_dir = "Users";
+        let raw_leak_err = tauri_plugin_updater::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                r"cannot write C:\{win_dir}\secretuser\AppData\Local\bcm\tmp via https://alice:s3cr3t_pass@proxy.example.com:8443"
+            ),
+        ));
+        let formatted = format_updater_error_zh("下载并安装更新失败", &raw_leak_err);
+        assert!(
+            !formatted.contains("secretuser")
+                && !formatted.contains(win_dir)
+                && !formatted.contains("alice")
+                && !formatted.contains("s3cr3t_pass"),
+            "format_updater_error_zh must sanitize local paths and credentials, got: {formatted}"
+        );
+    }
+
     #[test]
     fn test_toggle_square_bookmark_allows_protocol_relative_urls_and_unbookmark() {
         let state = AppCoreState::new_in_memory().expect("in-memory");
@@ -7391,5 +7507,31 @@ mod tests {
             })
             .expect("unbookmark must always succeed");
         assert!(after_remove.is_empty());
+    }
+
+    #[test]
+    fn test_frontend_settings_redaction_and_roundtrip_credential_preservation() {
+        let full = AppSettings {
+            proxy_mode: ProxyMode::CustomProxy {
+                url: "https://alice:s3cr3t_pass@proxy.example.com:8443".into(),
+            },
+            ..AppSettings::default()
+        };
+        let redacted = AppCoreState::redact_settings_for_frontend(&full);
+        assert_eq!(
+            redacted.proxy_mode,
+            ProxyMode::CustomProxy {
+                url: "https://***@proxy.example.com:8443".into(),
+            }
+        );
+
+        let toggled_tts = AppSettings {
+            tts_enabled: false,
+            ..redacted
+        };
+        let preserved =
+            AppCoreState::preserve_redacted_custom_proxy(toggled_tts, Some(&full.proxy_mode));
+        assert_eq!(preserved.proxy_mode, full.proxy_mode);
+        assert!(!preserved.tts_enabled);
     }
 }

@@ -87,8 +87,16 @@ fn build_cg_http_client_with_sig(
             }
         }
         ProxyMode::CustomProxy { url } => {
-            if let Ok(px) = reqwest::Proxy::all(url.trim()) {
-                b = b.proxy(px);
+            match crate::endpoints::parse_custom_proxy(url) {
+                Ok(px) => {
+                    b = b.proxy(px);
+                }
+                Err(_) => {
+                    // Fail closed if persisted CustomProxy is invalid so CustomProxy never bypasses directly.
+                    if let Ok(dead_px) = reqwest::Proxy::all("http://127.0.0.1:0") {
+                        b = b.proxy(dead_px);
+                    }
+                }
             }
         }
     }

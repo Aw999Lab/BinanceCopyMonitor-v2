@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { analyzeNetworkHealth, getProxyModeShortLabel } from './networkDiagnostics';
+import {
+  analyzeNetworkHealth,
+  getProxyModeDetailLabel,
+  getProxyModeShortLabel,
+  hasRedactedProxyPlaceholder,
+} from './networkDiagnostics';
 
 describe('networkDiagnostics (#159 #190)', () => {
   it('maps ProxyMode variants to concise footer labels', () => {
@@ -67,5 +72,25 @@ describe('networkDiagnostics (#159 #190)', () => {
 
     const probingRes = analyzeNetworkHealth(startupEndpoints, { kind: 'direct_first_auto' }, { probing: true });
     expect(probingRes.status).toBe('probing');
+  });
+
+  it('redacts embedded userinfo credentials from custom_proxy display labels and guidance (#271)', () => {
+    const mode = { kind: 'custom_proxy' as const, url: 'https://alice:s3cr3t@proxy.example.com:8443' };
+    const detail = getProxyModeDetailLabel(mode);
+    expect(detail).not.toContain('alice');
+    expect(detail).not.toContain('s3cr3t');
+    expect(detail).toContain('proxy.example.com:8443');
+
+    const res = analyzeNetworkHealth(
+      [{ base_url: 'https://www.binance.com', latency_ms: null, healthy: false, via_proxy: true, last_error: 'timeout' }],
+      mode,
+    );
+    expect(res.guidance).not.toContain('alice');
+    expect(res.guidance).not.toContain('s3cr3t');
+    expect(res.proxyModeDetail).not.toContain('s3cr3t');
+
+    expect(hasRedactedProxyPlaceholder('https://***@proxy.example.com:8443')).toBe(true);
+    expect(hasRedactedProxyPlaceholder('https://***:***@proxy.example.com:8443')).toBe(true);
+    expect(hasRedactedProxyPlaceholder('https://alice:s3cr3t@proxy.example.com:8443')).toBe(false);
   });
 });

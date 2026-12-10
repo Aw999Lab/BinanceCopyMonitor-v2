@@ -23,7 +23,7 @@ import type {
   WatchedTraderRecord,
 } from './types';
 
-const BASE_NOW = 1_796_520_000_000;
+const BASE_NOW = 1_796_806_800_000;
 
 export const DEMO_TICKS: TickerTick[] = [
   {
@@ -1061,7 +1061,7 @@ export function buildDemoStrategyState(): StrategyDashboardState {
       auto_enabled: true,
       mode: 'Paper',
       preset: 'RegimeAdaptive',
-      symbols: ['BTCUSDT', 'ETHUSDT', 'MUUSDT', 'SNDKUSDT', 'CLUSDT'],
+      symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT'],
       interval: '15m',
       risk: {
         risk_per_trade_pct: 1.0,

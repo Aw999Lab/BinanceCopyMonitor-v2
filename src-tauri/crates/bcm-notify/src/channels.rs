@@ -71,21 +71,24 @@ pub fn validate_channel_credentials(
 ) -> Result<(), NotifyError> {
     match kind {
         ChannelKind::FeishuWebhook => {
-            let url = require_non_blank(secrets.feishu_webhook_url.as_ref(), "feishu_webhook_url")?;
+            let url = require_non_blank(
+                secrets.feishu_webhook_url.as_deref(),
+                "feishu_webhook_url",
+            )?;
             validate_feishu_webhook_url(url)?;
             Ok(())
         }
         ChannelKind::WechatPushPlus | ChannelKind::VoicePhonePushPlus => {
-            require_non_blank(secrets.pushplus_token.as_ref(), "pushplus_token")?;
+            require_non_blank(secrets.pushplus_token.as_deref(), "pushplus_token")?;
             Ok(())
         }
         ChannelKind::WechatWxPusher => {
-            require_non_blank(secrets.wxpusher_app_token.as_ref(), "wxpusher_app_token")?;
-            require_non_blank(secrets.wxpusher_uid.as_ref(), "wxpusher_uid")?;
+            require_non_blank(secrets.wxpusher_app_token.as_deref(), "wxpusher_app_token")?;
+            require_non_blank(secrets.wxpusher_uid.as_deref(), "wxpusher_uid")?;
             Ok(())
         }
         ChannelKind::VoicePhoneMiaotixing => {
-            require_non_blank(secrets.miaotixing_id.as_ref(), "miaotixing_id")?;
+            require_non_blank(secrets.miaotixing_id.as_deref(), "miaotixing_id")?;
             Ok(())
         }
     }
@@ -102,7 +105,12 @@ pub async fn send_channel_payload(
 
     match kind {
         ChannelKind::FeishuWebhook => {
-            let url = secrets.feishu_webhook_url.as_deref().unwrap_or("").trim();
+            let url = secrets
+                .feishu_webhook_url
+                .as_deref()
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
             let body = build_feishu_card_payload(event);
             let resp = http
                 .post(url)
@@ -113,7 +121,12 @@ pub async fn send_channel_payload(
             verify_provider_response(resp, &["code", "StatusCode"], &[0]).await
         }
         ChannelKind::WechatPushPlus => {
-            let token = secrets.pushplus_token.as_deref().unwrap_or("").trim();
+            let token = secrets
+                .pushplus_token
+                .as_deref()
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
             let body = json!({
                 "token": token,
                 "title": event.title,
@@ -130,8 +143,18 @@ pub async fn send_channel_payload(
             verify_provider_response(resp, &["code"], &[200]).await
         }
         ChannelKind::WechatWxPusher => {
-            let app_token = secrets.wxpusher_app_token.as_deref().unwrap_or("").trim();
-            let uid = secrets.wxpusher_uid.as_deref().unwrap_or("").trim();
+            let app_token = secrets
+                .wxpusher_app_token
+                .as_deref()
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
+            let uid = secrets
+                .wxpusher_uid
+                .as_deref()
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
             let body = json!({
                 "appToken": app_token,
                 "summary": event.title,
@@ -148,7 +171,12 @@ pub async fn send_channel_payload(
             verify_provider_response(resp, &["code"], &[1000]).await
         }
         ChannelKind::VoicePhonePushPlus => {
-            let token = secrets.pushplus_token.as_deref().unwrap_or("").trim();
+            let token = secrets
+                .pushplus_token
+                .as_deref()
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
             // PushPlus voice call reads `title` aloud on pickup; include concise summary in `title`.
             let spoken = truncate_chars(
                 &format!("币安紧急提醒：{}，{}", event.title, event.summary),
@@ -170,7 +198,12 @@ pub async fn send_channel_payload(
             verify_provider_response(resp, &["code"], &[200]).await
         }
         ChannelKind::VoicePhoneMiaotixing => {
-            let id = secrets.miaotixing_id.as_deref().unwrap_or("").trim();
+            let id = secrets
+                .miaotixing_id
+                .as_deref()
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
             let spoken = truncate_chars(&format!("{} {}", event.title, event.summary), 160);
             let resp = http
                 .post(&endpoints.miaotixing_url)

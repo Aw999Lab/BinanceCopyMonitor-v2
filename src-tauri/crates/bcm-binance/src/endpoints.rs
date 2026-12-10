@@ -252,13 +252,32 @@ fn validate_custom_proxy_url(raw: &str) -> Result<String, BinanceNetError> {
             "自定义代理地址必须以 http://、https:// 或 socks5:// 开头".into(),
         ));
     }
+    if bcm_core::url_has_redacted_userinfo(trimmed) {
+        return Err(BinanceNetError::Transport(
+            "自定义代理凭据已脱敏，如需修改代理地址请重新填写完整的用户名与密码".into(),
+        ));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        BinanceNetError::Transport(
+            "自定义代理地址格式无效，请核对协议、主机与端口格式".into(),
+        )
+    })?;
+    bcm_core::validate_proxy_url_security(
+        parsed.scheme(),
+        parsed.host_str(),
+        !parsed.username().is_empty() || parsed.password().is_some(),
+    )
+    .map_err(BinanceNetError::Transport)?;
     Ok(trimmed.to_string())
 }
 
-fn parse_custom_proxy(raw: &str) -> Result<reqwest::Proxy, BinanceNetError> {
+pub(crate) fn parse_custom_proxy(raw: &str) -> Result<reqwest::Proxy, BinanceNetError> {
     let valid = validate_custom_proxy_url(raw)?;
     reqwest::Proxy::all(&valid).map_err(|e| {
-        BinanceNetError::Transport(format!("自定义代理地址格式无效（{e}），请核对端口与协议格式"))
+        let sanitized = bcm_core::redact_url_userinfo(&e.to_string());
+        BinanceNetError::Transport(format!(
+            "自定义代理地址格式无效（{sanitized}），请核对端口与协议格式"
+        ))
     })
 }
 
@@ -309,7 +328,12 @@ fn build_client(
 
     builder
         .build()
-        .map_err(|e| BinanceNetError::Transport(format!("初始化网络客户端失败（{e}），请检查代理配置")))
+        .map_err(|e| {
+            let sanitized = bcm_core::redact_url_userinfo(&e.to_string());
+            BinanceNetError::Transport(format!(
+                "初始化网络客户端失败（{sanitized}），请检查代理配置"
+            ))
+        })
 }
 
 fn sort_health_entries(entries: &mut [EndpointHealth]) {
