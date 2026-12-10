@@ -131,7 +131,7 @@ impl PollerAlertTracker {
             &prev_positions,
             &snap.positions,
             trader.phone_call_enabled,
-            snap.fetched_at_ms,
+            snap.effective_positions_fetched_at_ms(),
         );
 
         alerts
@@ -261,6 +261,7 @@ pub struct PollerSeedWindow {
     pub full_positions_ts: Option<i64>,
     pub process_started_ms: i64,
     pub now_ms: i64,
+    pub allow_last_polled_seed: bool,
 }
 
 pub fn try_seed_from_fresh_cache(
@@ -288,6 +289,9 @@ pub fn try_seed_from_fresh_cache(
         return false;
     }
     alert_tracker.seed_baseline_if_absent(&trader.portfolio_id, &snap.positions);
+    if !window.allow_last_polled_seed {
+        return false;
+    }
     if let Some(pts) = window.full_positions_ts.filter(|&pts| {
         pts >= window.process_started_ms
             && pts <= window.now_ms
@@ -438,6 +442,9 @@ pub(crate) async fn process_polled_snapshot_with_epoch(
         }
     }
 
+    if expected_network_epoch.is_some_and(|ep| state.network_epoch() != ep) {
+        return None;
+    }
     if should_persist {
         let storage = state.active_storage();
         let snap_for_db = reconciled.clone();
@@ -448,15 +455,15 @@ pub(crate) async fn process_polled_snapshot_with_epoch(
         })
         .await;
     }
-    if let Some(ep) = expected_network_epoch {
-        if state.network_epoch() != ep {
-            return None;
-        }
+    if expected_network_epoch.is_some_and(|ep| state.network_epoch() != ep) {
+        return None;
     }
-    state.update_latest_trader_snapshot(&reconciled).await;
+    state
+        .update_latest_trader_snapshot_for_epoch(&reconciled, expected_network_epoch)
+        .await;
     let pos_ts = reconciled.effective_positions_fetched_at_ms();
     state
-        .record_fresh_trader_snapshot(&reconciled, pos_ts)
+        .record_fresh_trader_snapshot_for_epoch(&reconciled, pos_ts, expected_network_epoch)
         .await;
     Some((reconciled, emit_kind, should_persist))
 }
@@ -878,6 +885,9 @@ async fn run_copy_tier_poller_with_client(
             let mut cached_snap_opt: Option<Option<TraderFullSnapshot>> = None;
             if !last_polled.contains_key(&trader.portfolio_id) {
                 let cached = state.load_latest_trader_snapshot(&trader.portfolio_id).await;
+                let snap_epoch = state
+                    .latest_trader_snapshot_epoch(&trader.portfolio_id)
+                    .await;
                 let full_pts = state
                     .fresh_trader_positions_ts_in_memory(&trader.portfolio_id)
                     .await;
@@ -897,6 +907,8 @@ async fn run_copy_tier_poller_with_client(
                             full_positions_ts: full_pts,
                             process_started_ms: shared.process_started_ms,
                             now_ms: seed_now_ms,
+                            allow_last_polled_seed: observed_network_epoch == 0
+                                || snap_epoch == Some(observed_network_epoch),
                         },
                     );
                 }
@@ -1484,6 +1496,7 @@ mod tests {
                     full_positions_ts: Some(188_000),
                     process_started_ms: process_started,
                     now_ms: 200_000,
+                    allow_last_polled_seed: true,
                 },
             ),
             "pre-restart snapshot (< process_started_ms) must not be seeded"
@@ -1503,6 +1516,7 @@ mod tests {
                     full_positions_ts: Some(100_000),
                     process_started_ms: 90_000,
                     now_ms: 145_000,
+                    allow_last_polled_seed: true,
                 },
             ),
             "stale cache >30s must not be seeded"
@@ -1522,6 +1536,7 @@ mod tests {
                     full_positions_ts: Some(195_000),
                     process_started_ms: process_started,
                     now_ms: 200_000,
+                    allow_last_polled_seed: true,
                 },
             ),
             "fresh cache <30s should seed poller baseline & schedules"
@@ -1540,6 +1555,30 @@ mod tests {
             1,
             "seeded baseline must allow detecting subsequent position increases"
         );
+
+        // 4) After a proxy switch (allow_last_polled_seed=false), pre-switch cache must NOT delay polling via last_polled
+        let mut switched_last_polled: HashMap<String, i64> = HashMap::new();
+        let mut switched_last_full: HashMap<String, i64> = HashMap::new();
+        let mut switched_tracker = PollerAlertTracker::new(15_000);
+        assert!(
+            !try_seed_from_fresh_cache(
+                &mut switched_tracker,
+                &mut switched_last_polled,
+                &mut switched_last_full,
+                &trader,
+                Some(&fresh_snap),
+                PollerSeedWindow {
+                    full_positions_ts: Some(195_000),
+                    process_started_ms: process_started,
+                    now_ms: 200_000,
+                    allow_last_polled_seed: false,
+                },
+            ),
+            "pre-switch snapshot must not populate last_polled after proxy switch"
+        );
+        assert!(switched_last_polled.is_empty());
+        assert!(switched_last_full.is_empty());
+        assert!(switched_tracker.live_baselines.contains_key("p_seed"));
     }
 
     #[test]

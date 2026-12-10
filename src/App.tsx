@@ -3,6 +3,7 @@ import { defaultBridge } from './bridge/client';
 import { formatUserErrorZh } from './bridge/formatZh';
 import { createCoalescedBridge } from './bridge/requestCoalescer';
 import { summarizeUndecryptableKeys } from './bridge/secretFormat';
+import { snapshotPositionsFetchedAt } from './features/copy-trading/traderDisplay';
 import type {
   AlertEvent,
   AnomalyRuleConfig,
@@ -216,12 +217,6 @@ function pruneTraderSnapshots(
     kept[unwatched[i][0]] = unwatched[i][1];
   }
   return kept;
-}
-
-function snapshotPositionsFetchedAt(snap: TraderFullSnapshot): number {
-  return snap.positions_fetched_at_ms && snap.positions_fetched_at_ms > 0
-    ? snap.positions_fetched_at_ms
-    : snap.fetched_at_ms;
 }
 
 function mergeIncomingTraderSnapshot(

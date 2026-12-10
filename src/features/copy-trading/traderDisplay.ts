@@ -356,3 +356,13 @@ export function formatLobbyAum(aum: unknown): string {
   }
   return `${formatLocaleNumber(aum, { maximumFractionDigits: 0 })} U`;
 }
+
+/** Returns the effective positions freshness timestamp, falling back to `fetched_at_ms` for legacy snapshots. */
+export function snapshotPositionsFetchedAt(
+  snap: Pick<TraderFullSnapshot, 'fetched_at_ms' | 'positions_fetched_at_ms'>,
+): number {
+  return snap.positions_fetched_at_ms && snap.positions_fetched_at_ms > 0
+    ? snap.positions_fetched_at_ms
+    : snap.fetched_at_ms;
+}
+

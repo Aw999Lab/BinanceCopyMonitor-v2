@@ -642,6 +642,7 @@ pub struct AppCoreState {
     pub watched_traders_epoch: AtomicU64,
     pub watched_square_creators_lock: Mutex<()>,
     pub latest_trader_snapshots: RwLock<HashMap<String, Option<TraderFullSnapshot>>>,
+    pub latest_trader_snapshot_epochs: RwLock<HashMap<String, u64>>,
     pub derivatives_http_pool: RwLock<DerivativesHttpPool>,
     pub last_system_proxy_sig: StdRwLock<Option<String>>,
     pub startup_warnings: StdRwLock<Vec<String>>,
@@ -1337,6 +1338,7 @@ impl AppCoreState {
             watched_traders_epoch: AtomicU64::new(0),
             watched_square_creators_lock: Mutex::new(()),
             latest_trader_snapshots: RwLock::new(HashMap::new()),
+            latest_trader_snapshot_epochs: RwLock::new(HashMap::new()),
             derivatives_http_pool: RwLock::new(initial_deriv_pool),
             last_system_proxy_sig: StdRwLock::new(initial_sys_sig),
             startup_warnings: StdRwLock::new(startup_warnings),
@@ -1704,6 +1706,8 @@ impl AppCoreState {
         self.square_feed_cache.write().await.clear();
         self.copy_lobby_cache.write().await.clear();
         self.trader_snapshot_cache.write().await.clear();
+        self.latest_trader_snapshots.write().await.clear();
+        self.latest_trader_snapshot_epochs.write().await.clear();
         self.network_epoch_notify.notify_waiters();
     }
 
@@ -1753,6 +1757,7 @@ impl AppCoreState {
         query: &LobbyQuery,
         max_age_ms: i64,
     ) -> Result<LobbyPage, BinanceNetError> {
+        let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let key = Self::normalize_copy_lobby_key(query);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1783,7 +1788,6 @@ impl AppCoreState {
             }
         }
 
-        let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let page = client.query_lobby(query).await?;
         let done_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1880,6 +1884,7 @@ impl AppCoreState {
         query: &SquareFeedQuery,
         max_age_ms: i64,
     ) -> Result<(SquareFeedPage, bool), BinanceNetError> {
+        let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let key = Self::normalize_square_feed_key(query);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1910,7 +1915,6 @@ impl AppCoreState {
             }
         }
 
-        let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let page = client.fetch_feed(query).await?;
         let to_cache: Vec<(String, String, i64, String)> = page
             .posts
@@ -1965,6 +1969,7 @@ impl AppCoreState {
         period: &str,
         max_age_ms: i64,
     ) -> Result<DerivativesOverview, BinanceNetError> {
+        let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let clean_sym = bcm_binance::validate_symbol(symbol)?;
         let key = Self::normalize_derivatives_cache_key(&clean_sym, period);
         let now_ms = SystemTime::now()
@@ -1996,7 +2001,6 @@ impl AppCoreState {
             }
         }
 
-        let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let cached_ts = self.funding_cache_updated_at_ms.load(Ordering::Relaxed);
         let mut rates = self.funding_cache.read().await.clone();
         let now_funding_ms = SystemTime::now()
@@ -2158,12 +2162,25 @@ impl AppCoreState {
     }
 
     pub async fn record_fresh_trader_snapshot(&self, snap: &TraderFullSnapshot, positions_ts: i64) {
+        self.record_fresh_trader_snapshot_for_epoch(snap, positions_ts, None)
+            .await;
+    }
+
+    pub async fn record_fresh_trader_snapshot_for_epoch(
+        &self,
+        snap: &TraderFullSnapshot,
+        positions_ts: i64,
+        expected_epoch: Option<u64>,
+    ) {
         let key = Self::normalize_trader_snapshot_key(&snap.portfolio_id, &snap.time_range);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(snap.fetched_at_ms);
         let mut w = self.trader_snapshot_cache.write().await;
+        if expected_epoch.is_some_and(|ep| self.network_epoch.load(Ordering::SeqCst) != ep) {
+            return;
+        }
         let max_keep = Self::TRADER_SNAPSHOT_POSITIONS_REUSE_TTL_MS.max(Self::TRADER_SNAPSHOT_CACHE_TTL_MS);
         w.retain(|_, (pts, s)| {
             now_ms.saturating_sub(*pts) <= max_keep
@@ -2173,6 +2190,13 @@ impl AppCoreState {
             w.clear();
         }
         w.insert(key, (positions_ts, snap.clone()));
+    }
+
+    pub async fn latest_trader_snapshot_epoch(&self, portfolio_id: &str) -> Option<u64> {
+        let Ok(pid) = bcm_binance::validate_portfolio_id(portfolio_id) else {
+            return None;
+        };
+        self.latest_trader_snapshot_epochs.read().await.get(pid).copied()
     }
 
     pub async fn load_latest_trader_snapshot(&self, portfolio_id: &str) -> Option<TraderFullSnapshot> {
@@ -2203,17 +2227,44 @@ impl AppCoreState {
     }
 
     pub async fn update_latest_trader_snapshot(&self, snap: &TraderFullSnapshot) {
+        self.update_latest_trader_snapshot_for_epoch(snap, None).await;
+    }
+
+    pub async fn update_latest_trader_snapshot_for_epoch(
+        &self,
+        snap: &TraderFullSnapshot,
+        expected_epoch: Option<u64>,
+    ) {
         let watched = self.list_watched_traders_cached();
         let mut w = self.latest_trader_snapshots.write().await;
+        let current_epoch = self.network_epoch.load(Ordering::SeqCst);
+        if expected_epoch.is_some_and(|ep| current_epoch != ep) {
+            return;
+        }
         insert_latest_trader_snapshot_bounded(
             &mut w,
             &watched,
             snap.portfolio_id.clone(),
             Some(snap.clone()),
         );
+        let mut ep_w = self.latest_trader_snapshot_epochs.write().await;
+        ep_w.retain(|k, _| w.contains_key(k));
+        ep_w.insert(snap.portfolio_id.clone(), current_epoch);
     }
 
     pub async fn save_trader_snapshot_if_not_stale(&self, snap: &TraderFullSnapshot) {
+        self.save_trader_snapshot_if_not_stale_for_epoch(snap, None)
+            .await;
+    }
+
+    pub async fn save_trader_snapshot_if_not_stale_for_epoch(
+        &self,
+        snap: &TraderFullSnapshot,
+        expected_epoch: Option<u64>,
+    ) {
+        if expected_epoch.is_some_and(|ep| self.network_epoch.load(Ordering::SeqCst) != ep) {
+            return;
+        }
         let prev = self.load_latest_trader_snapshot(&snap.portfolio_id).await;
         if let Some(ref db) = prev {
             let db_pos_ts = db.effective_positions_fetched_at_ms();
@@ -2228,6 +2279,9 @@ impl AppCoreState {
                 return;
             }
         }
+        if expected_epoch.is_some_and(|ep| self.network_epoch.load(Ordering::SeqCst) != ep) {
+            return;
+        }
         let storage = self.active_storage();
         let snap_owned = snap.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -2236,7 +2290,8 @@ impl AppCoreState {
             }
         })
         .await;
-        self.update_latest_trader_snapshot(snap).await;
+        self.update_latest_trader_snapshot_for_epoch(snap, expected_epoch)
+            .await;
     }
 
     pub async fn get_or_fetch_trader_snapshot_with_client(
@@ -2246,6 +2301,7 @@ impl AppCoreState {
         time_range: &str,
         max_age_ms: i64,
     ) -> Result<TraderFullSnapshot, BinanceNetError> {
+        let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let clean_pid = bcm_binance::validate_portfolio_id(portfolio_id)?;
         let key = Self::normalize_trader_snapshot_key(clean_pid, time_range);
         let now_ms = SystemTime::now()
@@ -2261,17 +2317,22 @@ impl AppCoreState {
         }
 
         if max_age_ms > 0 {
-            if let Some(persisted) = self.load_latest_trader_snapshot(&key.0).await {
-                if persisted.time_range == key.1
-                    && now_ms.saturating_sub(persisted.effective_positions_fetched_at_ms())
-                        <= max_age_ms
-                {
-                    self.record_fresh_trader_snapshot(
-                        &persisted,
-                        persisted.effective_positions_fetched_at_ms(),
-                    )
-                    .await;
-                    return Ok(persisted);
+            let allow_persisted_reuse = req_epoch == 0
+                || self.latest_trader_snapshot_epoch(&key.0).await == Some(req_epoch);
+            if allow_persisted_reuse {
+                if let Some(persisted) = self.load_latest_trader_snapshot(&key.0).await {
+                    let pos_ts = persisted.effective_positions_fetched_at_ms();
+                    if persisted.time_range == key.1
+                        && now_ms.saturating_sub(pos_ts) <= max_age_ms
+                    {
+                        self.record_fresh_trader_snapshot_for_epoch(
+                            &persisted,
+                            pos_ts,
+                            Some(req_epoch),
+                        )
+                        .await;
+                        return Ok(persisted);
+                    }
                 }
             }
         }
@@ -2295,7 +2356,6 @@ impl AppCoreState {
             Self::fresh_positions_base_from_map(&guard, &key.0, now_after)
         };
 
-        let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let (snap, positions_ts) = if let Some((base_pos_ts, mut base)) = base_for_range_switch {
             let stats = client.fetch_trader_range_stats(&key.0, &key.1).await?;
             base.time_range = stats.time_range;
@@ -2319,8 +2379,10 @@ impl AppCoreState {
         };
 
         if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
-            self.record_fresh_trader_snapshot(&snap, positions_ts).await;
-            self.save_trader_snapshot_if_not_stale(&snap).await;
+            self.record_fresh_trader_snapshot_for_epoch(&snap, positions_ts, Some(req_epoch))
+                .await;
+            self.save_trader_snapshot_if_not_stale_for_epoch(&snap, Some(req_epoch))
+                .await;
         }
         Ok(snap)
     }
@@ -3356,6 +3418,9 @@ impl AppCoreState {
             let trimmed = portfolio_id.trim();
             cache.retain(|w| w.portfolio_id != trimmed);
             if let Ok(mut w) = self.latest_trader_snapshots.try_write() {
+                w.remove(trimmed);
+            }
+            if let Ok(mut w) = self.latest_trader_snapshot_epochs.try_write() {
                 w.remove(trimmed);
             }
             if let Ok(mut w) = self.trader_snapshot_cache.try_write() {
@@ -4542,6 +4607,11 @@ pub async fn remove_watched_trader(
             .map_err(|e| format!("移除监控带单员任务异常: {e}"))?,
     )?;
     state.latest_trader_snapshots.write().await.remove(&trimmed);
+    state
+        .latest_trader_snapshot_epochs
+        .write()
+        .await
+        .remove(&trimmed);
     state
         .trader_snapshot_cache
         .write()
@@ -11049,6 +11119,104 @@ mod tests {
         assert!(
             s7.fetched_at_ms >= orig_pos_ts,
             "stats fetched_at_ms should update without clobbering positions_fetched_at_ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_proxy_switch_blocks_pre_epoch_sqlite_snapshot_reuse_and_stale_epoch_writes() {
+        use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let detail_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = detail_hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let hits = hits_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("lead-portfolio/detail?") {
+                        let c = hits.fetch_add(1, StdOrdering::SeqCst) + 1;
+                        format!(
+                            r#"{{"code":"000000","data":{{"leadPortfolioId":"p_epoch_cache","nickname":"代理切换{c}","status":"ACTIVE","marginBalance":"50000.0","positionShow":true}},"success":true}}"#
+                        )
+                    } else if first.contains("lead-data/positions?") {
+                        r#"{"code":"000000","data":[],"success":true}"#.to_string()
+                    } else if first.contains("lead-portfolio/performance?") {
+                        r#"{"code":"000000","data":{"roi":20.0,"pnl":1000.0,"mdd":3.0,"winRate":60.0,"winOrders":3,"totalOrder":5},"success":true}"#.to_string()
+                    } else if first.contains("lead-portfolio/chart-data?") {
+                        r#"{"code":"000000","data":[],"success":true}"#.to_string()
+                    } else if first.contains("lead-portfolio/performance/coin?") {
+                        r#"{"code":"000000","data":{"data":[]},"success":true}"#.to_string()
+                    } else {
+                        r#"{"code":"000000","data":{"total":0,"list":[]},"success":true}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+        let state = AppCoreState::new_in_memory().expect("state");
+
+        // Epoch 0 fetch populates both trader_snapshot_cache & SQLite latest_trader_snapshots
+        let s0 = state
+            .get_or_fetch_trader_snapshot_with_client(
+                &client,
+                "p_epoch_cache",
+                "30D",
+                AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
+            )
+            .await
+            .expect("epoch 0 fetch");
+        assert_eq!(s0.nickname, "代理切换1");
+        assert_eq!(detail_hits.load(StdOrdering::SeqCst), 1);
+
+        // Bump network epoch (proxy switch)
+        state.bump_network_epoch_and_clear_caches().await;
+        assert_eq!(state.latest_trader_snapshot_epoch("p_epoch_cache").await, None);
+
+        // Attempt stale-epoch write into cache -> must be rejected inside write lock
+        state
+            .record_fresh_trader_snapshot_for_epoch(&s0, s0.effective_positions_fetched_at_ms(), Some(0))
+            .await;
+        assert!(
+            state.trader_snapshot_cache.read().await.is_empty(),
+            "stale epoch write must be rejected inside record_fresh_trader_snapshot_for_epoch"
+        );
+
+        // Epoch 1 fetch with max_age_ms = 15s must NOT reuse pre-switch SQLite snapshot!
+        let s1 = state
+            .get_or_fetch_trader_snapshot_with_client(
+                &client,
+                "p_epoch_cache",
+                "30D",
+                AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
+            )
+            .await
+            .expect("epoch 1 fetch");
+        assert_eq!(s1.nickname, "代理切换2");
+        assert_eq!(detail_hits.load(StdOrdering::SeqCst), 2);
+        assert_eq!(
+            state.latest_trader_snapshot_epoch("p_epoch_cache").await,
+            Some(state.network_epoch())
         );
     }
 }

@@ -7570,4 +7570,43 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     expect(await screen.findByText(/3\.75/)).toBeInTheDocument();
   }, 15000);
+
+  it('shows stale positions banner based on positions_fetched_at_ms and keeps range when Closed snapshot has newer positions (#457)', async () => {
+    const user = userEvent.setup();
+    const baseSnap = DEMO_TRADER_SNAPSHOTS['5108371059752839168'];
+    const now = Date.now();
+    const stalePosSnap: TraderFullSnapshot = {
+      ...baseSnap,
+      time_range: '30D',
+      fetched_at_ms: now, // stats freshly refreshed on range switch
+      positions_fetched_at_ms: now - 180_000, // positions are >2min stale
+    };
+    const closedNewerPosSnap: TraderFullSnapshot = {
+      ...baseSnap,
+      status: 'Closed',
+      time_range: '7D',
+      fetched_at_ms: now - 5_000, // stats slightly older than `stalePosSnap.fetched_at_ms`
+      positions_fetched_at_ms: now - 1_000, // positions are NEWER than `stalePosSnap.positions_fetched_at_ms`
+    };
+    const getTraderSnapshot = vi
+      .fn()
+      .mockResolvedValueOnce(stalePosSnap)
+      .mockResolvedValueOnce(closedNewerPosSnap);
+
+    const bridge = createMockBridge({ getTraderSnapshot });
+    render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: '跟单交易' }));
+    await user.click(await screen.findByText('鎏渊'));
+
+    // Stale-positions banner must show using positions_fetched_at_ms even though fetched_at_ms == now
+    expect(await screen.findByText(/当前仓位数据更新于 3 分钟前/)).toBeInTheDocument();
+
+    // Switch time range to 7D -> receives Closed snapshot with newer positions_fetched_at_ms
+    await user.selectOptions(screen.getByLabelText('统计周期'), '7D');
+    await waitFor(() => {
+      expect(getTraderSnapshot).toHaveBeenCalledWith(baseSnap.portfolio_id, '7D');
+    });
+    expect(screen.getByLabelText('统计周期')).toHaveValue('7D');
+  }, 15000);
 });
