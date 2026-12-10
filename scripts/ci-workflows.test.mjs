@@ -588,3 +588,56 @@ fi
     }
   });
 });
+
+describe('CI/Release cache unification, deduplication, and icon hygiene (#443, #470)', () => {
+  it('runs check-invariants once in verify-frontend, aligns verify-linux packages, and unifies Rust/Gradle cache keys', () => {
+    const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+    const releaseYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
+
+    const verifyFeBlock = ciYml.match(/verify-frontend:[\s\S]*?(?=\n\s{2}verify-windows-scripts:)/)?.[0] || '';
+    expect(verifyFeBlock.match(/node scripts\/check-invariants\.mjs/g) || []).toHaveLength(1);
+
+    const verifyWinBlock = ciYml.match(/verify-windows:[\s\S]*?(?=\n\s{2}verify-linux:)/)?.[0] || '';
+    expect(verifyWinBlock).toContain('timeout-minutes:');
+    expect(verifyWinBlock).toContain('verify-frontend');
+    expect(verifyWinBlock).toContain('frontend-dist');
+    expect(verifyWinBlock).toContain('key: win-amd64');
+    expect(verifyWinBlock).not.toContain('./scripts/check.ps1');
+
+    const verifyLinuxBlock = ciYml.match(/verify-linux:[\s\S]*?(?=\n\s{2}verify-macos:)/)?.[0] || '';
+    expect(verifyLinuxBlock).toMatch(/\bfile\b/);
+    expect(verifyLinuxBlock).toContain('key: linux-${{ matrix.arch }}');
+    expect(verifyLinuxBlock).not.toContain('ci-linux-');
+
+    const verifyMacosBlock = ciYml.match(/verify-macos:[\s\S]*?(?=\n\s{2}verify-android:)/)?.[0] || '';
+    expect(verifyMacosBlock).toContain('key: macos-arm64');
+
+    const verifyAndroidBlock = ciYml.match(/verify-android:[\s\S]*$/)?.[0] || '';
+    expect(verifyAndroidBlock).toContain('key: android-arm64');
+    expect(verifyAndroidBlock).not.toContain('ci-android-arm64');
+    expect(verifyAndroidBlock).not.toMatch(/^\s*run:\s*npm ci\s*$/m);
+
+    const expectedGradleKey =
+      "android-gradle-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock', 'package-lock.json', 'scripts/configure-gradle-network.sh', 'src-tauri/crates/bcm-app/tauri.conf.json') }}";
+    expect(ciYml).toContain(expectedGradleKey);
+    expect(releaseYml).toContain(expectedGradleKey);
+    expect(releaseYml).not.toContain('release-gradle-');
+  });
+
+  it('removes -CdpBestEffort from release.ps1 and removes unreferenced root icon PNGs from bcm-app/icons', () => {
+    const releasePs1 = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'release.ps1'), 'utf8');
+    expect(releasePs1).not.toContain('-CdpBestEffort');
+
+    const tauriConf = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'tauri.conf.json'), 'utf8'),
+    );
+    const referencedIcons = new Set((tauriConf.bundle?.icon || []).map((rel) => path.basename(rel)));
+    const iconsDir = path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'icons');
+    const topLevelFiles = fs
+      .readdirSync(iconsDir, { withFileTypes: true })
+      .filter((ent) => ent.isFile())
+      .map((ent) => ent.name);
+    const unreferenced = topLevelFiles.filter((name) => !referencedIcons.has(name));
+    expect(unreferenced).toEqual([]);
+  });
+});

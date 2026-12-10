@@ -359,9 +359,9 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: release-gradle-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock', 'package-lock.json') }}
+          key: android-gradle-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock', 'package-lock.json', 'scripts/configure-gradle-network.sh', 'src-tauri/crates/bcm-app/tauri.conf.json') }}
           restore-keys: |
-            release-gradle-${{ runner.os }}-
+            android-gradle-${{ runner.os }}-
 
       - run: npm ci
 

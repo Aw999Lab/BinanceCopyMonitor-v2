@@ -401,3 +401,14 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
     expect(app.split(',')).toEqual(['bcm-app']);
   });
 });
+
+describe('cross-platform scripts/check.ps1 hygiene (#443)', () => {
+  it('uses cross-platform CARGO_HOME/HOME PATH injection without duplicate sccache backup or backslash Join-Path', () => {
+    const checkPs1 = fs.readFileSync(CHECK_PS1, 'utf8');
+    expect(checkPs1).not.toContain('$env:USERPROFILE\\.cargo\\bin;');
+    expect(checkPs1).toContain('PathSeparator');
+    expect(checkPs1).not.toMatch(/Join-Path\s+[^\r\n]*\\[^\r\n]*["']/);
+    expect(checkPs1.match(/\$hadSccacheBaseDirs\s*=/g) || []).toHaveLength(1);
+    expect(checkPs1.match(/if\s*\(\$hadSccacheBaseDirs\)/g) || []).toHaveLength(1);
+  });
+});

@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { redactHomePaths } from './dogfood/lib/redact.mjs';
 import { DEFAULT_REPO, normalizeTagAndVersion } from './generate-updater-manifest.mjs';
 import { writeFileAtomic } from './lib/atomic-fs.mjs';
+import { parseCliArgs } from './lib/cli-args.mjs';
 
 export function readAndroidSigningMode(dir) {
   if (!dir) return 'unknown';
@@ -128,13 +129,43 @@ export function collectCommitsSince(prevTag, currentTag = '', limit = 100) {
 
 const INTERNAL_COMMIT_SUBJECT_RE =
   /^(?:(?:chore|ci|build|style|test|docs|refactor)(?:\s*\([^)]*\))?(?:\s*,\s*(?:chore|ci|build|style|test|docs|refactor|ui)(?:\s*\([^)]*\))?)*\s*:|perf\s*\((?:audit|scripts|ci|dogfood|sidecar|workflows?)\)\s*:)/i;
+const CONVENTIONAL_PREFIX_RE = /^[a-z]+(?:\([^)]*\))?!?:\s*/i;
+const CHINESE_CHAR_RE = /[\u4e00-\u9fff]/;
 const MAX_DISPLAY_COMMITS = 30;
 const MAX_UPDATER_COMMITS = 20;
+
+export function hasChineseText(text) {
+  return CHINESE_CHAR_RE.test(String(text || ''));
+}
 
 function isUserFacingCommit(commit) {
   const subject = String(commit?.subject || '').trim();
   if (!subject) return false;
   return !INTERNAL_COMMIT_SUBJECT_RE.test(subject);
+}
+
+export function findNonChineseUserCommits(commits) {
+  return (Array.isArray(commits) ? commits : []).filter((commit) => {
+    if (!isUserFacingCommit(commit)) return false;
+    const stripped = String(commit?.subject || '').trim().replace(CONVENTIONAL_PREFIX_RE, '');
+    return !hasChineseText(stripped);
+  });
+}
+
+function assertChineseUserCommits(commits, strictZh) {
+  const offenders = findNonChineseUserCommits(commits);
+  if (offenders.length === 0) return;
+  const preview = offenders
+    .map((c) => `${String(c?.sha || '').slice(0, 7) || 'unknown'}: ${String(c?.subject || '').trim()}`)
+    .join('; ');
+  if (strictZh) {
+    throw new Error(
+      `Non-Chinese user-facing commit(s) violate AGENTS.md §5.5: ${preview}`,
+    );
+  }
+  console.warn(
+    `[release-notes] WARNING: detected ${offenders.length} non-Chinese user-facing commit(s) (${preview})`,
+  );
 }
 
 function collectVisibleUserCommits(commits, maxDisplay = MAX_DISPLAY_COMMITS) {
@@ -155,7 +186,9 @@ export function buildUpdaterSummary({
   tag: rawTag,
   commits = [],
   maxDisplay = MAX_UPDATER_COMMITS,
+  strictZh = false,
 }) {
+  assertChineseUserCommits(commits, strictZh);
   const { tag } = normalizeTagAndVersion(rawTag);
   const { visibleCommits, omittedCount } = collectVisibleUserCommits(commits, maxDisplay);
   const lines = [`BCM Terminal ${tag} 核心更新（升级后本地配置与数据库完整保留）：`];
@@ -197,7 +230,9 @@ export function buildReleaseNotes({
   dir = '',
   repo = DEFAULT_REPO,
   androidSigningMode = 'unknown',
+  strictZh = false,
 }) {
+  assertChineseUserCommits(commits, strictZh);
   const { tag } = normalizeTagAndVersion(rawTag);
   const assets = collectReleaseAssets(dir);
   const { visibleCommits, omittedCount } = collectVisibleUserCommits(commits, MAX_DISPLAY_COMMITS);
@@ -259,25 +294,14 @@ export function buildReleaseNotes({
   return `${lines.join('\n')}\n`;
 }
 
-function parseCliArgs(argv) {
-  const parsed = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg.startsWith('--') && i + 1 < argv.length) {
-      parsed[arg.slice(2)] = argv[i + 1];
-      i += 1;
-    }
-  }
-  return parsed;
-}
-
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const args = parseCliArgs(process.argv.slice(2));
+  const { values: args } = parseCliArgs(process.argv.slice(2), { flags: ['strict-zh'] });
   const rawTag = args.tag || process.env.GITHUB_REF_NAME || process.env.RELEASE_TAG;
   const { tag } = normalizeTagAndVersion(rawTag);
   const dir = args.dir || 'release-assets';
   const prevTag = args['prev-tag'] !== undefined ? args['prev-tag'] : findPreviousTag(tag);
   const androidSigningMode = args['android-signing'] || readAndroidSigningMode(dir);
+  const strictZh = Boolean(args['strict-zh']);
   const commits = collectCommitsSince(prevTag, tag);
   const markdown = buildReleaseNotes({
     tag,
@@ -286,12 +310,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     dir,
     repo: args.repo || process.env.GITHUB_REPOSITORY || DEFAULT_REPO,
     androidSigningMode,
+    strictZh,
   });
 
   const outPath = args.out || 'release-notes.md';
   writeFileAtomic(outPath, markdown, 'utf8');
   if (args['summary-out']) {
-    const summary = buildUpdaterSummary({ tag, commits });
+    const summary = buildUpdaterSummary({ tag, commits, strictZh });
     writeFileAtomic(args['summary-out'], summary, 'utf8');
   }
   console.log(`Generated ${outPath} for ${tag} (prev=${prevTag || 'none'}, androidSigning=${androidSigningMode})`);

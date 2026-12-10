@@ -92,6 +92,22 @@ describe('ci-path-filter', () => {
       runWindowsScripts: true,
       reason: 'frontend-only',
     });
+
+    for (const winTestFile of [
+      'scripts/release.test.mjs',
+      'scripts/dogfood/lib/concurrency.test.mjs',
+      'scripts/dogfood/install-latest.test.mjs',
+    ]) {
+      const winTestRes = classifyChangedFiles([winTestFile]);
+      expect(winTestRes, winTestFile).toEqual({
+        docsOnly: false,
+        runFrontend: true,
+        runRust: false,
+        runAndroid: false,
+        runWindowsScripts: true,
+        reason: 'frontend-only',
+      });
+    }
   });
 
   it('triggers full Rust, desktop, and Android checks when src-tauri/**, workflows, manifests, or core infra ps1 scripts change', () => {

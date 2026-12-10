@@ -12,30 +12,53 @@ if (-not (Test-Path -LiteralPath $Exe)) {
 }
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$concurrencyLib = Join-Path $PSScriptRoot "dogfood\lib\concurrency.ps1"
+$isWinHost = ($PSVersionTable.PSVersion.Major -lt 6) -or [bool]$IsWindows
+$concurrencyLib = [System.IO.Path]::Combine($PSScriptRoot, "dogfood", "lib", "concurrency.ps1")
 if (Test-Path -LiteralPath $concurrencyLib) {
     . $concurrencyLib
 }
 
-$activeApp = @(Get-CimInstance Win32_Process -Filter "Name='binance-copy-monitor.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { -not (Get-Command Test-SandboxExePath -ErrorAction SilentlyContinue) -or -not (Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot) })
+function Get-NonSandboxAppProcesses {
+    param([int[]]$ExcludeIds = @())
+    if ($isWinHost) {
+        return @(Get-CimInstance Win32_Process -Filter "Name='binance-copy-monitor.exe'" -ErrorAction SilentlyContinue |
+            Where-Object {
+                ($ExcludeIds -notcontains [int]$_.ProcessId) -and
+                (-not (Get-Command Test-SandboxExePath -ErrorAction SilentlyContinue) -or -not (Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot))
+            })
+    }
+    $procs = if (Get-Command Get-UnixProcessTable -ErrorAction SilentlyContinue) { Get-UnixProcessTable } else { @() }
+    return @($procs | Where-Object {
+        ($ExcludeIds -notcontains [int]$_.ProcessId) -and
+        ($_.ExecutablePath -match '(?:^|[\\/])binance-copy-monitor$') -and
+        (-not (Get-Command Test-SandboxExePath -ErrorAction SilentlyContinue) -or -not (Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot))
+    })
+}
+
+$activeApp = @(Get-NonSandboxAppProcesses)
 if ($activeApp.Count -gt 0) {
     Write-Host ("BLOCKED: Active binance-copy-monitor process detected (PID={0}). Wait for quiet window and retry." -f ($activeApp.ProcessId -join ",")) -ForegroundColor Yellow
     exit 2
 }
 
-$activeWv = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" }
+$activeWv = if ($isWinHost) {
+    Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" }
+} else {
+    $null
+}
 if ($activeWv) {
     Write-Host ("BLOCKED: Active msedgewebview2.exe holding com.bcm.terminal\EBWebView (PID={0}). Wait for quiet window and retry." -f ($activeWv.ProcessId -join ",")) -ForegroundColor Yellow
     exit 2
 }
 
 $activeHarness = if (Get-Command Get-ConcurrentDogfoodProcess -ErrorAction SilentlyContinue) {
-    Get-ConcurrentDogfoodProcess -DefaultProfileOnly
-} else {
+    Get-ConcurrentDogfoodProcess -DefaultProfileOnly -RepoRoot $RepoRoot
+} elseif ($isWinHost) {
     Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match "scripts[\\/](smoke-launch|release)\.ps1|dogfood[\\/]run\.ps1.*-Installer" }
+} else {
+    $null
 }
 if ($activeHarness) {
     Write-Host ("BLOCKED: Active default-profile harness script detected (PID={0}). Wait for quiet window and retry." -f ($activeHarness.ProcessId -join ",")) -ForegroundColor Yellow
@@ -43,6 +66,12 @@ if ($activeHarness) {
 }
 
 $resolvedExe = (Resolve-Path -LiteralPath $Exe).Path
+if ((-not $isWinHost) -and ($resolvedExe -match '\.app$') -and (Test-Path -LiteralPath $resolvedExe -PathType Container)) {
+    $bundleBin = [System.IO.Path]::Combine($resolvedExe, "Contents", "MacOS", "binance-copy-monitor")
+    if (Test-Path -LiteralPath $bundleBin -PathType Leaf) {
+        $resolvedExe = $bundleBin
+    }
+}
 $tempRoot = if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
 $smokeTempDir = Join-Path $tempRoot ("bcm-smoke-{0}" -f ([guid]::NewGuid().ToString("N")))
 $outLog = Join-Path $smokeTempDir "smoke-out.log"
@@ -57,18 +86,16 @@ $proc2 = $null
 function Test-Interference {
     param([datetime]$Since, [int[]]$OwnedIds)
     $harness = if (Get-Command Get-ConcurrentDogfoodProcess -ErrorAction SilentlyContinue) {
-        Get-ConcurrentDogfoodProcess -DefaultProfileOnly
-    } else {
+        Get-ConcurrentDogfoodProcess -DefaultProfileOnly -RepoRoot $RepoRoot
+    } elseif ($isWinHost) {
         Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match "scripts[\\/](smoke-launch|release)\.ps1|dogfood[\\/]run\.ps1.*-Installer" }
+    } else {
+        $null
     }
     if ($harness) { return $true }
 
-    $foreignApp = @(Get-CimInstance Win32_Process -Filter "Name='binance-copy-monitor.exe'" -ErrorAction SilentlyContinue |
-        Where-Object {
-            ($OwnedIds -notcontains [int]$_.ProcessId) -and
-            (-not (Get-Command Test-SandboxExePath -ErrorAction SilentlyContinue) -or -not (Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot))
-        })
+    $foreignApp = @(Get-NonSandboxAppProcesses -ExcludeIds $OwnedIds)
     if ($foreignApp.Count -gt 0) {
         foreach ($fa in $foreignApp) {
             try {
@@ -148,31 +175,33 @@ try {
     if ($proc -and -not $proc.HasExited) {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     }
-    Start-Sleep -Milliseconds 500
-    Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    $waitEnd = (Get-Date).AddSeconds(15)
-    while ((Get-Date) -lt $waitEnd) {
-        $leftWv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" })
-        if ($leftWv.Count -eq 0) { break }
-        foreach ($rem in $leftWv) {
-            Stop-Process -Id ([int]$rem.ProcessId) -Force -ErrorAction SilentlyContinue
-        }
-        Start-Sleep -Milliseconds 250
-    }
-    $stillWv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" })
-    if ($stillWv.Count -gt 0) {
-        foreach ($rem in $stillWv) {
-            & taskkill /PID ([int]$rem.ProcessId) /T /F 2>$null | Out-Null
-        }
+    if ($isWinHost) {
         Start-Sleep -Milliseconds 500
-        $finalWv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+        Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        $waitEnd = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $waitEnd) {
+            $leftWv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" })
+            if ($leftWv.Count -eq 0) { break }
+            foreach ($rem in $leftWv) {
+                Stop-Process -Id ([int]$rem.ProcessId) -Force -ErrorAction SilentlyContinue
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        $stillWv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" })
-        if ($finalWv.Count -gt 0) {
-            Write-Warning ("msedgewebview2.exe still holding com.bcm.terminal\EBWebView after 15s cleanup (PID={0})" -f ($finalWv.ProcessId -join ","))
+        if ($stillWv.Count -gt 0) {
+            foreach ($rem in $stillWv) {
+                & taskkill /PID ([int]$rem.ProcessId) /T /F 2>$null | Out-Null
+            }
+            Start-Sleep -Milliseconds 500
+            $finalWv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" })
+            if ($finalWv.Count -gt 0) {
+                Write-Warning ("msedgewebview2.exe still holding com.bcm.terminal\EBWebView after 15s cleanup (PID={0})" -f ($finalWv.ProcessId -join ","))
+            }
         }
     }
     if ($smokeTempDir -and (Test-Path -LiteralPath $smokeTempDir)) {

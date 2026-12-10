@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
 import { writeFileAtomic } from '../lib/atomic-fs.mjs';
+import { parseCliArgs } from '../lib/cli-args.mjs';
 import {
   bandDiff,
   columnDiff,
@@ -21,6 +22,7 @@ import { BRAND_TOKENS, LIGHT_BRAND_TOKENS, PAGES, VIEWPORTS } from './pages.mjs'
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export function parseArgs(argv) {
+  const { values } = parseCliArgs(argv);
   const opts = {
     pages: PAGES.map((p) => p.id),
     viewport: 'all',
@@ -28,25 +30,22 @@ export function parseArgs(argv) {
     outDir: '',
     port: 0,
   };
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--pages' && argv[i + 1]) {
-      opts.pages = argv[i + 1].split(',').map((s) => s.trim()).filter(Boolean);
-      i += 1;
-    } else if (argv[i] === '--viewport' && argv[i + 1]) {
-      opts.viewport = argv[i + 1].trim();
-      i += 1;
-    } else if (argv[i] === '--theme' && argv[i + 1]) {
-      opts.theme = argv[i + 1].trim();
-      i += 1;
-    } else if (argv[i] === '--out' && argv[i + 1]) {
-      opts.outDir = argv[i + 1].trim();
-      i += 1;
-    } else if (argv[i] === '--port' && argv[i + 1]) {
-      const p = Number(argv[i + 1].trim());
-      if (Number.isInteger(p) && p > 0 && p <= 65535) {
-        opts.port = p;
-      }
-      i += 1;
+  if (typeof values.pages === 'string' && values.pages) {
+    opts.pages = values.pages.split(',').map((s) => s.trim()).filter(Boolean);
+  }
+  if (typeof values.viewport === 'string' && values.viewport) {
+    opts.viewport = values.viewport.trim();
+  }
+  if (typeof values.theme === 'string' && values.theme) {
+    opts.theme = values.theme.trim();
+  }
+  if (typeof values.out === 'string' && values.out) {
+    opts.outDir = values.out.trim();
+  }
+  if (typeof values.port === 'string' && values.port) {
+    const p = Number(values.port.trim());
+    if (Number.isInteger(p) && p > 0 && p <= 65535) {
+      opts.port = p;
     }
   }
   if (!opts.outDir) {

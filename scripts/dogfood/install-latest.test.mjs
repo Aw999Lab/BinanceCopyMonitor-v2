@@ -31,7 +31,14 @@ function escapePsSingleQuote(value) {
   return String(value).replace(/'/g, "''");
 }
 
-function createFakeRepoWithMockGh(tmpBase, { payload = 'fake-exe-binary', shaMismatch = false } = {}) {
+function resolvePlatformAssetName() {
+  const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';
+  if (process.platform === 'win32') return `BinanceCopyMonitor-v2-windows-${arch}.exe`;
+  if (process.platform === 'darwin') return `BinanceCopyMonitor-v2-darwin-${arch}.zip`;
+  return `BinanceCopyMonitor-v2-linux-${arch}`;
+}
+
+function createFakeRepoWithMockGh(tmpBase, { payload = 'fake-exe-binary', shaMismatch = false, omitChecksums = false } = {}) {
   const repoDir = path.join(tmpBase, 'repo');
   const dogfoodDir = path.join(repoDir, 'scripts', 'dogfood');
   const libDir = path.join(dogfoodDir, 'lib');
@@ -45,7 +52,24 @@ function createFakeRepoWithMockGh(tmpBase, { payload = 'fake-exe-binary', shaMis
 
   const binDir = path.join(tmpBase, 'mock-bin');
   fs.mkdirSync(binDir, { recursive: true });
-  const hash = crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
+  const assetName = resolvePlatformAssetName();
+  let assetBytes;
+  if (process.platform === 'darwin') {
+    const stageDir = path.join(tmpBase, 'zip-stage');
+    const appBin = path.join(stageDir, 'BCM Terminal.app', 'Contents', 'MacOS', 'binance-copy-monitor');
+    fs.mkdirSync(path.dirname(appBin), { recursive: true });
+    fs.writeFileSync(appBin, payload, 'utf8');
+    fs.chmodSync(appBin, 0o755);
+    const zipPath = path.join(tmpBase, assetName);
+    spawnSync('ditto', ['-c', '-k', '--keepParent', path.join(stageDir, 'BCM Terminal.app'), zipPath], { stdio: 'pipe' });
+    assetBytes = fs.readFileSync(zipPath);
+  } else {
+    assetBytes = Buffer.from(payload, 'utf8');
+  }
+
+  const prebuiltAssetPath = path.join(tmpBase, 'fixture-asset.bin');
+  fs.writeFileSync(prebuiltAssetPath, assetBytes);
+  const hash = crypto.createHash('sha256').update(assetBytes).digest('hex');
   const expectedHash = shaMismatch ? '0'.repeat(64) : hash;
 
   const mockGhJs = path.join(binDir, 'mock-gh.mjs');
@@ -62,9 +86,11 @@ function createFakeRepoWithMockGh(tmpBase, { payload = 'fake-exe-binary', shaMis
       '  const pattern = args[patIdx + 1];',
       '  fs.mkdirSync(dir, { recursive: true });',
       "  if (pattern === 'SHA256SUMS') {",
-      `    fs.writeFileSync(path.join(dir, 'SHA256SUMS'), '${expectedHash}  BinanceCopyMonitor-v2-windows-amd64.exe\\n', 'utf8');`,
+      omitChecksums
+        ? '    process.exit(1);'
+        : `    fs.writeFileSync(path.join(dir, 'SHA256SUMS'), '${expectedHash}  ${assetName}\\n', 'utf8');`,
       '  } else {',
-      `    fs.writeFileSync(path.join(dir, 'BinanceCopyMonitor-v2-windows-amd64.exe'), ${JSON.stringify(payload)}, 'utf8');`,
+      `    fs.copyFileSync(${JSON.stringify(prebuiltAssetPath)}, path.join(dir, ${JSON.stringify(assetName)}));`,
       '  }',
       '  process.exit(0);',
       '}',
@@ -151,31 +177,15 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/install-latest.ps1 & sandbox hygiene
   it('blocks by default when SHA256SUMS is missing and allows bypass only with -AllowMissingChecksums (#408)', () => {
     const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-install-nosums-'));
     try {
-      const { repoDir, binDir, scriptPath } = createFakeRepoWithMockGh(tmpBase);
-      const mockGhJs = path.join(binDir, 'mock-gh.mjs');
-      // Overwrite mock-gh so SHA256SUMS download fails (exit 1)
-      fs.writeFileSync(
-        mockGhJs,
-        [
-          "import fs from 'node:fs';",
-          "import path from 'node:path';",
-          'const args = process.argv.slice(2);',
-          "if (args[0] === 'release' && args[1] === 'download') {",
-          "  const dirIdx = args.indexOf('--dir');",
-          "  const patIdx = args.indexOf('--pattern');",
-          '  const dir = args[dirIdx + 1];',
-          '  const pattern = args[patIdx + 1];',
-          '  fs.mkdirSync(dir, { recursive: true });',
-          "  if (pattern === 'SHA256SUMS') { process.exit(1); }",
-          "  fs.writeFileSync(path.join(dir, 'BinanceCopyMonitor-v2-windows-amd64.exe'), 'fake-exe', 'utf8');",
-          '  process.exit(0);',
-          '}',
-          "console.log(JSON.stringify({ tagName: 'v0.5.28' }));",
-        ].join('\n'),
-        'utf8',
-      );
+      const { repoDir, binDir, scriptPath } = createFakeRepoWithMockGh(tmpBase, { omitChecksums: true });
       const pathSep = process.platform === 'win32' ? ';' : ':';
       const env = { ...process.env, PATH: `${binDir}${pathSep}${process.env.PATH || ''}` };
+      const expectedExe =
+        process.platform === 'win32'
+          ? path.join(repoDir, 'dogfood-runs', 'bin', 'v0.5.28', 'binance-copy-monitor.exe')
+          : process.platform === 'darwin'
+            ? path.join(repoDir, 'dogfood-runs', 'bin', 'v0.5.28', 'BCM Terminal.app', 'Contents', 'MacOS', 'binance-copy-monitor')
+            : path.join(repoDir, 'dogfood-runs', 'bin', 'v0.5.28', 'binance-copy-monitor');
 
       const blockedRes = spawnSync(
         PWSH_BIN,
@@ -184,7 +194,7 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/install-latest.ps1 & sandbox hygiene
       );
       expect(blockedRes.status).not.toBe(0);
       expect(`${blockedRes.stdout || ''}\n${blockedRes.stderr || ''}`).toMatch(/SHA256SUMS/i);
-      expect(fs.existsSync(path.join(repoDir, 'dogfood-runs', 'bin', 'v0.5.28', 'binance-copy-monitor.exe'))).toBe(false);
+      expect(fs.existsSync(expectedExe)).toBe(false);
 
       const allowedRes = spawnSync(
         PWSH_BIN,
@@ -192,7 +202,7 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/install-latest.ps1 & sandbox hygiene
         { encoding: 'utf8', env, timeout: 30000 },
       );
       expect(allowedRes.status, allowedRes.stderr || allowedRes.stdout).toBe(0);
-      expect(fs.existsSync(path.join(repoDir, 'dogfood-runs', 'bin', 'v0.5.28', 'binance-copy-monitor.exe'))).toBe(true);
+      expect(fs.existsSync(expectedExe)).toBe(true);
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }

@@ -17,11 +17,12 @@ $RunsRoot = Join-Path $RepoRoot "dogfood-runs"
 $TmpDir = Join-Path $RunsRoot "tmp"
 New-Item -ItemType Directory -Force -Path $RunsRoot, $TmpDir | Out-Null
 
-. (Join-Path $PSScriptRoot "lib\concurrency.ps1")
-$cleanupLib = Join-Path $PSScriptRoot "lib\cleanup.ps1"
+. ([System.IO.Path]::Combine($PSScriptRoot, "lib", "concurrency.ps1"))
+$cleanupLib = [System.IO.Path]::Combine($PSScriptRoot, "lib", "cleanup.ps1")
 if (Test-Path -LiteralPath $cleanupLib) {
     . $cleanupLib
 }
+$isWinHost = Test-IsWindowsHost
 $pwshPath = Resolve-SystemPwsh
 $nodePath = Resolve-SystemNode
 if (-not (Ensure-DogfoodNodeDeps -RepoRoot $RepoRoot -NodePath $nodePath)) {
@@ -95,7 +96,32 @@ try {
     }
 }
 
-& $nodePath (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 10000 --require-sandbox | Out-Null
+$checkCdpScript = [System.IO.Path]::Combine($PSScriptRoot, "lib", "check-cdp.mjs")
+$cdpListening = $false
+try {
+    $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/json/list" -TimeoutSec 2
+    $cdpListening = ($null -ne $resp)
+} catch {
+    $cdpListening = $false
+}
+
+$sandboxProc = Get-SandboxProcess -RepoRoot $RepoRoot
+$sandboxPid = if ($sandboxProc) { [int]$sandboxProc.Id } else { 0 }
+
+if ((-not $isWinHost) -and (-not $cdpListening)) {
+    [ordered]@{
+        status   = "cdp-unsupported"
+        platform = if ($IsMacOS) { "macos" } elseif ($IsLinux) { "linux" } else { "unix" }
+        port     = $Port
+        pid      = $sandboxPid
+        tag      = $targetTag
+        sandbox  = $true
+        cdp      = $false
+    } | ConvertTo-Json -Compress
+    exit 0
+}
+
+& $nodePath $checkCdpScript --port $Port --timeout 10000 --require-sandbox | Out-Null
 $cdpCode = $LASTEXITCODE
 if ($cdpCode -eq 3) {
     [ordered]@{
@@ -109,9 +135,6 @@ if ($cdpCode -eq 3) {
 if ($cdpCode -ne 0) {
     throw "check-cdp.mjs failed with exit code $cdpCode"
 }
-
-$sandboxProc = Get-SandboxProcess -RepoRoot $RepoRoot
-$sandboxPid = if ($sandboxProc) { [int]$sandboxProc.Id } else { 0 }
 
 [ordered]@{
     port = $Port

@@ -12,8 +12,12 @@ if ($RepoRoot -match '[\\/]\.worktrees[\\/]') {
     $MainRepoRoot = ($RepoRoot -split '[\\/]\.worktrees[\\/]')[0]
 }
 
-$RunScript = Join-Path $MainRepoRoot "scripts\dogfood\run.ps1"
-. (Join-Path $PSScriptRoot "lib\concurrency.ps1")
+$RunScript = [System.IO.Path]::Combine($MainRepoRoot, "scripts", "dogfood", "run.ps1")
+. ([System.IO.Path]::Combine($PSScriptRoot, "lib", "concurrency.ps1"))
+if (-not (Test-IsWindowsHost)) {
+    Write-Host "BLOCKED: Windows Task Scheduler (Register-ScheduledTask) is Windows-only. On macOS/Linux schedule: pwsh -NoProfile -File `"$RunScript`"" -ForegroundColor Yellow
+    exit 2
+}
 $PwshPath = Resolve-SystemPwsh
 
 $ActionArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$RunScript`""

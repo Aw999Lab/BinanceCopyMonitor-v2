@@ -161,19 +161,29 @@ try {
     $expectedVersion = $Tag.TrimStart('v')
     Assert-ReleaseManifestVersions -RepoRoot $RepoRoot -ExpectedVersion $expectedVersion
 
-    Write-Host "==> Pre-flight check: ensure desktop release exe passed ./scripts/smoke-launch.ps1 -CheckSecondInstance (if fresh local release binary exists)..." -ForegroundColor Cyan
+    Write-Host "==> Pre-flight check: ensure desktop release binary passed ./scripts/smoke-launch.ps1 -CheckSecondInstance (if fresh local release binary exists)..." -ForegroundColor Cyan
+    $isWinHost = ($PSVersionTable.PSVersion.Major -lt 6) -or [bool]$IsWindows
     $headTime = [datetime]::Parse(((git log -1 --format=%cI HEAD) | Out-String).Trim())
-    $localCandidates = @(
-        (Join-Path $RepoRoot "src-tauri\target\x86_64-pc-windows-msvc\release\binance-copy-monitor.exe"),
-        (Join-Path $RepoRoot "src-tauri\target\release\binance-copy-monitor.exe")
-    )
+    $localCandidates = if ($isWinHost) {
+        @(
+            ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target", "x86_64-pc-windows-msvc", "release", "binance-copy-monitor.exe")),
+            ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target", "release", "binance-copy-monitor.exe"))
+        )
+    } else {
+        @(
+            ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target", "aarch64-apple-darwin", "release", "bundle", "macos", "BCM Terminal.app", "Contents", "MacOS", "binance-copy-monitor")),
+            ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target", "x86_64-apple-darwin", "release", "bundle", "macos", "BCM Terminal.app", "Contents", "MacOS", "binance-copy-monitor")),
+            ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target", "release", "bundle", "macos", "BCM Terminal.app", "Contents", "MacOS", "binance-copy-monitor")),
+            ([System.IO.Path]::Combine($RepoRoot, "src-tauri", "target", "release", "binance-copy-monitor"))
+        )
+    }
     foreach ($candidate in $localCandidates) {
         if (Test-Path -LiteralPath $candidate) {
             if ((Get-Item -LiteralPath $candidate).LastWriteTime -lt $headTime) {
                 Write-Host "SKIP: stale local binary $candidate (older than HEAD); CI release.yml launch smoke covers the shipped artifact." -ForegroundColor Yellow
                 continue
             }
-            $concurrencyLib = Join-Path $PSScriptRoot "dogfood\lib\concurrency.ps1"
+            $concurrencyLib = [System.IO.Path]::Combine($PSScriptRoot, "dogfood", "lib", "concurrency.ps1")
             if (Test-Path -LiteralPath $concurrencyLib) {
                 . $concurrencyLib
             }
@@ -187,16 +197,23 @@ try {
                 $recProc = Get-SandboxProcess -RepoRoot $RepoRoot
                 if ($recProc) { [void]$sandboxIds.Add([int]$recProc.Id) }
             }
-            $nonSandboxClient = @(Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue |
-                Where-Object { -not $sandboxIds.Contains([int]$_.Id) })
-            $userWv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-                Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" })
+            $nonSandboxClient = @(Get-Process -ErrorAction SilentlyContinue |
+                Where-Object {
+                    (($_.ProcessName -eq "binance-copy-monitor") -or ($_.ProcessName -eq "binance-copy-mo") -or ($_.Path -and ([System.IO.Path]::GetFileNameWithoutExtension($_.Path) -eq "binance-copy-monitor"))) -and
+                    (-not $sandboxIds.Contains([int]$_.Id))
+                })
+            $userWv = if ($isWinHost) {
+                @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" })
+            } else {
+                @()
+            }
             if ($nonSandboxClient.Count -gt 0 -or $userWv.Count -gt 0) {
                 Write-Host "User client is running; verifying fresh local binary via isolated 试用分身 sandbox smoke..." -ForegroundColor Cyan
                 $smokeDeadline = (Get-Date).AddMinutes(3)
                 while ($true) {
                     $global:LASTEXITCODE = 0
-                    & (Join-Path $PSScriptRoot "dogfood\launch-smoke.ps1") -Sandbox -Exe $candidate -Seconds 20 -CdpBestEffort -StopAfterSmoke -Port 9334
+                    & ([System.IO.Path]::Combine($PSScriptRoot, "dogfood", "launch-smoke.ps1")) -Sandbox -Exe $candidate -Seconds 20 -StopAfterSmoke -Port 9334
                     $smokeExit = $LASTEXITCODE
                     if ($smokeExit -eq 0) { break }
                     if ($smokeExit -eq 2) {
