@@ -44,9 +44,9 @@
 | **合约看盘 & 仓位对照** | 官方网页卡顿冗余、跟单仓位靠手算、实盘易跟偏 | 1:1 币安深/浅原皮、多周期实盘 K 线、同屏叠加带单员均价/强平线与 8 档清算磁吸带、一键等比算仓与个人只读 API 仓位对照 |
 | **隐藏带单仓位穿透** | 带单员隐藏持仓看不清真实风险 | 基于公开历史成交与平仓锚点回放还原净持仓、展示**标称/静态名义/实时有效**三口径杠杆与 `15s` 拆单时间线 |
 | **短线精灵 & 清算雷达** | 急拉急砸来不及盯盘、异动提醒轰炸 | 实时聚合 OI、大户多空比、本地估算 8 档清算磁吸带（可选接 CoinGlass Key 增强 1H 爆仓统计）与 10 类盘口异动流，支持多通道强提醒与 5 分钟冷却锁 |
-| **量化策略 & 金狗雷达** | 有想法没工具回测模拟、链上土狗难筛真伪 | 内置 `bcm-strategy` 5 套确定性策略（ADX/ATR/突破/均值回归/熬鹰事件驱动）：历史回测、本地 Paper 模拟盘与 Testnet 托管、可选 AI 二次过滤（默认关闭）+「链上 P 小将 · 枯坐抓金狗」多链纯模拟雷达 |
+| **量化策略 & 金狗雷达** | 有想法没工具回测模拟、链上土狗难筛真伪 | 内置 `bcm-strategy` 5 套确定性策略（ADX/ATR/突破/均值回归/熬鹰事件驱动）：历史回测、本地模拟盘与 Testnet 托管、可选 AI 二次过滤（默认关闭）+「链上 P 小将 · 枯坐抓金狗」多链纯模拟雷达 |
 | **纯净广场 & 交易学院** | 刷广场被广告/发帖流干扰 | 剥离发帖与广告的只读广场（支持 `$BTC` 标签一键跳 K 线）+ 12 节离线量化风控与仓位实战课 |
-| **免梯自适应 · 加密 · 在线更新** | 节点易断连、担心密钥泄露、手工更新繁琐 | `.com` / `.info` 多镜像并发测速与自动代理回退；本地 SQLite WAL 落盘，Windows DPAPI / ChaCha20-Poly1305 零明文加密；支持飞书/PushPlus/WxPusher/手机语音及安卓 0 元 `ntfy` 强提醒；Windows（NSIS/MSI）与 macOS（`.app`）支持端内签名自动更新（Linux 与 Windows 便携版提供只读版本提醒） |
+| **免梯自适应 · 加密 · 在线更新** | 节点易断连、担心密钥泄露、手工更新繁琐 | `.com` / `.info` 多镜像并发测速与自动代理回退；本地 SQLite WAL 落盘，Windows DPAPI / ChaCha20-Poly1305 零明文加密；支持飞书/PushPlus/WxPusher/手机语音及安卓 0 元 `ntfy` 强提醒；Windows（NSIS 安装包）与 macOS（`.app`）支持端内签名自动更新（Linux 与 Windows 便携版提供只读版本提醒） |
 
 ---
 
@@ -82,11 +82,11 @@
 
 ### 3. 量化策略引擎（历史回测 · 模拟盘 · Testnet 托管 · 链上金狗雷达）
 
-支持 5 套确定性策略预设（含自适应切换 `RegimeAdaptive`、趋势突破、均值回归、浮盈滚仓与熬鹰事件驱动）基于币安实盘 K 线横向回测（含双边吃单费与滑点），提供本地 Paper 模拟盘与 `testnet.binancefuture.com` 自动托管、RiskGuard 硬风控底线、可选外部 OpenAI 兼容模型二次过滤（默认关闭，需自备 API Key）、**链上 P 小将 · 枯坐抓金狗**多链纯模拟雷达与紧急一键全平（Kill Switch）。
+支持 5 套确定性策略预设（含自适应状态切换、趋势突破、均值回归、浮盈滚仓与熬鹰事件驱动）基于币安实盘 K 线横向回测（含双边吃单费与滑点），提供本地模拟盘与 `testnet.binancefuture.com` 自动托管、硬风控卫士底线、可选外部 OpenAI 兼容模型二次过滤（默认关闭，需自备 API Key）、**链上 P 小将 · 枯坐抓金狗**多链纯模拟雷达与一键全平。
 
 <p align="center">
   <img src="./docs/screenshots/ai-strategy.png" width="100%" alt="AI 策略回测对比、模拟盘托管与链上金狗雷达">
-  <br><sub>▲ AI 策略工作台：5 套策略历史回测对比、资金曲线预览、RiskGuard 硬风控、模拟盘实时持仓与「链上 P 小将 · 枯坐抓金狗」页签</sub>
+  <br><sub>▲ AI 策略工作台：5 套策略历史回测对比、资金曲线预览、自动托管风控入口与「链上 P 小将 · 枯坐抓金狗」页签</sub>
 </p>
 
 ### 4. 纯净只读币安广场 & 离线交易学院
@@ -128,7 +128,7 @@
 
 ## 全平台下载
 
-前往 **[GitHub Releases](https://github.com/Aw999Lab/bcm-terminal/releases/latest)** 下载对应系统安装包（发版流水线覆盖 Windows / macOS / Linux / Android 四端构建并附带 `SHA256SUMS` 校验文件；日常 `ci.yml` 门禁覆盖 Windows amd64 全测与 arm64 `cargo check`、macOS 双架构、Linux amd64 与 Android arm64）：
+前往 **[GitHub Releases](https://github.com/Aw999Lab/bcm-terminal/releases/latest)** 下载对应系统安装包（发版流水线覆盖 Windows / macOS / Linux / Android 四端构建并附带 `SHA256SUMS` 校验文件；日常 `ci.yml` 门禁覆盖 Windows amd64 全测与 arm64 `cargo check`、macOS 双架构、Linux amd64/arm64 与 Android arm64）：
 
 | 操作系统 | 架构 | 推荐产物 |
 | --- | --- | --- |
@@ -180,7 +180,7 @@ pwsh -NoProfile -File ./scripts/check.ps1
 
 # 4. 打包当前平台正式版（Linux 需先安装 webkit2gtk-4.1 / libayatana-appindicator3-dev / librsvg2-dev）
 # 本地默认读取 tauri.conf.json 中的基线版本号；CI 发版会通过 -c 注入 Git Tag 版本号，也可本地指定：
-# npm run tauri:build -- -c '{"version":"0.5.27"}'
+# npm run tauri:build -- -c '{"version":"<x.y.z>"}'
 npm run tauri:build
 ```
 
