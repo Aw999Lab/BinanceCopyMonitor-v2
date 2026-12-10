@@ -718,7 +718,7 @@ table.bn-net-tbl th.bn-net-col-latency {
 
 .bn-net-advice.is-healthy,
 .bn-net-advice.is-fallback {
-  border-color: rgba(46, 189, 133, 0.45);
+  border-color: rgba(14, 203, 129, 0.45);
 }
 
 .bn-net-advice.is-down {

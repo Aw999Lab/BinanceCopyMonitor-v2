@@ -4093,7 +4093,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         const bw = Math.min(14, Math.max(2, snapToDevicePixel(cx + bodyW / 2, dpr) - bx));
         const by = snapToDevicePixel(volBaseY - vh, dpr);
         const bh = Math.max(0, volBaseY - by);
-        ctx.fillStyle = bull ? 'rgba(46,189,133,0.38)' : 'rgba(246,70,93,0.38)';
+        ctx.fillStyle = bull ? 'rgba(14, 203, 129,0.38)' : 'rgba(246,70,93,0.38)';
         ctx.fillRect(bx, by, bw, bh);
       }
 
@@ -4260,7 +4260,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 : '#4DA1FF';
             const entryBorderColor = line.isBenchmark
               ? isLight
-                ? 'rgba(201, 148, 0, 0.72)'
+                ? 'rgba(240, 185, 11, 0.72)'
                 : 'rgba(252, 213, 53, 0.72)'
               : isLight
                 ? 'rgba(21, 101, 216, 0.72)'
@@ -4541,7 +4541,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         const bw = Math.min(14, Math.max(2, snapToDevicePixel(barCx + bodyW / 2, dpr) - bx));
         const vby = snapToDevicePixel(volBaseY - vh, dpr);
         const vbh = Math.max(0, volBaseY - vby);
-        ctx.fillStyle = bull ? 'rgba(46,189,133,0.38)' : 'rgba(246,70,93,0.38)';
+        ctx.fillStyle = bull ? 'rgba(14, 203, 129,0.38)' : 'rgba(246,70,93,0.38)';
         ctx.fillRect(bx, vby, bw, vbh);
 
         const barCxStroke = snapStrokeToDevicePixel(barCx, dpr, 1);

@@ -120,10 +120,10 @@ export function layoutLiquidationBandOverlays({
       : 0;
     const alpha = (isHovered ? 0.14 : 0.06) + (safeIntensityPct / 100) * (isHovered ? 0.2 : 0.14);
     const fillStyle = band.is_short_liquidation
-      ? `rgba(46, 189, 133, ${alpha.toFixed(2)})`
+      ? `rgba(14, 203, 129, ${alpha.toFixed(2)})`
       : `rgba(246, 70, 93, ${alpha.toFixed(2)})`;
     const guideColor = band.is_short_liquidation
-      ? `rgba(46, 189, 133, ${isHovered ? '0.68' : '0.32'})`
+      ? `rgba(14, 203, 129, ${isHovered ? '0.68' : '0.32'})`
       : `rgba(246, 70, 93, ${isHovered ? '0.68' : '0.32'})`;
 
     bandRects.push({
@@ -389,7 +389,7 @@ export function layoutLiquidationBandOverlays({
         ? 'rgba(32, 38, 48, 0.96)'
         : 'rgba(24, 26, 32, 0.88)';
     const borderColor = item.rect.band.is_short_liquidation
-      ? `rgba(46, 189, 133, ${item.rect.isHovered ? '0.85' : '0.45'})`
+      ? `rgba(14, 203, 129, ${item.rect.isHovered ? '0.85' : '0.45'})`
       : `rgba(246, 70, 93, ${item.rect.isHovered ? '0.85' : '0.45'})`;
 
     return {

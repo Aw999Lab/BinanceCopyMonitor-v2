@@ -46,7 +46,7 @@
   height: 24px;
   padding: 0 10px;
   border-radius: 6px;
-  border: 1px solid rgba(46, 189, 133, 0.35);
+  border: 1px solid rgba(14, 203, 129, 0.35);
   background: var(--color-DepthBuyBg);
   color: var(--color-Buy);
   font-size: 12px;
@@ -133,7 +133,7 @@
 }
 
 .ac-complete-btn.done {
-  border-color: rgba(46, 189, 133, 0.35);
+  border-color: rgba(14, 203, 129, 0.35);
   background: var(--color-DepthBuyBg);
   color: var(--color-Buy);
 }

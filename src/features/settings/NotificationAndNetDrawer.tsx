@@ -2251,7 +2251,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div style={{ fontWeight: 700, fontSize: 14 }}>应用内安全签名在线更新</div>
                 <span
                   style={{
-                    background: 'rgba(46, 189, 133, 0.14)',
+                    background: 'rgba(14, 203, 129, 0.14)',
                     color: 'var(--color-Buy)',
                     padding: '2px 8px',
                     borderRadius: 4,

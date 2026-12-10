@@ -574,7 +574,7 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
         return `${x.toFixed(1)},${y.toFixed(1)}`;
       });
     const stroke = model.rising ? 'var(--color-Buy)' : 'var(--color-Sell)';
-    const fill = model.rising ? 'rgba(46,189,133,0.14)' : 'rgba(246,70,93,0.14)';
+    const fill = model.rising ? 'rgba(14, 203, 129,0.14)' : 'rgba(246,70,93,0.14)';
     const poly = `0,${h - 2} ${coords.join(' ')} ${w},${h - 2}`;
     return { coords, stroke, fill, poly };
   }, [model, plotSpan]);

@@ -1042,7 +1042,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 background: isKilled
                   ? 'rgba(246, 70, 93, 0.16)'
                   : isRunning
-                    ? 'rgba(46, 189, 133, 0.16)'
+                    ? 'rgba(14, 203, 129, 0.16)'
                     : 'rgba(132, 142, 156, 0.16)',
                 color: isKilled
                   ? 'var(--color-Sell)'
@@ -1095,8 +1095,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       {/* Beginner 1-2-3 Quickstart & Zero-Real-Money Simulation Guarantee */}
       <div
         style={{
-          background: 'rgba(46, 189, 133, 0.08)',
-          border: '1px solid rgba(46, 189, 133, 0.28)',
+          background: 'rgba(14, 203, 129, 0.08)',
+          border: '1px solid rgba(14, 203, 129, 0.28)',
           borderRadius: 16,
           padding: '10px 14px',
           display: 'flex',
@@ -1111,7 +1111,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           <span
             className="micro-badge"
             style={{
-              background: 'rgba(46, 189, 133, 0.18)',
+              background: 'rgba(14, 203, 129, 0.18)',
               color: 'var(--color-Buy)',
               fontWeight: 700,
             }}
@@ -1949,7 +1949,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                             style={{
                               marginLeft: 6,
                               color: 'var(--color-Buy)',
-                              background: 'rgba(46, 189, 133, 0.14)',
+                              background: 'rgba(14, 203, 129, 0.14)',
                             }}
                           >
                             2R已减半保本

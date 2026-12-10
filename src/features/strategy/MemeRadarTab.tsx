@@ -607,13 +607,13 @@ export function MemeRadarTab({
             background:
               errorMsg || radarState?.last_error
                 ? 'rgba(246, 70, 93, 0.12)'
-                : 'rgba(46, 189, 133, 0.12)',
+                : 'rgba(14, 203, 129, 0.12)',
             color:
               errorMsg || radarState?.last_error ? 'var(--color-Sell)' : 'var(--color-Buy)',
             border: `1px solid ${
               errorMsg || radarState?.last_error
                 ? 'rgba(246, 70, 93, 0.35)'
-                : 'rgba(46, 189, 133, 0.35)'
+                : 'rgba(14, 203, 129, 0.35)'
             }`,
             overflowWrap: 'anywhere',
             flexWrap: 'wrap',
@@ -1063,7 +1063,7 @@ export function MemeRadarTab({
                           fontWeight: 700,
                           color: cand.audit.passed ? 'var(--color-Buy)' : 'var(--color-Sell)',
                           background: cand.audit.passed
-                            ? 'rgba(46, 189, 133, 0.14)'
+                            ? 'rgba(14, 203, 129, 0.14)'
                             : 'rgba(246, 70, 93, 0.16)',
                         }}
                       >
@@ -1204,7 +1204,7 @@ export function MemeRadarTab({
                           className="micro-badge"
                           style={{
                             color: 'var(--color-Buy)',
-                            background: 'rgba(46, 189, 133, 0.16)',
+                            background: 'rgba(14, 203, 129, 0.16)',
                             fontWeight: 700,
                           }}
                         >
