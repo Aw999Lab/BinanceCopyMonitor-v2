@@ -172,4 +172,73 @@ describe('CI & Release workflow security hardening (Issue #270)', () => {
     const bashRegexMatches = releaseYml.match(/\^v\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$/g) || [];
     expect(bashRegexMatches.length).toBeGreaterThanOrEqual(4);
   });
+
+  it('keeps tauri.conf.json img-src CSP 1:1 synchronized with Rust TRUSTED_BINANCE_MEDIA_DOMAINS (#350)', () => {
+    const tauriConf = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'tauri.conf.json'), 'utf8'),
+    );
+    const binanceLibRs = fs.readFileSync(
+      path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-binance', 'src', 'lib.rs'),
+      'utf8',
+    );
+
+    const domainBlockMatch = binanceLibRs.match(
+      /TRUSTED_BINANCE_MEDIA_DOMAINS\s*:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/,
+    );
+    expect(domainBlockMatch).not.toBeNull();
+    const rustDomainsClean = domainBlockMatch[1].replace(/\/\/[^\n]*/g, '');
+    const rustDomains = [...rustDomainsClean.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    expect(rustDomains).toContain('nftstatic.com');
+
+    const exactBlockMatch = binanceLibRs.match(
+      /TRUSTED_BINANCE_MEDIA_EXACT_HOSTS\s*:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/,
+    );
+    expect(exactBlockMatch).not.toBeNull();
+    const rustExactClean = exactBlockMatch[1].replace(/\/\/[^\n]*/g, '');
+    const rustExactHosts = [...rustExactClean.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    expect(rustExactHosts).toContain('public-1306379396.file.myqcloud.com');
+
+    const csp = String(tauriConf.app?.security?.csp || '');
+    const imgSrcMatch = csp.match(/\bimg-src\s+([^;]+)/);
+    expect(imgSrcMatch).not.toBeNull();
+    const imgTokens = imgSrcMatch[1].trim().split(/\s+/);
+
+    expect(imgTokens).not.toContain('*');
+    expect(imgTokens.some((t) => t.startsWith('http://'))).toBe(false);
+    expect(imgTokens).not.toContain('https://*.myqcloud.com');
+    expect(imgTokens).not.toContain('https://*.file.myqcloud.com');
+
+    for (const domain of rustDomains) {
+      expect(
+        imgTokens,
+        `tauri.conf.json img-src is missing https://${domain} from TRUSTED_BINANCE_MEDIA_DOMAINS`,
+      ).toContain(`https://${domain}`);
+      expect(
+        imgTokens,
+        `tauri.conf.json img-src is missing https://*.${domain} from TRUSTED_BINANCE_MEDIA_DOMAINS`,
+      ).toContain(`https://*.${domain}`);
+    }
+
+    for (const exactHost of rustExactHosts) {
+      expect(
+        imgTokens,
+        `tauri.conf.json img-src is missing exact host https://${exactHost}`,
+      ).toContain(`https://${exactHost}`);
+      expect(
+        imgTokens,
+        `tauri.conf.json img-src must NOT grant wildcard https://*.${exactHost}`,
+      ).not.toContain(`https://*.${exactHost}`);
+    }
+
+    const allRustHosts = new Set([...rustDomains, ...rustExactHosts]);
+    const cspHttpsHosts = imgTokens
+      .filter((t) => t.startsWith('https://'))
+      .map((t) => t.slice('https://'.length).replace(/^\*\./, ''));
+    for (const host of cspHttpsHosts) {
+      expect(
+        allRustHosts.has(host),
+        `tauri.conf.json img-src host "${host}" is missing from Rust media allowlist`,
+      ).toBe(true);
+    }
+  });
 });

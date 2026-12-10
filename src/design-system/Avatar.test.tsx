@@ -7,8 +7,15 @@ describe('Avatar (#99)', () => {
     expect(normalizeAvatarUrl(null)).toBeNull();
     expect(normalizeAvatarUrl('   ')).toBeNull();
     expect(normalizeAvatarUrl('javascript:alert(1)')).toBeNull();
+    expect(normalizeAvatarUrl('http://public.bnbstatic.com/a.jpg')).toBeNull();
     expect(normalizeAvatarUrl('https://bin.bnbstatic.com/static/content/static-sources/square-default-avatar.png')).toBeNull();
     expect(normalizeAvatarUrl(' //public.bnbstatic.com/a.jpg ')).toBe('https://public.bnbstatic.com/a.jpg');
+    expect(normalizeAvatarUrl('https://public-1306379396.file.myqcloud.com/image/pgc/202508/avatar.png')).toBe(
+      'https://public-1306379396.file.myqcloud.com/image/pgc/202508/avatar.png',
+    );
+    expect(normalizeAvatarUrl('https://public.nftstatic.com/static/nft/res/nft-cex/S3/avatar.png')).toBe(
+      'https://public.nftstatic.com/static/nft/res/nft-cex/S3/avatar.png',
+    );
     expect(normalizeAvatarUrl('data:image/png;base64,AAAA')).toBe('data:image/png;base64,AAAA');
   });
 

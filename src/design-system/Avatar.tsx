@@ -18,9 +18,9 @@ function pickAvatarPalette(name: string) {
   return AVATAR_PALETTES[hash % AVATAR_PALETTES.length];
 }
 
-/** Normalizes remote avatar URLs and filters out generic placeholder icons. */
+/** Normalizes remote avatar URLs (`https://` or safe raster `data:image/*`, no plaintext `http://`) and filters out generic placeholder icons. */
 export function normalizeAvatarUrl(url: string | null | undefined): string | null {
-  const safe = normalizeSafeHttpUrl(url, { allowHttp: true, allowDataImage: true });
+  const safe = normalizeSafeHttpUrl(url, { allowHttp: false, allowDataImage: true });
   if (!safe) return null;
   if (/\/square-default-avatar\./i.test(safe)) {
     return null;

@@ -4,13 +4,15 @@ use bcm_anomaly::{
 };
 use bcm_binance::{
     build_futures_market_ws_urls, build_futures_public_ws_urls, normalize_coin_filter,
-    normalize_kline_interval, spawn_anomaly_ws_stream_with_status, spawn_futures_market_ws_stream,
-    spawn_mini_ticker_stream_with_proxy, validate_futures_symbol, AnomalyWsEvent, AnomalyWsStatus,
-    BinanceNetError, CopyTradeClient, DerivativesClient, DerivativesHttpPool, EndpointPool,
-    FuturesMarketClient, FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery,
-    PersonalAccountClient, SquareClient, SquareCommentsPage, SquareFeedPage, SquareFeedQuery,
-    SquareFeedTab, SquarePost, TraderFullSnapshot, DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS,
-    DEFAULT_FAPI_ENDPOINTS, DEFAULT_FSTREAM_WS_URLS,
+    normalize_kline_interval, sanitize_square_post_media, sanitize_trusted_media_url,
+    sanitize_trusted_media_url_opt, spawn_anomaly_ws_stream_with_status,
+    spawn_futures_market_ws_stream, spawn_mini_ticker_stream_with_proxy, validate_futures_symbol,
+    AnomalyWsEvent, AnomalyWsStatus, BinanceNetError, CopyTradeClient, DerivativesClient,
+    DerivativesHttpPool, EndpointPool, FuturesMarketClient, FuturesMarketSnapshot, FuturesWsEvent,
+    LobbyPage, LobbyQuery, PersonalAccountClient, SquareClient, SquareCommentsPage,
+    SquareFeedPage, SquareFeedQuery, SquareFeedTab, SquarePost, TraderFullSnapshot,
+    DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
+    DEFAULT_FSTREAM_WS_URLS,
 };
 use bcm_core::{
     compare_personal_vs_trader, redact_secret, AlertCategory, AlertEvent, AlertSeverity,
@@ -382,7 +384,6 @@ fn validate_optional_http_url(
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(format!("{field_label} 不得包含空格或控制字符"));
     }
-    let lower = trimmed.to_ascii_lowercase();
     let normalized = if trimmed.starts_with("//") {
         format!("https:{trimmed}")
     } else {
@@ -394,7 +395,6 @@ fn validate_optional_http_url(
     } else if let Some(r) = norm_lower.strip_prefix("http://") {
         r
     } else {
-        let _ = lower;
         return Err(format!("{field_label} 仅支持 http:// 或 https:// 协议"));
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -402,6 +402,28 @@ fn validate_optional_http_url(
         return Err(format!("{field_label} 缺少有效主机名"));
     }
     Ok(Some(normalized))
+}
+
+fn parse_sanitized_square_post(raw: &str) -> Option<SquarePost> {
+    let mut post = serde_json::from_str::<SquarePost>(raw).ok()?;
+    sanitize_square_post_media(&mut post);
+    Some(post)
+}
+
+fn sanitize_watched_traders(mut list: Vec<WatchedTraderRecord>) -> Vec<WatchedTraderRecord> {
+    for trader in &mut list {
+        trader.avatar_url = sanitize_trusted_media_url_opt(trader.avatar_url.as_deref());
+    }
+    list
+}
+
+fn sanitize_watched_creators(
+    mut list: Vec<WatchedSquareCreatorRecord>,
+) -> Vec<WatchedSquareCreatorRecord> {
+    for creator in &mut list {
+        creator.avatar_url = sanitize_trusted_media_url_opt(creator.avatar_url.as_deref());
+    }
+    list
 }
 
 fn validate_optional_square_web_link(
@@ -706,7 +728,7 @@ impl AppCoreState {
             }
         };
         let initial_watched_traders = match storage.list_watched_traders() {
-            Ok(traders) => traders,
+            Ok(traders) => sanitize_watched_traders(traders),
             Err(err) => {
                 let msg = format!("启动读取监控带单员列表失败: {err}");
                 eprintln!("[bcm-app] {msg}");
@@ -1131,7 +1153,13 @@ impl AppCoreState {
         else {
             return Ok(None);
         };
-        Ok(serde_json::from_str::<LobbyPage>(&raw).ok())
+        let Some(mut page) = serde_json::from_str::<LobbyPage>(&raw).ok() else {
+            return Ok(None);
+        };
+        for item in &mut page.items {
+            item.avatar_url = sanitize_trusted_media_url_opt(item.avatar_url.as_deref());
+        }
+        Ok(Some(page))
     }
 
     fn normalize_square_feed_key(query: &SquareFeedQuery) -> SquareFeedCacheKey {
@@ -2078,7 +2106,7 @@ impl AppCoreState {
                 .map_err(|e| e.to_string())?;
             return Ok(rows
                 .into_iter()
-                .filter_map(|r| serde_json::from_str::<SquarePost>(&r).ok())
+                .filter_map(|r| parse_sanitized_square_post(&r))
                 .collect());
         }
         let author_name = post.author_name.trim();
@@ -2100,7 +2128,8 @@ impl AppCoreState {
             post.author_avatar.as_deref(),
             "作者头像链接",
             512,
-        )?;
+        )?
+        .and_then(|u| sanitize_trusted_media_url(&u));
         let clean_web_link = validate_optional_square_web_link(
             post.web_link.as_deref(),
             "帖子原文链接",
@@ -2109,7 +2138,9 @@ impl AppCoreState {
         let mut clean_images = Vec::with_capacity(post.images.len());
         for img in &post.images {
             if let Some(valid_url) = validate_optional_http_url(Some(img.as_str()), "帖子图片链接", 1024)? {
-                clean_images.push(valid_url);
+                if let Some(trusted) = sanitize_trusted_media_url(&valid_url) {
+                    clean_images.push(trusted);
+                }
             }
         }
         let mut clean_post = post.clone();
@@ -2118,6 +2149,7 @@ impl AppCoreState {
         clean_post.author_avatar = clean_avatar;
         clean_post.web_link = clean_web_link;
         clean_post.images = clean_images;
+        sanitize_square_post_media(&mut clean_post);
 
         let raw = serde_json::to_string(&clean_post).map_err(|e| e.to_string())?;
         if raw.len() > MAX_SQUARE_BOOKMARK_JSON_BYTES {
@@ -2132,7 +2164,7 @@ impl AppCoreState {
             .map_err(|e| e.to_string())?;
         Ok(rows
             .into_iter()
-            .filter_map(|r| serde_json::from_str::<SquarePost>(&r).ok())
+            .filter_map(|r| parse_sanitized_square_post(&r))
             .collect())
     }
 
@@ -2219,7 +2251,8 @@ impl AppCoreState {
             return Err("带单员昵称过长或包含非法控制字符，请控制在 128 个字符以内".into());
         }
         let clean_avatar =
-            validate_optional_http_url(record.avatar_url.as_deref(), "带单员头像链接", 512)?;
+            validate_optional_http_url(record.avatar_url.as_deref(), "带单员头像链接", 512)?
+                .and_then(|u| sanitize_trusted_media_url(&u));
         let mut clean = record.clone();
         clean.portfolio_id = pid.to_string();
         clean.nickname = nick.to_string();
@@ -2236,10 +2269,11 @@ impl AppCoreState {
             self.storage
                 .upsert_watched_trader(&clean)
                 .map_err(|e| e.to_string())?;
-            let list = self
-                .storage
-                .list_watched_traders()
-                .map_err(|e| e.to_string())?;
+            let list = sanitize_watched_traders(
+                self.storage
+                    .list_watched_traders()
+                    .map_err(|e| e.to_string())?,
+            );
             *cache = list.clone();
             list
         };
@@ -2270,7 +2304,8 @@ impl AppCoreState {
             return Err("作者用户名长度不得超过 128 个字符且不可包含控制字符".into());
         }
         let clean_avatar =
-            validate_optional_http_url(record.avatar_url.as_deref(), "作者头像链接", 512)?;
+            validate_optional_http_url(record.avatar_url.as_deref(), "作者头像链接", 512)?
+                .and_then(|u| sanitize_trusted_media_url(&u));
         let clean_last_seen = record
             .last_seen_post_id
             .as_deref()
@@ -2315,6 +2350,7 @@ impl AppCoreState {
             .map_err(|e| e.to_string())?;
         self.storage
             .list_watched_square_creators()
+            .map(sanitize_watched_creators)
             .map_err(|e| e.to_string())
     }
 
@@ -3514,7 +3550,10 @@ pub async fn list_watched_square_creators(
 ) -> Result<Vec<WatchedSquareCreatorRecord>, String> {
     let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || {
-        storage.list_watched_square_creators().map_err(|e| e.to_string())
+        storage
+            .list_watched_square_creators()
+            .map(sanitize_watched_creators)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("读取关注博主任务异常: {e}"))?
@@ -3543,6 +3582,7 @@ pub async fn remove_watched_square_creator(
             .map_err(|e| e.to_string())?;
         storage
             .list_watched_square_creators()
+            .map(sanitize_watched_creators)
             .map_err(|e| e.to_string())
     })
     .await
@@ -3560,7 +3600,7 @@ pub async fn list_square_bookmarks(
             .map_err(|e| e.to_string())?;
         Ok(rows
             .into_iter()
-            .filter_map(|raw| serde_json::from_str::<SquarePost>(&raw).ok())
+            .filter_map(|raw| parse_sanitized_square_post(&raw))
             .collect())
     })
     .await
@@ -3591,7 +3631,7 @@ pub async fn list_cached_square_posts(
             .map_err(|e| e.to_string())?;
         Ok(rows
             .into_iter()
-            .filter_map(|raw| serde_json::from_str::<SquarePost>(&raw).ok())
+            .filter_map(|raw| parse_sanitized_square_post(&raw))
             .collect())
     })
     .await
@@ -7733,5 +7773,122 @@ mod tests {
             AppCoreState::preserve_redacted_custom_proxy(toggled_tts, Some(&full.proxy_mode));
         assert_eq!(preserved.proxy_mode, full.proxy_mode);
         assert!(!preserved.tts_enabled);
+    }
+
+    #[tokio::test]
+    async fn test_legacy_sqlite_cache_reads_sanitize_untrusted_and_http_media_urls() {
+        let state = AppCoreState::new_in_memory().expect("in-memory");
+
+        let legacy_lobby = serde_json::json!({
+            "total": 2,
+            "items": [
+                {
+                    "portfolio_id": "1001",
+                    "nickname": "合法PGC头像",
+                    "avatar_url": "https://public-1306379396.file.myqcloud.com/image/pgc/202508/ok.png",
+                    "current_copy_count": 10,
+                    "max_copy_count": 100,
+                    "roi": 12.0,
+                    "pnl": 500.0,
+                    "aum": 10000.0,
+                    "mdd": 4.0,
+                    "win_rate": 60.0,
+                    "sharp_ratio": null,
+                    "tags": [],
+                    "sparkline": []
+                },
+                {
+                    "portfolio_id": "1002",
+                    "nickname": "历史不安全头像",
+                    "avatar_url": "http://public.bnbstatic.com/plain.png",
+                    "current_copy_count": 10,
+                    "max_copy_count": 100,
+                    "roi": 12.0,
+                    "pnl": 500.0,
+                    "aum": 10000.0,
+                    "mdd": 4.0,
+                    "win_rate": 60.0,
+                    "sharp_ratio": null,
+                    "tags": [],
+                    "sparkline": []
+                }
+            ]
+        });
+        state
+            .storage
+            .save_copy_lobby_cache_json("default", &legacy_lobby.to_string(), 1)
+            .expect("save legacy lobby");
+        let cached_lobby = state
+            .load_cached_copy_lobby_sync()
+            .expect("load lobby")
+            .expect("some lobby");
+        assert_eq!(
+            cached_lobby.items[0].avatar_url.as_deref(),
+            Some("https://public-1306379396.file.myqcloud.com/image/pgc/202508/ok.png")
+        );
+        assert_eq!(cached_lobby.items[1].avatar_url, None);
+
+        let legacy_post = serde_json::json!({
+            "id": "legacy-sq-1",
+            "card_type": "BUZZ_SHORT",
+            "is_long_article": false,
+            "title": null,
+            "body": "历史缓存帖子",
+            "author_id": "u1",
+            "username": "u1",
+            "author_name": "测试作者",
+            "author_avatar": "https://public.nftstatic.com/static/nft/res/nft-cex/S3/ok.png",
+            "author_verified": false,
+            "author_verification_type": 0,
+            "published_at_sec": 1700000000,
+            "images": [
+                "https://public.bnbstatic.com/ok.png",
+                "https://evil-999.file.myqcloud.com/bad.png",
+                "http://public.bnbstatic.com/plain.png"
+            ],
+            "coin_tags": [],
+            "hashtags": [],
+            "futures_share": null,
+            "quote_post": {
+                "id": "q1",
+                "author_name": "引用者",
+                "author_avatar": "https://evil.tracker.example/pixel.png",
+                "title": null,
+                "body": "quoted"
+            },
+            "like_count": 0,
+            "comment_count": 0,
+            "quote_count": 0,
+            "share_count": 0,
+            "view_count": 0,
+            "web_link": null
+        });
+        state
+            .storage
+            .upsert_square_cached_posts(&[(
+                "legacy-sq-1".into(),
+                "u1".into(),
+                1700000000,
+                legacy_post.to_string(),
+            )])
+            .expect("save legacy post");
+        let rows = state
+            .storage
+            .list_square_cached_post_jsons(10)
+            .expect("list cached");
+        let sanitized: Vec<SquarePost> = rows
+            .into_iter()
+            .filter_map(|raw| parse_sanitized_square_post(&raw))
+            .collect();
+        assert_eq!(sanitized.len(), 1);
+        assert_eq!(
+            sanitized[0].author_avatar.as_deref(),
+            Some("https://public.nftstatic.com/static/nft/res/nft-cex/S3/ok.png")
+        );
+        assert_eq!(sanitized[0].images, vec!["https://public.bnbstatic.com/ok.png"]);
+        assert_eq!(
+            sanitized[0].quote_post.as_ref().and_then(|q| q.author_avatar.as_deref()),
+            None
+        );
     }
 }

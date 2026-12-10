@@ -92,4 +92,198 @@ describe('dogfood scenario runner disconnect handling', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('fails scenario and overall report when CSP violation or undeclared console.error occurs (#350)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-csp-console-'));
+    try {
+      const screenshotsDir = path.join(tmpDir, 'screenshots');
+      fs.mkdirSync(screenshotsDir, { recursive: true });
+
+      const fakePage = {
+        url: () => 'http://tauri.localhost/',
+        locator: () => ({ isVisible: async () => false }),
+        evaluate: async () => ({}),
+        bringToFront: async () => {},
+        screenshot: async () => {},
+        keyboard: { press: async () => {} },
+      };
+      const fakeBrowser = { isConnected: () => true };
+      const currentConsoleErrors = [];
+      const currentPageErrors = [];
+
+      const { executeScenarios } = await import('./run-scenarios.mjs');
+      const report = await executeScenarios({
+        browser: fakeBrowser,
+        page: fakePage,
+        scenarios: [
+          {
+            file: '02-copy-trading.mjs',
+            name: 'copy-trading',
+            run: async () => {
+              currentConsoleErrors.push({
+                at: '2026-12-10T07:19:11.460Z',
+                text: "Loading the image 'https://public-1306379396.file.myqcloud.com/image/pgc/202508/a.png' violates the following Content Security Policy directive: \"img-src 'self'\". The action has been blocked.",
+              });
+              return { ok: true };
+            },
+          },
+          {
+            file: '05-academy.mjs',
+            name: 'academy',
+            run: async () => ({ ok: true }),
+          },
+        ],
+        screenshotsDir,
+        version: 'v0.5.21',
+        runId: 'csp-red-check',
+        currentConsoleErrors,
+        currentPageErrors,
+      });
+
+      expect(report.status).toBe('failed');
+      expect(report.scenarios[0].status).toBe('failed');
+      expect(report.scenarios[0].error).toMatch(/Content Security Policy/i);
+      expect(report.scenarios[0].consoleErrors).toHaveLength(1);
+      expect(report.scenarios[1].status).toBe('passed');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports declared non-CSP consoleError exemptions while never exempting CSP violations (#350)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-console-allow-'));
+    try {
+      const screenshotsDir = path.join(tmpDir, 'screenshots');
+      fs.mkdirSync(screenshotsDir, { recursive: true });
+
+      const fakePage = {
+        url: () => 'http://tauri.localhost/',
+        locator: () => ({ isVisible: async () => false }),
+        evaluate: async () => ({}),
+        bringToFront: async () => {},
+        screenshot: async () => {},
+        keyboard: { press: async () => {} },
+      };
+      const fakeBrowser = { isConnected: () => true };
+      const currentConsoleErrors = [];
+
+      const { executeScenarios } = await import('./run-scenarios.mjs');
+      const report = await executeScenarios({
+        browser: fakeBrowser,
+        page: fakePage,
+        scenarios: [
+          {
+            file: '01-benign.mjs',
+            name: 'benign-exempt',
+            allowedConsoleErrorPatterns: [/^benign-transient-warning$/],
+            run: async () => {
+              currentConsoleErrors.push({ at: '2026-12-10T07:19:11.000Z', text: 'benign-transient-warning' });
+              return { ok: true };
+            },
+          },
+          {
+            file: '02-csp-not-exempt.mjs',
+            name: 'csp-never-exempt',
+            allowedConsoleErrorPatterns: [/Content Security Policy/i],
+            run: async () => {
+              currentConsoleErrors.push({
+                at: '2026-12-10T07:19:12.000Z',
+                text: 'Refused to load image because it violates the following Content Security Policy directive',
+              });
+              return { ok: true };
+            },
+          },
+        ],
+        screenshotsDir,
+        version: 'v0.5.21',
+        runId: 'console-exempt-check',
+        currentConsoleErrors,
+        currentPageErrors: [],
+      });
+
+      expect(report.scenarios[0].status).toBe('passed');
+      expect(report.scenarios[1].status).toBe('failed');
+      expect(report.status).toBe('failed');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps run passed when all scenarios only emit declared non-CSP exemptions and fails on pre-scenario CSP errors (#350)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-startup-csp-'));
+    try {
+      const screenshotsDir = path.join(tmpDir, 'screenshots');
+      fs.mkdirSync(screenshotsDir, { recursive: true });
+
+      const fakePage = {
+        url: () => 'http://tauri.localhost/',
+        locator: () => ({ isVisible: async () => false }),
+        evaluate: async () => ({}),
+        bringToFront: async () => {},
+        screenshot: async () => {},
+        keyboard: { press: async () => {} },
+      };
+      const fakeBrowser = { isConnected: () => true };
+
+      const { executeScenarios } = await import('./run-scenarios.mjs');
+
+      // 1. Passing scenario with declared non-CSP exemption must NOT be re-flagged by console-errors-gate
+      const exemptErrors = [];
+      const passReport = await executeScenarios({
+        browser: fakeBrowser,
+        page: fakePage,
+        scenarios: [
+          {
+            file: '01-benign.mjs',
+            name: 'benign-only',
+            allowedConsoleErrorPatterns: [/^benign-transient-warning$/],
+            run: async () => {
+              exemptErrors.push({ at: '2026-12-10T07:19:11.000Z', text: 'benign-transient-warning' });
+              return { ok: true };
+            },
+          },
+        ],
+        screenshotsDir,
+        version: 'v0.5.21',
+        runId: 'exempt-only-pass',
+        currentConsoleErrors: exemptErrors,
+        currentPageErrors: [],
+      });
+      expect(passReport.status).toBe('passed');
+      expect(passReport.scenarios.map((s) => s.name)).toEqual(['benign-only']);
+
+      // 2. Pre-scenario startup CSP error must emit console-errors-gate even when another scenario fails
+      const startupErrors = [
+        {
+          at: '2026-12-10T07:19:09.000Z',
+          text: "Loading the image 'https://evil.example/a.png' violates the following Content Security Policy directive: \"img-src 'self'\".",
+        },
+      ];
+      const startupReport = await executeScenarios({
+        browser: fakeBrowser,
+        page: fakePage,
+        scenarios: [
+          {
+            file: '01-fail.mjs',
+            name: 'other-fail',
+            run: async () => {
+              throw new Error('timeout');
+            },
+          },
+        ],
+        screenshotsDir,
+        version: 'v0.5.21',
+        runId: 'startup-csp-fail',
+        currentConsoleErrors: startupErrors,
+        currentPageErrors: [],
+      });
+      expect(startupReport.status).toBe('failed');
+      const gate = startupReport.scenarios.find((s) => s.name === 'console-errors-gate');
+      expect(gate).toBeDefined();
+      expect(gate.status).toBe('failed');
+      expect(gate.error).toMatch(/Content Security Policy/i);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

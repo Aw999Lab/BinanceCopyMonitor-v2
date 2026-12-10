@@ -32,6 +32,25 @@ export function listScenarioFiles(scenariosDir) {
     .map((file) => ({ file, path: path.join(scenariosDir, file) }));
 }
 
+export function isCspConsoleError(text) {
+  return /Content Security Policy/i.test(String(text || ''));
+}
+
+export function filterUnexpectedConsoleErrors(errors, allowedPatterns = []) {
+  const patterns = Array.isArray(allowedPatterns) ? allowedPatterns : [];
+  return (errors || []).filter((entry) => {
+    const text = String(entry?.text ?? entry ?? '');
+    // CSP violations are never exemptable
+    if (isCspConsoleError(text)) {
+      return true;
+    }
+    return !patterns.some((pat) => {
+      if (pat instanceof RegExp) return pat.test(text);
+      return typeof pat === 'string' && pat.length > 0 && text.includes(pat);
+    });
+  });
+}
+
 export async function executeScenarios({
   browser,
   page,
@@ -44,6 +63,7 @@ export async function executeScenarios({
   currentPageErrors = [],
   reportConsoleErrors = currentConsoleErrors,
   reportPageErrors = currentPageErrors,
+  allowedConsoleErrorPatterns = [],
 }) {
   const scenarioEntries = scenarios ?? listScenarioFiles(scenariosDir);
 
@@ -58,6 +78,11 @@ export async function executeScenarios({
     scenarios: [],
   };
 
+  const preOrInterConsoleErrors = [];
+  const preOrInterPageErrors = [];
+  let checkedConsoleCursor = 0;
+  let checkedPageCursor = 0;
+
   for (const entry of scenarioEntries) {
     if (browser && typeof browser.isConnected === 'function' && !browser.isConnected()) {
       break;
@@ -68,6 +93,17 @@ export async function executeScenarios({
     const t0 = Date.now();
     const cErrStart = currentConsoleErrors.length;
     const pErrStart = currentPageErrors.length;
+    if (cErrStart > checkedConsoleCursor) {
+      preOrInterConsoleErrors.push(...currentConsoleErrors.slice(checkedConsoleCursor, cErrStart));
+    }
+    if (pErrStart > checkedPageCursor) {
+      preOrInterPageErrors.push(...currentPageErrors.slice(checkedPageCursor, pErrStart));
+    }
+    const scenarioAllowed = [
+      ...allowedConsoleErrorPatterns,
+      ...(Array.isArray(entry.allowedConsoleErrorPatterns) ? entry.allowedConsoleErrorPatterns : []),
+      ...(Array.isArray(mod.allowedConsoleErrorPatterns) ? mod.allowedConsoleErrorPatterns : []),
+    ];
 
     const ctx = {
       screenshot: async (label) => {
@@ -83,8 +119,16 @@ export async function executeScenarios({
       const durationMs = Date.now() - t0;
       const newPageErrors = currentPageErrors.slice(pErrStart);
       const newConsoleErrors = currentConsoleErrors.slice(cErrStart);
+      const unexpectedConsoleErrors = filterUnexpectedConsoleErrors(newConsoleErrors, scenarioAllowed);
       if (newPageErrors.length > 0) {
         throw new Error(`Uncaught pageerror during scenario: ${newPageErrors.map((e) => e.text).join('; ')}`);
+      }
+      if (unexpectedConsoleErrors.length > 0) {
+        const cspCount = unexpectedConsoleErrors.filter((e) => isCspConsoleError(e.text)).length;
+        const prefix = cspCount > 0
+          ? `Content Security Policy violation during scenario (${cspCount} CSP / ${unexpectedConsoleErrors.length} console errors)`
+          : `Unexpected console.error during scenario (${unexpectedConsoleErrors.length})`;
+        throw new Error(`${prefix}: ${unexpectedConsoleErrors.slice(0, 3).map((e) => e.text).join('; ')}`);
       }
       report.scenarios.push({
         name: scenarioName,
@@ -110,11 +154,66 @@ export async function executeScenarios({
         consoleErrors: currentConsoleErrors.slice(cErrStart),
       });
       if (isBrowserConnectionLost(err, browser)) {
+        checkedConsoleCursor = currentConsoleErrors.length;
+        checkedPageCursor = currentPageErrors.length;
         break;
       }
       // Dismiss any leftover modal/drawer so one scenario failure doesn't block subsequent scenarios
       await page.keyboard.press('Escape').catch(() => {});
     }
+    checkedConsoleCursor = currentConsoleErrors.length;
+    checkedPageCursor = currentPageErrors.length;
+  }
+
+  if (currentConsoleErrors.length > checkedConsoleCursor) {
+    preOrInterConsoleErrors.push(...currentConsoleErrors.slice(checkedConsoleCursor));
+  }
+  if (currentPageErrors.length > checkedPageCursor) {
+    preOrInterPageErrors.push(...currentPageErrors.slice(checkedPageCursor));
+  }
+  if (reportConsoleErrors !== currentConsoleErrors) {
+    for (const entry of reportConsoleErrors || []) {
+      if (!currentConsoleErrors.includes(entry)) {
+        preOrInterConsoleErrors.push(entry);
+      }
+    }
+  }
+  if (reportPageErrors !== currentPageErrors) {
+    for (const entry of reportPageErrors || []) {
+      if (!currentPageErrors.includes(entry)) {
+        preOrInterPageErrors.push(entry);
+      }
+    }
+  }
+
+  const outOfScenarioUnexpectedConsole = filterUnexpectedConsoleErrors(
+    preOrInterConsoleErrors,
+    allowedConsoleErrorPatterns,
+  );
+  if (outOfScenarioUnexpectedConsole.length > 0 || preOrInterPageErrors.length > 0) {
+    report.status = 'failed';
+    const cspCount = outOfScenarioUnexpectedConsole.filter((e) => isCspConsoleError(e.text)).length;
+    const parts = [];
+    if (preOrInterPageErrors.length > 0) {
+      parts.push(
+        `Uncaught pageerror outside scenario (${preOrInterPageErrors.length}): ${preOrInterPageErrors.slice(0, 3).map((e) => e.text).join('; ')}`,
+      );
+    }
+    if (outOfScenarioUnexpectedConsole.length > 0) {
+      const prefix = cspCount > 0
+        ? `Content Security Policy violation during startup/run (${cspCount} CSP / ${outOfScenarioUnexpectedConsole.length} console errors)`
+        : `Unexpected console.error during startup/run (${outOfScenarioUnexpectedConsole.length})`;
+      parts.push(`${prefix}: ${outOfScenarioUnexpectedConsole.slice(0, 3).map((e) => e.text).join('; ')}`);
+    }
+    report.scenarios.push({
+      name: 'console-errors-gate',
+      file: 'runtime',
+      status: 'failed',
+      durationMs: 0,
+      error: parts.join(' | '),
+      screenshot: null,
+      consoleErrors: outOfScenarioUnexpectedConsole,
+    });
   }
 
   report.finishedAt = new Date().toISOString();

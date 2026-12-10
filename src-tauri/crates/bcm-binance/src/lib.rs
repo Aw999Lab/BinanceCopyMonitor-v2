@@ -40,7 +40,7 @@ pub(crate) fn ensure_rustls_provider() {
     });
 }
 
-const TRUSTED_BINANCE_MEDIA_DOMAINS: &[&str] = &[
+pub const TRUSTED_BINANCE_MEDIA_DOMAINS: &[&str] = &[
     "bnbstatic.com",
     "binance.com",
     "binance.info",
@@ -48,6 +48,11 @@ const TRUSTED_BINANCE_MEDIA_DOMAINS: &[&str] = &[
     "binance.org",
     "binancecnt.com",
     "bsimg.net",
+    "nftstatic.com",
+];
+
+pub const TRUSTED_BINANCE_MEDIA_EXACT_HOSTS: &[&str] = &[
+    "public-1306379396.file.myqcloud.com",
 ];
 
 const TRUSTED_BINANCE_LINK_DOMAINS: &[&str] = &[
@@ -64,11 +69,12 @@ fn is_domain_or_subdomain(host: &str, domain: &str) -> bool {
             .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
-fn parse_trusted_https_url(
-    val: Option<&serde_json::Value>,
+fn parse_trusted_https_url_str(
+    raw_str: &str,
     allowed_domains: &[&str],
+    allowed_exact_hosts: &[&str],
 ) -> Option<String> {
-    let raw = val.and_then(|v| v.as_str())?.trim();
+    let raw = raw_str.trim();
     if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
@@ -95,22 +101,62 @@ fn parse_trusted_https_url(
     {
         return None;
     }
-    if !allowed_domains
+    let matches_domain = allowed_domains
         .iter()
-        .any(|domain| is_domain_or_subdomain(&host, domain))
-    {
+        .any(|domain| is_domain_or_subdomain(&host, domain));
+    let matches_exact = allowed_exact_hosts.iter().any(|exact| host == *exact);
+    if !matches_domain && !matches_exact {
         return None;
     }
     Some(parsed.as_str().to_string())
 }
 
-/// Validates and normalizes Binance Square remote image / icon URLs (`https://` + trusted CDN allowlist).
-pub(crate) fn parse_square_media_url(val: Option<&serde_json::Value>) -> Option<String> {
-    let url = parse_trusted_https_url(val, TRUSTED_BINANCE_MEDIA_DOMAINS)?;
+fn parse_trusted_https_url(
+    val: Option<&serde_json::Value>,
+    allowed_domains: &[&str],
+) -> Option<String> {
+    let raw = val.and_then(|v| v.as_str())?;
+    parse_trusted_https_url_str(raw, allowed_domains, &[])
+}
+
+/// Validates and normalizes remote Binance media / avatar URLs (`https://` + CSP-aligned CDN allowlist).
+pub fn sanitize_trusted_media_url(raw: &str) -> Option<String> {
+    let url = parse_trusted_https_url_str(
+        raw,
+        TRUSTED_BINANCE_MEDIA_DOMAINS,
+        TRUSTED_BINANCE_MEDIA_EXACT_HOSTS,
+    )?;
     if url.to_ascii_lowercase().contains("/square-default-avatar.") {
         return None;
     }
     Some(url)
+}
+
+/// Sanitizes an optional remote Binance media / avatar URL against `TRUSTED_BINANCE_MEDIA_DOMAINS`.
+pub fn sanitize_trusted_media_url_opt(raw: Option<&str>) -> Option<String> {
+    raw.and_then(sanitize_trusted_media_url)
+}
+
+/// Sanitizes all cached media URLs inside a `SquarePost` so stale SQLite rows cannot trigger WebView2 CSP errors.
+pub fn sanitize_square_post_media(post: &mut SquarePost) {
+    post.author_avatar = sanitize_trusted_media_url_opt(post.author_avatar.as_deref());
+    post.images = post
+        .images
+        .iter()
+        .filter_map(|u| sanitize_trusted_media_url(u))
+        .collect();
+    for tag in &mut post.coin_tags {
+        tag.logo_url = sanitize_trusted_media_url_opt(tag.logo_url.as_deref());
+    }
+    if let Some(ref mut quote) = post.quote_post {
+        quote.author_avatar = sanitize_trusted_media_url_opt(quote.author_avatar.as_deref());
+    }
+}
+
+/// Validates and normalizes Binance Square remote image / icon URLs (`https://` + trusted CDN allowlist).
+pub(crate) fn parse_square_media_url(val: Option<&serde_json::Value>) -> Option<String> {
+    let raw = val.and_then(|v| v.as_str())?;
+    sanitize_trusted_media_url(raw)
 }
 
 /// Validates Binance Square post permalinks (`https://` + official Binance domains).
@@ -118,25 +164,9 @@ pub(crate) fn parse_square_web_link(val: Option<&serde_json::Value>) -> Option<S
     parse_trusted_https_url(val, TRUSTED_BINANCE_LINK_DOMAINS)
 }
 
-/// Normalizes remote avatar URLs and discards empty, unsafe, or generic default placeholders.
+/// Normalizes remote avatar URLs using the same `https://` + CSP-aligned CDN allowlist as Square media.
 pub(crate) fn parse_avatar_url(val: Option<&serde_json::Value>) -> Option<String> {
-    let raw = val.and_then(|v| v.as_str())?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let normalized = if raw.starts_with("//") {
-        format!("https:{raw}")
-    } else {
-        raw.to_string()
-    };
-    let lower = normalized.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-        return None;
-    }
-    if lower.contains("/square-default-avatar.") {
-        return None;
-    }
-    Some(normalized)
+    parse_square_media_url(val)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1800,6 +1830,53 @@ mod tests {
             })
             .is_err(),
             "literal redacted ***@ placeholder must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_media_and_avatar_urls_allow_official_binance_cdns_and_block_untrusted_or_http() {
+        let myqcloud_pgc = serde_json::json!(
+            "https://public-1306379396.file.myqcloud.com/image/pgc/202508/2f23c0599b19307dd784d570f4b6a229.png"
+        );
+        let nftstatic_avatar = serde_json::json!(
+            "https://public.nftstatic.com/static/nft/res/nft-cex/S3/1698378494921_hzo78p3h172tc2i4b6pygoz5p3sahd9a.png"
+        );
+
+        assert_eq!(
+            parse_avatar_url(Some(&myqcloud_pgc)).as_deref(),
+            Some("https://public-1306379396.file.myqcloud.com/image/pgc/202508/2f23c0599b19307dd784d570f4b6a229.png")
+        );
+        assert_eq!(
+            parse_square_media_url(Some(&nftstatic_avatar)).as_deref(),
+            Some("https://public.nftstatic.com/static/nft/res/nft-cex/S3/1698378494921_hzo78p3h172tc2i4b6pygoz5p3sahd9a.png")
+        );
+        assert_eq!(
+            parse_avatar_url(Some(&nftstatic_avatar)).as_deref(),
+            Some("https://public.nftstatic.com/static/nft/res/nft-cex/S3/1698378494921_hzo78p3h172tc2i4b6pygoz5p3sahd9a.png")
+        );
+
+        // Security boundaries: reject plaintext http://, arbitrary myqcloud buckets, and trackers
+        assert_eq!(
+            parse_avatar_url(Some(&serde_json::json!("http://public.bnbstatic.com/plain.png"))),
+            None
+        );
+        assert_eq!(
+            parse_avatar_url(Some(&serde_json::json!("https://evil-999999.file.myqcloud.com/a.png"))),
+            None
+        );
+        assert_eq!(
+            parse_avatar_url(Some(&serde_json::json!(
+                "https://sub.public-1306379396.file.myqcloud.com/a.png"
+            ))),
+            None
+        );
+        assert_eq!(
+            parse_avatar_url(Some(&serde_json::json!("https://evil.tracker.example/pixel.png"))),
+            None
+        );
+        assert_eq!(
+            parse_square_media_url(Some(&serde_json::json!("https://evil-999999.file.myqcloud.com/a.png"))),
+            None
         );
     }
 }
