@@ -161,7 +161,10 @@ export function MemeRadarTab({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const reqSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
+  const scanSeqRef = useRef(0);
+  const configSeqRef = useRef(0);
+  const tradeSeqRef = useRef(0);
   const mutationCountRef = useRef(0);
   const mountedRef = useRef(true);
   const dirtyDraftRef = useRef(false);
@@ -170,12 +173,24 @@ export function MemeRadarTab({
   const onCacheUpdateRef = useRef(onCacheUpdate);
   onCacheUpdateRef.current = onCacheUpdate;
 
-  const commitRadarState = (next: MemeRadarDashboardState) => {
+  const commitEpochRef = useRef(0);
+
+  const commitRadarState = (
+    nextOrUpdater:
+      | MemeRadarDashboardState
+      | ((prev: MemeRadarDashboardState | null) => MemeRadarDashboardState),
+  ) => {
     const now = Date.now();
     updatedAtMsRef.current = now;
-    setRadarState(next);
-    onCacheUpdateRef.current?.({ state: next, updatedAtMs: now });
+    commitEpochRef.current += 1;
+    setRadarState(nextOrUpdater);
   };
+
+  useEffect(() => {
+    if (commitEpochRef.current > 0 && radarState) {
+      onCacheUpdateRef.current?.({ state: radarState, updatedAtMs: updatedAtMsRef.current });
+    }
+  }, [radarState]);
 
   const syncDraftFromConfig = (cfg: MemeSniperConfig) => {
     dirtyDraftRef.current = false;
@@ -192,18 +207,18 @@ export function MemeRadarTab({
   };
 
   const loadRadarState = async () => {
-    const seq = ++reqSeqRef.current;
+    const seq = ++loadSeqRef.current;
     setErrorMsg(null);
     try {
       const st = await bridge.getMemeRadarState();
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       commitRadarState(st);
       if (!dirtyDraftRef.current) {
         syncDraftFromConfig(st.config);
         setResetCapInput(String(st.config.initial_capital_usdt));
       }
     } catch (err) {
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setErrorMsg(`加载金狗雷达状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     }
   };
@@ -224,7 +239,7 @@ export function MemeRadarTab({
     void bridge
       .onMemeRadarUpdated((st) => {
         if (!mounted || mutationCountRef.current > 0) return;
-        reqSeqRef.current += 1;
+        loadSeqRef.current += 1;
         commitRadarState(st);
         if (!dirtyDraftRef.current) {
           syncDraftFromConfig(st.config);
@@ -253,21 +268,37 @@ export function MemeRadarTab({
 
   const handleScanNow = async () => {
     if (scanning) return;
-    const seq = ++reqSeqRef.current;
+    const seq = ++scanSeqRef.current;
+    const startConfigSeq = configSeqRef.current;
+    const startTradeSeq = tradeSeqRef.current;
+    loadSeqRef.current += 1;
     mutationCountRef.current += 1;
     setScanning(true);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
       const next = await bridge.scanGoldenDogsNow();
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      commitRadarState(next);
-      if (!dirtyDraftRef.current) {
+      if (!mountedRef.current || seq !== scanSeqRef.current) return;
+      loadSeqRef.current += 1;
+      commitRadarState((prev) => {
+        if (!prev) return next;
+        const configChangedDuringScan = configSeqRef.current !== startConfigSeq;
+        const tradeChangedDuringScan = tradeSeqRef.current !== startTradeSeq;
+        if (!configChangedDuringScan && !tradeChangedDuringScan) {
+          return next;
+        }
+        return {
+          ...next,
+          config: configChangedDuringScan ? prev.config : next.config,
+          portfolio: tradeChangedDuringScan ? prev.portfolio : next.portfolio,
+        };
+      });
+      if (!dirtyDraftRef.current && configSeqRef.current === startConfigSeq) {
         syncDraftFromConfig(next.config);
       }
       setStatusMsg(`扫链完成：共发现 ${next.candidates.length} 个候选代币`);
     } catch (err) {
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      if (!mountedRef.current || seq !== scanSeqRef.current) return;
       setErrorMsg(`链上扫链失败: ${formatUserErrorZh(err, { proxyMode })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
@@ -343,7 +374,10 @@ export function MemeRadarTab({
     if (!validated.ok) return setErrorMsg(validated.error);
     const { budget, minLiq, minFdv, maxFdv, minScore, stopLoss, maxOpen } = validated.values;
 
-    const seq = ++reqSeqRef.current;
+    const seq = ++configSeqRef.current;
+    const startScanSeq = scanSeqRef.current;
+    const startTradeSeq = tradeSeqRef.current;
+    loadSeqRef.current += 1;
     mutationCountRef.current += 1;
     setSaving(true);
     const payload: MemeSniperConfig = {
@@ -358,12 +392,23 @@ export function MemeRadarTab({
     };
     try {
       const next = await bridge.saveMemeSniperConfig(payload);
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      commitRadarState(next);
+      if (!mountedRef.current || seq !== configSeqRef.current) return;
+      loadSeqRef.current += 1;
+      commitRadarState((prev) => {
+        if (!prev) return next;
+        const scanChanged = scanSeqRef.current !== startScanSeq;
+        const tradeChanged = tradeSeqRef.current !== startTradeSeq;
+        if (!scanChanged && !tradeChanged) return next;
+        return {
+          ...next,
+          candidates: scanChanged ? prev.candidates : next.candidates,
+          portfolio: tradeChanged ? prev.portfolio : next.portfolio,
+        };
+      });
       syncDraftFromConfig(next.config);
       setStatusMsg('链上 P 小将扫链与风控配置已保存');
     } catch (err) {
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      if (!mountedRef.current || seq !== configSeqRef.current) return;
       setErrorMsg(`保存配置失败: ${formatUserErrorZh(err, { proxyMode })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
@@ -375,18 +420,29 @@ export function MemeRadarTab({
 
   const handleSnipe = async (cand: GoldenDogCandidate) => {
     if (busyKey !== null) return;
-    const seq = ++reqSeqRef.current;
+    const seq = ++tradeSeqRef.current;
+    const startScanSeq = scanSeqRef.current;
+    const startConfigSeq = configSeqRef.current;
+    loadSeqRef.current += 1;
     mutationCountRef.current += 1;
     setBusyKey(memeAddrKey(cand.chain, cand.token_address));
     setErrorMsg(null);
     setStatusMsg(null);
     try {
       const next = await bridge.paperSnipeGoldenDog(cand.token_address, cand.chain);
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      commitRadarState(next);
+      if (!mountedRef.current || seq !== tradeSeqRef.current) return;
+      loadSeqRef.current += 1;
+      commitRadarState((prev) => {
+        if (!prev) return next;
+        return {
+          ...next,
+          candidates: scanSeqRef.current !== startScanSeq ? prev.candidates : next.candidates,
+          config: configSeqRef.current !== startConfigSeq ? prev.config : next.config,
+        };
+      });
       setStatusMsg(`已模拟冲狗 ${cand.symbol}（零私钥本地记账）`);
     } catch (err) {
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      if (!mountedRef.current || seq !== tradeSeqRef.current) return;
       setErrorMsg(`模拟冲狗被拦截: ${formatUserErrorZh(err, { proxyMode })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
@@ -409,18 +465,29 @@ export function MemeRadarTab({
 
   const handleClosePosition = async (positionId: string, symbol: string) => {
     if (busyKey !== null) return;
-    const seq = ++reqSeqRef.current;
+    const seq = ++tradeSeqRef.current;
+    const startScanSeq = scanSeqRef.current;
+    const startConfigSeq = configSeqRef.current;
+    loadSeqRef.current += 1;
     mutationCountRef.current += 1;
     setBusyKey(positionId);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
       const next = await bridge.closePaperMemePosition(positionId);
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      commitRadarState(next);
+      if (!mountedRef.current || seq !== tradeSeqRef.current) return;
+      loadSeqRef.current += 1;
+      commitRadarState((prev) => {
+        if (!prev) return next;
+        return {
+          ...next,
+          candidates: scanSeqRef.current !== startScanSeq ? prev.candidates : next.candidates,
+          config: configSeqRef.current !== startConfigSeq ? prev.config : next.config,
+        };
+      });
       setStatusMsg(`已模拟卖出 ${symbol}`);
     } catch (err) {
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      if (!mountedRef.current || seq !== tradeSeqRef.current) return;
       setErrorMsg(`模拟卖出失败: ${formatUserErrorZh(err, { proxyMode })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
@@ -440,18 +507,31 @@ export function MemeRadarTab({
       setErrorMsg(parsedCap);
       return;
     }
-    const seq = ++reqSeqRef.current;
+    const seq = ++tradeSeqRef.current;
+    const startScanSeq = scanSeqRef.current;
+    const startConfigSeq = configSeqRef.current;
+    loadSeqRef.current += 1;
     mutationCountRef.current += 1;
     setResetting(true);
     try {
       const next = await bridge.resetPaperMemePortfolio(parsedCap);
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      commitRadarState(next);
-      syncDraftFromConfig(next.config);
+      if (!mountedRef.current || seq !== tradeSeqRef.current) return;
+      loadSeqRef.current += 1;
+      commitRadarState((prev) => {
+        if (!prev) return next;
+        return {
+          ...next,
+          candidates: scanSeqRef.current !== startScanSeq ? prev.candidates : next.candidates,
+          config: configSeqRef.current !== startConfigSeq ? prev.config : next.config,
+        };
+      });
+      if (configSeqRef.current === startConfigSeq) {
+        syncDraftFromConfig(next.config);
+      }
       setResetCapInput(String(next.config.initial_capital_usdt));
       setStatusMsg(`链上金狗模拟盘已重置为 ${parsedCap} USDT`);
     } catch (err) {
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      if (!mountedRef.current || seq !== tradeSeqRef.current) return;
       setErrorMsg(`重置失败: ${formatUserErrorZh(err, { proxyMode })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);

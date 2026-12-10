@@ -1554,13 +1554,15 @@ fn parse_bare_or_url_proxy_spec(val: &str, default_scheme: ProxyScheme) -> Optio
     }
 }
 
-fn resolve_system_proxy_spec_with<FEnv, FReg>(
+fn resolve_system_proxy_spec_with_all<FEnv, FReg, FMac>(
     get_env: FEnv,
     get_reg: FReg,
+    get_mac: FMac,
 ) -> Result<Option<ProxySpec>, String>
 where
     FEnv: Fn(&str) -> Option<String>,
     FReg: Fn() -> Option<String>,
+    FMac: Fn() -> Option<ProxySpec>,
 {
     for key in [
         "HTTPS_PROXY",
@@ -1586,13 +1588,57 @@ where
                 .ok_or_else(|| "invalid windows registry proxy setting".to_string());
         }
     }
-    Ok(None)
+    Ok(get_mac())
+}
+
+#[cfg(test)]
+fn resolve_system_proxy_spec_with<FEnv, FReg>(
+    get_env: FEnv,
+    get_reg: FReg,
+) -> Result<Option<ProxySpec>, String>
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FReg: Fn() -> Option<String>,
+{
+    resolve_system_proxy_spec_with_all(get_env, get_reg, || None)
+}
+
+fn format_proxy_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn macos_scutil_proxy_spec_from(mac: Option<crate::endpoints::MacosScutilProxy>) -> Option<ProxySpec> {
+    let mac = mac?;
+    if let Some((host, port)) = mac.https {
+        return parse_bare_or_url_proxy_spec(
+            &format_proxy_host_port(&host, port),
+            ProxyScheme::Http,
+        );
+    }
+    if let Some((host, port)) = mac.http {
+        return parse_bare_or_url_proxy_spec(
+            &format_proxy_host_port(&host, port),
+            ProxyScheme::Http,
+        );
+    }
+    if let Some((host, port)) = mac.socks {
+        return parse_bare_or_url_proxy_spec(
+            &format_proxy_host_port(&host, port),
+            ProxyScheme::Socks5,
+        );
+    }
+    None
 }
 
 fn try_system_proxy_spec() -> Result<Option<ProxySpec>, String> {
-    resolve_system_proxy_spec_with(
+    resolve_system_proxy_spec_with_all(
         |key| std::env::var(key).ok(),
         crate::endpoints::read_windows_registry_proxy_server,
+        || macos_scutil_proxy_spec_from(crate::endpoints::read_macos_scutil_proxy()),
     )
 }
 
@@ -2691,7 +2737,7 @@ mod tests {
             EndpointPool::new(fapi_urls, ProxyMode::DirectFirstAuto, Duration::from_secs(6))
                 .unwrap(),
         );
-        let client = DerivativesClient::new(pool);
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
         let ov = client
             .fetch_derivatives_overview("BTCUSDT", "5m", &[], &[], None)
             .await
@@ -3050,5 +3096,33 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn test_macos_scutil_proxy_spec_prefers_https_then_http_then_socks() {
+        use crate::endpoints::parse_macos_scutil_proxy_output;
+
+        let all_three = parse_macos_scutil_proxy_output(
+            "<dictionary> {\n  HTTPEnable : 1\n  HTTPProxy : 127.0.0.1\n  HTTPPort : 7890\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 7891\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 7892\n}",
+        );
+        let spec_https = macos_scutil_proxy_spec_from(all_three).expect("https spec");
+        assert_eq!(spec_https.scheme, ProxyScheme::Http);
+        assert_eq!(spec_https.port, 7891);
+
+        let socks_only = parse_macos_scutil_proxy_output(
+            "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 1080\n}",
+        );
+        let spec_socks = macos_scutil_proxy_spec_from(socks_only).expect("socks spec");
+        assert_eq!(spec_socks.scheme, ProxyScheme::Socks5);
+        assert_eq!(spec_socks.port, 1080);
+
+        let ipv6_http = parse_macos_scutil_proxy_output(
+            "<dictionary> {\n  HTTPEnable : 1\n  HTTPProxy : ::1\n  HTTPPort : 7890\n}",
+        );
+        let spec_v6 = macos_scutil_proxy_spec_from(ipv6_http).expect("ipv6 http spec");
+        assert_eq!(spec_v6.host, "::1");
+        assert_eq!(spec_v6.port, 7890);
+
+        assert!(macos_scutil_proxy_spec_from(None).is_none());
     }
 }

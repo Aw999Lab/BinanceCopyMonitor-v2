@@ -139,6 +139,7 @@ const INITIAL_SETTINGS: AppSettings = {
   personal_readonly_api_enabled: false,
   ntfy_enabled: false,
   alert_sound_mode: 'chime_and_voice',
+  android_bg_keepalive_enabled: false,
 };
 
 const TAPE_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT', 'XRPUSDT', 'SUIUSDT'];
@@ -395,8 +396,13 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const pendingThemeOverrideRef = useRef<AppSettings['theme'] | null>(null);
   const settingsSaveSeqRef = useRef(0);
   const settingsSaveInFlightRef = useRef(0);
+  const lastSettingsOpKindRef = useRef<'save' | 'theme'>('save');
   const alertsSeqRef = useRef(0);
   const priceRulesSeqRef = useRef(0);
+  const watchedTradersSeqRef = useRef(0);
+  const anomalyConfigSeqRef = useRef(0);
+  const watchedSquareCreatorsSeqRef = useRef(0);
+  const squareBookmarksSeqRef = useRef(0);
   const endpointsUpdatedByUserRef = useRef(false);
   const [section, setSection] = useState<NavSection>('futures');
   const sectionRef = useRef<NavSection>('futures');
@@ -447,6 +453,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const updateInfoRef = useRef<AppUpdateInfo | null>(null);
   updateInfoRef.current = updateInfo;
   const updateCheckSeqRef = useRef(0);
+  const manualUpdateCheckSeqRef = useRef(0);
+  const checkingUpdateInFlightRef = useRef(false);
   const [activeToast, setActiveToast] = useState<{
     event: AlertEvent;
     explicitDemo: boolean;
@@ -647,6 +655,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     (onNeedsEndpointPoll?: () => void) => {
       const startupAlertsSeq = ++alertsSeqRef.current;
       const startupPriceRulesSeq = ++priceRulesSeqRef.current;
+      const startupWatchedSeq = ++watchedTradersSeqRef.current;
+      const startupAnomalyCfgSeq = ++anomalyConfigSeqRef.current;
+      const startupCreatorsSeq = ++watchedSquareCreatorsSeqRef.current;
+      const startupBookmarksSeq = ++squareBookmarksSeqRef.current;
 
       return Promise.allSettled([
         bridge.getInitialTicks(),
@@ -695,19 +707,20 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               }
             }
           }
-          const resolvedWatched =
-            watchedRes.status === 'fulfilled' ? watchedRes.value : watchedTradersRef.current;
+          const watchedFresh =
+            watchedRes.status === 'fulfilled' && startupWatchedSeq === watchedTradersSeqRef.current;
+          const resolvedWatched = watchedFresh ? watchedRes.value : watchedTradersRef.current;
           const resolvedBench =
-            watchedRes.status === 'fulfilled' && watchedRes.value.length > 0
+            watchedFresh && watchedRes.value.length > 0
               ? (benchmarkTraderIdRef.current ?? watchedRes.value[0].portfolio_id)
               : benchmarkTraderIdRef.current;
-          if (watchedRes.status === 'fulfilled') {
+          if (watchedFresh) {
             const watched = watchedRes.value;
             setWatchedTraders(watched);
             if (watched.length > 0) {
               setBenchmarkTraderId((prev) => prev ?? watched[0].portfolio_id);
             }
-          } else {
+          } else if (watchedRes.status === 'rejected') {
             failedLabels.push('监控带单员列表');
           }
           if (snapsRes.status === 'fulfilled') {
@@ -732,13 +745,13 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           } else if (pRulesRes.status === 'rejected') {
             failedLabels.push('价格预警规则');
           }
-          if (aCfgRes.status === 'fulfilled') {
+          if (aCfgRes.status === 'fulfilled' && startupAnomalyCfgSeq === anomalyConfigSeqRef.current) {
             setAnomalyConfig(aCfgRes.value);
           }
-          if (sqCreatorsRes.status === 'fulfilled') {
+          if (sqCreatorsRes.status === 'fulfilled' && startupCreatorsSeq === watchedSquareCreatorsSeqRef.current) {
             setWatchedSquareCreators(sqCreatorsRes.value);
           }
-          if (sqBookmarksRes.status === 'fulfilled') {
+          if (sqBookmarksRes.status === 'fulfilled' && startupBookmarksSeq === squareBookmarksSeqRef.current) {
             setSquareBookmarks(sqBookmarksRes.value);
           }
           if (sqCachedRes.status === 'fulfilled') {
@@ -1344,19 +1357,25 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   }, []);
 
   const handleCheckUpdate = useCallback(async () => {
+    if (checkingUpdateInFlightRef.current) return;
+    checkingUpdateInFlightRef.current = true;
     const seq = ++updateCheckSeqRef.current;
+    const manualSeq = ++manualUpdateCheckSeqRef.current;
     setCheckingUpdate(true);
     setUpdateError(null);
     setUpdateNotice(null);
     try {
       const info = await bridge.checkAppUpdate();
-      if (seq !== updateCheckSeqRef.current) return;
+      if (!isMountedRef.current || seq !== updateCheckSeqRef.current) return;
       setUpdateInfo(info);
     } catch (err) {
-      if (seq !== updateCheckSeqRef.current) return;
+      if (!isMountedRef.current || seq !== updateCheckSeqRef.current) return;
       setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode }));
     } finally {
-      if (seq === updateCheckSeqRef.current) {
+      if (manualSeq === manualUpdateCheckSeqRef.current) {
+        checkingUpdateInFlightRef.current = false;
+      }
+      if (isMountedRef.current && seq === updateCheckSeqRef.current) {
         setCheckingUpdate(false);
       }
     }
@@ -1368,6 +1387,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         throw new Error('本地配置尚在加载中，请稍候再试');
       }
       const seq = ++settingsSaveSeqRef.current;
+      lastSettingsOpKindRef.current = 'save';
       settingsRef.current = next;
       setSettings(next);
       applyThemeAttribute(next.theme);
@@ -1414,7 +1434,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             void bridge
               .checkAppUpdate()
               .then((info) => {
-                if (checkSeq === updateCheckSeqRef.current) {
+                if (isMountedRef.current && checkSeq === updateCheckSeqRef.current) {
                   setUpdateInfo(info);
                   setUpdateError(null);
                 }
@@ -1423,7 +1443,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 console.warn('[bcm] proxy-switch checkAppUpdate failed:', err);
               })
               .finally(() => {
-                if (checkSeq === updateCheckSeqRef.current) {
+                if (isMountedRef.current && checkSeq === updateCheckSeqRef.current) {
                   setCheckingUpdate(false);
                 }
               });
@@ -1441,6 +1461,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         settingsSaveInFlightRef.current = Math.max(0, settingsSaveInFlightRef.current - 1);
         if (
           settingsSaveInFlightRef.current === 0 &&
+          lastSettingsOpKindRef.current === 'save' &&
           settingsRef.current !== lastPersistedSettingsRef.current
         ) {
           const confirmed = lastPersistedSettingsRef.current;
@@ -1459,6 +1480,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     const nextTheme = baseTheme === 'Dark' ? 'Light' : 'Dark';
     const next: AppSettings = { ...current, theme: nextTheme };
     const seq = ++settingsSaveSeqRef.current;
+    lastSettingsOpKindRef.current = 'theme';
     settingsRef.current = next;
     setSettings(next);
     applyThemeAttribute(nextTheme);
@@ -1468,6 +1490,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       return;
     }
     settingsDirtyRef.current = true;
+    settingsSaveInFlightRef.current += 1;
     try {
       await bridge.saveSettings(next);
       hasPersistedUserSaveRef.current = true;
@@ -1503,6 +1526,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           }
         }
       }
+    } finally {
+      settingsSaveInFlightRef.current = Math.max(0, settingsSaveInFlightRef.current - 1);
     }
   };
 
@@ -1648,6 +1673,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     [openDrawer],
   );
   const handleRefreshWatched = useCallback((next: WatchedTraderRecord[]) => {
+    watchedTradersSeqRef.current += 1;
     const prevWatched = watchedTradersRef.current;
     const nextIds = new Set(next.map((w) => w.portfolio_id));
     const removedIds = new Set(
@@ -1784,6 +1810,18 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const handleRefreshPriceRules = useCallback((next: PriceAlertRule[]) => {
     priceRulesSeqRef.current += 1;
     setPriceRules(next);
+  }, []);
+  const handleRefreshAnomalyConfig = useCallback((next: AnomalyRuleConfig) => {
+    anomalyConfigSeqRef.current += 1;
+    setAnomalyConfig(next);
+  }, []);
+  const handleRefreshWatchedCreators = useCallback((next: WatchedSquareCreatorRecord[]) => {
+    watchedSquareCreatorsSeqRef.current += 1;
+    setWatchedSquareCreators(next);
+  }, []);
+  const handleRefreshSquareBookmarks = useCallback((next: SquarePost[]) => {
+    squareBookmarksSeqRef.current += 1;
+    setSquareBookmarks(next);
   }, []);
 
   const handleDismissToast = useCallback(() => setActiveToast(null), []);
@@ -2125,6 +2163,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             storageProfile={runtimeProfile.profile}
             storageProfileReady={runtimeProfileLoaded}
             onlineResyncSeq={onlineResyncSeq}
+            cacheEpoch={proxyCacheEpoch}
             onNavigateCopy={handleNavigateCopy}
             onNavigateData={handleNavigateData}
             onOpenDrawer={handleOpenFuturesDrawer}
@@ -2181,7 +2220,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               voicePhoneEnabled={settings.voice_phone_enabled}
               onOpenSettingsDrawer={handleOpenSettingsDrawer}
               onRefreshRules={handleRefreshPriceRules}
-              onRefreshConfig={setAnomalyConfig}
+              onRefreshConfig={handleRefreshAnomalyConfig}
               onOverviewLoaded={handleBtcDerivativesLoaded}
               initialBtcOverview={btcDerivatives}
               initialBtcOverviewUpdatedAtMs={btcDerivativesUpdatedAtMs}
@@ -2212,8 +2251,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               tickerStore={tickerStore}
               initialContext={squareContextRef.current}
               onContextChange={handleSquareContextChange}
-              onRefreshWatchedCreators={setWatchedSquareCreators}
-              onRefreshBookmarks={setSquareBookmarks}
+              onRefreshWatchedCreators={handleRefreshWatchedCreators}
+              onRefreshBookmarks={handleRefreshSquareBookmarks}
               onCachePosts={handleCachePosts}
               onJumpToFuturesChart={handleJumpToFuturesChart}
               proxyMode={settings.proxy_mode}

@@ -20,6 +20,7 @@ import type {
   LiquidationOrderTick,
   LobbyPage,
   LobbyQuery,
+  MobileMonitoringStatus,
   OrderBookSnapshot,
   PersonalAccountSnapshot,
   PositionComparisonReport,
@@ -69,6 +70,7 @@ const FALLBACK_SETTINGS: AppSettings = {
   personal_readonly_api_enabled: false,
   ntfy_enabled: false,
   alert_sound_mode: 'chime_and_voice',
+  android_bg_keepalive_enabled: false,
 };
 
 let localSettings: AppSettings = { ...FALLBACK_SETTINGS };
@@ -1149,6 +1151,72 @@ const rawDefaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       await invoke<void>('open_external_url', { url: safe });
     }
+  },
+
+  async getMobileMonitoringStatus(): Promise<MobileMonitoringStatus> {
+    if (isTauriRuntime()) {
+      return invoke<MobileMonitoringStatus>('get_mobile_monitoring_status');
+    }
+    return {
+      supported: false,
+      postNotificationsGranted: true,
+      foregroundServiceActive: false,
+      ignoringBatteryOptimizations: true,
+      sdkInt: 0,
+    };
+  },
+
+  async requestMobileNotificationPermission(): Promise<MobileMonitoringStatus> {
+    if (isTauriRuntime()) {
+      return invoke<MobileMonitoringStatus>('request_mobile_notification_permission');
+    }
+    return {
+      supported: false,
+      postNotificationsGranted: true,
+      foregroundServiceActive: false,
+      ignoringBatteryOptimizations: true,
+      sdkInt: 0,
+    };
+  },
+
+  async setMobileBackgroundService(enabled: boolean): Promise<MobileMonitoringStatus> {
+    if (isTauriRuntime()) {
+      return invoke<MobileMonitoringStatus>('set_mobile_background_service', { enabled });
+    }
+    localSettings = { ...localSettings, android_bg_keepalive_enabled: enabled };
+    return {
+      supported: false,
+      postNotificationsGranted: true,
+      foregroundServiceActive: false,
+      ignoringBatteryOptimizations: true,
+      sdkInt: 0,
+    };
+  },
+
+  async openMobileBatteryOptimizationSettings(): Promise<MobileMonitoringStatus> {
+    if (isTauriRuntime()) {
+      return invoke<MobileMonitoringStatus>('open_mobile_battery_optimization_settings');
+    }
+    return {
+      supported: false,
+      postNotificationsGranted: true,
+      foregroundServiceActive: false,
+      ignoringBatteryOptimizations: true,
+      sdkInt: 0,
+    };
+  },
+
+  async openMobileNotificationSettings(): Promise<MobileMonitoringStatus> {
+    if (isTauriRuntime()) {
+      return invoke<MobileMonitoringStatus>('open_mobile_notification_settings');
+    }
+    return {
+      supported: false,
+      postNotificationsGranted: true,
+      foregroundServiceActive: false,
+      ignoringBatteryOptimizations: true,
+      sdkInt: 0,
+    };
   },
 };
 

@@ -789,6 +789,10 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   };
 
   const handleKillSwitch = async () => {
+    pendingActionRef.current = null;
+    if (strategyMutationPendingRef.current) return;
+    strategyMutationPendingRef.current = true;
+    setMutatingStrategy(true);
     setErrorMessage(null);
     const seq = ++strategyReqSeq.current;
     strategyMutationCountRef.current += 1;
@@ -813,7 +817,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         console.warn('[AutoStrategyView] refresh strategy state after kill-switch failed:', refreshErr);
       }
     } finally {
+      strategyMutationPendingRef.current = false;
       strategyMutationCountRef.current = Math.max(0, strategyMutationCountRef.current - 1);
+      if (mountedRef.current) {
+        setMutatingStrategy(false);
+      }
     }
   };
 
@@ -1055,6 +1063,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <button
             type="button"
+            disabled={mutatingStrategy}
             onClick={() => void handleKillSwitch()}
             style={{
               background: '#F6465D',
@@ -1064,7 +1073,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               padding: '10px 16px',
               fontWeight: 700,
               fontSize: 13,
-              cursor: 'pointer',
+              cursor: mutatingStrategy ? 'not-allowed' : 'pointer',
+              opacity: mutatingStrategy ? 0.65 : 1,
             }}
           >
             紧急一键全平

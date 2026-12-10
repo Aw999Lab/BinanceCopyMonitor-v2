@@ -1103,7 +1103,12 @@ impl AppCoreState {
         let notify_bus = self.notify_bus.clone();
         let proxy_for_sync = next_proxy.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            notify_bus.sync_proxy(&proxy_for_sync, bcm_binance::current_system_proxy_signature());
+            let sig = if matches!(proxy_for_sync, ProxyMode::CustomProxy { .. }) {
+                None
+            } else {
+                bcm_binance::current_system_proxy_signature()
+            };
+            notify_bus.sync_proxy(&proxy_for_sync, sig);
         })
         .await;
         bcm_binance::reset_ws_prefer_fallback_proxy();
@@ -1637,7 +1642,7 @@ impl AppCoreState {
             .unwrap_or_default();
         if matches!(proxy, ProxyMode::CustomProxy { .. }) {
             let guard = self.derivatives_http_pool.read().await;
-            if guard.matches_proxy(&proxy) {
+            if guard.matches_proxy_mode_and_sig(&proxy, None) {
                 return guard.build_client(pool);
             }
         } else {
@@ -1652,17 +1657,14 @@ impl AppCoreState {
             }
         }
         let proxy_for_build = proxy.clone();
-        if let Ok((cg_sig, cg_client)) = tokio::task::spawn_blocking(move || {
+        let (cg_sig, cg_clients) = tokio::task::spawn_blocking(move || {
             DerivativesHttpPool::build_cg_client_for(&proxy_for_build)
         })
         .await
-        {
-            let mut w = self.derivatives_http_pool.write().await;
-            w.apply_prepared_proxy(&proxy, cg_sig, cg_client);
-            return w.build_client(pool);
-        }
-        let guard = self.derivatives_http_pool.read().await;
-        guard.build_client(pool)
+        .unwrap_or_else(|e| (None, Err(format!("初始化衍生品网络客户端任务异常: {e}"))));
+        let mut w = self.derivatives_http_pool.write().await;
+        w.apply_prepared_proxy(&proxy, cg_sig, cg_clients);
+        w.build_client(pool)
     }
 
     pub const DERIVATIVES_CACHE_TTL_MS: i64 = 12_000;
@@ -3772,10 +3774,12 @@ impl AppCoreState {
             let storage = self.active_storage();
             let proxy_for_sync = settings.proxy_mode.clone();
             let (secrets, decrypt_errors) = tokio::task::spawn_blocking(move || {
-                notify_bus.sync_proxy(
-                    &proxy_for_sync,
-                    bcm_binance::current_system_proxy_signature(),
-                );
+                let sig = if matches!(proxy_for_sync, ProxyMode::CustomProxy { .. }) {
+                    None
+                } else {
+                    bcm_binance::current_system_proxy_signature()
+                };
+                notify_bus.sync_proxy(&proxy_for_sync, sig);
                 load_channel_secrets_with_errors_from_storage(&storage)
             })
             .await
@@ -3878,7 +3882,12 @@ impl AppCoreState {
         let notify_bus = self.notify_bus.clone();
         let storage = self.active_storage();
         let (secrets, decrypt_errors) = tokio::task::spawn_blocking(move || {
-            notify_bus.sync_proxy(&proxy_mode, bcm_binance::current_system_proxy_signature());
+            let sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+                None
+            } else {
+                bcm_binance::current_system_proxy_signature()
+            };
+            notify_bus.sync_proxy(&proxy_mode, sig);
             load_channel_secrets_with_errors_from_storage(&storage)
         })
         .await
@@ -4007,6 +4016,25 @@ pub fn present_alert_on_host(
 
     #[cfg(not(desktop))]
     let _ = state;
+
+    #[cfg(target_os = "android")]
+    if !state.is_sandbox() {
+        use tauri_plugin_bcm_android::{AndroidAlertPayload, BcmAndroidExt};
+        let app_clone = app.clone();
+        let payload = AndroidAlertPayload {
+            id: ev.id.clone(),
+            title: ev.title.clone(),
+            summary: ev.summary.clone(),
+            severity: Some(format!("{:?}", ev.severity)),
+            symbol: ev.symbol.clone(),
+        };
+        tauri::async_runtime::spawn(async move {
+            let _ = app_clone
+                .bcm_android()
+                .post_alert_notification(payload)
+                .await;
+        });
+    }
 
     #[cfg(desktop)]
     if let Some(overlay) = app
@@ -4836,7 +4864,7 @@ enum UpdaterProxyStrategy {
 
 #[cfg(desktop)]
 fn has_effective_system_proxy() -> bool {
-    cfg!(target_os = "macos") || bcm_binance::current_system_proxy_signature().is_some()
+    bcm_binance::current_system_proxy_signature().is_some()
 }
 
 #[cfg(desktop)]
@@ -5073,11 +5101,16 @@ async fn check_readonly_release_manifest(
     proxy_mode: &ProxyMode,
     manifest_url_override: Option<&str>,
 ) -> Result<AppUpdateInfo, String> {
-    let clients = ProxyHttpClients::build_for(
-        proxy_mode,
-        Duration::from_secs(12),
-        Some(bcm_binance::CLIENT_USER_AGENT),
-    )
+    let proxy_owned = proxy_mode.clone();
+    let clients = tokio::task::spawn_blocking(move || {
+        ProxyHttpClients::build_for(
+            &proxy_owned,
+            Duration::from_secs(12),
+            Some(bcm_binance::CLIENT_USER_AGENT),
+        )
+    })
+    .await
+    .map_err(|e| format!("检查版本更新失败：{e}"))?
     .map_err(|e| format!("检查版本更新失败：{e}"))?;
     let url = manifest_url_override.unwrap_or(GITHUB_UPDATER_MANIFEST_URL);
     check_readonly_release_manifest_with_clients(current_version, url, &clients).await
@@ -6502,6 +6535,70 @@ pub async fn reset_paper_meme_portfolio(
     sanitize_ui_result(state.reset_paper_meme_portfolio_sync(initial_capital_usdt).await)
 }
 
+#[tauri::command]
+pub async fn get_mobile_monitoring_status(
+    app: AppHandle,
+) -> Result<tauri_plugin_bcm_android::MobileMonitoringStatus, String> {
+    use tauri_plugin_bcm_android::BcmAndroidExt;
+    sanitize_ui_result(app.bcm_android().get_status().await)
+}
+
+#[tauri::command]
+pub async fn request_mobile_notification_permission(
+    app: AppHandle,
+) -> Result<tauri_plugin_bcm_android::MobileMonitoringStatus, String> {
+    use tauri_plugin_bcm_android::BcmAndroidExt;
+    sanitize_ui_result(app.bcm_android().request_notification_permission().await)
+}
+
+#[tauri::command]
+pub async fn set_mobile_background_service(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<tauri_plugin_bcm_android::MobileMonitoringStatus, String> {
+    use tauri_plugin_bcm_android::BcmAndroidExt;
+    let status = sanitize_ui_result(app.bcm_android().set_foreground_service(enabled).await)?;
+    let _save_guard = state.save_settings_lock.lock().await;
+    if !state.settings_persistence_locked.load(Ordering::SeqCst) {
+        if let Ok(mut current) = state.get_settings_sync() {
+            current.android_bg_keepalive_enabled = Some(enabled);
+            let storage = state.active_storage();
+            let for_io = current.clone();
+            let save_res = tokio::task::spawn_blocking(move || storage.save_settings(&for_io))
+                .await
+                .map_err(|e| format!("保存后台保活设置任务异常: {e}"))
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            if save_res.is_ok() {
+                if let Ok(mut cache) = state.settings_cache.write() {
+                    *cache = current.clone();
+                }
+                let _ = app.emit(
+                    "settings-updated",
+                    AppCoreState::redact_settings_for_frontend(&current),
+                );
+            }
+        }
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn open_mobile_battery_optimization_settings(
+    app: AppHandle,
+) -> Result<tauri_plugin_bcm_android::MobileMonitoringStatus, String> {
+    use tauri_plugin_bcm_android::BcmAndroidExt;
+    sanitize_ui_result(app.bcm_android().open_battery_optimization_settings().await)
+}
+
+#[tauri::command]
+pub async fn open_mobile_notification_settings(
+    app: AppHandle,
+) -> Result<tauri_plugin_bcm_android::MobileMonitoringStatus, String> {
+    use tauri_plugin_bcm_android::BcmAndroidExt;
+    sanitize_ui_result(app.bcm_android().open_notification_settings().await)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7095,7 +7192,7 @@ mod tests {
             )
             .expect("pool"),
         );
-        let client = DerivativesClient::new(pool);
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
         let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
 
         let (r1, r2, r3) = tokio::join!(
@@ -7869,7 +7966,7 @@ mod tests {
             )
             .expect("pool"),
         );
-        let deriv_client = DerivativesClient::new(pool.clone());
+        let deriv_client = DerivativesClient::with_proxy(pool.clone(), &ProxyMode::DirectFirstAuto);
         let square_client = SquareClient::new(pool);
 
         for i in 0..40 {
@@ -8283,6 +8380,11 @@ mod tests {
     #[cfg(desktop)]
     #[test]
     fn test_updater_plan_passes_direct_first_and_proxy_validation() {
+        assert_eq!(
+            has_effective_system_proxy(),
+            bcm_binance::current_system_proxy_signature().is_some(),
+            "has_effective_system_proxy must reflect actual proxy detection instead of hardcoding macOS=true"
+        );
         assert_eq!(
             plan_updater_passes(&ProxyMode::DirectFirstAuto, false).unwrap(),
             vec![UpdaterProxyStrategy::Direct]
@@ -10467,7 +10569,7 @@ mod tests {
             .expect("pool"),
         );
         let copy_client = CopyTradeClient::new(pool.clone());
-        let deriv_client = DerivativesClient::new(pool);
+        let deriv_client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
 
         // 1. Invalid portfolio_id must fail upfront without polluting latest_trader_snapshots or inflight
         let bad_pid = "bad pid!\n";
@@ -10610,7 +10712,7 @@ mod tests {
             )
             .expect("pool"),
         );
-        let client = DerivativesClient::new(pool);
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
         let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)

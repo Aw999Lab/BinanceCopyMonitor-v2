@@ -212,6 +212,7 @@ interface FuturesWorkspaceProps {
   storageProfile?: string | null;
   storageProfileReady?: boolean;
   onlineResyncSeq?: number;
+  cacheEpoch?: number;
   onNavigateCopy: () => void;
   onNavigateData: (symbol?: string) => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
@@ -2026,6 +2027,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   storageProfile = null,
   storageProfileReady = true,
   onlineResyncSeq = 0,
+  cacheEpoch = 0,
   onNavigateCopy,
   onNavigateData,
   onOpenDrawer,
@@ -2041,7 +2043,24 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     }
   };
 
+  const proxyModeKey = JSON.stringify(settings.proxy_mode);
+  const internalCacheEpochRef = useRef(0);
+  const prevExternalCacheEpochRef = useRef(cacheEpoch);
+  const prevProxyModeKeyRef = useRef(proxyModeKey);
+  if (
+    prevExternalCacheEpochRef.current !== cacheEpoch ||
+    prevProxyModeKeyRef.current !== proxyModeKey
+  ) {
+    prevExternalCacheEpochRef.current = cacheEpoch;
+    prevProxyModeKeyRef.current = proxyModeKey;
+    internalCacheEpochRef.current += 1;
+  }
+  const activeCacheEpoch = internalCacheEpochRef.current;
+  const cacheEpochRef = useRef(activeCacheEpoch);
+  cacheEpochRef.current = activeCacheEpoch;
+
   const initialMarket = getCachedMarket?.(`${activeSymbolNorm}:${interval}`);
+  const initialCleanKlines = sanitizeKlineBars(initialMarket?.snap.klines ?? []);
   const initialDeriv =
     getCachedDerivatives?.(activeSymbolNorm)?.overview ??
     (activeSymbolNorm === 'BTCUSDT' ? btcDerivatives : null);
@@ -2066,7 +2085,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   }>(() => ({
     symbol: activeSymbolNorm,
     interval,
-    ...splitBarsToClosedAndTail(initialMarket?.snap.klines ?? []),
+    ...splitBarsToClosedAndTail(initialCleanKlines),
   }));
   const [depthState, setDepthState] = useState<{
     symbol: string;
@@ -2333,6 +2352,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     recentTrades: PublicTradeTick[];
     spec: SymbolTradeSpec;
     fetchedAtMs: number;
+    epoch: number;
   };
   const fetchedAtMsByKeyRef = useRef<Map<string, number>>(
     initialMarket
@@ -2345,24 +2365,26 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           [
             `${initialMarket.snap.symbol}:${initialMarket.snap.interval}`,
             {
-              snap: initialMarket.snap,
-              klines: initialMarket.snap.klines,
+              snap: { ...initialMarket.snap, klines: initialCleanKlines },
+              klines: initialCleanKlines,
               depth: initialMarket.snap.depth,
               recentTrades: initialMarket.snap.recent_trades,
               spec: initialMarket.snap.spec,
               fetchedAtMs: initialMarket.updatedAtMs,
+              epoch: activeCacheEpoch,
             },
           ],
         ])
       : new Map(),
   );
   const latestMarketRef = useRef<MarketCacheEntryState>({
-    snap: initialMarket?.snap ?? null,
-    klines: initialMarket?.snap.klines ?? [],
+    snap: initialMarket ? { ...initialMarket.snap, klines: initialCleanKlines } : null,
+    klines: initialCleanKlines,
     depth: initialMarket?.snap.depth ?? null,
     recentTrades: initialMarket?.snap.recent_trades ?? [],
     spec: initialMarket?.snap.spec ?? defaultSymbolTradeSpec(activeSymbol),
     fetchedAtMs: initialMarket?.updatedAtMs ?? 0,
+    epoch: activeCacheEpoch,
   });
   const viewPrefsRef = useRef<Partial<FuturesViewPrefs>>({
     visibleCount,
@@ -2389,6 +2411,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     recentTrades,
     spec: rawSymbolSpec,
     fetchedAtMs: currentFetchedAtMs,
+    epoch: activeCacheEpoch,
   };
   useEffect(() => {
     if (
@@ -2407,11 +2430,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           recentTrades,
           spec: rawSymbolSpec,
           fetchedAtMs: currentFetchedAtMs,
+          epoch: activeCacheEpoch,
         },
         MAX_FUTURES_MARKET_CACHE_ENTRIES,
       );
     }
-  }, [marketSnap, klines, depth, recentTrades, rawSymbolSpec, interval, currentFetchedAtMs]);
+  }, [marketSnap, klines, depth, recentTrades, rawSymbolSpec, interval, currentFetchedAtMs, activeCacheEpoch]);
   viewPrefsRef.current = {
     visibleCount,
     showTraderOverlay,
@@ -2426,20 +2450,28 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       : {}),
   };
 
-  const persistLiveMarketToCache = (expectedSym?: string, expectedTf?: FuturesInterval) => {
+  const persistLiveMarketToCache = (
+    expectedSym?: string,
+    expectedTf?: FuturesInterval,
+    expectedEpoch?: number,
+  ) => {
+    if (expectedEpoch !== undefined && expectedEpoch !== cacheEpochRef.current) return;
     const cur =
       expectedSym && expectedTf
         ? getLruMapEntry(marketByKeyRef.current, `${expectedSym}:${expectedTf}`)
         : latestMarketRef.current;
     if (!onCacheMarket || !cur?.snap || cur.klines.length === 0) return;
+    if (cur.epoch !== cacheEpochRef.current) return;
     if (cur.snap.symbol !== cur.spec.symbol) return;
     if (expectedSym && cur.snap.symbol !== expectedSym) return;
     if (expectedTf && cur.snap.interval !== expectedTf) return;
+    const cleanBars = sanitizeKlineBars(cur.klines);
+    if (cleanBars.length === 0) return;
     const key = `${cur.snap.symbol}:${cur.snap.interval}`;
     onCacheMarket(key, {
       snap: {
         ...cur.snap,
-        klines: cur.klines,
+        klines: cleanBars,
         depth: cur.depth ?? cur.snap.depth,
         recent_trades: cur.recentTrades,
         spec: cur.spec,
@@ -2451,6 +2483,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const loadMarketData = async (sym: string, tf: FuturesInterval, force = false) => {
     const symNorm = sym.trim().toUpperCase();
     const seq = ++marketReqSeq.current;
+    const reqEpoch = cacheEpochRef.current;
     const cacheKey = `${symNorm}:${tf}`;
     const cached = !force ? getCachedMarket?.(cacheKey) : undefined;
     const hasExistingMarket = Boolean(
@@ -2489,7 +2522,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
     try {
       const snap = await bridge.getFuturesMarketSnapshot(symNorm, tf);
-      if (seq !== marketReqSeq.current) return;
+      if (seq !== marketReqSeq.current || reqEpoch !== cacheEpochRef.current) return;
+      const cleanKlines = sanitizeKlineBars(snap.klines);
+      const cleanSnap: FuturesMarketSnapshot = { ...snap, klines: cleanKlines };
       const now = Date.now();
       lastMarketFrameAtRef.current = now;
       setStreamStale((prev) => (prev ? false : prev));
@@ -2501,20 +2536,20 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       );
       latestMarketRef.current.fetchedAtMs = now;
       setChartErrorState(null);
-      setMarketSnapState({ symbol: symNorm, interval: tf, snap });
+      setMarketSnapState({ symbol: symNorm, interval: tf, snap: cleanSnap });
       setKlineState({
         symbol: symNorm,
         interval: tf,
-        ...splitBarsToClosedAndTail(sanitizeKlineBars(snap.klines)),
+        ...splitBarsToClosedAndTail(cleanKlines),
       });
-      setDepthState({ symbol: symNorm, depth: snap.depth });
-      setTradesState({ symbol: symNorm, trades: snap.recent_trades });
-      setSpecState({ symbol: symNorm, spec: snap.spec, isLiveSpec: true });
+      setDepthState({ symbol: symNorm, depth: cleanSnap.depth });
+      setTradesState({ symbol: symNorm, trades: cleanSnap.recent_trades });
+      setSpecState({ symbol: symNorm, spec: cleanSnap.spec, isLiveSpec: true });
       setStaleMarketWarning(null);
       setChartErrorState(null);
-      onCacheMarket?.(cacheKey, { snap, updatedAtMs: now });
+      onCacheMarket?.(cacheKey, { snap: cleanSnap, updatedAtMs: now });
     } catch (err) {
-      if (seq !== marketReqSeq.current) return;
+      if (reqEpoch !== cacheEpochRef.current || seq !== marketReqSeq.current) return;
       const msg = formatUserErrorZh(err, { proxyMode: settings.proxy_mode, symbol: symNorm });
       if (!hasExistingMarket) {
         setChartErrorState({
@@ -2687,9 +2722,35 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge, activeSymbolNorm]);
 
+  const lastHandledProxyCacheEpochRef = useRef(activeCacheEpoch);
+  useEffect(() => {
+    if (activeCacheEpoch === lastHandledProxyCacheEpochRef.current) return;
+    lastHandledProxyCacheEpochRef.current = activeCacheEpoch;
+    marketByKeyRef.current.clear();
+    fetchedAtMsByKeyRef.current.clear();
+    comparisonCacheRef.current = null;
+    latestMarketRef.current = {
+      snap: null,
+      klines: [],
+      depth: null,
+      recentTrades: [],
+      spec: defaultSymbolTradeSpec(activeSymbolNorm),
+      fetchedAtMs: 0,
+      epoch: activeCacheEpoch,
+    };
+    setMarketSnapState(null);
+    setKlineState({ symbol: activeSymbolNorm, interval, closedBars: [], tailBar: null });
+    setDepthState(null);
+    setTradesState({ symbol: activeSymbolNorm, trades: [] });
+    setSpecState({ symbol: activeSymbolNorm, spec: defaultSymbolTradeSpec(activeSymbolNorm), isLiveSpec: false });
+    void loadMarketData(activeSymbolNorm, interval, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeCacheEpoch]);
+
   useEffect(() => {
     const effectSym = activeSymbolNorm;
     const effectTf = interval;
+    const capturedEpoch = cacheEpochRef.current;
     const cached = getCachedMarket?.(`${effectSym}:${effectTf}`);
     if (!cached) {
       setMarketSnapState(null);
@@ -2705,7 +2766,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     setStaleMarketWarning(null);
     void loadMarketData(effectSym, effectTf);
     return () => {
-      persistLiveMarketToCache(effectSym, effectTf);
+      persistLiveMarketToCache(effectSym, effectTf, capturedEpoch);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge, activeSymbolNorm, interval]);
@@ -3027,20 +3088,22 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           MAX_FUTURES_MARKET_CACHE_ENTRIES,
         );
         latestMarketRef.current.fetchedAtMs = now;
+        const cleanKlines = sanitizeKlineBars(snap.klines);
+        const cleanSnap = cleanKlines === snap.klines ? snap : { ...snap, klines: cleanKlines };
         setLoadingChart(false);
         setChartErrorState(null);
         setStreamStale((prev) => (prev ? false : prev));
-        setMarketSnapState({ symbol: activeSymbolNorm, interval, snap });
+        setMarketSnapState({ symbol: activeSymbolNorm, interval, snap: cleanSnap });
         setKlineState({
           symbol: activeSymbolNorm,
           interval,
-          ...splitBarsToClosedAndTail(sanitizeKlineBars(snap.klines)),
+          ...splitBarsToClosedAndTail(cleanKlines),
         });
-        setDepthState({ symbol: activeSymbolNorm, depth: snap.depth });
-        setTradesState({ symbol: activeSymbolNorm, trades: snap.recent_trades });
-        setSpecState({ symbol: activeSymbolNorm, spec: snap.spec, isLiveSpec: true });
+        setDepthState({ symbol: activeSymbolNorm, depth: cleanSnap.depth });
+        setTradesState({ symbol: activeSymbolNorm, trades: cleanSnap.recent_trades });
+        setSpecState({ symbol: activeSymbolNorm, spec: cleanSnap.spec, isLiveSpec: true });
         onCacheMarket?.(cacheKey, {
-          snap,
+          snap: cleanSnap,
           updatedAtMs: now,
         });
       })

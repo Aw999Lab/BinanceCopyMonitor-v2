@@ -38,6 +38,7 @@ bcm-strategy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.2", features = ["tray-icon"] }
+tauri-plugin-bcm-android.workspace = true
 tauri-plugin-opener = "2"
 tokio.workspace = true
 tokio-util.workspace = true
