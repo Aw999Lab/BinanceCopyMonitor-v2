@@ -7,7 +7,7 @@ pub mod strategy_worker;
 use bcm_binance::{LobbyQuery, SquareFeedQuery, SquareFeedTab};
 use commands::{merge_ticker_into_map, AppCoreState};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager, RunEvent};
@@ -144,6 +144,340 @@ pub fn profile_data_dir(base: &Path, profile: Option<&str>) -> PathBuf {
     }
 }
 
+pub const APP_DATA_DIR_ID: &str = "com.bcm.terminal";
+pub const FALLBACK_HOME_DIR_NAME: &str = ".bcm-terminal";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetOsKind {
+    Windows,
+    MacOs,
+    Unix,
+}
+
+impl TargetOsKind {
+    pub const fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Unix
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataDirResolutionKind {
+    Primary,
+    PersistentFallback,
+    MemoryOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataDirResolution {
+    pub base_dir: Option<PathBuf>,
+    pub kind: DataDirResolutionKind,
+    pub warning: Option<String>,
+}
+
+fn sanitize_dir_error_summary(raw_err: &str) -> &'static str {
+    let lower = raw_err.to_ascii_lowercase();
+    if lower.contains("empty") || raw_err.contains("空") {
+        "系统返回空应用数据路径"
+    } else if lower.contains("temp") || raw_err.contains("临时") {
+        "系统应用数据目录位于临时目录"
+    } else if lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("read-only")
+        || raw_err.contains("拒绝访问")
+        || raw_err.contains("不可写")
+    {
+        "目录无写入权限"
+    } else if lower.contains("not a directory")
+        || lower.contains("file exists")
+        || raw_err.contains("创建目录失败")
+    {
+        "目标路径被非目录文件占用或无法创建"
+    } else {
+        "系统应用数据目录解析或读写失败"
+    }
+}
+
+fn normalize_path_for_prefix_cmp(path: &Path, os: TargetOsKind) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.trim_end_matches('/');
+    if matches!(os, TargetOsKind::Windows | TargetOsKind::MacOs) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_inside_temp_env(
+    candidate: &Path,
+    os: TargetOsKind,
+    env_get: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let cand_norm = normalize_path_for_prefix_cmp(candidate, os);
+    for key in ["TEMP", "TMP", "TMPDIR"] {
+        let Some(raw) = env_get(key) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let temp_path = Path::new(trimmed);
+        // Ignore bare filesystem/drive roots like "C:\\" or "/" so invalid env vars cannot reject all disks.
+        if temp_path.parent().is_none() {
+            continue;
+        }
+        let temp_norm = normalize_path_for_prefix_cmp(temp_path, os);
+        if temp_norm.is_empty() {
+            continue;
+        }
+        if cand_norm == temp_norm
+            || (cand_norm.starts_with(&temp_norm)
+                && cand_norm.as_bytes().get(temp_norm.len()) == Some(&b'/'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn ensure_persistent_dir_writable(dir: &Path) -> Result<(), String> {
+    use std::io::Write;
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {e}"))?;
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_path = dir.join(format!(".bcm-dir-probe-{}-{seq}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe_path)
+        .map_err(|e| format!("目录不可写: {e}"))?;
+    let write_res = file.write_all(b"ok").and_then(|_| file.flush());
+    drop(file);
+    let _ = std::fs::remove_file(&probe_path);
+    write_res.map_err(|e| format!("目录写入探测失败: {e}"))
+}
+
+fn persistent_fallback_candidates(
+    os: TargetOsKind,
+    env_get: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, PathBuf)> {
+    let specs: &[(&str, &[&str], &str)] = match os {
+        TargetOsKind::Windows => &[
+            ("APPDATA", &[APP_DATA_DIR_ID], "%APPDATA%\\com.bcm.terminal"),
+            (
+                "LOCALAPPDATA",
+                &[APP_DATA_DIR_ID],
+                "%LOCALAPPDATA%\\com.bcm.terminal",
+            ),
+            (
+                "USERPROFILE",
+                &[FALLBACK_HOME_DIR_NAME],
+                "%USERPROFILE%\\.bcm-terminal",
+            ),
+        ],
+        TargetOsKind::MacOs => &[
+            (
+                "HOME",
+                &["Library", "Application Support", APP_DATA_DIR_ID],
+                "$HOME/Library/Application Support/com.bcm.terminal",
+            ),
+            ("HOME", &[FALLBACK_HOME_DIR_NAME], "$HOME/.bcm-terminal"),
+        ],
+        TargetOsKind::Unix => &[
+            (
+                "XDG_DATA_HOME",
+                &[APP_DATA_DIR_ID],
+                "$XDG_DATA_HOME/com.bcm.terminal",
+            ),
+            (
+                "HOME",
+                &[".local", "share", APP_DATA_DIR_ID],
+                "$HOME/.local/share/com.bcm.terminal",
+            ),
+            ("HOME", &[FALLBACK_HOME_DIR_NAME], "$HOME/.bcm-terminal"),
+        ],
+    };
+
+    let mut out: Vec<(&'static str, PathBuf)> = Vec::new();
+    for (env_key, segments, label) in specs {
+        let Some(raw) = env_get(env_key) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let base = Path::new(trimmed);
+        if !base.is_absolute() {
+            continue;
+        }
+        let mut candidate = base.to_path_buf();
+        for seg in *segments {
+            candidate.push(seg);
+        }
+        if is_inside_temp_env(&candidate, os, env_get) {
+            continue;
+        }
+        if out.iter().any(|(_, existing)| existing == &candidate) {
+            continue;
+        }
+        out.push((*label, candidate));
+    }
+    out
+}
+
+pub fn resolve_persistent_base_data_dir_with<FEnv, FWrite>(
+    primary: Result<PathBuf, String>,
+    profile: Option<&str>,
+    os: TargetOsKind,
+    env_get: FEnv,
+    check_writable: FWrite,
+) -> DataDirResolution
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FWrite: Fn(&Path) -> Result<(), String>,
+{
+    let mut primary_skip_dir: Option<PathBuf> = None;
+    let primary_reason: &'static str = match primary {
+        Ok(path) if path.as_os_str().is_empty() => "系统返回空应用数据路径",
+        Ok(path) if is_inside_temp_env(&path, os, &env_get) => {
+            primary_skip_dir = Some(path);
+            "系统应用数据目录位于临时目录"
+        }
+        Ok(path) => {
+            let target_dir = profile_data_dir(&path, profile);
+            match check_writable(&target_dir) {
+                Ok(()) => {
+                    return DataDirResolution {
+                        base_dir: Some(path),
+                        kind: DataDirResolutionKind::Primary,
+                        warning: None,
+                    };
+                }
+                Err(err) => {
+                    primary_skip_dir = Some(path);
+                    sanitize_dir_error_summary(&err)
+                }
+            }
+        }
+        Err(err) => sanitize_dir_error_summary(&err),
+    };
+
+    let candidates = persistent_fallback_candidates(os, &env_get);
+    let mut last_probe_reason: Option<(&'static str, &'static str)> = None;
+    for (label, base_candidate) in candidates {
+        if primary_skip_dir
+            .as_ref()
+            .is_some_and(|skip| skip == &base_candidate)
+        {
+            continue;
+        }
+        let target_dir = profile_data_dir(&base_candidate, profile);
+        match check_writable(&target_dir) {
+            Ok(()) => {
+                return DataDirResolution {
+                    base_dir: Some(base_candidate),
+                    kind: DataDirResolutionKind::PersistentFallback,
+                    warning: Some(format!(
+                        "系统应用数据目录不可用（{primary_reason}），已改用备用持久化目录（{label}）；请检查系统目录权限，避免设置与监控记录分散。"
+                    )),
+                };
+            }
+            Err(err) => {
+                last_probe_reason = Some((label, sanitize_dir_error_summary(&err)));
+            }
+        }
+    }
+
+    let detail = last_probe_reason
+        .map(|(label, reason)| format!("（最后探测 {label} 失败：{reason}）"))
+        .unwrap_or_default();
+    DataDirResolution {
+        base_dir: None,
+        kind: DataDirResolutionKind::MemoryOnly,
+        warning: Some(format!(
+            "系统应用数据目录不可用（{primary_reason}）且无可用备用持久化目录（已禁止回退到系统临时目录）{detail}；当前处于仅内存保护模式，本次会话的设置与持仓不会保存，请修复目录权限后重启。"
+        )),
+    }
+}
+
+pub fn initialize_app_core_state_for_startup<FEnv, FWrite>(
+    primary: Result<PathBuf, String>,
+    profile: Option<String>,
+    os: TargetOsKind,
+    env_get: FEnv,
+    check_writable: FWrite,
+) -> Result<(AppCoreState, DataDirResolution), String>
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FWrite: Fn(&Path) -> Result<(), String>,
+{
+    let resolution = resolve_persistent_base_data_dir_with(
+        primary,
+        profile.as_deref(),
+        os,
+        env_get,
+        check_writable,
+    );
+
+    let state = match &resolution.base_dir {
+        Some(base_data_dir) => {
+            let data_dir = profile_data_dir(base_data_dir, profile.as_deref());
+            let profile_lock = if profile.is_some() {
+                Some(try_acquire_profile_lock(&data_dir)?)
+            } else {
+                None
+            };
+            let db_path = data_dir.join("bcm_v2.sqlite3");
+            let state = match AppCoreState::open_at(&db_path) {
+                Ok(s) => {
+                    if let Some(warn) = &resolution.warning {
+                        eprintln!("[bcm-app] {warn}");
+                        s.record_startup_warning(warn.clone());
+                    }
+                    s
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[bcm-app] failed to initialize persistent SQLite database ({err}); entering read-only degraded in-memory mode"
+                    );
+                    let fallback = AppCoreState::new_in_memory()
+                        .map_err(|mem_err| format!("初始化内存兜底状态失败: {mem_err}"))?;
+                    if let Some(warn) = &resolution.warning {
+                        fallback.record_startup_warning(warn.clone());
+                    }
+                    fallback.mark_db_degraded(&db_path, &err);
+                    fallback
+                }
+            };
+            if let Some(lock_file) = profile_lock {
+                state.set_profile_lock_file(lock_file);
+            }
+            state
+        }
+        None => {
+            let fallback = AppCoreState::new_in_memory()
+                .map_err(|mem_err| format!("初始化内存兜底状态失败: {mem_err}"))?;
+            let warn = resolution.warning.clone().unwrap_or_else(|| {
+                "系统应用数据目录不可用（已禁止回退到系统临时目录），当前处于仅内存保护模式；本次会话的设置与持仓不会保存。".to_string()
+            });
+            eprintln!("[bcm-app] {warn}");
+            fallback.mark_ephemeral_memory_only(warn);
+            fallback
+        }
+    };
+
+    state.set_runtime_profile(profile);
+    Ok((state, resolution))
+}
+
 #[cfg(desktop)]
 fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::CancellationToken) -> bool {
     use tauri::menu::{Menu, MenuItem};
@@ -275,38 +609,18 @@ pub fn run() {
             }
         })
         .setup(move |app| {
-            let base_data_dir = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("com.bcm.terminal"));
-            let data_dir = profile_data_dir(&base_data_dir, setup_profile.as_deref());
-            let profile_lock = if setup_profile.is_some() {
-                Some(try_acquire_profile_lock(&data_dir).map_err(|e| {
-                    eprintln!("[bcm-app] {e}");
-                    std::io::Error::other(e)
-                })?)
-            } else {
-                None
-            };
-            let db_path = data_dir.join("bcm_v2.sqlite3");
-
-            let state = Arc::new(match AppCoreState::open_at(&db_path) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!(
-                        "[bcm-app] failed to initialize persistent SQLite database ({err}); entering read-only degraded in-memory mode"
-                    );
-                    let fallback = AppCoreState::new_in_memory().map_err(|mem_err| {
-                        std::io::Error::other(format!("初始化内存兜底状态失败: {mem_err}"))
-                    })?;
-                    fallback.mark_db_degraded(&db_path, &err);
-                    fallback
-                }
-            });
-            if let Some(lock_file) = profile_lock {
-                state.set_profile_lock_file(lock_file);
-            }
-            state.set_runtime_profile(setup_profile.clone());
+            let (state, _resolution) = initialize_app_core_state_for_startup(
+                app.path().app_data_dir().map_err(|e| e.to_string()),
+                setup_profile.clone(),
+                TargetOsKind::current(),
+                |key| std::env::var(key).ok(),
+                ensure_persistent_dir_writable,
+            )
+            .map_err(|err| {
+                eprintln!("[bcm-app] {err}");
+                std::io::Error::other(err)
+            })?;
+            let state = Arc::new(state);
             app.manage(state.clone());
 
             #[cfg(desktop)]
@@ -628,5 +942,292 @@ mod tests {
         drop(lock1);
         let _lock2 = super::try_acquire_profile_lock(dir.path())
             .expect("lock must succeed after first holder drops");
+    }
+
+    #[test]
+    fn test_app_data_dir_failure_uses_controlled_persistent_fallback_and_warns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocked_file = dir.path().join("blocked_as_file");
+        std::fs::write(&blocked_file, b"not a directory").expect("create blocking file");
+        let fallback_local = dir.path().join("persistent_local");
+        let temp_trap = dir.path().join("system_temp");
+        std::fs::create_dir_all(&temp_trap).expect("create temp trap");
+
+        let env_map = std::collections::HashMap::from([
+            ("TEMP", temp_trap.to_string_lossy().to_string()),
+            ("TMP", temp_trap.to_string_lossy().to_string()),
+            ("APPDATA", blocked_file.to_string_lossy().to_string()),
+            (
+                "LOCALAPPDATA",
+                fallback_local.to_string_lossy().to_string(),
+            ),
+        ]);
+
+        let (state, res) = super::initialize_app_core_state_for_startup(
+            Err(format!("permission denied at {}", blocked_file.display())),
+            None,
+            super::TargetOsKind::Windows,
+            |k| env_map.get(k).cloned(),
+            super::ensure_persistent_dir_writable,
+        )
+        .expect("startup state must initialize");
+
+        assert_eq!(res.kind, super::DataDirResolutionKind::PersistentFallback);
+        assert_eq!(
+            res.base_dir.as_deref(),
+            Some(fallback_local.join("com.bcm.terminal").as_path())
+        );
+        assert!(fallback_local
+            .join("com.bcm.terminal")
+            .join("bcm_v2.sqlite3")
+            .exists());
+        assert!(!state.db_degraded.load(std::sync::atomic::Ordering::SeqCst));
+        let warnings = state
+            .get_runtime_profile_info()
+            .startup_warnings
+            .expect("persistent fallback must populate startup_warnings");
+        let joined = warnings.join(" ");
+        assert!(joined.contains("备用持久化目录"));
+        assert!(
+            !joined.contains(&blocked_file.to_string_lossy().to_string()),
+            "startup warning must not leak raw local paths: {joined}"
+        );
+    }
+
+    #[test]
+    fn test_primary_dir_in_temp_or_unwritable_falls_back_to_persistent_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp_trap = dir.path().join("system_temp");
+        std::fs::create_dir_all(&temp_trap).expect("create temp trap");
+        let primary_in_temp = temp_trap.join("com.bcm.terminal");
+        let blocked_primary = dir.path().join("blocked_primary");
+        std::fs::write(&blocked_primary, b"file").expect("create blocking file");
+        let fallback_home = dir.path().join("home_dir");
+
+        let env_map = std::collections::HashMap::from([
+            ("TEMP", temp_trap.to_string_lossy().to_string()),
+            ("USERPROFILE", fallback_home.to_string_lossy().to_string()),
+        ]);
+
+        let res_temp = super::resolve_persistent_base_data_dir_with(
+            Ok(primary_in_temp),
+            None,
+            super::TargetOsKind::Windows,
+            |k| env_map.get(k).cloned(),
+            super::ensure_persistent_dir_writable,
+        );
+        assert_eq!(
+            res_temp.kind,
+            super::DataDirResolutionKind::PersistentFallback
+        );
+        assert_eq!(
+            res_temp.base_dir.as_deref(),
+            Some(fallback_home.join(".bcm-terminal").as_path())
+        );
+
+        let res_unwritable = super::resolve_persistent_base_data_dir_with(
+            Ok(blocked_primary),
+            None,
+            super::TargetOsKind::Windows,
+            |k| env_map.get(k).cloned(),
+            super::ensure_persistent_dir_writable,
+        );
+        assert_eq!(
+            res_unwritable.kind,
+            super::DataDirResolutionKind::PersistentFallback
+        );
+        assert_eq!(
+            res_unwritable.base_dir.as_deref(),
+            Some(fallback_home.join(".bcm-terminal").as_path())
+        );
+    }
+
+    #[test]
+    fn test_app_data_dir_and_fallbacks_unavailable_locks_memory_mode_without_temp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp_trap = dir.path().join("system_temp");
+        std::fs::create_dir_all(&temp_trap).expect("create temp trap");
+        let env_map = std::collections::HashMap::from([
+            ("TEMP", temp_trap.to_string_lossy().to_string()),
+            (
+                "APPDATA",
+                temp_trap.join("spoofed").to_string_lossy().to_string(),
+            ),
+        ]);
+
+        let (state, res) = super::initialize_app_core_state_for_startup(
+            Err("app_data_dir failed".to_string()),
+            Some("dogfood".to_string()),
+            super::TargetOsKind::Windows,
+            |k| env_map.get(k).cloned(),
+            super::ensure_persistent_dir_writable,
+        )
+        .expect("memory fallback must initialize");
+
+        assert_eq!(res.kind, super::DataDirResolutionKind::MemoryOnly);
+        assert!(res.base_dir.is_none());
+        assert!(state.db_degraded.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!temp_trap.join("com.bcm.terminal").exists());
+        assert!(!temp_trap.join("spoofed").exists());
+        let info = state.get_runtime_profile_info();
+        assert!(info.db_degraded);
+        let warnings = info
+            .startup_warnings
+            .expect("memory-only fallback must populate startup_warnings");
+        assert!(warnings.iter().any(|w| w.contains("仅内存保护模式")));
+        let save_err = state
+            .save_settings_sync(Default::default())
+            .expect_err("ephemeral memory mode must reject persistent writes");
+        assert!(save_err.contains("仅内存保护模式"));
+    }
+
+    #[test]
+    fn test_primary_dir_open_failure_locks_db_degraded_and_warns_without_path_leak() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary_dir = dir.path().join("primary_appdata");
+        std::fs::create_dir_all(&primary_dir).expect("create primary");
+        // Make bcm_v2.sqlite3 an existing directory so SQLite open_at fails while dir is writable.
+        std::fs::create_dir_all(primary_dir.join("bcm_v2.sqlite3")).expect("block sqlite file");
+
+        let (state, res) = super::initialize_app_core_state_for_startup(
+            Ok(primary_dir.clone()),
+            None,
+            super::TargetOsKind::Windows,
+            |_| None,
+            super::ensure_persistent_dir_writable,
+        )
+        .expect("open failure must degrade safely to locked memory mode");
+
+        assert_eq!(res.kind, super::DataDirResolutionKind::Primary);
+        assert!(state.db_degraded.load(std::sync::atomic::Ordering::SeqCst));
+        let info = state.get_runtime_profile_info();
+        assert!(info.db_degraded);
+        let warnings = info
+            .startup_warnings
+            .expect("db open failure must populate startup_warnings");
+        let joined = warnings.join(" ");
+        assert!(joined.contains("只读保护态"));
+        assert!(
+            !joined.contains(&primary_dir.to_string_lossy().to_string()),
+            "startup warning must not leak raw local filesystem paths: {joined}"
+        );
+    }
+
+    #[test]
+    fn test_cross_platform_persistent_fallback_chains_macos_and_unix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mac_home = dir.path().join("mac_home");
+        let unix_xdg = dir.path().join("xdg_data");
+        let mac_env =
+            std::collections::HashMap::from([("HOME", mac_home.to_string_lossy().to_string())]);
+        let unix_env = std::collections::HashMap::from([
+            ("XDG_DATA_HOME", unix_xdg.to_string_lossy().to_string()),
+            (
+                "HOME",
+                dir.path().join("unix_home").to_string_lossy().to_string(),
+            ),
+        ]);
+
+        let mac_res = super::resolve_persistent_base_data_dir_with(
+            Err("no app data".to_string()),
+            None,
+            super::TargetOsKind::MacOs,
+            |k| mac_env.get(k).cloned(),
+            super::ensure_persistent_dir_writable,
+        );
+        assert_eq!(
+            mac_res.kind,
+            super::DataDirResolutionKind::PersistentFallback
+        );
+        assert_eq!(
+            mac_res.base_dir.as_deref(),
+            Some(
+                mac_home
+                    .join("Library")
+                    .join("Application Support")
+                    .join("com.bcm.terminal")
+                    .as_path()
+            )
+        );
+
+        let unix_res = super::resolve_persistent_base_data_dir_with(
+            Err("no app data".to_string()),
+            None,
+            super::TargetOsKind::Unix,
+            |k| unix_env.get(k).cloned(),
+            super::ensure_persistent_dir_writable,
+        );
+        assert_eq!(
+            unix_res.kind,
+            super::DataDirResolutionKind::PersistentFallback
+        );
+        assert_eq!(
+            unix_res.base_dir.as_deref(),
+            Some(unix_xdg.join("com.bcm.terminal").as_path())
+        );
+    }
+
+    #[test]
+    fn test_no_production_rust_calls_std_env_temp_dir() {
+        let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir");
+        let mut stack = vec![crates_dir.to_path_buf()];
+        let mut rs_files = Vec::new();
+        while let Some(dir) = stack.pop() {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                        rs_files.push(path);
+                    }
+                }
+            }
+        }
+        let forbidden = concat!("std::env::", "temp_dir(");
+        let mut offenders = Vec::new();
+        for file in rs_files {
+            let content = std::fs::read_to_string(&file).expect("read rs");
+            let mut pending_cfg_test = false;
+            let mut in_cfg_test = false;
+            let mut brace_depth: i32 = 0;
+            for (idx, line) in content.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.contains("#[cfg(test)]") {
+                    pending_cfg_test = true;
+                } else if pending_cfg_test {
+                    let opens = trimmed.matches('{').count() as i32;
+                    let closes = trimmed.matches('}').count() as i32;
+                    if opens > 0 {
+                        in_cfg_test = true;
+                        brace_depth = opens - closes;
+                        if brace_depth <= 0 {
+                            in_cfg_test = false;
+                            brace_depth = 0;
+                        }
+                        pending_cfg_test = false;
+                    } else if trimmed.ends_with(';') {
+                        // External test module declaration like `#[cfg(test)] mod tests;`
+                        pending_cfg_test = false;
+                    }
+                } else if in_cfg_test {
+                    brace_depth += trimmed.matches('{').count() as i32;
+                    brace_depth -= trimmed.matches('}').count() as i32;
+                    if brace_depth <= 0 {
+                        in_cfg_test = false;
+                        brace_depth = 0;
+                    }
+                }
+                if !in_cfg_test && !trimmed.starts_with("//") && line.contains(forbidden) {
+                    offenders.push(format!("{}:{}", file.display(), idx + 1));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "Production Rust code must never call {forbidden}: {offenders:?}"
+        );
     }
 }
