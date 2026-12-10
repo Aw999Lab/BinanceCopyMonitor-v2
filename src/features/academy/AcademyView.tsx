@@ -9,13 +9,57 @@ import {
   type AcademyTrack,
 } from './lessons';
 
+export interface AcademyViewContext {
+  trackFilter: 'all' | AcademyTrack;
+  searchQuery: string;
+  selectedId: string;
+  quizSelection: Record<string, number>;
+  readerScrollTop: number;
+}
+
 interface AcademyViewProps {
   onNavigateTarget: (target: AcademyJumpTarget) => void;
+  initialContext?: Partial<AcademyViewContext>;
+  onContextChange?: (ctx: AcademyViewContext) => void;
 }
 
 const STORAGE_KEY = 'bcm_academy_completed_v1';
 const ACADEMY_STORAGE_VERSION = 1;
 const VALID_LESSON_IDS = new Set(ACADEMY_LESSONS.map((lesson) => lesson.id));
+const LESSON_BY_ID = new Map(ACADEMY_LESSONS.map((lesson) => [lesson.id, lesson]));
+const VALID_TRACKS = new Set<'all' | AcademyTrack>(['all', 'risk', 'leverage', 'orderbook']);
+
+function sanitizeTrackFilter(raw: unknown): 'all' | AcademyTrack {
+  return typeof raw === 'string' && VALID_TRACKS.has(raw as 'all' | AcademyTrack)
+    ? (raw as 'all' | AcademyTrack)
+    : 'all';
+}
+
+function sanitizeSelectedId(raw: unknown): string {
+  return typeof raw === 'string' && VALID_LESSON_IDS.has(raw) ? raw : ACADEMY_LESSONS[0].id;
+}
+
+function sanitizeQuizSelection(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const next: Record<string, number> = {};
+  for (const [lessonId, idx] of Object.entries(raw as Record<string, unknown>)) {
+    const lesson = LESSON_BY_ID.get(lessonId);
+    if (
+      lesson &&
+      typeof idx === 'number' &&
+      Number.isInteger(idx) &&
+      idx >= 0 &&
+      idx < lesson.quiz.options.length
+    ) {
+      next[lessonId] = idx;
+    }
+  }
+  return next;
+}
+
+function sanitizeScrollTop(raw: unknown): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
 
 interface AcademyStorageEnvelope {
   version: number;
@@ -103,20 +147,72 @@ function saveCompletedIds(ids: string[]) {
   }
 }
 
-export const AcademyView = memo(function AcademyView({ onNavigateTarget }: AcademyViewProps) {
-  const [trackFilter, setTrackFilter] = useState<'all' | AcademyTrack>('all');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedId, setSelectedId] = useState<string>(ACADEMY_LESSONS[0].id);
+export const AcademyView = memo(function AcademyView({
+  onNavigateTarget,
+  initialContext,
+  onContextChange,
+}: AcademyViewProps) {
+  const [trackFilter, setTrackFilter] = useState<'all' | AcademyTrack>(() =>
+    sanitizeTrackFilter(initialContext?.trackFilter),
+  );
+  const [searchQuery, setSearchQuery] = useState(() =>
+    typeof initialContext?.searchQuery === 'string' ? initialContext.searchQuery : '',
+  );
+  const [selectedId, setSelectedId] = useState<string>(() =>
+    sanitizeSelectedId(initialContext?.selectedId),
+  );
   const initialStorageRef = useRef<{ ids: string[]; parseFailed: boolean } | null>(null);
   if (initialStorageRef.current === null) {
     initialStorageRef.current = loadCompletedIdsState();
   }
   const [completedIds, setCompletedIds] = useState<string[]>(() => initialStorageRef.current!.ids);
-  const [quizSelection, setQuizSelection] = useState<Record<string, number>>({});
+  const [quizSelection, setQuizSelection] = useState<Record<string, number>>(() =>
+    sanitizeQuizSelection(initialContext?.quizSelection),
+  );
   const syllabusRef = useRef<HTMLElement | null>(null);
+  const readerRef = useRef<HTMLElement | null>(null);
+  const readerScrollTopRef = useRef<number>(sanitizeScrollTop(initialContext?.readerScrollTop));
   const lessonButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const didMountRef = useRef(false);
   const userMutatedRef = useRef(false);
+  const onContextChangeRef = useRef(onContextChange);
+  onContextChangeRef.current = onContextChange;
+  const contextSnapshotRef = useRef<AcademyViewContext>({
+    trackFilter,
+    searchQuery,
+    selectedId,
+    quizSelection,
+    readerScrollTop: readerScrollTopRef.current,
+  });
+  contextSnapshotRef.current = {
+    trackFilter,
+    searchQuery,
+    selectedId,
+    quizSelection,
+    readerScrollTop: readerScrollTopRef.current,
+  };
+
+  useEffect(() => {
+    onContextChangeRef.current?.(contextSnapshotRef.current);
+  }, [trackFilter, searchQuery, selectedId, quizSelection]);
+
+  useEffect(() => {
+    if (readerRef.current && readerScrollTopRef.current > 0) {
+      readerRef.current.scrollTop = readerScrollTopRef.current;
+    }
+    if (
+      syllabusRef.current &&
+      syllabusRef.current.clientHeight > 0 &&
+      selectedId !== ACADEMY_LESSONS[0].id
+    ) {
+      scrollItemIntoContainerView(
+        syllabusRef.current,
+        lessonButtonRefs.current[selectedId] ?? null,
+      );
+    }
+    // Restore persisted reader/syllabus scroll once on remount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (!userMutatedRef.current) {
@@ -161,7 +257,18 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
     );
   }, [activeLesson.id, filteredLessons]);
 
+  const resetReaderScrollTop = () => {
+    readerScrollTopRef.current = 0;
+    if (readerRef.current) {
+      if (typeof readerRef.current.scrollTo === 'function') {
+        readerRef.current.scrollTo(0, 0);
+      }
+      readerRef.current.scrollTop = 0;
+    }
+  };
+
   const selectLesson = (id: string) => {
+    resetReaderScrollTop();
     setSelectedId(id);
     resetWindowScrollTop();
   };
@@ -171,6 +278,7 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
     const nextFiltered = filterAcademyLessons(nextTrack, searchQuery);
     if (nextFiltered.length > 0) {
       if (!nextFiltered.some((l) => l.id === selectedId)) {
+        resetReaderScrollTop();
         setSelectedId(nextFiltered[0].id);
         resetWindowScrollTop();
       }
@@ -178,6 +286,7 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
       const fallbackInTrack =
         ACADEMY_LESSONS.find((l) => l.track === nextTrack) ?? ACADEMY_LESSONS[0];
       if (fallbackInTrack.id !== selectedId) {
+        resetReaderScrollTop();
         setSelectedId(fallbackInTrack.id);
         resetWindowScrollTop();
       }
@@ -414,7 +523,20 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
           )}
         </aside>
 
-        <article className="ac-reader" aria-label="课程正文">
+        <article
+          ref={readerRef}
+          className="ac-reader"
+          aria-label="课程正文"
+          onScroll={(e) => {
+            const nextTop = e.currentTarget.scrollTop;
+            readerScrollTopRef.current = nextTop;
+            contextSnapshotRef.current = {
+              ...contextSnapshotRef.current,
+              readerScrollTop: nextTop,
+            };
+            onContextChangeRef.current?.(contextSnapshotRef.current);
+          }}
+        >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>

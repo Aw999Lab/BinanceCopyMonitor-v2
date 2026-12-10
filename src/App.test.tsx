@@ -7317,4 +7317,49 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       expect(getStrategyState).toHaveBeenCalledTimes(2);
     });
   }, 15000);
+
+  it('preserves Academy active lesson, track/search filters, and quiz state after jumping to practice tab and returning (#352)', async () => {
+    window.localStorage?.removeItem('bcm_academy_completed_v1');
+    const user = userEvent.setup();
+    const bridge = createMockBridge();
+    render(<App bridge={bridge} />);
+
+    // 1. Open Academy, filter to 仓位风控, search 时间线, select 第 03 课, and answer quiz
+    await user.click(await screen.findByRole('button', { name: '学院' }));
+    expect(await screen.findByText('币安合约跟单实战交易学院')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: '仓位风控' }));
+    const searchInput = screen.getByLabelText('离线搜索交易学院课程') as HTMLInputElement;
+    await user.type(searchInput, '时间线');
+    const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
+    await user.click(within(syllabus).getByRole('tab', { name: /第 03 课/ }));
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('识别操作时间线');
+
+    await user.click(screen.getByRole('button', { name: /A\. 这是典型的顺势金字塔加仓/ }));
+    expect(screen.getByText(/解析提示：/)).toBeInTheDocument();
+
+    // 2. Jump to Copy Trading via practice button, then return via top nav 学院
+    await user.click(screen.getByRole('button', { name: '去跟单大厅查看操作时间线' }));
+    expect(screen.getByRole('button', { name: '跟单交易' })).toHaveAttribute('aria-current', 'page');
+
+    await user.click(screen.getByRole('button', { name: '学院' }));
+    expect(screen.getByRole('button', { name: '学院' })).toHaveAttribute('aria-current', 'page');
+
+    // 3. Assert 第 03 课, track/search filter, and quiz explanation are preserved
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('识别操作时间线');
+    expect(screen.getByRole('tab', { name: '仓位风控' })).toHaveAttribute('aria-selected', 'true');
+    expect((screen.getByLabelText('离线搜索交易学院课程') as HTMLInputElement).value).toBe('时间线');
+    expect(screen.getByText(/解析提示：/)).toBeInTheDocument();
+
+    // 4. Marking completed marks 第 03 课 (not 第 01 课)
+    const reader = screen.getByRole('article', { name: '课程正文' });
+    await user.click(within(reader).getByRole('button', { name: '标记本课已学完' }));
+    expect(screen.getByText(/已完成 1 \/ 12 课/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '清空搜索关键词' }));
+    const restoredSyllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
+    const lesson01 = within(restoredSyllabus).getByRole('tab', { name: /第 01 课/ });
+    const lesson03 = within(restoredSyllabus).getByRole('tab', { name: /第 03 课/ });
+    expect(lesson03).toHaveTextContent('已学完');
+    expect(lesson01).not.toHaveTextContent('已学完');
+  }, 15000);
 });

@@ -296,3 +296,70 @@ describe('AcademyView track sync, empty search reset, bottom completion, and Les
     expect(durationTag).toHaveClass('num');
   });
 });
+
+describe('AcademyView context persistence and reader scroll restoration (#352)', () => {
+  afterEach(() => {
+    window.localStorage?.removeItem('bcm_academy_completed_v1');
+    vi.restoreAllMocks();
+  });
+
+  it('restores valid initialContext, emits updates on changes, and resets reader scroll on lesson switch', async () => {
+    const user = userEvent.setup();
+    const onContextChange = vi.fn();
+
+    render(
+      <AcademyView
+        onNavigateTarget={vi.fn()}
+        initialContext={{
+          trackFilter: 'risk',
+          searchQuery: '时间线',
+          selectedId: 'lesson-03',
+          quizSelection: { 'lesson-03': 0 },
+          readerScrollTop: 220,
+        }}
+        onContextChange={onContextChange}
+      />,
+    );
+
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('识别操作时间线');
+    expect(screen.getByRole('tab', { name: '仓位风控' })).toHaveAttribute('aria-selected', 'true');
+    expect((screen.getByLabelText('离线搜索交易学院课程') as HTMLInputElement).value).toBe('时间线');
+    expect(screen.getByText(/解析提示：/)).toBeInTheDocument();
+
+    const reader = screen.getByRole('article', { name: '课程正文' }) as HTMLElement;
+    expect(reader.scrollTop).toBe(220);
+
+    // Clear search and switch to 第 01 课 -> resets reader scrollTop to 0 and emits updated context
+    await user.click(screen.getByRole('button', { name: '清空搜索关键词' }));
+    const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
+    await user.click(within(syllabus).getByRole('tab', { name: /第 01 课/ }));
+    expect(reader.scrollTop).toBe(0);
+
+    const lastCtx = onContextChange.mock.calls[onContextChange.mock.calls.length - 1]?.[0];
+    expect(lastCtx).toMatchObject({
+      trackFilter: 'risk',
+      searchQuery: '',
+      selectedId: 'lesson-01',
+      readerScrollTop: 0,
+    });
+  });
+
+  it('falls back safely when initialContext contains unknown lessonId, track, or invalid quiz indices', () => {
+    render(
+      <AcademyView
+        onNavigateTarget={vi.fn()}
+        initialContext={{
+          trackFilter: 'invalid-track' as unknown as 'all',
+          searchQuery: '',
+          selectedId: 'lesson-999',
+          quizSelection: { 'lesson-999': 1, 'lesson-01': -3, 'lesson-02': Number.NaN, 'lesson-03': 99 },
+          readerScrollTop: -50,
+        }}
+      />,
+    );
+
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('等比跟单精度陷阱');
+    expect(screen.getByRole('tab', { name: '全部 12 课' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.queryByText(/回答正确：|解析提示：/)).not.toBeInTheDocument();
+  });
+});

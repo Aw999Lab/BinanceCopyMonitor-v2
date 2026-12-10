@@ -751,4 +751,39 @@ describe('Binance design-system layout tokens', () => {
     expect(obTradeSpanMatch![1]).toMatch(/overflow:\s*hidden;/);
     expect(obTradeSpanMatch![1]).toMatch(/text-overflow:\s*ellipsis;/);
   });
+
+  it('uses dual independent scroll containers on desktop Academy so sticky toolbar never clips syllabus or reader header (#352)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const desktopSplitMatch = css.match(
+      /@media\s*\(min-width:\s*961px\)\s*and\s*\(min-height:\s*781px\)\s*\{([\s\S]*?)\n\}/,
+    );
+    expect(desktopSplitMatch).not.toBeNull();
+    const splitCss = desktopSplitMatch?.[1] ?? '';
+
+    expect(splitCss).toMatch(/\.ac-container\s*\{[^}]*height:\s*calc\(100vh\s*-\s*64px\);[^}]*overflow:\s*hidden;/s);
+    expect(splitCss).toMatch(
+      /\.ac-grid\s*\{[^}]*flex:\s*1;[^}]*min-height:\s*0;[^}]*grid-template-rows:\s*minmax\(0,\s*1fr\);[^}]*align-items:\s*stretch;/s,
+    );
+    expect(splitCss).toMatch(
+      /\.ac-syllabus,\s*\.ac-reader\s*\{[^}]*height:\s*100%;[^}]*max-height:\s*100%;[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto;[^}]*overscroll-behavior:\s*contain;/s,
+    );
+
+    // Stacked <=960px view unpins .ac-toolbar so single-column scrolling never clips reader content
+    const tabletBlocks = Array.from(
+      css.matchAll(/@media\s*\(max-width:\s*960px\)\s*\{([\s\S]*?)\n\}/g),
+      (m) => m[1],
+    );
+    expect(tabletBlocks.some((block) => /\.ac-toolbar\s*\{[^}]*position:\s*static;/s.test(block))).toBe(
+      true,
+    );
+
+    // Right reader matches .ac-syllabus themed scrollbar without WebView2 scrollbar-width conflict
+    expect(css).toMatch(/\.ac-reader::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/s);
+    expect(css).toMatch(
+      /@supports\s+not\s+selector\(::-webkit-scrollbar\)\s*\{[\s\S]*\.ac-reader\s*\{[^}]*scrollbar-width:\s*thin;/s,
+    );
+  });
 });

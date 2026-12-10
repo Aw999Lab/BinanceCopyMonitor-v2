@@ -32,6 +32,7 @@ import {
   ThemeMoonIcon,
 } from './design-system/icons';
 import type { AcademyJumpTarget } from './features/academy/lessons';
+import type { AcademyViewContext } from './features/academy/AcademyView';
 import { mergeElfAnomalies, mergeElfAnomaly } from './features/anomaly-radar/elfFeed';
 import {
   type FuturesDerivativesCacheEntry,
@@ -482,6 +483,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     hasMoreComments: false,
     feedScrollY: 0,
   });
+  const academyContextRef = useRef<Partial<AcademyViewContext>>({});
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(max-width: 767px)').matches
@@ -1560,6 +1562,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const handleSquareContextChange = useCallback((next: SquareViewContext) => {
     squareContextRef.current = next;
   }, []);
+  const handleAcademyContextChange = useCallback((next: AcademyViewContext) => {
+    academyContextRef.current = next;
+  }, []);
   const handleSelectSquareSection = useCallback(() => {
     if (section === 'square') {
       setSquareResetSeq((n) => n + 1);
@@ -1927,7 +1932,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           onBackHome={() => setSection('futures')}
         >
           <Suspense fallback={null}>
-            <AcademyView onNavigateTarget={handleNavigateFromAcademy} />
+            <AcademyView
+              onNavigateTarget={handleNavigateFromAcademy}
+              initialContext={academyContextRef.current}
+              onContextChange={handleAcademyContextChange}
+            />
           </Suspense>
         </ErrorBoundary>
       )}
