@@ -630,6 +630,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         lastSyncedCustomProxyUrlRef.current = nextProxy.url;
         setCustomProxyDraftSelected(false);
       }
+      void refreshSecrets().catch((refreshErr) => {
+        console.warn('[bcm] refreshSecrets after proxy save failed:', refreshErr);
+      });
       savingProxyRef.current = false;
       setSavingProxy(false);
       if (options?.autoProbe) {
@@ -669,7 +672,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const handleApplyCustomProxy = async () => {
     const trimmed = customProxyUrl.trim();
     if (!trimmed) {
-      setFeedbackMsg('自定义代理地址不能为空，请填写 http://、https:// 或 socks5:// 开头的代理地址');
+      setFeedbackMsg(
+        '自定义代理地址不能为空，请填写 http://、https://、socks5:// 或 socks5h:// 开头的代理地址',
+      );
       return;
     }
     if (
@@ -680,8 +685,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       setFeedbackMsg('代理凭据已脱敏，如需修改自定义代理请重新填写完整的用户名与密码');
       return;
     }
-    if (!/^(https?|socks5):\/\/\S+$/i.test(trimmed)) {
-      setFeedbackMsg('自定义代理地址必须以 http://、https:// 或 socks5:// 开头（例如 http://127.0.0.1:7890）');
+    if (!/^(https?|socks5h?):\/\/\S+$/i.test(trimmed)) {
+      setFeedbackMsg(
+        '自定义代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头（例如 http://127.0.0.1:7890）',
+      );
       return;
     }
     try {
@@ -1419,6 +1426,23 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               </label>
               {showingCustomProxy && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {secretStatus?.undecryptable_keys?.includes('custom_proxy_url') && (
+                    <div
+                      role="alert"
+                      data-testid="custom-proxy-decrypt-warning"
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 6,
+                        background: 'rgba(246, 70, 93, 0.12)',
+                        border: '1px solid rgba(246, 70, 93, 0.35)',
+                        color: 'var(--color-Sell)',
+                        fontSize: 11,
+                        lineHeight: '16px',
+                      }}
+                    >
+                      自定义代理凭据解密失败或凭据记录缺失，已阻断直连以保护隐私；原加密配置已锁定保护，请重新填写完整代理地址并点击「应用」，或切换至其他网络模式。
+                    </div>
+                  )}
                   <div style={{ display: 'flex', gap: 8 }}>
                     <div className="bn-field" style={{ flex: 1, height: 34 }}>
                       <input

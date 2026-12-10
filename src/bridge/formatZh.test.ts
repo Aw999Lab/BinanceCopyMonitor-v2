@@ -29,7 +29,7 @@ describe('formatZh localization helpers (#145)', () => {
       '当前节点受地区或防火墙限制（HTTP 451）',
     );
     expect(formatUserErrorZh('custom proxy url must start with http://, https://, or socks5://')).toBe(
-      '自定义代理地址必须以 http://、https:// 或 socks5:// 开头',
+      '自定义代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头',
     );
     expect(formatUserErrorZh('feishu_webhook_url must not be empty')).toBe(
       '飞书 Webhook 地址 不能为空，请先填写并保存配置',

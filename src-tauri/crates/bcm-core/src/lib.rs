@@ -269,9 +269,9 @@ pub fn validate_proxy_url_security(
     let lower_scheme = scheme.to_ascii_lowercase();
     if !matches!(
         lower_scheme.as_str(),
-        "http" | "https" | "socks5" | "socks5h" | "socks"
+        "http" | "https" | "socks5" | "socks5h"
     ) {
-        return Err("自定义代理地址必须以 http://、https:// 或 socks5:// 开头".into());
+        return Err("自定义代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头".into());
     }
     let Some(host_str) = host.map(str::trim).filter(|s| !s.is_empty()) else {
         return Err("自定义代理地址缺少有效主机名".into());
@@ -410,6 +410,8 @@ mod tests {
         assert!(validate_proxy_url_security("http", Some("proxy.example.com"), false).is_ok());
         assert!(validate_proxy_url_security("https", Some("proxy.example.com"), true).is_ok());
         assert!(validate_proxy_url_security("socks5", Some("proxy.example.com"), true).is_ok());
+        assert!(validate_proxy_url_security("socks5h", Some("proxy.example.com"), true).is_ok());
+        assert!(validate_proxy_url_security("socks", Some("proxy.example.com"), true).is_err());
 
         assert!(url_has_redacted_userinfo("https://***@proxy.example.com:8443"));
         assert!(!url_has_redacted_userinfo("https://alice:pw@proxy.example.com:8443"));

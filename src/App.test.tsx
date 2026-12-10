@@ -4982,6 +4982,111 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
   }, 15000);
 
+  it('accepts socks5h:// custom proxy and surfaces undecryptable custom_proxy_url warning in drawer (#384)', async () => {
+    const user = userEvent.setup();
+    const saveSettings = vi.fn().mockResolvedValue(undefined);
+    const getSecretStatus = vi
+      .fn()
+      .mockResolvedValueOnce({
+        has_feishu_webhook: false,
+        has_pushplus_token: false,
+        has_wxpusher_app_token: false,
+        has_wxpusher_uid: false,
+        has_miaotixing_id: false,
+        has_coinglass_api_key: false,
+        has_binance_readonly_api_key: false,
+        has_binance_readonly_api_secret: false,
+        has_binance_testnet_api_key: false,
+        has_binance_testnet_api_secret: false,
+        has_ai_filter_api_key: false,
+        feishu_webhook_masked: '<empty>',
+        pushplus_token_masked: '<empty>',
+        wxpusher_app_token_masked: '<empty>',
+        wxpusher_uid_masked: '<empty>',
+        miaotixing_id_masked: '<empty>',
+        coinglass_api_key_masked: '<empty>',
+        binance_readonly_api_key_masked: '<empty>',
+        binance_readonly_api_secret_masked: '<empty>',
+        binance_testnet_api_key_masked: '<empty>',
+        binance_testnet_api_secret_masked: '<empty>',
+        ai_filter_api_key_masked: '<empty>',
+        secret_storage_backend: 'dpapi',
+        undecryptable_keys: ['custom_proxy_url'],
+      })
+      .mockResolvedValue({
+        has_feishu_webhook: false,
+        has_pushplus_token: false,
+        has_wxpusher_app_token: false,
+        has_wxpusher_uid: false,
+        has_miaotixing_id: false,
+        has_coinglass_api_key: false,
+        has_binance_readonly_api_key: false,
+        has_binance_readonly_api_secret: false,
+        has_binance_testnet_api_key: false,
+        has_binance_testnet_api_secret: false,
+        has_ai_filter_api_key: false,
+        feishu_webhook_masked: '<empty>',
+        pushplus_token_masked: '<empty>',
+        wxpusher_app_token_masked: '<empty>',
+        wxpusher_uid_masked: '<empty>',
+        miaotixing_id_masked: '<empty>',
+        coinglass_api_key_masked: '<empty>',
+        binance_readonly_api_key_masked: '<empty>',
+        binance_readonly_api_secret_masked: '<empty>',
+        binance_testnet_api_key_masked: '<empty>',
+        binance_testnet_api_secret_masked: '<empty>',
+        ai_filter_api_key_masked: '<empty>',
+        secret_storage_backend: 'dpapi',
+      });
+    const bridge = createMockBridge({
+      getRuntimeProfile: vi.fn().mockResolvedValue({
+        profile: null,
+        sandbox: false,
+        has_alert_overlay: true,
+        app_version: '0.5.23',
+        startup_warnings: [
+          '自定义代理凭据密钥解密失败（failed to decrypt stored secret），已锁定保护原加密配置并阻断直连出网',
+        ],
+        db_degraded: false,
+      }),
+      getSettings: vi.fn().mockResolvedValue({
+        popup_enabled: true,
+        sound_enabled: true,
+        phone_cooldown_secs: 300,
+        voice_phone_provider: 'PushPlus',
+        voice_phone_enabled: false,
+        proxy_mode: { kind: 'custom_proxy', url: 'socks5h://***@proxy.example.com:1080' },
+        theme: 'dark',
+        personal_readonly_api_enabled: false,
+      }),
+      getSecretStatus,
+      saveSettings,
+    });
+
+    render(<App bridge={bridge} />);
+    expect(await screen.findByTestId('startup-recovery-banner')).toBeInTheDocument();
+    await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
+    await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
+
+    const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
+    expect(await within(drawer).findByTestId('custom-proxy-decrypt-warning')).toBeInTheDocument();
+
+    const input = within(drawer).getByLabelText('自定义代理地址');
+    await user.clear(input);
+    await user.type(input, 'socks5h://alice:pw@127.0.0.1:1080');
+    await user.click(within(drawer).getByRole('button', { name: '应用' }));
+
+    expect(saveSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        proxy_mode: { kind: 'custom_proxy', url: 'socks5h://alice:pw@127.0.0.1:1080' },
+      }),
+    );
+    await waitFor(() => {
+      expect(within(drawer).queryByTestId('custom-proxy-decrypt-warning')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('startup-recovery-banner')).not.toBeInTheDocument();
+  }, 15000);
+
   it('syncs active Futures symbol to 数据与异动 when clicking 交易数据 or 全部异动 (#197)', async () => {
     const user = userEvent.setup();
     const baseBridge = createMockBridge();
@@ -6865,7 +6970,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.type(proxyInput, '127.0.0.1:7890');
     const callCountBefore = vi.mocked(bridge.saveSettings).mock.calls.length;
     await user.click(screen.getByRole('button', { name: '应用' }));
-    expect(await screen.findByText(/必须以 http:\/\/、https:\/\/ 或 socks5:\/\/ 开头/)).toBeInTheDocument();
+    expect(await screen.findByText(/必须以 http:\/\/、https:\/\/、socks5:\/\/ 或 socks5h:\/\/ 开头/)).toBeInTheDocument();
     expect(vi.mocked(bridge.saveSettings).mock.calls.length).toBe(callCountBefore);
   }, 15000);
 

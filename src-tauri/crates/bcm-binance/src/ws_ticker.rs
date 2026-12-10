@@ -1150,7 +1150,7 @@ fn parse_proxy_url_spec(proxy_url: &str) -> Result<ProxySpec, String> {
     let scheme = match parsed.scheme().to_ascii_lowercase().as_str() {
         "http" => ProxyScheme::Http,
         "https" => ProxyScheme::Https,
-        "socks5" | "socks5h" | "socks" => ProxyScheme::Socks5,
+        "socks5" | "socks5h" => ProxyScheme::Socks5,
         other => return Err(format!("unsupported proxy scheme: {other}")),
     };
     let host = parsed
@@ -2922,5 +2922,16 @@ mod tests {
         reset_ws_prefer_fallback_proxy();
         assert!(!WS_PREFER_FALLBACK_PROXY.load(std::sync::atomic::Ordering::SeqCst));
         assert!(WS_FALLBACK_PROXY_SIG.read().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_parse_proxy_url_spec_accepts_socks5h_and_rejects_bare_socks() {
+        let ok = parse_proxy_url_spec("socks5h://alice:pw@127.0.0.1:1080")
+            .expect("socks5h must be accepted");
+        assert_eq!(ok.scheme, ProxyScheme::Socks5);
+        assert!(
+            parse_proxy_url_spec("socks://127.0.0.1:1080").is_err(),
+            "ambiguous bare socks:// must be rejected consistently across crates"
+        );
     }
 }

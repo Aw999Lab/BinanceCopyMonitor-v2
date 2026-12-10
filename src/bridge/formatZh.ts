@@ -219,11 +219,11 @@ export function formatUserErrorZh(
   }
 
   if (lower.includes('custom proxy url must not be empty')) {
-    return '自定义代理地址不能为空，请填写 http://、https:// 或 socks5:// 开头的代理地址';
+    return '自定义代理地址不能为空，请填写 http://、https://、socks5:// 或 socks5h:// 开头的代理地址';
   }
 
   if (lower.includes('custom proxy url must start with')) {
-    return '自定义代理地址必须以 http://、https:// 或 socks5:// 开头';
+    return '自定义代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头';
   }
 
   if (lower.includes('invalid custom proxy url')) {

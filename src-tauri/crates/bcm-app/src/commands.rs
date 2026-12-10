@@ -624,6 +624,7 @@ pub struct AppCoreState {
     pub last_system_proxy_sig: StdRwLock<Option<String>>,
     pub startup_warnings: StdRwLock<Vec<String>>,
     pub settings_persistence_locked: AtomicBool,
+    pub custom_proxy_secret_locked: AtomicBool,
     pub anomaly_cfg_persistence_locked: AtomicBool,
     pub strategy_persistence_locked: AtomicBool,
     pub meme_persistence_locked: AtomicBool,
@@ -793,6 +794,81 @@ impl AppCoreState {
         .map_err(|e| e.to_string())
     }
 
+    fn build_fail_closed_pool(
+        default_endpoints: &[&str],
+        timeout: Duration,
+        cooldowns: Arc<EgressCooldownRegistry>,
+    ) -> Result<EndpointPool, String> {
+        let endpoints: Vec<String> = default_endpoints.iter().map(|s| (*s).to_string()).collect();
+        EndpointPool::new_fail_closed_custom_proxy_with_cooldowns(endpoints, timeout, cooldowns)
+            .map_err(|e| e.to_string())
+    }
+
+    fn format_custom_proxy_secret_warning(issue: &bcm_storage::CustomProxySecretIssue) -> String {
+        match issue {
+            bcm_storage::CustomProxySecretIssue::DecryptFailed(detail) => format!(
+                "自定义代理凭据密钥解密失败（{}），已锁定保护原加密配置并阻断直连出网；请在「设置 → 免梯网络」重新填写完整代理地址或切换网络模式",
+                bcm_core::sanitize_error_for_ui(detail)
+            ),
+            bcm_storage::CustomProxySecretIssue::MissingSecret => {
+                "自定义代理凭据记录缺失，已锁定保护占位状态并阻断直连出网；请在「设置 → 免梯网络」重新填写完整代理地址或切换网络模式"
+                    .to_string()
+            }
+        }
+    }
+
+    fn is_custom_proxy_startup_warning(msg: &str) -> bool {
+        msg.starts_with("自定义代理凭据") || msg.starts_with("自定义代理配置加载失败")
+    }
+
+    fn build_startup_pools_with_fail_closed(
+        proxy_mode: &ProxyMode,
+        cooldowns: Arc<EgressCooldownRegistry>,
+    ) -> Result<(EndpointPool, EndpointPool, Option<String>), String> {
+        let is_custom = matches!(proxy_mode, ProxyMode::CustomProxy { .. });
+        let (fapi, fapi_err) = match Self::build_fapi_pool(proxy_mode.clone(), cooldowns.clone()) {
+            Ok(p) => (p, None),
+            Err(err) => {
+                let pool = if is_custom {
+                    Self::build_fail_closed_pool(
+                        DEFAULT_FAPI_ENDPOINTS,
+                        Duration::from_secs(4),
+                        cooldowns.clone(),
+                    )?
+                } else {
+                    Self::build_fapi_pool(ProxyMode::DirectFirstAuto, cooldowns.clone())?
+                };
+                (pool, Some(err))
+            }
+        };
+        let (bapi, bapi_err) = match Self::build_bapi_pool(proxy_mode.clone(), cooldowns.clone()) {
+            Ok(p) => (p, None),
+            Err(err) => {
+                let pool = if is_custom {
+                    Self::build_fail_closed_pool(
+                        DEFAULT_BAPI_ENDPOINTS,
+                        Duration::from_secs(BAPI_POOL_TIMEOUT_SECS),
+                        cooldowns,
+                    )?
+                } else {
+                    Self::build_bapi_pool(ProxyMode::DirectFirstAuto, cooldowns)?
+                };
+                (pool, Some(err))
+            }
+        };
+        let pool_warn = if is_custom {
+            fapi_err.or(bapi_err).map(|err| {
+                format!(
+                    "自定义代理配置加载失败（{}），已阻断直连出网以防止真实网络暴露；请在「设置 → 免梯网络」重新配置",
+                    bcm_core::sanitize_error_for_ui(&err)
+                )
+            })
+        } else {
+            None
+        };
+        Ok((fapi, bapi, pool_warn))
+    }
+
     fn hydrate_strategy_state(
         storage: &Storage,
         now_ms: i64,
@@ -933,6 +1009,7 @@ impl AppCoreState {
             ));
         }
         let mut settings_persistence_locked = false;
+        let mut custom_proxy_secret_locked = false;
         let mut anomaly_cfg_persistence_locked = false;
         let mut initial_strategy_logs: VecDeque<StrategyLogEntry> = VecDeque::new();
         let mut initial_meme_error: Option<String> = None;
@@ -942,8 +1019,16 @@ impl AppCoreState {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
 
-        let settings = match storage.load_settings() {
-            Ok(s) => s,
+        let settings = match storage.load_settings_with_status() {
+            Ok(loaded) => {
+                if let Some(issue) = loaded.custom_proxy_secret_issue {
+                    custom_proxy_secret_locked = true;
+                    let msg = Self::format_custom_proxy_secret_warning(&issue);
+                    eprintln!("[bcm-app] {msg}");
+                    startup_warnings.push(msg);
+                }
+                loaded.settings
+            }
             Err(err) => {
                 let msg = format!("启动读取基础配置失败（已回退内存默认值并保护原磁盘数据）: {err}");
                 eprintln!("[bcm-app] {msg}");
@@ -1029,15 +1114,14 @@ impl AppCoreState {
         let initial_sys_sig = bcm_binance::current_system_proxy_signature();
         let initial_deriv_pool = DerivativesHttpPool::new(&settings.proxy_mode);
         let egress_cooldowns = EgressCooldownRegistry::new();
-        // Preserve on-disk DB even if persisted CustomProxy URL was malformed; fall back pool safely.
-        let pool = match Self::build_fapi_pool(settings.proxy_mode.clone(), egress_cooldowns.clone()) {
-            Ok(p) => p,
-            Err(_) => Self::build_fapi_pool(ProxyMode::DirectFirstAuto, egress_cooldowns.clone())?,
-        };
-        let bapi = match Self::build_bapi_pool(settings.proxy_mode.clone(), egress_cooldowns.clone()) {
-            Ok(p) => p,
-            Err(_) => Self::build_bapi_pool(ProxyMode::DirectFirstAuto, egress_cooldowns.clone())?,
-        };
+        let (pool, bapi, pool_warn) =
+            Self::build_startup_pools_with_fail_closed(&settings.proxy_mode, egress_cooldowns.clone())?;
+        if let Some(msg) = pool_warn {
+            if !custom_proxy_secret_locked {
+                eprintln!("[bcm-app] {msg}");
+                startup_warnings.push(msg);
+            }
+        }
         let (ticker_tx, _) = broadcast::channel(256);
         let (anomaly_ws_tx, anomaly_ws_rx) = mpsc::channel(256);
         let (anomaly_ws_status_tx, _) = watch::channel(AnomalyWsStatus::default());
@@ -1137,6 +1221,7 @@ impl AppCoreState {
             last_system_proxy_sig: StdRwLock::new(initial_sys_sig),
             startup_warnings: StdRwLock::new(startup_warnings),
             settings_persistence_locked: AtomicBool::new(settings_persistence_locked),
+            custom_proxy_secret_locked: AtomicBool::new(custom_proxy_secret_locked),
             anomaly_cfg_persistence_locked: AtomicBool::new(anomaly_cfg_persistence_locked),
             strategy_persistence_locked: AtomicBool::new(strategy_persistence_locked),
             meme_persistence_locked: AtomicBool::new(meme_persistence_locked),
@@ -1221,36 +1306,39 @@ impl AppCoreState {
                 Storage::open(&target_for_io, cipher)
                     .map_err(|e| sanitize_db_error_summary(&e.to_string()))?,
             );
-            let settings = disk_storage.load_settings().map_err(|e| e.to_string())?;
+            let loaded_settings = disk_storage
+                .load_settings_with_status()
+                .map_err(|e| e.to_string())?;
+            let settings = loaded_settings.settings;
+            let proxy_secret_issue = loaded_settings.custom_proxy_secret_issue;
             let anomaly_cfg = disk_storage.get_anomaly_config().map_err(|e| e.to_string())?;
             let price_rules = disk_storage.list_price_alert_rules().map_err(|e| e.to_string())?;
             let watched_traders = disk_storage.list_watched_traders().map_err(|e| e.to_string())?;
             let strategy_hydrated = Self::hydrate_strategy_state(&disk_storage, now_ms);
             let meme_hydrated = Self::hydrate_meme_state(&disk_storage);
             let proxy_changed = prev_proxy.as_ref() != Some(&settings.proxy_mode);
+            let mut proxy_warnings: Vec<String> = Vec::new();
+            if let Some(ref issue) = proxy_secret_issue {
+                proxy_warnings.push(Self::format_custom_proxy_secret_warning(issue));
+            }
             let rebuilt_pools = if proxy_changed {
-                let new_pool = Arc::new(
-                    match Self::build_fapi_pool(settings.proxy_mode.clone(), cooldowns.clone()) {
-                        Ok(p) => p,
-                        Err(_) => {
-                            Self::build_fapi_pool(ProxyMode::DirectFirstAuto, cooldowns.clone())?
-                        }
-                    },
-                );
-                let new_bapi = Arc::new(
-                    match Self::build_bapi_pool(settings.proxy_mode.clone(), cooldowns.clone()) {
-                        Ok(p) => p,
-                        Err(_) => Self::build_bapi_pool(ProxyMode::DirectFirstAuto, cooldowns)?,
-                    },
-                );
+                let (new_pool, new_bapi, pool_warn) =
+                    Self::build_startup_pools_with_fail_closed(&settings.proxy_mode, cooldowns)?;
+                if let Some(msg) = pool_warn {
+                    if proxy_secret_issue.is_none() {
+                        proxy_warnings.push(msg);
+                    }
+                }
                 let cg_prepared = DerivativesHttpPool::build_cg_client_for(&settings.proxy_mode);
-                Some((new_pool, new_bapi, cg_prepared))
+                Some((Arc::new(new_pool), Arc::new(new_bapi), cg_prepared))
             } else {
                 None
             };
             Ok::<_, String>((
                 disk_storage,
                 settings,
+                proxy_secret_issue.is_some(),
+                proxy_warnings,
                 anomaly_cfg,
                 price_rules,
                 watched_traders,
@@ -1265,6 +1353,8 @@ impl AppCoreState {
         let (
             disk_storage,
             settings,
+            proxy_secret_locked,
+            proxy_warnings,
             anomaly_cfg,
             price_rules,
             watched_traders,
@@ -1334,6 +1424,8 @@ impl AppCoreState {
 
         self.db_degraded.store(false, Ordering::SeqCst);
         self.settings_persistence_locked.store(false, Ordering::SeqCst);
+        self.custom_proxy_secret_locked
+            .store(proxy_secret_locked, Ordering::SeqCst);
         self.anomaly_cfg_persistence_locked.store(false, Ordering::SeqCst);
         self.strategy_persistence_locked.store(strat_locked, Ordering::SeqCst);
         self.meme_persistence_locked.store(meme_locked, Ordering::SeqCst);
@@ -1341,7 +1433,14 @@ impl AppCoreState {
             *s = None;
         }
         if let Ok(mut w) = self.startup_warnings.write() {
-            w.retain(|msg| !msg.contains("只读保护态"));
+            w.retain(|msg| {
+                !msg.contains("只读保护态") && !Self::is_custom_proxy_startup_warning(msg)
+            });
+            for msg in proxy_warnings {
+                if !w.contains(&msg) {
+                    w.push(msg);
+                }
+            }
             if let Some(v) = newer_ver {
                 let ver_warn = format!(
                     "检测到本地数据库架构版本 (v{v}) 高于当前客户端版本，为避免降级覆盖新版数据结构，建议升级客户端至最新版本"
@@ -3074,6 +3173,17 @@ impl AppCoreState {
         }
         let prev_proxy = self.get_settings_sync().map(|s| s.proxy_mode).ok();
         let settings = Self::preserve_redacted_custom_proxy(settings, prev_proxy.as_ref());
+        if self.custom_proxy_secret_locked.load(Ordering::SeqCst)
+            && matches!(
+                settings.proxy_mode,
+                ProxyMode::CustomProxy { ref url } if bcm_core::url_has_redacted_userinfo(url)
+            )
+        {
+            return Err(
+                "自定义代理凭据解密失败，已锁定保护原加密配置；请在「免梯网络」重新填写完整代理地址或切换网络模式"
+                    .into(),
+            );
+        }
         let popup_enabled = settings.popup_enabled;
         let settings_for_emit = Self::redact_settings_for_frontend(&settings);
         let proxy_changed = prev_proxy.as_ref() != Some(&settings.proxy_mode);
@@ -3112,6 +3222,10 @@ impl AppCoreState {
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
             *cache = settings.clone();
+        }
+        self.custom_proxy_secret_locked.store(false, Ordering::SeqCst);
+        if let Ok(mut w) = self.startup_warnings.write() {
+            w.retain(|msg| !Self::is_custom_proxy_startup_warning(msg));
         }
 
         if let Some((new_pool, new_bapi, (cg_sig, cg_client))) = prepared {
@@ -3241,7 +3355,13 @@ impl AppCoreState {
         let (has_binance_testnet_api_secret, binance_testnet_api_secret_masked) =
             mask_key("binance_testnet_api_secret");
         let (has_ai_filter_api_key, ai_filter_api_key_masked) = mask_key("ai_filter_api_key");
-        let failed_keys: Vec<String> = decrypt_errors.into_iter().map(|(k, _)| k).collect();
+        let _ = self.read_secret_checked("custom_proxy_url", &mut decrypt_errors);
+        let mut failed_keys: Vec<String> = decrypt_errors.into_iter().map(|(k, _)| k).collect();
+        if self.custom_proxy_secret_locked.load(Ordering::SeqCst)
+            && !failed_keys.iter().any(|k| k == "custom_proxy_url")
+        {
+            failed_keys.push("custom_proxy_url".to_string());
+        }
 
         Ok(SecretStatus {
             has_feishu_webhook,
@@ -4425,17 +4545,19 @@ fn plan_updater_passes(
             let trimmed = url.trim();
             if trimmed.is_empty() {
                 return Err(
-                    "在线更新代理地址不能为空，请填写 http://、https:// 或 socks5:// 开头的代理地址"
+                    "在线更新代理地址不能为空，请填写 http://、https://、socks5:// 或 socks5h:// 开头的代理地址"
                         .into(),
                 );
             }
-            let has_scheme = trimmed.starts_with("http://")
-                || trimmed.starts_with("https://")
-                || trimmed.starts_with("socks5://")
-                || trimmed.starts_with("socks5h://");
+            let lower = trimmed.to_ascii_lowercase();
+            let has_scheme = lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("socks5://")
+                || lower.starts_with("socks5h://");
             if !has_scheme {
                 return Err(
-                    "在线更新代理地址必须以 http://、https:// 或 socks5:// 开头".into(),
+                    "在线更新代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头"
+                        .into(),
                 );
             }
             if bcm_core::url_has_redacted_userinfo(trimmed) {
@@ -9573,5 +9695,200 @@ mod tests {
         assert!(!same_info.supported);
         assert!(!same_info.update_available);
         assert_eq!(same_info.latest_version, None);
+    }
+
+    #[tokio::test]
+    async fn test_from_storage_custom_proxy_failures_fail_closed_with_warnings_and_lock() {
+        use bcm_storage::{SecretCipher, StorageError};
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use tokio::io::AsyncWriteExt;
+
+        struct ToggleFailCipher {
+            fail_open: AtomicBool,
+        }
+        impl SecretCipher for ToggleFailCipher {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, ciphertext: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
+                if self.fail_open.load(AtomicOrdering::SeqCst) {
+                    return Err(StorageError::SecretDecryptFailed);
+                }
+                Ok(zeroize::Zeroizing::new(ciphertext.to_vec()))
+            }
+        }
+
+        // Start a local mock Binance server that records if any direct request ever leaks through.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local server");
+        let addr = listener.local_addr().expect("local addr");
+        let leaked_direct = Arc::new(AtomicBool::new(false));
+        let leaked_flag = leaked_direct.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                leaked_flag.store(true, AtomicOrdering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        // Case 1: CustomProxy secret decryption fails on startup -> must NOT downgrade to DirectFirstAuto.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("custom_proxy_fail_closed.sqlite3");
+        let cipher = Arc::new(ToggleFailCipher {
+            fail_open: AtomicBool::new(false),
+        });
+        {
+            let store = Storage::open(&db_path, cipher.clone()).expect("open");
+            store
+                .save_settings(&AppSettings {
+                    proxy_mode: ProxyMode::CustomProxy {
+                        url: "socks5h://alice:s3cr3t@127.0.0.1:1080".into(),
+                    },
+                    ..AppSettings::default()
+                })
+                .expect("save custom proxy");
+        }
+
+        cipher.fail_open.store(true, AtomicOrdering::SeqCst);
+        let reopened_store = Arc::new(Storage::open(&db_path, cipher.clone()).expect("reopen"));
+        let state = AppCoreState::from_storage(reopened_store).expect("from_storage");
+
+        let loaded_settings = state.get_settings_sync().expect("get_settings_sync");
+        assert_eq!(
+            loaded_settings.proxy_mode,
+            ProxyMode::CustomProxy {
+                url: "socks5h://***@127.0.0.1:1080".into(),
+            },
+            "startup must keep redacted CustomProxy instead of downgrading to DirectFirstAuto"
+        );
+
+        let warnings = state
+            .get_runtime_profile_info()
+            .startup_warnings
+            .expect("startup_warnings must include custom proxy decryption warning");
+        assert!(
+            warnings.iter().any(|w| w.contains("自定义代理")),
+            "expected custom proxy warning in startup_warnings, got: {warnings:?}"
+        );
+
+        let fapi_pool = state.endpoint_pool.read().await.clone();
+        let bapi_pool = state.bapi_pool.read().await.clone();
+        assert!(
+            matches!(fapi_pool.proxy_mode(), ProxyMode::CustomProxy { .. }),
+            "fapi_pool must remain in CustomProxy fail-closed mode, got {:?}",
+            fapi_pool.proxy_mode()
+        );
+        assert!(
+            matches!(bapi_pool.proxy_mode(), ProxyMode::CustomProxy { .. }),
+            "bapi_pool must remain in CustomProxy fail-closed mode, got {:?}",
+            bapi_pool.proxy_mode()
+        );
+        assert!(
+            !leaked_direct.load(AtomicOrdering::SeqCst),
+            "fail-closed CustomProxy pool must never make direct requests"
+        );
+
+        let secret_status = state
+            .get_secret_status_sync()
+            .expect("get_secret_status_sync");
+        assert!(
+            secret_status
+                .undecryptable_keys
+                .as_deref()
+                .unwrap_or(&[])
+                .contains(&"custom_proxy_url".to_string()),
+            "secret status must expose custom_proxy_url in undecryptable_keys: {secret_status:?}"
+        );
+
+        // Saving settings while proxy still carries redacted placeholder must be blocked to protect sealed secret.
+        let lock_err = state
+            .apply_and_save_settings(AppSettings {
+                theme: bcm_core::ThemeMode::Light,
+                ..loaded_settings.clone()
+            })
+            .await
+            .expect_err("locked custom proxy secret must block saving redacted proxy");
+        assert!(
+            lock_err.contains("锁定保护"),
+            "expected lock protection error, got: {lock_err}"
+        );
+
+        // Explicitly re-entering a valid proxy clears lock and removes custom-proxy startup warning.
+        state
+            .apply_and_save_settings(AppSettings {
+                proxy_mode: ProxyMode::CustomProxy {
+                    url: "socks5h://bob:newpass@127.0.0.1:1080".into(),
+                },
+                ..loaded_settings
+            })
+            .await
+            .expect("explicit new proxy must save and unlock");
+        assert!(!state.custom_proxy_secret_locked.load(AtomicOrdering::SeqCst));
+        let warnings_after = state
+            .get_runtime_profile_info()
+            .startup_warnings
+            .unwrap_or_default();
+        assert!(
+            !warnings_after.iter().any(|w| w.contains("自定义代理")),
+            "custom proxy warning must clear after explicit reconfiguration: {warnings_after:?}"
+        );
+
+        // Case 2: Malformed CustomProxy URL on disk (remote http with credentials) -> must fail closed, never DirectFirstAuto.
+        let malformed_store = Arc::new(
+            Storage::open_in_memory(bcm_storage::platform_cipher_in_memory().expect("cipher"))
+                .expect("mem storage"),
+        );
+        malformed_store
+            .save_settings(&AppSettings {
+                proxy_mode: ProxyMode::CustomProxy {
+                    url: "http://bob:pw@proxy.example.com:8080".into(),
+                },
+                ..AppSettings::default()
+            })
+            .expect("save raw settings");
+        let malformed_state = AppCoreState::from_storage(malformed_store).expect("from_storage");
+        let malformed_fapi = malformed_state.endpoint_pool.read().await.clone();
+        assert!(
+            matches!(malformed_fapi.proxy_mode(), ProxyMode::CustomProxy { .. }),
+            "malformed CustomProxy must stay in CustomProxy fail-closed mode"
+        );
+        let malformed_warnings = malformed_state
+            .get_runtime_profile_info()
+            .startup_warnings
+            .expect("startup_warnings must surface malformed custom proxy warning");
+        assert!(
+            malformed_warnings.iter().any(|w| w.contains("自定义代理")),
+            "expected malformed custom proxy warning, got: {malformed_warnings:?}"
+        );
+
+        #[cfg(desktop)]
+        {
+            assert!(
+                plan_updater_passes(
+                    &ProxyMode::CustomProxy {
+                        url: "SOCKS5H://127.0.0.1:1080".into(),
+                    },
+                    true,
+                )
+                .is_ok(),
+                "updater must accept case-insensitive socks5h://"
+            );
+            assert!(
+                plan_updater_passes(
+                    &ProxyMode::CustomProxy {
+                        url: "socks://127.0.0.1:1080".into(),
+                    },
+                    true,
+                )
+                .is_err(),
+                "updater must reject bare socks://"
+            );
+        }
+        let _ = addr;
+
+        srv.abort();
     }
 }
