@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildReleaseNotes,
   buildUpdaterSummary,
+  collectCommitsSince,
   findNonChineseUserCommits,
   readAndroidSigningMode,
 } from './generate-release-notes.mjs';
@@ -201,5 +202,76 @@ describe('generate-release-notes', () => {
         strictZh: true,
       }),
     ).toThrow(/5555555/);
+  });
+
+  it('collectCommitsSince defaults to collecting up to 300 commits (aligned with collect-release-issues) (#455)', () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-release-commits-limit-'));
+    try {
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      };
+      const runGit = (args) =>
+        execFileSync('git', args, { cwd: tmpRepo, env: gitEnv, stdio: 'pipe' });
+
+      runGit(['init']);
+      const stream = [
+        'blob',
+        'mark :1',
+        'data 2',
+        '0\n',
+        'commit refs/heads/main',
+        'mark :2',
+        'author Test <test@example.com> 1700000000 +0000',
+        'committer Test <test@example.com> 1700000000 +0000',
+        'data 11',
+        'chore: init',
+        'M 100644 :1 log.txt',
+        '',
+      ];
+      let prevMark = 2;
+      for (let i = 1; i <= 120; i += 1) {
+        const msg = `fix(core): commit #${i}`;
+        const mark = i + 2;
+        stream.push(
+          `commit refs/heads/main`,
+          `mark :${mark}`,
+          `author Test <test@example.com> ${1700000000 + i} +0000`,
+          `committer Test <test@example.com> ${1700000000 + i} +0000`,
+          `data ${Buffer.byteLength(msg, 'utf8')}`,
+          msg,
+          `from :${prevMark}`,
+          `M 100644 :1 log.txt`,
+          '',
+        );
+        prevMark = mark;
+      }
+      execFileSync('git', ['fast-import', '--quiet'], {
+        cwd: tmpRepo,
+        env: gitEnv,
+        input: `${stream.join('\n')}\n`,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      runGit(['checkout', '-f', 'main']);
+      const rootSha = execFileSync('git', ['rev-list', '--max-parents=0', 'HEAD'], {
+        cwd: tmpRepo,
+        encoding: 'utf8',
+      }).trim();
+      runGit(['tag', 'v0.1.0', rootSha]);
+
+      const prevCwd = process.cwd();
+      process.chdir(tmpRepo);
+      try {
+        const commits = collectCommitsSince('v0.1.0', 'HEAD');
+        expect(commits).toHaveLength(120);
+      } finally {
+        process.chdir(prevCwd);
+      }
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
   });
 });

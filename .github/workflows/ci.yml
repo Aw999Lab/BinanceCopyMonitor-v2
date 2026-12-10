@@ -21,6 +21,7 @@ jobs:
   detect-changes:
     name: Detect Changed Subsystems
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
       run_frontend: ${{ steps.filter.outputs.run_frontend }}
@@ -65,6 +66,7 @@ jobs:
   verify-privacy:
     name: Privacy & Redaction Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -103,6 +105,7 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.run_frontend == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -122,19 +125,12 @@ jobs:
           npm run build:vite
           node scripts/dogfood/lib/redact.test.mjs
 
-      - name: Upload built frontend dist for Rust targets
-        if: needs.detect-changes.outputs.run_rust == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: frontend-dist
-          path: dist
-          retention-days: 1
-
   verify-windows-scripts:
     name: Windows Scripts Gate (No Rust)
     needs: detect-changes
     if: needs.detect-changes.outputs.run_windows_scripts == 'true' && needs.detect-changes.outputs.run_rust != 'true'
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -153,7 +149,7 @@ jobs:
 
   verify-windows:
     name: Windows (amd64 + arm64) Gates
-    needs: [detect-changes, verify-frontend]
+    needs: detect-changes
     if: needs.detect-changes.outputs.run_rust == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
@@ -180,14 +176,10 @@ jobs:
           workspaces: "src-tauri -> target"
           key: win-amd64
 
-      - name: Download prebuilt frontend dist
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: frontend-dist
-          path: dist
-
-      - name: Install script test dependencies
-        run: npm ci
+      - name: Install script test dependencies & build frontend dist
+        run: |
+          npm ci
+          npm run build:vite
 
       - name: Run Windows scripts tests, Rust workspace tests, and Clippy
         shell: pwsh
@@ -202,11 +194,12 @@ jobs:
       - name: Verify Windows amd64 & arm64 custom-protocol release compilation
         run: |
           cargo check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc -p bcm-app --bin binance-copy-monitor --release --features custom-protocol
+          cargo clippy --manifest-path src-tauri/Cargo.toml --target aarch64-pc-windows-msvc --workspace --all-targets -- -D warnings
           cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-pc-windows-msvc -p bcm-app --bin binance-copy-monitor --release --features custom-protocol
 
   verify-linux:
     name: Linux (${{ matrix.arch }} Ubuntu WebKitGTK) Gates
-    needs: [detect-changes, verify-frontend]
+    needs: detect-changes
     if: needs.detect-changes.outputs.run_rust == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -247,11 +240,16 @@ jobs:
           workspaces: "src-tauri -> target"
           key: linux-${{ matrix.arch }}
 
-      - name: Download prebuilt frontend dist
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          name: frontend-dist
-          path: dist
+          node-version: "22"
+          cache: "npm"
+
+      - name: Build frontend dist for Tauri compilation
+        run: |
+          npm ci
+          npm run build:vite
 
       - name: Run Rust workspace tests, Clippy, and custom-protocol check on Linux
         run: |
@@ -261,7 +259,7 @@ jobs:
 
   verify-macos:
     name: macOS (Apple Silicon + Intel) Gates
-    needs: [detect-changes, verify-frontend]
+    needs: detect-changes
     if: needs.detect-changes.outputs.run_rust == 'true'
     runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","macOS","ARM64","macmini-m6"]' || '"macos-latest"') }}
     timeout-minutes: 45
@@ -283,11 +281,16 @@ jobs:
           workspaces: "src-tauri -> target"
           key: macos-arm64
 
-      - name: Download prebuilt frontend dist
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: Setup Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          name: frontend-dist
-          path: dist
+          node-version: "22"
+          cache: "npm"
+
+      - name: Build frontend dist for Tauri compilation
+        run: |
+          npm ci
+          npm run build:vite
 
       - name: Run Rust workspace tests, Clippy, and dual-arch macOS check
         run: |
@@ -298,9 +301,10 @@ jobs:
 
   verify-android:
     name: Android (aarch64-linux-android) Clippy & Gradle Gate
-    needs: [detect-changes, verify-frontend]
+    needs: detect-changes
     if: needs.detect-changes.outputs.run_android == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -376,21 +380,10 @@ jobs:
           restore-keys: |
             android-gradle-${{ runner.os }}-
 
-      - name: Download prebuilt frontend dist
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: frontend-dist
-          path: dist
-
-      - name: Install pinned @tauri-apps/cli only
-        shell: bash
+      - name: Install Tauri CLI dependencies & build frontend dist
         run: |
-          set -euo pipefail
-          TAURI_CLI_VER=$(node -p "require('./package-lock.json').packages['node_modules/@tauri-apps/cli'].version")
-          TAURI_CLI_DIR="$RUNNER_TEMP/tauri-cli"
-          mkdir -p "$TAURI_CLI_DIR"
-          npm install --no-save --no-audit --no-fund --ignore-scripts --prefix "$TAURI_CLI_DIR" "@tauri-apps/cli@$TAURI_CLI_VER"
-          echo "$TAURI_CLI_DIR/node_modules/.bin" >> "$GITHUB_PATH"
+          npm ci
+          npm run build:vite
 
       - name: Run Android workspace check, Clippy (-D warnings), and Tauri Android init/APK build
         run: |
@@ -400,7 +393,7 @@ jobs:
           cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android -p bcm-app --lib --release --features custom-protocol
           bash scripts/configure-gradle-network.sh
           for attempt in 1 2 3; do
-            if tauri android init --ci --skip-targets-install; then
+            if npx tauri android init --ci --skip-targets-install; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -413,7 +406,7 @@ jobs:
           done
           CFG_SKIP_BUILD='{"build":{"beforeBuildCommand":""}}'
           for attempt in 1 2 3; do
-            if tauri android build --apk --target aarch64 --ci -c "$CFG_SKIP_BUILD"; then
+            if npx tauri android build --apk --target aarch64 --ci -c "$CFG_SKIP_BUILD"; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then

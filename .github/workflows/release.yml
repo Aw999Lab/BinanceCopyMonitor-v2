@@ -21,9 +21,81 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  build-frontend:
+    name: Build Shared Frontend Dist & Release Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - run: npm ci
+
+      - name: Validate release tag, manifest versions, and dispatch safety gate
+        env:
+          RAW_REF: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$RAW_REF" != v* ]]; then RAW_REF="$INPUT_TAG"; fi
+          RAW_REF="$(printf '%s' "$RAW_REF" | tr -d '[:space:]')"
+          if [[ ! "$RAW_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: $RAW_REF" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
+            node scripts/verify-release-version.mjs --tag "$RAW_REF"
+          elif [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
+            git fetch origin main --quiet
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::Refusing manual release dispatch: commit $GITHUB_SHA is not an ancestor of origin/main." >&2
+              exit 1
+            fi
+            CI_JSON=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "ci.yml" --branch main --commit "$GITHUB_SHA" --status completed --limit 1 --json status,conclusion,url)
+            node -e '
+              const runs = JSON.parse(process.argv[1] || "[]");
+              const sha = process.argv[2];
+              if (!Array.isArray(runs) || runs.length === 0) {
+                console.error(`::error::Refusing manual release dispatch: no completed ci.yml run found on main for ${sha}.`);
+                process.exit(1);
+              }
+              if (runs[0].conclusion !== "success") {
+                console.error(`::error::Refusing manual release dispatch: ci.yml conclusion for ${sha} is ${runs[0].conclusion} (${runs[0].url || ""}).`);
+                process.exit(1);
+              }
+              console.log(`Dispatch CI gate passed: ${runs[0].url}`);
+            ' "$CI_JSON" "$GITHUB_SHA"
+          fi
+
+      - name: Build shared frontend dist & verify static invariants
+        run: |
+          npm run build
+          node scripts/check-invariants.mjs
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: frontend-dist
+          path: dist
+          retention-days: 1
+
   build-windows:
     name: Build Windows (${{ matrix.arch }})
+    needs: [build-frontend]
     runs-on: windows-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -52,6 +124,12 @@ jobs:
 
       - run: npm ci
 
+      - name: Download shared frontend dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: frontend-dist
+          path: dist
+
       - name: Build Windows Tauri Release & NSIS Installer
         shell: pwsh
         env:
@@ -73,19 +151,24 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $ver = $rawRef.TrimStart('v')
+          $nsisDir = "src-tauri/target/$($env:RUST_TARGET)/release/bundle/nsis"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "dist-release"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $nsisDir
           $cfg = @{
             version = $ver
+            build   = @{ beforeBuildCommand = "" }
             bundle  = @{ createUpdaterArtifacts = $true }
-          } | ConvertTo-Json -Compress
+          } | ConvertTo-Json -Compress -Depth 4
           npx tauri build --target $env:RUST_TARGET --bundles nsis -c $cfg
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
           Copy-Item "src-tauri/target/$($env:RUST_TARGET)/release/binance-copy-monitor.exe" "dist-release/BinanceCopyMonitor-v2-windows-$($env:TARGET_ARCH).exe"
-          $setup = Get-ChildItem "src-tauri/target/$($env:RUST_TARGET)/release/bundle/nsis/*.exe" | Select-Object -First 1
-          if ($null -eq $setup) { throw "Missing NSIS setup installer (*.exe)" }
+          $verEsc = [regex]::Escape($ver)
+          $setup = Get-ChildItem -Path $nsisDir -Filter "*.exe" -File | Where-Object { $_.Name -match $verEsc } | Select-Object -First 1
+          if ($null -eq $setup) { throw "Missing NSIS setup installer matching version $ver (*.exe) in $nsisDir" }
           Copy-Item $setup.FullName "dist-release/BinanceCopyMonitor-v2-windows-$($env:TARGET_ARCH)-setup.exe"
-          $sig = Get-ChildItem "src-tauri/target/$($env:RUST_TARGET)/release/bundle/nsis/*.exe.sig" | Select-Object -First 1
-          if ($null -eq $sig) { throw "Missing NSIS updater signature (.exe.sig)" }
+          $sig = Get-ChildItem -Path $nsisDir -Filter "*.exe.sig" -File | Where-Object { $_.Name -match $verEsc } | Select-Object -First 1
+          if ($null -eq $sig) { throw "Missing NSIS updater signature matching version $ver (.exe.sig) in $nsisDir" }
           Copy-Item $sig.FullName "dist-release/BinanceCopyMonitor-v2-windows-$($env:TARGET_ARCH)-setup.exe.sig"
 
       - name: Run Windows amd64 Launch Smoke Gate (Default Profile & Single-Instance)
@@ -138,7 +221,9 @@ jobs:
 
   build-macos:
     name: Build macOS (${{ matrix.arch }})
+    needs: [build-frontend]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -169,6 +254,12 @@ jobs:
 
       - run: npm ci
 
+      - name: Download shared frontend dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: frontend-dist
+          path: dist
+
       - name: Build, Sign & Package macOS App, DMG, Zip, and Updater Archive
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -181,6 +272,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RAW_REF" != v* ]]; then RAW_REF="$INPUT_TAG"; fi
+          RAW_REF="$(printf '%s' "$RAW_REF" | tr -d '[:space:]')"
           if [[ ! "$RAW_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
@@ -189,13 +281,22 @@ jobs:
             node scripts/verify-release-version.mjs --tag "$RAW_REF"
           fi
           VER="${RAW_REF#v}"
-          CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1]}))' "$VER")
+          MACOS_BUNDLE_DIR="src-tauri/target/$RUST_TARGET/release/bundle/macos"
+          rm -rf dist-release "$MACOS_BUNDLE_DIR"
+          CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1], build: {beforeBuildCommand: ""}}))' "$VER")
           npx tauri build --target "$RUST_TARGET" --bundles app -c "$CFG_JSON"
           mkdir -p dist-release
 
-          MACOS_BUNDLE_DIR="src-tauri/target/$RUST_TARGET/release/bundle/macos"
-          APP_BUNDLE=$(ls -d "$MACOS_BUNDLE_DIR/"*.app | head -n 1)
+          APP_BUNDLE="$MACOS_BUNDLE_DIR/BCM Terminal.app"
+          if [ ! -d "$APP_BUNDLE" ]; then
+            APP_BUNDLE=$(ls -d "$MACOS_BUNDLE_DIR/"*.app | head -n 1)
+          fi
           test -d "$APP_BUNDLE"
+          PLIST_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_BUNDLE/Contents/Info.plist")
+          if [ "$PLIST_VER" != "$VER" ]; then
+            echo "macOS .app bundle version mismatch: expected $VER, got $PLIST_VER" >&2
+            exit 1
+          fi
           APP_NAME=$(basename "$APP_BUNDLE")
 
           # Ad-hoc sign BEFORE creating .dmg, .zip, and .app.tar.gz so every shipped bundle has valid signatures
@@ -225,7 +326,9 @@ jobs:
 
   build-linux:
     name: Build Linux (${{ matrix.arch }})
+    needs: [build-frontend]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -266,6 +369,12 @@ jobs:
 
       - run: npm ci
 
+      - name: Download shared frontend dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: frontend-dist
+          path: dist
+
       - name: Build Linux Standalone Binary & DEB Package
         env:
           RAW_REF: ${{ github.ref_name }}
@@ -275,6 +384,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RAW_REF" != v* ]]; then RAW_REF="$INPUT_TAG"; fi
+          RAW_REF="$(printf '%s' "$RAW_REF" | tr -d '[:space:]')"
           if [[ ! "$RAW_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
@@ -283,12 +393,17 @@ jobs:
             node scripts/verify-release-version.mjs --tag "$RAW_REF"
           fi
           VER="${RAW_REF#v}"
-          CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1]}))' "$VER")
+          rm -rf dist-release src-tauri/target/release/bundle/deb
+          CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1], build: {beforeBuildCommand: ""}}))' "$VER")
           npx tauri build --bundles deb -c "$CFG_JSON"
           mkdir -p dist-release
           cp src-tauri/target/release/binance-copy-monitor "dist-release/BinanceCopyMonitor-v2-linux-$TARGET_ARCH"
           chmod +x "dist-release/BinanceCopyMonitor-v2-linux-$TARGET_ARCH"
-          DEB_FILE=$(ls src-tauri/target/release/bundle/deb/*.deb | head -n 1)
+          DEB_FILE=$(find src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name "*${VER}*.deb" | LC_ALL=C sort | head -n 1)
+          if [ -z "$DEB_FILE" ] || [ ! -f "$DEB_FILE" ]; then
+            echo "Missing Linux .deb package matching version $VER" >&2
+            exit 1
+          fi
           cp "$DEB_FILE" "dist-release/BinanceCopyMonitor-v2-linux-$TARGET_ARCH.deb"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -298,7 +413,9 @@ jobs:
 
   build-android:
     name: Build Android (arm64 APK)
+    needs: [build-frontend]
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -365,6 +482,12 @@ jobs:
 
       - run: npm ci
 
+      - name: Download shared frontend dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: frontend-dist
+          path: dist
+
       - name: Initialize & Build Signed Android arm64 APK
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -379,6 +502,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RAW_REF" != v* ]]; then RAW_REF="$INPUT_TAG"; fi
+          RAW_REF="$(printf '%s' "$RAW_REF" | tr -d '[:space:]')"
           if [[ ! "$RAW_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
@@ -387,7 +511,8 @@ jobs:
             node scripts/verify-release-version.mjs --tag "$RAW_REF"
           fi
           VER="${RAW_REF#v}"
-          CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1]}))' "$VER")
+          rm -rf dist-release src-tauri/gen/android/app/build/outputs/apk
+          CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1], build: {beforeBuildCommand: ""}}))' "$VER")
           bash scripts/configure-gradle-network.sh
           for attempt in 1 2 3; do
             if npx tauri android init --ci --skip-targets-install; then
@@ -424,6 +549,7 @@ jobs:
     name: Generate SHA256SUMS & Publish Release
     needs: [build-windows, build-macos, build-linux, build-android]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
       issues: read
@@ -445,6 +571,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RAW_REF" != v* ]]; then RAW_REF="$INPUT_TAG"; fi
+          RAW_REF="$(printf '%s' "$RAW_REF" | tr -d '[:space:]')"
           if [[ ! "$RAW_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
@@ -457,6 +584,7 @@ jobs:
       - name: Download all platform artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: assets-*
           path: release-assets
           merge-multiple: true
 
@@ -482,6 +610,21 @@ jobs:
           sha256sum BinanceCopyMonitor-v2-* | sort -k2 | tee SHA256SUMS
           ls -lh
 
+      - name: Summarize Pending Linked Issues for Release Follow-up
+        if: success() && steps.meta.outputs.tag != ''
+        env:
+          RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            EXTRA_ARGS+=(--allow-head-fallback)
+          fi
+          node scripts/collect-release-issues.mjs --tag "$RESOLVED_TAG" --query-gh --summary "$GITHUB_STEP_SUMMARY" --out release-assets/pending-issues.md "${EXTRA_ARGS[@]}" || true
+
       - name: Upload combined release bundle artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -500,18 +643,3 @@ jobs:
             release-assets/BinanceCopyMonitor-v2-*
             release-assets/SHA256SUMS
             release-assets/latest.json
-
-      - name: Summarize Pending Linked Issues for Release Follow-up
-        if: success() && steps.meta.outputs.tag != ''
-        env:
-          RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          EXTRA_ARGS=()
-          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
-            EXTRA_ARGS+=(--allow-head-fallback)
-          fi
-          node scripts/collect-release-issues.mjs --tag "$RESOLVED_TAG" --query-gh --summary "$GITHUB_STEP_SUMMARY" --out release-assets/pending-issues.md "${EXTRA_ARGS[@]}" || true
