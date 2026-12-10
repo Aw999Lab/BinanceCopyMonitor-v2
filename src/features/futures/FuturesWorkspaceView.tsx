@@ -3636,9 +3636,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               ))}
             </select>
           </div>
-          <div className="ob-row" style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-            <span>价格({symbolSpec.quote_asset})</span>
-            <span style={{ textAlign: 'right' }}>数量({symbolSpec.base_asset})</span>
+          <div className="ob-row ob-head-row" style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+            <span title={`价格(${symbolSpec.quote_asset})`}>价格({symbolSpec.quote_asset})</span>
+            <span style={{ textAlign: 'right' }} title={`数量(${symbolSpec.base_asset})`}>
+              数量({symbolSpec.base_asset})
+            </span>
             <span style={{ textAlign: 'right' }}>合计</span>
           </div>
 
@@ -3813,27 +3815,22 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           ) : (
             <div className="num" style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
               <div
+                className="ob-trade-row"
                 style={{
-                  display: 'grid',
-                  gridTemplateColumns: '1fr 0.8fr 0.9fr',
                   color: 'var(--color-TertiaryText)',
-                  fontSize: 11,
                   paddingBottom: 2,
                 }}
               >
                 <span>价格</span>
-                <span style={{ textAlign: 'right' }}>数量({symbolSpec.base_asset})</span>
+                <span style={{ textAlign: 'right' }} title={`数量(${symbolSpec.base_asset})`}>
+                  数量({symbolSpec.base_asset})
+                </span>
                 <span style={{ textAlign: 'right' }}>时间</span>
               </div>
               {recentTrades.slice(0, 14).map((tr) => (
                 <div
                   key={`${tr.id}-${tr.timestamp_ms}`}
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: '1fr 0.8fr 0.9fr',
-                    fontSize: 11,
-                    lineHeight: '17px',
-                  }}
+                  className="ob-trade-row"
                 >
                   <span
                     style={{

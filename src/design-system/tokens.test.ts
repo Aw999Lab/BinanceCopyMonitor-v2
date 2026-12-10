@@ -299,10 +299,11 @@ describe('Binance design-system layout tokens', () => {
     // Desktop sym-header keeps >= 58px height and expands cleanly if stats ever wrap
     expect(desktopCss).toMatch(/\.sym-header\s*\{[^}]*min-height:\s*58px;[^}]*height:\s*auto;/s);
 
-    // Desktop sym-header-pair compacts select width so all 6 stats fit comfortably on 1440px
+    // Desktop sym-header-pair reserves enough width for long perpetual symbols like 1000PEPEUSDT while staying bounded (#194, #335)
     const selectMatch = desktopCss.match(/\.sym-header-pair\s+select\s*\{[^}]*max-width:\s*(\d+)px;/s);
     expect(selectMatch).not.toBeNull();
-    expect(Number(selectMatch?.[1] ?? 0)).toBeLessThanOrEqual(116);
+    expect(Number(selectMatch?.[1] ?? 0)).toBeGreaterThanOrEqual(156);
+    expect(Number(selectMatch?.[1] ?? 0)).toBeLessThanOrEqual(188);
 
     // Desktop sym-header-price has clear right separation before 标记价格
     expect(desktopCss).toMatch(/\.sym-header-price\s*\{[^}]*padding-right:\s*(?:1\d|[89])px;[^}]*border-right:\s*1px\s+solid/s);
@@ -719,5 +720,36 @@ describe('Binance design-system layout tokens', () => {
     const ohlcLightMatch = css.match(/\[data-theme='light'\]\s+\.ohlc-overlay\s*\{([^}]*)\}/s);
     expect(ohlcLightMatch).not.toBeNull();
     expect(ohlcLightMatch![1]).toMatch(/background:\s*rgba\(255,\s*255,\s*255,/);
+  });
+
+  it('prevents order book and recent-trades header wrapping for long base assets like 1000PEPE and avoids clipping 1000PEPEUSDT selector (#335)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    const mobileIdx = css.indexOf('@media (max-width: 767px)');
+    expect(mobileIdx).toBeGreaterThan(-1);
+    const desktopCss = css.slice(0, mobileIdx);
+
+    const obRowMatch = desktopCss.match(/\.ob-row\s*\{([^}]*)\}/s);
+    expect(obRowMatch).not.toBeNull();
+    expect(obRowMatch![1]).toMatch(/grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(0,\s*1\.1[5-9]fr\)\s+minmax\(0,\s*0\.8[0-9]fr\);/);
+    expect(obRowMatch![1]).toMatch(/gap:\s*4px;/);
+
+    const obSpanMatch = desktopCss.match(/\.ob-row\s+span\s*\{([^}]*)\}/s);
+    expect(obSpanMatch).not.toBeNull();
+    expect(obSpanMatch![1]).toMatch(/white-space:\s*nowrap;/);
+    expect(obSpanMatch![1]).toMatch(/overflow:\s*hidden;/);
+    expect(obSpanMatch![1]).toMatch(/text-overflow:\s*ellipsis;/);
+
+    const obTradeRowMatch = desktopCss.match(/\.ob-trade-row\s*\{([^}]*)\}/s);
+    expect(obTradeRowMatch).not.toBeNull();
+    expect(obTradeRowMatch![1]).toMatch(/grid-template-columns:\s*minmax\(0,\s*0\.9fr\)\s+minmax\(0,\s*1\.1[5-9]fr\)\s+minmax\(0,\s*0\.8[0-9]fr\);/);
+
+    const obTradeSpanMatch = desktopCss.match(/\.ob-trade-row\s+span\s*\{([^}]*)\}/s);
+    expect(obTradeSpanMatch).not.toBeNull();
+    expect(obTradeSpanMatch![1]).toMatch(/white-space:\s*nowrap;/);
+    expect(obTradeSpanMatch![1]).toMatch(/overflow:\s*hidden;/);
+    expect(obTradeSpanMatch![1]).toMatch(/text-overflow:\s*ellipsis;/);
   });
 });

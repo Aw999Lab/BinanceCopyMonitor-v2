@@ -560,10 +560,10 @@ select {
 
 .sym-header-pair select {
   height: 30px;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 700;
   padding: 0 4px 0 6px;
-  max-width: 112px;
+  max-width: 168px;
 }
 
 .sym-header-search-form {
@@ -661,7 +661,8 @@ select {
 
 .ob-row {
   display: grid;
-  grid-template-columns: 1fr 0.9fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: 4px;
   padding: 0 12px;
   height: 20px;
   align-items: center;
@@ -669,7 +670,28 @@ select {
   position: relative;
 }
 
+.ob-head-row {
+  height: 22px;
+  margin-bottom: 2px;
+}
+
 .ob-row span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ob-trade-row {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: 4px;
+  align-items: center;
+  height: 18px;
+  font-size: 11px;
+}
+
+.ob-trade-row span {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

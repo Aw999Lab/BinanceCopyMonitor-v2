@@ -5091,9 +5091,20 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(sizerBtn).toHaveAttribute('aria-expanded', 'false');
   }, 15000);
 
-  it('keeps futures sym-header full-symbol title fallback for custom symbols and compact 资金费率(8h) with HelpTip (#194)', async () => {
+  it('keeps futures sym-header full-symbol title fallback for custom symbols and compact 资金费率(8h) with HelpTip (#194, #335)', async () => {
     const user = userEvent.setup();
     const bridge = createMockBridge();
+    const baseSnapshot = bridge.getFuturesMarketSnapshot;
+    bridge.getFuturesMarketSnapshot = vi.fn().mockImplementation(async (symbol: string, interval: string) => {
+      const snap = await baseSnapshot(symbol, interval);
+      if (symbol === '1000PEPEUSDT') {
+        return {
+          ...snap,
+          spec: { ...snap.spec, base_asset: '1000PEPE', quote_asset: 'USDT' },
+        };
+      }
+      return snap;
+    });
     render(<App bridge={bridge} />);
 
     const selectEl = (await screen.findByRole('combobox', { name: '切换合约交易对' })) as HTMLSelectElement;
@@ -5115,6 +5126,19 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const tipBtn = screen.getByRole('button', { name: '解释：语音电话防骚扰锁' });
     await user.click(tipBtn);
     expect(await screen.findByRole('tooltip')).toBeInTheDocument();
+
+    // Order book and recent-trades headers keep single-line truncation protection and tooltips for 1000PEPE (#335)
+    const obQtyHead = await screen.findByText('数量(1000PEPE)');
+    expect(obQtyHead).toHaveAttribute('title', '数量(1000PEPE)');
+    expect(obQtyHead.closest('.ob-head-row')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: '最新成交' }));
+    const qtyHeads = await screen.findAllByText('数量(1000PEPE)');
+    expect(qtyHeads).toHaveLength(2);
+    expect(qtyHeads.some((el) => el.closest('.ob-head-row'))).toBe(true);
+    const tradeQtyHead = qtyHeads.find((el) => el.closest('.ob-trade-row'));
+    expect(tradeQtyHead).toBeDefined();
+    expect(tradeQtyHead).toHaveAttribute('title', '数量(1000PEPE)');
   }, 15000);
 
   it('persists copy sizer capital, ratio, and stop-loss across tab switches and app restarts (#133)', async () => {
