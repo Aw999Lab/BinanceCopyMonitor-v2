@@ -1554,12 +1554,14 @@ fn parse_bare_or_url_proxy_spec(val: &str, default_scheme: ProxyScheme) -> Optio
     }
 }
 
-fn windows_registry_proxy_spec() -> Option<ProxySpec> {
-    crate::endpoints::read_windows_registry_proxy_server()
-        .and_then(|proxy_str| parse_windows_registry_proxy_spec(&proxy_str))
-}
-
-fn system_proxy_spec() -> Option<ProxySpec> {
+fn resolve_system_proxy_spec_with<FEnv, FReg>(
+    get_env: FEnv,
+    get_reg: FReg,
+) -> Result<Option<ProxySpec>, String>
+where
+    FEnv: Fn(&str) -> Option<String>,
+    FReg: Fn() -> Option<String>,
+{
     for key in [
         "HTTPS_PROXY",
         "https_proxy",
@@ -1568,13 +1570,51 @@ fn system_proxy_spec() -> Option<ProxySpec> {
         "ALL_PROXY",
         "all_proxy",
     ] {
-        if let Ok(val) = std::env::var(key) {
-            if let Some(spec) = parse_bare_or_url_proxy_spec(&val, ProxyScheme::Http) {
-                return Some(spec);
+        if let Some(val) = get_env(key) {
+            if val.trim().is_empty() {
+                continue;
             }
+            return parse_bare_or_url_proxy_spec(&val, ProxyScheme::Http)
+                .map(Some)
+                .ok_or_else(|| format!("invalid system proxy env {key}"));
         }
     }
-    windows_registry_proxy_spec()
+    if let Some(raw) = get_reg() {
+        if !raw.trim().is_empty() {
+            return parse_windows_registry_proxy_spec(&raw)
+                .map(Some)
+                .ok_or_else(|| "invalid windows registry proxy setting".to_string());
+        }
+    }
+    Ok(None)
+}
+
+fn try_system_proxy_spec() -> Result<Option<ProxySpec>, String> {
+    resolve_system_proxy_spec_with(
+        |key| std::env::var(key).ok(),
+        crate::endpoints::read_windows_registry_proxy_server,
+    )
+}
+
+fn system_proxy_spec() -> Option<ProxySpec> {
+    try_system_proxy_spec().ok().flatten()
+}
+
+async fn connect_ws_system_proxy_with_spec(
+    target_url: &str,
+    timeout_dur: Duration,
+    spec_res: Result<Option<ProxySpec>, String>,
+) -> Result<(WebSocketStream<MaybeTlsStream<WsUnderlyingStream>>, bool), String> {
+    if let Some(proxy) = spec_res? {
+        let ws = tokio::time::timeout(timeout_dur, connect_ws_via_proxy(target_url, &proxy))
+            .await
+            .map_err(|_| "ws system proxy connect timed out".to_string())??;
+        return Ok((ws, true));
+    }
+    let ws = tokio::time::timeout(timeout_dur, connect_ws_direct(target_url))
+        .await
+        .map_err(|_| "ws connect timed out".to_string())??;
+    Ok((ws, false))
 }
 
 async fn connect_ws_with_optional_proxy(
@@ -1592,23 +1632,10 @@ async fn connect_ws_with_optional_proxy(
             Ok((ws, true))
         }
         ProxyMode::SystemProxy => {
-            let proxy_opt = tokio::task::spawn_blocking(system_proxy_spec)
+            let spec_res = tokio::task::spawn_blocking(try_system_proxy_spec)
                 .await
-                .ok()
-                .flatten();
-            if let Some(proxy) = proxy_opt {
-                let ws = tokio::time::timeout(
-                    timeout_dur,
-                    connect_ws_via_proxy(target_url, &proxy),
-                )
-                .await
-                .map_err(|_| "ws system proxy connect timed out".to_string())??;
-                return Ok((ws, true));
-            }
-            let ws = tokio::time::timeout(timeout_dur, connect_ws_direct(target_url))
-                .await
-                .map_err(|_| "ws connect timed out".to_string())??;
-            Ok((ws, false))
+                .map_err(|e| format!("system proxy probe failed: {e}"))?;
+            connect_ws_system_proxy_with_spec(target_url, timeout_dur, spec_res).await
         }
         ProxyMode::DirectFirstAuto => {
             let (cur_sig, cur_proxy) = tokio::task::spawn_blocking(|| {
@@ -2977,5 +3004,51 @@ mod tests {
             parse_proxy_url_spec("socks://127.0.0.1:1080").is_err(),
             "ambiguous bare socks:// must be rejected consistently across crates"
         );
+    }
+
+    #[tokio::test]
+    async fn test_system_proxy_invalid_spec_fails_closed_without_direct_ws_fallback() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_srv = Arc::clone(&direct_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind direct");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                direct_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = tokio_tungstenite::accept_async(stream).await;
+            }
+        });
+
+        let bad_env_res = resolve_system_proxy_spec_with(
+            |k| (k == "HTTPS_PROXY").then(|| "socks://127.0.0.1:1080".to_string()),
+            || None,
+        );
+        assert!(bad_env_res.is_err(), "invalid env proxy must return Err");
+
+        let bad_reg_res =
+            resolve_system_proxy_spec_with(|_| None, || Some("http=127.0.0.1:bad_port".to_string()));
+        assert!(bad_reg_res.is_err(), "invalid registry proxy must return Err");
+
+        let err = match connect_ws_system_proxy_with_spec(
+            &format!("ws://{addr}/ws/!miniTicker@arr"),
+            Duration::from_secs(2),
+            bad_env_res,
+        )
+        .await
+        {
+            Ok(_) => panic!("invalid SystemProxy spec must fail closed"),
+            Err(e) => e,
+        };
+        assert!(err.contains("invalid system proxy"), "got: {err}");
+        assert_eq!(
+            direct_hits.load(Ordering::SeqCst),
+            0,
+            "invalid SystemProxy spec must never fall back to direct WS"
+        );
+
+        srv.abort();
     }
 }
