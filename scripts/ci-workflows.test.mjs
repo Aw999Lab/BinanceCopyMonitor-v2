@@ -53,7 +53,17 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
       './scripts/smoke-launch.ps1 -Exe "dist-release/BinanceCopyMonitor-v2-windows-amd64.exe" -Seconds 15 -CheckSecondInstance\n          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
     );
     expect(releaseYml).not.toContain('-CdpBestEffort');
+    expect(releaseYml).toContain('-Seconds 20 -StopAfterSmoke -Port 9334');
+    expect(releaseYml).toContain('-Seconds 20 -StopAfterSmoke -Port 9335');
     expect(releaseYml).toContain('$null -eq $setup');
+
+    const launchSmokePs1 = fs.readFileSync(
+      path.join(REPO_ROOT, 'scripts', 'dogfood', 'launch-smoke.ps1'),
+      'utf8',
+    );
+    expect(launchSmokePs1).toContain('GITHUB_ACTIONS');
+    expect(launchSmokePs1).toContain('HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments');
+    expect(launchSmokePs1).toContain('HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge\\WebView2\\UserDataFolder');
     expect(releaseYml).not.toMatch(/codesign[^\n]*\|\|\s*true/);
     const codesignIdx = releaseYml.indexOf('codesign --force --deep --sign -');
     const hdiutilIdx = releaseYml.indexOf('hdiutil create');
