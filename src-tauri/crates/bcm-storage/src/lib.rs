@@ -77,11 +77,14 @@ pub struct WatchedSquareCreatorRecord {
     pub added_at_ms: i64,
 }
 
+pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+
 pub struct Storage {
     conn: Mutex<Connection>,
     cipher: Arc<dyn SecretCipher>,
     db_read_ops: AtomicU64,
     db_write_ops: AtomicU64,
+    newer_schema_version: Option<i64>,
 }
 
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5000;
@@ -247,7 +250,7 @@ impl Storage {
     }
 
     fn init_connection_classified(
-        conn: Connection,
+        mut conn: Connection,
         cipher: Arc<dyn SecretCipher>,
     ) -> OpenOutcome {
         if let Err(e) = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS)) {
@@ -261,126 +264,6 @@ impl Storage {
             PRAGMA journal_size_limit = 67108864;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
-
-            CREATE TABLE IF NOT EXISTS kv_settings (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                json TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS secrets (
-                key TEXT PRIMARY KEY,
-                ciphertext BLOB NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS alert_logs (
-                id TEXT PRIMARY KEY,
-                timestamp_ms INTEGER NOT NULL,
-                event_json TEXT NOT NULL,
-                channels_json TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_alert_logs_timestamp_desc
-                ON alert_logs (timestamp_ms DESC);
-
-            CREATE TABLE IF NOT EXISTS watched_traders (
-                portfolio_id TEXT PRIMARY KEY,
-                nickname TEXT NOT NULL,
-                avatar_url TEXT,
-                tier TEXT NOT NULL,
-                alerts_enabled INTEGER NOT NULL,
-                phone_call_enabled INTEGER NOT NULL,
-                added_at_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS trader_snapshots (
-                portfolio_id TEXT PRIMARY KEY,
-                snapshot_json TEXT NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_trader_snapshots_updated_desc
-                ON trader_snapshots (updated_at_ms DESC);
-
-            CREATE TABLE IF NOT EXISTS kv_anomaly_config (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                json TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS price_alert_rules (
-                id TEXT PRIMARY KEY,
-                created_at_ms INTEGER NOT NULL,
-                rule_json TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_price_alert_rules_created_desc
-                ON price_alert_rules (created_at_ms DESC);
-
-            CREATE TABLE IF NOT EXISTS elf_anomalies (
-                id TEXT PRIMARY KEY,
-                timestamp_ms INTEGER NOT NULL,
-                item_json TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_elf_anomalies_timestamp_desc
-                ON elf_anomalies (timestamp_ms DESC);
-
-            CREATE TABLE IF NOT EXISTS watched_square_creators (
-                author_id TEXT PRIMARY KEY,
-                username TEXT NOT NULL,
-                author_name TEXT NOT NULL,
-                avatar_url TEXT,
-                alerts_enabled INTEGER NOT NULL,
-                phone_call_enabled INTEGER NOT NULL,
-                last_seen_post_id TEXT,
-                last_seen_post_ts INTEGER,
-                added_at_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS square_bookmarks (
-                post_id TEXT PRIMARY KEY,
-                created_at_ms INTEGER NOT NULL,
-                post_json TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_square_bookmarks_created_desc
-                ON square_bookmarks (created_at_ms DESC);
-
-            CREATE TABLE IF NOT EXISTS square_cached_posts (
-                post_id TEXT PRIMARY KEY,
-                author_id TEXT NOT NULL,
-                published_at_sec INTEGER NOT NULL,
-                post_json TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_square_cached_posts_pub_desc
-                ON square_cached_posts (published_at_sec DESC);
-
-            CREATE TABLE IF NOT EXISTS strategy_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                config_json TEXT NOT NULL,
-                portfolio_json TEXT NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS meme_sniper_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                config_json TEXT NOT NULL,
-                portfolio_json TEXT NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS copy_lobby_cache (
-                cache_key TEXT PRIMARY KEY,
-                page_json TEXT NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS corrupt_state_backups (
-                key TEXT PRIMARY KEY,
-                raw_json TEXT NOT NULL,
-                backed_up_at_ms INTEGER NOT NULL
-            );
             ",
         ) {
             return classify_sqlite_error(e);
@@ -398,38 +281,174 @@ impl Storage {
             Err(e) => return classify_sqlite_error(e),
         }
 
-        let user_version: i64 = match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
-            Ok(v) => v,
-            Err(e) => return classify_sqlite_error(e),
-        };
-        if user_version < 1 {
-            let existing_json: Option<String> = match conn
-                .query_row("SELECT json FROM kv_settings WHERE id = 1", [], |r| r.get(0))
-                .optional()
-            {
-                Ok(v) => v,
-                Err(e) => return classify_sqlite_error(e),
-            };
-            if let Some(raw) = existing_json {
-                if let Ok(mut legacy_settings) = serde_json::from_str::<AppSettings>(&raw) {
-                    if legacy_settings.popup_enabled {
-                        legacy_settings.popup_enabled = false;
-                        let migrated = match serde_json::to_string(&legacy_settings) {
-                            Ok(s) => s,
-                            Err(e) => return OpenOutcome::Other(StorageError::Json(e.to_string())),
-                        };
-                        if let Err(e) = conn.execute(
-                            "UPDATE kv_settings SET json = ?1 WHERE id = 1",
-                            params![migrated],
-                        ) {
-                            return classify_sqlite_error(e);
+        let map_sqlite_box = |e: rusqlite::Error| Box::new(classify_sqlite_error(e));
+        let mut newer_schema_version: Option<i64> = None;
+        let migration_res: Result<(), Box<OpenOutcome>> = (|| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(map_sqlite_box)?;
+            tx.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS kv_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    json TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS secrets (
+                    key TEXT PRIMARY KEY,
+                    ciphertext BLOB NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS alert_logs (
+                    id TEXT PRIMARY KEY,
+                    timestamp_ms INTEGER NOT NULL,
+                    event_json TEXT NOT NULL,
+                    channels_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_alert_logs_timestamp_desc
+                    ON alert_logs (timestamp_ms DESC);
+
+                CREATE TABLE IF NOT EXISTS watched_traders (
+                    portfolio_id TEXT PRIMARY KEY,
+                    nickname TEXT NOT NULL,
+                    avatar_url TEXT,
+                    tier TEXT NOT NULL,
+                    alerts_enabled INTEGER NOT NULL,
+                    phone_call_enabled INTEGER NOT NULL,
+                    added_at_ms INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS trader_snapshots (
+                    portfolio_id TEXT PRIMARY KEY,
+                    snapshot_json TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_trader_snapshots_updated_desc
+                    ON trader_snapshots (updated_at_ms DESC);
+
+                CREATE TABLE IF NOT EXISTS kv_anomaly_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    json TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS price_alert_rules (
+                    id TEXT PRIMARY KEY,
+                    created_at_ms INTEGER NOT NULL,
+                    rule_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_price_alert_rules_created_desc
+                    ON price_alert_rules (created_at_ms DESC);
+
+                CREATE TABLE IF NOT EXISTS elf_anomalies (
+                    id TEXT PRIMARY KEY,
+                    timestamp_ms INTEGER NOT NULL,
+                    item_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_elf_anomalies_timestamp_desc
+                    ON elf_anomalies (timestamp_ms DESC);
+
+                CREATE TABLE IF NOT EXISTS watched_square_creators (
+                    author_id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL,
+                    author_name TEXT NOT NULL,
+                    avatar_url TEXT,
+                    alerts_enabled INTEGER NOT NULL,
+                    phone_call_enabled INTEGER NOT NULL,
+                    last_seen_post_id TEXT,
+                    last_seen_post_ts INTEGER,
+                    added_at_ms INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS square_bookmarks (
+                    post_id TEXT PRIMARY KEY,
+                    created_at_ms INTEGER NOT NULL,
+                    post_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_square_bookmarks_created_desc
+                    ON square_bookmarks (created_at_ms DESC);
+
+                CREATE TABLE IF NOT EXISTS square_cached_posts (
+                    post_id TEXT PRIMARY KEY,
+                    author_id TEXT NOT NULL,
+                    published_at_sec INTEGER NOT NULL,
+                    post_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_square_cached_posts_pub_desc
+                    ON square_cached_posts (published_at_sec DESC);
+
+                CREATE TABLE IF NOT EXISTS strategy_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    config_json TEXT NOT NULL,
+                    portfolio_json TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS meme_sniper_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    config_json TEXT NOT NULL,
+                    portfolio_json TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS copy_lobby_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    page_json TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS corrupt_state_backups (
+                    key TEXT PRIMARY KEY,
+                    raw_json TEXT NOT NULL,
+                    backed_up_at_ms INTEGER NOT NULL
+                );
+                ",
+            )
+            .map_err(map_sqlite_box)?;
+
+            let user_version: i64 = tx
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .map_err(map_sqlite_box)?;
+
+            if user_version < CURRENT_SCHEMA_VERSION {
+                let existing_json: Option<String> = tx
+                    .query_row("SELECT json FROM kv_settings WHERE id = 1", [], |r| r.get(0))
+                    .optional()
+                    .map_err(map_sqlite_box)?;
+                if let Some(raw) = existing_json {
+                    if let Ok(mut legacy_settings) = serde_json::from_str::<AppSettings>(&raw) {
+                        if legacy_settings.popup_enabled {
+                            legacy_settings.popup_enabled = false;
+                            let migrated = serde_json::to_string(&legacy_settings)
+                                .map_err(|e| Box::new(OpenOutcome::Other(StorageError::Json(e.to_string()))))?;
+                            tx.execute(
+                                "UPDATE kv_settings SET json = ?1 WHERE id = 1",
+                                params![migrated],
+                            )
+                            .map_err(map_sqlite_box)?;
                         }
                     }
                 }
+                tx.execute_batch("PRAGMA user_version = 1;")
+                    .map_err(map_sqlite_box)?;
+            } else if user_version > CURRENT_SCHEMA_VERSION {
+                eprintln!(
+                    "[bcm-storage] warning: database user_version ({user_version}) is newer than current client schema ({CURRENT_SCHEMA_VERSION})"
+                );
+                newer_schema_version = Some(user_version);
             }
-            if let Err(e) = conn.execute_batch("PRAGMA user_version = 1;") {
-                return classify_sqlite_error(e);
-            }
+
+            tx.commit().map_err(map_sqlite_box)?;
+            Ok(())
+        })();
+        if let Err(outcome) = migration_res {
+            return *outcome;
         }
 
         OpenOutcome::Ok(Self {
@@ -437,7 +456,12 @@ impl Storage {
             cipher,
             db_read_ops: AtomicU64::new(0),
             db_write_ops: AtomicU64::new(0),
+            newer_schema_version,
         })
+    }
+
+    pub fn newer_schema_version(&self) -> Option<i64> {
+        self.newer_schema_version
     }
 
     pub fn read_ops_count(&self) -> u64 {
@@ -2472,5 +2496,40 @@ mod tests {
         store
             .wal_checkpoint_truncate()
             .expect("wal_checkpoint_truncate must succeed");
+    }
+
+    #[test]
+    fn test_schema_migration_transaction_and_higher_version_detection() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("schema_migration.sqlite3");
+        {
+            let raw = Connection::open(&db_path).expect("raw sqlite");
+            raw.execute_batch(
+                "
+                CREATE TABLE kv_settings (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);
+                INSERT INTO kv_settings (id, json) VALUES (1, '{\"popup_enabled\":true}');
+                PRAGMA user_version = 0;
+                ",
+            )
+            .expect("seed legacy v0 db");
+        }
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher.clone()).expect("open migrated");
+        assert!(store.newer_schema_version().is_none());
+        let settings = store.load_settings().expect("load migrated settings");
+        assert!(!settings.popup_enabled);
+        drop(store);
+
+        {
+            let raw = Connection::open(&db_path).expect("raw sqlite");
+            let ver: i64 = raw
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("read user_version");
+            assert_eq!(ver, CURRENT_SCHEMA_VERSION);
+            raw.execute_batch("PRAGMA user_version = 99;")
+                .expect("bump user_version");
+        }
+        let newer = Storage::open(&db_path, cipher).expect("open newer schema db");
+        assert_eq!(newer.newer_schema_version(), Some(99));
     }
 }

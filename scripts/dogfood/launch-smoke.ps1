@@ -108,7 +108,7 @@ $dogfoodWebViewDir = Join-Path $RepoRoot "dogfood-runs\webview2-$Port"
 New-Item -ItemType Directory -Force -Path $dogfoodWebViewDir | Out-Null
 
 if ($Sandbox) {
-    $env:BCM_PROFILE = "dogfood"
+    $env:BCM_PROFILE = if ($StopAfterSmoke -or $Port -ne 9333) { "dogfood-smoke-$Port" } else { "dogfood" }
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port --disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows"
 } else {
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port"
@@ -144,6 +144,19 @@ try {
     }
 }
 
+function Stop-SmokeTargetAndWebView {
+    param($AppProc, [int]$TargetPort)
+    if ($AppProc -and (-not $AppProc.HasExited)) {
+        Stop-Process -Id $AppProc.Id -Force -ErrorAction SilentlyContinue
+    }
+    $wvPattern = "dogfood-runs[\\/]webview2-{0}" -f $TargetPort
+    $wvProcs = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match $wvPattern })
+    foreach ($wv in $wvProcs) {
+        Stop-Process -Id ([int]$wv.ProcessId) -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Invoke-CdpHealthCheck {
     param(
         [string]$NodeExe,
@@ -155,9 +168,7 @@ function Invoke-CdpHealthCheck {
     $exitCode = $LASTEXITCODE
     $text = ($out -join "`n")
     if ($exitCode -ne 0 -and (Test-NodeModuleMissingError -OutputText $text)) {
-        if ($AppProc -and (-not $AppProc.HasExited)) {
-            Stop-Process -Id $AppProc.Id -Force -ErrorAction SilentlyContinue
-        }
+        Stop-SmokeTargetAndWebView -AppProc $AppProc -TargetPort $CdpPort
         Write-Host "BLOCKED: Dogfood harness Node dependency error during CDP check: $text" -ForegroundColor Yellow
         exit 2
     }
@@ -215,8 +226,8 @@ if (-not $failedReason -and -not $cdpVerified) {
     }
 }
 
-if (($StopAfterSmoke -or $failedReason) -and $proc -and (-not $proc.HasExited)) {
-    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+if ($StopAfterSmoke -or $failedReason) {
+    Stop-SmokeTargetAndWebView -AppProc $proc -TargetPort $Port
 }
 
 if ($failedReason) {

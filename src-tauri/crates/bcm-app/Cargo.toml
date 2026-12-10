@@ -47,6 +47,9 @@ zeroize.workspace = true
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 bcm-app = { path = ".", features = ["ts-export"] }
 rusqlite.workspace = true

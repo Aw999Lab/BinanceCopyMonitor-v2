@@ -836,7 +836,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           else unlisten = fn;
         },
         () => {},
-      );
+      )
+      ?.catch(() => {});
     return () => {
       active = false;
       unlisten?.();
@@ -1034,7 +1035,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           }
         },
         () => {},
-      );
+      )
+      .catch(() => {});
     return () => {
       active = false;
       unlisten?.();

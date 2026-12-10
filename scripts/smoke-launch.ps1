@@ -70,8 +70,12 @@ function Test-Interference {
         })
     if ($foreignApp.Count -gt 0) {
         foreach ($fa in $foreignApp) {
-            $p = Get-Process -Id ([int]$fa.ProcessId) -ErrorAction SilentlyContinue
-            if ($p -and $p.StartTime -ge $Since.AddSeconds(-1)) { return $true }
+            try {
+                $p = Get-Process -Id ([int]$fa.ProcessId) -ErrorAction SilentlyContinue
+                if ($p -and $p.StartTime -ge $Since.AddSeconds(-1)) { return $true }
+            } catch {
+                # Process may exit or deny StartTime access while inspecting.
+            }
         }
     }
     return $false

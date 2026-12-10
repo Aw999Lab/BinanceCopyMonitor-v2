@@ -1,9 +1,11 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { bumpLazyRetryGeneration } from './lazyWithRetry';
 
 export interface ErrorBoundaryProps {
   children: ReactNode;
   scope?: 'global' | 'page';
   pageLabel?: string;
+  compact?: boolean;
   resetKey?: string | number;
   onReset?: () => void;
   onBackHome?: () => void;
@@ -70,8 +72,15 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   private handleRetry = (): void => {
+    bumpLazyRetryGeneration();
     this.setState({ hasError: false, errorMessage: '' });
     this.props.onReset?.();
+  };
+
+  private handleReloadPage = (): void => {
+    if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') {
+      window.location.reload();
+    }
   };
 
   private handleClearCacheAndReload = (): void => {
@@ -103,6 +112,38 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     }
 
     const isGlobal = this.props.scope === 'global';
+    if (this.props.compact) {
+      return (
+        <div
+          role="alert"
+          data-testid="compact-error-boundary"
+          style={{
+            padding: '10px 12px',
+            borderRadius: 8,
+            background: 'var(--color-CardBg, #202630)',
+            border: '1px solid var(--color-Sell, #f6465d)',
+            color: 'var(--color-PrimaryText, #eaecef)',
+            fontSize: 12,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            maxWidth: 360,
+          }}
+        >
+          <span style={{ flex: 1 }}>
+            {this.props.pageLabel ?? '组件'}渲染异常：{this.state.errorMessage}
+          </span>
+          <button type="button" className="bn-tiny-btn" onClick={this.handleRetry}>
+            重试
+          </button>
+          {this.props.onBackHome && (
+            <button type="button" className="bn-tiny-btn" onClick={this.handleBackHome}>
+              关闭
+            </button>
+          )}
+        </div>
+      );
+    }
     const title = isGlobal
       ? '客户端界面运行异常'
       : `${this.props.pageLabel ?? '当前模块'}加载异常`;
@@ -199,6 +240,25 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             >
               重试恢复
             </button>
+            {!isGlobal && (
+              <button
+                type="button"
+                onClick={this.handleReloadPage}
+                style={{
+                  height: 34,
+                  padding: '0 14px',
+                  borderRadius: 6,
+                  border: '1px solid var(--color-Line, #333b47)',
+                  background: 'var(--color-Input, #29313d)',
+                  color: 'var(--color-PrimaryText, #eaecef)',
+                  fontWeight: 500,
+                  fontSize: 13,
+                  cursor: 'pointer',
+                }}
+              >
+                刷新界面
+              </button>
+            )}
             {!isGlobal && this.props.onBackHome && (
               <button
                 type="button"

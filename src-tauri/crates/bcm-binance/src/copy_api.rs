@@ -24,7 +24,8 @@ pub struct LobbyQuery {
     pub hide_full: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub struct SparklinePoint {
@@ -33,7 +34,8 @@ pub struct SparklinePoint {
     pub value: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub struct LobbyTraderCard {
@@ -52,7 +54,8 @@ pub struct LobbyTraderCard {
     pub sparkline: Vec<SparklinePoint>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub struct LobbyPage {
@@ -60,7 +63,8 @@ pub struct LobbyPage {
     pub items: Vec<LobbyTraderCard>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub struct CoinPreferenceItem {
@@ -72,7 +76,8 @@ fn default_time_range() -> String {
     "30D".to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub struct TraderFullSnapshot {
@@ -2371,5 +2376,25 @@ mod tests {
             .await
             .expect_err("performance sub-endpoint failure in fetch_trader_snapshot must return Err, not 0.0 stats");
         assert!(err.to_string().contains("500001"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_copy_api_models_deserialize_legacy_partial_json_with_defaults() {
+        let legacy_lobby = r#"{"total":1,"items":[{"portfolio_id":"p1","nickname":"旧版带单员"}]}"#;
+        let page: LobbyPage =
+            serde_json::from_str(legacy_lobby).expect("legacy LobbyPage must deserialize");
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].portfolio_id, "p1");
+        assert!(page.items[0].sparkline.is_empty());
+
+        let legacy_snap = r#"{"portfolio_id":"p1","nickname":"旧版带单员","positions":[{"symbol":"BTCUSDT"}]}"#;
+        let snap: TraderFullSnapshot =
+            serde_json::from_str(legacy_snap).expect("legacy TraderFullSnapshot must deserialize");
+        assert_eq!(snap.portfolio_id, "p1");
+        assert_eq!(snap.time_range, "30D");
+        assert_eq!(snap.positions.len(), 1);
+        assert_eq!(snap.positions[0].symbol, "BTCUSDT");
+        assert!(snap.timeline.is_empty());
     }
 }

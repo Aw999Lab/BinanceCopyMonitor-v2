@@ -331,11 +331,17 @@ export function estimatePositionLiquidationPrice(
 }
 
 export const COPY_SIZER_STORAGE_KEY = 'bcm_futures_copy_sizer_v1';
+export const COPY_SIZER_STORAGE_VERSION = 1;
 
 export interface CopySizerPrefs {
   capitalInput: string;
   copyRatio: number;
   stopLossPctInput: string;
+}
+
+interface CopySizerStorageEnvelope {
+  version: number;
+  prefs: Partial<CopySizerPrefs>;
 }
 
 export const DEFAULT_COPY_SIZER_PREFS: CopySizerPrefs = {
@@ -378,31 +384,54 @@ export function sanitizeCopySizerPrefs(
   };
 }
 
+export function parseCopySizerStorageRaw(raw: string | null): {
+  prefs: CopySizerPrefs;
+  parseFailed: boolean;
+} {
+  if (!raw) {
+    return { prefs: { ...DEFAULT_COPY_SIZER_PREFS }, parseFailed: false };
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { prefs: { ...DEFAULT_COPY_SIZER_PREFS }, parseFailed: true };
+    }
+    const env = parsed as Partial<CopySizerStorageEnvelope>;
+    if (typeof env.version === 'number' && env.prefs && typeof env.prefs === 'object') {
+      return { prefs: sanitizeCopySizerPrefs(env.prefs), parseFailed: false };
+    }
+    return {
+      prefs: sanitizeCopySizerPrefs(parsed as Partial<CopySizerPrefs>),
+      parseFailed: false,
+    };
+  } catch {
+    return { prefs: { ...DEFAULT_COPY_SIZER_PREFS }, parseFailed: true };
+  }
+}
+
 /** Load persisted proportional copy-sizer preferences from localStorage. */
 export function loadCopySizerPrefs(): CopySizerPrefs {
   if (typeof window === 'undefined' || !window.localStorage) {
     return { ...DEFAULT_COPY_SIZER_PREFS };
   }
   try {
-    const raw = window.localStorage.getItem(COPY_SIZER_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_COPY_SIZER_PREFS };
-    const parsed = JSON.parse(raw) as Partial<CopySizerPrefs> | null;
-    if (!parsed || typeof parsed !== 'object') {
-      return { ...DEFAULT_COPY_SIZER_PREFS };
-    }
-    return sanitizeCopySizerPrefs(parsed);
+    return parseCopySizerStorageRaw(window.localStorage.getItem(COPY_SIZER_STORAGE_KEY)).prefs;
   } catch {
     return { ...DEFAULT_COPY_SIZER_PREFS };
   }
 }
 
-/** Persist valid copy-sizer fields to localStorage without overwriting prior valid values with empty drafts. */
+/** Persist valid copy-sizer fields to localStorage in versioned envelope without overwriting prior valid values with empty drafts. */
 export function saveCopySizerPrefs(prefs: Partial<CopySizerPrefs>): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
     const base = loadCopySizerPrefs();
     const next = sanitizeCopySizerPrefs(prefs, base);
-    window.localStorage.setItem(COPY_SIZER_STORAGE_KEY, JSON.stringify(next));
+    const envelope: CopySizerStorageEnvelope = {
+      version: COPY_SIZER_STORAGE_VERSION,
+      prefs: next,
+    };
+    window.localStorage.setItem(COPY_SIZER_STORAGE_KEY, JSON.stringify(envelope));
   } catch {
     // Ignore storage quota or restricted-context errors
   }

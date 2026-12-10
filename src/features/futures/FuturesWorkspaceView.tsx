@@ -34,10 +34,12 @@ import {
   MAX_STOP_LOSS_PCT,
   calculateCopySizing,
   computeSymbolEffectiveLeverage,
+  COPY_SIZER_STORAGE_KEY,
   defaultSymbolTradeSpec,
   estimatePositionLiquidationPrice,
   isKnownSymbolTradeSpec,
   loadCopySizerPrefs,
+  parseCopySizerStorageRaw,
   saveCopySizerPrefs,
 } from './copySizing';
 import {
@@ -185,6 +187,7 @@ interface FuturesWorkspaceProps {
   bottomTab: 'alerts' | 'watched_positions' | 'personal_compare';
   onChangeBottomTab: (tab: 'alerts' | 'watched_positions' | 'personal_compare') => void;
   scrollToBottomSeq?: number;
+  resumeResyncSeq?: number;
   onNavigateCopy: () => void;
   onNavigateData: (symbol?: string) => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
@@ -1980,6 +1983,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   bottomTab,
   onChangeBottomTab,
   scrollToBottomSeq = 0,
+  resumeResyncSeq = 0,
   onNavigateCopy,
   onNavigateData,
   onOpenDrawer,
@@ -2045,6 +2049,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   }));
   const [loadingChart, setLoadingChart] = useState(false);
   const [chartErrorState, setChartErrorState] = useState<{
+    symbol: string;
+    interval: FuturesInterval;
+    message: string;
+  } | null>(null);
+  const [staleMarketWarning, setStaleMarketWarning] = useState<{
     symbol: string;
     interval: FuturesInterval;
     message: string;
@@ -2164,6 +2173,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     chartErrorState.symbol === activeSymbolNorm &&
     chartErrorState.interval === interval
       ? chartErrorState.message
+      : null;
+  const staleChartWarning =
+    staleMarketWarning &&
+    staleMarketWarning.symbol === activeSymbolNorm &&
+    staleMarketWarning.interval === interval
+      ? staleMarketWarning.message
       : null;
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -2335,6 +2350,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     const seq = ++marketReqSeq.current;
     const cacheKey = `${symNorm}:${tf}`;
     const cached = !force ? getCachedMarket?.(cacheKey) : undefined;
+    const hasExistingMarket = Boolean(
+      cached || (marketSnapState?.symbol === symNorm && marketSnapState?.interval === tf),
+    );
     void bridge.subscribeFuturesMarket(symNorm, tf).catch(() => undefined);
 
     if (cached) {
@@ -2359,7 +2377,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       if (Date.now() - cached.updatedAtMs < MARKET_CACHE_TTL_MS) {
         return;
       }
-    } else {
+    } else if (!hasExistingMarket) {
       setLoadingChart(true);
       setChartErrorState(null);
     }
@@ -2384,14 +2402,23 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       setDepthState({ symbol: symNorm, depth: snap.depth });
       setTradesState({ symbol: symNorm, trades: snap.recent_trades });
       setSpecState({ symbol: symNorm, spec: snap.spec });
+      setStaleMarketWarning(null);
+      setChartErrorState(null);
       onCacheMarket?.(cacheKey, { snap, updatedAtMs: now });
     } catch (err) {
       if (seq !== marketReqSeq.current) return;
-      if (!cached) {
+      const msg = formatUserErrorZh(err, { proxyMode: settings.proxy_mode, symbol: symNorm });
+      if (!hasExistingMarket) {
         setChartErrorState({
           symbol: symNorm,
           interval: tf,
-          message: formatUserErrorZh(err, { proxyMode: settings.proxy_mode, symbol: symNorm }),
+          message: msg,
+        });
+      } else {
+        setStaleMarketWarning({
+          symbol: symNorm,
+          interval: tf,
+          message: msg,
         });
       }
     } finally {
@@ -2510,7 +2537,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           }
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     let unlistenMarkPrice: (() => void) | undefined;
     void bridge
@@ -2533,7 +2561,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           }
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     return () => {
       active = false;
@@ -2563,12 +2592,37 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     setHoverIdx(null);
     setHoverY(null);
     setChartErrorState(null);
+    setStaleMarketWarning(null);
     void loadMarketData(effectSym, effectTf);
     return () => {
       persistLiveMarketToCache(effectSym, effectTf);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge, activeSymbolNorm, interval]);
+
+  const lastHandledResumeSeqRef = useRef(resumeResyncSeq);
+  useEffect(() => {
+    if (resumeResyncSeq <= 0 || resumeResyncSeq === lastHandledResumeSeqRef.current) return;
+    lastHandledResumeSeqRef.current = resumeResyncSeq;
+    void loadMarketData(activeSymbolNorm, interval, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resumeResyncSeq]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== COPY_SIZER_STORAGE_KEY) return;
+      const parsed = parseCopySizerStorageRaw(ev.newValue);
+      if (parsed.parseFailed) return;
+      initialMountedCopyPrefsRef.current = parsed.prefs;
+      hasEditedCopySizerRef.current = false;
+      setCapitalInput(parsed.prefs.capitalInput);
+      setCopyRatio(parsed.prefs.copyRatio);
+      setStopLossPctInput(parsed.prefs.stopLossPctInput);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
   useEffect(() => {
     const initial = initialMountedCopyPrefsRef.current;
@@ -2716,7 +2770,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           }
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     void bridge
       .onFuturesDepthUpdate((ob) => {
@@ -2732,7 +2787,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           }
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     void bridge
       .onFuturesTradeTick((tr) => {
@@ -2761,7 +2817,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           }
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     return () => {
       mounted = false;
@@ -4612,6 +4669,31 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 onClick={() => void loadMarketData(activeSymbolNorm, interval, true)}
               >
                 重试
+              </button>
+            </div>
+          )}
+
+          {!chartError && staleChartWarning && (
+            <div
+              role="status"
+              style={{
+                padding: '6px 12px',
+                background: 'rgba(240, 185, 11, 0.12)',
+                color: 'var(--color-PrimaryYellow)',
+                fontSize: 11,
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <span>行情数据已陈旧（最新刷新失败：{staleChartWarning}，当前展示为历史缓存）</span>
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => void loadMarketData(activeSymbolNorm, interval, true)}
+              >
+                立即刷新
               </button>
             </div>
           )}

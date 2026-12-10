@@ -13,8 +13,8 @@ pub use personal_api::*;
 pub use square_api::*;
 
 pub use endpoints::{
-    current_system_proxy_signature, validate_proxy_mode, EndpointPool, DEFAULT_BAPI_ENDPOINTS,
-    DEFAULT_FAPI_ENDPOINTS,
+    current_system_proxy_signature, validate_proxy_mode, EgressCooldownRegistry, EndpointPool,
+    DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
 };
 pub use ws_ticker::{
     build_futures_market_ws_urls, build_futures_public_ws_urls, parse_anomaly_ws_frame,
@@ -173,8 +173,11 @@ pub(crate) fn parse_avatar_url(val: Option<&serde_json::Value>) -> Option<String
 pub enum BinanceNetError {
     #[error("币安接口请求过于频繁（{0}），系统将自动退避重试")]
     RateLimited(String),
-    #[error("当前出口 IP 触发币安冷却封禁（{0}），请等待冷却结束或切换代理节点")]
-    IpBanned(String),
+    #[error("当前出口 IP 触发币安冷却封禁（{message}），请等待冷却结束或切换代理节点")]
+    IpBanned {
+        message: String,
+        cooldown_secs: u64,
+    },
     #[error("当前节点受地区或防火墙限制（HTTP {0}），系统将自动切换备用域名，或可在「免梯网络」开启系统/自定义代理")]
     RegionBlocked(u16),
     #[error("币安服务繁忙（{0}），系统将自动重试")]
@@ -200,7 +203,7 @@ impl BinanceNetError {
     /// including aggregated `AllEndpointsFailed` messages from `EndpointPool`.
     pub fn is_ip_banned(&self) -> bool {
         match self {
-            Self::IpBanned(_) => true,
+            Self::IpBanned { .. } => true,
             Self::AllEndpointsFailed(msg) => {
                 let lower = msg.to_ascii_lowercase();
                 lower.contains("418")
@@ -1877,6 +1880,157 @@ mod tests {
         assert_eq!(
             parse_square_media_url(Some(&serde_json::json!("https://evil-999999.file.myqcloud.com/a.png"))),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_418_egress_cooldown_blocks_sibling_mirrors_shared_pool_and_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let m1_hits = Arc::new(AtomicUsize::new(0));
+        let m2_hits = Arc::new(AtomicUsize::new(0));
+        let bapi_hits = Arc::new(AtomicUsize::new(0));
+
+        let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind m1");
+        let a1 = l1.local_addr().expect("addr m1");
+        let m1_cnt = m1_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l1.accept().await {
+                let c = m1_cnt.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 418 I'm a teapot\r\nRetry-After: 12\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind m2");
+        let a2 = l2.local_addr().expect("addr m2");
+        let m2_cnt = m2_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l2.accept().await {
+                let c = m2_cnt.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let l3 = TcpListener::bind("127.0.0.1:0").await.expect("bind bapi");
+        let a3 = l3.local_addr().expect("addr bapi");
+        let b_cnt = bapi_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l3.accept().await {
+                let c = b_cnt.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let shared_cd = EgressCooldownRegistry::new();
+        let fapi_pool = EndpointPool::new_with_cooldowns(
+            vec![format!("http://{a1}"), format!("http://{a2}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+            shared_cd.clone(),
+        )
+        .expect("fapi pool");
+        let bapi_pool = EndpointPool::new_with_cooldowns(
+            vec![format!("http://{a3}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+            shared_cd,
+        )
+        .expect("bapi pool");
+
+        let err1 = fapi_pool.get_json("/fapi/v1/time").await.expect_err("first 418");
+        assert!(err1.is_ip_banned());
+        assert_eq!(m1_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(m2_hits.load(Ordering::SeqCst), 0, "418 must abort sibling mirror immediately");
+
+        let err2 = fapi_pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect_err("second request must short-circuit via egress cooldown");
+        assert!(err2.is_ip_banned());
+        assert_eq!(m1_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(m2_hits.load(Ordering::SeqCst), 0, "second request must not hit sibling mirror");
+
+        let err_bapi = bapi_pool
+            .get_json("/bapi/test")
+            .await
+            .expect_err("shared egress cooldown must block bapi pool on same egress");
+        assert!(err_bapi.is_ip_banned());
+        assert_eq!(bapi_hits.load(Ordering::SeqCst), 0);
+
+        let probed = fapi_pool.probe_all("/fapi/v1/time").await;
+        assert!(probed.iter().all(|p| !p.healthy));
+        assert_eq!(m1_hits.load(Ordering::SeqCst), 1, "probe_all must skip cooled-down egress");
+        assert_eq!(m2_hits.load(Ordering::SeqCst), 0, "probe_all must skip cooled-down egress");
+    }
+
+    #[test]
+    fn test_parse_retry_after_header_supports_integer_and_http_date_formats() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+        let now_unix = 1_445_412_400; // 2015-10-21 07:26:40 GMT
+
+        let mut h_int = HeaderMap::new();
+        h_int.insert(RETRY_AFTER, HeaderValue::from_static("45"));
+        assert_eq!(
+            crate::endpoints::parse_retry_after_header_secs(&h_int, now_unix),
+            Some(45)
+        );
+
+        let mut h_imf = HeaderMap::new();
+        h_imf.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(
+            crate::endpoints::parse_retry_after_header_secs(&h_imf, now_unix),
+            Some(80)
+        );
+
+        let mut h_rfc850 = HeaderMap::new();
+        h_rfc850.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wednesday, 21-Oct-15 07:28:00 GMT"),
+        );
+        assert_eq!(
+            crate::endpoints::parse_retry_after_header_secs(&h_rfc850, now_unix),
+            Some(80)
+        );
+
+        let mut h_asctime = HeaderMap::new();
+        h_asctime.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed Oct 21 07:28:00 2015"),
+        );
+        assert_eq!(
+            crate::endpoints::parse_retry_after_header_secs(&h_asctime, now_unix),
+            Some(80)
+        );
+
+        let mut h_past = HeaderMap::new();
+        h_past.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:20:00 GMT"),
+        );
+        assert_eq!(
+            crate::endpoints::parse_retry_after_header_secs(&h_past, now_unix),
+            Some(0)
         );
     }
 }

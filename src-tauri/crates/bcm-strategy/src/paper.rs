@@ -900,9 +900,8 @@ impl PaperPortfolio {
                     None
                 }
             }
-            SignalAction::AddPyramid if existing.is_some() && allow_new_entries => {
-                if let Some(stop_px) = sig.stop_price {
-                    let pos = existing.unwrap();
+            SignalAction::AddPyramid if allow_new_entries => {
+                if let (Some(pos), Some(stop_px)) = (existing, sig.stop_price) {
                     let entry_px =
                         apply_fill_slippage(last_bar.close, pos.side == PositionSideLabel::Long);
                     if let Ok((add_qty, _add_margin)) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
@@ -2650,5 +2649,32 @@ mod tests {
             !paper.last_bar_open_time_ms.contains_key("DOGEUSDT"),
             "unwatched symbol without open position must be pruned"
         );
+    }
+
+    #[test]
+    fn test_add_pyramid_without_existing_position_or_disabled_entries_does_not_panic() {
+        let mut portfolio = PaperPortfolio::new(10_000.0, 0);
+        let cfg = StrategyConfig {
+            preset: StrategyPreset::CompoundRollingExp,
+            ..StrategyConfig::default()
+        };
+        let mut bars = Vec::new();
+        for i in 0..60 {
+            let close = 100.0 + (i as f64) * 0.5;
+            bars.push(KlineBar {
+                open_time_ms: i * 60_000,
+                close_time_ms: (i + 1) * 60_000 - 1,
+                open: close - 0.2,
+                high: close + 0.3,
+                low: close - 0.3,
+                close,
+                volume: 1000.0,
+                quote_volume: close * 1000.0,
+                is_closed: true,
+            });
+        }
+        let msg = portfolio.step_bar_with_options("BTCUSDT", &bars, &cfg, None, 1.0, 60 * 60_000, false);
+        assert!(msg.is_none());
+        assert!(portfolio.open_positions.is_empty());
     }
 }

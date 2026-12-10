@@ -764,4 +764,23 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_trend_breakout_short_slice_returns_hold_without_panic() {
+        let mut bars = Vec::new();
+        for i in 0..15 {
+            let p = 100.0 + (i as f64) * 0.2;
+            bars.push(make_bar(i * 60_000, p - 0.1, p + 0.2, p - 0.2, p));
+        }
+        let sig = evaluate_signal_at_with_event(
+            StrategyPreset::TrendBreakout,
+            &bars,
+            bars.len() - 1,
+            None,
+            0.0,
+            0,
+            None,
+        );
+        assert_eq!(sig.action, SignalAction::Hold);
+    }
 }

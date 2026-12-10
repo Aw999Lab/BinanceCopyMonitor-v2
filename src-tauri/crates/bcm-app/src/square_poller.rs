@@ -408,6 +408,16 @@ pub(crate) fn persist_square_seen_updates_with_fallback(
     errors
 }
 
+pub fn square_poller_throttle_backoff(ip_banned: bool, rate_limited: bool) -> Option<Duration> {
+    if ip_banned {
+        Some(Duration::from_secs(30))
+    } else if rate_limited {
+        Some(Duration::from_secs(15))
+    } else {
+        None
+    }
+}
+
 pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
     tauri::async_runtime::spawn(async move {
         let mut ticker = tokio::time::interval_at(
@@ -423,7 +433,7 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 _ = ticker.tick() => {}
             }
 
-            let storage_for_list = state.storage.clone();
+            let storage_for_list = state.active_storage();
             let creators_res = tokio::task::spawn_blocking(move || {
                 storage_for_list.list_watched_square_creators()
             })
@@ -487,11 +497,10 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 }
             }
             if dedup.is_empty() {
-                if ip_banned || rate_limited {
-                    let backoff_secs = if ip_banned { 30 } else { 15 };
+                if let Some(backoff) = square_poller_throttle_backoff(ip_banned, rate_limited) {
                     tokio::select! {
                         _ = state.shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        _ = tokio::time::sleep(backoff) => {}
                     }
                 }
                 continue;
@@ -512,7 +521,7 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 })
                 .collect();
             if !to_cache.is_empty() {
-                let storage_for_cache = state.storage.clone();
+                let storage_for_cache = state.active_storage();
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Err(err) = storage_for_cache.upsert_square_cached_posts(&to_cache) {
                         eprintln!("[bcm-app] square_poller failed to cache square posts: {err}");
@@ -523,7 +532,7 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
 
             let diff = detect_new_square_posts(&creators, &combined, current_epoch_ms());
             if !diff.seen_updates.is_empty() {
-                let storage_for_seen = state.storage.clone();
+                let storage_for_seen = state.active_storage();
                 let updates = diff.seen_updates.clone();
                 let mut fb_moved = std::mem::take(&mut seen_fallback);
                 if let Ok(fb_back) = tokio::task::spawn_blocking(move || {
@@ -547,6 +556,14 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 tauri::async_runtime::spawn(async move {
                     let _ = state_bg.dispatch_and_record_alert(&ev).await;
                 });
+            }
+
+            // Even if p1 hit TTL cache (non-empty dedup), honor 418/429 backoff when sibling queries were throttled.
+            if let Some(backoff) = square_poller_throttle_backoff(ip_banned, rate_limited) {
+                tokio::select! {
+                    _ = state.shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
             }
         }
     });
@@ -722,5 +739,18 @@ mod tests {
             diff2.new_post_alerts.is_empty(),
             "in-memory seen fallback must block duplicate alerts when DB update failed"
         );
+    }
+
+    #[test]
+    fn test_square_poller_throttle_backoff_prioritizes_ip_ban_over_rate_limit() {
+        assert_eq!(
+            square_poller_throttle_backoff(true, true),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            square_poller_throttle_backoff(false, true),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(square_poller_throttle_backoff(false, false), None);
     }
 }

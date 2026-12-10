@@ -567,7 +567,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
     }),
     installAppUpdate: vi.fn().mockResolvedValue(false),
     onAppUpdateProgress: vi.fn().mockResolvedValue(() => {}),
-    getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: false, app_version: '0.5.4' }),
+    getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: false, app_version: '0.5.4', db_degraded: false }),
     getStrategyState: vi.fn().mockResolvedValue({
       config: {
         auto_enabled: false,
@@ -2129,7 +2129,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
   it('shows 试用分身 micro-badge and skips update check and update badge in sandbox profile', async () => {
     const bridge = createMockBridge({
-      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: 'dogfood', sandbox: true, has_alert_overlay: false, app_version: '0.5.4' }),
+      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: 'dogfood', sandbox: true, has_alert_overlay: false, app_version: '0.5.4', db_degraded: false }),
       checkAppUpdate: vi.fn().mockResolvedValue({
         supported: true,
         update_available: true,
@@ -2514,7 +2514,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const user = userEvent.setup();
     const fallbackHooks: { emitAlert?: Parameters<BcmBridge['onAlertEvent']>[0] } = {};
     const fallbackBridge = createMockBridge({
-      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: false, app_version: '0.5.4' }),
+      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: false, app_version: '0.5.4', db_degraded: false }),
       onAlertEvent: vi.fn().mockImplementation(async (cb) => {
         fallbackHooks.emitAlert = cb;
         return () => {};
@@ -2551,7 +2551,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     // Desktop mode (has_alert_overlay: true) must NOT render a second in-app toast
     const desktopHooks: { emitAlert?: Parameters<BcmBridge['onAlertEvent']>[0] } = {};
     const desktopBridge = createMockBridge({
-      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: true, app_version: '0.5.4' }),
+      getRuntimeProfile: vi.fn().mockResolvedValue({ profile: null, sandbox: false, has_alert_overlay: true, app_version: '0.5.4', db_degraded: false }),
       getSettings: vi.fn().mockResolvedValue({
         theme: 'Dark',
         proxy_mode: { kind: 'direct_first_auto' },
@@ -4014,6 +4014,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
         sandbox: true,
         has_alert_overlay: false,
         app_version: '0.5.4',
+        db_degraded: false,
       }),
       checkAppUpdate: vi.fn().mockResolvedValue({
         supported: true,

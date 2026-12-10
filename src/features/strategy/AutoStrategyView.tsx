@@ -457,7 +457,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           unlisten = fn;
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     return () => {
       mounted = false;

@@ -70,24 +70,27 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
     });
   };
 
+  const loadRadarState = async () => {
+    const seq = ++reqSeqRef.current;
+    setErrorMsg(null);
+    try {
+      const st = await bridge.getMemeRadarState();
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      setRadarState(st);
+      if (!dirtyDraftRef.current) {
+        syncDraftFromConfig(st.config);
+        setResetCapInput(String(st.config.initial_capital_usdt));
+      }
+    } catch (err) {
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      setErrorMsg(`加载金狗雷达状态失败：${formatUserErrorZh(err)}`);
+    }
+  };
+
   useEffect(() => {
     mountedRef.current = true;
     let mounted = true;
-    const seq = ++reqSeqRef.current;
-    void bridge
-      .getMemeRadarState()
-      .then((st) => {
-        if (!mounted || seq !== reqSeqRef.current) return;
-        setRadarState(st);
-        if (!dirtyDraftRef.current) {
-          syncDraftFromConfig(st.config);
-          setResetCapInput(String(st.config.initial_capital_usdt));
-        }
-      })
-      .catch((err) => {
-        if (!mounted || seq !== reqSeqRef.current) return;
-        setErrorMsg(`加载金狗雷达状态失败：${formatUserErrorZh(err)}`);
-      });
+    void loadRadarState();
 
     let unlisten: (() => void) | undefined;
     void bridge
@@ -108,13 +111,15 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
           unlisten = fn;
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     return () => {
       mounted = false;
       mountedRef.current = false;
       unlisten?.();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge]);
 
   const handleScanNow = async () => {
@@ -322,6 +327,10 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
             padding: '8px 12px',
             borderRadius: 6,
             fontSize: 12,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
             background:
               errorMsg || radarState?.last_error
                 ? 'rgba(246, 70, 93, 0.12)'
@@ -336,7 +345,16 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
             overflowWrap: 'anywhere',
           }}
         >
-          {errorMsg ?? radarState?.last_error ?? statusMsg}
+          <span>{errorMsg ?? radarState?.last_error ?? statusMsg}</span>
+          {errorMsg && !draftConfig && (
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              onClick={() => void loadRadarState()}
+            >
+              重试加载
+            </button>
+          )}
         </div>
       )}
 
