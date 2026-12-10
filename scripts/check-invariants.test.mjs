@@ -105,4 +105,38 @@ describe('scripts/check-invariants.mjs', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('catches multiline bridge chains, >450-char callbacks, ?.then empty rejects, and getEndpointHealth/checkAppUpdate/getFuturesWsStatus (#408)', () => {
+    const longBody = 'x += 1;\n'.repeat(80); // > 600 chars
+    const root = makeTmpRepo({
+      'src/App.tsx': [
+        'void bridge',
+        '  .getEndpointHealth()',
+        '  .then((res) => setOk(res))',
+        '  .catch(() => {});',
+        'void bridge.checkAppUpdate().then((u) => setU(u)).catch(() => {});',
+      ].join('\n'),
+      'src/features/futures/FuturesWorkspaceView.tsx': [
+        'void bridge',
+        '  .onFuturesKlineUpdate((upd) => {',
+        longBody,
+        '  })',
+        '  .then((fn) => { unlisten = fn; }, () => {},)',
+        '  .catch(() => {});',
+        'void bridge.getFuturesWsStatus?.().then((s) => setS(s)).catch(() => {});',
+        'void bridge.onFuturesWsStatus?.((s) => { setS(s); })?.then((fn) => { unlisten = fn; }, () => {});',
+        'void bridge.getRuntimeProfile().then((p) => { try { window.localStorage.getItem("k"); } catch { /* storage */ } setP(p); }).catch((e) => console.warn(e));',
+      ].join('\n'),
+      'docs/subsystems/README.md': 'bcm-app\n',
+    });
+    try {
+      const violations = collectInvariantViolations(root).filter(
+        (v) => v.rule === 'critical-ipc-empty-catch',
+      );
+      // App.tsx: 2 (.catch) + FuturesWorkspaceView.tsx: 4 (.then reject, .catch, getFuturesWsStatus .catch, ?.then reject) = 6
+      expect(violations.length).toBe(6);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

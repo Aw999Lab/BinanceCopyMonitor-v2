@@ -6,6 +6,88 @@
 
 $ErrorActionPreference = "Stop"
 
+function Assert-ReleaseManifestVersions {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [Parameter(Mandatory = $true)][string]$ExpectedVersion
+    )
+
+    $pkgPath = Join-Path $RepoRoot "package.json"
+    if (-not (Test-Path -LiteralPath $pkgPath)) {
+        throw "Refusing release tag: missing package.json at $pkgPath"
+    }
+    $pkg = Get-Content -LiteralPath $pkgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([string]$pkg.version -ne $ExpectedVersion) {
+        throw "Refusing release tag: version mismatch in package.json (expected '$ExpectedVersion', got '$($pkg.version)')."
+    }
+
+    $pkgLockPath = Join-Path $RepoRoot "package-lock.json"
+    if (-not (Test-Path -LiteralPath $pkgLockPath)) {
+        throw "Refusing release tag: missing package-lock.json at $pkgLockPath"
+    }
+    $pkgLockRaw = Get-Content -LiteralPath $pkgLockPath -Raw -Encoding UTF8
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $pkgLock = $pkgLockRaw | ConvertFrom-Json -AsHashtable
+    } else {
+        Add-Type -AssemblyName System.Web.Extensions
+        $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+        $ser.MaxJsonLength = [int]::MaxValue
+        $pkgLock = $ser.DeserializeObject($pkgLockRaw)
+    }
+    $pkgLockVer = if ($pkgLock -is [System.Collections.IDictionary] -and $pkgLock.ContainsKey("version")) { [string]$pkgLock["version"] } else { "<missing>" }
+    if ($pkgLockVer -ne $ExpectedVersion) {
+        throw "Refusing release tag: version mismatch in package-lock.json root version (expected '$ExpectedVersion', got '$pkgLockVer')."
+    }
+    $rootPkgVer = "<missing>"
+    if ($pkgLock -is [System.Collections.IDictionary] -and $pkgLock.ContainsKey("packages") -and ($pkgLock["packages"] -is [System.Collections.IDictionary]) -and $pkgLock["packages"].ContainsKey("")) {
+        $rootEntry = $pkgLock["packages"][""]
+        if ($rootEntry -is [System.Collections.IDictionary] -and $rootEntry.ContainsKey("version")) {
+            $rootPkgVer = [string]$rootEntry["version"]
+        }
+    }
+    if ($rootPkgVer -ne $ExpectedVersion) {
+        throw "Refusing release tag: version mismatch in package-lock.json packages[`"`"].version (expected '$ExpectedVersion', got '$rootPkgVer')."
+    }
+
+    $srcTauriDir = Join-Path $RepoRoot "src-tauri"
+    $cargoTomlPath = Join-Path $srcTauriDir "Cargo.toml"
+    if (-not (Test-Path -LiteralPath $cargoTomlPath)) {
+        throw "Refusing release tag: missing src-tauri/Cargo.toml at $cargoTomlPath"
+    }
+    $cargoToml = Get-Content -LiteralPath $cargoTomlPath -Raw -Encoding UTF8
+    if ($cargoToml -notmatch '(?ms)^\[workspace\.package\](?:(?!^\[).)*?^\s*version\s*=\s*"([^"]+)"') {
+        throw "Refusing release tag: could not parse [workspace.package].version in src-tauri/Cargo.toml."
+    }
+    $cargoVersion = $matches[1]
+    if ($cargoVersion -ne $ExpectedVersion) {
+        throw "Refusing release tag: version mismatch in src-tauri/Cargo.toml (expected '$ExpectedVersion', got '$cargoVersion')."
+    }
+
+    $cargoLockPath = Join-Path $srcTauriDir "Cargo.lock"
+    if (-not (Test-Path -LiteralPath $cargoLockPath)) {
+        throw "Refusing release tag: missing src-tauri/Cargo.lock at $cargoLockPath"
+    }
+    $cargoLock = Get-Content -LiteralPath $cargoLockPath -Raw -Encoding UTF8
+    foreach ($crateName in @("bcm-core", "bcm-anomaly", "bcm-storage", "bcm-binance", "bcm-notify", "bcm-strategy", "bcm-app")) {
+        $pat = '(?ms)\[\[package\]\]\s+name\s*=\s*"' + [regex]::Escape($crateName) + '"\s+version\s*=\s*"([^"]+)"'
+        if ($cargoLock -notmatch $pat) {
+            throw "Refusing release tag: missing $crateName entry in src-tauri/Cargo.lock."
+        }
+        if ($matches[1] -ne $ExpectedVersion) {
+            throw "Refusing release tag: version mismatch in src-tauri/Cargo.lock for $crateName (expected '$ExpectedVersion', got '$($matches[1])')."
+        }
+    }
+
+    $tauriConfPath = Join-Path (Join-Path (Join-Path $srcTauriDir "crates") "bcm-app") "tauri.conf.json"
+    if (-not (Test-Path -LiteralPath $tauriConfPath)) {
+        throw "Refusing release tag: missing src-tauri/crates/bcm-app/tauri.conf.json at $tauriConfPath"
+    }
+    $tauriConf = Get-Content -LiteralPath $tauriConfPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([string]$tauriConf.version -ne $ExpectedVersion) {
+        throw "Refusing release tag: version mismatch in src-tauri/crates/bcm-app/tauri.conf.json (expected '$ExpectedVersion', got '$($tauriConf.version)')."
+    }
+}
+
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
 try {
@@ -75,6 +157,9 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($existingTargetTag)) {
         throw "Refusing to cut release tag '$Tag': tag '$Tag' already exists."
     }
+
+    $expectedVersion = $Tag.TrimStart('v')
+    Assert-ReleaseManifestVersions -RepoRoot $RepoRoot -ExpectedVersion $expectedVersion
 
     Write-Host "==> Pre-flight check: ensure desktop release exe passed ./scripts/smoke-launch.ps1 -CheckSecondInstance (if fresh local release binary exists)..." -ForegroundColor Cyan
     $headTime = [datetime]::Parse(((git log -1 --format=%cI HEAD) | Out-String).Trim())

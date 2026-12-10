@@ -5,7 +5,8 @@ param(
     [switch]$Portable,
     [switch]$Installer,
     [switch]$Force,
-    [switch]$Json
+    [switch]$Json,
+    [switch]$AllowMissingChecksums
 )
 
 $ErrorActionPreference = "Stop"
@@ -24,13 +25,17 @@ function Assert-ReleaseAssetSha256 {
         [Parameter(Mandatory = $true)][string]$Tag,
         [Parameter(Mandatory = $true)][string]$DownloadDir,
         [Parameter(Mandatory = $true)][string]$AssetPath,
-        [Parameter(Mandatory = $true)][string]$AssetName
+        [Parameter(Mandatory = $true)][string]$AssetName,
+        [switch]$AllowMissingChecksums
     )
     $sumsFile = Join-Path $DownloadDir "SHA256SUMS"
     & gh release download $Tag --repo $Repo --pattern "SHA256SUMS" --dir $DownloadDir 2>$null | Out-Null
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $sumsFile)) {
-        Write-Warning "SHA256SUMS not found in release $Tag; skipping checksum verification for $AssetName."
-        return
+        if ($AllowMissingChecksums) {
+            Write-Warning "SHA256SUMS not found in release $Tag; skipping checksum verification for $AssetName (-AllowMissingChecksums)."
+            return
+        }
+        throw "SHA256SUMS download/verification failed for release $Tag ($AssetName); pass -AllowMissingChecksums only for legacy releases without checksums."
     }
     $lines = Get-Content -LiteralPath $sumsFile -ErrorAction Stop
     $expectedHash = $null
@@ -108,7 +113,7 @@ if ($usePortable) {
         if (-not $dlExe) {
             throw "No $assetFileName found in $dlDir"
         }
-        Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $dlExe.FullName -AssetName $dlExe.Name
+        Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $dlExe.FullName -AssetName $dlExe.Name -AllowMissingChecksums:$AllowMissingChecksums
 
         Move-Item -LiteralPath $dlExe.FullName -Destination $targetExe -Force
     } finally {
@@ -230,7 +235,7 @@ try {
         throw "No *windows-amd64-setup.exe found in $dlDir"
     }
     $setupName = $setup.Name
-    Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $setup.FullName -AssetName $setup.Name
+    Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $setup.FullName -AssetName $setup.Name -AllowMissingChecksums:$AllowMissingChecksums
 
     Write-Host "==> Installing $($setup.Name) silently (/S)..." -ForegroundColor Cyan
     $proc = Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait -PassThru

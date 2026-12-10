@@ -39,22 +39,58 @@ if ($activePeer.Count -gt 0) {
     exit 2
 }
 
-$lockFile = Join-Path $RunsRoot ".dogfood.lock"
-if (Test-Path -LiteralPath $lockFile) {
-    $lockPidRaw = (Get-Content -LiteralPath $lockFile -Raw -ErrorAction SilentlyContinue)
-    if ($lockPidRaw -match '^\s*(\d+)\s*$') {
-        $lockPid = [int]$matches[1]
-        if ($lockPid -ne $PID) {
-            $lockProc = Get-Process -Id $lockPid -ErrorAction SilentlyContinue
-            if ($lockProc -and ($lockProc.ProcessName -match 'pwsh|powershell')) {
-                Write-Host "BLOCKED: Active dogfood lock held by PID=$lockPid. Skipping overlapping run." -ForegroundColor Yellow
-                exit 2
-            }
+function Invoke-WithDogfoodRunMutex {
+    param(
+        [Parameter(Mandatory = $true)][scriptblock]$Action,
+        [int]$TimeoutMs = 5000
+    )
+    $createdNew = $false
+    $runMutex = New-Object System.Threading.Mutex($false, "Global\BCM_DOGFOOD_RUN_LOCK", [ref]$createdNew)
+    $acquired = $false
+    try {
+        try {
+            $acquired = $runMutex.WaitOne($TimeoutMs)
+        } catch [System.Threading.AbandonedMutexException] {
+            $acquired = $true
         }
+        if (-not $acquired) {
+            return [pscustomobject]@{ Acquired = $false; Result = $null }
+        }
+        $res = & $Action
+        return [pscustomobject]@{ Acquired = $true; Result = $res }
+    } finally {
+        if ($acquired) {
+            try { $runMutex.ReleaseMutex() } catch { Write-Warning ("Failed to release Global\BCM_DOGFOOD_RUN_LOCK: {0}" -f $_) }
+        }
+        $runMutex.Dispose()
     }
 }
 
-Write-Utf8Atomic -Path $lockFile -Content "$PID"
+$lockFile = Join-Path $RunsRoot ".dogfood.lock"
+$lockAcquire = Invoke-WithDogfoodRunMutex -Action {
+    if (Test-Path -LiteralPath $lockFile) {
+        $lockPidRaw = (Get-Content -LiteralPath $lockFile -Raw -ErrorAction SilentlyContinue)
+        if ($lockPidRaw -match '^\s*(\d+)\s*$') {
+            $lockPid = [int]$matches[1]
+            if ($lockPid -ne $PID) {
+                $lockProc = Get-Process -Id $lockPid -ErrorAction SilentlyContinue
+                if ($lockProc -and ($lockProc.ProcessName -match 'pwsh|powershell')) {
+                    return [pscustomobject]@{ BlockedByPid = $lockPid }
+                }
+            }
+        }
+    }
+    Write-Utf8Atomic -Path $lockFile -Content "$PID"
+    return [pscustomobject]@{ BlockedByPid = $null }
+}
+if (-not $lockAcquire.Acquired) {
+    Write-Host "BLOCKED: Unable to acquire Global\BCM_DOGFOOD_RUN_LOCK mutex. Skipping overlapping run." -ForegroundColor Yellow
+    exit 2
+}
+if ($null -ne $lockAcquire.Result -and $null -ne $lockAcquire.Result.BlockedByPid) {
+    Write-Host "BLOCKED: Active dogfood lock held by PID=$($lockAcquire.Result.BlockedByPid). Skipping overlapping run." -ForegroundColor Yellow
+    exit 2
+}
 $startedFresh = $false
 $sandboxUnsupported = $false
 try {
@@ -310,10 +346,12 @@ try {
     } catch {
         Write-Warning ("Failed to prune expired dogfood-runs directories: {0}" -f $_)
     }
-    if (Test-Path -LiteralPath $lockFile) {
-        $owner = (Get-Content -LiteralPath $lockFile -Raw -ErrorAction SilentlyContinue)
-        if ($owner -and $owner.Trim() -eq "$PID") {
-            Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
+    $null = Invoke-WithDogfoodRunMutex -TimeoutMs 2000 -Action {
+        if (Test-Path -LiteralPath $lockFile) {
+            $owner = (Get-Content -LiteralPath $lockFile -Raw -ErrorAction SilentlyContinue)
+            if ($owner -and $owner.Trim() -eq "$PID") {
+                Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 }

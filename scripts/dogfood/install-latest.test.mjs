@@ -148,6 +148,56 @@ describe.skipIf(!PWSH_BIN)('scripts/dogfood/install-latest.ps1 & sandbox hygiene
     }
   });
 
+  it('blocks by default when SHA256SUMS is missing and allows bypass only with -AllowMissingChecksums (#408)', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-install-nosums-'));
+    try {
+      const { repoDir, binDir, scriptPath } = createFakeRepoWithMockGh(tmpBase);
+      const mockGhJs = path.join(binDir, 'mock-gh.mjs');
+      // Overwrite mock-gh so SHA256SUMS download fails (exit 1)
+      fs.writeFileSync(
+        mockGhJs,
+        [
+          "import fs from 'node:fs';",
+          "import path from 'node:path';",
+          'const args = process.argv.slice(2);',
+          "if (args[0] === 'release' && args[1] === 'download') {",
+          "  const dirIdx = args.indexOf('--dir');",
+          "  const patIdx = args.indexOf('--pattern');",
+          '  const dir = args[dirIdx + 1];',
+          '  const pattern = args[patIdx + 1];',
+          '  fs.mkdirSync(dir, { recursive: true });',
+          "  if (pattern === 'SHA256SUMS') { process.exit(1); }",
+          "  fs.writeFileSync(path.join(dir, 'BinanceCopyMonitor-v2-windows-amd64.exe'), 'fake-exe', 'utf8');",
+          '  process.exit(0);',
+          '}',
+          "console.log(JSON.stringify({ tagName: 'v0.5.28' }));",
+        ].join('\n'),
+        'utf8',
+      );
+      const pathSep = process.platform === 'win32' ? ';' : ':';
+      const env = { ...process.env, PATH: `${binDir}${pathSep}${process.env.PATH || ''}` };
+
+      const blockedRes = spawnSync(
+        PWSH_BIN,
+        ['-NoProfile', '-File', scriptPath, '-Tag', 'v0.5.28', '-Portable'],
+        { encoding: 'utf8', env, timeout: 30000 },
+      );
+      expect(blockedRes.status).not.toBe(0);
+      expect(`${blockedRes.stdout || ''}\n${blockedRes.stderr || ''}`).toMatch(/SHA256SUMS/i);
+      expect(fs.existsSync(path.join(repoDir, 'dogfood-runs', 'bin', 'v0.5.28', 'binance-copy-monitor.exe'))).toBe(false);
+
+      const allowedRes = spawnSync(
+        PWSH_BIN,
+        ['-NoProfile', '-File', scriptPath, '-Tag', 'v0.5.28', '-Portable', '-AllowMissingChecksums', '-Json'],
+        { encoding: 'utf8', env, timeout: 30000 },
+      );
+      expect(allowedRes.status, allowedRes.stderr || allowedRes.stdout).toBe(0);
+      expect(fs.existsSync(path.join(repoDir, 'dogfood-runs', 'bin', 'v0.5.28', 'binance-copy-monitor.exe'))).toBe(true);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
   it('prunes empty run dirs, expired tmp logs, and aged ai-user screenshot folders while keeping active files', () => {
     const cleanupLib = path.join(DOGFOOD_DIR, 'lib', 'cleanup.ps1');
     expect(fs.existsSync(cleanupLib)).toBe(true);

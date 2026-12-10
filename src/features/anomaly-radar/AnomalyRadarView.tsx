@@ -1066,17 +1066,16 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
         setLoadError(null);
         setOverviewState({ symbol, period, data: ov });
       })
-      .then(
-        (fn) => {
-          if (!active) {
-            fn();
-          } else {
-            unlisten = fn;
-          }
-        },
-        () => {},
-      )
-      .catch(() => {});
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch((err) => {
+        console.warn('[bcm] onDerivativesOverviewUpdated subscribe failed:', err);
+      });
     return () => {
       active = false;
       unlisten?.();

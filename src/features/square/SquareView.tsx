@@ -357,16 +357,16 @@ export const SquareView = memo(function SquareView({
           setPollerSyncError(formatUserErrorZh(st.error, { proxyMode: proxyModeRef.current }));
         }
       })
-      .then(
-        (fn) => {
-          if (!active) {
-            fn();
-            return;
-          }
-          unlisten = fn;
-        },
-        () => {},
-      );
+      ?.then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      ?.catch((err) => {
+        console.warn('[bcm] square onPollerSyncStatus subscribe failed:', err);
+      });
     return () => {
       active = false;
       unlisten?.();

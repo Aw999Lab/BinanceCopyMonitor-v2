@@ -14,10 +14,21 @@ function escapePsSingleQuote(value) {
 }
 
 function resolvePwsh() {
-  const preferred = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
-  if (fs.existsSync(preferred)) return preferred;
-  return 'pwsh';
+  const candidates =
+    process.platform === 'win32'
+      ? ['C:\\Program Files\\PowerShell\\7\\pwsh.exe', 'pwsh']
+      : [process.env.PWSH_BIN, '/opt/homebrew/bin/pwsh', '/usr/local/bin/pwsh', 'pwsh'].filter(Boolean);
+  for (const cand of candidates) {
+    const res = spawnSync(cand, ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    if (res.status === 0) return cand;
+  }
+  return null;
 }
+
+const PWSH_BIN = resolvePwsh();
 
 describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
   it('detects missing playwright-core and exits 2 (BLOCKED) instead of filing a false P0 launch-smoke failure', () => {
@@ -183,8 +194,10 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
         '{"conversationId":"conv-2","acquiredAtUtc":"${staleIso}"}' | Set-Content -LiteralPath '${escapePsSingleQuote(lockFile)}' -Encoding UTF8;
         $stale = Test-AiUserLockActive -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -MaxAgeMinutes 20;
         'not-json' | Set-Content -LiteralPath '${escapePsSingleQuote(lockFile)}' -Encoding UTF8;
-        $bad = Test-AiUserLockActive -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -MaxAgeMinutes 20;
-        "$missing,$fresh,$stale,$bad"
+        $badFresh = Test-AiUserLockActive -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -MaxAgeMinutes 20;
+        (Get-Item -LiteralPath '${escapePsSingleQuote(lockFile)}').LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(-40);
+        $badStale = Test-AiUserLockActive -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -MaxAgeMinutes 20;
+        "$missing,$fresh,$stale,$badFresh,$badStale"
       `;
       const offlineEnv = { ...process.env };
       delete offlineEnv.ANTIGRAVITY_LS_ADDRESS;
@@ -196,7 +209,8 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
       });
 
       expect(res.status).toBe(0);
-      expect((res.stdout || '').trim()).toBe('False,True,False,False');
+      const outLines = (res.stdout || '').trim().split(/\r?\n/);
+      expect(outLines.at(-1)?.trim()).toBe('False,True,False,True,False');
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
@@ -512,16 +526,17 @@ exit 0
     const installPs1 = fs.readFileSync(path.join(DOGFOOD_DIR, 'install-latest.ps1'), 'utf8');
 
     expect(runPs1).toContain('Write-Utf8Atomic -Path $lockFile');
+    expect(runPs1).toContain('Global\\BCM_DOGFOOD_RUN_LOCK');
     expect(runPs1).not.toMatch(/\bcatch\s*\{\s*\}/);
     expect(concPs1).toContain('Write-Utf8Atomic -Path $instPath');
     expect(concPs1).toContain('Move-Item -LiteralPath $tmp -Destination $Path -Force');
-    expect(concPs1).toMatch(/\[int\]\$MaxAgeMinutes\s*=\s*35/);
+    expect(concPs1).toMatch(/\[int\]\$MaxAgeMinutes\s*=\s*30/);
     expect(installPs1).toContain('Remove-Item -LiteralPath $dlDir -Recurse -Force');
     expect(installPs1).not.toMatch(/Set-Content\s+-Path\s+\$StateFile\b/);
     expect(installPs1).toContain('Write-Utf8Atomic -Path $StateFile');
   });
 
-  it('defaults Test-AiUserLockActive MaxAgeMinutes to 35 and fails closed on transient read IO errors (#345, #378)', () => {
+  it('defaults Test-AiUserLockActive MaxAgeMinutes to 30 and fails closed on transient read IO errors (#345, #378, #408)', () => {
     const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
     const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-lock-35-'));
     try {
@@ -596,4 +611,107 @@ describe('smoke-launch.ps1 temp directory isolation (Issue #414)', () => {
       expect(parseRes.status, parseRes.stderr || parseRes.stdout).toBe(0);
     }
   });
+});
+
+describe.skipIf(!PWSH_BIN)('cross-platform dogfood lock TTL (30m), fail-closed recent corruption, and Global mutex (#408)', () => {
+  it('enforces 30-minute default TTL and fails closed on recent corrupted .ai-user.lock while expiring stale ones', () => {
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-lock-30-'));
+    try {
+      const aiDir = path.join(tmpRepo, 'dogfood-runs', 'ai-user');
+      fs.mkdirSync(aiDir, { recursive: true });
+      const lockFile = path.join(aiDir, '.ai-user.lock');
+
+      const age25MinIso = new Date(Date.now() - 25 * 60 * 1000).toISOString();
+      const age32MinIso = new Date(Date.now() - 32 * 60 * 1000).toISOString();
+
+      const offlineEnv = { ...process.env };
+      delete offlineEnv.ANTIGRAVITY_LS_ADDRESS;
+      delete offlineEnv.ANTIGRAVITY_CSRF_TOKEN;
+
+      const escScript = escapePsSingleQuote(scriptPath);
+      const escRepo = escapePsSingleQuote(tmpRepo);
+      const escLock = escapePsSingleQuote(lockFile);
+      const psCmd = `
+        $ErrorActionPreference = 'Stop';
+        . '${escScript}';
+        '{"conversationId":"conv-25m","acquiredAtUtc":"${age25MinIso}"}' | Set-Content -LiteralPath '${escLock}' -Encoding UTF8;
+        $at25 = Test-AiUserLockActive -RepoRoot '${escRepo}';
+        '{"conversationId":"conv-32m","acquiredAtUtc":"${age32MinIso}"}' | Set-Content -LiteralPath '${escLock}' -Encoding UTF8;
+        $at32 = Test-AiUserLockActive -RepoRoot '${escRepo}';
+        '{not-valid-json' | Set-Content -LiteralPath '${escLock}' -Encoding UTF8;
+        $corruptRecent = Test-AiUserLockActive -RepoRoot '${escRepo}';
+        (Get-Item -LiteralPath '${escLock}' -Force).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddMinutes(-35);
+        $corruptStale = Test-AiUserLockActive -RepoRoot '${escRepo}';
+        "$at25,$at32,$corruptRecent,$corruptStale"
+      `;
+      const res = spawnSync(PWSH_BIN, ['-NoProfile', '-Command', psCmd], {
+        encoding: 'utf8',
+        env: offlineEnv,
+        timeout: 35000,
+      });
+      expect(res.status, res.stderr || res.stdout).toBe(0);
+      const outLines = (res.stdout || '').trim().split(/\r?\n/);
+      expect(outLines.at(-1)?.trim()).toBe('True,False,True,False');
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('guards .dogfood.lock acquisition in run.ps1 with Global\\BCM_DOGFOOD_RUN_LOCK mutex', async () => {
+    const { spawn } = await import('node:child_process');
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-run-mutex-'));
+    let holder = null;
+    try {
+      const tmpLib = path.join(tmpRepo, 'scripts', 'dogfood', 'lib');
+      fs.mkdirSync(tmpLib, { recursive: true });
+      fs.copyFileSync(path.join(DOGFOOD_DIR, 'run.ps1'), path.join(tmpRepo, 'scripts', 'dogfood', 'run.ps1'));
+      fs.copyFileSync(path.join(LIB_DIR, 'concurrency.ps1'), path.join(tmpLib, 'concurrency.ps1'));
+      fs.copyFileSync(path.join(LIB_DIR, 'cleanup.ps1'), path.join(tmpLib, 'cleanup.ps1'));
+
+      const readyFile = path.join(tmpRepo, 'mutex-ready.txt');
+      const releaseFile = path.join(tmpRepo, 'mutex-release.txt');
+      const escReady = escapePsSingleQuote(readyFile);
+      const escRelease = escapePsSingleQuote(releaseFile);
+
+      holder = spawn(
+        PWSH_BIN,
+        [
+          '-NoProfile',
+          '-Command',
+          `$c = $false; $m = New-Object System.Threading.Mutex($false, 'Global\\BCM_DOGFOOD_RUN_LOCK', [ref]$c); $null = $m.WaitOne(); Set-Content -LiteralPath '${escReady}' -Value '1'; while (-not (Test-Path -LiteralPath '${escRelease}')) { Start-Sleep -Milliseconds 100 }; $m.ReleaseMutex(); $m.Dispose()`,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+
+      const deadline = Date.now() + 10000;
+      while (!fs.existsSync(readyFile) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(fs.existsSync(readyFile)).toBe(true);
+
+      const res = spawnSync(
+        PWSH_BIN,
+        ['-NoProfile', '-File', path.join(tmpRepo, 'scripts', 'dogfood', 'run.ps1'), '-SkipInstall'],
+        { encoding: 'utf8', timeout: 25000 },
+      );
+      const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
+      expect(res.status).toBe(2);
+      expect(combined).toMatch(/BCM_DOGFOOD_RUN_LOCK|BLOCKED/i);
+    } finally {
+      try {
+        fs.writeFileSync(path.join(tmpRepo, 'mutex-release.txt'), '1', 'utf8');
+      } catch {}
+      if (holder && !holder.killed) {
+        await new Promise((r) => {
+          const t = setTimeout(() => {
+            try { holder.kill(); } catch {}
+            r();
+          }, 2000);
+          holder.once('close', () => { clearTimeout(t); r(); });
+        });
+      }
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  }, 45000);
 });
