@@ -459,12 +459,12 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             }
 
             let mark_prices = state.snapshot_mark_prices().await;
-            let client = state.copy_client().await;
 
             for trader in watched {
                 if state.shutdown.is_cancelled() {
                     return;
                 }
+                let client = state.copy_client().await;
                 let mut cached_snap_opt: Option<Option<TraderFullSnapshot>> = None;
                 if !last_polled.contains_key(&trader.portfolio_id) {
                     let cached = state.load_latest_trader_snapshot(&trader.portfolio_id).await;

@@ -823,6 +823,23 @@ export function LeadTraderDetailView({
         </div>
 
         {bottomTab === 'positions' && (
+          <div>
+            {Number.isFinite(snapshot.fetched_at_ms) &&
+              snapshot.fetched_at_ms > 0 &&
+              Date.now() - snapshot.fetched_at_ms > 120_000 && (
+                <div
+                  role="status"
+                  style={{
+                    padding: '6px 14px',
+                    fontSize: 11,
+                    color: 'var(--color-PrimaryYellow)',
+                    background: 'rgba(252, 213, 53, 0.08)',
+                    borderBottom: '1px solid var(--color-Line)',
+                  }}
+                >
+                  当前仓位数据更新于 {Math.max(2, Math.floor((Date.now() - snapshot.fetched_at_ms) / 60_000))} 分钟前（非最新实时快照，请检查网络连通或稍后刷新）
+                </div>
+              )}
           <div className="bn-table-scroll">
             <table className="bn-tbl num">
               <thead>
@@ -890,6 +907,7 @@ export function LeadTraderDetailView({
                 )}
               </tbody>
             </table>
+          </div>
           </div>
         )}
 

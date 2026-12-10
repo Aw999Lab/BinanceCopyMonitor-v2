@@ -53,7 +53,12 @@ function replaceChannelAndFieldTokens(text: string): string {
  */
 export function formatUserErrorZh(
   err: unknown,
-  options?: { proxyMode?: ProxyMode; symbol?: string },
+  options?: {
+    proxyMode?: ProxyMode;
+    symbol?: string;
+    inNetworkDrawer?: boolean;
+    viaProxyFallback?: boolean;
+  },
 ): string {
   const raw = (err instanceof Error ? err.message : String(err ?? ''))
     .replace(/^Error:\s*/i, '')
@@ -96,6 +101,16 @@ export function formatUserErrorZh(
         ? '当前代理下全部币安节点均不可用（含地区限制 HTTP 451/403），请更换新加坡/日本/香港等非受限地区节点、检查代理端口，或切回「免梯直连优先」重试'
         : '当前代理下全部币安节点均不可用，请更换非受限地区节点、检查代理端口，或切回「免梯直连优先」重试';
     }
+    if (options?.viaProxyFallback) {
+      return hasRegionRestriction
+        ? '直连受限且借用的系统代理出口同样受地区限制（HTTP 451/403），请更换新加坡/日本/香港等非受限地区节点或配置固定自定义代理'
+        : '直连与当前系统代理回落通道均不可用，请检查代理节点或配置固定自定义代理后重试';
+    }
+    if (options?.inNetworkDrawer) {
+      return hasRegionRestriction
+        ? '全部币安节点均不可用（含地区或防火墙限制 HTTP 451/403），请在上方切换「跟随本机系统代理」或配置「固定自定义代理地址」（建议新加坡/日本/香港节点）'
+        : '全部币安节点均不可用，请在上方切换「跟随本机系统代理」或配置「固定自定义代理地址」后重测';
+    }
     return hasRegionRestriction
       ? '全部币安节点均不可用（含地区或防火墙限制 HTTP 451/403），请在「免梯网络」开启系统/自定义代理（建议新加坡/日本/香港等非受限节点）或稍后重试'
       : '全部币安节点均不可用，请在「免梯网络」开启系统/自定义代理或稍后重试';
@@ -109,6 +124,12 @@ export function formatUserErrorZh(
     const code = regionMatch[1];
     if (usingProxy) {
       return `当前代理出口地区受币安合约限制（HTTP ${code}），请更换新加坡/日本/香港等非受限地区节点，或切回「免梯直连优先」重试`;
+    }
+    if (options?.viaProxyFallback) {
+      return `直连受限且当前借用的系统代理出口同样受币安合约限制（HTTP ${code}），请在代理软件切换至新加坡/日本/香港等非受限节点，或配置固定自定义代理`;
+    }
+    if (options?.inNetworkDrawer) {
+      return `当前节点受地区或防火墙限制（HTTP ${code}）：出口所在地区受限，系统已自动切换备用域名；如需全节点连通，请在上方开启系统代理或配置自定义代理（建议新加坡/日本/香港等非受限节点）`;
     }
     return `当前节点受地区或防火墙限制（HTTP ${code}）：出口所在地区受限，系统将自动切换备用域名，或可在「免梯网络」开启系统/自定义代理（建议新加坡/日本/香港等非受限节点）`;
   }

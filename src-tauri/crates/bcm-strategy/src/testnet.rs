@@ -1,31 +1,19 @@
 use bcm_binance::personal_api::sign_hmac_sha256_hex;
-use bcm_core::{default_symbol_trade_spec, quantize_to_step, PositionSideLabel, SymbolTradeSpec};
-use reqwest::Client;
+use bcm_binance::{ProxyHttpClients, SharedProxyHttpClient};
+use bcm_core::{
+    default_symbol_trade_spec, quantize_to_step, PositionSideLabel, ProxyMode, SymbolTradeSpec,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-fn shared_testnet_http_client() -> Result<Client, String> {
-    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            bcm_binance::ensure_rustls_provider();
-            Client::builder()
-                .timeout(Duration::from_secs(10))
-                .connect_timeout(Duration::from_secs(5))
-                .pool_max_idle_per_host(4)
-                .build()
-                .map_err(|e| format!("HTTP client 初始化失败: {e}"))
-        })
-        .clone()
-}
-
 pub const BINANCE_FUTURES_TESTNET_URL: &str = "https://testnet.binancefuture.com";
+
+static TESTNET_HTTP_POOL: SharedProxyHttpClient = SharedProxyHttpClient::new();
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
@@ -158,11 +146,18 @@ pub struct TestnetBalanceInfo {
 /// Strictly isolated executor targeting ONLY `testnet.binancefuture.com` (or localhost test mocks).
 pub struct TestnetExecutor {
     base_url: String,
-    client: Client,
+    clients: ProxyHttpClients,
 }
 
 impl TestnetExecutor {
     pub fn new(custom_base_url: Option<&str>) -> Result<Self, String> {
+        Self::new_with_proxy(custom_base_url, &ProxyMode::DirectFirstAuto)
+    }
+
+    pub fn new_with_proxy(
+        custom_base_url: Option<&str>,
+        proxy_mode: &ProxyMode,
+    ) -> Result<Self, String> {
         let base = custom_base_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -188,11 +183,17 @@ impl TestnetExecutor {
             "Testnet URL",
         )?;
 
-        let client = shared_testnet_http_client()?;
+        let clients = TESTNET_HTTP_POOL
+            .get_or_build(proxy_mode, Duration::from_secs(10), None)
+            .map_err(|e| format!("HTTP client 初始化失败: {e}"))?;
         Ok(Self {
             base_url: base,
-            client,
+            clients,
         })
+    }
+
+    pub fn proxy_mode(&self) -> &ProxyMode {
+        self.clients.proxy_mode()
     }
 
     async fn signed_request(
@@ -208,26 +209,30 @@ impl TestnetExecutor {
         if key.is_empty() || secret.is_empty() {
             return Err("请先配置 Binance Futures Testnet API Key 与 Secret".into());
         }
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let build_signed_url = || {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
 
-        let mut query_parts: Vec<String> = params
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        query_parts.push("recvWindow=5000".into());
-        query_parts.push(format!("timestamp={now_ms}"));
-        let query = query_parts.join("&");
-        let sig = sign_hmac_sha256_hex(secret, &query);
-        let url = format!("{}{path}?{query}&signature={sig}", self.base_url);
+            let mut query_parts: Vec<String> = params
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            query_parts.push("recvWindow=5000".into());
+            query_parts.push(format!("timestamp={now_ms}"));
+            let query = query_parts.join("&");
+            let sig = sign_hmac_sha256_hex(secret, &query);
+            format!("{}{path}?{query}&signature={sig}", self.base_url)
+        };
+        let url = build_signed_url();
 
         let resp = self
-            .client
-            .request(method, &url)
-            .header("X-MBX-APIKEY", key)
-            .send()
+            .clients
+            .send_request_with_fallback(&url, |c| {
+                let fresh_url = build_signed_url();
+                c.request(method.clone(), &fresh_url).header("X-MBX-APIKEY", key)
+            })
             .await
             .map_err(|e| format!("Testnet 请求失败: {}", e.without_url()))?;
 
@@ -1628,5 +1633,49 @@ mod tests {
             positions.is_empty(),
             "NaN/Infinity positionAmt must be rejected instead of emitted: {positions:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_testnet_executor_respects_custom_proxy_mode() {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_bg = proxy_reqs.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                let log = reqs_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    log.lock().unwrap().push(raw.lines().next().unwrap_or("").to_string());
+                    let body = r#"[{"asset":"USDT","balance":"2500.0","availableBalance":"2400.0"}]"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+
+        let exec = TestnetExecutor::new_with_proxy(
+            Some(&format!("http://{dead_addr}")),
+            &ProxyMode::CustomProxy {
+                url: format!("http://{proxy_addr}"),
+            },
+        )
+        .expect("exec with custom proxy");
+        let bal = exec
+            .fetch_usdt_balance("tn_key", "tn_sec")
+            .await
+            .expect("balance via custom proxy");
+        assert!((bal - 2400.0).abs() < 1e-6);
+        assert_eq!(proxy_reqs.lock().unwrap().len(), 1);
     }
 }

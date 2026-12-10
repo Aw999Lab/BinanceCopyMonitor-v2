@@ -720,6 +720,23 @@ table.bn-net-tbl th.bn-net-col-latency {
   margin-top: 2px;
 }
 
+@keyframes bn-indeterminate-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.bn-progress-indeterminate {
+  width: 40%;
+  height: 100%;
+  background: var(--color-BtnBg);
+  border-radius: 4px;
+  animation: bn-indeterminate-slide 1.25s linear infinite;
+}
+
 .bn-wxpusher-inputs {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));

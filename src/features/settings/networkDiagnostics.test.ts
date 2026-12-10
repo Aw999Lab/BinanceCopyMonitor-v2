@@ -93,4 +93,57 @@ describe('networkDiagnostics (#159 #190)', () => {
     expect(hasRedactedProxyPlaceholder('https://***:***@proxy.example.com:8443')).toBe(true);
     expect(hasRedactedProxyPlaceholder('https://alice:s3cr3t@proxy.example.com:8443')).toBe(false);
   });
+
+  it('does not recommend enabling proxy when direct_first_auto already fell back to system proxy with HTTP 451 (#328)', () => {
+    const res = analyzeNetworkHealth(
+      [
+        {
+          base_url: 'https://fapi.binance.com',
+          latency_ms: null,
+          healthy: false,
+          via_proxy: true,
+          last_error: '当前节点受地区或防火墙限制（HTTP 451）',
+        },
+        {
+          base_url: 'https://www.binance.com',
+          latency_ms: 190,
+          healthy: true,
+          via_proxy: true,
+          last_error: null,
+        },
+      ],
+      { kind: 'direct_first_auto' },
+    );
+    expect(res.status).toBe('fallback');
+    expect(res.guidance).toContain('借用本机系统代理');
+    expect(res.guidance).not.toContain('可开启代理');
+    expect(res.quickActions.map((a) => a.kind)).not.toContain('switch_system');
+    expect(res.quickActions.map((a) => a.kind)).toContain('open_custom');
+  });
+
+  it('warns when system_proxy is selected in partial failure without an OS/env system proxy (#310)', () => {
+    const res = analyzeNetworkHealth(
+      [
+        {
+          base_url: 'https://fapi.binance.com',
+          latency_ms: null,
+          healthy: false,
+          via_proxy: false,
+          last_error: '未检测到系统 HTTP(S) 代理或 HTTP_PROXY 环境变量，当前直接尝试直连',
+        },
+        {
+          base_url: 'https://www.binance.com',
+          latency_ms: 120,
+          healthy: true,
+          via_proxy: false,
+          last_error: null,
+        },
+      ],
+      { kind: 'system_proxy' },
+    );
+    expect(res.status).toBe('fallback');
+    expect(res.systemProxyMissing).toBe(true);
+    expect(res.guidance).toContain('未检测到已开启的系统代理');
+    expect(res.quickActions.map((a) => a.kind)).toContain('open_custom');
+  });
 });

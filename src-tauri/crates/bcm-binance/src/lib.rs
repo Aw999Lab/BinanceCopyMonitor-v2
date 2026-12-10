@@ -14,17 +14,18 @@ pub use square_api::*;
 
 pub use endpoints::{
     current_system_proxy_signature, validate_proxy_mode, EgressCooldownRegistry, EndpointPool,
-    DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
+    ProxyHttpClients, SharedProxyHttpClient, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
 };
 pub use ws_ticker::{
     build_futures_market_ws_urls, build_futures_public_ws_urls, parse_anomaly_ws_frame,
-    parse_futures_market_ws_frame, parse_mini_ticker_frame, sanitize_ws_endpoint_label,
-    sanitize_ws_error, spawn_anomaly_ws_stream, spawn_anomaly_ws_stream_with_idle_timeout,
-    spawn_anomaly_ws_stream_with_idle_timeout_and_status, spawn_anomaly_ws_stream_with_status,
-    spawn_futures_market_ws_stream, spawn_mini_ticker_stream,
-    spawn_mini_ticker_stream_with_idle_timeout, spawn_mini_ticker_stream_with_proxy,
-    AnomalyWsEvent, AnomalyWsStatus, FuturesWsEvent, DEFAULT_ANOMALY_WS_URLS,
-    DEFAULT_FSTREAM_WS_BASES, DEFAULT_FSTREAM_WS_URLS,
+    parse_futures_market_ws_frame, parse_mini_ticker_frame, reset_ws_prefer_fallback_proxy,
+    sanitize_ws_endpoint_label, sanitize_ws_error, spawn_anomaly_ws_stream,
+    spawn_anomaly_ws_stream_with_idle_timeout, spawn_anomaly_ws_stream_with_idle_timeout_and_status,
+    spawn_anomaly_ws_stream_with_status, spawn_futures_market_ws_stream,
+    spawn_futures_market_ws_stream_with_idle_and_status, spawn_futures_market_ws_stream_with_status,
+    spawn_mini_ticker_stream, spawn_mini_ticker_stream_with_idle_timeout,
+    spawn_mini_ticker_stream_with_proxy, AnomalyWsEvent, AnomalyWsStatus, FuturesWsEvent,
+    FuturesWsStatus, DEFAULT_ANOMALY_WS_URLS, DEFAULT_FSTREAM_WS_BASES, DEFAULT_FSTREAM_WS_URLS,
 };
 
 use std::sync::Once;

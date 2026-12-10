@@ -382,7 +382,10 @@ function liqDedupKey(l: LiquidationOrderTick): string {
   return `${l.symbol}-${l.side}-${l.timestamp_ms}-${l.price}-${l.qty}`;
 }
 
-function getLiqStreamBadgeMeta(status: AnomalyWsStatus | null): { text: string; color: string } {
+function getLiqStreamBadgeMeta(
+  status: AnomalyWsStatus | null,
+  nowMs?: number,
+): { text: string; color: string } {
   if (!status) {
     return { text: '连接检测中', color: 'var(--color-TertiaryText)' };
   }
@@ -392,6 +395,14 @@ function getLiqStreamBadgeMeta(status: AnomalyWsStatus | null): { text: string; 
   }
   if (status.total_frames === 0) {
     return { text: `已握手 (${route}) · 等待首包`, color: 'var(--color-PrimaryYellow)' };
+  }
+  if (
+    nowMs != null &&
+    status.last_frame_at_ms != null &&
+    status.last_frame_at_ms > 0 &&
+    nowMs - status.last_frame_at_ms > 15_000
+  ) {
+    return { text: `已连通 (${route}) · 行情流停滞`, color: 'var(--color-PrimaryYellow)' };
   }
   return { text: `已连通 (${route}) · 实时收包中`, color: 'var(--color-Buy)' };
 }
@@ -1097,9 +1108,19 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     return { liqLong1hUsdt: longSum, liqShort1hUsdt: shortSum };
   }, [overview, effectiveLiveLiqs, symbol, liqTrackingState]);
 
+  const [liqBadgeNowMs, setLiqBadgeNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!effectiveWsStatus?.connected) return;
+    setLiqBadgeNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setLiqBadgeNowMs(Date.now());
+    }, 5_000);
+    return () => window.clearInterval(id);
+  }, [effectiveWsStatus?.connected]);
+
   const liqStreamBadge = useMemo(
-    () => getLiqStreamBadgeMeta(effectiveWsStatus),
-    [effectiveWsStatus],
+    () => getLiqStreamBadgeMeta(effectiveWsStatus, liqBadgeNowMs),
+    [effectiveWsStatus, liqBadgeNowMs],
   );
   const liqDisconnected = Boolean(effectiveWsStatus && !effectiveWsStatus.connected);
   const enabledRuleCount = useMemo(() => rules.filter((r) => r.enabled).length, [rules]);

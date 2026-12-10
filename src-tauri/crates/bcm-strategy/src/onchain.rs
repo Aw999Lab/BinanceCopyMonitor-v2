@@ -1,10 +1,15 @@
-use reqwest::Client;
+use bcm_binance::{ProxyHttpClients, SharedProxyHttpClient};
+use bcm_core::ProxyMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
+
+const ONCHAIN_USER_AGENT: &str = concat!("BCM-Terminal/", env!("CARGO_PKG_VERSION"));
+static ONCHAIN_SCAN_HTTP_POOL: SharedProxyHttpClient = SharedProxyHttpClient::new();
+static ONCHAIN_PRICE_HTTP_POOL: SharedProxyHttpClient = SharedProxyHttpClient::new();
 
 const DEFAULT_DEXSCREENER_BASE: &str = "https://api.dexscreener.com";
 const DEFAULT_RUGCHECK_BASE: &str = "https://api.rugcheck.xyz";
@@ -719,13 +724,23 @@ pub async fn scan_golden_dogs(
     cfg: &MemeSniperConfig,
     now_ms: i64,
 ) -> Result<Vec<GoldenDogCandidate>, String> {
-    scan_golden_dogs_with_base_urls(
+    scan_golden_dogs_with_proxy(chain, cfg, now_ms, &ProxyMode::DirectFirstAuto).await
+}
+
+pub async fn scan_golden_dogs_with_proxy(
+    chain: OnchainChain,
+    cfg: &MemeSniperConfig,
+    now_ms: i64,
+    proxy_mode: &ProxyMode,
+) -> Result<Vec<GoldenDogCandidate>, String> {
+    scan_golden_dogs_with_base_urls_and_proxy(
         chain,
         cfg,
         now_ms,
         DEFAULT_DEXSCREENER_BASE,
         DEFAULT_RUGCHECK_BASE,
         DEFAULT_GOPLUS_BASE,
+        proxy_mode,
     )
     .await
 }
@@ -738,17 +753,38 @@ pub async fn scan_golden_dogs_with_base_urls(
     rugcheck_base: &str,
     goplus_base: &str,
 ) -> Result<Vec<GoldenDogCandidate>, String> {
-    bcm_binance::ensure_rustls_provider();
+    scan_golden_dogs_with_base_urls_and_proxy(
+        chain,
+        cfg,
+        now_ms,
+        dex_base,
+        rugcheck_base,
+        goplus_base,
+        &ProxyMode::DirectFirstAuto,
+    )
+    .await
+}
+
+pub async fn scan_golden_dogs_with_base_urls_and_proxy(
+    chain: OnchainChain,
+    cfg: &MemeSniperConfig,
+    now_ms: i64,
+    dex_base: &str,
+    rugcheck_base: &str,
+    goplus_base: &str,
+    proxy_mode: &ProxyMode,
+) -> Result<Vec<GoldenDogCandidate>, String> {
     let clean = cfg.clone().sanitize();
-    let client = Client::builder()
-        .timeout(Duration::from_secs(8))
-        .user_agent("BCM-Terminal/0.6")
-        .build()
+    let clients = ONCHAIN_SCAN_HTTP_POOL
+        .get_or_build(proxy_mode, Duration::from_secs(8), Some(ONCHAIN_USER_AGENT))
         .map_err(|e| format!("链上扫链 HTTP 客户端初始化失败: {e}"))?;
 
     let boosts_url = format!("{dex_base}/token-boosts/latest/v1");
     let profiles_url = format!("{dex_base}/token-profiles/latest/v1");
-    let (boost_res, prof_res) = tokio::join!(client.get(&boosts_url).send(), client.get(&profiles_url).send());
+    let (boost_res, prof_res) = tokio::join!(
+        clients.send_request_with_fallback(&boosts_url, |c| c.get(&boosts_url)),
+        clients.send_request_with_fallback(&profiles_url, |c| c.get(&profiles_url))
+    );
 
     let mut by_chain: HashMap<String, HashSet<String>> = HashMap::new();
     let mut any_feed_ok = false;
@@ -791,7 +827,10 @@ pub async fn scan_golden_dogs_with_base_urls(
         for chunk in addr_vec.chunks(25) {
             let joined = chunk.join(",");
             let url = format!("{dex_base}/tokens/v1/{ch}/{joined}");
-            let Ok(resp) = client.get(&url).send().await else {
+            let Ok(resp) = clients
+                .send_request_with_fallback(&url, |c| c.get(&url))
+                .await
+            else {
                 continue;
             };
             if !resp.status().is_success() {
@@ -900,11 +939,11 @@ pub async fn scan_golden_dogs_with_base_urls(
 
         let mut audit = if ch == "solana" && sol_audited < 8 {
             sol_audited += 1;
-            fetch_rugcheck_audit(&client, rugcheck_base, &token_address).await
+            fetch_rugcheck_audit(&clients, rugcheck_base, &token_address).await
         } else if (ch == "bsc" || ch == "base") && evm_audited < 8 {
             evm_audited += 1;
             let chain_num = if ch == "bsc" { "56" } else { "8453" };
-            fetch_goplus_audit(&client, goplus_base, chain_num, &token_address).await
+            fetch_goplus_audit(&clients, goplus_base, chain_num, &token_address).await
         } else {
             unavailable_audit("未审计 (超出限额)", "单轮安全审计上限 8 只，超额未审计禁止冲狗")
         };
@@ -964,15 +1003,13 @@ pub async fn scan_golden_dogs_with_base_urls(
 }
 
 async fn fetch_rugcheck_audit(
-    client: &Client,
+    clients: &ProxyHttpClients,
     rugcheck_base: &str,
     mint: &str,
 ) -> MemeSecurityAudit {
     let url = format!("{rugcheck_base}/v1/tokens/{mint}/report/summary");
-    let Ok(resp) = client
-        .get(&url)
-        .timeout(Duration::from_secs(4))
-        .send()
+    let Ok(resp) = clients
+        .send_request_with_fallback(&url, |c| c.get(&url).timeout(Duration::from_secs(4)))
         .await
     else {
         return unavailable_audit("RugCheck (超时)", "RugCheck 接口超时，Fail-Closed 按高危拦截");
@@ -1022,16 +1059,14 @@ async fn fetch_rugcheck_audit(
 }
 
 async fn fetch_goplus_audit(
-    client: &Client,
+    clients: &ProxyHttpClients,
     goplus_base: &str,
     chain_id: &str,
     contract: &str,
 ) -> MemeSecurityAudit {
     let url = format!("{goplus_base}/api/v1/token_security/{chain_id}?contract_addresses={contract}");
-    let Ok(resp) = client
-        .get(&url)
-        .timeout(Duration::from_secs(4))
-        .send()
+    let Ok(resp) = clients
+        .send_request_with_fallback(&url, |c| c.get(&url).timeout(Duration::from_secs(4)))
         .await
     else {
         return unavailable_audit("GoPlus (超时)", "GoPlus 接口超时，Fail-Closed 按高危拦截");
@@ -1095,22 +1130,36 @@ async fn fetch_goplus_audit(
 }
 
 pub async fn fetch_token_prices_usd(pairs: &[(String, String)]) -> HashMap<String, f64> {
-    fetch_token_prices_usd_with_base_url(pairs, DEFAULT_DEXSCREENER_BASE).await
+    fetch_token_prices_usd_with_proxy(pairs, &ProxyMode::DirectFirstAuto).await
+}
+
+pub async fn fetch_token_prices_usd_with_proxy(
+    pairs: &[(String, String)],
+    proxy_mode: &ProxyMode,
+) -> HashMap<String, f64> {
+    fetch_token_prices_usd_with_base_url_and_proxy(pairs, DEFAULT_DEXSCREENER_BASE, proxy_mode)
+        .await
 }
 
 pub async fn fetch_token_prices_usd_with_base_url(
     pairs: &[(String, String)],
     dex_base: &str,
 ) -> HashMap<String, f64> {
+    fetch_token_prices_usd_with_base_url_and_proxy(pairs, dex_base, &ProxyMode::DirectFirstAuto)
+        .await
+}
+
+pub async fn fetch_token_prices_usd_with_base_url_and_proxy(
+    pairs: &[(String, String)],
+    dex_base: &str,
+    proxy_mode: &ProxyMode,
+) -> HashMap<String, f64> {
     let mut best_by_addr: HashMap<String, (f64, f64)> = HashMap::new();
     if pairs.is_empty() {
         return HashMap::new();
     }
-    bcm_binance::ensure_rustls_provider();
-    let Ok(client) = Client::builder()
-        .timeout(Duration::from_secs(6))
-        .user_agent("BCM-Terminal/0.6")
-        .build()
+    let Ok(clients) =
+        ONCHAIN_PRICE_HTTP_POOL.get_or_build(proxy_mode, Duration::from_secs(6), Some(ONCHAIN_USER_AGENT))
     else {
         return HashMap::new();
     };
@@ -1125,7 +1174,10 @@ pub async fn fetch_token_prices_usd_with_base_url(
     for (ch, addrs) in by_chain {
         for chunk in addrs.chunks(25) {
             let url = format!("{dex_base}/tokens/v1/{ch}/{}", chunk.join(","));
-            let Ok(resp) = client.get(&url).send().await else {
+            let Ok(resp) = clients
+                .send_request_with_fallback(&url, |c| c.get(&url))
+                .await
+            else {
                 continue;
             };
             if !resp.status().is_success() {
@@ -1564,6 +1616,52 @@ mod tests {
         assert!(
             (px - 0.0042).abs() < 1e-9,
             "expected highest-liq pool price 0.0042, got {px}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_onchain_price_fetch_respects_custom_proxy_and_dynamic_user_agent() {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let captured_ua = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let ua_bg = captured_ua.clone();
+        let mint = "So11111111111111111111111111111111111111112";
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = proxy_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                *ua_bg.lock().unwrap() = raw;
+                let body = format!(
+                    r#"[{{"baseToken":{{"address":"{mint}"}},"priceUsd":"123.45","liquidity":{{"usd":500000.0}}}}]"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+
+        let prices = fetch_token_prices_usd_with_base_url_and_proxy(
+            &[("solana".into(), mint.into())],
+            &format!("http://{dead_addr}"),
+            &ProxyMode::CustomProxy {
+                url: format!("http://{proxy_addr}"),
+            },
+        )
+        .await;
+        assert!(
+            (prices.get(&mint.to_ascii_lowercase()).copied().unwrap_or(0.0) - 123.45).abs() < 1e-6
+        );
+        let raw_req = captured_ua.lock().unwrap();
+        assert!(
+            raw_req.contains(ONCHAIN_USER_AGENT) && !raw_req.contains("BCM-Terminal/0.6"),
+            "expected dynamic package version User-Agent {ONCHAIN_USER_AGENT}, got: {raw_req}"
         );
     }
 }

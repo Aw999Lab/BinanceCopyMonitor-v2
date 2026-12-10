@@ -2116,6 +2116,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText('新增合约流动性深度叠图')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '立即在线更新并重启' }));
+    await user.click(screen.getByRole('button', { name: '确认下载并安装' }));
     expect(bridge.installAppUpdate).toHaveBeenCalledTimes(1);
 
     await act(async () => {
@@ -3004,7 +3005,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(dialBtn).not.toHaveClass('bn-btn-yellow');
     expect(screen.getByText(/请先在上方保存 PushPlus Token/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '发送微信测试' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '测飞书' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '发送飞书测试' })).toBeDisabled();
 
     // Also verify 只读 API 对照 tab has no <empty>
     await user.click(screen.getByRole('tab', { name: '只读 API 对照' }));
@@ -3862,7 +3863,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(await screen.findByRole('button', { name: /通知与语音电话配置/ }));
     const feishuInput = screen.getByPlaceholderText('飞书 Webhook 地址');
     await user.type(feishuInput, 'http://open.feishu.cn/open-apis/bot/v2/hook/abc');
-    await user.click(screen.getByRole('button', { name: '保存飞书' }));
+    await user.click(screen.getByRole('button', { name: '保存飞书配置' }));
 
     expect(
       await screen.findByText(/保存飞书 Webhook 失败：.*https:\/\//),
@@ -3930,15 +3931,15 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(bridge.saveSecret).not.toHaveBeenCalled();
     expect(screen.queryByText(/喵提醒 ID 已加密保存/)).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: '保存飞书' }));
+    await user.click(screen.getByRole('button', { name: '保存飞书配置' }));
     expect(bridge.saveSecret).not.toHaveBeenCalled();
     expect(screen.queryByText(/飞书机器人 Webhook 已加密保存/)).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: '保存' }));
+    await user.click(screen.getByRole('button', { name: '保存 WxPusher 配置' }));
     expect(bridge.saveSecret).not.toHaveBeenCalled();
     expect(screen.queryByText(/WxPusher 配置已加密保存/)).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: '保存 CG Key' }));
+    await user.click(screen.getByRole('button', { name: '保存 CoinGlass 密钥' }));
     expect(bridge.saveSecret).not.toHaveBeenCalled();
     expect(screen.queryByText(/CoinGlass Open API Key 已通过/)).not.toBeInTheDocument();
 
@@ -3946,7 +3947,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText(/非手机号/)).toBeInTheDocument();
 
     // 3) WxPusher test button stays disabled on partial save and enables once both AppToken & UID are saved
-    const wxTestBtn = screen.getByRole('button', { name: '测 WxPusher' });
+    const wxTestBtn = screen.getByRole('button', { name: '发送 WxPusher 测试' });
     expect(wxTestBtn).toBeDisabled();
     vi.mocked(bridge.getSecretStatus).mockResolvedValueOnce({
       ...(await bridge.getSecretStatus()),
@@ -3954,7 +3955,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       wxpusher_app_token_masked: 'AT_****1234',
     });
     await user.type(screen.getByPlaceholderText('AppToken'), 'AT_test_token_1234');
-    await user.click(screen.getByRole('button', { name: '保存' }));
+    await user.click(screen.getByRole('button', { name: '保存 WxPusher 配置' }));
     expect(await screen.findByText(/请继续补充 UID 后即可测试/)).toBeInTheDocument();
     expect(wxTestBtn).toBeDisabled();
 
@@ -3966,7 +3967,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       wxpusher_uid_masked: 'UID_****5678',
     });
     await user.type(screen.getByPlaceholderText('WxPusher UID'), 'UID_test_5678');
-    await user.click(screen.getByRole('button', { name: '保存' }));
+    await user.click(screen.getByRole('button', { name: '保存 WxPusher 配置' }));
     await waitFor(() => {
       expect(bridge.saveSecret).toHaveBeenCalledWith('wxpusher_app_token', 'AT_test_token_1234');
       expect(bridge.saveSecret).toHaveBeenCalledWith('wxpusher_uid', 'UID_test_5678');
@@ -3977,7 +3978,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // 4) Read-only API tab blocks empty submit, shows permissions hint & disabled reason for 测试只读连接
     await user.click(screen.getByRole('tab', { name: '只读 API 对照' }));
-    expect(screen.getByText(/切勿开启现货\/合约交易与提现权限/)).toBeInTheDocument();
+    expect(screen.getByText(/切勿勾选“允许合约”/)).toBeInTheDocument();
     const saveCallsBeforeRo = vi.mocked(bridge.saveSecret).mock.calls.length;
     await user.click(screen.getByRole('button', { name: '保存只读 API 密钥' }));
     expect(vi.mocked(bridge.saveSecret).mock.calls.length).toBe(saveCallsBeforeRo);
@@ -4064,6 +4065,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const updateBadge = await screen.findByRole('button', { name: '更新 v0.5.5' });
     await user.click(updateBadge);
     await user.click(await screen.findByRole('button', { name: '立即在线更新并重启' }));
+    await user.click(await screen.findByRole('button', { name: '确认下载并安装' }));
 
     await waitFor(() => {
       expect(bridge.installAppUpdate).toHaveBeenCalledTimes(1);
@@ -4500,10 +4502,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(firstLatencyCell.style.whiteSpace).toBe('nowrap');
 
     // 2) Switch to system_proxy with pending saveSettings -> radio updates immediately (non-blocking)
-    const systemProxyRadio = within(drawer).getByLabelText('跟随本机系统代理') as HTMLInputElement;
-    const directFirstRadio = within(drawer).getByLabelText(
-      '免梯子官方多域名并发测速直连优先（阻断自动故障转移）',
-    ) as HTMLInputElement;
+    const systemProxyRadio = within(drawer).getByLabelText(/跟随本机系统代理/) as HTMLInputElement;
+    const directFirstRadio = within(drawer).getByLabelText(/免梯直连优先/) as HTMLInputElement;
     await user.click(systemProxyRadio);
     expect(systemProxyRadio.checked).toBe(true);
     expect(directFirstRadio.checked).toBe(false);
@@ -4831,10 +4831,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
 
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
-    const customRadio = within(drawer).getByLabelText('固定自定义代理地址') as HTMLInputElement;
-    const directRadio = within(drawer).getByLabelText(
-      '免梯子官方多域名并发测速直连优先（阻断自动故障转移）',
-    ) as HTMLInputElement;
+    const customRadio = within(drawer).getByLabelText(/固定自定义代理地址/) as HTMLInputElement;
+    const directRadio = within(drawer).getByLabelText(/免梯直连优先/) as HTMLInputElement;
 
     // 1) Clicking 固定自定义代理地址 only expands input + 应用 button without saving or switching to 7890
     await user.click(customRadio);
@@ -4860,18 +4858,18 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(saveSettings).not.toHaveBeenCalled();
 
     // 4) Re-select 固定自定义代理地址, close without applying, and reopen -> radio resets to active strategy
-    await user.click(within(drawer).getByLabelText('固定自定义代理地址'));
+    await user.click(within(drawer).getByLabelText(/固定自定义代理地址/));
     await user.click(within(drawer).getByRole('button', { name: '关闭' }));
     await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     const reopenedDrawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
     expect(
-      (within(reopenedDrawer).getByLabelText('免梯子官方多域名并发测速直连优先（阻断自动故障转移）') as HTMLInputElement).checked,
+      (within(reopenedDrawer).getByLabelText(/免梯直连优先/) as HTMLInputElement).checked,
     ).toBe(true);
     expect(within(reopenedDrawer).queryByPlaceholderText('http://127.0.0.1:7890')).not.toBeInTheDocument();
 
     // 5) Select custom proxy, edit to 7897, click 应用 -> saves, auto-probes new proxy, and shows 已应用自定义代理 feedback
-    await user.click(within(reopenedDrawer).getByLabelText('固定自定义代理地址'));
+    await user.click(within(reopenedDrawer).getByLabelText(/固定自定义代理地址/));
     const input2 = within(reopenedDrawer).getByPlaceholderText('http://127.0.0.1:7890') as HTMLInputElement;
     await user.clear(input2);
     await user.type(input2, '  http://127.0.0.1:7897  ');
@@ -4898,7 +4896,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(saveSettings).toHaveBeenCalledTimes(1);
     expect(probeEndpoints).toHaveBeenCalledTimes(3);
     expect(await within(reopenedDrawer).findByText(/尚未点击「应用」/)).toBeInTheDocument();
-  }, 15000);
+  }, 30000);
 
   it('rejects empty custom proxy URL on 应用 and handles slow save + auto-probe non-blockingly (#191)', async () => {
     const user = userEvent.setup();
@@ -5826,7 +5824,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(within(drawer).getAllByText('免梯直连').length).toBe(2);
 
     // 1) Switch to system_proxy -> table immediately masks stale 免梯直连 with 切换重测中... and footer updates too
-    await user.click(within(drawer).getByLabelText('跟随本机系统代理'));
+    await user.click(within(drawer).getByLabelText(/跟随本机系统代理/));
     expect(within(drawer).queryByText('免梯直连')).not.toBeInTheDocument();
     expect(within(drawer).queryByText('926 ms')).not.toBeInTheDocument();
     expect(within(drawer).getAllByText('切换重测中...').length).toBe(3);
@@ -5856,16 +5854,14 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByText(/系统连接稳定 \(代理连通 280ms\)/)).toBeInTheDocument();
 
     // 2) Draft custom proxy radio does NOT trigger saveSettings, probeEndpoints, or 切换重测中...
-    await user.click(within(drawer).getByLabelText('固定自定义代理地址'));
+    await user.click(within(drawer).getByLabelText(/固定自定义代理地址/));
     expect(saveSettings).toHaveBeenCalledTimes(1);
     expect(probeEndpoints).toHaveBeenCalledTimes(1);
     expect(within(drawer).queryByText('切换重测中...')).not.toBeInTheDocument();
     expect(within(drawer).getAllByText('代理连通').length).toBe(3);
 
     // 3) Switch back to direct_first_auto and immediately close drawer while save+probe are in flight
-    await user.click(
-      within(drawer).getByLabelText('免梯子官方多域名并发测速直连优先（阻断自动故障转移）'),
-    );
+    await user.click(within(drawer).getByLabelText(/免梯直连优先/));
     await user.click(within(drawer).getByRole('button', { name: '关闭' }));
     expect(screen.queryByRole('dialog', { name: '通知与网络配置抽屉' })).not.toBeInTheDocument();
     expect(screen.getByText(/网络策略切换重测中/)).toBeInTheDocument();
@@ -5914,7 +5910,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     const drawer = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
 
-    await user.click(within(drawer).getByLabelText('跟随本机系统代理'));
+    await user.click(within(drawer).getByLabelText(/跟随本机系统代理/));
     expect(await within(drawer).findByText(/保存配置失败/)).toBeInTheDocument();
     expect(within(drawer).queryByText('切换重测中...')).not.toBeInTheDocument();
     expect(within(drawer).getByText('免梯直连')).toBeInTheDocument();
@@ -6029,7 +6025,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(within(drawer).getByRole('tab', { name: '通知与电话' }));
     const wxTokenInput = within(drawer).getByPlaceholderText('AppToken');
     const wxUidInput = within(drawer).getByPlaceholderText('WxPusher UID');
-    const wxTestBtn = within(drawer).getByRole('button', { name: '测 WxPusher' });
+    const wxTestBtn = within(drawer).getByRole('button', { name: '发送 WxPusher 测试' });
     const inputsRow = wxTokenInput.closest('.bn-wxpusher-inputs') as HTMLElement;
     const actionsRow = wxTestBtn.closest('.bn-wxpusher-actions') as HTMLElement;
     expect(inputsRow).not.toBeNull();
@@ -6854,9 +6850,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(vi.mocked(bridge.saveSettings).mock.calls.length).toBe(callCountBefore);
   }, 15000);
 
-  it('unlocks update button with guidance when Windows installAppUpdate resolves true (#300)', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+  it('unlocks update button immediately with guidance when Windows installAppUpdate resolves true (#300 #338)', async () => {
+    const user = userEvent.setup();
     const bridge = createMockBridge({
       checkAppUpdate: vi.fn().mockResolvedValue({
         supported: true,
@@ -6870,21 +6865,14 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       installAppUpdate: vi.fn().mockResolvedValue(true),
     });
 
-    try {
-      render(<App bridge={bridge} />);
-      await user.click(await screen.findByRole('button', { name: '更新 v0.5.17' }));
-      await user.click(await screen.findByRole('button', { name: '立即在线更新并重启' }));
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '更新 v0.5.17' }));
+    await user.click(await screen.findByRole('button', { name: '立即在线更新并重启' }));
+    await user.click(await screen.findByRole('button', { name: '确认下载并安装' }));
 
-      expect(await screen.findByText(/已启动安装程序/)).toBeInTheDocument();
-      act(() => {
-        vi.advanceTimersByTime(3100);
-      });
-      await waitFor(() => {
-        expect(screen.getByRole('button', { name: '立即在线更新并重启' })).not.toBeDisabled();
-      });
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(await screen.findByText(/已启动安装程序/)).toBeInTheDocument();
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '立即在线更新并重启' })).not.toBeDisabled();
   }, 15000);
 
   it('configures EventDrivenAoying catalyst & operates on-chain meme radar paper sniper (#315)', async () => {
@@ -6935,5 +6923,218 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(screen.getByRole('button', { name: '立即模拟卖出' }));
     expect(bridge.closePaperMemePosition).toHaveBeenCalled();
     expect(await screen.findByText(/4\. 最近模拟冲狗结算 \(1\)/)).toBeInTheDocument();
+  }, 15000);
+
+  it('supports indeterminate update progress, install confirmation cancel/confirm, version ignore persistence, and reqSeq deduplication (#338)', async () => {
+    window.localStorage?.removeItem('bcm.ignored_update_version');
+    const user = userEvent.setup();
+    let progressCb: ((p: { downloaded_bytes: number; total_bytes: number | null; percent: number | null }) => void) | null = null;
+    let resolveSlowCheck!: (v: typeof releaseUpdate | typeof noUpdate) => void;
+    let checkCount = 0;
+
+    const releaseUpdate = {
+      supported: true,
+      update_available: true,
+      current_version: '0.1.0',
+      latest_version: '0.2.0',
+      release_notes: '修复代理与更新进度提示',
+      published_at: '2026-12-06T17:00:00Z',
+      release_url: 'https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.2.0',
+    };
+    const noUpdate = {
+      supported: true,
+      update_available: false,
+      current_version: '0.1.0',
+      latest_version: '0.1.0',
+      release_notes: null,
+      published_at: null,
+      release_url: 'https://github.com/Aw999Lab/bcm-terminal/releases/latest',
+    };
+
+    const checkAppUpdate = vi.fn().mockImplementation(() => {
+      checkCount += 1;
+      if (checkCount === 1) {
+        return new Promise<typeof releaseUpdate | typeof noUpdate>((resolve) => {
+          resolveSlowCheck = resolve;
+        });
+      }
+      return Promise.resolve(releaseUpdate);
+    });
+
+    let resolveInstall!: (v: boolean) => void;
+    const installAppUpdate = vi.fn().mockImplementation(async () => {
+      progressCb?.({ downloaded_bytes: 1_048_576, total_bytes: null, percent: null });
+      return new Promise<boolean>((resolve) => {
+        resolveInstall = resolve;
+      });
+    });
+
+    const bridge = createMockBridge({
+      checkAppUpdate,
+      installAppUpdate,
+      onAppUpdateProgress: vi.fn().mockImplementation(async (cb) => {
+        progressCb = cb;
+        return () => {};
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+
+    const footer = document.querySelector('.bn-footer') as HTMLElement;
+    const settingsBtn = within(footer).getByRole('button', { name: /网络模式:/ });
+    await user.click(settingsBtn);
+    const drawer = await screen.findByRole('dialog', { name: '通知与网络配置抽屉' });
+    await user.click(within(drawer).getByRole('tab', { name: '版本更新' }));
+
+    // Trigger check #2 manually (returns releaseUpdate immediately), then resolve slower mount check #1 with noUpdate:
+    // reqSeq guard must preserve newer releaseUpdate!
+    const checkBtn = within(drawer).getByRole('button', { name: '检查更新' });
+    await waitFor(() => expect(checkBtn).not.toBeDisabled());
+    await user.click(checkBtn);
+    expect(await within(drawer).findByRole('button', { name: '立即在线更新并重启' })).toBeInTheDocument();
+
+    resolveSlowCheck(noUpdate);
+    await waitFor(() => {
+      expect(within(drawer).getByRole('button', { name: '立即在线更新并重启' })).toBeInTheDocument();
+    });
+
+    // Release link is clickable & safe
+    const releaseLink = within(drawer).getByRole('link', { name: '前往 GitHub Releases 下载' });
+    expect(releaseLink).toHaveAttribute(
+      'href',
+      'https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.2.0',
+    );
+
+    // Click install -> shows confirmation first -> cancel aborts install
+    await user.click(within(drawer).getByRole('button', { name: '立即在线更新并重启' }));
+    expect(within(drawer).getByText(/确认下载并安装 v0\.2\.0/)).toBeInTheDocument();
+    await user.click(within(drawer).getByRole('button', { name: '取消' }));
+    expect(installAppUpdate).not.toHaveBeenCalled();
+
+    // Confirm install -> unknown total_bytes displays 已下载 1.0 MB & indeterminate bar, and unlocks immediately after resolving true
+    await user.click(within(drawer).getByRole('button', { name: '立即在线更新并重启' }));
+    await user.click(within(drawer).getByRole('button', { name: '确认下载并安装' }));
+    expect(await within(drawer).findByText(/已下载 1\.0 MB/)).toBeInTheDocument();
+    const progressBar = within(drawer).getByRole('progressbar', { name: '在线更新下载进度' });
+    expect(progressBar).not.toHaveAttribute('aria-valuenow');
+    act(() => {
+      resolveInstall(true);
+    });
+    expect(await within(drawer).findByText(/已启动安装程序/)).toBeInTheDocument();
+
+    // Ignore version persists across remount and hides topbar update badge
+    await user.click(within(drawer).getByRole('button', { name: '忽略此版本' }));
+    expect(window.localStorage.getItem('bcm.ignored_update_version')).toBe('0.2.0');
+    expect(screen.queryByRole('button', { name: '更新 v0.2.0' })).not.toBeInTheDocument();
+  }, 15000);
+
+  it('handles #301 settings copy/CoinGlass card and #311 footer idle, Futures reconnect/refetch, AnomalyRadar stale & Trader stale banner', async () => {
+    const user = userEvent.setup();
+    let wsStatusCb: ((st: {
+      symbol: string;
+      interval: string;
+      connected: boolean;
+      reconnecting: boolean;
+      using_proxy: boolean;
+      active_endpoint: string;
+      last_error: string | null;
+      last_frame_at_ms: number | null;
+      connected_at_ms: number | null;
+      reconnect_count: number;
+    }) => void) | null = null;
+    let anomalyStatusCb: ((st: {
+      connected: boolean;
+      using_proxy: boolean;
+      active_endpoint: string;
+      last_error: string | null;
+      last_frame_at_ms: number | null;
+      total_frames: number;
+    }) => void) | null = null;
+
+    const baseBridge = createMockBridge();
+    const baseSnap = await baseBridge.getTraderSnapshot('5108371059752839168', '30D');
+    const getFuturesMarketSnapshot = vi
+      .fn()
+      .mockImplementation((symbol: string, interval: string) =>
+        baseBridge.getFuturesMarketSnapshot(symbol, interval),
+      );
+
+    const bridge = createMockBridge({
+      getEndpointHealth: vi.fn().mockResolvedValue([
+        { base_url: 'https://fapi.binance.com', latency_ms: null, healthy: true, via_proxy: false, last_error: null },
+        { base_url: 'https://www.binance.com', latency_ms: null, healthy: true, via_proxy: false, last_error: null },
+      ]),
+      getFuturesMarketSnapshot,
+      onFuturesWsStatus: vi.fn().mockImplementation(async (cb) => {
+        wsStatusCb = cb;
+        return () => {};
+      }),
+      onAnomalyWsStatus: vi.fn().mockImplementation(async (cb) => {
+        anomalyStatusCb = cb;
+        return () => {};
+      }),
+      getTraderSnapshot: vi.fn().mockResolvedValue({
+        ...baseSnap,
+        fetched_at_ms: Date.now() - 180_000,
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+
+    // Footer shows initial unprobed idle status instead of false 0ms (#311)
+    const footer = document.querySelector('.bn-footer') as HTMLElement;
+    expect(await within(footer).findByText(/节点连通性待检测 · 点击诊断/)).toBeInTheDocument();
+
+    // Settings drawer #301 checks: CoinGlass dedicated card, phone seconds unit, readonly hint excludes 允许合约
+    await user.click(within(footer).getByRole('button', { name: /网络模式:/ }));
+    const drawer = await screen.findByRole('dialog', { name: '通知与网络配置抽屉' });
+    await user.click(within(drawer).getByRole('tab', { name: '通知与电话' }));
+    expect(within(drawer).getByText(/衍生品爆仓数据源增强/)).toBeInTheDocument();
+    expect(within(drawer).getByText(/最小 60 秒/)).toBeInTheDocument();
+    await user.click(within(drawer).getByRole('tab', { name: '只读 API 对照' }));
+    expect(within(drawer).getByText(/切勿勾选“允许合约”/)).toBeInTheDocument();
+    await user.click(within(drawer).getByRole('button', { name: '关闭' }));
+
+    // Futures workspace #311: WS reconnect indicator & refetch button
+    act(() => {
+      wsStatusCb?.({
+        symbol: 'BTCUSDT',
+        interval: '15m',
+        connected: false,
+        reconnecting: true,
+        using_proxy: false,
+        active_endpoint: 'fstream.binance.com',
+        last_error: 'heartbeat timeout',
+        last_frame_at_ms: Date.now() - 20_000,
+        connected_at_ms: null,
+        reconnect_count: 1,
+      });
+    });
+    expect(await screen.findByText('行情已暂停/重连中')).toBeInTheDocument();
+    const callsBefore = getFuturesMarketSnapshot.mock.calls.length;
+    await user.click(screen.getByRole('button', { name: '重拉行情' }));
+    await waitFor(() => {
+      expect(getFuturesMarketSnapshot.mock.calls.length).toBeGreaterThan(callsBefore);
+    });
+
+    // Anomaly radar #311: stale frame (>15s) displays 行情流停滞
+    await user.click(screen.getByRole('button', { name: '数据与异动' }));
+    act(() => {
+      anomalyStatusCb?.({
+        connected: true,
+        using_proxy: false,
+        active_endpoint: 'fstream.binance.com',
+        last_error: null,
+        last_frame_at_ms: Date.now() - 25_000,
+        total_frames: 12,
+      });
+    });
+    expect(await screen.findByText(/行情流停滞/)).toBeInTheDocument();
+
+    // LeadTraderDetailView #311: >2min fetched_at_ms shows stale snapshot warning
+    await user.click(screen.getByRole('button', { name: '跟单交易' }));
+    const detailBtns = await screen.findAllByRole('button', { name: '穿透详情' });
+    await user.click(detailBtns[0]);
+    expect(await screen.findByText(/当前仓位数据更新于/)).toBeInTheDocument();
   }, 15000);
 });

@@ -1,7 +1,8 @@
 pub mod channels;
 pub mod cooldown;
 
-use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, AppSettings, VoicePhoneProvider};
+use bcm_binance::ProxyHttpClients;
+use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, AppSettings, ProxyMode, VoicePhoneProvider};
 use channels::{send_channel_payload, validate_channel_credentials};
 use cooldown::CooldownGuard;
 use serde::{Deserialize, Serialize};
@@ -94,28 +95,63 @@ pub struct DispatchOutcome {
 }
 
 pub struct NotificationBus {
-    http: StdRwLock<reqwest::Client>,
-    // `None` = fixed client supplied by test constructor; `Some(sig)` = managed dynamically via `sync_system_proxy`.
-    dynamic_proxy_sig: StdRwLock<Option<Option<String>>>,
+    http: StdRwLock<ProxyHttpClients>,
+    // `None` = fixed client supplied by test constructor; `Some((mode, sig))` = managed dynamically via `sync_proxy`.
+    dynamic_proxy_state: StdRwLock<Option<(ProxyMode, Option<String>)>>,
     endpoints: NotifyEndpointOverrides,
     phone_cooldown: CooldownGuard,
 }
 
-fn build_notify_http_client(timeout: Duration, no_proxy: bool) -> reqwest::Client {
+fn build_notify_http_clients(
+    timeout: Duration,
+    proxy_mode: &ProxyMode,
+    sys_sig: Option<String>,
+) -> ProxyHttpClients {
     ensure_rustls_provider();
-    let mut builder = reqwest::Client::builder().timeout(timeout);
-    if no_proxy {
-        builder = builder.no_proxy();
-    }
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    ProxyHttpClients::build_with_sys_sig(proxy_mode, sys_sig.clone(), timeout, None, false)
+        .unwrap_or_else(|_| {
+            // If an explicit CustomProxy failed to build, fail closed via unreachable loopback proxy
+            // instead of silently bypassing CustomProxy onto DirectFirstAuto.
+            if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+                let dead_proxy = reqwest::Client::builder()
+                    .timeout(timeout)
+                    .connect_timeout(timeout.min(Duration::from_secs(3)))
+                    .proxy(reqwest::Proxy::all("http://127.0.0.1:0").expect("unreachable proxy"))
+                    .build()
+                    .unwrap_or_else(|_| {
+                        reqwest::Client::builder()
+                            .timeout(timeout)
+                            .no_proxy()
+                            .build()
+                            .expect("timeout reqwest client")
+                    });
+                return ProxyHttpClients::from_fixed_client(dead_proxy);
+            }
+            ProxyHttpClients::build_with_sys_sig(
+                &ProxyMode::DirectFirstAuto,
+                sys_sig,
+                timeout,
+                None,
+                false,
+            )
+            .unwrap_or_else(|_| {
+                let fallback = reqwest::Client::builder()
+                    .timeout(timeout)
+                    .connect_timeout(timeout.min(Duration::from_secs(3)))
+                    .no_proxy()
+                    .build()
+                    .expect("timeout reqwest client");
+                ProxyHttpClients::from_fixed_client(fallback)
+            })
+        })
 }
 
 impl NotificationBus {
     pub fn new_with_endpoints(http: reqwest::Client, endpoints: NotifyEndpointOverrides) -> Self {
         ensure_rustls_provider();
         Self {
-            http: StdRwLock::new(http),
-            dynamic_proxy_sig: StdRwLock::new(None),
+            http: StdRwLock::new(ProxyHttpClients::from_fixed_client(http)),
+            dynamic_proxy_state: StdRwLock::new(None),
             endpoints,
             phone_cooldown: CooldownGuard::new(),
         }
@@ -126,60 +162,106 @@ impl NotificationBus {
     }
 
     pub fn new_default_with_proxy_sig(initial_sig: Option<String>) -> Self {
-        let http = build_notify_http_client(Duration::from_secs(10), initial_sig.is_none());
+        Self::new_with_proxy(ProxyMode::DirectFirstAuto, initial_sig)
+    }
+
+    pub fn new_with_proxy(proxy_mode: ProxyMode, initial_sig: Option<String>) -> Self {
+        let sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            None
+        } else {
+            initial_sig
+        };
+        let http = build_notify_http_clients(Duration::from_secs(10), &proxy_mode, sig.clone());
         Self {
             http: StdRwLock::new(http),
-            dynamic_proxy_sig: StdRwLock::new(Some(initial_sig)),
+            dynamic_proxy_state: StdRwLock::new(Some((proxy_mode, sig))),
             endpoints: NotifyEndpointOverrides::default(),
             phone_cooldown: CooldownGuard::new(),
         }
     }
 
     pub fn new_with_endpoints_no_proxy(endpoints: NotifyEndpointOverrides) -> Self {
-        let http = build_notify_http_client(Duration::from_secs(5), true);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(3))
+            .no_proxy()
+            .build()
+            .expect("no-proxy notify client");
         Self::new_with_endpoints(http, endpoints)
     }
 
-    fn http_client(&self) -> reqwest::Client {
+    fn http_clients(&self) -> ProxyHttpClients {
         self.http.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
-    /// Rebuilds the internal `reqwest::Client` when the OS/env system proxy changes at runtime.
-    pub fn sync_system_proxy(&self, latest_sig: Option<String>) -> bool {
+    /// Rebuilds the internal `ProxyHttpClients` when `ProxyMode` or OS/env system proxy changes.
+    pub fn sync_proxy(&self, proxy_mode: &ProxyMode, latest_sig: Option<String>) -> bool {
+        let effective_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            None
+        } else {
+            latest_sig
+        };
         {
             let guard = self
-                .dynamic_proxy_sig
+                .dynamic_proxy_state
                 .read()
                 .unwrap_or_else(|p| p.into_inner());
-            let Some(cur_sig) = guard.as_ref() else {
+            let Some((cur_mode, cur_sig)) = guard.as_ref() else {
                 return false;
             };
-            if *cur_sig == latest_sig {
+            if cur_mode == proxy_mode && *cur_sig == effective_sig {
                 return false;
             }
         }
-        let next_client = build_notify_http_client(Duration::from_secs(10), latest_sig.is_none());
-        let mut sig_guard = self
-            .dynamic_proxy_sig
+        let next_client =
+            build_notify_http_clients(Duration::from_secs(10), proxy_mode, effective_sig.clone());
+        let mut state_guard = self
+            .dynamic_proxy_state
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        let Some(cur_sig) = sig_guard.as_mut() else {
+        let Some((cur_mode, cur_sig)) = state_guard.as_mut() else {
             return false;
         };
-        if *cur_sig == latest_sig {
+        if cur_mode == proxy_mode && *cur_sig == effective_sig {
             return false;
         }
-        *cur_sig = latest_sig;
+        *cur_mode = proxy_mode.clone();
+        *cur_sig = effective_sig;
         *self.http.write().unwrap_or_else(|p| p.into_inner()) = next_client;
         true
     }
 
+    /// Rebuilds the internal `ProxyHttpClients` when the OS/env system proxy changes at runtime.
+    pub fn sync_system_proxy(&self, latest_sig: Option<String>) -> bool {
+        let cur_mode = {
+            let guard = self
+                .dynamic_proxy_state
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some((mode, _)) = guard.as_ref() else {
+                return false;
+            };
+            mode.clone()
+        };
+        self.sync_proxy(&cur_mode, latest_sig)
+    }
+
     #[cfg(test)]
     pub(crate) fn dynamic_proxy_signature(&self) -> Option<Option<String>> {
-        self.dynamic_proxy_sig
+        self.dynamic_proxy_state
             .read()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .as_ref()
+            .map(|(_, sig)| sig.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_proxy_mode(&self) -> Option<ProxyMode> {
+        self.dynamic_proxy_state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|(mode, _)| mode.clone())
     }
 
     pub async fn dispatch(
@@ -201,7 +283,7 @@ impl NotificationBus {
             msg_channels.push(ChannelKind::WechatWxPusher);
         }
 
-        let http = self.http_client();
+        let http = self.http_clients();
         for kind in msg_channels {
             match send_channel_payload(&http, &self.endpoints, kind, event, secrets).await {
                 Ok(()) => outcome.delivered.push(kind),
@@ -274,7 +356,7 @@ impl NotificationBus {
             symbol: Some("BTCUSDT".into()),
             timestamp_ms: now_ms,
         };
-        let http = self.http_client();
+        let http = self.http_clients();
         send_channel_payload(&http, &self.endpoints, kind, &test_event, secrets).await
     }
 }
@@ -282,7 +364,9 @@ impl NotificationBus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcm_core::{AlertCategory, AlertEvent, AlertSeverity, AppSettings, VoicePhoneProvider};
+    use bcm_core::{
+        AlertCategory, AlertEvent, AlertSeverity, AppSettings, ProxyMode, VoicePhoneProvider,
+    };
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -736,5 +820,51 @@ mod tests {
         assert!(!dynamic.sync_system_proxy(Some("http://127.0.0.1:7890".into())));
         assert!(dynamic.sync_system_proxy(None));
         assert_eq!(dynamic.dynamic_proxy_signature(), Some(None));
+    }
+
+    #[tokio::test]
+    async fn test_notification_bus_sync_proxy_routes_custom_proxy_and_switches_mode() {
+        let (proxy_url, proxy_hits, _) =
+            spawn_capture_server("200 OK", r#"{"code":0,"msg":"ok"}"#, Duration::ZERO).await;
+        let (direct_url, direct_hits, _) =
+            spawn_capture_server("200 OK", r#"{"code":0,"msg":"ok"}"#, Duration::ZERO).await;
+
+        let endpoints = NotifyEndpointOverrides {
+            pushplus_wechat_url: format!("{direct_url}/send"),
+            pushplus_voice_url: format!("{direct_url}/voice"),
+            wxpusher_url: format!("{direct_url}/wx"),
+            miaotixing_url: format!("{direct_url}/miao"),
+        };
+        let mut bus = NotificationBus::new_with_proxy(
+            ProxyMode::CustomProxy {
+                url: proxy_url.clone(),
+            },
+            Some("http://127.0.0.1:9999".into()),
+        );
+        bus.endpoints = endpoints;
+        assert_eq!(
+            bus.active_proxy_mode(),
+            Some(ProxyMode::CustomProxy { url: proxy_url })
+        );
+        assert_eq!(bus.dynamic_proxy_signature(), Some(None));
+
+        let secrets = ChannelSecrets {
+            feishu_webhook_url: Some(format!("{direct_url}/hook").into()),
+            ..ChannelSecrets::default()
+        };
+
+        let res1 = bus.send_test(ChannelKind::FeishuWebhook, &secrets).await;
+        assert!(res1.is_ok(), "custom proxy notify failed: {res1:?}");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 0);
+
+        // Switching to DirectFirstAuto rebuilds client pool and hits direct target directly.
+        assert!(bus.sync_proxy(&ProxyMode::DirectFirstAuto, None));
+        assert_eq!(bus.active_proxy_mode(), Some(ProxyMode::DirectFirstAuto));
+
+        let res2 = bus.send_test(ChannelKind::FeishuWebhook, &secrets).await;
+        assert!(res2.is_ok(), "direct notify failed: {res2:?}");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
     }
 }

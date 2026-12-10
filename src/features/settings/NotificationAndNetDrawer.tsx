@@ -98,9 +98,14 @@ interface DrawerProps {
   updateProgress?: AppUpdateProgress | null;
   updateError?: string | null;
   updateNotice?: string | null;
+  ignoredUpdateVersion?: string | null;
+  onIgnoreUpdateVersion?: (version: string) => void;
+  onClearIgnoredUpdateVersion?: () => void;
   onCheckUpdate?: () => Promise<void>;
   onInstallUpdate?: () => Promise<void>;
 }
+
+const TRUSTED_RELEASE_URL_PREFIX = 'https://github.com/Aw999Lab/bcm-terminal/releases';
 
 function formatBytesMb(bytes: number): string {
   if (!isFiniteNumber(bytes) || bytes < 0) return '--';
@@ -131,6 +136,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   updateProgress = null,
   updateError = null,
   updateNotice = null,
+  ignoredUpdateVersion = null,
+  onIgnoreUpdateVersion,
+  onClearIgnoredUpdateVersion,
   onCheckUpdate,
   onInstallUpdate,
 }: DrawerProps) {
@@ -151,6 +159,13 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   );
   const [customProxyDraftSelected, setCustomProxyDraftSelected] = useState(false);
   const [cooldownText, setCooldownText] = useState(String(settings.phone_cooldown_secs));
+  const [confirmingInstall, setConfirmingInstall] = useState(false);
+
+  useEffect(() => {
+    if (!open || activeTab !== 'update' || !updateInfo?.update_available || installingUpdate) {
+      setConfirmingInstall(false);
+    }
+  }, [open, activeTab, updateInfo?.update_available, installingUpdate]);
 
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [endpoints, setEndpoints] = useState<EndpointHealth[]>(() =>
@@ -575,10 +590,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const applyProxyModeNonBlocking = async (
     nextProxy: ProxyMode,
     options?: { successFeedback?: string | null; autoProbe?: boolean },
-  ) => {
+  ): Promise<boolean> => {
     if (!settingsReady) {
       setFeedbackMsg('本地配置尚在加载中，请稍候再试');
-      return;
+      return false;
     }
     // Invalidate any in-flight probe started under the previous proxy mode so stale
     // responses never overwrite newer results or keep the re-probe button locked.
@@ -594,11 +609,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         { proxy_mode: nextProxy },
         options?.successFeedback ?? null,
       );
-      if (saveSeq !== proxySaveSeqRef.current) return;
+      if (saveSeq !== proxySaveSeqRef.current) return false;
       if (!ok) {
         savingProxyRef.current = false;
         setProxySwitchState(false);
-        return;
+        return false;
       }
       // Supersede any manual probe started while saveSettings was still in flight.
       probeSeqRef.current += 1;
@@ -616,6 +631,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       } else {
         setProxySwitchState(false);
       }
+      return true;
     } finally {
       if (saveSeq === proxySaveSeqRef.current) {
         savingProxyRef.current = false;
@@ -626,18 +642,21 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
   const selectNonCustomProxyMode = async (kind: 'direct_first_auto' | 'system_proxy') => {
     setCustomProxyDraftSelected(false);
-    if (customProxyUrl.includes('://***@')) {
-      setCustomProxyUrl('');
-    }
     if (latestSettingsRef.current.proxy_mode.kind === kind) {
+      if (hasRedactedProxyPlaceholder(customProxyUrl)) {
+        setCustomProxyUrl('');
+      }
       setFeedbackMsg(null);
       return;
     }
     const modeLabel = kind === 'direct_first_auto' ? '免梯直连优先' : '跟随本机系统代理';
-    await applyProxyModeNonBlocking(
+    const ok = await applyProxyModeNonBlocking(
       { kind },
       { successFeedback: `已切换至${modeLabel}`, autoProbe: true },
     );
+    if (ok && hasRedactedProxyPlaceholder(customProxyUrl)) {
+      setCustomProxyUrl('');
+    }
   };
 
   const handleApplyCustomProxy = async () => {
@@ -701,6 +720,15 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   );
   const readOnlyTestReady = settings.personal_readonly_api_enabled && readOnlyKeysConfigured;
   const displayVersion = (updateInfo?.current_version || appVersion || '').trim();
+  const safeReleaseUrl =
+    updateInfo?.release_url && updateInfo.release_url.startsWith(TRUSTED_RELEASE_URL_PREFIX)
+      ? updateInfo.release_url
+      : null;
+  const isLatestVersionIgnored = Boolean(
+    updateInfo?.update_available &&
+      updateInfo.latest_version &&
+      ignoredUpdateVersion === updateInfo.latest_version,
+  );
   const netAnalysis = analyzeNetworkHealth(endpoints, settings.proxy_mode, {
     probing,
     proxySwitchPending,
@@ -939,46 +967,52 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span style={{ color: 'var(--color-SecondaryText)' }}>同标的防轰炸冷却秒数</span>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  aria-label="同标的防轰炸冷却秒数"
-                  disabled={!settingsReady}
-                  value={cooldownText}
-                  onChange={(e) => setCooldownText(e.target.value)}
-                  onBlur={() => {
-                    const trimmed = cooldownText.trim();
-                    const parsed = Number(trimmed);
-                    const nextSecs =
-                      Number.isFinite(parsed) && trimmed !== ''
-                        ? Math.min(86400, Math.max(60, Math.round(parsed)))
-                        : 300;
-                    if (trimmed !== '' && (!Number.isFinite(parsed) || parsed < 60 || parsed > 86400)) {
-                      setFeedbackMsg('同标的防轰炸冷却秒数已调整至安全区间 60–86400 秒');
-                    }
-                    setCooldownText(String(nextSecs));
-                    if (nextSecs !== settings.phone_cooldown_secs) {
-                      void applySettingsSafely({ phone_cooldown_secs: nextSecs });
-                    }
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.currentTarget.blur();
-                    }
-                  }}
-                  className="num"
-                  style={{
-                    width: 96,
-                    height: 30,
-                    background: 'var(--color-Input)',
-                    color: 'var(--color-PrimaryText)',
-                    border: '1px solid var(--color-Line)',
-                    borderRadius: 4,
-                    padding: '0 8px',
-                    textAlign: 'right',
-                  }}
-                />
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    aria-label="同标的防轰炸冷却秒数"
+                    disabled={!settingsReady}
+                    value={cooldownText}
+                    onChange={(e) => setCooldownText(e.target.value)}
+                    onBlur={() => {
+                      const trimmed = cooldownText.trim();
+                      const parsed = Number(trimmed);
+                      const nextSecs =
+                        Number.isFinite(parsed) && trimmed !== ''
+                          ? Math.min(86400, Math.max(60, Math.round(parsed)))
+                          : 300;
+                      if (trimmed !== '' && (!Number.isFinite(parsed) || parsed < 60 || parsed > 86400)) {
+                        setFeedbackMsg('同标的防轰炸冷却秒数已调整至安全区间 60–86400 秒');
+                      }
+                      setCooldownText(String(nextSecs));
+                      if (nextSecs !== settings.phone_cooldown_secs) {
+                        void applySettingsSafely({ phone_cooldown_secs: nextSecs });
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    className="num"
+                    style={{
+                      width: 88,
+                      height: 30,
+                      background: 'var(--color-Input)',
+                      color: 'var(--color-PrimaryText)',
+                      border: '1px solid var(--color-Line)',
+                      borderRadius: 4,
+                      padding: '0 8px',
+                      textAlign: 'right',
+                    }}
+                  />
+                  <span style={{ color: 'var(--color-TertiaryText)', fontSize: 12 }}>秒</span>
+                </div>
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                最小 60 秒（默认 300 秒）：仅用于防止同一币种重复拨打语音电话，与「数据与异动」页面的“同币种异动提示冷却”相互独立。
               </div>
 
               <div style={{ marginTop: 4 }}>
@@ -1015,7 +1049,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
               <div>
                 <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
-                  喵提醒双保险 ID（当前：{formatSecretStatusLabel(secretStatus?.miaotixing_id_masked)}）
+                  喵提醒双保险 ID（与 PushPlus 语音电话二选一 · 当前：{formatSecretStatusLabel(secretStatus?.miaotixing_id_masked)}）
                 </div>
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
@@ -1107,9 +1141,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 />
               </label>
               <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                <span>自然语音 TTS 实时念单</span>
+                <span>实时语音播报（文字转语音 TTS，默认开启）</span>
                 <input
                   type="checkbox"
+                  aria-label="自然语音 TTS 实时念单"
                   disabled={!settingsReady}
                   checked={settings.tts_enabled}
                   onChange={(e) =>
@@ -1119,9 +1154,15 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 />
               </label>
               <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                <span>个人微信推送 (PushPlus)</span>
+                <span>
+                  个人微信推送 (PushPlus)
+                  <span style={{ display: 'block', fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                    与上方第 1 节共用同一 PushPlus Token（{pushplusConfigured ? '已配置' : '请先在上方第 1 节填写 Token'}）
+                  </span>
+                </span>
                 <input
                   type="checkbox"
+                  aria-label="个人微信推送 (PushPlus)"
                   disabled={!settingsReady}
                   checked={settings.wechat_pushplus_enabled}
                   onChange={(e) =>
@@ -1153,7 +1194,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   />
                 </div>
                 <button type="button" className="bn-btn-gray" onClick={() => void handleSaveFeishu()}>
-                  保存飞书
+                  保存飞书配置
                 </button>
                 {feishuConfigured && (
                   <button
@@ -1176,7 +1217,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   }}
                   onClick={() => void handleTestChannel('FeishuWebhook')}
                 >
-                  测飞书
+                  发送飞书测试
                 </button>
               </div>
               <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
@@ -1217,7 +1258,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 </div>
                 <div className="bn-wxpusher-actions">
                   <button type="button" className="bn-btn-gray" onClick={() => void handleSaveWxPusher()}>
-                    保存
+                    保存 WxPusher 配置
                   </button>
                   {wxpusherAnyConfigured && (
                     <button
@@ -1242,43 +1283,56 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     }}
                     onClick={() => void handleTestChannel('WechatWxPusher')}
                   >
-                    测 WxPusher
+                    发送 WxPusher 测试
                   </button>
                 </div>
               </div>
               <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
                 获取方式：WxPusher 后台创建应用获得 AppToken，关注对应公众号后复制个人 UID。
               </div>
+            </div>
 
-              <div style={{ marginTop: 4 }}>
-                <div style={{ color: 'var(--color-TertiaryText)', marginBottom: 4 }}>
-                  可选 CoinGlass Open API Key（爆仓增强 · 当前：{formatSecretStatusLabel(secretStatus?.coinglass_api_key_masked)}）
+            <div
+              style={{
+                background: 'var(--color-CardBg)',
+                borderRadius: 8,
+                padding: 14,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div style={{ fontWeight: 700, fontSize: 13 }}>3. 衍生品爆仓数据源增强（可选）</div>
+              <div style={{ color: 'var(--color-TertiaryText)', fontSize: 12 }}>
+                可选 CoinGlass Open API Key（爆仓增强 · 当前：{formatSecretStatusLabel(secretStatus?.coinglass_api_key_masked)}）
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <div className="bn-field" style={{ flex: 1, height: 32 }}>
+                  <input
+                    type="password"
+                    placeholder="选填 CoinGlass API Key"
+                    value={coinglassKeyInput}
+                    onChange={(e) => setCoinglassKeyInput(e.target.value)}
+                  />
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <div className="bn-field" style={{ flex: 1, height: 32 }}>
-                    <input
-                      type="password"
-                      placeholder="选填 CoinGlass API Key"
-                      value={coinglassKeyInput}
-                      onChange={(e) => setCoinglassKeyInput(e.target.value)}
-                    />
-                  </div>
-                  <button type="button" className="bn-btn-gray" onClick={() => void handleSaveCoinGlass()}>
-                    保存 CG Key
+                <button type="button" className="bn-btn-gray" onClick={() => void handleSaveCoinGlass()}>
+                  保存 CoinGlass 密钥
+                </button>
+                {coinglassConfigured && (
+                  <button
+                    type="button"
+                    className="bn-btn-gray"
+                    aria-label="清除 CoinGlass Key"
+                    onClick={() =>
+                      void clearSecrets(['coinglass_api_key'], '已清除 CoinGlass API Key')
+                    }
+                  >
+                    清除
                   </button>
-                  {coinglassConfigured && (
-                    <button
-                      type="button"
-                      className="bn-btn-gray"
-                      aria-label="清除 CoinGlass Key"
-                      onClick={() =>
-                        void clearSecrets(['coinglass_api_key'], '已清除 CoinGlass API Key')
-                      }
-                    >
-                      清除
-                    </button>
-                  )}
-                </div>
+                )}
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                获取方式：登录 CoinGlass 开放平台注册并申请 API Key（选填）；不填也能正常监控本地实时爆仓与异动，填写后可补充全网 1 小时历史爆仓统计。
               </div>
             </div>
           </div>
@@ -1297,38 +1351,55 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               }}
             >
               <div style={{ fontWeight: 700, fontSize: 13 }}>币安免梯子智能多域名连接策略</div>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
                 <input
                   type="radio"
                   name="proxy_mode"
                   disabled={!settingsReady}
                   checked={!customProxyDraftSelected && settings.proxy_mode.kind === 'direct_first_auto'}
                   onChange={() => void selectNonCustomProxyMode('direct_first_auto')}
-                  style={{ accentColor: '#FCD535' }}
+                  style={{ accentColor: '#FCD535', marginTop: 3 }}
                 />
-                <span>免梯子官方多域名并发测速直连优先（阻断自动故障转移）</span>
+                <span>
+                  免梯直连优先（未开梯子首选）
+                  <span style={{ display: 'block', fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                    自动测速官方多域名，直连受限时自动切换备用域名或借用本机系统代理
+                  </span>
+                </span>
               </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
                 <input
                   type="radio"
                   name="proxy_mode"
+                  aria-label="跟随本机系统代理"
                   disabled={!settingsReady}
                   checked={!customProxyDraftSelected && settings.proxy_mode.kind === 'system_proxy'}
                   onChange={() => void selectNonCustomProxyMode('system_proxy')}
-                  style={{ accentColor: '#FCD535' }}
+                  style={{ accentColor: '#FCD535', marginTop: 3 }}
                 />
-                <span>跟随本机系统代理</span>
+                <span>
+                  跟随本机系统代理
+                  <span style={{ display: 'block', fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                    已开启 Clash / v2rayN 等代理软件时选择此项，全部请求走系统代理
+                  </span>
+                </span>
               </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
                 <input
                   type="radio"
                   name="proxy_mode"
+                  aria-label="固定自定义代理地址"
                   disabled={!settingsReady}
                   checked={showingCustomProxy}
                   onChange={() => setCustomProxyDraftSelected(true)}
-                  style={{ accentColor: '#FCD535' }}
+                  style={{ accentColor: '#FCD535', marginTop: 3 }}
                 />
-                <span>固定自定义代理地址</span>
+                <span>
+                  固定自定义代理地址
+                  <span style={{ display: 'block', fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                    需手动指定固定 HTTP / SOCKS5 代理端口（如 127.0.0.1:7890）时选此项
+                  </span>
+                </span>
               </label>
               {showingCustomProxy && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -1367,7 +1438,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               )}
               {savingProxy && (
                 <div style={{ fontSize: 11, color: 'var(--color-SecondaryText)' }}>
-                  正在后台切换网络策略并重建连接池，抽屉操作可随时继续...
+                  正在后台切换网络模式并重新测试节点连通性，抽屉操作可随时继续...
                 </div>
               )}
             </div>
@@ -1472,6 +1543,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                               : ep.last_error
                                 ? formatUserErrorZh(ep.last_error, {
                                     proxyMode: settings.proxy_mode,
+                                    inNetworkDrawer: true,
+                                    viaProxyFallback:
+                                      settings.proxy_mode.kind === 'direct_first_auto' &&
+                                      Boolean(netAnalysis.bestHealthy?.via_proxy),
                                   })
                                 : '不可达'}
                         </td>
@@ -1542,7 +1617,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   {secretStatus?.secret_storage_backend || '本机密钥保护'}
                 </b>
                 <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginTop: 4 }}>
-                  权限要求：在币安网页端「API 管理」创建系统生成密钥，仅勾选“允许读取”与“合约”查询，切勿开启现货/合约交易与提现权限。
+                  权限要求：在币安网页端「API 管理」创建系统生成密钥时，仅保留默认勾选的“允许读取（只读）”即可查询合约持仓与余额；切勿勾选“允许合约”、“允许现货及杠杆交易”和“允许提现”。
                 </div>
               </div>
 
@@ -1682,7 +1757,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div style={{ color: 'var(--color-Buy)', fontWeight: 600, marginBottom: 2 }}>
                   升级仅替换程序本体，本地配置与数据库完整保留
                 </div>
-                所有语音电话/飞书密钥（DPAPI 加密）、VIP 跟单列表、异动阈值与点位闹钟均独立存于本机应用数据目录，在线升级或覆盖安装都不会丢失。
+                所有语音电话/飞书密钥（本机系统加密存储）、VIP 跟单列表、异动阈值与点位闹钟均独立存于本机应用数据目录，在线升级或覆盖安装都不会丢失。
               </div>
 
               {updateInfo?.update_available && updateInfo.latest_version ? (
@@ -1697,9 +1772,37 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     gap: 6,
                   }}
                 >
-                  <div style={{ fontWeight: 700, color: 'var(--color-PrimaryYellow)', fontSize: 13 }}>
-                    发现新版本 v{updateInfo.latest_version}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div style={{ fontWeight: 700, color: 'var(--color-PrimaryYellow)', fontSize: 13 }}>
+                      发现新版本 v{updateInfo.latest_version}
+                    </div>
+                    {isLatestVersionIgnored ? (
+                      <button
+                        type="button"
+                        className="bn-tiny-btn"
+                        onClick={() => onClearIgnoredUpdateVersion?.()}
+                      >
+                        恢复顶栏提醒
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="bn-tiny-btn"
+                        onClick={() => {
+                          if (updateInfo.latest_version) {
+                            onIgnoreUpdateVersion?.(updateInfo.latest_version);
+                          }
+                        }}
+                      >
+                        忽略此版本
+                      </button>
+                    )}
                   </div>
+                  {isLatestVersionIgnored && (
+                    <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                      已忽略 v{updateInfo.latest_version} 的顶栏黄色提醒，仍可在此页面随时手动更新。
+                    </div>
+                  )}
                   {updateInfo.release_notes && (
                     <div
                       style={{
@@ -1718,9 +1821,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   {updateInfo && !updateInfo.supported
                     ? '当前运行在浏览器预览或移动端环境，支持直接从 GitHub Releases 下载安装包/APK 覆盖升级，本地配置同样完整保留。'
                     : checkingUpdate
-                      ? '正在校验 GitHub Releases 最新签名清单...'
+                      ? '正在获取 GitHub Releases 最新安全版本信息...'
                       : !updateInfo
-                        ? '尚未完成在线更新检查（可能处于试用沙箱或网络受限），请点击下方“检查更新”手动核验（会复用你配置的自定义代理）。'
+                        ? '尚未完成在线更新检查（可能处于试用预览模式或网络受限），请点击下方“检查更新”手动核验（会复用你配置的自定义代理）。'
                         : '当前已是最新版本（支持开机自动检查与下方“检查更新”手动触发，会复用你配置的自定义代理）。'}
                 </div>
               )}
@@ -1730,17 +1833,21 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
                     <span style={{ color: 'var(--color-SecondaryText)' }}>正在下载并校验更新包签名...</span>
                     <span style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
-                      {updateProgress?.percent != null ? `${updateProgress.percent}%` : '准备中'}
-                      {updateProgress?.total_bytes
-                        ? ` · ${formatBytesMb(updateProgress.downloaded_bytes)} / ${formatBytesMb(updateProgress.total_bytes)}`
-                        : ''}
+                      {updateProgress?.total_bytes && updateProgress?.percent != null
+                        ? `${updateProgress.percent}% · ${formatBytesMb(updateProgress.downloaded_bytes)} / ${formatBytesMb(updateProgress.total_bytes)}`
+                        : updateProgress && updateProgress.downloaded_bytes > 0
+                          ? `已下载 ${formatBytesMb(updateProgress.downloaded_bytes)}`
+                          : '准备下载中...'}
                     </span>
                   </div>
                   <div
                     role="progressbar"
+                    aria-label="在线更新下载进度"
                     aria-valuemin={0}
                     aria-valuemax={100}
-                    aria-valuenow={updateProgress?.percent ?? 0}
+                    {...(updateProgress?.total_bytes && updateProgress?.percent != null
+                      ? { 'aria-valuenow': updateProgress.percent }
+                      : {})}
                     style={{
                       height: 8,
                       borderRadius: 4,
@@ -1748,14 +1855,18 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       overflow: 'hidden',
                     }}
                   >
-                    <div
-                      style={{
-                        width: `${updateProgress?.percent ?? 12}%`,
-                        height: '100%',
-                        background: 'var(--color-BtnBg)',
-                        transition: 'width 150ms linear',
-                      }}
-                    />
+                    {updateProgress?.total_bytes && updateProgress?.percent != null ? (
+                      <div
+                        style={{
+                          width: `${updateProgress.percent}%`,
+                          height: '100%',
+                          background: 'var(--color-BtnBg)',
+                          transition: 'width 150ms linear',
+                        }}
+                      />
+                    ) : (
+                      <div className="bn-progress-indeterminate" />
+                    )}
                   </div>
                 </div>
               )}
@@ -1796,6 +1907,45 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 </div>
               )}
 
+              {confirmingInstall && updateInfo?.update_available && !installingUpdate && (
+                <div
+                  role="alertdialog"
+                  aria-label="确认安装更新"
+                  style={{
+                    background: 'var(--color-Input)',
+                    border: '1px solid var(--color-PrimaryYellow)',
+                    borderRadius: 8,
+                    padding: '10px 12px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ fontSize: 12, color: 'var(--color-PrimaryText)', lineHeight: 1.5 }}>
+                    确认下载并安装 v{updateInfo.latest_version}？下载完成后将启动安装程序或自动重启客户端，未保存的页面编辑状态将被重置。
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="bn-btn-gray"
+                      onClick={() => setConfirmingInstall(false)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="bn-btn-yellow"
+                      onClick={() => {
+                        setConfirmingInstall(false);
+                        void onInstallUpdate?.();
+                      }}
+                    >
+                      确认下载并安装
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
                 <button
                   type="button"
@@ -1805,16 +1955,27 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 >
                   {checkingUpdate ? '检查中...' : '检查更新'}
                 </button>
-                {updateInfo?.update_available && (
+                {updateInfo?.update_available && !confirmingInstall && (
                   <button
                     type="button"
                     className="bn-btn-yellow"
                     style={{ flex: 1, minWidth: 160 }}
                     disabled={checkingUpdate || installingUpdate}
-                    onClick={() => void onInstallUpdate?.()}
+                    onClick={() => setConfirmingInstall(true)}
                   >
                     {installingUpdate ? '正在下载并安装...' : '立即在线更新并重启'}
                   </button>
+                )}
+                {safeReleaseUrl && (updateInfo?.update_available || !updateInfo?.supported || updateError) && (
+                  <a
+                    href={safeReleaseUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="bn-btn-gray"
+                    style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+                  >
+                    前往 GitHub Releases 下载
+                  </a>
                 )}
               </div>
             </div>

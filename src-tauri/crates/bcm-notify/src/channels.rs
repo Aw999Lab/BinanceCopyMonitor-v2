@@ -1,4 +1,5 @@
 use crate::{ChannelKind, ChannelSecrets, NotifyEndpointOverrides, NotifyError};
+use bcm_binance::ProxyHttpClients;
 use bcm_core::{AlertEvent, AlertSeverity};
 use serde_json::json;
 
@@ -95,7 +96,7 @@ pub fn validate_channel_credentials(
 }
 
 pub async fn send_channel_payload(
-    http: &reqwest::Client,
+    http: &ProxyHttpClients,
     endpoints: &NotifyEndpointOverrides,
     kind: ChannelKind,
     event: &AlertEvent,
@@ -113,9 +114,7 @@ pub async fn send_channel_payload(
                 .trim();
             let body = build_feishu_card_payload(event);
             let resp = http
-                .post(url)
-                .json(&body)
-                .send()
+                .send_request_with_fallback(url, |c| c.post(url).json(&body))
                 .await
                 .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code", "StatusCode"], &[0]).await
@@ -134,10 +133,9 @@ pub async fn send_channel_payload(
                 "template": "markdown",
                 "channel": "wechat"
             });
+            let url = &endpoints.pushplus_wechat_url;
             let resp = http
-                .post(&endpoints.pushplus_wechat_url)
-                .json(&body)
-                .send()
+                .send_request_with_fallback(url, |c| c.post(url).json(&body))
                 .await
                 .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code"], &[200]).await
@@ -162,10 +160,9 @@ pub async fn send_channel_payload(
                 "contentType": 3,
                 "uids": [uid]
             });
+            let url = &endpoints.wxpusher_url;
             let resp = http
-                .post(&endpoints.wxpusher_url)
-                .json(&body)
-                .send()
+                .send_request_with_fallback(url, |c| c.post(url).json(&body))
                 .await
                 .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code"], &[1000]).await
@@ -189,10 +186,9 @@ pub async fn send_channel_payload(
                 "template": "txt",
                 "channel": "voice"
             });
+            let url = &endpoints.pushplus_voice_url;
             let resp = http
-                .post(&endpoints.pushplus_voice_url)
-                .json(&body)
-                .send()
+                .send_request_with_fallback(url, |c| c.post(url).json(&body))
                 .await
                 .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code"], &[200]).await
@@ -205,10 +201,12 @@ pub async fn send_channel_payload(
                 .unwrap_or("")
                 .trim();
             let spoken = truncate_chars(&format!("{} {}", event.title, event.summary), 160);
+            let url = &endpoints.miaotixing_url;
             let resp = http
-                .post(&endpoints.miaotixing_url)
-                .form(&[("id", id), ("text", spoken.as_str()), ("type", "json")])
-                .send()
+                .send_request_with_fallback(url, |c| {
+                    c.post(url)
+                        .form(&[("id", id), ("text", spoken.as_str()), ("type", "json")])
+                })
                 .await
                 .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code"], &[0, 200]).await

@@ -2,9 +2,10 @@ use crate::commands::AppCoreState;
 use bcm_binance::FuturesMarketClient;
 use bcm_core::{KlineBar, SymbolTradeSpec};
 use bcm_strategy::{
-    evaluate_signal_at_with_event, evaluate_with_ai_context, fetch_token_prices_usd,
-    scan_golden_dogs, AiDecision, AutoPosition, ExecutionMode, SignalAction, StrategyConfig,
-    TestnetExecutor, TestnetOrderError, TestnetOrderRequest,
+    evaluate_signal_at_with_event, evaluate_with_ai_context_with_proxy,
+    fetch_token_prices_usd_with_proxy, scan_golden_dogs_with_proxy, AiDecision, AutoPosition,
+    ExecutionMode, SignalAction, StrategyConfig, TestnetExecutor, TestnetOrderError,
+    TestnetOrderRequest,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -99,7 +100,6 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
         return;
     }
 
-    let futures_client = state.futures_client().await;
     let storage_for_secrets = state.active_storage();
     let (ai_key_res, tn_key_res, tn_sec_res) = tokio::task::spawn_blocking(move || {
         (
@@ -170,7 +170,11 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                 emit_strategy_state_if_present(app, state).await;
                 return;
             };
-            match TestnetExecutor::new(None) {
+            let proxy_mode = state
+                .get_settings_sync()
+                .map(|s| s.proxy_mode)
+                .unwrap_or_default();
+            match TestnetExecutor::new_with_proxy(None, &proxy_mode) {
                 Ok(exec) => match reconcile_testnet_portfolio_with_epoch(
                     state,
                     &exec,
@@ -261,7 +265,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                 changed = true;
             }
         }
-
+        let futures_client = state.futures_client().await;
         let sym_upper = sym.to_ascii_uppercase();
         let has_open_pos = open_syms_set.contains(&sym_upper);
         let bar_still_forming = last_bar_map.get(&sym_upper).is_some_and(|&last_closed_open_ms| {
@@ -302,7 +306,6 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                 continue;
             }
         }
-
         // Fetch 501 candles so closed-bar slice has 500 closed bars, matching default backtest window
         let bars = match futures_client.fetch_klines(sym, &cfg.interval, 501).await {
             Ok(b) => b,
@@ -527,7 +530,11 @@ async fn maybe_sync_testnet(
     if should_abort_testnet_sync(state, expected_epoch).await {
         return;
     }
-    match TestnetExecutor::new(testnet_base_url) {
+    let proxy_mode = state
+        .get_settings_sync()
+        .map(|s| s.proxy_mode)
+        .unwrap_or_default();
+    match TestnetExecutor::new_with_proxy(testnet_base_url, &proxy_mode) {
         Ok(exec) => {
             sync_paper_action_to_testnet_with_epoch(
                 state,
@@ -680,7 +687,11 @@ pub(crate) async fn process_symbol_bars_with_options(
         && !state.is_sandbox()
     {
         if let Some((k, s)) = tn_creds {
-            match TestnetExecutor::new(testnet_base_url) {
+            let proxy_mode = state
+                .get_settings_sync()
+                .map(|s| s.proxy_mode)
+                .unwrap_or_default();
+            match TestnetExecutor::new_with_proxy(testnet_base_url, &proxy_mode) {
                 Ok(exec) => match reconcile_testnet_portfolio_with_epoch(
                     state,
                     &exec,
@@ -802,7 +813,11 @@ pub(crate) async fn process_symbol_bars_with_options(
             Some(&cfg.event_catalyst),
         );
         if matches!(sig.action, SignalAction::OpenLong | SignalAction::OpenShort) {
-            let verdict = evaluate_with_ai_context(
+            let proxy_mode = state
+                .get_settings_sync()
+                .map(|s| s.proxy_mode)
+                .unwrap_or_default();
+            let verdict = evaluate_with_ai_context_with_proxy(
                 &cfg.ai_filter,
                 ai_key,
                 sym,
@@ -810,6 +825,7 @@ pub(crate) async fn process_symbol_bars_with_options(
                 &sig,
                 latest_price,
                 Some(&cfg.event_catalyst),
+                &proxy_mode,
             )
             .await;
             match verdict.decision {
@@ -1443,13 +1459,17 @@ pub async fn run_meme_radar_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    let proxy_mode = state
+        .get_settings_sync()
+        .map(|s| s.proxy_mode)
+        .unwrap_or_default();
     let price_pairs = state.meme_open_price_pairs().await;
     let price_map = if price_pairs.is_empty() {
         HashMap::new()
     } else {
-        fetch_token_prices_usd(&price_pairs).await
+        fetch_token_prices_usd_with_proxy(&price_pairs, &proxy_mode).await
     };
-    let scan_res = scan_golden_dogs(cfg.chain, &cfg, now_ms).await;
+    let scan_res = scan_golden_dogs_with_proxy(cfg.chain, &cfg, now_ms, &proxy_mode).await;
     if state.meme_epoch.load(Ordering::SeqCst) != start_epoch {
         return;
     }

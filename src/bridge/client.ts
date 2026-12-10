@@ -476,6 +476,25 @@ const rawDefaultBridge: BcmBridge = {
     return buildDemoFuturesSnapshot(symbol, interval);
   },
 
+  async getFuturesWsStatus() {
+    if (isTauriRuntime()) {
+      return invoke<import('./types').FuturesWsStatus>('get_futures_ws_status');
+    }
+    const now = Date.now();
+    return {
+      symbol: 'BTCUSDT',
+      interval: '15m',
+      connected: true,
+      reconnecting: false,
+      using_proxy: false,
+      active_endpoint: 'fstream.binance.com/market',
+      last_error: null,
+      connected_at_ms: now - 30_000,
+      last_frame_at_ms: now - 500,
+      reconnect_count: 0,
+    };
+  },
+
   async subscribeFuturesMarket(symbol: string, interval: string) {
     if (isTauriRuntime()) {
       await invoke('subscribe_futures_market', { symbol, interval });
@@ -515,6 +534,26 @@ const rawDefaultBridge: BcmBridge = {
   async onFuturesMarkPriceUpdate(cb: (upd: FuturesMarkPriceUpdate) => void) {
     if (isTauriRuntime()) {
       const unlisten = await listen<FuturesMarkPriceUpdate>('futures-mark-price-update', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
+  async onFuturesWsStatus(cb: (status: import('./types').FuturesWsStatus) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<import('./types').FuturesWsStatus>('futures-ws-status', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
+  async onFuturesMarketBackfill(cb: (snap: FuturesMarketSnapshot) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<FuturesMarketSnapshot>('futures-market-backfill', (ev) => {
         cb(ev.payload);
       });
       return unlisten;

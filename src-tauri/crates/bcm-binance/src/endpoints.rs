@@ -483,6 +483,216 @@ pub fn validate_proxy_mode(mode: &ProxyMode) -> Result<(), BinanceNetError> {
     }
 }
 
+fn is_loopback_url(raw_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    matches!(
+        parsed.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("127.0.0.1" | "localhost" | "::1")
+    )
+}
+
+/// Shared proxy-aware HTTP client pair (`primary` + optional `SystemProxy` fallback for `DirectFirstAuto`).
+#[derive(Debug, Clone)]
+pub struct ProxyHttpClients {
+    proxy_mode: ProxyMode,
+    system_proxy_sig: Option<String>,
+    pub primary: reqwest::Client,
+    pub fallback: Option<reqwest::Client>,
+    #[cfg(test)]
+    skip_loopback_fallback: bool,
+}
+
+impl ProxyHttpClients {
+    pub fn build_for(
+        proxy_mode: &ProxyMode,
+        timeout: Duration,
+        user_agent: Option<&str>,
+    ) -> Result<Self, BinanceNetError> {
+        let sys_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            None
+        } else {
+            current_system_proxy_signature()
+        };
+        Self::build_with_sys_sig(proxy_mode, sys_sig, timeout, user_agent, false)
+    }
+
+    pub fn build_with_sys_sig(
+        proxy_mode: &ProxyMode,
+        sys_sig: Option<String>,
+        timeout: Duration,
+        user_agent: Option<&str>,
+        explicit_proxy_url: bool,
+    ) -> Result<Self, BinanceNetError> {
+        let build_plain = |mode: &ProxyMode, no_proxy: bool| -> Result<reqwest::Client, BinanceNetError> {
+            ensure_rustls_provider();
+            let connect_timeout = timeout.min(Duration::from_secs(3));
+            let mut builder = reqwest::Client::builder()
+                .timeout(timeout)
+                .connect_timeout(connect_timeout);
+            if let Some(ua) = user_agent {
+                builder = builder.user_agent(ua);
+            }
+            if no_proxy {
+                builder = builder.no_proxy();
+            } else if let ProxyMode::CustomProxy { url } = mode {
+                builder = builder.proxy(parse_custom_proxy(url)?);
+            }
+            builder.build().map_err(|e| {
+                let redacted = bcm_core::redact_url_userinfo(&e.to_string());
+                BinanceNetError::Transport(format!("初始化网络客户端失败（{redacted}），请检查代理配置"))
+            })
+        };
+
+        let (primary, fallback) = match proxy_mode {
+            ProxyMode::DirectFirstAuto => {
+                let direct = build_plain(proxy_mode, true)?;
+                let fb = match sys_sig.as_deref() {
+                    Some(sig) if explicit_proxy_url => build_plain(
+                        &ProxyMode::CustomProxy {
+                            url: sig.to_string(),
+                        },
+                        false,
+                    )
+                    .ok(),
+                    Some(_) => build_plain(&ProxyMode::SystemProxy, false).ok(),
+                    None => None,
+                };
+                (direct, fb)
+            }
+            ProxyMode::SystemProxy => {
+                let client = match sys_sig.as_deref() {
+                    Some(sig) if explicit_proxy_url => build_plain(
+                        &ProxyMode::CustomProxy {
+                            url: sig.to_string(),
+                        },
+                        false,
+                    )?,
+                    Some(_) => build_plain(proxy_mode, false)?,
+                    None => build_plain(&ProxyMode::DirectFirstAuto, true)?,
+                };
+                (client, None)
+            }
+            ProxyMode::CustomProxy { .. } => {
+                let client = build_plain(proxy_mode, false)?;
+                (client, None)
+            }
+        };
+
+        Ok(Self {
+            proxy_mode: proxy_mode.clone(),
+            system_proxy_sig: sys_sig,
+            primary,
+            fallback,
+            #[cfg(test)]
+            skip_loopback_fallback: !explicit_proxy_url,
+        })
+    }
+
+    pub fn from_fixed_client(client: reqwest::Client) -> Self {
+        Self {
+            proxy_mode: ProxyMode::DirectFirstAuto,
+            system_proxy_sig: None,
+            primary: client,
+            fallback: None,
+            #[cfg(test)]
+            skip_loopback_fallback: true,
+        }
+    }
+
+    pub fn matches(&self, proxy_mode: &ProxyMode, current_sig: Option<&str>) -> bool {
+        if &self.proxy_mode != proxy_mode {
+            return false;
+        }
+        if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            return true;
+        }
+        self.system_proxy_sig.as_deref() == current_sig
+    }
+
+    pub fn proxy_mode(&self) -> &ProxyMode {
+        &self.proxy_mode
+    }
+
+    pub async fn send_request_with_fallback<F>(
+        &self,
+        url: &str,
+        mut build_req: F,
+    ) -> Result<reqwest::Response, reqwest::Error>
+    where
+        F: FnMut(&reqwest::Client) -> reqwest::RequestBuilder,
+    {
+        match build_req(&self.primary).send().await {
+            Ok(resp) => Ok(resp),
+            Err(primary_err) => {
+                #[cfg(test)]
+                let skip_loopback = self.skip_loopback_fallback;
+                #[cfg(not(test))]
+                let skip_loopback = true;
+                if let Some(ref fb) = self.fallback {
+                    if !skip_loopback || !is_loopback_url(url) {
+                        return build_req(fb).send().await;
+                    }
+                }
+                Err(primary_err)
+            }
+        }
+    }
+}
+
+/// Thread-safe cached `ProxyHttpClients` slot that reuses HTTP connection pools across calls
+/// and rebuilds only when `ProxyMode`, OS/env system proxy signature, or timeout changes.
+#[derive(Debug, Default)]
+pub struct SharedProxyHttpClient {
+    slot: StdRwLock<Option<(u64, ProxyHttpClients)>>,
+}
+
+impl SharedProxyHttpClient {
+    pub const fn new() -> Self {
+        Self {
+            slot: StdRwLock::new(None),
+        }
+    }
+
+    pub fn get_or_build(
+        &self,
+        proxy_mode: &ProxyMode,
+        timeout: Duration,
+        user_agent: Option<&str>,
+    ) -> Result<ProxyHttpClients, BinanceNetError> {
+        let timeout_ms = timeout.as_millis() as u64;
+        let current_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            None
+        } else {
+            current_system_proxy_signature()
+        };
+        {
+            let guard = self.slot.read().unwrap_or_else(|p| p.into_inner());
+            if let Some((cached_ms, ref clients)) = *guard {
+                if cached_ms == timeout_ms && clients.matches(proxy_mode, current_sig.as_deref()) {
+                    return Ok(clients.clone());
+                }
+            }
+        }
+        let next = ProxyHttpClients::build_with_sys_sig(
+            proxy_mode,
+            current_sig.clone(),
+            timeout,
+            user_agent,
+            false,
+        )?;
+        let mut guard = self.slot.write().unwrap_or_else(|p| p.into_inner());
+        if let Some((cached_ms, ref clients)) = *guard {
+            if cached_ms == timeout_ms && clients.matches(proxy_mode, current_sig.as_deref()) {
+                return Ok(clients.clone());
+            }
+        }
+        *guard = Some((timeout_ms, next.clone()));
+        Ok(next)
+    }
+}
+
 fn build_client(
     timeout: Duration,
     mode: &ProxyMode,
@@ -712,6 +922,11 @@ impl EndpointPool {
             guard.primary_uses_proxy,
             guard.fallback_proxy_client.clone(),
         )
+    }
+
+    fn snapshot_proxy_context(&self) -> (ProxyMode, Option<String>) {
+        let guard = self.clients.read().unwrap_or_else(|p| p.into_inner());
+        (guard.proxy_mode.clone(), guard.system_proxy_sig.clone())
     }
 
     /// Rebuilds system-proxy-backed `reqwest::Client` instances when the OS/env proxy changes at
@@ -1114,6 +1329,10 @@ impl EndpointPool {
         let fallback_cooldown_until = fallback_client
             .as_ref()
             .and_then(|_| self.active_cooldown_until(true));
+        let (active_proxy_mode, active_sys_sig) = self.snapshot_proxy_context();
+        let non_win_missing_sys_proxy = cfg!(not(windows))
+            && matches!(active_proxy_mode, ProxyMode::SystemProxy)
+            && active_sys_sig.is_none();
 
         let urls: Vec<String> = {
             let guard = self.state.read().await;
@@ -1234,13 +1453,23 @@ impl EndpointPool {
                                     last_error: Some(msg),
                                 }
                             }
-                            None => EndpointHealth {
-                                base_url,
-                                latency_ms: None,
-                                healthy: false,
-                                via_proxy: primary_proxy,
-                                last_error: Some(primary_err.to_string()),
-                            },
+                            None => {
+                                let err_msg = if non_win_missing_sys_proxy {
+                                    format!(
+                                        "未检测到系统环境变量代理（HTTP_PROXY/HTTPS_PROXY），当前按直连运行：{}",
+                                        primary_err
+                                    )
+                                } else {
+                                    primary_err.to_string()
+                                };
+                                EndpointHealth {
+                                    base_url,
+                                    latency_ms: None,
+                                    healthy: false,
+                                    via_proxy: primary_proxy,
+                                    last_error: Some(err_msg),
+                                }
+                            }
                         }
                     }
                 };
@@ -1705,5 +1934,111 @@ impl EndpointPool {
 
     pub async fn snapshot_health(&self) -> Vec<EndpointHealth> {
         self.state.read().await.clone()
+    }
+}
+
+#[cfg(test)]
+mod proxy_client_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn test_proxy_http_clients_routes_custom_proxy_and_direct_first_fallback() {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = proxy_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                let h = hits_bg.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+        let dead_url = format!("http://{dead_addr}/ping");
+
+        // 1) CustomProxy routes HTTP request through proxy_addr
+        let custom = ProxyHttpClients::build_with_sys_sig(
+            &ProxyMode::CustomProxy {
+                url: format!("http://{proxy_addr}"),
+            },
+            None,
+            Duration::from_secs(3),
+            None,
+            true,
+        )
+        .expect("custom clients");
+        let resp = custom
+            .send_request_with_fallback(&dead_url, |c| c.get(&dead_url))
+            .await
+            .expect("custom proxy request succeeds");
+        assert!(resp.status().is_success());
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        // 2) DirectFirstAuto tries direct (fails on dead_addr) then falls back to system proxy
+        let direct_fallback = ProxyHttpClients::build_with_sys_sig(
+            &ProxyMode::DirectFirstAuto,
+            Some(format!("http://{proxy_addr}")),
+            Duration::from_secs(3),
+            None,
+            true,
+        )
+        .expect("direct+fallback clients");
+        let resp2 = direct_fallback
+            .send_request_with_fallback(&dead_url, |c| c.get(&dead_url))
+            .await
+            .expect("direct_first fallback succeeds");
+        assert!(resp2.status().is_success());
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_shared_proxy_http_client_reuses_pool_until_proxy_mode_changes() {
+        let shared = SharedProxyHttpClient::new();
+        let a = shared
+            .get_or_build(
+                &ProxyMode::CustomProxy {
+                    url: "http://127.0.0.1:17890".into(),
+                },
+                Duration::from_secs(5),
+                None,
+            )
+            .expect("build a");
+        let b = shared
+            .get_or_build(
+                &ProxyMode::CustomProxy {
+                    url: "http://127.0.0.1:17890".into(),
+                },
+                Duration::from_secs(5),
+                None,
+            )
+            .expect("reuse a");
+        assert_eq!(a.proxy_mode(), b.proxy_mode());
+
+        let c = shared
+            .get_or_build(
+                &ProxyMode::CustomProxy {
+                    url: "http://127.0.0.1:17891".into(),
+                },
+                Duration::from_secs(5),
+                None,
+            )
+            .expect("rebuild c");
+        assert_ne!(a.proxy_mode(), c.proxy_mode());
     }
 }

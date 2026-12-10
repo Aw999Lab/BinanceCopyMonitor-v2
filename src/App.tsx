@@ -399,6 +399,17 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [updateNotice, setUpdateNotice] = useState<string | null>(null);
+  const [ignoredUpdateVersion, setIgnoredUpdateVersion] = useState<string | null>(() => {
+    try {
+      const v = window.localStorage.getItem('bcm.ignored_update_version');
+      return v && v.trim() ? v.trim() : null;
+    } catch {
+      return null;
+    }
+  });
+  const updateInfoRef = useRef<AppUpdateInfo | null>(null);
+  updateInfoRef.current = updateInfo;
+  const updateCheckSeqRef = useRef(0);
   const [activeToast, setActiveToast] = useState<{
     event: AlertEvent;
     explicitDemo: boolean;
@@ -722,6 +733,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     let unlistenSquarePost: (() => void) | undefined;
     let unlistenUpdateProgress: (() => void) | undefined;
     let endpointRefreshTimer: number | undefined;
+    let endpointPeriodicTimer: number | undefined;
 
     void loadSettingsFromBridge();
 
@@ -991,6 +1003,18 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       )
       .catch(() => {});
 
+    endpointPeriodicTimer = window.setInterval(() => {
+      if (!mounted || proxySwitchingRef.current) return;
+      void bridge
+        .getEndpointHealth()
+        .then((fresh) => {
+          if (mounted && !proxySwitchingRef.current) {
+            setEndpoints(fresh);
+          }
+        })
+        .catch(() => {});
+    }, 45_000);
+
     void bridge
       .getRuntimeProfile()
       .then((prof) => {
@@ -998,10 +1022,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         runtimeProfileRef.current = prof;
         setRuntimeProfile(prof);
         if (!prof.sandbox) {
+          const seq = ++updateCheckSeqRef.current;
           void bridge
             .checkAppUpdate()
             .then((info) => {
-              if (!mounted) return;
+              if (!mounted || seq !== updateCheckSeqRef.current) return;
               setUpdateInfo(info);
             })
             .catch(() => {
@@ -1011,10 +1036,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       })
       .catch(() => {
         if (!mounted) return;
+        const seq = ++updateCheckSeqRef.current;
         void bridge
           .checkAppUpdate()
           .then((info) => {
-            if (!mounted) return;
+            if (!mounted || seq !== updateCheckSeqRef.current) return;
             setUpdateInfo(info);
           })
           .catch(() => {
@@ -1027,6 +1053,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       isMountedRef.current = false;
       if (endpointRefreshTimer !== undefined) {
         window.clearTimeout(endpointRefreshTimer);
+      }
+      if (endpointPeriodicTimer !== undefined) {
+        window.clearInterval(endpointPeriodicTimer);
       }
       unlistenTicks?.();
       unlistenAlerts?.();
@@ -1097,6 +1126,45 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     );
   }, []);
 
+  const handleIgnoreUpdateVersion = useCallback((version: string) => {
+    const clean = version.trim();
+    if (!clean) return;
+    setIgnoredUpdateVersion(clean);
+    try {
+      window.localStorage.setItem('bcm.ignored_update_version', clean);
+    } catch {
+      // Ignore storage quota errors in restricted webviews.
+    }
+  }, []);
+
+  const handleClearIgnoredUpdateVersion = useCallback(() => {
+    setIgnoredUpdateVersion(null);
+    try {
+      window.localStorage.removeItem('bcm.ignored_update_version');
+    } catch {
+      // Ignore storage quota errors in restricted webviews.
+    }
+  }, []);
+
+  const handleCheckUpdate = useCallback(async () => {
+    const seq = ++updateCheckSeqRef.current;
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    setUpdateNotice(null);
+    try {
+      const info = await bridge.checkAppUpdate();
+      if (seq !== updateCheckSeqRef.current) return;
+      setUpdateInfo(info);
+    } catch (err) {
+      if (seq !== updateCheckSeqRef.current) return;
+      setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode }));
+    } finally {
+      if (seq === updateCheckSeqRef.current) {
+        setCheckingUpdate(false);
+      }
+    }
+  }, [bridge]);
+
   const handleSaveSettings = useCallback(
     async (next: AppSettings) => {
       if (!settingsHydratedRef.current) {
@@ -1129,6 +1197,23 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             pageIndex: 1,
             hasMoreFeed: false,
           };
+          if (!updateInfoRef.current && !runtimeProfileRef.current.sandbox) {
+            const checkSeq = ++updateCheckSeqRef.current;
+            void bridge
+              .checkAppUpdate()
+              .then((info) => {
+                if (checkSeq === updateCheckSeqRef.current) {
+                  setUpdateInfo(info);
+                  setUpdateError(null);
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                if (checkSeq === updateCheckSeqRef.current) {
+                  setCheckingUpdate(false);
+                }
+              });
+          }
         }
       } catch (err) {
         if (seq === settingsSaveSeqRef.current) {
@@ -1247,45 +1332,16 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     openDrawer('notify');
   }, [openDrawer]);
 
-  const handleCheckUpdate = useCallback(async () => {
-    setCheckingUpdate(true);
-    setUpdateError(null);
-    setUpdateNotice(null);
-    try {
-      const info = await bridge.checkAppUpdate();
-      setUpdateInfo(info);
-    } catch (err) {
-      setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode }));
-    } finally {
-      setCheckingUpdate(false);
-    }
-  }, [bridge]);
-
-  const updateUnlockTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (updateUnlockTimerRef.current !== null) {
-        window.clearTimeout(updateUnlockTimerRef.current);
-        updateUnlockTimerRef.current = null;
-      }
-    };
-  }, []);
-
   const handleInstallUpdate = useCallback(async () => {
-    if (updateUnlockTimerRef.current !== null) {
-      window.clearTimeout(updateUnlockTimerRef.current);
-      updateUnlockTimerRef.current = null;
-    }
     setInstallingUpdate(true);
     setUpdateError(null);
     setUpdateNotice(null);
-    setUpdateProgress({ downloaded_bytes: 0, total_bytes: null, percent: 0 });
+    setUpdateProgress({ downloaded_bytes: 0, total_bytes: null, percent: null });
     try {
       const installed = await bridge.installAppUpdate();
+      setInstallingUpdate(false);
+      setUpdateProgress(null);
       if (!installed) {
-        setInstallingUpdate(false);
-        setUpdateProgress(null);
         setUpdateInfo((prev) =>
           prev
             ? {
@@ -1299,12 +1355,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         );
         setUpdateNotice('当前暂无可安装的在线更新（远端版本清单未返回可用更新或已是最新版本）');
       } else {
-        setUpdateNotice('已启动安装程序，请按系统提示完成更新；若已取消安装或被拦截，可稍后点击重试');
-        updateUnlockTimerRef.current = window.setTimeout(() => {
-          updateUnlockTimerRef.current = null;
-          setInstallingUpdate(false);
-          setUpdateProgress(null);
-        }, 3000);
+        setUpdateNotice('已启动安装程序，请按系统提示完成更新；若已取消安装或被拦截，可随时点击重试');
       }
     } catch (err) {
       setUpdateError(formatUserErrorZh(err, { proxyMode: settingsRef.current.proxy_mode }));
@@ -1576,7 +1627,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               试用分身
             </span>
           )}
-          {!runtimeProfile.sandbox && updateInfo?.update_available && updateInfo.latest_version && (
+          {!runtimeProfile.sandbox &&
+            updateInfo?.update_available &&
+            updateInfo.latest_version &&
+            ignoredUpdateVersion !== updateInfo.latest_version && (
             <button
               type="button"
               className="bn-btn-yellow bn-update-btn num"
@@ -1875,6 +1929,14 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                   <span className="bn-footer-status-text" style={{ color: 'var(--color-PrimaryYellow)' }}>
                     ● 网络策略切换重测中...
                   </span>
+                ) : netSummary.status === 'probing' ? (
+                  <span className="bn-footer-status-text" style={{ color: 'var(--color-PrimaryYellow)' }}>
+                    ● 正在检测节点连通性...
+                  </span>
+                ) : netSummary.status === 'idle' ? (
+                  <span className="bn-footer-status-text" style={{ color: 'var(--color-TertiaryText)' }}>
+                    ● 节点连通性待检测 · 点击诊断
+                  </span>
                 ) : netSummary.status === 'down' ? (
                   <span className="bn-footer-status-text" style={{ color: 'var(--color-Sell)' }}>
                     ● 网络连接异常 ({netSummary.unhealthyCount}/{netSummary.totalCount} 节点不可用 · 点击诊断)
@@ -2030,6 +2092,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               updateProgress={updateProgress}
               updateError={updateError}
               updateNotice={updateNotice}
+              ignoredUpdateVersion={ignoredUpdateVersion}
+              onIgnoreUpdateVersion={handleIgnoreUpdateVersion}
+              onClearIgnoredUpdateVersion={handleClearIgnoredUpdateVersion}
               onCheckUpdate={handleCheckUpdate}
               onInstallUpdate={handleInstallUpdate}
             />

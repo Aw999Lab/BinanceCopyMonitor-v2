@@ -556,9 +556,10 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                         _ = tokio::time::sleep(Duration::from_millis(1_500)) => {}
                     }
                 }
+                let sym_client = state_poll.derivatives_client().await;
                 match state_poll
                     .get_or_fetch_derivatives_overview_with_client(
-                        &client,
+                        &sym_client,
                         focus_sym,
                         "5m",
                         AppCoreState::DERIVATIVES_CACHE_TTL_MS,
@@ -679,7 +680,10 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                                 }
                             }
                         }
-                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Lagged(skipped)) => {
+                            eprintln!("[bcm-app] anomaly_worker tick_rx lagged by {skipped} batches");
+                            continue;
+                        }
                         Err(RecvError::Closed) => break,
                     }
                 }
