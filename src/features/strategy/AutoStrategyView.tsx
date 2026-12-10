@@ -504,7 +504,13 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         unlisten = fn;
       })
       .catch((err) => {
-        console.warn('[bcm] onStrategyStateUpdated subscribe failed:', err);
+        console.warn('[bcm] AutoStrategyView onStrategyStateUpdated subscribe failed:', err);
+        if (mounted) {
+          setErrorMessage((prev) =>
+            prev ??
+            `策略状态实时推送订阅失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
+          );
+        }
       });
 
     return () => {

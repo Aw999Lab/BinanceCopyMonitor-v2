@@ -365,7 +365,13 @@ export const SquareView = memo(function SquareView({
         unlisten = fn;
       })
       ?.catch((err) => {
-        console.warn('[bcm] square onPollerSyncStatus subscribe failed:', err);
+        console.warn('[bcm] SquareView onPollerSyncStatus subscribe failed:', err);
+        if (active) {
+          setPollerSyncError((prev) =>
+            prev ??
+            `状态推送订阅失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
+          );
+        }
       });
     return () => {
       active = false;

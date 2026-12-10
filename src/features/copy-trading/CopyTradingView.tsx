@@ -247,7 +247,13 @@ export const CopyTradingView = memo(function CopyTradingView({
         unlisten = fn;
       })
       ?.catch((err) => {
-        console.warn('[bcm] copy onPollerSyncStatus subscribe failed:', err);
+        console.warn('[bcm] CopyTradingView onPollerSyncStatus subscribe failed:', err);
+        if (active) {
+          setPollerSyncError((prev) =>
+            prev ??
+            `状态推送订阅失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
+          );
+        }
       });
     return () => {
       active = false;

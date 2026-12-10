@@ -1085,7 +1085,13 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
         }
       })
       .catch((err) => {
-        console.warn('[bcm] onDerivativesOverviewUpdated subscribe failed:', err);
+        console.warn('[bcm] AnomalyRadarView onDerivativesOverviewUpdated subscribe failed:', err);
+        if (active) {
+          setLoadError((prev) =>
+            prev ??
+            `实时衍生品推送订阅失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
+          );
+        }
       });
     return () => {
       active = false;

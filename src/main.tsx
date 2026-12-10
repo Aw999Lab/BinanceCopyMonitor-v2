@@ -5,8 +5,7 @@ import { lazyWithRetry } from './design-system/lazyWithRetry';
 
 if (typeof window !== 'undefined') {
   window.addEventListener('unhandledrejection', (event) => {
-    console.warn('[BCM unhandledrejection]', event.reason);
-    event.preventDefault();
+    console.error('[BCM unhandledrejection]', event.reason);
   });
 }
 

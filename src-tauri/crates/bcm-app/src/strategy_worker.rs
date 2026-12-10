@@ -6,7 +6,7 @@ use bcm_strategy::{
     fetch_token_prices_usd_with_base_url_and_proxy, fetch_token_prices_usd_with_proxy,
     scan_golden_dogs_with_base_urls_and_proxy, scan_golden_dogs_with_proxy, AiDecision,
     AutoPosition, ExecutionMode, SignalAction, StrategyConfig, TestnetExecutor, TestnetOrderError,
-    TestnetOrderRequest,
+    TestnetOrderReceipt, TestnetOrderRequest,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -1100,7 +1100,18 @@ pub(crate) async fn process_symbol_bars_with_options(
             && !state.is_sandbox()
             && !epoch_stale(state, expected_epoch)
         {
-            let _ = state.persist_strategy_state().await;
+            if let Err(err) = state.persist_strategy_state().await {
+                eprintln!(
+                    "[bcm-app] strategy_worker failed to persist post-testnet state for {sym}: {err}"
+                );
+                state
+                    .append_strategy_log(
+                        "ERROR",
+                        sym,
+                        format!("Testnet 同步后策略状态写盘失败: {err}"),
+                    )
+                    .await;
+            }
         }
     }
     if !step_other_closed.is_empty() {
@@ -1512,6 +1523,34 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
     .await;
 }
 
+async fn log_testnet_tp_warning(
+    state: &Arc<AppCoreState>,
+    sym: &str,
+    receipt: &TestnetOrderReceipt,
+) {
+    if let Some(ref tp_err) = receipt.tp_error {
+        let id_ctx = if receipt.entry_order_id > 0 {
+            format!("entryOrderId={}", receipt.entry_order_id)
+        } else {
+            format!(
+                "stopId={}",
+                receipt
+                    .stop_order_id
+                    .map_or_else(|| "-".into(), |id| id.to_string())
+            )
+        };
+        state
+            .append_strategy_log(
+                "WARN",
+                sym,
+                format!(
+                    "Testnet 止盈挂单(TAKE_PROFIT_MARKET)失败，持仓仍受硬止损保护 ({id_ctx}): {tp_err}"
+                ),
+            )
+            .await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
     state: &Arc<AppCoreState>,
@@ -1621,6 +1660,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                             ),
                         )
                         .await;
+                    log_testnet_tp_warning(state, sym, &r).await;
                 }
                 Err(err) => {
                     handle_testnet_order_failure(
@@ -1703,6 +1743,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                             ),
                         )
                         .await;
+                    log_testnet_tp_warning(state, sym, &r_2r).await;
                     let Some(post_2r_prev) = post_2r_prev_opt else {
                         return;
                     };
@@ -1767,6 +1808,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                                         ),
                                     )
                                     .await;
+                                log_testnet_tp_warning(state, sym, &r_pyr).await;
                             }
                             Err(err) => {
                                 handle_testnet_order_failure_inner(
@@ -1891,6 +1933,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                             ),
                         )
                         .await;
+                    log_testnet_tp_warning(state, sym, &r).await;
                 }
                 Err(err) => {
                     handle_testnet_order_failure(
@@ -1956,6 +1999,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                             ),
                         )
                         .await;
+                    log_testnet_tp_warning(state, sym, &r).await;
                 }
                 Err(err) => {
                     handle_testnet_order_failure(
@@ -1993,17 +2037,19 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                 )
                 .await
             {
-                Ok(stop_id) => {
+                Ok(r) => {
                     state
                         .append_strategy_log(
                             "INFO",
                             sym,
                             format!(
-                                "Testnet 保护止损已更新: stopId={stop_id}, stopPrice={:.2}",
+                                "Testnet 保护止损已更新: stopId={}, stopPrice={:.2}",
+                                r.stop_order_id.map_or_else(|| "-".into(), |id| id.to_string()),
                                 after.stop_price
                             ),
                         )
                         .await;
+                    log_testnet_tp_warning(state, sym, &r).await;
                 }
                 Err(err) => {
                     handle_testnet_order_failure(
@@ -3900,6 +3946,166 @@ mod tests {
                 && (paper.closed_trades[0].qty - 0.048).abs() < 1e-6,
             "2R closed trade must reflect actual Testnet fill 0.048 @ 112.5, got {:?}",
             paper.closed_trades[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sync_paper_action_logs_tp_warning_when_take_profit_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("");
+                    let (status, body) = if line.contains("/fapi/v1/positionSide/dual") {
+                        ("200 OK", r#"{"dualSidePosition":false}"#)
+                    } else if line.contains("/fapi/v1/leverage") {
+                        ("200 OK", r#"{"leverage":5}"#)
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        ("200 OK", r#"{"code":200,"msg":"success"}"#)
+                    } else if line.contains("type=TAKE_PROFIT_MARKET") {
+                        ("400 Bad Request", r#"{"code":-2021,"msg":"Order would immediately trigger"}"#)
+                    } else if line.contains("type=STOP_MARKET") {
+                        ("200 OK", r#"{"orderId":9302}"#)
+                    } else {
+                        ("200 OK", r#"{"orderId":9301,"status":"FILLED","executedQty":"0.05","avgPrice":"100.0"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        {
+            let mut cfg = state.strategy_config.write().await;
+            cfg.auto_enabled = true;
+            cfg.mode = ExecutionMode::BinanceTestnet;
+        }
+        let mut after_pos = sample_position("BTCUSDT");
+        after_pos.entry_price = 100.0;
+        after_pos.mark_price = 100.0;
+        after_pos.stop_price = 95.0;
+        after_pos.take_profit_price = Some(115.0);
+        after_pos.qty = 0.05;
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.available_margin_usdt = 100.0;
+            paper.open_positions.push(after_pos);
+            paper.refresh_equity();
+        }
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let spec = default_symbol_trade_spec("BTCUSDT");
+
+        sync_paper_action_to_testnet(
+            &state,
+            &exec,
+            "k",
+            "s",
+            "BTCUSDT",
+            None,
+            0.0,
+            &spec,
+            900_000,
+            5_000,
+        )
+        .await;
+
+        let logs = state.strategy_logs.read().await;
+        assert!(
+            logs.iter().any(|entry| {
+                entry.level == "WARN"
+                    && entry.message.contains("止盈挂单")
+                    && entry.message.contains("-2021")
+            }),
+            "rejected TAKE_PROFIT_MARKET must record a WARN strategy log, got: {:?}",
+            logs.iter().map(|l| (&l.level, &l.message)).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_replace_protective_stop_logs_tp_warning_when_take_profit_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("");
+                    let (status, body) = if line.contains("/fapi/v1/positionSide/dual") {
+                        ("200 OK", r#"{"dualSidePosition":false}"#)
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        ("200 OK", r#"{"code":200,"msg":"success"}"#)
+                    } else if line.contains("type=TAKE_PROFIT_MARKET") {
+                        ("400 Bad Request", r#"{"code":-2021,"msg":"Order would immediately trigger"}"#)
+                    } else {
+                        ("200 OK", r#"{"orderId":9502}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        {
+            let mut cfg = state.strategy_config.write().await;
+            cfg.auto_enabled = true;
+            cfg.mode = ExecutionMode::BinanceTestnet;
+        }
+        let mut prev_pos = sample_position("BTCUSDT");
+        prev_pos.entry_price = 100.0;
+        prev_pos.mark_price = 104.0;
+        prev_pos.stop_price = 95.0;
+        prev_pos.take_profit_price = Some(115.0);
+        prev_pos.qty = 0.05;
+
+        let mut after_pos = prev_pos.clone();
+        after_pos.stop_price = 100.5;
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.available_margin_usdt = 100.0;
+            paper.open_positions.push(after_pos);
+            paper.refresh_equity();
+        }
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let spec = default_symbol_trade_spec("BTCUSDT");
+
+        sync_paper_action_to_testnet(
+            &state,
+            &exec,
+            "k",
+            "s",
+            "BTCUSDT",
+            Some(&prev_pos),
+            100.0,
+            &spec,
+            900_000,
+            5_000,
+        )
+        .await;
+
+        let logs = state.strategy_logs.read().await;
+        assert!(
+            logs.iter().any(|entry| {
+                entry.level == "WARN"
+                    && entry.message.contains("止盈挂单")
+                    && entry.message.contains("stopId=9502")
+                    && entry.message.contains("-2021")
+            }),
+            "stop-replacement rejected TAKE_PROFIT_MARKET must record WARN strategy log, got: {:?}",
+            logs.iter().map(|l| (&l.level, &l.message)).collect::<Vec<_>>()
         );
     }
 }

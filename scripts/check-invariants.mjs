@@ -27,6 +27,300 @@ function findLineNumber(text, index) {
   return line;
 }
 
+function findMatchingForward(text, openIdx, openCh, closeCh) {
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === openCh) depth++;
+    else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function findMatchingBackward(text, closeIdx, openCh, closeCh) {
+  let depth = 0;
+  for (let i = closeIdx; i >= 0; i--) {
+    const ch = text[i];
+    if (ch === closeCh) depth++;
+    else if (ch === openCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function splitTopLevelArgs(text, startIdx, endIdx) {
+  const args = [];
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let argStart = startIdx;
+  for (let i = startIdx; i < endIdx; i++) {
+    const ch = text[i];
+    if (ch === '(') parenDepth++;
+    else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === '{') braceDepth++;
+    else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1);
+    else if (ch === '[') bracketDepth++;
+    else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (ch === ',' && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      args.push({ start: argStart, end: i });
+      argStart = i + 1;
+    }
+  }
+  if (argStart < endIdx && text.slice(argStart, endIdx).trim() !== '') {
+    args.push({ start: argStart, end: endIdx });
+  }
+  return args;
+}
+
+function findTryBlockBeforeCatch(masked, catchIdx) {
+  let p = catchIdx - 1;
+  while (p >= 0 && /\s/.test(masked[p])) p--;
+  if (p < 0 || masked[p] !== '}') return null;
+  const openBrace = findMatchingBackward(masked, p, '{', '}');
+  if (openBrace < 0) return null;
+  let k = openBrace - 1;
+  while (k >= 0 && /\s/.test(masked[k])) k--;
+  if (k >= 2 && masked.slice(k - 2, k + 1) === 'try') {
+    const beforeTry = k - 3 >= 0 ? masked[k - 3] : '';
+    if (!/[A-Za-z0-9_$]/.test(beforeTry)) {
+      return masked.slice(openBrace, p + 1);
+    }
+  }
+  return null;
+}
+
+const JS_CHAIN_STOP_KEYWORDS = new Set([
+  'return',
+  'void',
+  'await',
+  'throw',
+  'yield',
+  'typeof',
+  'new',
+  'else',
+  'do',
+  'case',
+  'in',
+  'of',
+]);
+
+function extractMemberChainBefore(masked, dotIdx) {
+  let p = dotIdx - 1;
+  while (p >= 0) {
+    while (p >= 0 && /\s/.test(masked[p])) p--;
+    if (p < 0) break;
+    const ch = masked[p];
+    if (ch === ')') {
+      const open = findMatchingBackward(masked, p, '(', ')');
+      if (open < 0) break;
+      p = open - 1;
+      continue;
+    }
+    if (ch === ']') {
+      const open = findMatchingBackward(masked, p, '[', ']');
+      if (open < 0) break;
+      p = open - 1;
+      continue;
+    }
+    if (ch === '.') {
+      p--;
+      let q = p;
+      while (q >= 0 && /\s/.test(masked[q])) q--;
+      if (q >= 0 && masked[q] === '?') {
+        p = q - 1;
+      }
+      continue;
+    }
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      const endWord = p + 1;
+      while (p >= 0 && /[A-Za-z0-9_$]/.test(masked[p])) p--;
+      const word = masked.slice(p + 1, endWord);
+      if (JS_CHAIN_STOP_KEYWORDS.has(word)) {
+        return masked.slice(endWord, dotIdx);
+      }
+      continue;
+    }
+    break;
+  }
+  return masked.slice(Math.max(0, p + 1), dotIdx);
+}
+
+function maskJsCommentsAndStringsPreservingLength(src) {
+  const out = [];
+  const n = src.length;
+  let i = 0;
+  let prevSig = '';
+  const templateBraceStack = [];
+  const canStartRegex = () =>
+    prevSig === '' ||
+    '([{,;:=?!~&|^+-*%'.includes(prevSig) ||
+    prevSig === 'return' ||
+    prevSig === 'throw' ||
+    prevSig === 'case' ||
+    prevSig === 'else' ||
+    prevSig === 'typeof' ||
+    prevSig === 'void' ||
+    prevSig === 'await' ||
+    prevSig === 'in' ||
+    prevSig === 'of';
+
+  while (i < n) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < n && src[i] !== '\n') {
+        out.push(' ');
+        i++;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out.push(' ', ' ');
+      i += 2;
+      while (i < n) {
+        if (src[i] === '*' && src[i + 1] === '/') {
+          out.push(' ', ' ');
+          i += 2;
+          break;
+        }
+        out.push(src[i] === '\n' ? '\n' : ' ');
+        i++;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      out.push(' ');
+      i++;
+      while (i < n) {
+        if (src[i] === '\\' && i + 1 < n) {
+          out.push(' ', src[i + 1] === '\n' ? '\n' : ' ');
+          i += 2;
+          continue;
+        }
+        if (src[i] === quote) {
+          out.push(' ');
+          i++;
+          break;
+        }
+        out.push(src[i] === '\n' ? '\n' : ' ');
+        i++;
+      }
+      prevSig = quote;
+      continue;
+    }
+    if (ch === '`') {
+      out.push(' ');
+      i++;
+      while (i < n) {
+        if (src[i] === '\\' && i + 1 < n) {
+          out.push(' ', src[i + 1] === '\n' ? '\n' : ' ');
+          i += 2;
+          continue;
+        }
+        if (src[i] === '$' && src[i + 1] === '{') {
+          out.push(' ', ' ');
+          i += 2;
+          templateBraceStack.push(1);
+          prevSig = '{';
+          break;
+        }
+        if (src[i] === '`') {
+          out.push(' ');
+          i++;
+          prevSig = '`';
+          break;
+        }
+        out.push(src[i] === '\n' ? '\n' : ' ');
+        i++;
+      }
+      continue;
+    }
+    if (ch === '/' && canStartRegex()) {
+      out.push(' ');
+      i++;
+      let inClass = false;
+      while (i < n) {
+        if (src[i] === '\\' && i + 1 < n) {
+          out.push(' ', src[i + 1] === '\n' ? '\n' : ' ');
+          i += 2;
+          continue;
+        }
+        if (src[i] === '[') inClass = true;
+        else if (src[i] === ']') inClass = false;
+        else if (src[i] === '/' && !inClass) {
+          out.push(' ');
+          i++;
+          break;
+        } else if (src[i] === '\n') {
+          break;
+        }
+        out.push(src[i] === '\n' ? '\n' : ' ');
+        i++;
+      }
+      prevSig = ')';
+      continue;
+    }
+    if (templateBraceStack.length > 0) {
+      if (ch === '{') {
+        templateBraceStack[templateBraceStack.length - 1]++;
+      } else if (ch === '}') {
+        templateBraceStack[templateBraceStack.length - 1]--;
+        if (templateBraceStack[templateBraceStack.length - 1] === 0) {
+          templateBraceStack.pop();
+          out.push(' ');
+          i++;
+          while (i < n) {
+            if (src[i] === '\\' && i + 1 < n) {
+              out.push(' ', src[i + 1] === '\n' ? '\n' : ' ');
+              i += 2;
+              continue;
+            }
+            if (src[i] === '$' && src[i + 1] === '{') {
+              out.push(' ', ' ');
+              i += 2;
+              templateBraceStack.push(1);
+              prevSig = '{';
+              break;
+            }
+            if (src[i] === '`') {
+              out.push(' ');
+              i++;
+              prevSig = '`';
+              break;
+            }
+            out.push(src[i] === '\n' ? '\n' : ' ');
+            i++;
+          }
+          continue;
+        }
+      }
+    }
+    if (/[A-Za-z0-9_$]/.test(ch)) {
+      let j = i;
+      while (j < n && /[A-Za-z0-9_$]/.test(src[j])) {
+        out.push(src[j]);
+        j++;
+      }
+      prevSig = src.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (!/\s/.test(ch)) {
+      prevSig = ch;
+    }
+    out.push(ch);
+    i++;
+  }
+  return out.join('');
+}
+
 /**
  * Replaces Rust comments, string/raw-string literals, and char literals with spaces (preserving
  * newlines and exact character offsets) while leaving lifetimes like `'_` and `'static` intact.
@@ -346,108 +640,77 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
-  // 7. Critical IPC calls in src/**/*.{ts,tsx} must not silently swallow errors (#373, #408)
-  const findEmptyThenRejectOffsets = (raw) => {
-    const hits = [];
-    const thenRe = /\??\.\s*then\s*\(/g;
-    let m;
-    while ((m = thenRe.exec(raw)) !== null) {
-      let i = m.index + m[0].length;
-      let depth = 1;
-      let topCommaIdx = -1;
-      let closeIdx = -1;
-      while (i < raw.length && depth > 0) {
-        const ch = raw[i];
-        if (ch === '"' || ch === "'" || ch === '`') {
-          const q = ch;
-          i += 1;
-          while (i < raw.length && raw[i] !== q) {
-            if (raw[i] === '\\') i += 1;
-            i += 1;
-          }
-        } else if (ch === '/' && raw[i + 1] === '/') {
-          while (i < raw.length && raw[i] !== '\n') i += 1;
-        } else if (ch === '/' && raw[i + 1] === '*') {
-          i += 2;
-          while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i += 1;
-          i += 1;
-        } else if (ch === '(' || ch === '{' || ch === '[') {
-          depth += 1;
-        } else if (ch === ')' || ch === '}' || ch === ']') {
-          depth -= 1;
-          if (depth === 0 && ch === ')') {
-            closeIdx = i;
-            break;
-          }
-        } else if (ch === ',' && depth === 1 && topCommaIdx === -1) {
-          topCommaIdx = i;
-        }
-        i += 1;
-      }
-      if (topCommaIdx !== -1 && closeIdx !== -1) {
-        const arg2 = raw.slice(topCommaIdx + 1, closeIdx).trim();
-        if (
-          /^(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*(?:(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/)\s*)*\}|undefined|null|false|\[\])\s*,?$/.test(
-            arg2,
-          )
-        ) {
-          hits.push({ index: topCommaIdx, snippet: arg2 });
-        }
-      }
-    }
-    return hits;
-  };
-  const findTryBlockBodyBeforeCatch = (raw, catchIdx) => {
-    // Walk backwards from `catch` to find the closing `}` of its `try { ... }`, then balance `{` / `}` to `try {`.
-    let i = catchIdx - 1;
-    while (i >= 0 && /\s/.test(raw[i])) i -= 1;
-    if (i < 0 || raw[i] !== '}') return null;
-    let depth = 1;
-    i -= 1;
-    while (i >= 0 && depth > 0) {
-      const ch = raw[i];
-      if (ch === '}') depth += 1;
-      else if (ch === '{') depth -= 1;
-      i -= 1;
-    }
-    if (depth !== 0) return null;
-    const openBraceIdx = i + 1;
-    const prefix = raw.slice(Math.max(0, openBraceIdx - 16), openBraceIdx);
-    if (!/\btry\s*$/.test(prefix)) return null;
-    return raw.slice(openBraceIdx, catchIdx);
-  };
-  const tryEmptyCatchRe = /catch\s*(?:\([^)]*\))?\s*\{\s*(?:(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/)\s*)*\}/gm;
-  const chainEmptyCatchRe = /\??\.\s*catch\s*\(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*(?:(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/)\s*)*\}|undefined|null|false|\[\])\s*\)/gm;
-  const criticalIpcPattern = /\b(?:bridge\s*(?:\?\.)?\s*\.\s*\w+|refreshSecrets|subscribeFuturesMarket|getSettings|saveSettings|getSecretStatus|listAlerts|listPriceAlertRules|getAnomalyWsStatus|getCachedCopyLobby|onSettingsUpdated|triggerDemoAlert|dismissOverlay|getEndpointHealth|checkAppUpdate|getFuturesWsStatus)\b/;
-  for (const file of listFilesRec(srcDir, (_f, n) => /\.[jt]sx?$/.test(n) && !/\.(test|spec)\.[jt]sx?$/.test(n))) {
+  // 7. Critical IPC calls in src/**/*.{ts,tsx} must not silently swallow errors (#373, #408, #413)
+  const criticalIpcPattern =
+    /\b(?:bridge\s*(?:\?\.)?\s*\.\s*\w+|refreshSecrets|subscribeFuturesMarket|getSettings|saveSettings|getSecretStatus|listAlerts|listPriceAlertRules|getAnomalyWsStatus|getCachedCopyLobby|onSettingsUpdated|triggerDemoAlert|dismissOverlay|onDerivativesOverviewUpdated|onFuturesMarkPriceUpdate|onFuturesKlineUpdate|onFuturesDepthUpdate|onFuturesTradeTick|getFuturesWsStatus|onFuturesWsStatus|onFuturesMarketBackfill|onStrategyStateUpdated|onPollerSyncStatus|getEndpointHealth|checkAppUpdate|installAppUpdate|onAppUpdateProgress|getRuntimeProfile|getStrategyState|getMemeRadarState|onMemeRadarUpdated|onElfAnomalyEvent|onLiquidationTick|onAnomalyWsStatus|onSquareNewPost|openExternalUrl|getTraderSnapshot)\b/;
+  const emptyArrowFnRe =
+    /^(?:(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*\}|undefined|null|false|\[\])|function\s*(?:[A-Za-z_$][\w$]*)?\s*\([^)]*\)\s*\{\s*\})$/;
+  const emptyThenRejectRe =
+    /^(?:(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*\}|undefined|null|false|\[\])|function\s*(?:[A-Za-z_$][\w$]*)?\s*\([^)]*\)\s*\{\s*\})$/;
+
+  for (const file of listFilesRec(
+    srcDir,
+    (_f, n) => /\.[jt]sx?$/.test(n) && !/\.(test|spec)\.[jt]sx?$/.test(n),
+  )) {
     const raw = fs.readFileSync(file, 'utf8');
-    const matches = [];
-    tryEmptyCatchRe.lastIndex = 0;
+    const masked = maskJsCommentsAndStringsPreservingLength(raw);
+    const seenIndices = new Set();
+    const recordViolation = (idx) => {
+      if (seenIndices.has(idx)) return;
+      seenIndices.add(idx);
+      violations.push({
+        rule: 'critical-ipc-empty-catch',
+        file: rel(repoRoot, file),
+        line: findLineNumber(raw, idx),
+        message:
+          'Critical IPC/bridge call silently swallows errors; log console.warn or surface failure state.',
+      });
+    };
+
+    // 7a. try { ... } catch (...) { /* empty */ }
+    const tryCatchRe = /\bcatch\b(?:\s*\([^)]*\))?\s*\{/g;
     let m;
-    while ((m = tryEmptyCatchRe.exec(raw)) !== null) {
-      matches.push({ index: m.index, snippet: m[0], kind: 'try-catch' });
+    while ((m = tryCatchRe.exec(masked)) !== null) {
+      const openBrace = masked.indexOf('{', m.index);
+      const closeBrace = findMatchingForward(masked, openBrace, '{', '}');
+      if (closeBrace < 0) continue;
+      if (masked.slice(openBrace + 1, closeBrace).trim() !== '') continue;
+      if (/bcm-ignore-empty-catch:/i.test(raw.slice(openBrace, closeBrace + 1))) continue;
+      const tryBlock = findTryBlockBeforeCatch(masked, m.index);
+      if (tryBlock && criticalIpcPattern.test(tryBlock)) {
+        recordViolation(m.index);
+      }
     }
-    chainEmptyCatchRe.lastIndex = 0;
-    while ((m = chainEmptyCatchRe.exec(raw)) !== null) {
-      matches.push({ index: m.index, snippet: m[0], kind: 'chain' });
+
+    // 7b. <chain>.catch(() => {})
+    const dotCatchRe = /(?:\?\s*)?\.\s*catch\s*\(/g;
+    while ((m = dotCatchRe.exec(masked)) !== null) {
+      const openParen = masked.indexOf('(', m.index);
+      const closeParen = findMatchingForward(masked, openParen, '(', ')');
+      if (closeParen < 0) continue;
+      const argMasked = masked.slice(openParen + 1, closeParen).trim();
+      if (!emptyArrowFnRe.test(argMasked)) continue;
+      if (/bcm-ignore-empty-catch:/i.test(raw.slice(openParen, closeParen + 1))) continue;
+      const chainText = extractMemberChainBefore(masked, m.index);
+      if (criticalIpcPattern.test(chainText)) {
+        recordViolation(m.index);
+      }
     }
-    for (const hit of findEmptyThenRejectOffsets(raw)) {
-      matches.push({ ...hit, kind: 'chain' });
-    }
-    matches.sort((a, b) => a.index - b.index);
-    for (const hit of matches) {
-      if (/bcm-ignore-empty-catch:/i.test(hit.snippet)) continue;
-      const ctxBefore =
-        hit.kind === 'try-catch'
-          ? (findTryBlockBodyBeforeCatch(raw, hit.index) ?? raw.slice(Math.max(0, hit.index - 2200), hit.index))
-          : raw.slice(Math.max(0, hit.index - 2200), hit.index);
-      if (criticalIpcPattern.test(ctxBefore)) {
-        violations.push({
-          rule: 'critical-ipc-empty-catch',
-          file: rel(repoRoot, file),
-          line: findLineNumber(raw, hit.index),
-          message: 'Critical IPC/bridge call silently swallows errors; log console.warn or surface failure state.',
-        });
+
+    // 7c. <chain>.then(onFulfilled, () => {})
+    const dotThenRe = /(?:\?\s*)?\.\s*then\s*\(/g;
+    while ((m = dotThenRe.exec(masked)) !== null) {
+      const openParen = masked.indexOf('(', m.index);
+      const closeParen = findMatchingForward(masked, openParen, '(', ')');
+      if (closeParen < 0) continue;
+      const args = splitTopLevelArgs(masked, openParen + 1, closeParen);
+      if (args.length < 2) continue;
+      const rejectArgMasked = masked.slice(args[1].start, args[1].end).trim();
+      if (!emptyThenRejectRe.test(rejectArgMasked)) continue;
+      if (/bcm-ignore-empty-catch:/i.test(raw.slice(args[1].start, args[1].end))) continue;
+      const chainText = extractMemberChainBefore(masked, m.index);
+      if (criticalIpcPattern.test(chainText)) {
+        recordViolation(m.index);
       }
     }
   }
