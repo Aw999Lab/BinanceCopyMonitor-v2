@@ -1,20 +1,23 @@
 import { Suspense } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../App';
 import { defaultBridge } from '../../bridge/client';
 import type { BcmBridge } from '../../bridge/types';
 import { ErrorBoundary } from '../../design-system/ErrorBoundary';
 import { lazyWithRetry } from '../../design-system/lazyWithRetry';
-import { AcademyView, parseCompletedIdsRaw } from '../academy/AcademyView';
+import { AcademyView, getAcademyStorageKey, parseCompletedIdsRaw } from '../academy/AcademyView';
 import {
   COPY_SIZER_STORAGE_KEY,
+  getCopySizerStorageKey,
   loadCopySizerPrefs,
   parseCopySizerStorageRaw,
   saveCopySizerPrefs,
 } from '../futures/copySizing';
 import { FuturesWorkspaceView } from '../futures/FuturesWorkspaceView';
 import { MemeRadarTab } from '../strategy/MemeRadarTab';
+import { setActiveRuntimeStorageProfile } from '../../utils/storageNamespace';
 
 function makeMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
   return {
@@ -324,6 +327,222 @@ describe('Frontend resilience (#339 & #341)', () => {
     await waitFor(() => {
       expect(getInitialTicks.mock.calls.length).toBeGreaterThanOrEqual(2);
       expect(getFuturesMarketSnapshot.mock.calls.length).toBeGreaterThan(initialMarketCalls);
+    });
+  }, 15000);
+
+  it('surfaces undecryptable_keys in startup banner, drawer tabs, and AutoStrategyView with quick-jump buttons (#390)', async () => {
+    const user = userEvent.setup();
+    const baseSecrets = await defaultBridge.getSecretStatus();
+    const getSecretStatus = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ...baseSecrets,
+        undecryptable_keys: [
+          'feishu_webhook',
+          'binance_readonly_api_key',
+          'binance_testnet_api_key',
+        ],
+      })
+      .mockResolvedValue({
+        ...baseSecrets,
+        has_feishu_webhook: true,
+        feishu_webhook_masked: 'https://****hook',
+        undecryptable_keys: ['binance_readonly_api_key', 'binance_testnet_api_key'],
+      });
+
+    const bridge = makeMockBridge({
+      getSecretStatus,
+      saveSecret: vi.fn().mockResolvedValue(undefined),
+    });
+
+    render(<App bridge={bridge} />);
+    const banner = await screen.findByTestId('startup-recovery-banner');
+    expect(banner).toHaveTextContent('飞书 Webhook');
+    expect(banner).toHaveTextContent('币安只读 API Key');
+    expect(banner).toHaveTextContent('Testnet API Key');
+
+    // Quick-jump to notify settings & inspect notify warning
+    await user.click(within(banner).getByRole('button', { name: '前往通知与密钥设置' }));
+    const drawer = await screen.findByRole('dialog', { name: '通知与网络配置抽屉' });
+    expect(await within(drawer).findByTestId('notify-secrets-decrypt-warning')).toHaveTextContent(
+      '飞书 Webhook',
+    );
+
+    // Switch to readonly API tab inside drawer & inspect readonly warning
+    await user.click(within(drawer).getByRole('tab', { name: '只读 API 对照' }));
+    expect(within(drawer).getByTestId('readonly-secrets-decrypt-warning')).toHaveTextContent(
+      '币安只读 API Key',
+    );
+
+    // Re-saving Feishu clears its undecryptable warning in drawer & banner
+    await user.click(within(drawer).getByRole('tab', { name: '通知与电话' }));
+    await user.type(
+      within(drawer).getByLabelText('飞书 Webhook 地址'),
+      'https://open.feishu.cn/open-apis/bot/v2/hook/test-ok',
+    );
+    await user.click(within(drawer).getByRole('button', { name: '保存飞书配置' }));
+    await waitFor(() => {
+      expect(within(drawer).queryByTestId('notify-secrets-decrypt-warning')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('startup-recovery-banner')).not.toHaveTextContent('飞书 Webhook');
+
+    await user.click(within(drawer).getByRole('button', { name: '关闭' }));
+
+    // Quick-jump from banner to strategy secrets panel
+    await user.click(
+      within(screen.getByTestId('startup-recovery-banner')).getByRole('button', {
+        name: '前往策略密钥设置',
+      }),
+    );
+    const stratWarn = await screen.findByTestId('strategy-secrets-decrypt-warning');
+    expect(stratWarn).toHaveTextContent('Testnet API Key');
+    await user.click(within(stratWarn).getByRole('button', { name: '展开重填密钥' }));
+    expect(screen.getByLabelText('Testnet API Key')).toBeInTheDocument();
+  }, 15000);
+
+  it('isolates localStorage keys per runtimeProfile and preserves default keys (#390)', async () => {
+    window.localStorage.clear();
+    setActiveRuntimeStorageProfile(null);
+    window.localStorage.setItem(
+      COPY_SIZER_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        prefs: { capitalInput: '88888', copyRatio: 1.0, stopLossPctInput: '5.0' },
+      }),
+    );
+    window.localStorage.setItem(
+      'bcm_academy_completed_v1',
+      JSON.stringify({ version: 1, completedIds: ['lesson-01', 'lesson-02'] }),
+    );
+
+    // Default profile reads default keys; dogfood profile uses isolated keys
+    expect(loadCopySizerPrefs(null).capitalInput).toBe('88888');
+    expect(loadCopySizerPrefs('dogfood').capitalInput).toBe('10000');
+
+    saveCopySizerPrefs({ capitalInput: '3333' }, 'dogfood');
+    expect(loadCopySizerPrefs('dogfood').capitalInput).toBe('3333');
+    expect(loadCopySizerPrefs(null).capitalInput).toBe('88888');
+
+    const user = userEvent.setup();
+    const bridge = makeMockBridge({
+      getRuntimeProfile: vi.fn().mockResolvedValue({
+        profile: 'dogfood',
+        sandbox: true,
+        has_alert_overlay: false,
+        app_version: '0.5.23',
+        db_degraded: false,
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await waitFor(() => {
+      expect(screen.getByText('试用分身')).toBeInTheDocument();
+      expect(screen.getByLabelText('我的参考本金')).toHaveValue('3333');
+    });
+    expect(loadCopySizerPrefs('dogfood').capitalInput).toBe('3333');
+
+    // Switch to Academy under dogfood profile -> starts at 0 / 12 (does NOT inherit default's 2 lessons)
+    await user.click(screen.getByRole('button', { name: '学院' }));
+    expect(await screen.findByText(/已完成 0 \/ 12 课/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '标记本课已学完' }));
+    expect(screen.getByText(/已完成 1 \/ 12 课/)).toBeInTheDocument();
+
+    // Default key remains untouched, dogfood key has lesson-01 only
+    expect(
+      parseCompletedIdsRaw(window.localStorage.getItem('bcm_academy_completed_v1')).ids,
+    ).toEqual(['lesson-01', 'lesson-02']);
+    expect(
+      parseCompletedIdsRaw(window.localStorage.getItem(getAcademyStorageKey('dogfood'))).ids,
+    ).toEqual(['lesson-01']);
+
+    window.localStorage.removeItem(getCopySizerStorageKey('dogfood'));
+    window.localStorage.removeItem(getAcademyStorageKey('dogfood'));
+  }, 15000);
+
+  it('surfaces non-blocking warnings when localStorage writes fail or theme persistence fails (#390)', async () => {
+    const user = userEvent.setup();
+
+    // 1) saveCopySizerPrefs & AcademyView surface write errors
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+
+    expect(saveCopySizerPrefs({ capitalInput: '5000' }).ok).toBe(false);
+
+    const baseSnap = await defaultBridge.getFuturesMarketSnapshot('BTCUSDT', '15m');
+    const baseDeriv = await defaultBridge.getDerivativesOverview('BTCUSDT', '5m');
+    const { unmount: unmountFutures } = render(
+      <FuturesWorkspaceView
+        bridge={makeMockBridge()}
+        settings={{
+          theme: 'Dark',
+          proxy_mode: { kind: 'direct_first_auto' },
+          phone_cooldown_secs: 300,
+          tts_enabled: false,
+          popup_enabled: false,
+          feishu_enabled: false,
+          wechat_pushplus_enabled: false,
+          wxpusher_enabled: false,
+          voice_phone_provider: 'PushPlusVoice',
+          voice_phone_enabled: false,
+          personal_readonly_api_enabled: false,
+        }}
+        activeSymbol="BTCUSDT"
+        onChangeSymbol={vi.fn()}
+        getCachedMarket={() => ({ snap: baseSnap, updatedAtMs: Date.now() })}
+        getCachedDerivatives={() => ({ overview: baseDeriv, updatedAtMs: Date.now() })}
+        alertHistory={[]}
+        watchedTraders={[]}
+        traderSnapshots={{}}
+        benchmarkTraderId={null}
+        onChangeBenchmarkTrader={vi.fn()}
+        elfAnomalies={[]}
+        btcDerivatives={null}
+        onBtcDerivativesLoaded={vi.fn()}
+        bottomTab="watched_positions"
+        onChangeBottomTab={vi.fn()}
+        onNavigateCopy={vi.fn()}
+        onNavigateData={vi.fn()}
+        onOpenDrawer={vi.fn()}
+      />,
+    );
+    const capInput = screen.getByLabelText('我的参考本金');
+    await user.clear(capInput);
+    await user.type(capInput, '12345');
+    expect(await screen.findByTestId('copy-sizer-storage-warning')).toHaveTextContent(
+      '本地算仓偏好保存失败',
+    );
+    unmountFutures();
+
+    render(<AcademyView onNavigateTarget={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '标记本课已学完' }));
+    expect(await screen.findByTestId('academy-storage-warning')).toHaveTextContent(
+      '本地学习进度保存失败',
+    );
+    setItemSpy.mockRestore();
+
+    // 2) handleToggleTheme surfaces non-blocking warning when both primary and fallback saveSettings reject
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const saveSettings = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('sqlite locked'))
+      .mockRejectedValueOnce(new Error('sqlite locked'))
+      .mockResolvedValue(undefined);
+    const bridge = makeMockBridge({ saveSettings });
+
+    render(<App bridge={bridge} />);
+    const toggleBtn = await screen.findByRole('button', { name: '切换主题' });
+    await user.click(toggleBtn);
+
+    const warn = await screen.findByTestId('theme-persist-warning');
+    expect(warn).toHaveTextContent('写入本地配置失败');
+    // Immediate theme flip still applies visually
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+
+    // Subsequent successful toggle clears warning
+    await user.click(toggleBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId('theme-persist-warning')).not.toBeInTheDocument();
     });
   }, 15000);
 });

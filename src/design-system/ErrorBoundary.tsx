@@ -1,5 +1,9 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { sanitizeUiErrorText } from '../bridge/formatZh';
+import {
+  getActiveRuntimeStorageProfile,
+  getProfileScopedStorageKey,
+} from '../utils/storageNamespace';
 import { bumpLazyRetryGeneration } from './lazyWithRetry';
 
 export interface ErrorBoundaryProps {
@@ -8,6 +12,7 @@ export interface ErrorBoundaryProps {
   pageLabel?: string;
   compact?: boolean;
   resetKey?: string | number;
+  storageProfile?: string | null;
   onReset?: () => void;
   onBackHome?: () => void;
 }
@@ -20,7 +25,6 @@ interface ErrorBoundaryState {
 
 const KNOWN_UI_CACHE_KEYS = [
   'bcm_futures_copy_sizer_v1',
-  'bcm_academy_completed_v1',
 ];
 
 function sanitizeErrorMessage(err: unknown): string {
@@ -87,8 +91,14 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   private handleClearCacheAndReload = (): void => {
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
-        for (const key of KNOWN_UI_CACHE_KEYS) {
-          window.localStorage.removeItem(key);
+        const effectiveProfile =
+          this.props.storageProfile !== undefined
+            ? this.props.storageProfile
+            : getActiveRuntimeStorageProfile();
+        for (const baseKey of KNOWN_UI_CACHE_KEYS) {
+          window.localStorage.removeItem(
+            getProfileScopedStorageKey(baseKey, effectiveProfile),
+          );
         }
       }
     } catch {

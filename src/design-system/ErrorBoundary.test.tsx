@@ -56,9 +56,13 @@ describe('ErrorBoundary (#266)', () => {
     expect(screen.getByText('正常内容')).toBeInTheDocument();
   });
 
-  it('clears known UI localStorage keys in global scope fallback action', () => {
+  it('clears disposable UI cache keys while preserving Academy progress in global scope fallback action (#390)', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    window.localStorage.setItem('bcm_academy_completed_v1', '["bad"]');
+    window.localStorage.setItem('bcm_futures_copy_sizer_v1', '{"capitalInput":"1000"}');
+    window.localStorage.setItem(
+      'bcm_academy_completed_v1',
+      JSON.stringify({ version: 1, completedIds: ['lesson-01', 'lesson-02'] }),
+    );
     const onReset = vi.fn();
 
     render(
@@ -70,7 +74,8 @@ describe('ErrorBoundary (#266)', () => {
     expect(screen.getByTestId('global-error-boundary')).toBeInTheDocument();
     expect(screen.getByText('客户端界面运行异常')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '清理视图缓存并刷新' }));
-    expect(window.localStorage.getItem('bcm_academy_completed_v1')).toBeNull();
+    expect(window.localStorage.getItem('bcm_futures_copy_sizer_v1')).toBeNull();
+    expect(window.localStorage.getItem('bcm_academy_completed_v1')).toContain('lesson-01');
     expect(onReset).toHaveBeenCalledTimes(1);
   });
 

@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
-import { formatSecretStatusLabel } from '../../bridge/secretFormat';
+import { formatSecretStatusLabel, summarizeUndecryptableKeys } from '../../bridge/secretFormat';
 import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
 import { HelpTip } from '../../design-system/HelpTip';
 import {
@@ -64,6 +64,7 @@ interface AutoStrategyViewProps {
   backtestSyncSeq?: number;
   proxyMode?: ProxyMode;
   onOpenNetworkSettings?: () => void;
+  onSecretStatusChange?: (status: SecretStatus) => void;
 }
 
 const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
@@ -252,6 +253,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   backtestSyncSeq = 0,
   proxyMode,
   onOpenNetworkSettings,
+  onSecretStatusChange,
 }: AutoStrategyViewProps) {
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
@@ -430,6 +432,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           if (!mounted || secSeq !== secretStatusSeqRef.current) return;
           secretStatusUpdatedAtMsRef.current = Date.now();
           setSecretStatus(sec);
+          onSecretStatusChange?.(sec);
         })
         .catch((err) => {
           if (!mounted || secSeq !== secretStatusSeqRef.current) return;
@@ -829,6 +832,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       if (!mountedRef.current || secSeq !== secretStatusSeqRef.current) return;
       secretStatusUpdatedAtMsRef.current = Date.now();
       setSecretStatus(refreshed);
+      onSecretStatusChange?.(refreshed);
       setStatusMessage('密钥已加密保存至本地密钥库');
     } catch (err) {
       if (!mountedRef.current) return;
@@ -1656,6 +1660,44 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               </button>
             </div>
           </div>
+
+          {(() => {
+            const undecryptableStrategy = summarizeUndecryptableKeys(secretStatus?.undecryptable_keys);
+            if (undecryptableStrategy.strategyLabels.length === 0) return null;
+            return (
+              <div
+                role="alert"
+                data-testid="strategy-secrets-decrypt-warning"
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'rgba(246, 70, 93, 0.12)',
+                  border: '1px solid rgba(246, 70, 93, 0.35)',
+                  color: 'var(--color-Sell)',
+                  fontSize: 12,
+                  lineHeight: '18px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span>
+                  检测到策略加密凭据解密失败（{undecryptableStrategy.strategyLabels.join('、')}），原密文已保留保护，请重新填写并保存。
+                </span>
+                {!showApiConfig && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={() => setShowApiConfig(true)}
+                  >
+                    展开重填密钥
+                  </button>
+                )}
+              </div>
+            );
+          })()}
 
           {showApiConfig && (
             <div id="as-api-config-panel" className="as-api-grid">

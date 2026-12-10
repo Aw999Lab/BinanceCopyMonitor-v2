@@ -45,11 +45,12 @@ import {
   calculateCopySizing,
   coinMContractSizeUsd,
   computeSymbolEffectiveLeverage,
-  COPY_SIZER_STORAGE_KEY,
+  DEFAULT_COPY_SIZER_PREFS,
   decimalsFromStep,
   defaultSymbolTradeSpec,
   estimatePositionLiquidationPrice,
   evaluateEntryPriceDiff,
+  getCopySizerStorageKey,
   isKnownSymbolTradeSpec,
   loadCopySizerPrefs,
   parseCopySizerStorageRaw,
@@ -189,7 +190,7 @@ interface FuturesWorkspaceProps {
   getCachedDerivatives?: (sym: string) => FuturesDerivativesCacheEntry | undefined;
   onCacheDerivatives?: (sym: string, entry: FuturesDerivativesCacheEntry) => void;
   initialViewPrefs?: Partial<FuturesViewPrefs>;
-  onChangeViewPrefs?: (prefs: FuturesViewPrefs) => void;
+  onChangeViewPrefs?: (prefs: Partial<FuturesViewPrefs>) => void;
   tickerStore?: TickerStore;
   tickMap?: Record<string, TickerTick>;
   alertHistory: StoredAlertRecord[];
@@ -204,6 +205,8 @@ interface FuturesWorkspaceProps {
   onChangeBottomTab: (tab: 'alerts' | 'watched_positions' | 'personal_compare') => void;
   scrollToBottomSeq?: number;
   resumeResyncSeq?: number;
+  storageProfile?: string | null;
+  storageProfileReady?: boolean;
   onNavigateCopy: () => void;
   onNavigateData: (symbol?: string) => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
@@ -1088,6 +1091,7 @@ interface CopySizerColumnProps {
   stopLossValidationError: string | null;
   sizingResult: ReturnType<typeof calculateCopySizing>;
   entryDiffList: { pos: TraderPosition; eval: EntryPriceDiffEvaluation }[];
+  storageWarning?: string | null;
   watchedCount: number;
   onNavigateCopy: () => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
@@ -1118,6 +1122,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
   stopLossValidationError,
   sizingResult,
   entryDiffList,
+  storageWarning,
   watchedCount,
   onNavigateCopy,
   onOpenDrawer,
@@ -1572,6 +1577,24 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
           }}
         >
           {sizingResult.warning}
+        </div>
+      )}
+
+      {storageWarning && (
+        <div
+          role="alert"
+          data-testid="copy-sizer-storage-warning"
+          style={{
+            padding: '8px 10px',
+            borderRadius: 6,
+            background: 'rgba(240, 185, 11, 0.12)',
+            border: '1px solid rgba(240, 185, 11, 0.35)',
+            color: 'var(--color-PrimaryYellow)',
+            fontSize: 11,
+            lineHeight: '16px',
+          }}
+        >
+          {storageWarning}
         </div>
       )}
 
@@ -2212,6 +2235,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   onChangeBottomTab,
   scrollToBottomSeq = 0,
   resumeResyncSeq = 0,
+  storageProfile = null,
+  storageProfileReady = true,
   onNavigateCopy,
   onNavigateData,
   onOpenDrawer,
@@ -2342,7 +2367,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [crosshairEnabled, setCrosshairEnabled] = useState<boolean>(true);
   const [showMaLines, setShowMaLines] = useState<boolean>(true);
 
-  const [initialCopySizerPrefs] = useState<CopySizerPrefs>(() => loadCopySizerPrefs());
+  const [initialCopySizerPrefs] = useState<CopySizerPrefs>(() =>
+    storageProfileReady ? loadCopySizerPrefs(storageProfile) : { ...DEFAULT_COPY_SIZER_PREFS },
+  );
   const [copyRatio, setCopyRatio] = useState<number>(
     initialViewPrefs?.copyRatio ?? initialCopySizerPrefs.copyRatio,
   );
@@ -2352,12 +2379,29 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [stopLossPctInput, setStopLossPctInput] = useState<string>(
     initialViewPrefs?.stopLossPctInput ?? initialCopySizerPrefs.stopLossPctInput,
   );
-  const initialMountedCopyPrefsRef = useRef<CopySizerPrefs>({
-    copyRatio,
-    capitalInput,
-    stopLossPctInput,
-  });
+  const [copySizerStorageWarning, setCopySizerStorageWarning] = useState<string | null>(null);
   const hasEditedCopySizerRef = useRef(false);
+  const userEditedCopyFieldsRef = useRef<Set<'capitalInput' | 'copyRatio' | 'stopLossPctInput'>>(
+    new Set(),
+  );
+  const hydratedCopySizerKeyRef = useRef<string | null>(
+    storageProfileReady ? getCopySizerStorageKey(storageProfile) : null,
+  );
+  const handleCapitalInputChange = useCallback((val: string) => {
+    hasEditedCopySizerRef.current = true;
+    userEditedCopyFieldsRef.current.add('capitalInput');
+    setCapitalInput(val);
+  }, []);
+  const handleCopyRatioChange = useCallback((ratio: number) => {
+    hasEditedCopySizerRef.current = true;
+    userEditedCopyFieldsRef.current.add('copyRatio');
+    setCopyRatio(ratio);
+  }, []);
+  const handleStopLossPctInputChange = useCallback((val: string) => {
+    hasEditedCopySizerRef.current = true;
+    userEditedCopyFieldsRef.current.add('stopLossPctInput');
+    setStopLossPctInput(val);
+  }, []);
   const [comparisonState, setComparisonState] = useState<{
     pid: string;
     copyRatio: number;
@@ -2531,7 +2575,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     spec: initialMarket?.snap.spec ?? defaultSymbolTradeSpec(activeSymbol),
     fetchedAtMs: initialMarket?.updatedAtMs ?? 0,
   });
-  const viewPrefsRef = useRef<FuturesViewPrefs>({
+  const viewPrefsRef = useRef<Partial<FuturesViewPrefs>>({
     visibleCount,
     showTraderOverlay,
     fitTraderOverlay,
@@ -2540,9 +2584,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     midTab,
     depthMode,
     tickMult,
-    copyRatio,
-    capitalInput,
-    stopLossPctInput,
+    ...(hydratedCopySizerKeyRef.current !== null || hasEditedCopySizerRef.current
+      ? { copyRatio, capitalInput, stopLossPctInput }
+      : {}),
   });
 
   const currentMarketKey = `${activeSymbolNorm}:${interval}`;
@@ -2586,9 +2630,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     midTab,
     depthMode,
     tickMult,
-    copyRatio,
-    capitalInput,
-    stopLossPctInput,
+    ...(hydratedCopySizerKeyRef.current !== null || hasEditedCopySizerRef.current
+      ? { copyRatio, capitalInput, stopLossPctInput }
+      : {}),
   };
 
   const persistLiveMarketToCache = (expectedSym?: string, expectedTf?: FuturesInterval) => {
@@ -2886,39 +2930,56 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   }, [resumeResyncSeq]);
 
   useEffect(() => {
+    if (!storageProfileReady) return;
+    const targetKey = getCopySizerStorageKey(storageProfile);
+    if (hydratedCopySizerKeyRef.current === targetKey) return;
+    hydratedCopySizerKeyRef.current = targetKey;
+    const loaded = loadCopySizerPrefs(storageProfile);
+    if (!userEditedCopyFieldsRef.current.has('capitalInput')) {
+      setCapitalInput(initialViewPrefs?.capitalInput ?? loaded.capitalInput);
+    }
+    if (!userEditedCopyFieldsRef.current.has('copyRatio')) {
+      setCopyRatio(initialViewPrefs?.copyRatio ?? loaded.copyRatio);
+    }
+    if (!userEditedCopyFieldsRef.current.has('stopLossPctInput')) {
+      setStopLossPctInput(initialViewPrefs?.stopLossPctInput ?? loaded.stopLossPctInput);
+    }
+  }, [storageProfile, storageProfileReady, initialViewPrefs]);
+
+  useEffect(() => {
     if (typeof window === 'undefined') return;
+    const targetKey = getCopySizerStorageKey(storageProfile);
     const onStorage = (ev: StorageEvent) => {
-      if (ev.key !== COPY_SIZER_STORAGE_KEY) return;
+      if (ev.key !== targetKey) return;
       const parsed = parseCopySizerStorageRaw(ev.newValue);
       if (parsed.parseFailed) return;
-      initialMountedCopyPrefsRef.current = parsed.prefs;
       hasEditedCopySizerRef.current = false;
+      userEditedCopyFieldsRef.current.clear();
       setCapitalInput(parsed.prefs.capitalInput);
       setCopyRatio(parsed.prefs.copyRatio);
       setStopLossPctInput(parsed.prefs.stopLossPctInput);
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, []);
+  }, [storageProfile]);
 
   useEffect(() => {
-    const initial = initialMountedCopyPrefsRef.current;
-    if (
-      !hasEditedCopySizerRef.current &&
-      copyRatio === initial.copyRatio &&
-      capitalInput === initial.capitalInput &&
-      stopLossPctInput === initial.stopLossPctInput
-    ) {
-      return;
-    }
-    hasEditedCopySizerRef.current = true;
-    saveCopySizerPrefs({
-      capitalInput,
-      copyRatio,
-      stopLossPctInput,
-    });
+    if (!storageProfileReady || !hasEditedCopySizerRef.current) return;
+    const saved = saveCopySizerPrefs(
+      {
+        capitalInput,
+        copyRatio,
+        stopLossPctInput,
+      },
+      storageProfile,
+    );
+    setCopySizerStorageWarning(
+      saved.ok
+        ? null
+        : '本地算仓偏好保存失败（存储空间受限或已禁用），当前设置仅在本次会话保留',
+    );
     onChangeViewPrefs?.(viewPrefsRef.current);
-  }, [capitalInput, copyRatio, stopLossPctInput, onChangeViewPrefs]);
+  }, [capitalInput, copyRatio, stopLossPctInput, onChangeViewPrefs, storageProfile, storageProfileReady]);
 
   useEffect(() => {
     return () => {
@@ -5939,16 +6000,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         benchmarkEffLev={benchmarkEffLev}
         symbolEffLev={symbolEffLev}
         capitalInput={capitalInput}
-        onChangeCapitalInput={setCapitalInput}
+        onChangeCapitalInput={handleCapitalInputChange}
         capitalValidationError={capitalValidationError}
         capitalNum={capitalNum}
         copyRatio={copyRatio}
-        onChangeCopyRatio={setCopyRatio}
+        onChangeCopyRatio={handleCopyRatioChange}
         stopLossPctInput={stopLossPctInput}
-        onChangeStopLossPctInput={setStopLossPctInput}
+        onChangeStopLossPctInput={handleStopLossPctInputChange}
         stopLossValidationError={stopLossValidationError}
         sizingResult={sizingResult}
         entryDiffList={entryDiffList}
+        storageWarning={copySizerStorageWarning}
         watchedCount={watchedTraders.length}
         onNavigateCopy={onNavigateCopy}
         onOpenDrawer={onOpenDrawer}
