@@ -44,7 +44,7 @@ import {
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
   mapSymbolToUsdmChart,
-  parseFuturesSymbolInput,
+  resolveFuturesSymbolInput,
 } from '../../utils/symbolInput';
 
 interface AnomalyRadarProps {
@@ -166,6 +166,16 @@ function FundingLeaderboardCard({
             </tr>
           </thead>
           <tbody>
+            {items.length === 0 && (
+              <tr>
+                <td
+                  colSpan={onJumpToFuturesChart ? 6 : 5}
+                  style={{ color: 'var(--color-TertiaryText)', textAlign: 'center', padding: '12px 8px' }}
+                >
+                  暂无资金费率极值排行数据
+                </td>
+              </tr>
+            )}
             {items.map((item) => {
               const hasRate = isFiniteNumber(item.funding_rate_pct);
               const annualizedVal = hasRate
@@ -662,6 +672,43 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
   );
 }
 
+interface FundingLeaderboardCache {
+  positive: DerivativesOverview['funding_top_positive'];
+  negative: DerivativesOverview['funding_top_negative'];
+  fetchedAtMs: number;
+}
+
+function mergeFundingLeaderboards(
+  prev: FundingLeaderboardCache,
+  ov: DerivativesOverview,
+): FundingLeaderboardCache {
+  const incomingHasData =
+    ov.funding_top_positive.length > 0 || ov.funding_top_negative.length > 0;
+  if (!incomingHasData) return prev;
+  const prevHasData = prev.positive.length > 0 || prev.negative.length > 0;
+  const incomingTs = Number.isFinite(ov.fetched_at_ms) ? ov.fetched_at_ms : 0;
+  if (prevHasData && incomingTs > 0 && prev.fetchedAtMs > 0 && incomingTs < prev.fetchedAtMs) {
+    return prev;
+  }
+  const nextPositive =
+    ov.funding_top_positive.length > 0 ? ov.funding_top_positive : prev.positive;
+  const nextNegative =
+    ov.funding_top_negative.length > 0 ? ov.funding_top_negative : prev.negative;
+  const nextTs = Math.max(prev.fetchedAtMs, incomingTs);
+  if (
+    nextPositive === prev.positive &&
+    nextNegative === prev.negative &&
+    nextTs === prev.fetchedAtMs
+  ) {
+    return prev;
+  }
+  return {
+    positive: nextPositive,
+    negative: nextNegative,
+    fetchedAtMs: nextTs,
+  };
+}
+
 export const AnomalyRadarView = memo(function AnomalyRadarView({
   bridge,
   activeSymbol,
@@ -703,6 +750,17 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       ? { symbol: 'BTCUSDT', period: '5m', data: initialBtcOverview }
       : null,
   );
+  const [fundingLeaderboards, setFundingLeaderboards] = useState<FundingLeaderboardCache>(() => ({
+    positive: initialBtcOverview?.funding_top_positive ?? [],
+    negative: initialBtcOverview?.funding_top_negative ?? [],
+    fetchedAtMs:
+      initialBtcOverview &&
+      (initialBtcOverview.funding_top_positive.length > 0 ||
+        initialBtcOverview.funding_top_negative.length > 0) &&
+      Number.isFinite(initialBtcOverview.fetched_at_ms)
+        ? initialBtcOverview.fetched_at_ms
+        : 0,
+  }));
   const [symbolInputError, setSymbolInputError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -820,6 +878,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       inFlightOverviewSeqRef.current = null;
       failedOverviewSeqRef.current = null;
       setOverviewState({ symbol: symNorm, period: per, data: ov });
+      setFundingLeaderboards((prev) => mergeFundingLeaderboards(prev, ov));
       if (symNorm === 'BTCUSDT' && per === '5m') {
         onOverviewLoaded?.(ov);
       }
@@ -828,13 +887,19 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       inFlightOverviewSeqRef.current = null;
       failedOverviewSeqRef.current = mySeq;
       setOverviewState(null);
-      setLoadError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+      setLoadError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current, symbol: symNorm }));
     } finally {
       if (mySeq === reqSeqRef.current) {
         setLoading(false);
       }
     }
   };
+
+  useEffect(() => {
+    if (initialBtcOverview) {
+      setFundingLeaderboards((prev) => mergeFundingLeaderboards(prev, initialBtcOverview));
+    }
+  }, [initialBtcOverview]);
 
   useEffect(() => {
     if (inFlightOverviewSeqRef.current !== null) return;
@@ -865,6 +930,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     void bridge
       .onDerivativesOverviewUpdated((ov) => {
         if (!active) return;
+        setFundingLeaderboards((prev) => mergeFundingLeaderboards(prev, ov));
         if (ov.symbol.toUpperCase() !== symbol || ov.period !== period) return;
         if (inFlightOverviewSeqRef.current !== null) return;
         if (failedOverviewSeqRef.current === reqSeqRef.current) return;
@@ -979,7 +1045,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   }, [overview?.mark_price, shortBands, longBands, symbol]);
 
   const selectSymbol = (nextSym: string) => {
-    const symNorm = mapSymbolToUsdmChart(nextSym) ?? parseFuturesSymbolInput(nextSym);
+    const symNorm = mapSymbolToUsdmChart(nextSym) ?? resolveFuturesSymbolInput(nextSym)?.symbol;
     if (!symNorm) {
       setSymbolInputError(FUTURES_SYMBOL_FORMAT_ERROR);
       return;
@@ -993,12 +1059,12 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const handleApplyCustomSymbol = () => {
     const trimmed = customSymbol.trim();
     if (!trimmed) return;
-    const valid = mapSymbolToUsdmChart(trimmed);
-    if (!valid) {
+    const resolved = resolveFuturesSymbolInput(trimmed);
+    if (!resolved) {
       setSymbolInputError(FUTURES_SYMBOL_FORMAT_ERROR);
       return;
     }
-    selectSymbol(valid);
+    selectSymbol(resolved.symbol);
     setCustomSymbol('');
   };
 
@@ -1008,7 +1074,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       setRuleStatusMsg('请输入 0 至 10,000,000 之间的有效预警目标价格');
       return;
     }
-    const cleanSym = parseFuturesSymbolInput(ruleSym.trim() || symbol);
+    const cleanSym = resolveFuturesSymbolInput(ruleSym.trim() || symbol)?.symbol;
     if (!cleanSym) {
       setRuleStatusMsg(FUTURES_SYMBOL_FORMAT_ERROR);
       return;
@@ -1517,45 +1583,77 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
                 <div className="ar-card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 10 }}>
                   <div style={{ fontWeight: 700 }}>大户持仓结构与主动成交情绪 ({period})</div>
-                  <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: 12 }}>
-                      <span style={{ color: 'var(--color-Buy)' }}>
-                        顶级大户多头 {isFiniteNumber(overview?.top_trader_long_pct) ? formatPct(overview.top_trader_long_pct, 2) : '50.00%'}
-                      </span>
-                      <span style={{ color: 'var(--color-Sell)' }}>
-                        顶级大户空头 {isFiniteNumber(overview?.top_trader_short_pct) ? formatPct(overview.top_trader_short_pct, 2) : '50.00%'}
-                      </span>
-                    </div>
-                    <div style={{ height: 10, borderRadius: 5, background: 'var(--color-Sell)', overflow: 'hidden' }}>
-                      <div
-                        style={{
-                          width: `${isFiniteNumber(overview?.top_trader_long_pct) ? Math.min(100, Math.max(0, overview.top_trader_long_pct)) : 50}%`,
-                          height: '100%',
-                          background: 'var(--color-Buy)',
-                        }}
-                      />
-                    </div>
-                  </div>
+                  {(() => {
+                    const hasTopLs =
+                      overview !== null &&
+                      isFiniteNumber(overview.top_trader_long_pct) &&
+                      isFiniteNumber(overview.top_trader_short_pct);
+                    const hasTaker =
+                      overview !== null &&
+                      isFiniteNumber(overview.taker_buy_pct) &&
+                      isFiniteNumber(overview.taker_sell_pct);
+                    return (
+                      <>
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: 12 }}>
+                            <span style={{ color: hasTopLs ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
+                              顶级大户多头 {hasTopLs ? formatPct(overview.top_trader_long_pct, 2) : '--'}
+                            </span>
+                            <span style={{ color: hasTopLs ? 'var(--color-Sell)' : 'var(--color-TertiaryText)' }}>
+                              顶级大户空头 {hasTopLs ? formatPct(overview.top_trader_short_pct, 2) : '--'}
+                            </span>
+                          </div>
+                          <div
+                            style={{
+                              height: 10,
+                              borderRadius: 5,
+                              background: hasTopLs ? 'var(--color-Sell)' : 'var(--color-Line)',
+                              overflow: 'hidden',
+                            }}
+                          >
+                            <div
+                              style={{
+                                width: hasTopLs
+                                  ? `${Math.min(100, Math.max(0, overview.top_trader_long_pct))}%`
+                                  : '0%',
+                                height: '100%',
+                                background: 'var(--color-Buy)',
+                              }}
+                            />
+                          </div>
+                        </div>
 
-                  <div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: 12 }}>
-                      <span style={{ color: 'var(--color-Buy)' }}>
-                        主动吃单买量 {isFiniteNumber(overview?.taker_buy_pct) ? formatPct(overview.taker_buy_pct, 1) : '50.0%'}
-                      </span>
-                      <span style={{ color: 'var(--color-Sell)' }}>
-                        主动砸盘卖量 {isFiniteNumber(overview?.taker_sell_pct) ? formatPct(overview.taker_sell_pct, 1) : '50.0%'}
-                      </span>
-                    </div>
-                    <div style={{ height: 10, borderRadius: 5, background: 'var(--color-Sell)', overflow: 'hidden' }}>
-                      <div
-                        style={{
-                          width: `${isFiniteNumber(overview?.taker_buy_pct) ? Math.min(100, Math.max(0, overview.taker_buy_pct)) : 50}%`,
-                          height: '100%',
-                          background: 'var(--color-Buy)',
-                        }}
-                      />
-                    </div>
-                  </div>
+                        <div>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: 12 }}>
+                            <span style={{ color: hasTaker ? 'var(--color-Buy)' : 'var(--color-TertiaryText)' }}>
+                              主动吃单买量 {hasTaker ? formatPct(overview.taker_buy_pct, 1) : '--'}
+                            </span>
+                            <span style={{ color: hasTaker ? 'var(--color-Sell)' : 'var(--color-TertiaryText)' }}>
+                              主动砸盘卖量 {hasTaker ? formatPct(overview.taker_sell_pct, 1) : '--'}
+                            </span>
+                          </div>
+                          <div
+                            style={{
+                              height: 10,
+                              borderRadius: 5,
+                              background: hasTaker ? 'var(--color-Sell)' : 'var(--color-Line)',
+                              overflow: 'hidden',
+                            }}
+                          >
+                            <div
+                              style={{
+                                width: hasTaker
+                                  ? `${Math.min(100, Math.max(0, overview.taker_buy_pct))}%`
+                                  : '0%',
+                                height: '100%',
+                                background: 'var(--color-Buy)',
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -1563,14 +1661,14 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               <div className="ar-two-col num">
                 <FundingLeaderboardCard
                   title="正向资金费率极值排行 (多头拥挤)"
-                  items={overview?.funding_top_positive ?? []}
+                  items={fundingLeaderboards.positive}
                   positive
                   onSelectSymbol={selectSymbol}
                   onJumpToFuturesChart={onJumpToFuturesChart}
                 />
                 <FundingLeaderboardCard
                   title="负向资金费率极值排行 (空头付费 / 防轧空)"
-                  items={overview?.funding_top_negative ?? []}
+                  items={fundingLeaderboards.negative}
                   positive={false}
                   onSelectSymbol={selectSymbol}
                   onJumpToFuturesChart={onJumpToFuturesChart}

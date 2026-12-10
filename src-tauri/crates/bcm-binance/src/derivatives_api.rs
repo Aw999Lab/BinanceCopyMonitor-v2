@@ -930,6 +930,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_derivatives_overview_unknown_symbol_returns_invalid_symbol_without_451() {
+        let l_api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_api = l_api.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l_api.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"code":-1121,"msg":"Invalid symbol."}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let (u451, _, _) = spawn_derivatives_router().await;
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr_api}"), u451],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = DerivativesClient::new(pool);
+        let err = client
+            .fetch_derivatives_overview("NOTACOIN", "5m", &[], &[], None)
+            .await
+            .expect_err("NOTACOIN must return InvalidSymbol");
+        let msg = err.to_string();
+        assert!(matches!(err, BinanceNetError::InvalidSymbol(_)), "got {err:?}");
+        assert!(msg.contains("NOTACOIN"), "got {msg}");
+        assert!(!msg.contains("451"), "must not contain 451: {msg}");
+    }
+
+    #[tokio::test]
     #[ignore = "hits live Binance endpoints; run manually for real surface verification"]
     async fn test_live_binance_funding_info_intervals_and_annualized_ranking() {
         use crate::DEFAULT_FAPI_ENDPOINTS;

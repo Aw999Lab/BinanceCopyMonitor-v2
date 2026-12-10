@@ -120,6 +120,15 @@ describe('formatZh localization helpers (#145)', () => {
       formatUserErrorZh('接口返回数据异常：HTTP 400（错误码 -1121）：Invalid symbol.'),
     ).toContain('合约交易对无效');
 
+    const wrappedInvalidSym = formatUserErrorZh(
+      '全部币安节点均不可用，请在「免梯网络」开启系统/自定义代理或稍后重试（详情：https://fapi.binance.com -> 接口返回数据异常：HTTP 400（错误码 -1121）：Invalid symbol.; https://www.binance.com -> 当前节点受地区或防火墙限制（HTTP 451））',
+      { proxyMode: { kind: 'direct_first_auto' }, symbol: 'NOTACOIN' },
+    );
+    expect(wrappedInvalidSym).toContain('未找到合约 NOTACOIN');
+    expect(wrappedInvalidSym).toContain('补全 USDT 或 1000 前缀');
+    expect(wrappedInvalidSym).not.toContain('451');
+    expect(wrappedInvalidSym).not.toContain('节点均不可用');
+
     expect(
       formatUserErrorZh('接口返回数据异常：invalid portfolio_id: abc'),
     ).toContain('Portfolio ID 格式无效');
@@ -135,6 +144,10 @@ describe('formatZh localization helpers (#145)', () => {
     expect(
       formatUserErrorZh('Testnet 请求失败: operation timed out'),
     ).toContain('网络请求超时');
+
+    expect(
+      formatUserErrorZh('Testnet 请求失败: HTTP 400 (-1121): Invalid symbol.'),
+    ).toContain('Testnet 合约交易对无效');
 
     expect(
       formatUserErrorZh('请先配置只读 Binance API Key 与 Secret'),
