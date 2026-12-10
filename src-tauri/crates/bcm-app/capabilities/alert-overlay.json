@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2/capability",
+  "identifier": "alert-overlay",
+  "description": "Minimal least-privilege capabilities for the alert-overlay signal toast window",
+  "windows": ["alert-overlay"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

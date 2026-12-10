@@ -1,0 +1,329 @@
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { defaultBridge } from '../../bridge/client';
+import { DEMO_SQUARE_POSTS } from '../../bridge/demoFixtures';
+import type { BcmBridge, SquarePost } from '../../bridge/types';
+import { createTickerStore } from '../../stores/tickerStore';
+import { SquareView } from './SquareView';
+
+const BTC_POST_1: SquarePost = {
+  ...DEMO_SQUARE_POSTS[0],
+  id: 'sq-btc-1',
+  author_id: 'uid-btc-1',
+  username: 'btc_alpha',
+  author_name: 'BTC观测站',
+  body: '$BTC 日线级别放量突破，附带 K 线图与恶意链接过滤测试',
+  images: [
+    'https://public.bnbstatic.com/image/kline-btc.png',
+    'javascript:alert(1)',
+    'http://insecure.example/leak.png',
+    'data:image/svg+xml;base64,PHN2Zz4=',
+  ],
+  coin_tags: [
+    {
+      code: 'BTC',
+      futures_symbol: 'BTCUSDT',
+      price: '96000',
+      price_change_pct: 9.2,
+      logo_url: null,
+    },
+    {
+      code: 'MYCOIN',
+      futures_symbol: 'MYCOINUSDT',
+      price: '1.23',
+      price_change_pct: -2.4,
+      logo_url: null,
+    },
+  ],
+};
+
+const BTC_POST_2: SquarePost = {
+  ...DEMO_SQUARE_POSTS[1],
+  id: 'sq-btc-2',
+  author_id: 'uid-btc-2',
+  username: 'btc_beta',
+  author_name: '趋势猎手',
+  body: '$BTC 回踩支撑位观察',
+  images: [],
+  coin_tags: [
+    {
+      code: 'BTC',
+      futures_symbol: 'BTCUSDT',
+      price: '95500',
+      price_change_pct: 5.55,
+      logo_url: null,
+    },
+  ],
+};
+
+const ETH_NEWS_POST: SquarePost = {
+  ...DEMO_SQUARE_POSTS[2],
+  id: 'sq-eth-news',
+  author_id: 'uid-news-1',
+  username: 'binance_news',
+  author_name: '币安快讯',
+  title: '美联储议息与 $ETH 生态动态',
+  body: 'OpenAI 与以太坊 $ETH 市场快讯',
+  images: [],
+  coin_tags: [
+    {
+      code: 'ETH',
+      futures_symbol: 'ETHUSDT',
+      price: '3600',
+      price_change_pct: 1.8,
+      logo_url: null,
+    },
+  ],
+};
+
+describe('SquareView security, detail images, cross-tab coin filter, live ticker override & mobile UX (#273, #325, #326, #327, #330)', () => {
+  it('filters unsafe image URLs, enforces no-referrer, and renders uncropped detail media container (#273, #325)', async () => {
+    const user = userEvent.setup();
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [BTC_POST_1],
+        has_more: false,
+        fetched_at_ms: 1,
+      }),
+      getSquareComments: vi.fn().mockResolvedValue({
+        post_id: BTC_POST_1.id,
+        comments: [],
+        has_more: false,
+        page_index: 1,
+      }),
+    };
+
+    const { container } = render(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+        proxyMode={{ kind: 'direct_first_auto' }}
+      />,
+    );
+
+    // Only the single valid https:// image renders in feed card (unsafe schemes stripped)
+    const imgs = await screen.findAllByAltText(/配图/);
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0]).toHaveAttribute('src', 'https://public.bnbstatic.com/image/kline-btc.png');
+    expect(imgs[0]).toHaveAttribute('referrerpolicy', 'no-referrer');
+
+    // Open lightbox and verify referrerPolicy="no-referrer"
+    await user.click(screen.getByRole('button', { name: '查看大图 1' }));
+    const bigImg = await screen.findByAltText('大图 1');
+    expect(bigImg).toHaveAttribute('referrerpolicy', 'no-referrer');
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+
+    // Open post detail: verify uncropped detail image grid classes are applied
+    await user.click(container.querySelector('.sq-post-card')!);
+    expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
+    const detailGrid = container.querySelector('.sq-detail-img-grid.sq-detail-single-img');
+    expect(detailGrid).toBeInTheDocument();
+    const detailImg = within(detailGrid as HTMLElement).getByAltText('配图 1');
+    expect(detailImg).toHaveAttribute('referrerpolicy', 'no-referrer');
+
+    // Broken image error hides the failed image cleanly
+    fireEvent.error(detailImg);
+    expect(container.querySelector('.sq-detail-img-grid')).not.toBeInTheDocument();
+  });
+
+  it('applies selected coin filter consistently across Discover, News, Watched, and Bookmarks tabs (#326)', async () => {
+    const user = userEvent.setup();
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockImplementation(async (q) => {
+        if (q.tab === 'News') {
+          return { posts: [ETH_NEWS_POST, BTC_POST_2], has_more: false, fetched_at_ms: 2 };
+        }
+        return { posts: [BTC_POST_1, ETH_NEWS_POST], has_more: false, fetched_at_ms: 1 };
+      }),
+    };
+
+    render(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[
+          {
+            author_id: 'uid-btc-1',
+            username: 'btc_alpha',
+            author_name: 'BTC观测站',
+            avatar_url: null,
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            last_seen_post_id: null,
+            last_seen_post_ts: null,
+            added_at_ms: 1,
+          },
+          {
+            author_id: 'uid-news-1',
+            username: 'binance_news',
+            author_name: '币安快讯',
+            avatar_url: null,
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            last_seen_post_id: null,
+            last_seen_post_ts: null,
+            added_at_ms: 1,
+          },
+        ]}
+        bookmarks={[BTC_POST_1, ETH_NEWS_POST]}
+        cachedPosts={[BTC_POST_1, ETH_NEWS_POST]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+        proxyMode={{ kind: 'direct_first_auto' }}
+      />,
+    );
+
+    const leftNav = screen.getByRole('complementary', { name: '广场导航栏' });
+    await user.click(within(leftNav).getByRole('button', { name: 'BTC' }));
+    expect(await screen.findByText('发现广场 · $BTC')).toBeInTheDocument();
+
+    // Switch to News: BTC filter stays highlighted, queries expanded window (page_size=40), title reflects · $BTC, and ETH-only news is filtered out
+    await user.click(within(leftNav).getByRole('tab', { name: '新闻' }));
+    expect(await screen.findByText('币安快讯与长文 · $BTC')).toBeInTheDocument();
+    expect(bridge.querySquareFeed).toHaveBeenCalledWith(
+      expect.objectContaining({ tab: 'News', page_index: 1, page_size: 40, coin: null }),
+    );
+    expect(screen.getByText(/回踩支撑位观察/)).toBeInTheDocument();
+    expect(screen.queryByText(/美联储议息/)).not.toBeInTheDocument();
+
+    // Clicking ETH while on News stays on News, re-queries page 1 with page_size=40, and updates the filter
+    await user.click(within(leftNav).getByRole('button', { name: 'ETH' }));
+    expect(await screen.findByText('币安快讯与长文 · $ETH')).toBeInTheDocument();
+    expect(screen.getByText(/美联储议息/)).toBeInTheDocument();
+    expect(screen.queryByText(/回踩支撑位观察/)).not.toBeInTheDocument();
+
+    // Switch to Watched: ETH filter remains active
+    await user.click(within(leftNav).getByRole('tab', { name: /监控博主/ }));
+    expect(await screen.findByText('已监控创作者动态 (2) · $ETH')).toBeInTheDocument();
+    expect(screen.getByText(/美联储议息/)).toBeInTheDocument();
+    expect(screen.queryByText(/日线级别放量突破/)).not.toBeInTheDocument();
+
+    // Switch to Bookmarks: ETH filter remains active
+    await user.click(within(leftNav).getByRole('tab', { name: /书签/ }));
+    expect(await screen.findByText('本地书签收藏 (2) · $ETH')).toBeInTheDocument();
+    expect(screen.getByText(/美联储议息/)).toBeInTheDocument();
+    expect(screen.queryByText(/日线级别放量突破/)).not.toBeInTheDocument();
+  }, 15000);
+
+  it('overrides stale post coin-tag percentages with live futures tickerStore data and labels unmatched snapshots (#327)', async () => {
+    const tickerStore = createTickerStore();
+    // open=100, last=104.5 -> +4.50%
+    tickerStore.setInitial([
+      {
+        symbol: 'BTCUSDT',
+        last_price: 104.5,
+        open_price: 100,
+        high_price: 105,
+        low_price: 99,
+        quote_volume: 1_000_000_000,
+        event_time_ms: 1796539000000,
+      },
+    ]);
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [BTC_POST_1, BTC_POST_2],
+        has_more: false,
+        fetched_at_ms: 1,
+      }),
+    };
+
+    render(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        tickerStore={tickerStore}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+        proxyMode={{ kind: 'direct_first_auto' }}
+      />,
+    );
+
+    // Both posts' $BTC tags must unify to +4.50% (overriding 9.2% and 5.55% stale snapshots)
+    const btcButtons = await screen.findAllByRole('button', { name: /\$BTC.*K线→/ });
+    expect(btcButtons).toHaveLength(2);
+    for (const btn of btcButtons) {
+      expect(btn).toHaveTextContent('+4.50%');
+      expect(btn).not.toHaveTextContent('9.20%');
+      expect(btn).not.toHaveTextContent('5.55%');
+      expect(btn.title).toContain('实时合约 24h 涨跌');
+    }
+
+    // Unmatched coin tag preserves snapshot with explicit snapshot indicator & tooltip
+    const myCoinBtn = screen.getByRole('button', { name: /\$MYCOIN.*K线→/ });
+    expect(myCoinBtn).toHaveTextContent('-2.40% (快照)');
+    expect(myCoinBtn.title).toContain('发帖时快照');
+
+    // Live ticker batch updates reflected automatically
+    act(() => {
+      tickerStore.applyBatch([
+        {
+          symbol: 'BTCUSDT',
+          last_price: 106.0,
+          open_price: 100,
+          high_price: 106.5,
+          low_price: 99,
+          quote_volume: 1_100_000_000,
+          event_time_ms: 1796539005000,
+        },
+      ]);
+    });
+    for (const btn of btcButtons) {
+      expect(btn).toHaveTextContent('+6.00%');
+    }
+  });
+
+  it('displays explicit "刷新中" loading label instead of "..." on mobile Square refresh button (#330)', async () => {
+    let resolveFeed!: (v: { posts: SquarePost[]; has_more: boolean; fetched_at_ms: number }) => void;
+    const pending = new Promise<{ posts: SquarePost[]; has_more: boolean; fetched_at_ms: number }>(
+      (res) => {
+        resolveFeed = res;
+      },
+    );
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockReturnValue(pending),
+    };
+
+    render(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+        proxyMode={{ kind: 'direct_first_auto' }}
+      />,
+    );
+
+    const mobileRefreshBtn = await screen.findByRole('button', { name: '刷新广场动态' });
+    expect(mobileRefreshBtn).toHaveTextContent('刷新中');
+    expect(mobileRefreshBtn.textContent).not.toBe('...');
+
+    await act(async () => {
+      resolveFeed({ posts: [], has_more: false, fetched_at_ms: 1 });
+    });
+
+    await waitFor(() => {
+      expect(mobileRefreshBtn).toHaveTextContent('刷新');
+    });
+  });
+});

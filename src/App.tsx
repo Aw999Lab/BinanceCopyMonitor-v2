@@ -647,10 +647,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         if (!mounted) return;
         tickerStore.applyBatch(batch);
       })
-      .then((fn) => {
-        if (!mounted) fn();
-        else unlistenTicks = fn;
-      });
+      .then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenTicks = fn;
+        },
+        () => {},
+      );
 
     void bridge
       .onAlertEvent((ev) => {
@@ -672,10 +675,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
           })
           .catch(() => {});
       })
-      .then((fn) => {
-        if (!mounted) fn();
-        else unlistenAlerts = fn;
-      });
+      .then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenAlerts = fn;
+        },
+        () => {},
+      );
 
     void bridge
       .onAlertToastSilentUpdate((ev) => {
@@ -697,20 +703,26 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
           })
           .catch(() => {});
       })
-      .then((fn) => {
-        if (!mounted) fn();
-        else unlistenSilentAlerts = fn;
-      });
+      .then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenSilentAlerts = fn;
+        },
+        () => {},
+      );
 
     void bridge
       .onTraderSnapshotUpdated((snap) => {
         if (!mounted) return;
         setTraderSnapshots((prev) => mergeIncomingTraderSnapshot(prev, snap, true));
       })
-      .then((fn) => {
-        if (!mounted) fn();
-        else unlistenSnapshots = fn;
-      });
+      .then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenSnapshots = fn;
+        },
+        () => {},
+      );
 
     void bridge
       .onElfAnomalyEvent((item) => {
@@ -726,10 +738,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             .catch(() => {});
         }
       })
-      .then((fn) => {
-        if (!mounted) fn();
-        else unlistenElf = fn;
-      });
+      .then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenElf = fn;
+        },
+        () => {},
+      );
 
     void bridge
       .getAnomalyWsStatus?.()
@@ -743,20 +758,26 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         if (!mounted) return;
         setLiveLiqs((prev) => [liq, ...prev].slice(0, 60));
       })
-      .then((fn) => {
-        if (!mounted) fn();
-        else unlistenLiq = fn;
-      });
+      .then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenLiq = fn;
+        },
+        () => {},
+      );
 
     void bridge
       .onAnomalyWsStatus?.((status) => {
         if (!mounted) return;
         setAnomalyWsStatus(status);
       })
-      .then((fn) => {
-        if (!mounted) fn();
-        else unlistenAnomalyWsStatus = fn;
-      });
+      .then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenAnomalyWsStatus = fn;
+        },
+        () => {},
+      );
 
     void bridge
       .onDerivativesOverviewUpdated((ov) => {
@@ -768,30 +789,39 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
           setBtcDerivatives(ov);
         }
       })
-      .then((fn) => {
-        if (!mounted) fn();
-        else unlistenDeriv = fn;
-      });
+      .then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenDeriv = fn;
+        },
+        () => {},
+      );
 
     void bridge
       .onSquareNewPost((post) => {
         if (!mounted) return;
         setLiveSquarePosts((prev) => [post, ...prev.filter((p) => p.id !== post.id)].slice(0, 60));
       })
-      .then((fn) => {
-        if (!mounted) fn();
-        else unlistenSquarePost = fn;
-      });
+      .then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenSquarePost = fn;
+        },
+        () => {},
+      );
 
     void bridge
       .onAppUpdateProgress((progress) => {
         if (!mounted) return;
         setUpdateProgress(progress);
       })
-      .then((fn) => {
-        if (!mounted) fn();
-        else unlistenUpdateProgress = fn;
-      });
+      .then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenUpdateProgress = fn;
+        },
+        () => {},
+      );
 
     void bridge
       .getRuntimeProfile()
@@ -1423,6 +1453,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
               bookmarks={squareBookmarks}
               cachedPosts={cachedSquarePosts}
               liveNewPosts={liveSquarePosts}
+              tickerStore={tickerStore}
               initialContext={squareContextRef.current}
               onContextChange={handleSquareContextChange}
               onRefreshWatchedCreators={setWatchedSquareCreators}

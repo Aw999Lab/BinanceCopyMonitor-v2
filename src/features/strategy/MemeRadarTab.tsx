@@ -5,6 +5,7 @@ import {
   formatFixed,
   isDisplayNonNegative,
 } from '../../utils/priceFormat';
+import { normalizeSafeHttpUrl } from '../../utils/url';
 import type {
   BcmBridge,
   GoldenDogCandidate,
@@ -32,12 +33,7 @@ function formatTokenPrice(price: number): string {
 }
 
 function sanitizeHttpsHref(url: string): string | null {
-  try {
-    const u = new URL(url);
-    return u.protocol === 'https:' ? u.toString() : null;
-  } catch {
-    return null;
-  }
+  return normalizeSafeHttpUrl(url, { allowHttp: false, allowDataImage: false });
 }
 
 export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
@@ -78,14 +74,20 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
     mountedRef.current = true;
     let mounted = true;
     const seq = ++reqSeqRef.current;
-    void bridge.getMemeRadarState().then((st) => {
-      if (!mounted || seq !== reqSeqRef.current) return;
-      setRadarState(st);
-      if (!dirtyDraftRef.current) {
-        syncDraftFromConfig(st.config);
-        setResetCapInput(String(st.config.initial_capital_usdt));
-      }
-    });
+    void bridge
+      .getMemeRadarState()
+      .then((st) => {
+        if (!mounted || seq !== reqSeqRef.current) return;
+        setRadarState(st);
+        if (!dirtyDraftRef.current) {
+          syncDraftFromConfig(st.config);
+          setResetCapInput(String(st.config.initial_capital_usdt));
+        }
+      })
+      .catch((err) => {
+        if (!mounted || seq !== reqSeqRef.current) return;
+        setErrorMsg(`加载金狗雷达状态失败：${formatUserErrorZh(err)}`);
+      });
 
     let unlisten: (() => void) | undefined;
     void bridge
@@ -97,13 +99,16 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
           syncDraftFromConfig(st.config);
         }
       })
-      .then((fn) => {
-        if (!mounted) {
-          fn();
-          return;
-        }
-        unlisten = fn;
-      });
+      .then(
+        (fn) => {
+          if (!mounted) {
+            fn();
+            return;
+          }
+          unlisten = fn;
+        },
+        () => {},
+      );
 
     return () => {
       mounted = false;
@@ -619,7 +624,7 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
 
         {candidates.length === 0 ? (
           <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', padding: '12px 0' }}>
-            暂未扫描到候选代币，请点击右上角「立即扫链」抓取公开 DEX 异动流。
+            暂未扫描到候选代币，请点击「立即扫链」按钮抓取公开 DEX 异动流。
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

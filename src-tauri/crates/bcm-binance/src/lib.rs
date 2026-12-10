@@ -40,6 +40,84 @@ pub(crate) fn ensure_rustls_provider() {
     });
 }
 
+const TRUSTED_BINANCE_MEDIA_DOMAINS: &[&str] = &[
+    "bnbstatic.com",
+    "binance.com",
+    "binance.info",
+    "binance.vision",
+    "binance.org",
+    "binancecnt.com",
+    "bsimg.net",
+];
+
+const TRUSTED_BINANCE_LINK_DOMAINS: &[&str] = &[
+    "binance.com",
+    "binance.info",
+    "binance.org",
+    "binance.vision",
+];
+
+fn is_domain_or_subdomain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn parse_trusted_https_url(
+    val: Option<&serde_json::Value>,
+    allowed_domains: &[&str],
+) -> Option<String> {
+    let raw = val.and_then(|v| v.as_str())?.trim();
+    if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let normalized = if raw.starts_with("//") && !raw.starts_with("///") {
+        format!("https:{raw}")
+    } else {
+        raw.to_string()
+    };
+    let parsed = url::Url::parse(&normalized).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+    {
+        return None;
+    }
+    if !allowed_domains
+        .iter()
+        .any(|domain| is_domain_or_subdomain(&host, domain))
+    {
+        return None;
+    }
+    Some(parsed.as_str().to_string())
+}
+
+/// Validates and normalizes Binance Square remote image / icon URLs (`https://` + trusted CDN allowlist).
+pub(crate) fn parse_square_media_url(val: Option<&serde_json::Value>) -> Option<String> {
+    let url = parse_trusted_https_url(val, TRUSTED_BINANCE_MEDIA_DOMAINS)?;
+    if url.to_ascii_lowercase().contains("/square-default-avatar.") {
+        return None;
+    }
+    Some(url)
+}
+
+/// Validates Binance Square post permalinks (`https://` + official Binance domains).
+pub(crate) fn parse_square_web_link(val: Option<&serde_json::Value>) -> Option<String> {
+    parse_trusted_https_url(val, TRUSTED_BINANCE_LINK_DOMAINS)
+}
+
 /// Normalizes remote avatar URLs and discards empty, unsafe, or generic default placeholders.
 pub(crate) fn parse_avatar_url(val: Option<&serde_json::Value>) -> Option<String> {
     let raw = val.and_then(|v| v.as_str())?.trim();

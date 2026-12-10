@@ -800,10 +800,13 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       .onAnomalyWsStatus?.((status) => {
         if (active) setLocalWsStatus(status);
       })
-      .then((fn) => {
-        if (!active) fn();
-        else unlisten = fn;
-      });
+      ?.then(
+        (fn) => {
+          if (!active) fn();
+          else unlisten = fn;
+        },
+        () => {},
+      );
     return () => {
       active = false;
       unlisten?.();
@@ -953,13 +956,16 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
         setLoadError(null);
         setOverviewState({ symbol, period, data: ov });
       })
-      .then((fn) => {
-        if (!active) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      });
+      .then(
+        (fn) => {
+          if (!active) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
+        },
+        () => {},
+      );
     return () => {
       active = false;
       unlisten?.();
