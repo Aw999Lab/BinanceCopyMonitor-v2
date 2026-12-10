@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 interface HelpTipProps {
   label: string;
   text: string;
+  placement?: 'auto' | 'top' | 'left';
 }
 
 type TipState = {
@@ -25,8 +26,12 @@ function updateSharedTipState(next: TipState) {
   }
 }
 
+export function dismissHelpTips(): void {
+  updateSharedTipState({ pinnedId: null, hoverId: null });
+}
+
 /** Compact inline `?` button that reveals a concise Binance-styled plain-language explanation. */
-export function HelpTip({ label, text }: HelpTipProps) {
+export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
   const id = useId();
   const tooltipId = `${id}-tip`;
   const [tipState, setTipState] = useState<TipState>(sharedTipState);
@@ -47,8 +52,15 @@ export function HelpTip({ label, text }: HelpTipProps) {
     const width = 250;
     const vw = window.innerWidth || 1440;
     const vh = window.innerHeight || 900;
+    if (placement === 'left' && rect.left >= width + 16) {
+      const left = Math.max(8, rect.left - width - 8);
+      const top = Math.max(8, Math.min(rect.top - 12, vh - 148));
+      setCoords({ top, left });
+      return;
+    }
     const left = Math.max(8, Math.min(rect.left + rect.width / 2 - width / 2, vw - width - 8));
-    const placeBelow = rect.bottom + 8 + 130 <= vh || rect.top < 140;
+    const preferTop = placement === 'top' || placement === 'left';
+    const placeBelow = preferTop ? rect.top < 140 : rect.bottom + 8 + 130 <= vh || rect.top < 140;
     if (placeBelow) {
       setCoords({ top: rect.bottom + 6, left });
     } else {
@@ -79,6 +91,12 @@ export function HelpTip({ label, text }: HelpTipProps) {
       if (btnRef.current?.contains(target)) return;
       updateSharedTipState({ pinnedId: null, hoverId: null });
     };
+    const onDocFocusIn = (ev: FocusEvent) => {
+      if (!pinned) return;
+      const target = ev.target as Node | null;
+      if (btnRef.current?.contains(target)) return;
+      updateSharedTipState({ pinnedId: null, hoverId: null });
+    };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         updateSharedTipState({ pinnedId: null, hoverId: null });
@@ -86,11 +104,13 @@ export function HelpTip({ label, text }: HelpTipProps) {
     };
     if (pinned) {
       document.addEventListener('mousedown', onDocDown);
+      document.addEventListener('focusin', onDocFocusIn);
     }
     window.addEventListener('keydown', onKeyDown);
     return () => {
       if (pinned) {
         document.removeEventListener('mousedown', onDocDown);
+        document.removeEventListener('focusin', onDocFocusIn);
       }
       window.removeEventListener('keydown', onKeyDown);
     };

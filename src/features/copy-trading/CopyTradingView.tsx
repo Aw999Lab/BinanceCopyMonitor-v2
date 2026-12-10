@@ -25,6 +25,7 @@ import { handleTablistKeyDown } from '../../design-system/a11y';
 import { LeadTraderDetailView } from './LeadTraderDetailView';
 import {
   formatLeverageSummaryDisplay,
+  formatLobbyAum,
   formatTimeRangeZh,
   formatTraderTagEntries,
   traderTagColor,
@@ -44,6 +45,60 @@ interface CopyTradingProps {
   onSelectTraderForFutures: (portfolioId: string, symbol?: string) => void;
   proxyMode?: ProxyMode;
   onOpenNetworkSettings?: () => void;
+}
+
+function LeadDetailLoadingSkeleton({ onBack }: { onBack: () => void }) {
+  return (
+    <div className="ct-container">
+      <button type="button" data-testid="ct-back-to-list" className="bn-btn-gray" onClick={onBack}>
+        ← 返回带单列表
+      </button>
+      <div
+        role="status"
+        className="ct-loading-banner"
+        style={{ marginTop: 16, display: 'flex', alignItems: 'center', gap: 8 }}
+      >
+        <svg
+          className="bn-btn-spinner"
+          width="14"
+          height="14"
+          viewBox="0 0 16 16"
+          fill="none"
+          aria-hidden="true"
+        >
+          <circle cx="8" cy="8" r="6" stroke="currentColor" strokeOpacity="0.28" strokeWidth="2" />
+          <path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+        </svg>
+        <span>正在穿透回放近 60 天成交与历史仓位记录...</span>
+      </div>
+      <div className="ld-card" style={{ marginTop: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+          <div className="ct-skeleton-line" style={{ width: 64, height: 64, borderRadius: '50%' }} />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className="ct-skeleton-line" style={{ width: 160, height: 22 }} />
+            <div className="ct-skeleton-line" style={{ width: 240, height: 14 }} />
+          </div>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 210 }}>
+          <div className="ct-skeleton-line" style={{ width: 210, height: 34 }} />
+          <div className="ct-skeleton-line" style={{ width: 210, height: 34 }} />
+        </div>
+      </div>
+      <div className="ld-grid">
+        <div className="ld-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div className="ct-skeleton-line" style={{ width: 110, height: 20 }} />
+          <div className="ct-skeleton-line" style={{ width: '100%', height: 52 }} />
+          <div className="ct-skeleton-line" style={{ width: '100%', height: 18 }} />
+          <div className="ct-skeleton-line" style={{ width: '100%', height: 18 }} />
+          <div className="ct-skeleton-line" style={{ width: '85%', height: 18 }} />
+        </div>
+        <div className="ld-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div className="ct-skeleton-line" style={{ width: 140, height: 20 }} />
+          <div className="ct-skeleton-line" style={{ width: '100%', height: 180 }} />
+        </div>
+      </div>
+    </div>
+  );
 }
 
 const COPY_LOBBY_CACHE_TTL_MS = 30_000;
@@ -500,23 +555,14 @@ export const CopyTradingView = memo(function CopyTradingView({
     const watchedRec = watched.find((w) => w.portfolio_id === selectedId);
 
     if (loadingDetail && !activeSnap) {
-      return (
-        <div className="ct-container">
-          <button type="button" data-testid="ct-back-to-list" className="bn-btn-gray" onClick={handleBackToLobby}>
-            ← 返回大厅
-          </button>
-          <div style={{ marginTop: 24, color: 'var(--color-SecondaryText)' }}>
-            正在穿透回放近 60 天成交与历史仓位记录...
-          </div>
-        </div>
-      );
+      return <LeadDetailLoadingSkeleton onBack={handleBackToLobby} />;
     }
 
     if (detailError && !activeSnap) {
       return (
         <div className="ct-container">
           <button type="button" data-testid="ct-back-to-list" className="bn-btn-gray" onClick={handleBackToLobby}>
-            ← 返回大厅
+            ← 返回带单列表
           </button>
           <div role="alert" style={{ marginTop: 24, color: 'var(--color-Sell)' }}>
             获取带单主页失败：{detailError}
@@ -586,16 +632,7 @@ export const CopyTradingView = memo(function CopyTradingView({
     }
 
     // Keep detail container mounted if selectedId is active without a cached snapshot yet.
-    return (
-      <div className="ct-container">
-        <button type="button" data-testid="ct-back-to-list" className="bn-btn-gray" onClick={handleBackToLobby}>
-          ← 返回大厅
-        </button>
-        <div style={{ marginTop: 24, color: 'var(--color-SecondaryText)' }}>
-          正在穿透回放近 60 天成交与历史仓位记录...
-        </div>
-      </div>
-    );
+    return <LeadDetailLoadingSkeleton onBack={handleBackToLobby} />;
   }
 
   const handleConfirmUnwatch = async (portfolioId: string) => {
@@ -724,7 +761,7 @@ export const CopyTradingView = memo(function CopyTradingView({
     const pnlText = isFiniteNumber(card.pnl)
       ? `${pnlPositive ? '+' : ''}${formatLocaleNumber(card.pnl, { maximumFractionDigits: 0 })} U`
       : '--';
-    const aumText = isFiniteNumber(card.aum) ? `${formatFixed(card.aum / 10000, 1)}万U` : '--';
+    const aumText = formatLobbyAum(card.aum);
     const mddText = formatPct(card.mdd, 1);
     return (
       <div

@@ -5,6 +5,7 @@ import {
   calculateCopySizing,
   computeSymbolEffectiveLeverage,
   defaultSymbolTradeSpec,
+  evaluateEntryPriceDiff,
   loadCopySizerPrefs,
   saveCopySizerPrefs,
 } from './copySizing';
@@ -204,5 +205,37 @@ describe('copySizerPrefs persistence (#133)', () => {
       JSON.stringify({ capitalInput: '1e308', copyRatio: 0.5, stopLossPctInput: '150' }),
     );
     expect(loadCopySizerPrefs()).toEqual(DEFAULT_COPY_SIZER_PREFS);
+  });
+
+  it('evaluates entry-price diff directionally for Long vs Short positions (#320)', () => {
+    expect(evaluateEntryPriceDiff(0, 84.78, 'Long')).toBeNull();
+    expect(evaluateEntryPriceDiff(81.66, 0, 'Short')).toBeNull();
+    expect(evaluateEntryPriceDiff(Number.NaN, 84.78, 'Long')).toBeNull();
+
+    // Long below entry -> favorable
+    const longFav = evaluateEntryPriceDiff(81.66, 84.78, 'Long');
+    expect(longFav?.verdict).toBe('favorable');
+    expect(longFav?.label).toBe('优于均价');
+    expect(longFav?.raw_diff_pct).toBeCloseTo(-3.6801, 3);
+
+    // Long above entry -> chase
+    const longChase = evaluateEntryPriceDiff(88.0, 84.78, 'Long');
+    expect(longChase?.verdict).toBe('chase');
+    expect(longChase?.label).toBe('追多');
+
+    // Short above entry -> favorable
+    const shortFav = evaluateEntryPriceDiff(1120.0, 1090.41, 'Short');
+    expect(shortFav?.verdict).toBe('favorable');
+    expect(shortFav?.label).toBe('优于均价');
+
+    // Short below entry -> chase
+    const shortChase = evaluateEntryPriceDiff(756.16, 1090.41, 'Short');
+    expect(shortChase?.verdict).toBe('chase');
+    expect(shortChase?.label).toBe('追空');
+    expect(shortChase?.raw_diff_pct).toBeCloseTo(-30.6536, 3);
+
+    // Tiny diff rounding to 0.00% -> flat
+    const flat = evaluateEntryPriceDiff(100.004, 100, 'Long');
+    expect(flat).toEqual({ raw_diff_pct: 0, verdict: 'flat', label: '持平均价' });
   });
 });

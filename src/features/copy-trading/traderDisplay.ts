@@ -1,5 +1,5 @@
 import type { TraderFullSnapshot } from '../../bridge/types';
-import { formatFixed, isFiniteNumber } from '../../utils/priceFormat';
+import { formatFixed, formatLocaleNumber, isFiniteNumber } from '../../utils/priceFormat';
 
 export type TraderTagTone = 'neutral' | 'caution' | 'risk';
 
@@ -343,4 +343,16 @@ export function formatTimeRangeZh(range: string | null | undefined, spaced = fal
     default:
       return range?.trim() || `30${sep}天`;
   }
+}
+
+/** Formats lobby trader AUM without collapsing sub-10k accounts into `0.0万U`. */
+export function formatLobbyAum(aum: unknown): string {
+  if (!isFiniteNumber(aum)) return '--';
+  if (Math.abs(aum) >= 10_000) {
+    return `${formatFixed(aum / 10_000, 1)}万U`;
+  }
+  if (aum > 0 && aum < 1) {
+    return '<1 U';
+  }
+  return `${formatLocaleNumber(aum, { maximumFractionDigits: 0 })} U`;
 }

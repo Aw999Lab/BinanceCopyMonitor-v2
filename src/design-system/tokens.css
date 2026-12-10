@@ -613,6 +613,22 @@ body[data-section]:not([data-section='futures']) {
   height: 10px;
 }
 
+.diamond-slider-ticks {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 2px;
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--color-TertiaryText);
+  user-select: none;
+}
+
+.diamond-slider-ticks span.active {
+  color: var(--color-PrimaryText);
+  font-weight: 600;
+}
+
 table.bn-tbl {
   width: 100%;
   border-collapse: collapse;

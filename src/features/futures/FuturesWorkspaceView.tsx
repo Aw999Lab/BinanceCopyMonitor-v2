@@ -19,7 +19,7 @@ import type {
   TraderPosition,
   WatchedTraderRecord,
 } from '../../bridge/types';
-import { HelpTip } from '../../design-system/HelpTip';
+import { HelpTip, dismissHelpTips } from '../../design-system/HelpTip';
 import { getLruMapEntry, setLruMapEntry } from '../../utils/lruCache';
 import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
 import { prefersReducedMotion } from '../../utils/scroll';
@@ -31,6 +31,7 @@ import {
 } from '../../design-system/icons';
 import {
   type CopySizerPrefs,
+  type EntryPriceDiffEvaluation,
   MAX_COPY_CAPITAL_USDT,
   MAX_STOP_LOSS_PCT,
   calculateCopySizing,
@@ -38,6 +39,7 @@ import {
   COPY_SIZER_STORAGE_KEY,
   defaultSymbolTradeSpec,
   estimatePositionLiquidationPrice,
+  evaluateEntryPriceDiff,
   isKnownSymbolTradeSpec,
   loadCopySizerPrefs,
   parseCopySizerStorageRaw,
@@ -1017,7 +1019,7 @@ interface CopySizerColumnProps {
   onChangeStopLossPctInput: (val: string) => void;
   stopLossValidationError: string | null;
   sizingResult: ReturnType<typeof calculateCopySizing>;
-  entryDiffPct: number | null;
+  entryDiffEval: EntryPriceDiffEvaluation | null;
   watchedCount: number;
   onNavigateCopy: () => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
@@ -1046,7 +1048,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
   onChangeStopLossPctInput,
   stopLossValidationError,
   sizingResult,
-  entryDiffPct,
+  entryDiffEval,
   watchedCount,
   onNavigateCopy,
   onOpenDrawer,
@@ -1107,6 +1109,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
           <HelpTip
             label="纯算仓辅助"
             text="仅根据参考本金、跟单比例与实时行情计算建议开仓数量和止损风险额，不会自动下单或动用账户资金。"
+            placement="left"
           />
         </span>
       </div>
@@ -1181,6 +1184,16 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
             />
           ))}
         </div>
+        <div className="diamond-slider-ticks num" aria-hidden="true">
+          {[0.25, 0.5, 0.75, 1.0, 1.25].map((r) => (
+            <span
+              key={r}
+              className={Math.abs(copyRatio - r) < 1e-6 ? 'active' : undefined}
+            >
+              {Math.round(r * 100)}%
+            </span>
+          ))}
+        </div>
       </div>
 
       <div>
@@ -1229,6 +1242,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
             <HelpTip
               label="全账户动态杠杆"
               text="带单员全账户所有持仓名义价值合计 ÷ 动态保证金权益；单币算仓以该币种实际持仓占比为准，未持仓该币时回退按此倍数估算。"
+              placement="left"
             />
           </span>
           {activeBenchSnap ? (
@@ -1259,6 +1273,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
               <HelpTip
                 label="本币等效杠杆"
                 text="当前单币持仓名义价值 ÷ 带单员保证金余额；右侧同时列出按跟单比例折算后的实际开仓倍数（折合名义价值 ÷ 我的参考本金）。"
+                placement="left"
               />
             </span>
             <span style={{ flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>
@@ -1371,21 +1386,27 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
             );
           })()}
         </div>
-        {isFiniteNumber(entryDiffPct) && activeBenchSymPos && (
+        {entryDiffEval && activeBenchSymPos && (
           <div className="f-sizer-row" style={{ gap: '4px 8px' }}>
             <span className="f-sizer-label">
-              距带单均价 ({formatByPrecision(activeBenchSymPos.entry_price, symbolSpec.price_precision)})
+              距带单均价 ({activeBenchSymPos.side === 'Long' ? '多' : '空'}{' '}
+              {formatByPrecision(activeBenchSymPos.entry_price, symbolSpec.price_precision)})
             </span>
             <span
               style={{
-                color: isDisplayNonNegative(entryDiffPct, 2)
-                  ? 'var(--color-Buy)'
-                  : 'var(--color-Sell)',
+                color:
+                  entryDiffEval.verdict === 'favorable'
+                    ? 'var(--color-Buy)'
+                    : entryDiffEval.verdict === 'chase'
+                      ? 'var(--color-Sell)'
+                      : 'var(--color-SecondaryText)',
                 marginLeft: 'auto',
                 textAlign: 'right',
               }}
             >
-              {formatSignedPct(entryDiffPct, 2)}
+              {entryDiffEval.verdict === 'flat'
+                ? '持平均价 0.00%'
+                : `${entryDiffEval.label} ${formatSignedPct(entryDiffEval.raw_diff_pct, 2)}`}
             </span>
           </div>
         )}
@@ -4328,10 +4349,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     ],
   );
 
-  const entryDiffPct =
-    activeBenchSymPos && activeBenchSymPos.entry_price > 0 && refPrice > 0
-      ? ((refPrice - activeBenchSymPos.entry_price) / activeBenchSymPos.entry_price) * 100
-      : null;
+  const entryDiffEval = activeBenchSymPos
+    ? evaluateEntryPriceDiff(refPrice, activeBenchSymPos.entry_price, activeBenchSymPos.side)
+    : null;
+
+  useEffect(() => {
+    dismissHelpTips();
+  }, [activeSymbolNorm, activeBenchSnap?.portfolio_id]);
 
   const targetComparePid = activeBenchSnap?.portfolio_id ?? watchedTraders[0]?.portfolio_id ?? null;
   const targetCompareTimeRange = activeBenchSnap?.time_range || '30D';
@@ -5318,7 +5342,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         onChangeStopLossPctInput={setStopLossPctInput}
         stopLossValidationError={stopLossValidationError}
         sizingResult={sizingResult}
-        entryDiffPct={entryDiffPct}
+        entryDiffEval={entryDiffEval}
         watchedCount={watchedTraders.length}
         onNavigateCopy={onNavigateCopy}
         onOpenDrawer={onOpenDrawer}

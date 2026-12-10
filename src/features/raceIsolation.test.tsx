@@ -424,7 +424,7 @@ describe('Issue #89 in-flight race & cross-symbol state isolation', () => {
     await user.click(await screen.findByText('带单员A'));
     expect(screen.getByText(/正在穿透回放近 60 天成交与历史仓位记录/)).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /返回大厅/ }));
+    await user.click(screen.getByRole('button', { name: '← 返回带单列表' }));
     await user.click(await screen.findByText('带单员B'));
     expect(screen.getByText(/正在穿透回放近 60 天成交与历史仓位记录/)).toBeInTheDocument();
 
@@ -484,7 +484,7 @@ describe('Issue #89 in-flight race & cross-symbol state isolation', () => {
 
     render(<Harness />);
     await user.click(await screen.findByText('带单员A'));
-    await user.click(screen.getByRole('button', { name: /返回大厅/ }));
+    await user.click(screen.getByRole('button', { name: '← 返回带单列表' }));
     await user.click(await screen.findByText('带单员B'));
     expect(screen.getByText(/正在穿透回放近 60 天成交与历史仓位记录/)).toBeInTheDocument();
 

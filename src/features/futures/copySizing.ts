@@ -330,6 +330,45 @@ export function estimatePositionLiquidationPrice(
   return pos.entry_price * (1 + dist);
 }
 
+export interface EntryPriceDiffEvaluation {
+  /** Signed percentage difference: `(refPrice - entryPrice) / entryPrice * 100`. */
+  raw_diff_pct: number;
+  /** Semantic judgment relative to trader's position side. */
+  verdict: 'favorable' | 'chase' | 'flat';
+  /** Short Chinese semantic tag (`优于均价`, `追多`, `追空`, or `持平均价`). */
+  label: string;
+}
+
+/** Evaluates current price vs benchmark trader's entry price with Long/Short directional semantics. */
+export function evaluateEntryPriceDiff(
+  refPrice: number,
+  entryPrice: number,
+  side: 'Long' | 'Short',
+): EntryPriceDiffEvaluation | null {
+  if (
+    !Number.isFinite(refPrice) ||
+    refPrice <= 0 ||
+    !Number.isFinite(entryPrice) ||
+    entryPrice <= 0
+  ) {
+    return null;
+  }
+  const rawDiffPct = ((refPrice - entryPrice) / entryPrice) * 100;
+  if (!Number.isFinite(rawDiffPct)) return null;
+  if (Number(rawDiffPct.toFixed(2)) === 0) {
+    return { raw_diff_pct: 0, verdict: 'flat', label: '持平均价' };
+  }
+  const favorable = side === 'Long' ? rawDiffPct < 0 : rawDiffPct > 0;
+  if (favorable) {
+    return { raw_diff_pct: rawDiffPct, verdict: 'favorable', label: '优于均价' };
+  }
+  return {
+    raw_diff_pct: rawDiffPct,
+    verdict: 'chase',
+    label: side === 'Long' ? '追多' : '追空',
+  };
+}
+
 export const COPY_SIZER_STORAGE_KEY = 'bcm_futures_copy_sizer_v1';
 export const COPY_SIZER_STORAGE_VERSION = 1;
 

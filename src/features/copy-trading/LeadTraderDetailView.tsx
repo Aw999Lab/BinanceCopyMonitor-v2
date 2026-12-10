@@ -50,20 +50,38 @@ function formatUsd(n: unknown): string {
   return formatLocaleNumber(n, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-function actionLabelAndColor(action: TimelineActionKind, side: 'Long' | 'Short'): { text: string; color: string } {
-  const s = side === 'Long' ? '多' : '空';
+function actionLabelAndColor(
+  action: TimelineActionKind,
+  side: 'Long' | 'Short',
+): { text: string; color: string; background: string } {
+  const isLong = side === 'Long';
+  const s = isLong ? '多' : '空';
+  const sideColor = isLong ? 'var(--color-Buy)' : 'var(--color-Sell)';
+  const sideBg = isLong ? 'var(--color-DepthBuyBg)' : 'var(--color-DepthSellBg)';
   switch (action) {
     case 'OpenEntry':
-      return { text: `首次建${s}`, color: 'var(--color-Buy)' };
+      return { text: `首次建${s}`, color: sideColor, background: sideBg };
     case 'AddPosition':
-      return { text: `回调加${s}`, color: 'var(--color-PrimaryYellow)' };
+      return { text: `回调加${s}`, color: sideColor, background: sideBg };
     case 'ReduceTakeProfit':
-      return { text: `减${s}止盈`, color: 'var(--color-Buy)' };
+      return { text: `减${s}止盈`, color: 'var(--color-Buy)', background: 'var(--color-DepthBuyBg)' };
     case 'ReduceStopLoss':
-      return { text: `减${s}防守`, color: 'var(--color-Sell)' };
+      return { text: `减${s}防守`, color: 'var(--color-Sell)', background: 'var(--color-DepthSellBg)' };
     case 'FullClose':
-      return { text: `清仓平${s}`, color: 'var(--color-SecondaryText)' };
+      return { text: `清仓平${s}`, color: 'var(--color-SecondaryText)', background: 'var(--color-Input)' };
   }
+}
+
+function formatTimelinePositionQty(
+  qty: number,
+  symbol: string,
+  side: 'Long' | 'Short',
+): string {
+  const formatted = formatSmartQty(qty, symbol);
+  if (!isFiniteNumber(qty) || qty <= 0 || /^0(?:\.0+)?$/.test(formatted)) {
+    return formatted;
+  }
+  return `${side === 'Long' ? '多' : '空'} ${formatted}`;
 }
 
 function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
@@ -525,9 +543,9 @@ export function LeadTraderDetailView({
                   marginTop: 4,
                 }}
               >
-                {isPendingRangeSwitch
-                  ? '--'
-                  : `${isFiniteNumber(snapshot.pnl_30d) && isDisplayNonNegative(snapshot.pnl_30d, 2) ? '+' : ''}${formatUsd(snapshot.pnl_30d)}`}
+                {!isPendingRangeSwitch && isFiniteNumber(snapshot.pnl_30d)
+                  ? `${isDisplayNonNegative(snapshot.pnl_30d, 2) ? '+' : ''}${formatUsd(snapshot.pnl_30d)} USDT`
+                  : '--'}
               </div>
             </div>
           </div>
@@ -942,7 +960,10 @@ export function LeadTraderDetailView({
                   }}
                 >
                   <div>
-                    <span className="micro-badge" style={{ color: badge.color, fontWeight: 700 }}>
+                    <span
+                      className="micro-badge"
+                      style={{ color: badge.color, background: badge.background, fontWeight: 700 }}
+                    >
                       {badge.text}
                       {node.fill_count > 1 ? ` (合并${node.fill_count}笔成交)` : ''}
                     </span>
@@ -975,12 +996,12 @@ export function LeadTraderDetailView({
                       </b>
                     ) : (
                       <b>
-                        持仓 {formatSmartQty(node.qty_before, node.symbol)} →{' '}
-                        {formatSmartQty(node.qty_after, node.symbol)}
+                        持仓 {formatTimelinePositionQty(node.qty_before, node.symbol, node.side)} →{' '}
+                        {formatTimelinePositionQty(node.qty_after, node.symbol, node.side)}
                       </b>
                     )}
                     <div style={{ color: 'var(--color-TertiaryText)', marginTop: 3 }}>
-                      动作后仓位 {formatSmartQty(node.qty_after, node.symbol)}
+                      动作后仓位 {formatTimelinePositionQty(node.qty_after, node.symbol, node.side)}
                       {isFiniteNumber(node.avg_cost_after) && node.avg_cost_after > 0
                         ? ` · 持仓均价 ${formatSmartPrice(node.avg_cost_after, undefined, node.symbol)}`
                         : ''}
