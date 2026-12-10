@@ -4,7 +4,7 @@ use bcm_anomaly::{
 };
 use bcm_binance::{
     build_futures_market_ws_urls, build_futures_public_ws_urls, normalize_coin_filter,
-    normalize_kline_interval, sanitize_square_post_media, sanitize_trusted_media_url,
+    normalize_kline_interval, sanitize_square_post_media,
     sanitize_trusted_media_url_opt, spawn_anomaly_ws_stream_with_status,
     spawn_futures_market_ws_stream_with_status, spawn_mini_ticker_stream_with_proxy,
     validate_futures_symbol, AnomalyWsEvent, AnomalyWsStatus, BinanceNetError, CopyTradeClient,
@@ -16,10 +16,12 @@ use bcm_binance::{
     DEFAULT_FSTREAM_WS_URLS,
 };
 use bcm_core::{
-    compare_personal_vs_trader, redact_secret, AlertCategory, AlertEvent, AlertSeverity,
-    AppSettings, EndpointHealth, KlineBar, OrderBookSnapshot, PersonalAccountSnapshot,
-    PositionComparisonReport, ProxyMode, PublicTradeTick, SymbolTradeSpec, TickerTick,
-    TraderComparisonInput,
+    compare_personal_vs_trader, redact_secret, sanitize_error_for_ui,
+    validate_optional_trusted_https_url, AlertCategory, AlertEvent, AlertSeverity, AppSettings,
+    EndpointHealth, KlineBar, OrderBookSnapshot, PersonalAccountSnapshot,
+    PositionComparisonReport, ProxyMode, PublicTradeTick, SymbolTradeSpec, ThemeMode,
+    TickerTick, TraderComparisonInput, TRUSTED_BINANCE_LINK_DOMAINS,
+    TRUSTED_BINANCE_MEDIA_DOMAINS, TRUSTED_BINANCE_MEDIA_EXACT_HOSTS,
 };
 use bcm_notify::{ChannelKind, ChannelSecrets, DispatchOutcome, NotificationBus};
 use bcm_storage::{
@@ -392,42 +394,30 @@ const MAX_WATCHED_SQUARE_CREATORS: usize = 50;
 const MAX_SQUARE_BOOKMARK_JSON_BYTES: usize = 262_144;
 const DECRYPT_FAILED_MASK: &str = "<decrypt_failed>";
 
-fn validate_optional_http_url(
+#[inline]
+fn sanitize_ui_result<T>(res: Result<T, String>) -> Result<T, String> {
+    res.map_err(|e| sanitize_error_for_ui(&e))
+}
+
+fn validate_optional_trusted_media_url(
     raw: Option<&str>,
     field_label: &str,
     max_len: usize,
 ) -> Result<Option<String>, String> {
-    let Some(raw_str) = raw else {
+    let Some(url) = validate_optional_trusted_https_url(
+        raw,
+        field_label,
+        max_len,
+        TRUSTED_BINANCE_MEDIA_DOMAINS,
+        TRUSTED_BINANCE_MEDIA_EXACT_HOSTS,
+    )?
+    else {
         return Ok(None);
     };
-    let trimmed = raw_str.trim();
-    if trimmed.is_empty() {
+    if url.to_ascii_lowercase().contains("/square-default-avatar.") {
         return Ok(None);
     }
-    if trimmed.chars().count() > max_len {
-        return Err(format!("{field_label} 长度不得超过 {max_len} 个字符"));
-    }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(format!("{field_label} 不得包含空格或控制字符"));
-    }
-    let normalized = if trimmed.starts_with("//") {
-        format!("https:{trimmed}")
-    } else {
-        trimmed.to_string()
-    };
-    let norm_lower = normalized.to_ascii_lowercase();
-    let rest = if let Some(r) = norm_lower.strip_prefix("https://") {
-        r
-    } else if let Some(r) = norm_lower.strip_prefix("http://") {
-        r
-    } else {
-        return Err(format!("{field_label} 仅支持 http:// 或 https:// 协议"));
-    };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.is_empty() || host.contains('@') {
-        return Err(format!("{field_label} 缺少有效主机名"));
-    }
-    Ok(Some(normalized))
+    Ok(Some(url))
 }
 
 fn parse_sanitized_square_post(raw: &str) -> Option<SquarePost> {
@@ -473,7 +463,13 @@ fn validate_optional_square_web_link(
         }
         return Ok(Some(format!("https://www.binance.com{trimmed}")));
     }
-    validate_optional_http_url(Some(trimmed), field_label, max_len)
+    validate_optional_trusted_https_url(
+        Some(trimmed),
+        field_label,
+        max_len,
+        TRUSTED_BINANCE_LINK_DOMAINS,
+        &[],
+    )
 }
 
 pub fn validate_lobby_query(query: &LobbyQuery) -> Result<LobbyQuery, String> {
@@ -2813,12 +2809,11 @@ impl AppCoreState {
         if post.images.len() > 50 || post.coin_tags.len() > 50 || post.hashtags.len() > 50 {
             return Err("帖子附带图片或标签数量超出上限".into());
         }
-        let clean_avatar = validate_optional_http_url(
+        let clean_avatar = validate_optional_trusted_media_url(
             post.author_avatar.as_deref(),
             "作者头像链接",
             512,
-        )?
-        .and_then(|u| sanitize_trusted_media_url(&u));
+        )?;
         let clean_web_link = validate_optional_square_web_link(
             post.web_link.as_deref(),
             "帖子原文链接",
@@ -2826,10 +2821,10 @@ impl AppCoreState {
         )?;
         let mut clean_images = Vec::with_capacity(post.images.len());
         for img in &post.images {
-            if let Some(valid_url) = validate_optional_http_url(Some(img.as_str()), "帖子图片链接", 1024)? {
-                if let Some(trusted) = sanitize_trusted_media_url(&valid_url) {
-                    clean_images.push(trusted);
-                }
+            if let Some(trusted) =
+                validate_optional_trusted_media_url(Some(img.as_str()), "帖子图片链接", 1024)?
+            {
+                clean_images.push(trusted);
             }
         }
         let mut clean_post = post.clone();
@@ -2941,9 +2936,11 @@ impl AppCoreState {
         if nick.chars().count() > 128 || nick.chars().any(char::is_control) {
             return Err("带单员昵称过长或包含非法控制字符，请控制在 128 个字符以内".into());
         }
-        let clean_avatar =
-            validate_optional_http_url(record.avatar_url.as_deref(), "带单员头像链接", 512)?
-                .and_then(|u| sanitize_trusted_media_url(&u));
+        let clean_avatar = validate_optional_trusted_media_url(
+            record.avatar_url.as_deref(),
+            "带单员头像链接",
+            512,
+        )?;
         let mut clean = record.clone();
         clean.portfolio_id = pid.to_string();
         clean.nickname = nick.to_string();
@@ -2996,9 +2993,11 @@ impl AppCoreState {
         if username.chars().count() > 128 || username.chars().any(char::is_control) {
             return Err("作者用户名长度不得超过 128 个字符且不可包含控制字符".into());
         }
-        let clean_avatar =
-            validate_optional_http_url(record.avatar_url.as_deref(), "作者头像链接", 512)?
-                .and_then(|u| sanitize_trusted_media_url(&u));
+        let clean_avatar = validate_optional_trusted_media_url(
+            record.avatar_url.as_deref(),
+            "作者头像链接",
+            512,
+        )?;
         let clean_last_seen = record
             .last_seen_post_id
             .as_deref()
@@ -3668,9 +3667,9 @@ impl AppCoreState {
         {
             return Ok(TestChannelResult {
                 ok: false,
-                message: format!(
+                message: sanitize_error_for_ui(&format!(
                     "{label} 已保存的密钥 ({failed_key}) 无法解密（可能更换设备或主密钥已重建），请重新保存：{err}"
-                ),
+                )),
             });
         }
         match self.notify_bus.send_test(kind, &secrets).await {
@@ -3680,7 +3679,7 @@ impl AppCoreState {
             }),
             Err(err) => Ok(TestChannelResult {
                 ok: false,
-                message: format!("{label} 测试未通过：{err}"),
+                message: sanitize_error_for_ui(&format!("{label} 测试未通过：{err}")),
             }),
         }
     }
@@ -3873,14 +3872,21 @@ pub async fn retry_open_persistent_db(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<RuntimeProfileInfo, String> {
     let app_version = app.package_info().version.to_string();
-    state.retry_open_persistent_db_with_version(&app_version).await
+    sanitize_ui_result(state.retry_open_persistent_db_with_version(&app_version).await)
 }
 
 #[tauri::command]
 pub async fn get_settings(state: State<'_, Arc<AppCoreState>>) -> Result<AppSettings, String> {
-    state
-        .get_settings_sync()
-        .map(|s| AppCoreState::redact_settings_for_frontend(&s))
+    sanitize_ui_result(
+        state
+            .get_settings_sync()
+            .map(|s| AppCoreState::redact_settings_for_frontend(&s)),
+    )
+}
+
+#[tauri::command]
+pub async fn get_overlay_theme(state: State<'_, Arc<AppCoreState>>) -> Result<ThemeMode, String> {
+    sanitize_ui_result(state.get_settings_sync().map(|s| s.theme))
 }
 
 #[tauri::command]
@@ -3889,7 +3895,7 @@ pub async fn save_settings(
     app: AppHandle,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
-    state.save_settings_with_host_effects(settings, &app).await
+    sanitize_ui_result(state.save_settings_with_host_effects(settings, &app).await)
 }
 
 #[tauri::command]
@@ -3899,9 +3905,11 @@ pub async fn save_secret(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.save_secret_sync(&key, &value))
-        .await
-        .map_err(|e| format!("保存密钥任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.save_secret_sync(&key, &value))
+            .await
+            .map_err(|e| format!("保存密钥任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -3909,9 +3917,11 @@ pub async fn get_secret_status(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<SecretStatus, String> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.get_secret_status_sync())
-        .await
-        .map_err(|e| format!("读取密钥状态任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.get_secret_status_sync())
+            .await
+            .map_err(|e| format!("读取密钥状态任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -3919,7 +3929,7 @@ pub async fn test_channel(
     kind: ChannelKind,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<TestChannelResult, String> {
-    state.run_test_channel(kind).await
+    sanitize_ui_result(state.run_test_channel(kind).await)
 }
 
 #[tauri::command]
@@ -3942,9 +3952,11 @@ pub async fn list_alerts(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<StoredAlertRecord>, String> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.list_alerts_sync(limit))
-        .await
-        .map_err(|e| format!("读取告警记录任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.list_alerts_sync(limit))
+            .await
+            .map_err(|e| format!("读取告警记录任务异常: {e}"))?,
+    )
 }
 
 pub fn trade_tick_to_ticker_update(tr: &PublicTradeTick, now_ms: i64) -> Option<TickerTick> {
@@ -4039,7 +4051,7 @@ pub async fn trigger_demo_alert(
     app: AppHandle,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<DispatchOutcome, String> {
-    let (ev, outcome) = state.dispatch_and_record_demo_alert().await?;
+    let (ev, outcome) = sanitize_ui_result(state.dispatch_and_record_demo_alert().await)?;
     present_alert_on_host(&app, &state, &ev, true);
     Ok(outcome)
 }
@@ -4065,16 +4077,18 @@ pub async fn query_copy_lobby(
     force: Option<bool>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<LobbyPage, String> {
-    let clean_query = validate_lobby_query(&query)?;
+    let clean_query = sanitize_ui_result(validate_lobby_query(&query))?;
     let max_age_ms = if force.unwrap_or(false) {
         0
     } else {
         AppCoreState::COPY_LOBBY_CACHE_TTL_MS
     };
-    state
-        .get_or_fetch_copy_lobby(&clean_query, max_age_ms)
-        .await
-        .map_err(|e| e.to_string())
+    sanitize_ui_result(
+        state
+            .get_or_fetch_copy_lobby(&clean_query, max_age_ms)
+            .await
+            .map_err(|e| e.to_string()),
+    )
 }
 
 #[tauri::command]
@@ -4082,9 +4096,11 @@ pub async fn get_cached_copy_lobby(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Option<LobbyPage>, String> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.load_cached_copy_lobby_sync())
-        .await
-        .map_err(|e| format!("读取跟单大厅缓存任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.load_cached_copy_lobby_sync())
+            .await
+            .map_err(|e| format!("读取跟单大厅缓存任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -4094,15 +4110,17 @@ pub async fn get_trader_snapshot(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<TraderFullSnapshot, String> {
     let client = state.copy_client().await;
-    state
-        .get_or_fetch_trader_snapshot_with_client(
-            &client,
-            &portfolio_id,
-            &time_range,
-            AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
-        )
-        .await
-        .map_err(|e| e.to_string())
+    sanitize_ui_result(
+        state
+            .get_or_fetch_trader_snapshot_with_client(
+                &client,
+                &portfolio_id,
+                &time_range,
+                AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
+            )
+            .await
+            .map_err(|e| e.to_string()),
+    )
 }
 
 #[tauri::command]
@@ -4132,9 +4150,11 @@ pub async fn upsert_watched_trader(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedTraderRecord>, String> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.upsert_watched_trader_sync(&record))
-        .await
-        .map_err(|e| format!("保存监控带单员任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.upsert_watched_trader_sync(&record))
+            .await
+            .map_err(|e| format!("保存监控带单员任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -4145,9 +4165,11 @@ pub async fn remove_watched_trader(
     let trimmed = portfolio_id.trim().to_string();
     let st = state.inner().clone();
     let pid_for_sync = trimmed.clone();
-    let res = tokio::task::spawn_blocking(move || st.remove_watched_trader_sync(&pid_for_sync))
-        .await
-        .map_err(|e| format!("移除监控带单员任务异常: {e}"))??;
+    let res = sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.remove_watched_trader_sync(&pid_for_sync))
+            .await
+            .map_err(|e| format!("移除监控带单员任务异常: {e}"))?,
+    )?;
     state.latest_trader_snapshots.write().await.remove(&trimmed);
     state
         .trader_snapshot_cache
@@ -4164,15 +4186,17 @@ pub async fn get_derivatives_overview(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<DerivativesOverview, String> {
     let client = state.derivatives_client().await;
-    state
-        .get_or_fetch_derivatives_overview_with_client(
-            &client,
-            &symbol,
-            &period,
-            AppCoreState::DERIVATIVES_CACHE_TTL_MS,
-        )
-        .await
-        .map_err(|e| e.to_string())
+    sanitize_ui_result(
+        state
+            .get_or_fetch_derivatives_overview_with_client(
+                &client,
+                &symbol,
+                &period,
+                AppCoreState::DERIVATIVES_CACHE_TTL_MS,
+            )
+            .await
+            .map_err(|e| e.to_string()),
+    )
 }
 
 #[tauri::command]
@@ -4182,9 +4206,11 @@ pub async fn list_elf_anomalies(
 ) -> Result<Vec<ElfAnomalyItem>, String> {
     let storage = state.active_storage();
     let clamped = limit.clamp(1, 300);
-    tokio::task::spawn_blocking(move || storage.list_elf_anomalies(clamped).map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| format!("读取短线精灵记录任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || storage.list_elf_anomalies(clamped).map_err(|e| e.to_string()))
+            .await
+            .map_err(|e| format!("读取短线精灵记录任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -4234,9 +4260,11 @@ pub async fn save_anomaly_rule_config(
     let _save_guard = state.save_settings_lock.lock().await;
     let prev_whale = state.get_anomaly_config_cached().whale_trade_usdt;
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.save_anomaly_config_sync(&config))
-        .await
-        .map_err(|e| format!("保存异动配置任务异常: {e}"))??;
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.save_anomaly_config_sync(&config))
+            .await
+            .map_err(|e| format!("保存异动配置任务异常: {e}"))?,
+    )?;
     if (prev_whale - config.whale_trade_usdt).abs() > 1.0 {
         let proxy = state
             .get_settings_sync()
@@ -4260,9 +4288,11 @@ pub async fn upsert_price_alert_rule(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<PriceAlertRule>, String> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.upsert_price_alert_rule_sync(&rule))
-        .await
-        .map_err(|e| format!("保存点位预警规则任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.upsert_price_alert_rule_sync(&rule))
+            .await
+            .map_err(|e| format!("保存点位预警规则任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -4271,9 +4301,11 @@ pub async fn delete_price_alert_rule(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<PriceAlertRule>, String> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.delete_price_alert_rule_sync(&id))
-        .await
-        .map_err(|e| format!("删除点位预警规则任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.delete_price_alert_rule_sync(&id))
+            .await
+            .map_err(|e| format!("删除点位预警规则任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -4290,10 +4322,12 @@ pub async fn get_futures_market_snapshot(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<FuturesMarketSnapshot, String> {
     let client = state.futures_client().await;
-    client
-        .fetch_market_snapshot(&symbol, &interval)
-        .await
-        .map_err(|e| e.to_string())
+    sanitize_ui_result(
+        client
+            .fetch_market_snapshot(&symbol, &interval)
+            .await
+            .map_err(|e| e.to_string()),
+    )
 }
 
 #[tauri::command]
@@ -4306,11 +4340,13 @@ pub async fn subscribe_futures_market(
     state.set_futures_app_handle(app);
     let seq = state.futures_sub_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || {
-        st.subscribe_futures_stream_with_seq(&symbol, &interval, seq)
-    })
-    .await
-    .map_err(|e| format!("订阅合约行情流任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || {
+            st.subscribe_futures_stream_with_seq(&symbol, &interval, seq)
+        })
+        .await
+        .map_err(|e| format!("订阅合约行情流任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -4324,10 +4360,12 @@ pub async fn query_square_feed(
     } else {
         AppCoreState::SQUARE_FEED_CACHE_TTL_MS
     };
-    state
-        .get_or_fetch_square_feed(&query, max_age_ms)
-        .await
-        .map_err(|e| e.to_string())
+    sanitize_ui_result(
+        state
+            .get_or_fetch_square_feed(&query, max_age_ms)
+            .await
+            .map_err(|e| e.to_string()),
+    )
 }
 
 #[tauri::command]
@@ -4338,10 +4376,12 @@ pub async fn get_square_comments(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<SquareCommentsPage, String> {
     let client = state.square_client().await;
-    client
-        .fetch_comments(&post_id, page_index, page_size)
-        .await
-        .map_err(|e| e.to_string())
+    sanitize_ui_result(
+        client
+            .fetch_comments(&post_id, page_index, page_size)
+            .await
+            .map_err(|e| e.to_string()),
+    )
 }
 
 #[tauri::command]
@@ -4349,14 +4389,16 @@ pub async fn list_watched_square_creators(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedSquareCreatorRecord>, String> {
     let storage = state.active_storage();
-    tokio::task::spawn_blocking(move || {
-        storage
-            .list_watched_square_creators()
-            .map(sanitize_watched_creators)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("读取关注博主任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || {
+            storage
+                .list_watched_square_creators()
+                .map(sanitize_watched_creators)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("读取关注博主任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -4365,9 +4407,11 @@ pub async fn upsert_watched_square_creator(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedSquareCreatorRecord>, String> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.upsert_watched_square_creator_sync(&record))
-        .await
-        .map_err(|e| format!("保存关注博主任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.upsert_watched_square_creator_sync(&record))
+            .await
+            .map_err(|e| format!("保存关注博主任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -4375,19 +4419,21 @@ pub async fn remove_watched_square_creator(
     author_id: String,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedSquareCreatorRecord>, String> {
-    state.ensure_db_writable()?;
+    sanitize_ui_result(state.ensure_db_writable())?;
     let storage = state.active_storage();
-    tokio::task::spawn_blocking(move || {
-        storage
-            .remove_watched_square_creator(&author_id)
-            .map_err(|e| e.to_string())?;
-        storage
-            .list_watched_square_creators()
-            .map(sanitize_watched_creators)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("移除关注博主任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || {
+            storage
+                .remove_watched_square_creator(&author_id)
+                .map_err(|e| e.to_string())?;
+            storage
+                .list_watched_square_creators()
+                .map(sanitize_watched_creators)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("移除关注博主任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -4395,17 +4441,19 @@ pub async fn list_square_bookmarks(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<SquarePost>, String> {
     let storage = state.active_storage();
-    tokio::task::spawn_blocking(move || {
-        let rows = storage
-            .list_square_bookmark_jsons()
-            .map_err(|e| e.to_string())?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|raw| parse_sanitized_square_post(&raw))
-            .collect())
-    })
-    .await
-    .map_err(|e| format!("读取广场收藏任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || {
+            let rows = storage
+                .list_square_bookmark_jsons()
+                .map_err(|e| e.to_string())?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|raw| parse_sanitized_square_post(&raw))
+                .collect())
+        })
+        .await
+        .map_err(|e| format!("读取广场收藏任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -4414,9 +4462,11 @@ pub async fn toggle_square_bookmark(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<SquarePost>, String> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.toggle_square_bookmark_sync(&post))
-        .await
-        .map_err(|e| format!("切换广场收藏任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.toggle_square_bookmark_sync(&post))
+            .await
+            .map_err(|e| format!("切换广场收藏任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -4426,17 +4476,19 @@ pub async fn list_cached_square_posts(
 ) -> Result<Vec<SquarePost>, String> {
     let storage = state.active_storage();
     let clamped = limit.clamp(1, 250);
-    tokio::task::spawn_blocking(move || {
-        let rows = storage
-            .list_square_cached_post_jsons(clamped)
-            .map_err(|e| e.to_string())?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|raw| parse_sanitized_square_post(&raw))
-            .collect())
-    })
-    .await
-    .map_err(|e| format!("读取广场缓存任务异常: {e}"))?
+    sanitize_ui_result(
+        tokio::task::spawn_blocking(move || {
+            let rows = storage
+                .list_square_cached_post_jsons(clamped)
+                .map_err(|e| e.to_string())?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|raw| parse_sanitized_square_post(&raw))
+                .collect())
+        })
+        .await
+        .map_err(|e| format!("读取广场缓存任务异常: {e}"))?,
+    )
 }
 
 #[tauri::command]
@@ -4444,16 +4496,18 @@ pub async fn get_personal_account_snapshot(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<PersonalAccountSnapshot, String> {
     let st = state.inner().clone();
-    let (api_key, api_secret) = tokio::task::spawn_blocking(move || {
-        st.load_personal_api_credentials_sync()
-    })
-    .await
-    .map_err(|e| format!("读取个人只读 API 密钥任务异常: {e}"))??;
+    let (api_key, api_secret) = sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.load_personal_api_credentials_sync())
+            .await
+            .map_err(|e| format!("读取个人只读 API 密钥任务异常: {e}"))?,
+    )?;
     let client = state.personal_client().await;
-    client
-        .fetch_personal_account(&api_key, &api_secret)
-        .await
-        .map_err(|e| e.to_string())
+    sanitize_ui_result(
+        client
+            .fetch_personal_account(&api_key, &api_secret)
+            .await
+            .map_err(|e| e.to_string()),
+    )
 }
 
 #[tauri::command]
@@ -4464,11 +4518,11 @@ pub async fn compare_personal_with_trader(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<PositionComparisonReport, String> {
     let st = state.inner().clone();
-    let (api_key, api_secret) = tokio::task::spawn_blocking(move || {
-        st.load_personal_api_credentials_sync()
-    })
-    .await
-    .map_err(|e| format!("读取个人只读 API 密钥任务异常: {e}"))??;
+    let (api_key, api_secret) = sanitize_ui_result(
+        tokio::task::spawn_blocking(move || st.load_personal_api_credentials_sync())
+            .await
+            .map_err(|e| format!("读取个人只读 API 密钥任务异常: {e}"))?,
+    )?;
     let pid = portfolio_id.trim().to_string();
     if pid.is_empty() {
         return Err("请选择要对照的带单员".into());
@@ -4489,13 +4543,15 @@ pub async fn compare_personal_with_trader(
             AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
         )
     );
-    let personal = personal_res.map_err(|e| e.to_string())?;
+    let personal = sanitize_ui_result(personal_res.map_err(|e| e.to_string()))?;
     let trader_snap = match trader_res {
         Ok(sn) => sn,
-        Err(live_err) => state
-            .load_latest_trader_snapshot(&pid)
-            .await
-            .ok_or_else(|| live_err.to_string())?,
+        Err(live_err) => sanitize_ui_result(
+            state
+                .load_latest_trader_snapshot(&pid)
+                .await
+                .ok_or_else(|| live_err.to_string()),
+        )?,
     };
 
     let now_ms = SystemTime::now()
@@ -4956,7 +5012,9 @@ pub async fn check_app_update(
 
     #[cfg(not(desktop))]
     {
-        check_readonly_release_manifest(&current_version, &proxy_mode, None).await
+        sanitize_ui_result(
+            check_readonly_release_manifest(&current_version, &proxy_mode, None).await,
+        )
     }
 
     #[cfg(desktop)]
@@ -4964,19 +5022,16 @@ pub async fn check_app_update(
         if current_updater_capability(state.is_sandbox())
             == AppUpdaterCapability::ReadOnlyReleaseNotify
         {
-            return check_readonly_release_manifest(&current_version, &proxy_mode, None).await;
+            return sanitize_ui_result(
+                check_readonly_release_manifest(&current_version, &proxy_mode, None).await,
+            );
         }
         let has_sys_proxy = tokio::task::spawn_blocking(has_effective_system_proxy)
             .await
             .unwrap_or(false);
-        let (update, _) = check_desktop_updater(
-            &app,
-            &proxy_mode,
-            has_sys_proxy,
-            None,
-            None,
-        )
-        .await?;
+        let (update, _) = sanitize_ui_result(
+            check_desktop_updater(&app, &proxy_mode, has_sys_proxy, None, None).await,
+        )?;
         if let Some(u) = update {
             let release_url = format!(
                 "https://github.com/Aw999Lab/bcm-terminal/releases/tag/v{}",
@@ -5089,14 +5144,16 @@ pub async fn install_app_update(
         let has_sys_proxy = tokio::task::spawn_blocking(has_effective_system_proxy)
             .await
             .unwrap_or(false);
-        let (Some(update), used_strategy) = check_desktop_updater(
-            &app,
-            &proxy_mode,
-            has_sys_proxy,
-            None,
-            Some(state.shutdown.clone()),
-        )
-        .await?
+        let (Some(update), used_strategy) = sanitize_ui_result(
+            check_desktop_updater(
+                &app,
+                &proxy_mode,
+                has_sys_proxy,
+                None,
+                Some(state.shutdown.clone()),
+            )
+            .await,
+        )?
         else {
             return Ok(false);
         };
@@ -5108,7 +5165,10 @@ pub async fn install_app_update(
                 && has_sys_proxy
                 && is_retryable_download_error(&err, finished_download);
             if !can_fallback {
-                return Err(format_updater_error_zh("下载并安装更新失败", &err));
+                return Err(sanitize_error_for_ui(&format_updater_error_zh(
+                    "下载并安装更新失败",
+                    &err,
+                )));
             }
             let _ = app.emit(
                 "app-update-progress",
@@ -5118,19 +5178,26 @@ pub async fn install_app_update(
                     percent: Some(0),
                 },
             );
-            let (Some(fallback_update), _) = check_desktop_updater_with_passes(
-                &app,
-                vec![UpdaterProxyStrategy::System],
-                None,
-                Some(state.shutdown.clone()),
-            )
-            .await?
+            let (Some(fallback_update), _) = sanitize_ui_result(
+                check_desktop_updater_with_passes(
+                    &app,
+                    vec![UpdaterProxyStrategy::System],
+                    None,
+                    Some(state.shutdown.clone()),
+                )
+                .await,
+            )?
             else {
                 return Ok(false);
             };
-            run_desktop_download_and_install(fallback_update, &app)
-                .await
-                .map_err(|(e, _)| format_updater_error_zh("下载并安装更新失败", &e))?;
+            run_desktop_download_and_install(fallback_update, &app).await.map_err(
+                |(e, _)| {
+                    sanitize_error_for_ui(&format_updater_error_zh(
+                        "下载并安装更新失败",
+                        &e,
+                    ))
+                },
+            )?;
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -6029,7 +6096,7 @@ pub async fn save_strategy_config(
     config: StrategyConfig,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<StrategyDashboardState, String> {
-    state.save_strategy_config_sync(config).await
+    sanitize_ui_result(state.save_strategy_config_sync(config).await)
 }
 
 #[tauri::command]
@@ -6041,9 +6108,11 @@ pub async fn run_strategy_backtest(
     risk: Option<StrategyRiskConfig>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<BacktestReport, String> {
-    state
-        .run_strategy_backtest_sync(&symbol, &interval, preset, limit, risk)
-        .await
+    sanitize_ui_result(
+        state
+            .run_strategy_backtest_sync(&symbol, &interval, preset, limit, risk)
+            .await,
+    )
 }
 
 #[tauri::command]
@@ -6054,9 +6123,11 @@ pub async fn compare_strategy_presets(
     risk: Option<StrategyRiskConfig>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<BacktestReport>, String> {
-    state
-        .compare_strategy_presets_sync(&symbol, &interval, limit, risk)
-        .await
+    sanitize_ui_result(
+        state
+            .compare_strategy_presets_sync(&symbol, &interval, limit, risk)
+            .await,
+    )
 }
 
 #[tauri::command]
@@ -6064,7 +6135,7 @@ pub async fn reset_paper_portfolio(
     initial_capital_usdt: f64,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<StrategyDashboardState, String> {
-    state.reset_paper_portfolio_sync(initial_capital_usdt).await
+    sanitize_ui_result(state.reset_paper_portfolio_sync(initial_capital_usdt).await)
 }
 
 #[tauri::command]
@@ -6080,7 +6151,7 @@ pub async fn trigger_strategy_kill_switch(
         Err(err) => {
             let snapshot = state.get_strategy_dashboard_state().await;
             let _ = app.emit("strategy-state-updated", &snapshot);
-            Err(err)
+            Err(sanitize_error_for_ui(&err))
         }
     }
 }
@@ -6096,25 +6167,27 @@ pub async fn test_testnet_connection(
         });
     }
     let storage = state.active_storage();
-    let (key, sec) = tokio::task::spawn_blocking(
-        move || -> Result<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>), String> {
-        let key = storage
-            .get_secret("binance_testnet_api_key")
-            .map_err(|_| "已保存的 Testnet API Key 无法解密（可能更换设备或主密钥已重建），请重新保存".to_string())?
-            .unwrap_or_default();
-        let sec = storage
-            .get_secret("binance_testnet_api_secret")
-            .map_err(|_| "已保存的 Testnet API Secret 无法解密（可能更换设备或主密钥已重建），请重新保存".to_string())?
-            .unwrap_or_default();
-        Ok((key, sec))
-    })
-    .await
-    .map_err(|e| format!("读取 Testnet 密钥任务异常: {e}"))??;
+    let (key, sec) = sanitize_ui_result(
+        tokio::task::spawn_blocking(
+            move || -> Result<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>), String> {
+            let key = storage
+                .get_secret("binance_testnet_api_key")
+                .map_err(|_| "已保存的 Testnet API Key 无法解密（可能更换设备或主密钥已重建），请重新保存".to_string())?
+                .unwrap_or_default();
+            let sec = storage
+                .get_secret("binance_testnet_api_secret")
+                .map_err(|_| "已保存的 Testnet API Secret 无法解密（可能更换设备或主密钥已重建），请重新保存".to_string())?
+                .unwrap_or_default();
+            Ok((key, sec))
+        })
+        .await
+        .map_err(|e| format!("读取 Testnet 密钥任务异常: {e}"))?,
+    )?;
     let proxy_mode = state
         .get_settings_sync()
         .map(|s| s.proxy_mode)
         .unwrap_or_default();
-    let exec = TestnetExecutor::new_with_proxy(None, &proxy_mode)?;
+    let exec = sanitize_ui_result(TestnetExecutor::new_with_proxy(None, &proxy_mode))?;
     match exec.fetch_usdt_balance(&key, &sec).await {
         Ok(bal) => Ok(TestChannelResult {
             ok: true,
@@ -6122,7 +6195,7 @@ pub async fn test_testnet_connection(
         }),
         Err(err) => Ok(TestChannelResult {
             ok: false,
-            message: format!("Testnet 连通失败: {err}"),
+            message: sanitize_error_for_ui(&format!("Testnet 连通失败: {err}")),
         }),
     }
 }
@@ -6139,14 +6212,14 @@ pub async fn save_meme_sniper_config(
     config: MemeSniperConfig,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<MemeRadarDashboardState, String> {
-    state.save_meme_sniper_config_sync(config).await
+    sanitize_ui_result(state.save_meme_sniper_config_sync(config).await)
 }
 
 #[tauri::command]
 pub async fn scan_golden_dogs_now(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<MemeRadarDashboardState, String> {
-    state.scan_golden_dogs_now_sync().await
+    sanitize_ui_result(state.scan_golden_dogs_now_sync().await)
 }
 
 #[tauri::command]
@@ -6155,9 +6228,11 @@ pub async fn paper_snipe_golden_dog(
     chain: Option<String>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<MemeRadarDashboardState, String> {
-    state
-        .paper_snipe_golden_dog_on_chain_sync(&token_address, chain.as_deref())
-        .await
+    sanitize_ui_result(
+        state
+            .paper_snipe_golden_dog_on_chain_sync(&token_address, chain.as_deref())
+            .await,
+    )
 }
 
 pub(crate) fn validate_allowed_external_url(raw: &str) -> Result<String, String> {
@@ -6195,10 +6270,12 @@ pub(crate) fn validate_allowed_external_url(raw: &str) -> Result<String, String>
 #[tauri::command]
 pub async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
-    let safe_url = validate_allowed_external_url(&url)?;
-    app.opener()
-        .open_url(safe_url, None::<&str>)
-        .map_err(|e| format!("打开系统浏览器失败: {e}"))
+    let safe_url = sanitize_ui_result(validate_allowed_external_url(&url))?;
+    sanitize_ui_result(
+        app.opener()
+            .open_url(safe_url, None::<&str>)
+            .map_err(|e| format!("打开系统浏览器失败: {e}")),
+    )
 }
 
 #[tauri::command]
@@ -6206,7 +6283,7 @@ pub async fn close_paper_meme_position(
     position_id: String,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<MemeRadarDashboardState, String> {
-    state.close_paper_meme_position_sync(&position_id).await
+    sanitize_ui_result(state.close_paper_meme_position_sync(&position_id).await)
 }
 
 #[tauri::command]
@@ -6214,7 +6291,7 @@ pub async fn reset_paper_meme_portfolio(
     initial_capital_usdt: f64,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<MemeRadarDashboardState, String> {
-    state.reset_paper_meme_portfolio_sync(initial_capital_usdt).await
+    sanitize_ui_result(state.reset_paper_meme_portfolio_sync(initial_capital_usdt).await)
 }
 
 #[cfg(test)]
@@ -9919,5 +9996,112 @@ mod tests {
         let _ = addr;
 
         srv.abort();
+    }
+
+    #[test]
+    fn test_explicit_write_url_validation_rejects_http_untrusted_and_malformed_urls_with_errors() {
+        let state = AppCoreState::new_in_memory().expect("in-memory");
+
+        for bad_url in [
+            "http://public.bnbstatic.com/plain.png",
+            "///public.bnbstatic.com/malformed.png",
+            "https://user:pass@public.bnbstatic.com/cred.png",
+            "https://localhost/local.png",
+            "https://127.0.0.1/ip.png",
+            "https://evil.tracker.example/pixel.png",
+            "https://evil-999999.file.myqcloud.com/other.png",
+        ] {
+            let err_trader = state
+                .upsert_watched_trader_sync(&WatchedTraderRecord {
+                    portfolio_id: "5108371059752839168".into(),
+                    nickname: "正常昵称".into(),
+                    avatar_url: Some(bad_url.into()),
+                    tier: bcm_core::WatchTier::VipSubSecond,
+                    alerts_enabled: true,
+                    phone_call_enabled: false,
+                    added_at_ms: 1_000,
+                })
+                .expect_err("explicit bad trader avatar must error rather than silently drop");
+            assert!(!err_trader.is_empty(), "bad_url={bad_url}");
+
+            let err_creator = state
+                .upsert_watched_square_creator_sync(&WatchedSquareCreatorRecord {
+                    author_id: "uid_bad_url".into(),
+                    username: "u".into(),
+                    author_name: "作者".into(),
+                    avatar_url: Some(bad_url.into()),
+                    alerts_enabled: true,
+                    phone_call_enabled: false,
+                    last_seen_post_id: None,
+                    last_seen_post_ts: None,
+                    added_at_ms: 1_000,
+                })
+                .expect_err("explicit bad creator avatar must error rather than silently drop");
+            assert!(!err_creator.is_empty(), "bad_url={bad_url}");
+
+            let err_bm_avatar = state
+                .toggle_square_bookmark_sync(&SquarePost {
+                    id: "post-bad-avatar".into(),
+                    author_name: "作者".into(),
+                    author_avatar: Some(bad_url.into()),
+                    body: "内容".into(),
+                    ..SquarePost::default()
+                })
+                .expect_err("explicit bad bookmark author_avatar must error");
+            assert!(!err_bm_avatar.is_empty(), "bad_url={bad_url}");
+
+            let err_bm_img = state
+                .toggle_square_bookmark_sync(&SquarePost {
+                    id: "post-bad-img".into(),
+                    author_name: "作者".into(),
+                    images: vec![bad_url.into()],
+                    body: "内容".into(),
+                    ..SquarePost::default()
+                })
+                .expect_err("explicit bad bookmark image must error");
+            assert!(!err_bm_img.is_empty(), "bad_url={bad_url}");
+        }
+
+        // Untrusted web_link must also be rejected
+        assert!(state
+            .toggle_square_bookmark_sync(&SquarePost {
+                id: "post-bad-link".into(),
+                author_name: "作者".into(),
+                web_link: Some("https://evil.example/post/1".into()),
+                body: "内容".into(),
+                ..SquarePost::default()
+            })
+            .is_err());
+
+        // Trusted CDN placeholder icon still filters cleanly to None without failing
+        let ok_placeholder = state
+            .upsert_watched_square_creator_sync(&WatchedSquareCreatorRecord {
+                author_id: "uid_placeholder".into(),
+                username: "u".into(),
+                author_name: "作者".into(),
+                avatar_url: Some(
+                    "https://bin.bnbstatic.com/static/content/static-sources/square-default-avatar.png"
+                        .into(),
+                ),
+                alerts_enabled: true,
+                phone_call_enabled: false,
+                last_seen_post_id: None,
+                last_seen_post_ts: None,
+                added_at_ms: 1_000,
+            })
+            .expect("trusted placeholder avatar should normalize to None");
+        assert_eq!(ok_placeholder[0].avatar_url, None);
+
+        // sanitize_ui_result strips local paths and proxy credentials before surfacing errors
+        let win_dir = "Users";
+        let leaked = Err::<(), String>(format!(
+            r#"sqlite failed at C:\{win_dir}\alice\db.sqlite3 via https://bob:secret@proxy.example.com:8443"#
+        ));
+        let sanitized = sanitize_ui_result(leaked).expect_err("must stay Err");
+        assert!(!sanitized.contains("alice"));
+        assert!(!sanitized.contains("bob"));
+        assert!(!sanitized.contains("secret"));
+        assert!(!sanitized.contains(win_dir));
+        assert!(sanitized.contains("https://***@proxy.example.com:8443"));
     }
 }

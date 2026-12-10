@@ -57,14 +57,74 @@ export function normalizeSafeHttpUrl(
   return parsed.toString();
 }
 
+/** Official Binance CDN domains aligned with `tauri.conf.json` `img-src` CSP. */
+export const TRUSTED_BINANCE_MEDIA_DOMAINS = [
+  'bnbstatic.com',
+  'binance.com',
+  'binance.info',
+  'binance.vision',
+  'binance.org',
+  'binancecnt.com',
+  'bsimg.net',
+  'nftstatic.com',
+] as const;
+
+/** Exact CDN hostnames allowed in `tauri.conf.json` `img-src` CSP without subdomain wildcards. */
+export const TRUSTED_BINANCE_MEDIA_EXACT_HOSTS = [
+  'public-1306379396.file.myqcloud.com',
+] as const;
+
+function isDomainOrSubdomain(host: string, domain: string): boolean {
+  return host === domain || host.endsWith(`.${domain}`);
+}
+
 /**
- * Validates Binance Square remote image URLs (`https://` only, no `data:` or `http://`).
+ * Returns true when `rawHostname` matches the official Binance media CDN allowlist.
  */
-export function normalizeSquareImageUrl(url: string | null | undefined): string | null {
-  const safe = normalizeSafeHttpUrl(url, { allowHttp: false, allowDataImage: false });
+export function isTrustedBinanceMediaHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().replace(/\.+$/, '').toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.localhost')) {
+    return false;
+  }
+  return (
+    TRUSTED_BINANCE_MEDIA_DOMAINS.some((domain) => isDomainOrSubdomain(host, domain)) ||
+    TRUSTED_BINANCE_MEDIA_EXACT_HOSTS.some((exact) => host === exact)
+  );
+}
+
+/**
+ * Validates and normalizes remote Binance media/avatar URLs (`https://` + CSP-aligned CDN allowlist,
+ * plus safe raster `data:image/*` when `allowDataImage` is enabled) and strips generic placeholder icons.
+ */
+export function normalizeTrustedMediaUrl(
+  rawUrl: string | null | undefined,
+  options: { allowDataImage?: boolean } = {},
+): string | null {
+  const safe = normalizeSafeHttpUrl(rawUrl, {
+    allowHttp: false,
+    allowDataImage: Boolean(options.allowDataImage),
+  });
   if (!safe) return null;
   if (/\/square-default-avatar\./i.test(safe)) {
     return null;
   }
+  if (safe.startsWith('data:')) {
+    return safe;
+  }
+  try {
+    const host = new URL(safe).hostname;
+    if (!isTrustedBinanceMediaHost(host)) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
   return safe;
+}
+
+/**
+ * Validates Binance Square remote image URLs (`https://` + trusted Binance CDN allowlist only).
+ */
+export function normalizeSquareImageUrl(url: string | null | undefined): string | null {
+  return normalizeTrustedMediaUrl(url, { allowDataImage: false });
 }

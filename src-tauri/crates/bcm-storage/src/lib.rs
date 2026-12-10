@@ -7,7 +7,8 @@ pub use dpapi::{
 
 use bcm_anomaly::{AnomalyRuleConfig, ElfAnomalyItem, PriceAlertRule};
 use bcm_core::{
-    redact_url_userinfo, url_has_redacted_userinfo, AlertEvent, AppSettings, ProxyMode, WatchTier,
+    redact_url_userinfo, sanitize_trusted_media_url_opt, url_has_redacted_userinfo, AlertEvent,
+    AppSettings, ProxyMode, WatchTier,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -89,7 +90,7 @@ pub struct WatchedSquareCreatorRecord {
     pub added_at_ms: i64,
 }
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 pub struct Storage {
     conn: Mutex<Connection>,
@@ -429,25 +430,58 @@ impl Storage {
                 .map_err(map_sqlite_box)?;
 
             if user_version < CURRENT_SCHEMA_VERSION {
-                let existing_json: Option<String> = tx
-                    .query_row("SELECT json FROM kv_settings WHERE id = 1", [], |r| r.get(0))
-                    .optional()
-                    .map_err(map_sqlite_box)?;
-                if let Some(raw) = existing_json {
-                    if let Ok(mut legacy_settings) = serde_json::from_str::<AppSettings>(&raw) {
-                        if legacy_settings.popup_enabled {
-                            legacy_settings.popup_enabled = false;
-                            let migrated = serde_json::to_string(&legacy_settings)
-                                .map_err(|e| Box::new(OpenOutcome::Other(StorageError::Json(e.to_string()))))?;
-                            tx.execute(
-                                "UPDATE kv_settings SET json = ?1 WHERE id = 1",
-                                params![migrated],
-                            )
-                            .map_err(map_sqlite_box)?;
+                if user_version < 1 {
+                    let existing_json: Option<String> = tx
+                        .query_row("SELECT json FROM kv_settings WHERE id = 1", [], |r| r.get(0))
+                        .optional()
+                        .map_err(map_sqlite_box)?;
+                    if let Some(raw) = existing_json {
+                        if let Ok(mut legacy_settings) = serde_json::from_str::<AppSettings>(&raw) {
+                            if legacy_settings.popup_enabled {
+                                legacy_settings.popup_enabled = false;
+                                let migrated = serde_json::to_string(&legacy_settings)
+                                    .map_err(|e| Box::new(OpenOutcome::Other(StorageError::Json(e.to_string()))))?;
+                                tx.execute(
+                                    "UPDATE kv_settings SET json = ?1 WHERE id = 1",
+                                    params![migrated],
+                                )
+                                .map_err(map_sqlite_box)?;
+                            }
                         }
                     }
                 }
-                tx.execute_batch("PRAGMA user_version = 1;")
+                if user_version < 2 {
+                    let sanitize_table_avatars = |select_sql: &str, update_sql: &str| -> Result<(), Box<OpenOutcome>> {
+                        let rows: Vec<(String, Option<String>)> = {
+                            let mut stmt = tx.prepare(select_sql).map_err(map_sqlite_box)?;
+                            let mapped = stmt
+                                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+                                .map_err(map_sqlite_box)?;
+                            let mut out = Vec::new();
+                            for item in mapped {
+                                out.push(item.map_err(map_sqlite_box)?);
+                            }
+                            out
+                        };
+                        for (id, raw_avatar) in rows {
+                            let clean = sanitize_trusted_media_url_opt(raw_avatar.as_deref());
+                            if clean != raw_avatar {
+                                tx.execute(update_sql, params![clean.as_deref(), id])
+                                    .map_err(map_sqlite_box)?;
+                            }
+                        }
+                        Ok(())
+                    };
+                    sanitize_table_avatars(
+                        "SELECT author_id, avatar_url FROM watched_square_creators WHERE avatar_url IS NOT NULL",
+                        "UPDATE watched_square_creators SET avatar_url = ?1 WHERE author_id = ?2",
+                    )?;
+                    sanitize_table_avatars(
+                        "SELECT portfolio_id, avatar_url FROM watched_traders WHERE avatar_url IS NOT NULL",
+                        "UPDATE watched_traders SET avatar_url = ?1 WHERE portfolio_id = ?2",
+                    )?;
+                }
+                tx.execute_batch("PRAGMA user_version = 2;")
                     .map_err(map_sqlite_box)?;
             } else if user_version > CURRENT_SCHEMA_VERSION {
                 eprintln!(
@@ -863,6 +897,7 @@ impl Storage {
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let tier_json =
             serde_json::to_string(&rec.tier).map_err(|e| StorageError::Json(e.to_string()))?;
+        let clean_avatar = sanitize_trusted_media_url_opt(rec.avatar_url.as_deref());
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO watched_traders (
@@ -877,7 +912,7 @@ impl Storage {
             params![
                 rec.portfolio_id.trim(),
                 rec.nickname.trim(),
-                rec.avatar_url.as_deref(),
+                clean_avatar.as_deref(),
                 tier_json,
                 i32::from(rec.alerts_enabled),
                 i32::from(rec.phone_call_enabled),
@@ -1183,7 +1218,23 @@ impl Storage {
         &self,
         rec: &WatchedSquareCreatorRecord,
     ) -> Result<(), StorageError> {
+        let aid = rec.author_id.trim();
+        let clean_new_avatar = sanitize_trusted_media_url_opt(rec.avatar_url.as_deref());
         let conn = self.lock_conn()?;
+        let existing_clean_avatar = if clean_new_avatar.is_none() {
+            let existing: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT avatar_url FROM watched_square_creators WHERE author_id = ?1",
+                    params![aid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            existing.flatten().and_then(|u| sanitize_trusted_media_url_opt(Some(u.as_str())))
+        } else {
+            None
+        };
+        let effective_avatar = clean_new_avatar.or(existing_clean_avatar);
         conn.execute(
             "INSERT INTO watched_square_creators (
                 author_id, username, author_name, avatar_url, alerts_enabled,
@@ -1192,16 +1243,16 @@ impl Storage {
              ON CONFLICT(author_id) DO UPDATE SET
                 username = excluded.username,
                 author_name = excluded.author_name,
-                avatar_url = COALESCE(excluded.avatar_url, watched_square_creators.avatar_url),
+                avatar_url = excluded.avatar_url,
                 alerts_enabled = excluded.alerts_enabled,
                 phone_call_enabled = excluded.phone_call_enabled,
                 last_seen_post_id = COALESCE(excluded.last_seen_post_id, watched_square_creators.last_seen_post_id),
                 last_seen_post_ts = COALESCE(excluded.last_seen_post_ts, watched_square_creators.last_seen_post_ts)",
             params![
-                rec.author_id.trim(),
+                aid,
                 rec.username.trim(),
                 rec.author_name.trim(),
-                rec.avatar_url.as_deref(),
+                effective_avatar.as_deref(),
                 i32::from(rec.alerts_enabled),
                 i32::from(rec.phone_call_enabled),
                 rec.last_seen_post_id.as_deref(),
@@ -1611,7 +1662,7 @@ mod tests {
         let t1 = WatchedTraderRecord {
             portfolio_id: "5108371059752839168".into(),
             nickname: "鎏渊".into(),
-            avatar_url: Some("https://img.example/liuyuan.jpg".into()),
+            avatar_url: Some("https://public.bnbstatic.com/liuyuan.jpg".into()),
             tier: WatchTier::VipSubSecond,
             alerts_enabled: true,
             phone_call_enabled: true,
@@ -1783,7 +1834,7 @@ mod tests {
             author_id: "WEc4e46eVUwRtGZD1djJbw".into(),
             username: "ChiefTrader".into(),
             author_name: "首席操盘手".into(),
-            avatar_url: Some("https://img.example/avatar.png".into()),
+            avatar_url: Some("https://public.bnbstatic.com/avatar.png".into()),
             alerts_enabled: true,
             phone_call_enabled: false,
             last_seen_post_id: None,
@@ -2671,5 +2722,108 @@ mod tests {
         );
         let loaded = store.load_settings().expect("load after rollback");
         assert_eq!(loaded.proxy_mode, ProxyMode::DirectFirstAuto);
+    }
+
+    #[test]
+    fn test_schema_v2_migration_and_upsert_scrub_untrusted_avatar_urls() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("dirty_avatars_v1.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher.clone()).expect("init db");
+
+        // Seed dirty legacy rows directly via SQLite and revert user_version to 1 to simulate upgrade
+        {
+            let conn = store.lock_conn().expect("lock");
+            conn.execute_batch(
+                "
+                INSERT INTO watched_square_creators (
+                    author_id, username, author_name, avatar_url, alerts_enabled,
+                    phone_call_enabled, last_seen_post_id, last_seen_post_ts, added_at_ms
+                ) VALUES
+                    ('dirty_http', 'u1', 'DirtyHttp', 'http://public.bnbstatic.com/plain.png', 1, 0, NULL, NULL, 100),
+                    ('dirty_default', 'u2', 'DirtyDefault', 'https://bin.bnbstatic.com/static/content/static-sources/square-default-avatar.png', 1, 0, NULL, NULL, 200),
+                    ('dirty_host', 'u3', 'DirtyHost', 'https://evil.tracker.example/pixel.png', 1, 0, NULL, NULL, 300),
+                    ('good_cdn', 'u4', 'GoodCdn', '//public.bnbstatic.com/good.png', 1, 0, NULL, NULL, 400);
+                INSERT INTO watched_traders (
+                    portfolio_id, nickname, avatar_url, tier, alerts_enabled, phone_call_enabled, added_at_ms
+                ) VALUES
+                    ('p_dirty', 'TraderDirty', 'http://evil.example/a.png', '\"StandardSilent\"', 1, 0, 100),
+                    ('p_good', 'TraderGood', 'https://public-1306379396.file.myqcloud.com/image/pgc/ok.png', '\"VipSubSecond\"', 1, 0, 200);
+                PRAGMA user_version = 1;
+                ",
+            )
+            .expect("seed v1 dirty avatars");
+        }
+        drop(store);
+
+        let migrated = Storage::open(&db_path, cipher).expect("reopen with v2 migration");
+        let creators = migrated.list_watched_square_creators().expect("list creators");
+        assert_eq!(creators.len(), 4);
+        assert_eq!(creators[0].avatar_url, None);
+        assert_eq!(creators[1].avatar_url, None);
+        assert_eq!(creators[2].avatar_url, None);
+        assert_eq!(
+            creators[3].avatar_url.as_deref(),
+            Some("https://public.bnbstatic.com/good.png")
+        );
+
+        let traders = migrated.list_watched_traders().expect("list traders");
+        assert_eq!(traders.len(), 2);
+        let p_dirty = traders.iter().find(|t| t.portfolio_id == "p_dirty").unwrap();
+        let p_good = traders.iter().find(|t| t.portfolio_id == "p_good").unwrap();
+        assert_eq!(p_dirty.avatar_url, None);
+        assert_eq!(
+            p_good.avatar_url.as_deref(),
+            Some("https://public-1306379396.file.myqcloud.com/image/pgc/ok.png")
+        );
+
+        // Even if a dirty avatar_url were present in DB without migration, upsert with None must NOT retain it
+        {
+            let conn = migrated.lock_conn().expect("lock");
+            conn.execute(
+                "UPDATE watched_square_creators SET avatar_url = 'http://evil.example/legacy.png' WHERE author_id = 'dirty_http'",
+                [],
+            )
+            .expect("inject dirty url");
+        }
+        migrated
+            .upsert_watched_square_creator(&WatchedSquareCreatorRecord {
+                author_id: "dirty_http".into(),
+                username: "u1".into(),
+                author_name: "DirtyHttp".into(),
+                avatar_url: None,
+                alerts_enabled: false,
+                phone_call_enabled: false,
+                last_seen_post_id: None,
+                last_seen_post_ts: None,
+                added_at_ms: 100,
+            })
+            .expect("upsert clears dirty avatar");
+        let after_upsert = migrated.list_watched_square_creators().expect("list after upsert");
+        let dirty_row = after_upsert.iter().find(|c| c.author_id == "dirty_http").unwrap();
+        assert_eq!(
+            dirty_row.avatar_url, None,
+            "upsert with None must never coalesce-preserve dirty legacy avatar_url"
+        );
+        // Valid avatar_url IS preserved on upsert with None (e.g. manual re-add)
+        migrated
+            .upsert_watched_square_creator(&WatchedSquareCreatorRecord {
+                author_id: "good_cdn".into(),
+                username: "u4".into(),
+                author_name: "GoodCdn".into(),
+                avatar_url: None,
+                alerts_enabled: true,
+                phone_call_enabled: true,
+                last_seen_post_id: None,
+                last_seen_post_ts: None,
+                added_at_ms: 400,
+            })
+            .expect("upsert preserves valid avatar");
+        let after_good = migrated.list_watched_square_creators().expect("list after good");
+        let good_row = after_good.iter().find(|c| c.author_id == "good_cdn").unwrap();
+        assert_eq!(
+            good_row.avatar_url.as_deref(),
+            Some("https://public.bnbstatic.com/good.png")
+        );
     }
 }

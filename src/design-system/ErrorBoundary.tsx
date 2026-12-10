@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { sanitizeUiErrorText } from '../bridge/formatZh';
 import { bumpLazyRetryGeneration } from './lazyWithRetry';
 
 export interface ErrorBoundaryProps {
@@ -24,10 +25,10 @@ const KNOWN_UI_CACHE_KEYS = [
 
 function sanitizeErrorMessage(err: unknown): string {
   if (err instanceof Error && err.message.trim()) {
-    return err.message.trim().slice(0, 180);
+    return sanitizeUiErrorText(err.message.trim()).slice(0, 180);
   }
   if (typeof err === 'string' && err.trim()) {
-    return err.trim().slice(0, 180);
+    return sanitizeUiErrorText(err.trim()).slice(0, 180);
   }
   return '未知渲染异常';
 }

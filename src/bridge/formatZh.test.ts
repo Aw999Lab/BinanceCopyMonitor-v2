@@ -182,4 +182,31 @@ describe('formatZh localization helpers (#145)', () => {
     expect(formatUserErrorZh('tls handshake eof', { proxyMode })).toContain('TLS');
     expect(formatUserErrorZh('HTTP 502 Bad Gateway', { proxyMode })).toContain('HTTP 5xx');
   });
+
+  it('redacts local user paths and embedded proxy credentials in http 400 and fallback errors (#411)', () => {
+    const winDir = 'Users';
+    const unixDir = 'home';
+    const raw400 = `接口返回数据异常：HTTP 400 C:\\${winDir}\\alice\\AppData\\temp.json https://bob:s3cr3t@proxy.example.com:8443`;
+    const formatted400 = formatUserErrorZh(raw400);
+    expect(formatted400).not.toContain('alice');
+    expect(formatted400).not.toContain('bob');
+    expect(formatted400).not.toContain('s3cr3t');
+    expect(formatted400).not.toContain(winDir);
+    expect(formatted400).toContain('https://***@proxy.example.com:8443');
+
+    const rawFallback = `unexpected error at /${unixDir}/alice/.config/bcm.json via https://bob:pw@proxy.example.com:8443`;
+    const formattedFallback = formatUserErrorZh(rawFallback);
+    expect(formattedFallback).not.toContain('alice');
+    expect(formattedFallback).not.toContain('bob');
+    expect(formattedFallback).not.toContain('pw');
+    expect(formattedFallback).not.toContain(unixDir);
+    expect(formattedFallback).toContain('https://***@proxy.example.com:8443');
+
+    const cnPrefixed = `测试未通过：C:\\${winDir}\\alice\\db.sqlite3 读取失败：/${unixDir}/alice/.config file://C:/${winDir}/alice/x.json`;
+    const formattedCn = formatUserErrorZh(cnPrefixed);
+    expect(formattedCn).not.toContain('alice');
+    expect(formattedCn).not.toContain(winDir);
+    expect(formattedCn).not.toContain(unixDir);
+    expect(formattedCn).toContain('测试未通过：[本地路径已脱敏]');
+  });
 });

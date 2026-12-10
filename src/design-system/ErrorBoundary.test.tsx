@@ -73,4 +73,26 @@ describe('ErrorBoundary (#266)', () => {
     expect(window.localStorage.getItem('bcm_academy_completed_v1')).toBeNull();
     expect(onReset).toHaveBeenCalledTimes(1);
   });
+
+  it('redacts local filesystem paths and proxy credentials in displayed errorMessage (#411)', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const winDir = 'Users';
+    function LeakBomb(): null {
+      throw new Error(
+        `read C:\\${winDir}\\alice\\secret.json failed via https://bob:s3cr3t@proxy.example.com:8443`,
+      );
+    }
+    render(
+      <ErrorBoundary scope="page" pageLabel="测试模块">
+        <LeakBomb />
+      </ErrorBoundary>,
+    );
+    const alert = screen.getByTestId('page-error-boundary');
+    expect(alert.textContent).not.toContain('alice');
+    expect(alert.textContent).not.toContain('bob');
+    expect(alert.textContent).not.toContain('s3cr3t');
+    expect(alert.textContent).not.toContain(winDir);
+    expect(alert.textContent).toContain('https://***@proxy.example.com:8443');
+    expect(alert.textContent).toContain('[本地路径已脱敏]');
+  });
 });

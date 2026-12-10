@@ -422,7 +422,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
           author_verified: true,
           author_verification_type: 2,
           published_at_sec: 1796539000,
-          images: ['https://img.example/chart-1.png'],
+          images: ['https://public.bnbstatic.com/chart-1.png'],
           coin_tags: [
             {
               code: 'SOL',
@@ -3153,7 +3153,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
         {
           portfolio_id: '5108371059752839168',
           nickname: '鎏渊',
-          avatar_url: 'https://broken.example/liuyuan.jpg',
+          avatar_url: 'https://public.bnbstatic.com/broken-liuyuan.jpg',
           current_copy_count: 600,
           max_copy_count: 600,
           roi: 913.74,
@@ -3183,7 +3183,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
         {
           portfolio_id: '5075281354358777856',
           nickname: '熬鹰资本',
-          avatar_url: 'https://ok.example/aoying.png',
+          avatar_url: 'https://public.bnbstatic.com/aoying.png',
           current_copy_count: 1000,
           max_copy_count: 1000,
           roi: 20.82,
@@ -3202,7 +3202,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       ...baseSnap,
       portfolio_id: '5075281354358777856',
       nickname: '熬鹰资本',
-      avatar_url: 'https://broken.example/detail-aoying.png',
+      avatar_url: 'https://public.bnbstatic.com/detail-aoying.png',
       tags: ['10x to 20x leverage', 'TradFi', 'API', 'Top Performer', 'Money Maker', 'API_KEY_TRADE'],
       recent_orders: [
         {
@@ -5386,7 +5386,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
             author_verified: false,
             author_verification_type: 0,
             published_at_sec: 1796540000,
-            images: ['https://img.example/bnb-kline.png'],
+            images: ['https://public.bnbstatic.com/bnb-kline.png'],
             coin_tags: [
               {
                 code: 'BNB',
@@ -5592,7 +5592,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
             author_verified: true,
             author_verification_type: 1,
             published_at_sec: 1796540000,
-            images: ['https://img.example/genny-chart.png'],
+            images: ['https://public.bnbstatic.com/genny-chart.png'],
             coin_tags: [],
             hashtags: [],
             futures_share: null,

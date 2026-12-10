@@ -90,6 +90,13 @@ const rawDefaultBridge: BcmBridge = {
     return { ...localSettings };
   },
 
+  async getOverlayTheme() {
+    if (isTauriRuntime()) {
+      return invoke<import('./types').ThemeMode>('get_overlay_theme');
+    }
+    return localSettings.theme;
+  },
+
   async saveSettings(settings: AppSettings) {
     if (isTauriRuntime()) {
       await invoke('save_settings', { settings });

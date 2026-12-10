@@ -53,7 +53,7 @@ describe('SignalToast theme contrast (#156) & Esc/overflow (#357)', () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
-  it('falls back to prefers-color-scheme in AlertOverlayApp when getSettings rejects (#357)', async () => {
+  it('falls back to prefers-color-scheme in AlertOverlayApp when getOverlayTheme rejects (#357, #411)', async () => {
     const origMatchMedia = window.matchMedia;
     document.documentElement.removeAttribute('data-theme');
     window.matchMedia = vi.fn().mockImplementation((q: string) => ({
@@ -68,14 +68,19 @@ describe('SignalToast theme contrast (#156) & Esc/overflow (#357)', () => {
     }));
 
     try {
+      const getSettings = vi.fn().mockRejectedValue(new Error('forbidden'));
+      const getOverlayTheme = vi.fn().mockRejectedValue(new Error('IPC unavailable'));
       const bridge: BcmBridge = {
         ...defaultBridge,
-        getSettings: vi.fn().mockRejectedValue(new Error('IPC unavailable')),
+        getSettings,
+        getOverlayTheme,
       };
       render(<AlertOverlayApp bridge={bridge} />);
       await waitFor(() => {
         expect(document.documentElement.getAttribute('data-theme')).toBe('light');
       });
+      expect(getOverlayTheme).toHaveBeenCalledTimes(1);
+      expect(getSettings).not.toHaveBeenCalled();
     } finally {
       window.matchMedia = origMatchMedia;
       document.documentElement.removeAttribute('data-theme');

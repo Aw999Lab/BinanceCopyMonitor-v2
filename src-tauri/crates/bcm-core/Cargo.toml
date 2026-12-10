@@ -11,6 +11,7 @@ ts-export = ["dep:ts-rs"]
 serde.workspace = true
 serde_json.workspace = true
 ts-rs = { workspace = true, optional = true }
+url.workspace = true
 
 [dev-dependencies]
 bcm-core = { path = ".", features = ["ts-export"] }

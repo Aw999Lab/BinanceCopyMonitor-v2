@@ -12,9 +12,9 @@ const MULTI_IMAGE_POST: SquarePost = {
   title: '多图灯箱测试帖',
   body: '附带三张 K 线分析截图。',
   images: [
-    'https://example.com/img-1.png',
-    'https://example.com/img-2.png',
-    'https://example.com/img-3.png',
+    'https://public.bnbstatic.com/img-1.png',
+    'https://public.bnbstatic.com/img-2.png',
+    'https://public.bnbstatic.com/img-3.png',
   ],
 };
 
@@ -120,7 +120,7 @@ describe('SquareView image lightbox keyboard & focus management (#242)', () => {
     const singleImagePost: SquarePost = {
       ...DEMO_SQUARE_POSTS[0],
       id: 'sq-lightbox-single-242',
-      images: ['https://example.com/single.png'],
+      images: ['https://public.bnbstatic.com/single.png'],
     };
     const bridge: BcmBridge = {
       ...defaultBridge,

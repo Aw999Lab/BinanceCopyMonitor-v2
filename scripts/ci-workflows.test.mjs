@@ -284,16 +284,26 @@ describe('CI & Release workflow security hardening (Issue #270)', () => {
     expect(bashRegexMatches.length).toBeGreaterThanOrEqual(4);
   });
 
-  it('keeps tauri.conf.json img-src CSP 1:1 synchronized with Rust TRUSTED_BINANCE_MEDIA_DOMAINS (#350)', () => {
+  it('keeps tauri.conf.json img-src CSP 1:1 synchronized with Rust & frontend TRUSTED_BINANCE_MEDIA_DOMAINS (#350, #375)', () => {
     const tauriConf = JSON.parse(
       fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'tauri.conf.json'), 'utf8'),
+    );
+    const coreLibRs = fs.readFileSync(
+      path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-core', 'src', 'lib.rs'),
+      'utf8',
     );
     const binanceLibRs = fs.readFileSync(
       path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-binance', 'src', 'lib.rs'),
       'utf8',
     );
+    const frontendUrlTs = fs.readFileSync(
+      path.join(REPO_ROOT, 'src', 'utils', 'url.ts'),
+      'utf8',
+    );
 
-    const domainBlockMatch = binanceLibRs.match(
+    expect(binanceLibRs).toContain('TRUSTED_BINANCE_MEDIA_DOMAINS');
+
+    const domainBlockMatch = coreLibRs.match(
       /TRUSTED_BINANCE_MEDIA_DOMAINS\s*:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/,
     );
     expect(domainBlockMatch).not.toBeNull();
@@ -301,13 +311,27 @@ describe('CI & Release workflow security hardening (Issue #270)', () => {
     const rustDomains = [...rustDomainsClean.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
     expect(rustDomains).toContain('nftstatic.com');
 
-    const exactBlockMatch = binanceLibRs.match(
+    const exactBlockMatch = coreLibRs.match(
       /TRUSTED_BINANCE_MEDIA_EXACT_HOSTS\s*:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/,
     );
     expect(exactBlockMatch).not.toBeNull();
     const rustExactClean = exactBlockMatch[1].replace(/\/\/[^\n]*/g, '');
     const rustExactHosts = [...rustExactClean.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
     expect(rustExactHosts).toContain('public-1306379396.file.myqcloud.com');
+
+    const feDomainBlockMatch = frontendUrlTs.match(
+      /TRUSTED_BINANCE_MEDIA_DOMAINS\s*=\s*\[([\s\S]*?)\]\s*as\s*const;/,
+    );
+    expect(feDomainBlockMatch).not.toBeNull();
+    const feDomains = [...feDomainBlockMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+    expect(feDomains).toEqual(rustDomains);
+
+    const feExactBlockMatch = frontendUrlTs.match(
+      /TRUSTED_BINANCE_MEDIA_EXACT_HOSTS\s*=\s*\[([\s\S]*?)\]\s*as\s*const;/,
+    );
+    expect(feExactBlockMatch).not.toBeNull();
+    const feExactHosts = [...feExactBlockMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+    expect(feExactHosts).toEqual(rustExactHosts);
 
     const csp = String(tauriConf.app?.security?.csp || '');
     const imgSrcMatch = csp.match(/\bimg-src\s+([^;]+)/);
