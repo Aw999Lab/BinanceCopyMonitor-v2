@@ -1257,7 +1257,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     <input
                       type="password"
                       aria-label="WxPusher AppToken"
-                      placeholder="AppToken"
+                      placeholder="输入 WxPusher 应用令牌"
                       value={wxAppTokenInput}
                       onChange={(e) => setWxAppTokenInput(e.target.value)}
                     />
@@ -1265,7 +1265,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <div className="bn-field" style={{ height: 34 }}>
                     <input
                       aria-label="WxPusher UID"
-                      placeholder="WxPusher UID"
+                      placeholder="输入 WxPusher 用户 UID"
                       value={wxUidInput}
                       onChange={(e) => setWxUidInput(e.target.value)}
                     />

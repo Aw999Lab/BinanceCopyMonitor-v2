@@ -41,12 +41,12 @@
 
 | 模块 | 解决什么痛点 | 核心能力 |
 | --- | --- | --- |
-| **合约看盘 & 等比算仓** | 官方网页卡顿冗余、跟单仓位靠手算 | 1:1 币安深/浅原皮、多周期实盘 K 线、同屏叠加带单员均价/强平线与 8 档清算磁吸带、一键等比算仓 |
+| **合约看盘 & 仓位对照** | 官方网页卡顿冗余、跟单仓位靠手算、实盘易跟偏 | 1:1 币安深/浅原皮、多周期实盘 K 线、同屏叠加带单员均价/强平线与 8 档清算磁吸带、一键等比算仓与个人只读 API 仓位对照 |
 | **隐藏带单仓位穿透** | 带单员隐藏持仓看不清真实风险 | 基于公开历史成交与平仓锚点回放还原净持仓、展示**标称/静态名义/实时有效**三口径杠杆与 `15s` 拆单时间线 |
 | **短线精灵 & 清算雷达** | 急拉急砸来不及盯盘、异动提醒轰炸 | 实时聚合 OI、大户多空比、本地估算 8 档清算磁吸带（可选接 CoinGlass Key 增强 1H 爆仓统计）与 10 类盘口异动流，支持多通道强提醒与 5 分钟冷却锁 |
-| **量化策略引擎（含可选 AI 过滤）** | 有想法没工具回测与模拟验证 | 内置 `bcm-strategy` 确定性量化引擎（ADX/ATR/突破/均值回归/事件驱动）：支持历史回测、本地 Paper 模拟盘与 Binance Futures Testnet 测试网执行，默认关闭的外部 OpenAI 兼容过滤可按需自备 Key 开启 |
+| **量化策略 & 金狗雷达** | 有想法没工具回测模拟、链上土狗难筛真伪 | 内置 `bcm-strategy` 5 套确定性策略（ADX/ATR/突破/均值回归/熬鹰事件驱动）：历史回测、本地 Paper 模拟盘与 Testnet 托管、可选 AI 二次过滤（默认关闭）+「链上 P 小将 · 枯坐抓金狗」多链纯模拟雷达 |
 | **纯净广场 & 交易学院** | 刷广场被广告/发帖流干扰 | 剥离发帖与广告的只读广场（支持 `$BTC` 标签一键跳 K 线）+ 12 节离线量化风控与仓位实战课 |
-| **免梯自适应 & 本地加密** | 节点易断连、担心密钥泄露 | `.com` / `.info` 多镜像并发测速与自动代理回退；本地 SQLite WAL 落盘，Windows DPAPI / ChaCha20-Poly1305 零明文加密 |
+| **免梯自适应 · 加密 · 在线更新** | 节点易断连、担心密钥泄露、手工更新繁琐 | `.com` / `.info` 多镜像并发测速与自动代理回退；本地 SQLite WAL 落盘，Windows DPAPI / ChaCha20-Poly1305 零明文加密；桌面端支持端内签名自动更新 |
 
 ---
 
@@ -80,13 +80,13 @@
   <br><sub>▲ 衍生品筹码墙与短线精灵实时异动流</sub>
 </p>
 
-### 3. 量化策略引擎（历史回测 · 模拟盘 · Testnet 托管 · 可选 AI 过滤）
+### 3. 量化策略引擎（历史回测 · 模拟盘 · Testnet 托管 · 链上金狗雷达）
 
-支持 5 套确定性策略预设（含自适应切换 `RegimeAdaptive`、趋势突破、均值回归、浮盈滚仓与熬鹰事件驱动）基于币安实盘 K 线横向回测（含双边吃单费与滑点），提供本地 Paper 模拟盘与 `testnet.binancefuture.com` 自动托管、RiskGuard 硬风控底线、可选外部 OpenAI 兼容模型二次过滤（默认关闭，需自备 API Key）、链上金狗雷达与紧急一键全平（Kill Switch）。
+支持 5 套确定性策略预设（含自适应切换 `RegimeAdaptive`、趋势突破、均值回归、浮盈滚仓与熬鹰事件驱动）基于币安实盘 K 线横向回测（含双边吃单费与滑点），提供本地 Paper 模拟盘与 `testnet.binancefuture.com` 自动托管、RiskGuard 硬风控底线、可选外部 OpenAI 兼容模型二次过滤（默认关闭，需自备 API Key）、**链上 P 小将 · 枯坐抓金狗**多链纯模拟雷达与紧急一键全平（Kill Switch）。
 
 <p align="center">
-  <img src="./docs/screenshots/ai-strategy.png" width="100%" alt="AI 策略回测对比与模拟盘托管">
-  <br><sub>▲ AI 策略工作台：5 套策略历史回测对比、资金曲线预览、RiskGuard 硬风控与模拟盘实时持仓</sub>
+  <img src="./docs/screenshots/ai-strategy.png" width="100%" alt="AI 策略回测对比、模拟盘托管与链上金狗雷达">
+  <br><sub>▲ AI 策略工作台：5 套策略历史回测对比、资金曲线预览、RiskGuard 硬风控、模拟盘实时持仓与「链上 P 小将 · 枯坐抓金狗」页签</sub>
 </p>
 
 ### 4. 纯净只读币安广场 & 离线交易学院
@@ -128,7 +128,7 @@
 
 ## 全平台下载
 
-前往 **[GitHub Releases](https://github.com/Aw999Lab/bcm-terminal/releases/latest)** 下载对应系统安装包（每次发版均通过 Windows / macOS / Linux / Android 四端 CI 质量门禁并附带 `SHA256SUMS` 校验文件）：
+前往 **[GitHub Releases](https://github.com/Aw999Lab/bcm-terminal/releases/latest)** 下载对应系统安装包（发版流水线覆盖 Windows / macOS / Linux / Android 四端构建并附带 `SHA256SUMS` 校验文件；日常 `ci.yml` 门禁覆盖 Windows amd64 全测与 arm64 `cargo check`、macOS 双架构、Linux amd64 与 Android arm64）：
 
 | 操作系统 | 架构 | 推荐产物 |
 | --- | --- | --- |
@@ -147,11 +147,11 @@
 
 ```mermaid
 flowchart TB
-    UI["React 19 + TypeScript 前端 (PC / Android 自适应)<br/>合约K线 · 跟单穿透 · 异动雷达 · AI 策略 · 广场 · 学院"]
-    IPC["Tauri 2 强类型 IPC 桥接层 (bcm-app)"]
-    CORE["bcm-core<br/>隐藏仓位回放 · 三口径杠杆 · 15s拆单 · 等比算仓"]
-    ANOM["bcm-anomaly<br/>短线精灵 · 8档清算磁吸带 · 价格预警"]
-    STRAT["bcm-strategy<br/>确定性回测 · 模拟盘 · Testnet 执行"]
+    UI["React 19 + TypeScript 前端 (PC / Android 自适应)<br/>合约K线 · 仓位对照 · 跟单穿透 · 异动雷达 · AI 策略 · 金狗雷达 · 广场 · 学院"]
+    IPC["Tauri 2 强类型 IPC 桥接层 (bcm-app)<br/>后台轮询 · 端内签名在线更新"]
+    CORE["bcm-core<br/>隐藏仓位回放 · 三口径杠杆 · 15s拆单 · 等比算仓 · 个人只读 API 仓位对照"]
+    ANOM["bcm-anomaly<br/>短线精灵 10 类异动 · 8档清算磁吸带 · 价格预警"]
+    STRAT["bcm-strategy<br/>5套量化回测 · 模拟盘 · Testnet · 链上 P 小将 · 枯坐抓金狗"]
     NET["bcm-binance<br/>多镜像连接池 · 418退避 · WebSocket实时流"]
     NOTIFY["bcm-notify<br/>多通道通知 · 5分钟冷却防轰炸锁"]
     DB["bcm-storage<br/>SQLite WAL · Win32 DPAPI / ChaCha20-Poly1305"]
