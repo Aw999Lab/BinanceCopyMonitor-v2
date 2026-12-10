@@ -33,6 +33,18 @@ pub enum StorageError {
     SecretDecryptFailed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustomProxySecretIssue {
+    DecryptFailed(String),
+    MissingSecret,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSettings {
+    pub settings: AppSettings,
+    pub custom_proxy_secret_issue: Option<CustomProxySecretIssue>,
+}
+
 pub trait SecretCipher: Send + Sync {
     fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError>;
     fn open(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StorageError>;
@@ -521,7 +533,7 @@ impl Storage {
             .map_err(|e| StorageError::Sqlite(e.to_string()))
     }
 
-    pub fn load_settings(&self) -> Result<AppSettings, StorageError> {
+    pub fn load_settings_with_status(&self) -> Result<LoadedSettings, StorageError> {
         const CUSTOM_PROXY_URL_SECRET_KEY: &str = "custom_proxy_url";
         self.db_read_ops.fetch_add(1, Ordering::Relaxed);
         let (row, sealed_proxy): (Option<String>, Option<Vec<u8>>) = {
@@ -544,6 +556,7 @@ impl Storage {
             Some(raw) => serde_json::from_str(&raw).map_err(|e| StorageError::Json(e.to_string()))?,
             None => AppSettings::default(),
         };
+        let mut custom_proxy_secret_issue = None;
         if let ProxyMode::CustomProxy { ref mut url } = settings.proxy_mode {
             if url_has_redacted_userinfo(url) {
                 if let Some(cipher_bytes) = sealed_proxy {
@@ -553,19 +566,31 @@ impl Storage {
                                 *url = restored.to_string();
                             }
                             Err(_) => {
-                                settings.proxy_mode = ProxyMode::DirectFirstAuto;
+                                custom_proxy_secret_issue = Some(
+                                    CustomProxySecretIssue::DecryptFailed(
+                                        "自定义代理凭据 UTF-8 解码失败".to_string(),
+                                    ),
+                                );
                             }
                         },
-                        Err(_) => {
-                            settings.proxy_mode = ProxyMode::DirectFirstAuto;
+                        Err(err) => {
+                            custom_proxy_secret_issue =
+                                Some(CustomProxySecretIssue::DecryptFailed(err.to_string()));
                         }
                     }
                 } else {
-                    settings.proxy_mode = ProxyMode::DirectFirstAuto;
+                    custom_proxy_secret_issue = Some(CustomProxySecretIssue::MissingSecret);
                 }
             }
         }
-        Ok(settings)
+        Ok(LoadedSettings {
+            settings,
+            custom_proxy_secret_issue,
+        })
+    }
+
+    pub fn load_settings(&self) -> Result<AppSettings, StorageError> {
+        Ok(self.load_settings_with_status()?.settings)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError> {
@@ -2531,5 +2556,66 @@ mod tests {
         }
         let newer = Storage::open(&db_path, cipher).expect("open newer schema db");
         assert_eq!(newer.newer_schema_version(), Some(99));
+    }
+
+    #[test]
+    fn test_load_settings_retains_custom_proxy_on_decrypt_failure_and_missing_secret() {
+        struct ToggleFailCipher {
+            fail_open: std::sync::atomic::AtomicBool,
+        }
+        impl SecretCipher for ToggleFailCipher {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, ciphertext: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, StorageError> {
+                if self.fail_open.load(Ordering::SeqCst) {
+                    return Err(StorageError::SecretDecryptFailed);
+                }
+                Ok(zeroize::Zeroizing::new(ciphertext.to_vec()))
+            }
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("custom_proxy_decrypt_fail.sqlite3");
+        let cipher = Arc::new(ToggleFailCipher {
+            fail_open: std::sync::atomic::AtomicBool::new(false),
+        });
+        let store = Storage::open(&db_path, cipher.clone()).expect("open");
+        let custom = AppSettings {
+            proxy_mode: ProxyMode::CustomProxy {
+                url: "socks5h://alice:s3cr3t@proxy.example.com:1080".into(),
+            },
+            ..AppSettings::default()
+        };
+        store.save_settings(&custom).expect("save custom proxy");
+
+        // 1. Decrypt failure must NOT silently downgrade proxy_mode to DirectFirstAuto
+        cipher.fail_open.store(true, Ordering::SeqCst);
+        let after_decrypt_fail = store.load_settings().expect("load_settings must not fail hard");
+        assert_eq!(
+            after_decrypt_fail.proxy_mode,
+            ProxyMode::CustomProxy {
+                url: "socks5h://***@proxy.example.com:1080".into(),
+            },
+            "decrypt failure must retain redacted CustomProxy instead of downgrading to DirectFirstAuto"
+        );
+        drop(store);
+
+        // 2. Missing secret row in secrets table must also retain redacted CustomProxy
+        let raw = Connection::open(&db_path).expect("raw conn");
+        raw.execute("DELETE FROM secrets WHERE key = 'custom_proxy_url'", [])
+            .expect("delete custom_proxy_url");
+        drop(raw);
+
+        cipher.fail_open.store(false, Ordering::SeqCst);
+        let reopened = Storage::open(&db_path, cipher).expect("reopen");
+        let after_missing = reopened.load_settings().expect("load_settings with missing secret");
+        assert_eq!(
+            after_missing.proxy_mode,
+            ProxyMode::CustomProxy {
+                url: "socks5h://***@proxy.example.com:1080".into(),
+            },
+            "missing custom_proxy_url secret must retain redacted CustomProxy instead of downgrading to DirectFirstAuto"
+        );
     }
 }

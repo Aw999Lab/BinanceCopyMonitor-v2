@@ -437,16 +437,18 @@ fn validate_custom_proxy_url(raw: &str) -> Result<String, BinanceNetError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(BinanceNetError::Transport(
-            "自定义代理地址不能为空，请填写 http://、https:// 或 socks5:// 开头的代理地址".into(),
+            "自定义代理地址不能为空，请填写 http://、https://、socks5:// 或 socks5h:// 开头的代理地址"
+                .into(),
         ));
     }
-    let has_scheme = trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("socks5://")
-        || trimmed.starts_with("socks5h://");
+    let lower = trimmed.to_ascii_lowercase();
+    let has_scheme = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://");
     if !has_scheme {
         return Err(BinanceNetError::Transport(
-            "自定义代理地址必须以 http://、https:// 或 socks5:// 开头".into(),
+            "自定义代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头".into(),
         ));
     }
     if bcm_core::url_has_redacted_userinfo(trimmed) {
@@ -906,16 +908,62 @@ impl EndpointPool {
         detector: SystemProxyDetector,
         cooldowns: Arc<EgressCooldownRegistry>,
     ) -> Result<Self, BinanceNetError> {
+        let sys_sig = detector.current_signature();
+        let clients = build_pool_clients(&proxy_mode, sys_sig, &detector, timeout)?;
+        Self::from_clients_with_detector_and_cooldowns(
+            endpoints,
+            clients,
+            detector,
+            timeout,
+            cooldowns,
+        )
+    }
+
+    /// Builds a fail-closed `EndpointPool` that keeps `ProxyMode::CustomProxy` and routes all
+    /// requests through an unreachable loopback proxy so misconfigured/undecryptable `CustomProxy`
+    /// settings never fall back to direct egress.
+    pub fn new_fail_closed_custom_proxy_with_cooldowns(
+        endpoints: Vec<String>,
+        timeout: Duration,
+        cooldowns: Arc<EgressCooldownRegistry>,
+    ) -> Result<Self, BinanceNetError> {
+        let dead_client = build_client(
+            timeout,
+            &ProxyMode::CustomProxy {
+                url: "http://127.0.0.1:0".to_string(),
+            },
+            false,
+        )?;
+        let clients = PoolClients {
+            proxy_mode: ProxyMode::CustomProxy { url: String::new() },
+            system_proxy_sig: None,
+            primary_client: dead_client,
+            primary_uses_proxy: true,
+            fallback_proxy_client: None,
+        };
+        Self::from_clients_with_detector_and_cooldowns(
+            endpoints,
+            clients,
+            SystemProxyDetector::Os,
+            timeout,
+            cooldowns,
+        )
+    }
+
+    fn from_clients_with_detector_and_cooldowns(
+        endpoints: Vec<String>,
+        clients: PoolClients,
+        detector: SystemProxyDetector,
+        timeout: Duration,
+        cooldowns: Arc<EgressCooldownRegistry>,
+    ) -> Result<Self, BinanceNetError> {
         if endpoints.is_empty() {
             return Err(BinanceNetError::InvalidPayload(
                 "节点域名列表不能为空".into(),
             ));
         }
 
-        let sys_sig = detector.current_signature();
-        let clients = build_pool_clients(&proxy_mode, sys_sig, &detector, timeout)?;
         let initial_via_proxy = clients.primary_uses_proxy;
-
         let initial_state = endpoints
             .into_iter()
             .map(|url| EndpointHealth {
@@ -948,6 +996,14 @@ impl EndpointPool {
             last_outcome_seqs: StdRwLock::new(HashMap::new()),
             rate_limit_until: StdRwLock::new((None, None)),
         })
+    }
+
+    pub fn proxy_mode(&self) -> ProxyMode {
+        self.clients
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .proxy_mode
+            .clone()
     }
 
     #[cfg(test)]
@@ -2121,6 +2177,45 @@ mod proxy_client_tests {
             )
             .expect("rebuild c");
         assert_ne!(a.proxy_mode(), c.proxy_mode());
+    }
+
+    #[tokio::test]
+    async fn test_fail_closed_custom_proxy_pool_blocks_direct_requests_and_validates_schemes() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use tokio::io::AsyncWriteExt;
+
+        assert!(validate_custom_proxy_url("SOCKS5H://alice:pw@127.0.0.1:1080").is_ok());
+        assert!(validate_custom_proxy_url("socks://127.0.0.1:1080").is_err());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let direct_hit = Arc::new(AtomicBool::new(false));
+        let hit_flag = direct_hit.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hit_flag.store(true, AtomicOrdering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let pool = EndpointPool::new_fail_closed_custom_proxy_with_cooldowns(
+            vec![format!("http://{addr}")],
+            Duration::from_secs(2),
+            EgressCooldownRegistry::new(),
+        )
+        .expect("fail-closed pool");
+        assert!(matches!(pool.proxy_mode(), ProxyMode::CustomProxy { .. }));
+        let res = pool.get_json("/fapi/v1/time").await;
+        assert!(res.is_err(), "fail-closed pool must fail request: {res:?}");
+        assert!(
+            !direct_hit.load(AtomicOrdering::SeqCst),
+            "fail-closed pool must never bypass directly to target server"
+        );
+        srv.abort();
     }
 }
 

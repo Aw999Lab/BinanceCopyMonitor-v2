@@ -1222,6 +1222,15 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           lastPersistedSettingsRef.current = next;
         }
         if (!isSameProxyMode(prevProxyMode, next.proxy_mode)) {
+          setRuntimeProfile((prev) => {
+            if (!prev.startup_warnings?.length) return prev;
+            const filtered = prev.startup_warnings.filter(
+              (w) => !w.startsWith('自定义代理凭据') && !w.startsWith('自定义代理配置加载失败'),
+            );
+            return filtered.length === prev.startup_warnings.length
+              ? prev
+              : { ...prev, startup_warnings: filtered.length > 0 ? filtered : undefined };
+          });
           setProxyCacheEpoch((n) => n + 1);
           futuresMarketCacheRef.current.clear();
           futuresDerivCacheRef.current.clear();
