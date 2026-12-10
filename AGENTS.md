@@ -19,7 +19,7 @@ Before changing any subsystem, read [docs/subsystems/README.md](docs/subsystems/
 
 ## 2. Code & Release Standards
 
-Write, review, merge, and release strictly against [docs/code-standards.md](docs/code-standards.md). Every fix or feature must pass all acceptance checks before merging or tagging. UI/layout changes under `src/**` must also run `node scripts/ui-parity/run.mjs --pages <affected>` against the official Binance layout (see check #8 in `docs/code-standards.md`). Before UI work, read the canvas in `taste/binance`: its `:root` values, header rules and the pieces of the kinds the work needs. Before cutting any release affecting startup, setup, packaging, or runtimes, run `./scripts/smoke-launch.ps1 -Exe <release-exe> -Seconds 15` (pre-flight in `./scripts/release.ps1`) to confirm the standalone release executable stays running without panicking.
+Write, review, merge, and release strictly against [docs/code-standards.md](docs/code-standards.md). Every fix or feature must pass all acceptance checks before merging or tagging. UI/layout changes under `src/**` must also run `node scripts/ui-parity/run.mjs --pages <affected>` against the official Binance layout (see check #8 in `docs/code-standards.md`). Before UI work, read the canvas in `taste/binance`: its `:root` values, header rules and the pieces of the kinds the work needs. Before cutting any Windows release affecting startup, setup, packaging, or runtimes, run `./scripts/smoke-launch.ps1 -Exe <release-exe> -Seconds 15` (pre-flight in `./scripts/release.ps1`) to confirm the standalone release executable stays running without panicking; cross-platform builds and checks are verified by `.github/workflows/ci.yml` and `.github/workflows/release.yml` across Windows, macOS, Linux, and Android.
 
 ## 3. Community PRs & Harm Gate
 
@@ -32,7 +32,7 @@ Before changing code, read [LESSONS.md](LESSONS.md): what recent merged work got
 ## 5. Product Decisions (Do Not Reverse Without Maintainer Approval)
 
 1. **1:1 Binance Native Visual System**: Strictly use `#181A20` dark / `#FFFFFF` light palette, bright official Binance brand hues (`#2EBD85` / `#F6465D` / `#F0B90B` / `#C99400` / `#FCD535` — never darken them to chase generic WCAG 4.5:1), `BinanceNova` typography, and crisp `<svg>` icons. Never introduce rough emojis or re-add stripped bloat (Spot, Earn, C2C, NFT, login ads, or Square write/comment inputs).
-2. **Native Client Only**: Deliver standalone Windows `.exe` / NSIS Setup installer and Android `.apk` via Tauri 2. Never convert the app into a hosted web service.
+2. **Native Client Only**: Deliver standalone native desktop & mobile packages (Windows `.exe` / NSIS Setup installer, macOS `.dmg` / `.zip`, Linux `.deb` / binary, and Android `.apk`) via Tauri 2. Never convert the app into a hosted web service.
 3. **GitHub Issue → Release Loop（AI 原生双轨制）**:
    - **主干快车道（纯前端 `src/**` / 文档 / 样式 / 前端测试）**：通过本地 `./scripts/check.ps1`（含构建期不变量门禁）与独立对抗式审查后，直接 rebase 推送合入 `main`，由发版列车统一走三端云端 CI 打包发布，省去单单等待 PR CI 的空转；
    - **核心严谨车道（`src-tauri/**` / `.github/**` / 发版与安全脚本）**：必须走 PR + 三端云端 CI 全绿 Squash 合并，再由发版列车交付。

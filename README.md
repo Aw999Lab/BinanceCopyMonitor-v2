@@ -46,7 +46,7 @@
 | **短线精灵 & 清算雷达** | 急拉急砸来不及盯盘、异动提醒轰炸 | 实时聚合 OI、大户多空比、本地估算 8 档清算磁吸带（可选接 CoinGlass Key 增强 1H 爆仓统计）与 10 类盘口异动流，支持多通道强提醒与 5 分钟冷却锁 |
 | **量化策略 & 金狗雷达** | 有想法没工具回测模拟、链上土狗难筛真伪 | 内置 `bcm-strategy` 5 套确定性策略（ADX/ATR/突破/均值回归/熬鹰事件驱动）：历史回测、本地 Paper 模拟盘与 Testnet 托管、可选 AI 二次过滤（默认关闭）+「链上 P 小将 · 枯坐抓金狗」多链纯模拟雷达 |
 | **纯净广场 & 交易学院** | 刷广场被广告/发帖流干扰 | 剥离发帖与广告的只读广场（支持 `$BTC` 标签一键跳 K 线）+ 12 节离线量化风控与仓位实战课 |
-| **免梯自适应 · 加密 · 在线更新** | 节点易断连、担心密钥泄露、手工更新繁琐 | `.com` / `.info` 多镜像并发测速与自动代理回退；本地 SQLite WAL 落盘，Windows DPAPI / ChaCha20-Poly1305 零明文加密；桌面端支持端内签名自动更新 |
+| **免梯自适应 · 加密 · 在线更新** | 节点易断连、担心密钥泄露、手工更新繁琐 | `.com` / `.info` 多镜像并发测速与自动代理回退；本地 SQLite WAL 落盘，Windows DPAPI / ChaCha20-Poly1305 零明文加密；支持飞书/PushPlus/WxPusher/手机语音及安卓 0 元 `ntfy` 强提醒；Windows（NSIS/MSI）与 macOS（`.app`）支持端内签名自动更新（Linux 与 Windows 便携版提供只读版本提醒） |
 
 ---
 
@@ -153,7 +153,7 @@ flowchart TB
     ANOM["bcm-anomaly<br/>短线精灵 10 类异动 · 8档清算磁吸带 · 价格预警"]
     STRAT["bcm-strategy<br/>5套量化回测 · 模拟盘 · Testnet · 链上 P 小将 · 枯坐抓金狗"]
     NET["bcm-binance<br/>多镜像连接池 · 418退避 · WebSocket实时流"]
-    NOTIFY["bcm-notify<br/>多通道通知 · 5分钟冷却防轰炸锁"]
+    NOTIFY["bcm-notify<br/>多通道通知（含 ntfy）· 5分钟冷却防轰炸锁"]
     DB["bcm-storage<br/>SQLite WAL · Win32 DPAPI / ChaCha20-Poly1305"]
 
     UI <--> IPC
@@ -174,13 +174,13 @@ npm install
 # 2. 启动桌面开发热更新
 npm run tauri:dev
 
-# 3. 运行质量门禁（极速增量 / 全量：TypeScript + Vitest + Vite Build + Cargo Test + Clippy + 不变量）
-./scripts/check.ps1 -Fast
-./scripts/check.ps1
+# 3. 运行质量门禁（极速增量 / 全量：TypeScript + Vitest + Vite Build + Cargo Test + Clippy + 不变量；macOS/Linux 需先安装 PowerShell 7 `pwsh`）
+pwsh -NoProfile -File ./scripts/check.ps1 -Fast
+pwsh -NoProfile -File ./scripts/check.ps1
 
 # 4. 打包当前平台正式版（Linux 需先安装 webkit2gtk-4.1 / libayatana-appindicator3-dev / librsvg2-dev）
 # 本地默认读取 tauri.conf.json 中的基线版本号；CI 发版会通过 -c 注入 Git Tag 版本号，也可本地指定：
-# npm run tauri:build -- -c '{"version":"0.5.23"}'
+# npm run tauri:build -- -c '{"version":"0.5.27"}'
 npm run tauri:build
 ```
 
