@@ -14,6 +14,7 @@ import {
   isDisplayNonNegative,
   isDisplayZero,
   isFiniteNumber,
+  stripThousandCommas,
 } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
@@ -163,7 +164,7 @@ type BoundedParseResult =
   | { ok: false; reason: 'empty' | 'nonfinite' | 'range'; clampedValue?: number };
 
 function parseBoundedNumber(raw: string, spec: NumericBoundSpec): BoundedParseResult {
-  const trimmed = raw.trim();
+  const trimmed = stripThousandCommas(raw);
   if (!trimmed) return { ok: false, reason: 'empty' };
   const parsed = Number(trimmed);
   if (!Number.isFinite(parsed)) return { ok: false, reason: 'nonfinite' };
@@ -1219,7 +1220,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 </span>
               )}
             </div>
-            <div className="bn-table-scroll">
+            <div className="bn-table-scroll on-card">
               <table className="num" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
                 <thead>
                   <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)' }}>
@@ -1476,6 +1477,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               <input
                 type="text"
                 inputMode="decimal"
+                maxLength={16}
                 className="num"
                 value={riskDrafts.risk_per_trade_pct}
                 onChange={(e) => handleRiskInputChange('risk_per_trade_pct', e.target.value)}
@@ -1489,6 +1491,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               <input
                 type="text"
                 inputMode="numeric"
+                maxLength={16}
                 className="num"
                 value={riskDrafts.max_leverage}
                 onChange={(e) => handleRiskInputChange('max_leverage', e.target.value)}
@@ -1502,6 +1505,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               <input
                 type="text"
                 inputMode="decimal"
+                maxLength={16}
                 className="num"
                 value={riskDrafts.daily_max_drawdown_pct}
                 onChange={(e) => handleRiskInputChange('daily_max_drawdown_pct', e.target.value)}
@@ -1535,6 +1539,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 aria-label="最大同时持仓数 (1–5)"
                 type="text"
                 inputMode="numeric"
+                maxLength={16}
                 className="num"
                 value={riskDrafts.max_open_positions}
                 onChange={(e) => handleRiskInputChange('max_open_positions', e.target.value)}
@@ -1547,6 +1552,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               <span style={{ color: 'var(--color-SecondaryText)' }}>托管标的 (逗号分隔，最多 10 个)</span>
               <input
                 type="text"
+                maxLength={160}
                 value={symbolsDraft}
                 onChange={(e) => {
                   dirtyDraftRef.current = true;
@@ -1665,6 +1671,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                     aria-label="重置模拟盘本金"
                     type="text"
                     inputMode="decimal"
+                    maxLength={16}
                     value={resetCapitalInput}
                     onChange={(e) => {
                       dirtyResetCapitalRef.current = true;
@@ -1860,7 +1867,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               当前无自动持仓（开启自动托管后每 30 秒按已收盘 K 线严格评估）
             </div>
           ) : (
-            <div className="bn-table-scroll">
+            <div className="bn-table-scroll on-card">
               <table className="num" style={{ width: '100%', fontSize: 12, borderCollapse: 'collapse' }}>
                 <thead>
                   <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)' }}>
@@ -1944,7 +1951,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 暂无历史已平仓记录（触发止损、2R 减半保本、止盈或策略平仓后将在此留存复盘）
               </div>
             ) : (
-              <div className="bn-table-scroll" style={{ maxHeight: 190, overflowY: 'auto' }}>
+              <div className="bn-table-scroll on-card" style={{ maxHeight: 190, overflowY: 'auto' }}>
                 <table className="num" style={{ width: '100%', fontSize: 11, borderCollapse: 'collapse' }}>
                   <thead>
                     <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)' }}>

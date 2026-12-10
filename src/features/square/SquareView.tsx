@@ -58,6 +58,59 @@ const SQUARE_FEED_CACHE_TTL_MS = 30_000;
 const MAX_SQUARE_FEED_POSTS = 160;
 const MAX_SQUARE_COMMENTS = 200;
 const COIN_FILTER_CHIPS = ['全部', 'BTC', 'ETH', 'SOL', 'BNB', 'DOGE', 'XRP'] as const;
+const SQUARE_AUTHOR_INPUT_MAX_LEN = 64;
+const SQUARE_KEYWORD_INPUT_MAX_LEN = 120;
+const SQUARE_SEARCH_DEBOUNCE_MS = 120;
+
+const squarePostSearchIndexCache = new WeakMap<SquarePost, string>();
+const squarePostPreviewCache = new WeakMap<
+  SquarePost,
+  { segments: SquareTextSegment[]; truncated: boolean; formattedTitle: string }
+>();
+
+function stripControlChars(value: string): string {
+  let out = '';
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code >= 0x20 && code !== 0x7f) {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function getSquarePostSearchText(post: SquarePost): string {
+  const cached = squarePostSearchIndexCache.get(post);
+  if (cached !== undefined) return cached;
+  const indexed = [
+    post.author_name,
+    post.username,
+    post.title ? formatSquareText(post.title) : '',
+    formatSquareText(post.body),
+    ...post.coin_tags.map((t) => t.code),
+  ]
+    .join('\n')
+    .toLowerCase();
+  squarePostSearchIndexCache.set(post, indexed);
+  return indexed;
+}
+
+function getSquarePostPreview(post: SquarePost): {
+  segments: SquareTextSegment[];
+  truncated: boolean;
+  formattedTitle: string;
+} {
+  const cached = squarePostPreviewCache.get(post);
+  if (cached !== undefined) return cached;
+  const { segments, truncated } = truncateSquareSegments(parseSquareTextSegments(post.body), 260);
+  const preview = {
+    segments,
+    truncated,
+    formattedTitle: post.title ? formatSquareText(post.title) : '',
+  };
+  squarePostPreviewCache.set(post, preview);
+  return preview;
+}
 
 interface SquareViewProps {
   bridge: BcmBridge;
@@ -256,8 +309,22 @@ export const SquareView = memo(function SquareView({
   const mobileFilterBtnRef = useRef<HTMLButtonElement | null>(null);
   const [pollerSyncError, setPollerSyncError] = useState<string | null>(null);
   const [keywordFilter, setKeywordFilter] = useState<string>(
-    () => initialContext?.keywordFilter ?? '',
+    () => stripControlChars(initialContext?.keywordFilter ?? '').slice(0, SQUARE_KEYWORD_INPUT_MAX_LEN),
   );
+  const [debouncedKeyword, setDebouncedKeyword] = useState<string>(() =>
+    stripControlChars(initialContext?.keywordFilter ?? '').slice(0, SQUARE_KEYWORD_INPUT_MAX_LEN),
+  );
+
+  useEffect(() => {
+    if (!keywordFilter.trim()) {
+      setDebouncedKeyword('');
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedKeyword(keywordFilter);
+    }, SQUARE_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [keywordFilter]);
   const [selectedCreatorFilter, setSelectedCreatorFilter] = useState<string | null>(
     () => initialContext?.selectedCreatorFilter ?? null,
   );
@@ -800,8 +867,12 @@ export const SquareView = memo(function SquareView({
   const handleAddManualCreator = async (e: React.FormEvent) => {
     e.preventDefault();
     if (addingManualCreatorRef.current) return;
-    const rawId = manualAuthorInput.trim().replace(/^@/, '');
-    const rawName = manualNameInput.trim() || rawId;
+    const rawId = stripControlChars(manualAuthorInput)
+      .trim()
+      .replace(/^@+/, '')
+      .slice(0, SQUARE_AUTHOR_INPUT_MAX_LEN);
+    const rawName =
+      stripControlChars(manualNameInput).trim().slice(0, SQUARE_AUTHOR_INPUT_MAX_LEN) || rawId;
     if (!rawId) {
       setCreatorErrorMsg(null);
       setCreatorStatusMsg('请输入广场作者 ID 或 @用户名');
@@ -890,16 +961,9 @@ export const SquareView = memo(function SquareView({
       base = Array.from(merged.values());
     }
 
-    const q = keywordFilter.trim().toLowerCase();
+    const q = debouncedKeyword.trim().toLowerCase();
     if (!q) return base;
-    return base.filter(
-      (p) =>
-        p.author_name.toLowerCase().includes(q) ||
-        p.username.toLowerCase().includes(q) ||
-        formatSquareText(p.title ?? '').toLowerCase().includes(q) ||
-        formatSquareText(p.body).toLowerCase().includes(q) ||
-        p.coin_tags.some((t) => t.code.toLowerCase().includes(q)),
-    );
+    return base.filter((p) => getSquarePostSearchText(p).includes(q));
   }, [
     leftTab,
     bookmarks,
@@ -909,7 +973,7 @@ export const SquareView = memo(function SquareView({
     selectedCoin,
     watchedCreators,
     selectedCreatorFilter,
-    keywordFilter,
+    debouncedKeyword,
   ]);
 
   const postPreviewById = useMemo(() => {
@@ -918,15 +982,7 @@ export const SquareView = memo(function SquareView({
       { segments: SquareTextSegment[]; truncated: boolean; formattedTitle: string }
     >();
     for (const post of visiblePosts) {
-      const { segments, truncated } = truncateSquareSegments(
-        parseSquareTextSegments(post.body),
-        260,
-      );
-      map.set(post.id, {
-        segments,
-        truncated,
-        formattedTitle: post.title ? formatSquareText(post.title) : '',
-      });
+      map.set(post.id, getSquarePostPreview(post));
     }
     return map;
   }, [visiblePosts]);
@@ -1346,8 +1402,13 @@ export const SquareView = memo(function SquareView({
             <div className="bn-field" style={{ height: 34, padding: '0 10px' }}>
               <input
                 type="text"
+                maxLength={SQUARE_KEYWORD_INPUT_MAX_LEN}
                 value={keywordFilter}
-                onChange={(e) => setKeywordFilter(e.target.value)}
+                onChange={(e) =>
+                  setKeywordFilter(
+                    stripControlChars(e.target.value).slice(0, SQUARE_KEYWORD_INPUT_MAX_LEN),
+                  )
+                }
                 placeholder="筛选博主/关键词/币种"
                 aria-label="筛选广场动态"
                 style={{ fontSize: 12 }}
@@ -1892,8 +1953,13 @@ export const SquareView = memo(function SquareView({
               <div className="bn-field" style={{ height: 34, padding: '0 10px' }}>
                 <input
                   type="text"
+                  maxLength={SQUARE_AUTHOR_INPUT_MAX_LEN}
                   value={manualAuthorInput}
-                  onChange={(e) => setManualAuthorInput(e.target.value)}
+                  onChange={(e) =>
+                    setManualAuthorInput(
+                      stripControlChars(e.target.value).slice(0, SQUARE_AUTHOR_INPUT_MAX_LEN),
+                    )
+                  }
                   placeholder="广场 Author ID 或 @username"
                   aria-label="广场作者 ID 或用户名"
                   style={{ fontSize: 12 }}
@@ -1902,8 +1968,13 @@ export const SquareView = memo(function SquareView({
               <div className="bn-field" style={{ height: 34, padding: '0 10px' }}>
                 <input
                   type="text"
+                  maxLength={SQUARE_AUTHOR_INPUT_MAX_LEN}
                   value={manualNameInput}
-                  onChange={(e) => setManualNameInput(e.target.value)}
+                  onChange={(e) =>
+                    setManualNameInput(
+                      stripControlChars(e.target.value).slice(0, SQUARE_AUTHOR_INPUT_MAX_LEN),
+                    )
+                  }
                   placeholder="显示昵称（如 首席操盘手）"
                   aria-label="广场作者显示昵称"
                   style={{ fontSize: 12 }}

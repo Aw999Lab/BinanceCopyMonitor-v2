@@ -366,4 +366,75 @@ describe('SquareView security, detail images, cross-tab coin filter, live ticker
     const capturedLabel = await screen.findByText(/最近捕获 /);
     expect(capturedLabel).toHaveClass('num');
   });
+
+  it('strips repeated leading @, enforces input maxLength/control-char rejection, and caches search index without re-running formatSquareText per keystroke (#397, #391)', async () => {
+    const user = userEvent.setup();
+    const formatMod = await import('./formatSquareText');
+    const formatSpy = vi.spyOn(formatMod, 'formatSquareText');
+
+    const upsertWatchedSquareCreator = vi.fn(async (creator) => [creator]);
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [BTC_POST_1, ETH_NEWS_POST],
+        has_more: false,
+        fetched_at_ms: 1,
+      }),
+      upsertWatchedSquareCreator,
+    };
+
+    const { container } = render(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+        proxyMode={{ kind: 'direct_first_auto' }}
+      />,
+    );
+
+    expect(container.querySelector('.sq-shell')).toBeInTheDocument();
+    await screen.findByText(/日线级别放量突破/);
+
+    const authorInput = screen.getByLabelText('广场作者 ID 或用户名') as HTMLInputElement;
+    const nameInput = screen.getByLabelText('广场作者显示昵称') as HTMLInputElement;
+    const filterInput = screen.getByLabelText('筛选广场动态') as HTMLInputElement;
+
+    expect(authorInput.maxLength).toBe(64);
+    expect(nameInput.maxLength).toBe(64);
+    expect(filterInput.maxLength).toBe(120);
+
+    // Multi-@ prefix and control chars are stripped on manual creator submit
+    await user.type(authorInput, '  @@@alpha_trader\u0007  ');
+    await user.type(nameInput, 'Alpha\u0000主理人');
+    await user.click(screen.getByRole('button', { name: '添加监控博主' }));
+
+    await waitFor(() => {
+      expect(upsertWatchedSquareCreator).toHaveBeenCalledWith(
+        expect.objectContaining({
+          author_id: 'alpha_trader',
+          username: 'alpha_trader',
+          author_name: 'Alpha主理人',
+        }),
+      );
+    });
+
+    // Typing search keywords must NOT synchronously re-run formatSquareText per post per keystroke
+    const callsBeforeSearch = formatSpy.mock.calls.length;
+    await user.type(filterInput, '以太坊');
+
+    await waitFor(() => {
+      expect(screen.getByText(/美联储议息/)).toBeInTheDocument();
+      expect(screen.queryByText(/日线级别放量突破/)).not.toBeInTheDocument();
+    });
+    const callsDuringSearch = formatSpy.mock.calls.length - callsBeforeSearch;
+    // Initial render already formatted/cached; incremental keystrokes should not re-parse all post bodies repeatedly
+    expect(callsDuringSearch).toBeLessThanOrEqual(4);
+
+    formatSpy.mockRestore();
+  }, 15000);
 });

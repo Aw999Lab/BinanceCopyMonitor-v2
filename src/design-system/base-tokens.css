@@ -57,8 +57,8 @@
   --color-TradeBg: #eaecef;
   --color-CardBg: #fafafa;
   --color-Input: #eaecef;
-  --color-Line: #e6e8ea;
-  --color-LineSubtle: rgba(0, 0, 0, 0.06);
+  --color-Line: #cfd5dc;
+  --color-LineSubtle: rgba(0, 0, 0, 0.09);
   --color-InputLine: #b7bdc6;
   --color-PrimaryText: #1e2329;
   --color-SecondaryText: #474d57;
@@ -100,6 +100,10 @@
   background: var(--color-ScrollThumbHover);
 }
 
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
 html::-webkit-scrollbar,
 body::-webkit-scrollbar {
   width: 6px;
@@ -120,6 +124,11 @@ body::-webkit-scrollbar-thumb {
 html::-webkit-scrollbar-thumb:hover,
 body::-webkit-scrollbar-thumb:hover {
   background: var(--color-ScrollThumbHover);
+}
+
+html::-webkit-scrollbar-corner,
+body::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 @supports not selector(::-webkit-scrollbar) {
@@ -166,6 +175,7 @@ select {
   gap: 3px;
   height: 18px;
   padding: 0 6px;
+  border: 1px solid transparent;
   border-radius: 4px;
   background: var(--color-Input);
   color: var(--color-PrimaryText);

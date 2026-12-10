@@ -41,7 +41,7 @@ export function Avatar({
   url,
   size = 44,
   borderWidth = 1.5,
-  borderColor = '#D89F00',
+  borderColor = 'var(--color-PrimaryYellow)',
   loadedBorderColor,
 }: AvatarProps) {
   const normalizedUrl = normalizeAvatarUrl(url);

@@ -19,6 +19,7 @@ body[data-section]:not([data-section='futures']) {
 
 .bn-header {
   min-height: 64px;
+  height: 64px;
   background: var(--color-BasicBg);
   border-bottom: 1px solid var(--color-LineSubtle);
   display: flex;
@@ -264,8 +265,8 @@ body[data-section]:not([data-section='futures']) {
 .bn-btn-gray {
   background: var(--color-Input);
   color: var(--color-PrimaryText);
-  border: none;
-  border-radius: 6px;
+  border: 1px solid var(--color-Line);
+  border-radius: 8px;
   height: 32px;
   padding: 0 12px;
   font-size: 12px;
@@ -282,7 +283,7 @@ body[data-section]:not([data-section='futures']) {
   position: relative;
   background: var(--color-Input);
   color: var(--color-PrimaryText);
-  border: none;
+  border: 1px solid transparent;
   border-radius: 4px;
   height: 24px;
   padding: 0 10px;
@@ -587,7 +588,7 @@ body[data-section]:not([data-section='futures']) {
   left: 4px;
   right: 4px;
   height: 2px;
-  background: var(--color-Input);
+  background: var(--color-Line);
   z-index: 0;
 }
 
@@ -610,8 +611,8 @@ body[data-section]:not([data-section='futures']) {
 }
 
 .d-stop.active {
-  background: var(--color-PrimaryText);
-  border-color: var(--color-PrimaryText);
+  background: var(--color-BtnBg);
+  border-color: var(--color-BtnBg);
   width: 10px;
   height: 10px;
 }
@@ -968,18 +969,23 @@ html.bn-drawer-open body {
 }
 
 .bn-table-scroll {
+  --bn-table-scroll-bg: var(--color-BasicBg);
   width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   background-image:
-    linear-gradient(to right, var(--color-BasicBg), var(--color-BasicBg)),
-    linear-gradient(to right, var(--color-BasicBg), var(--color-BasicBg)),
+    linear-gradient(to right, var(--bn-table-scroll-bg), var(--bn-table-scroll-bg)),
+    linear-gradient(to right, var(--bn-table-scroll-bg), var(--bn-table-scroll-bg)),
     linear-gradient(to right, rgba(0, 0, 0, 0.22), rgba(0, 0, 0, 0)),
     linear-gradient(to left, rgba(0, 0, 0, 0.22), rgba(0, 0, 0, 0));
   background-position: left center, right center, left center, right center;
   background-repeat: no-repeat;
   background-size: 14px 100%, 14px 100%, 10px 100%, 10px 100%;
   background-attachment: local, local, scroll, scroll;
+}
+
+.bn-table-scroll.on-card {
+  --bn-table-scroll-bg: var(--color-CardBg);
 }
 
 .m-tabbar {
@@ -1025,6 +1031,7 @@ html.bn-drawer-open body {
 @media (max-width: 767px) {
   .bn-header {
     min-height: calc(52px + env(safe-area-inset-top));
+    height: auto;
     padding: env(safe-area-inset-top) 12px 0;
     gap: 6px;
   }
@@ -2082,7 +2089,7 @@ table.bn-tbl.ar-compact-tbl td {
   height: auto;
   max-height: min(70vh, 540px);
   object-fit: contain;
-  background: var(--color-TerminalBg, #0B0E11);
+  background: var(--color-TradeBg, #0B0E11);
 }
 
 .sq-post-card .sq-img-thumb {

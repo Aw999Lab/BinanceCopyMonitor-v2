@@ -222,4 +222,74 @@ describe('MemeRadarTab', () => {
       expect(screen.getByText(/链上金狗模拟盘已重置为/)).toBeInTheDocument();
     });
   }, 15000);
+
+  it('validates numeric bounds with comma stripping, maxLength, onBlur feedback, and wraps closed trades in .bn-table-scroll (#397, #437)', async () => {
+    const user = userEvent.setup();
+    const stateWithClosed = makeMemeState();
+    stateWithClosed.portfolio.closed_trades = [
+      {
+        id: 'closed-1',
+        chain: 'solana',
+        symbol: 'BONKTEST',
+        entry_price_usd: 0.001,
+        exit_price_usd: 0.002,
+        cost_usdt: 50,
+        pnl_usdt: 50,
+        pnl_pct: 100,
+        close_reason: '止盈测试',
+        opened_at_ms: 1700000050000,
+        closed_at_ms: 1700000100000,
+      },
+    ];
+    const bridge = makeFakeBridge(stateWithClosed);
+    const { container } = render(<MemeRadarTab bridge={bridge} />);
+
+    const minLiqInput = (await screen.findByLabelText('最低流动性 (USD)')) as HTMLInputElement;
+    const budgetInput = screen.getByLabelText('单笔模拟预算 (USDT)') as HTMLInputElement;
+    const resetInput = screen.getByLabelText('链上金狗模拟盘初始资金') as HTMLInputElement;
+
+    expect(minLiqInput.maxLength).toBe(16);
+    expect(budgetInput.maxLength).toBe(16);
+    expect(resetInput.maxLength).toBe(16);
+
+    // Closed trades table is wrapped in .bn-table-scroll.on-card rather than raw overflowX on the card
+    const closedTable = container.querySelector('table');
+    expect(closedTable?.closest('.bn-table-scroll.on-card')).toBeTruthy();
+
+    // Thousand-separator comma input "15,000" is accepted and persisted as 15000
+    await user.clear(minLiqInput);
+    await user.type(minLiqInput, '15,000');
+    await user.click(screen.getByRole('button', { name: '保存扫链配置' }));
+    await waitFor(() => {
+      expect(bridge.saveMemeSniperConfig).toHaveBeenCalledWith(
+        expect.objectContaining({ min_liquidity_usd: 15000 }),
+      );
+    });
+
+    // Invalid input blocks save, shows role=alert, and does not show green saved status
+    await user.clear(budgetInput);
+    await user.type(budgetInput, 'abc');
+    await user.tab();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/单笔模拟预算/);
+
+    // Blurring another valid field must NOT wipe out the active budget validation alert
+    await user.click(minLiqInput);
+    await user.tab();
+    expect(screen.getByRole('alert')).toHaveTextContent(/单笔模拟预算/);
+
+    // Drag-cancel pointerDown on Save button must NOT permanently disable onBlur validation
+    const saveBtn = screen.getByRole('button', { name: '保存扫链配置' });
+    await user.pointer({ keys: '[MouseLeft>]', target: saveBtn });
+    await user.pointer({ keys: '[/MouseLeft]', target: minLiqInput });
+    await user.clear(budgetInput);
+    await user.type(budgetInput, '50');
+    await user.clear(minLiqInput);
+    await user.type(minLiqInput, 'bad');
+    await user.tab();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/最低流动性/);
+
+    await user.click(saveBtn);
+    expect(bridge.saveMemeSniperConfig).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/扫链与风控配置已保存/)).not.toBeInTheDocument();
+  }, 15000);
 });

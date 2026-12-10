@@ -32,6 +32,7 @@ import {
   MobileTabIcon,
   SettingsHexIcon,
   ThemeMoonIcon,
+  ThemeSunIcon,
 } from './design-system/icons';
 import type { AcademyJumpTarget } from './features/academy/lessons';
 import type { AcademyViewContext } from './features/academy/AcademyView';
@@ -1842,10 +1843,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             type="button"
             className="util-icon"
             aria-label="切换主题"
-            title="切换深浅色主题"
+            title={settings.theme === 'Light' ? '切换为深色主题' : '切换为浅色主题'}
             onClick={() => void handleToggleTheme()}
           >
-            <ThemeMoonIcon />
+            {settings.theme === 'Light' ? <ThemeSunIcon /> : <ThemeMoonIcon />}
           </button>
         </div>
       </header>

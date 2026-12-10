@@ -805,4 +805,27 @@ describe('Binance design-system layout tokens', () => {
       /@media\s*\(max-width:\s*1280px\)\s*\{[\s\S]*\.sym-header\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow:\s*visible;/s,
     );
   });
+
+  it('fixes Square thumb TradeBg, scrollbar-corner, .bn-table-scroll bg var, tiny-btn/micro-badge borders, and taste/binance light-theme parity (#437)', () => {
+    const css = Array.from(document.querySelectorAll('style'))
+      .map((s) => s.textContent ?? '')
+      .join('\n');
+
+    expect(css).not.toContain('--color-TerminalBg');
+    expect(css).toMatch(/\.sq-img-thumb\s*\{[^}]*background:\s*var\(--color-TradeBg,\s*#0B0E11\);/s);
+    expect(css).toMatch(/\*::-webkit-scrollbar-corner\s*\{[^}]*background:\s*transparent;/s);
+    expect(css).toMatch(/\.bn-table-scroll\s*\{[^}]*--bn-table-scroll-bg:\s*var\(--color-BasicBg\);/s);
+    expect(css).toMatch(/\.bn-table-scroll\.on-card\s*\{[^}]*--bn-table-scroll-bg:\s*var\(--color-CardBg\);/s);
+    expect(css).toMatch(/\.bn-tiny-btn\s*\{[^}]*border:\s*1px\s+solid\s+transparent;/s);
+    expect(css).toMatch(/\.micro-badge\s*\{[^}]*border:\s*1px\s+solid\s+transparent;/s);
+    expect(css).toMatch(/\.diamond-slider::before\s*\{[^}]*background:\s*var\(--color-Line\);/s);
+    expect(css).toMatch(/\.d-stop\.active\s*\{[^}]*background:\s*var\(--color-BtnBg\);[^}]*border-color:\s*var\(--color-BtnBg\);/s);
+    expect(css).toMatch(/\.bn-header\s*\{[^}]*height:\s*64px;/s);
+    expect(css).toMatch(/\.bn-btn-gray\s*\{[^}]*border:\s*1px\s+solid\s+var\(--color-Line\);[^}]*border-radius:\s*8px;/s);
+
+    const lightBlock = css.match(/\[data-theme='light'\]\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+    const lineHex = lightBlock.match(/--color-Line:\s*(#[0-9a-fA-F]{6})/)?.[1]?.toLowerCase();
+    expect(lineHex).toBeTruthy();
+    expect(lineHex).not.toBe('#e6e8ea');
+  });
 });

@@ -547,5 +547,12 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     for (const btn of yellowBtns) {
       expect(btn.style.borderRadius).not.toBe('4px');
     }
+
+    // Numeric inputs and symbols input enforce maxLength (#397)
+    for (const inp of riskInputs) {
+      expect((inp as HTMLInputElement).maxLength).toBe(16);
+    }
+    const resetCapInp = screen.getByLabelText('重置模拟盘本金') as HTMLInputElement;
+    expect(resetCapInp.maxLength).toBe(16);
   });
 });

@@ -994,11 +994,13 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await waitFor(() => {
       expect(screen.getAllByText(/96,420\.5/).length).toBeGreaterThan(0);
     });
+    expect(within(themeBtn).getByTestId('theme-icon-moon')).toBeInTheDocument();
     await user.click(themeBtn);
 
     await waitFor(() => {
       expect(document.documentElement.getAttribute('data-theme')).toBe('light');
     });
+    expect(within(themeBtn).getByTestId('theme-icon-sun')).toBeInTheDocument();
     expect(bridge.saveSettings).toHaveBeenCalledWith(
       expect.objectContaining({ theme: 'Light' }),
     );

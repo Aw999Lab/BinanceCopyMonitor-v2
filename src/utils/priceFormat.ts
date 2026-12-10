@@ -290,3 +290,15 @@ export function formatSmartQty(
     fallback,
   );
 }
+
+/**
+ * Strips standard US-style thousand-separator commas (e.g. "15,000" -> "15000")
+ * while leaving malformed comma groupings (e.g. "15,0") untouched so strict parsers reject them.
+ */
+export function stripThousandCommas(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(trimmed)) {
+    return trimmed.replace(/,/g, '');
+  }
+  return trimmed;
+}

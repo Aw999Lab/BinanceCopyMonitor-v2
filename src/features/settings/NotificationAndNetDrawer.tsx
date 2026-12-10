@@ -1744,7 +1744,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   )}
                 </div>
               )}
-              <div className="bn-table-scroll">
+              <div className="bn-table-scroll on-card">
                 <table className="bn-tbl num bn-net-tbl">
                   <thead>
                     <tr>
