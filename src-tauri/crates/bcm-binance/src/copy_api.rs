@@ -775,6 +775,17 @@ impl CopyTradeClient {
         time_range: &str,
         mark_prices: &HashMap<String, f64>,
     ) -> Result<TraderFullSnapshot, BinanceNetError> {
+        self.fetch_trader_snapshot_with_prices(portfolio_id, time_range, mark_prices, mark_prices)
+            .await
+    }
+
+    pub async fn fetch_trader_snapshot_with_prices(
+        &self,
+        portfolio_id: &str,
+        time_range: &str,
+        live_mark_prices: &HashMap<String, f64>,
+        hidden_ref_prices: &HashMap<String, f64>,
+    ) -> Result<TraderFullSnapshot, BinanceNetError> {
         let pid = validate_portfolio_id(portfolio_id)?;
         let range = normalize_time_range(time_range);
         let now_ms = current_epoch_ms();
@@ -837,7 +848,7 @@ impl CopyTradeClient {
             let (pub_res, page1_res, pos_hist_res) = tokio::join!(pub_fut, page1_fut, pos_hist_fut);
             let pub_root = pub_res?;
             ensure_bapi_ok(&pub_root, "lead-data/positions")?;
-            let pub_positions = Self::parse_public_positions(Some(&pub_root), mark_prices)?;
+            let pub_positions = Self::parse_public_positions(Some(&pub_root), live_mark_prices)?;
             let (orders_p1, next_cursor_2) = page1_res?;
             let (hist_p1, hist_total) = pos_hist_res?;
 
@@ -890,7 +901,7 @@ impl CopyTradeClient {
                 .finish_position_history_pages(pid, hist_p1, hist_total, POSITION_HISTORY_MAX_PAGES)
                 .await?;
 
-            let penetrated = reconstruct_hidden_positions(&orders, &hist, mark_prices);
+            let penetrated = reconstruct_hidden_positions(&orders, &hist, hidden_ref_prices);
             let stats = Self::parse_range_stats_results(
                 range,
                 Some(detail),
@@ -956,6 +967,24 @@ impl CopyTradeClient {
         fallback_nickname: Option<&str>,
         mark_prices: &HashMap<String, f64>,
     ) -> Result<TraderFullSnapshot, BinanceNetError> {
+        self.fetch_trader_positions_fast_with_prices(
+            portfolio_id,
+            cached,
+            fallback_nickname,
+            mark_prices,
+            mark_prices,
+        )
+        .await
+    }
+
+    pub async fn fetch_trader_positions_fast_with_prices(
+        &self,
+        portfolio_id: &str,
+        cached: Option<&TraderFullSnapshot>,
+        fallback_nickname: Option<&str>,
+        live_mark_prices: &HashMap<String, f64>,
+        hidden_ref_prices: &HashMap<String, f64>,
+    ) -> Result<TraderFullSnapshot, BinanceNetError> {
         let pid = validate_portfolio_id(portfolio_id)?;
         let range = cached.map(|c| c.time_range.as_str()).unwrap_or("30D");
         let now_ms = current_epoch_ms();
@@ -1013,7 +1042,7 @@ impl CopyTradeClient {
                 ))
                 .await?;
             ensure_bapi_ok(&pub_root, "lead-data/positions")?;
-            let pub_positions = Self::parse_public_positions(Some(&pub_root), mark_prices)?;
+            let pub_positions = Self::parse_public_positions(Some(&pub_root), live_mark_prices)?;
             let orders = cached.map(|c| c.recent_orders.clone()).unwrap_or_default();
             let hist = cached
                 .map(|c| c.position_history.clone())
@@ -1067,7 +1096,7 @@ impl CopyTradeClient {
             let hist = self
                 .finish_position_history_pages(pid, hist_p1, hist_total, 2)
                 .await?;
-            let penetrated = reconstruct_hidden_positions(&orders, &hist, mark_prices);
+            let penetrated = reconstruct_hidden_positions(&orders, &hist, hidden_ref_prices);
             let tl = build_operation_timeline(&orders, 300_000);
             (penetrated, orders, hist, tl)
         };
@@ -1281,6 +1310,7 @@ impl CopyTradeClient {
                 };
                 let qty = raw_amt.abs();
                 let entry_price = num_f64(row.get("entryPrice"));
+                let has_valid_entry = entry_price.is_finite() && entry_price > 0.0;
                 let api_mark = num_f64(row.get("markPrice"));
                 let live_mark = mark_prices
                     .get(&symbol)
@@ -1292,9 +1322,14 @@ impl CopyTradeClient {
                             .map(|(_, &v)| v)
                     })
                     .filter(|&m| m.is_finite() && m > 0.0);
-                let mark_price =
-                    live_mark.unwrap_or(if api_mark > 0.0 { api_mark } else { entry_price });
-                let unrealized_pnl = if live_mark.is_some() {
+                let mark_price = live_mark.unwrap_or(if api_mark.is_finite() && api_mark > 0.0 {
+                    api_mark
+                } else if has_valid_entry {
+                    entry_price
+                } else {
+                    0.0
+                });
+                let unrealized_pnl = if live_mark.is_some() && has_valid_entry {
                     match side {
                         PositionSideLabel::Long => qty * (mark_price - entry_price),
                         PositionSideLabel::Short => qty * (entry_price - mark_price),
@@ -1305,7 +1340,11 @@ impl CopyTradeClient {
                 let lev = num_u32(row.get("leverage"));
                 let leverage_opt = if lev > 0 { Some(lev) } else { None };
                 let eff_lev = bcm_core::default_roe_leverage(leverage_opt);
-                let init_margin = (qty * entry_price) / eff_lev;
+                let init_margin = if has_valid_entry {
+                    (qty * entry_price) / eff_lev
+                } else {
+                    0.0
+                };
                 let roe_pct = if init_margin > 1e-8 {
                     unrealized_pnl / init_margin * 100.0
                 } else {
@@ -2469,6 +2508,31 @@ mod tests {
         assert!((parsed[0].mark_price - 3100.0).abs() < 1e-6);
         // Initial margin at entry = (2 * 3000) / 10 = 600; PnL = 200 -> ROE = 33.3333%
         assert!((parsed[0].roe_pct - (200.0 / 600.0 * 100.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_issue_428_parse_public_positions_entry_zero_preserves_pnl() {
+        let payload = serde_json::json!({
+            "data": [{
+                "symbol": "BTCUSDT",
+                "positionSide": "LONG",
+                "positionAmount": "1.5",
+                "entryPrice": "0",
+                "markPrice": "90000.0",
+                "unrealizedProfit": "123.45",
+                "leverage": 10
+            }]
+        });
+        let mut marks = HashMap::new();
+        marks.insert("BTCUSDT".to_string(), 90100.0);
+        let parsed = CopyTradeClient::parse_public_positions(Some(&payload), &marks)
+            .expect("valid positions array");
+        assert_eq!(parsed.len(), 1);
+        assert!(
+            (parsed[0].unrealized_pnl - 123.45).abs() < 1e-6,
+            "missing/zero entry_price must preserve authoritative unrealizedProfit instead of qty*mark, got {}",
+            parsed[0].unrealized_pnl
+        );
     }
 
     #[tokio::test]

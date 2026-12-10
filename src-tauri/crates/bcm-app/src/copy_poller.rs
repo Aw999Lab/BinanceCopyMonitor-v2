@@ -535,6 +535,7 @@ struct TraderPollJob {
     cached_snap: Option<TraderFullSnapshot>,
     needs_full: bool,
     mark_prices: HashMap<String, f64>,
+    reference_prices: HashMap<String, f64>,
     poll_started: i64,
 }
 
@@ -551,6 +552,7 @@ async fn run_single_trader_poll(
         cached_snap,
         needs_full,
         mark_prices,
+        reference_prices,
         poll_started,
     } = job;
     let fetch_res = if needs_full {
@@ -559,15 +561,21 @@ async fn run_single_trader_poll(
             .map(|c| c.time_range.as_str())
             .unwrap_or("30D");
         client
-            .fetch_trader_snapshot(&trader.portfolio_id, target_range, &mark_prices)
+            .fetch_trader_snapshot_with_prices(
+                &trader.portfolio_id,
+                target_range,
+                &mark_prices,
+                &reference_prices,
+            )
             .await
     } else {
         client
-            .fetch_trader_positions_fast(
+            .fetch_trader_positions_fast_with_prices(
                 &trader.portfolio_id,
                 cached_snap.as_ref(),
                 Some(&trader.nickname),
                 &mark_prices,
+                &reference_prices,
             )
             .await
     };
@@ -937,6 +945,7 @@ async fn run_copy_tier_poller_with_client(
         }
 
         let mark_prices = state.snapshot_mark_prices().await;
+        let reference_prices = state.snapshot_reference_prices().await;
         let poll_epoch = state.network_epoch();
         let client = match client_override {
             Some(ref c) => c.clone(),
@@ -957,6 +966,7 @@ async fn run_copy_tier_poller_with_client(
                         cached_snap,
                         needs_full,
                         mark_prices: mark_prices.clone(),
+                        reference_prices: reference_prices.clone(),
                         poll_started,
                     },
                     poll_epoch,
@@ -1005,6 +1015,7 @@ async fn run_copy_tier_poller_with_client(
                             cached_snap,
                             needs_full,
                             mark_prices: mark_prices.clone(),
+                            reference_prices: reference_prices.clone(),
                             poll_started,
                         },
                         poll_epoch,

@@ -337,12 +337,13 @@ describe('copySizerPrefs persistence (#133)', () => {
     expect(ethRes.suggested_notional_usdt).toBeCloseTo(1_000, 6);
   });
 
-  it('guards ultra-low <=1 USDT equity cliff and zero-margin flat benchmark trader (#430)', () => {
+  it('guards ultra-low <=0.01 USDT equity cliff and zero-margin flat benchmark trader (#430, #428)', () => {
     const btcSpec = defaultSymbolTradeSpec('BTCUSDT');
 
-    // 1) Align with Rust dynamic_equity_usdt > 1.0: <= 1.0 USDT margin returns null symbol leverage
+    // 1) Align with Rust dynamic_equity_usdt > 0.01: <= 0.01 USDT margin returns null, $0.80 micro account returns real 6.25x
     expect(computeSymbolEffectiveLeverage(1_000, 0.01)).toBeNull();
-    expect(computeSymbolEffectiveLeverage(1_000, 1.0)).toBeNull();
+    expect(computeSymbolEffectiveLeverage(5.0, 0.80)).toBeCloseTo(6.25, 6);
+    expect(computeSymbolEffectiveLeverage(1_000, 1.0)).toBeCloseTo(1_000, 6);
 
     // 2) Holding a symbol with 0.01 USDT margin must conservatively fall back to 1.0x instead of 100,000x
     const houseMoneyRes = calculateCopySizing(
@@ -376,5 +377,33 @@ describe('copySizerPrefs persistence (#133)', () => {
     );
     expect(zeroMarginFlat.suggested_qty).toBe(0);
     expect(zeroMarginFlat.warning).toContain('空仓');
+  });
+
+  it('aligns 1000SHIB, 1000BONK, BCH, LTC, ETC, LINK offline specs with live exchangeInfo (#428)', () => {
+    const shib = defaultSymbolTradeSpec('1000SHIBUSDT');
+    expect(shib.tick_size).toBe(0.000001);
+    expect(shib.price_precision).toBe(6);
+
+    const bonk = defaultSymbolTradeSpec('1000BONKUSDT');
+    expect(bonk.tick_size).toBe(0.000001);
+    expect(bonk.price_precision).toBe(6);
+
+    for (const sym of ['BCHUSDT', 'LTCUSDT']) {
+      const s = defaultSymbolTradeSpec(sym);
+      expect(s.min_notional).toBe(20);
+      expect(s.tick_size).toBe(0.01);
+      expect(s.price_precision).toBe(2);
+      expect(s.step_size).toBe(0.001);
+      expect(s.quantity_precision).toBe(3);
+    }
+
+    for (const sym of ['ETCUSDT', 'LINKUSDT']) {
+      const s = defaultSymbolTradeSpec(sym);
+      expect(s.min_notional).toBe(20);
+      expect(s.tick_size).toBe(0.001);
+      expect(s.price_precision).toBe(3);
+      expect(s.step_size).toBe(0.01);
+      expect(s.quantity_precision).toBe(2);
+    }
   });
 });

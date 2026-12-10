@@ -2373,7 +2373,10 @@ impl AppCoreState {
             (base, base_pos_ts)
         } else {
             let marks = self.snapshot_mark_prices().await;
-            let fetched = client.fetch_trader_snapshot(&key.0, &key.1, &marks).await?;
+            let refs = self.snapshot_reference_prices().await;
+            let fetched = client
+                .fetch_trader_snapshot_with_prices(&key.0, &key.1, &marks, &refs)
+                .await?;
             let pos_ts = fetched.effective_positions_fetched_at_ms();
             (fetched, pos_ts)
         };
@@ -2790,7 +2793,29 @@ impl AppCoreState {
         });
     }
 
+    /// Authoritative real-time `@markPrice@1s` stream snapshot only (never falls back to `last_price`
+    /// from `!miniTicker@arr` or stale `derivatives_cache` snapshots).
     pub async fn snapshot_mark_prices(&self) -> HashMap<String, f64> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut out: HashMap<String, f64> = HashMap::new();
+        let mguard = self.latest_mark_prices.read().await;
+        for (sym, &(mp, updated_ms)) in mguard.iter() {
+            if mp.is_finite() && mp > 0.0 && now_ms.saturating_sub(updated_ms) <= 60_000 {
+                let key = sym.trim().to_ascii_uppercase();
+                if !key.is_empty() {
+                    out.insert(key, mp);
+                }
+            }
+        }
+        out
+    }
+
+    /// Best-available market reference prices for hidden-position penetration (`position_show = false`),
+    /// layering `!miniTicker@arr` `last_price` < `derivatives_cache` < `@markPrice@1s`.
+    pub async fn snapshot_reference_prices(&self) -> HashMap<String, f64> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -2836,7 +2861,10 @@ impl AppCoreState {
             let mguard = self.latest_mark_prices.read().await;
             for (sym, &(mp, updated_ms)) in mguard.iter() {
                 if mp.is_finite() && mp > 0.0 && now_ms.saturating_sub(updated_ms) <= 60_000 {
-                    out.insert(sym.clone(), mp);
+                    let key = sym.trim().to_ascii_uppercase();
+                    if !key.is_empty() {
+                        out.insert(key, mp);
+                    }
                 }
             }
         }
@@ -11247,6 +11275,151 @@ mod tests {
         assert_eq!(
             state.latest_trader_snapshot_epoch("p_epoch_cache").await,
             Some(state.network_epoch())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_428_snapshot_mark_prices_isolates_last_price_from_public_positions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("lead-portfolio/detail?") {
+                        r#"{"code":"000000","data":{"leadPortfolioId":"p_pub_428","nickname":"权威标记价测试","status":"ACTIVE","marginBalance":"50000.0","positionShow":true},"success":true}"#
+                    } else if first_line.contains("lead-data/positions?") {
+                        r#"{"code":"000000","data":[{"symbol":"BTCUSDT","positionSide":"LONG","positionAmount":"1.0","entryPrice":"89000.0","markPrice":"90000.0","unrealizedProfit":"1000.0","leverage":10}],"success":true}"#
+                    } else if first_line.contains("lead-portfolio/performance?") {
+                        r#"{"code":"000000","data":{"roi":10.0,"pnl":1000.0,"mdd":1.0,"winRate":60.0,"winOrders":3,"totalOrder":5},"success":true}"#
+                    } else if first_line.contains("lead-portfolio/performance/coin?") {
+                        r#"{"code":"000000","data":{"data":[]},"success":true}"#
+                    } else if first_line.contains("lead-portfolio/order-history")
+                        || first_line.contains("lead-portfolio/position-history")
+                    {
+                        r#"{"code":"000000","data":{"total":0,"list":[]},"success":true}"#
+                    } else {
+                        r#"{"code":"000000","data":[],"success":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+        let state = AppCoreState::new_in_memory().expect("state");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+
+        {
+            let mut ticks = state.latest_ticks.write().await;
+            ticks.insert(
+                "BTCUSDT".into(),
+                TickerTick {
+                    symbol: "BTCUSDT".into(),
+                    last_price: 85_000.0,
+                    open_price: 84_000.0,
+                    high_price: 86_000.0,
+                    low_price: 83_000.0,
+                    quote_volume: 1_000_000.0,
+                    event_time_ms: now_ms,
+                },
+            );
+            ticks.insert(
+                "ETHUSDT".into(),
+                TickerTick {
+                    symbol: "ETHUSDT".into(),
+                    last_price: 2_800.0,
+                    open_price: 2_700.0,
+                    high_price: 2_900.0,
+                    low_price: 2_600.0,
+                    quote_volume: 500_000.0,
+                    event_time_ms: now_ms,
+                },
+            );
+            let mut deriv = state.derivatives_cache.write().await;
+            deriv.insert(
+                ("BTCUSDT".into(), "1h".into()),
+                DerivativesOverview {
+                    symbol: "BTCUSDT".into(),
+                    period: "1h".into(),
+                    mark_price: 89_500.0,
+                    index_price: 89_500.0,
+                    funding_rate_pct: 0.01,
+                    funding_interval_hours: 8,
+                    annualized_pct: 10.95,
+                    next_funding_time_ms: now_ms + 3_600_000,
+                    current_oi_usdt: 1_000_000.0,
+                    oi_change_5m_pct: 0.0,
+                    oi_change_1h_pct: 0.0,
+                    top_trader_long_pct: 50.0,
+                    top_trader_short_pct: 50.0,
+                    top_trader_ls_ratio: 1.0,
+                    taker_buy_pct: 50.0,
+                    taker_sell_pct: 50.0,
+                    taker_bs_ratio: 1.0,
+                    liq_long_1h_usdt: 0.0,
+                    liq_short_1h_usdt: 0.0,
+                    oi_series: vec![],
+                    top_ls_series: vec![],
+                    taker_vol_series: vec![],
+                    liquidation_bands: vec![],
+                    funding_top_positive: vec![],
+                    funding_top_negative: vec![],
+                    recent_liquidations: vec![],
+                    coinglass_api_enhanced: false,
+                    coinglass_error: None,
+                    fetched_at_ms: now_ms,
+                },
+            );
+            let mut marks = state.latest_mark_prices.write().await;
+            marks.insert("ETHUSDT".into(), (3_100.0, now_ms));
+        }
+
+        let live_marks = state.snapshot_mark_prices().await;
+        assert_eq!(live_marks.get("ETHUSDT"), Some(&3_100.0));
+        assert!(
+            !live_marks.contains_key("BTCUSDT"),
+            "snapshot_mark_prices must NOT leak !miniTicker@arr last_price or 120s derivatives_cache for BTCUSDT: {live_marks:?}"
+        );
+        let ref_prices = state.snapshot_reference_prices().await;
+        assert_eq!(ref_prices.get("ETHUSDT"), Some(&3_100.0));
+        assert_eq!(ref_prices.get("BTCUSDT"), Some(&89_500.0));
+
+        let snap = state
+            .get_or_fetch_trader_snapshot_with_client(&client, "p_pub_428", "30D", 15_000)
+            .await
+            .expect("public trader fetch");
+        assert_eq!(snap.positions.len(), 1);
+        assert!(
+            (snap.positions[0].mark_price - 90_000.0).abs() < 1e-6,
+            "public position mark_price must preserve authoritative API 90000.0, got {}",
+            snap.positions[0].mark_price
+        );
+        assert!(
+            (snap.positions[0].unrealized_pnl - 1_000.0).abs() < 1e-6,
+            "public position unrealized_pnl must preserve authoritative API 1000.0, got {}",
+            snap.positions[0].unrealized_pnl
         );
     }
 }

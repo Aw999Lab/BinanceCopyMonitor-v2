@@ -681,13 +681,21 @@ pub fn compute_three_tier_leverage(
     margin_balance_usdt: f64,
     positions: &[TraderPosition],
 ) -> ThreeTierLeverage {
+    const MIN_EQUITY_FOR_LEVERAGE_USDT: f64 = 0.01;
     let total_notional_usdt: f64 = positions
         .iter()
         .filter_map(|p| {
-            if !p.qty.is_finite() || !p.mark_price.is_finite() {
+            if !p.qty.is_finite() {
                 return None;
             }
-            let notional = (p.qty * p.mark_price).abs();
+            let ref_px = if p.mark_price.is_finite() && p.mark_price > 0.0 {
+                p.mark_price
+            } else if p.entry_price.is_finite() && p.entry_price > 0.0 {
+                p.entry_price
+            } else {
+                return None;
+            };
+            let notional = (p.qty * ref_px).abs();
             notional.is_finite().then_some(notional)
         })
         .sum();
@@ -715,13 +723,14 @@ pub fn compute_three_tier_leverage(
     let (effective_leverage, nominal_leverage) = if total_notional_usdt <= 1e-8 {
         (Some(0.0), Some(0.0))
     } else {
-        let eff = if dynamic_equity_usdt > 1.0 {
+        let eff = if dynamic_equity_usdt > MIN_EQUITY_FOR_LEVERAGE_USDT {
             let v = total_notional_usdt / dynamic_equity_usdt;
             v.is_finite().then_some(v)
         } else {
             None
         };
-        let nom = if static_wallet_raw > 1.0 && static_wallet_raw.is_finite() {
+        let nom = if static_wallet_raw > MIN_EQUITY_FOR_LEVERAGE_USDT && static_wallet_raw.is_finite()
+        {
             let v = total_notional_usdt / static_wallet_raw;
             v.is_finite().then_some(v)
         } else {
@@ -1031,8 +1040,9 @@ pub fn diff_positions_for_alerts(
                     cooldown_key: format!("trader:{portfolio_id}:{symbol}:{side:?}:entry"),
                     title: format!("[{nickname}] {symbol} 新开{side_cn} {:.4}", c_pos.qty),
                     summary: format!(
-                        "开仓均价 {:.4} · 标记价 {:.4}",
-                        c_pos.entry_price, c_pos.mark_price
+                        "开仓均价 {} · 标记价 {}",
+                        crate::format_smart_price(c_pos.entry_price, None, Some(symbol)),
+                        crate::format_smart_price(c_pos.mark_price, None, Some(symbol))
                     ),
                     symbol: Some(symbol.clone()),
                     timestamp_ms: now_ms,
@@ -1049,8 +1059,10 @@ pub fn diff_positions_for_alerts(
                         cooldown_key: format!("trader:{portfolio_id}:{symbol}:{side:?}:entry"),
                         title: format!("[{nickname}] {symbol} 加仓做{side_cn} +{delta:.4}"),
                         summary: format!(
-                            "总持仓 {:.4} -> {:.4} · 最新均价 {:.4}",
-                            p_pos.qty, c_pos.qty, c_pos.entry_price
+                            "总持仓 {:.4} -> {:.4} · 最新均价 {}",
+                            p_pos.qty,
+                            c_pos.qty,
+                            crate::format_smart_price(c_pos.entry_price, None, Some(symbol))
                         ),
                         symbol: Some(symbol.clone()),
                         timestamp_ms: now_ms,
@@ -1087,7 +1099,10 @@ pub fn diff_positions_for_alerts(
                 severity,
                 cooldown_key: format!("trader:{portfolio_id}:{symbol}:{side:?}:exit"),
                 title: format!("[{nickname}] {symbol} 清仓平{side_cn} {:.4}", p_pos.qty),
-                summary: format!("原开仓均价 {:.4} 已全部平出", p_pos.entry_price),
+                summary: format!(
+                    "原开仓均价 {} 已全部平出",
+                    crate::format_smart_price(p_pos.entry_price, None, Some(symbol))
+                ),
                 symbol: Some(symbol.clone()),
                 timestamp_ms: now_ms,
             });
@@ -2141,5 +2156,85 @@ mod tests {
         }];
         let res_hedge = reconstruct_hidden_positions(&orders_hedge, &pos_hist_hedge, &marks);
         assert!(res_hedge.is_empty(), "hedge mode SHORT close must never open Long, got {res_hedge:?}");
+    }
+
+    #[test]
+    fn test_issue_428_micro_equity_leverage_and_smart_alert_prices() {
+        // 1) $0.80 dynamic equity holding $5.0 DOGE position -> 6.25x (not truncated to None)
+        let doge_pos = TraderPosition {
+            symbol: "DOGEUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 25.0,
+            entry_price: 0.20,
+            mark_price: 0.20,
+            unrealized_pnl: 0.0,
+            roe_pct: 0.0,
+            leverage: Some(10),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        };
+        let lev = compute_three_tier_leverage(0.80, std::slice::from_ref(&doge_pos));
+        assert!(
+            (lev.effective_leverage.expect("0.80 USDT equity must compute effective leverage") - 6.25).abs() < 1e-6
+        );
+        assert!(
+            (lev.nominal_leverage.expect("0.80 USDT wallet must compute nominal leverage") - 6.25).abs() < 1e-6
+        );
+
+        // 2) <= 0.01 USDT ultra-low equity cliff still returns None for house-money protection
+        let cliff_lev = compute_three_tier_leverage(0.01, std::slice::from_ref(&doge_pos));
+        assert!(cliff_lev.effective_leverage.is_none());
+
+        // 3) mark_price <= 0 falls back to entry_price in notional calculation
+        let missing_mark_pos = TraderPosition {
+            mark_price: 0.0,
+            ..doge_pos.clone()
+        };
+        let fallback_lev = compute_three_tier_leverage(0.80, &[missing_mark_pos]);
+        assert!(
+            (fallback_lev.total_notional_usdt - 5.0).abs() < 1e-6,
+            "mark_price<=0 must fall back to entry_price*qty=5.0, got {}",
+            fallback_lev.total_notional_usdt
+        );
+
+        // 4) diff_positions_for_alerts preserves sub-cent Meme coin precision (never 0.0037 or 0.0000)
+        let pepe_pos = TraderPosition {
+            symbol: "1000PEPEUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 10000.0,
+            entry_price: 0.00368524,
+            mark_price: 0.00371234,
+            unrealized_pnl: 0.271,
+            roe_pct: 7.35,
+            leverage: Some(10),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        };
+        let open_alerts = diff_positions_for_alerts("p1", "测试员", &[], std::slice::from_ref(&pepe_pos), false, 1_000);
+        assert_eq!(open_alerts.len(), 1);
+        assert!(
+            open_alerts[0].summary.contains("0.0036852") && open_alerts[0].summary.contains("0.0037123"),
+            "1000PEPEUSDT alert must keep 7-decimal precision, got: {}",
+            open_alerts[0].summary
+        );
+
+        let micro_pos = TraderPosition {
+            symbol: "PEPEUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 1_000_000.0,
+            entry_price: 0.00001852,
+            mark_price: 0.00001910,
+            unrealized_pnl: 0.58,
+            roe_pct: 3.13,
+            leverage: Some(10),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        };
+        let micro_alerts = diff_positions_for_alerts("p1", "测试员", &[micro_pos], &[], false, 2_000);
+        assert!(
+            micro_alerts[0].summary.contains("0.00001852"),
+            "sub-0.00005 coin close alert must not collapse to 0.0000, got: {}",
+            micro_alerts[0].summary
+        );
     }
 }

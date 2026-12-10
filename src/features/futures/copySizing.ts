@@ -11,6 +11,10 @@ const KNOWN_SYMBOL_SPEC_SYMBOLS = new Set([
   'BTCUSDC',
   'ETHUSDT',
   'ETHUSDC',
+  'BCHUSDT',
+  'LTCUSDT',
+  'ETCUSDT',
+  'LINKUSDT',
   'SOLUSDT',
   'BNBUSDT',
   'CLUSDT',
@@ -97,7 +101,7 @@ export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
       quantity_precision: 3,
     };
   }
-  if (sym === 'ETHUSDT' || sym === 'ETHUSDC') {
+  if (sym === 'ETHUSDT' || sym === 'ETHUSDC' || sym === 'BCHUSDT' || sym === 'LTCUSDT') {
     return {
       symbol: sym,
       base_asset: baseAsset,
@@ -108,6 +112,19 @@ export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
       min_notional: 20,
       price_precision: 2,
       quantity_precision: 3,
+    };
+  }
+  if (sym === 'ETCUSDT' || sym === 'LINKUSDT') {
+    return {
+      symbol: sym,
+      base_asset: baseAsset,
+      quote_asset: quoteAsset,
+      tick_size: 0.001,
+      step_size: 0.01,
+      min_qty: 0.01,
+      min_notional: 20,
+      price_precision: 3,
+      quantity_precision: 2,
     };
   }
   if (
@@ -129,7 +146,7 @@ export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
       quantity_precision: 2,
     };
   }
-  if (sym === 'DOGEUSDT' || sym === '1000BONKUSDT' || sym === '1000FLOKIUSDT') {
+  if (sym === 'DOGEUSDT' || sym === '1000FLOKIUSDT' || sym === '1000LUNCUSDT') {
     return {
       symbol: sym,
       base_asset: baseAsset,
@@ -155,12 +172,20 @@ export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
       quantity_precision: 1,
     };
   }
-  if (
-    sym === '1000PEPEUSDT' ||
-    sym === '1000SHIBUSDT' ||
-    sym === '1000LUNCUSDT' ||
-    sym === 'NEIROUSDT'
-  ) {
+  if (sym === '1000SHIBUSDT' || sym === '1000BONKUSDT') {
+    return {
+      symbol: sym,
+      base_asset: baseAsset,
+      quote_asset: quoteAsset,
+      tick_size: 0.000001,
+      step_size: 1,
+      min_qty: 1,
+      min_notional: 5,
+      price_precision: 6,
+      quantity_precision: 0,
+    };
+  }
+  if (sym === '1000PEPEUSDT' || sym === 'NEIROUSDT') {
     return {
       symbol: sym,
       base_asset: baseAsset,
@@ -325,7 +350,7 @@ export function summarizeBenchmarkSymbolPositions(
 /**
  * Computes the benchmark trader's effective leverage for a single symbol
  * (`position_notional / margin_balance`), returning `null` when position notional
- * is unavailable/non-positive or margin balance is `<= 1.0` USDT (aligning with
+ * is unavailable/non-positive or margin balance is `<= 0.01` USDT (aligning with
  * Rust `compute_three_tier_leverage` house-money `∞` protection).
  */
 export function computeSymbolEffectiveLeverage(
@@ -337,7 +362,7 @@ export function computeSymbolEffectiveLeverage(
     !Number.isFinite(positionNotionalUsdt) ||
     positionNotionalUsdt <= 0 ||
     !Number.isFinite(marginBalanceUsdt) ||
-    marginBalanceUsdt <= 1.0
+    marginBalanceUsdt <= 0.01
   ) {
     return null;
   }
@@ -382,7 +407,7 @@ export function calculateCopySizing(
 
   const hasValidTraderMargin =
     Number.isFinite(input.trader_margin_balance_usdt) && input.trader_margin_balance_usdt > 0;
-  const hasUltraLowEquityMargin = hasValidTraderMargin && input.trader_margin_balance_usdt <= 1.0;
+  const hasUltraLowEquityMargin = hasValidTraderMargin && input.trader_margin_balance_usdt <= 0.01;
   const symbolEffLev = computeSymbolEffectiveLeverage(
     input.trader_position_notional_usdt,
     input.trader_margin_balance_usdt,
@@ -398,7 +423,7 @@ export function calculateCopySizing(
     if (!hasValidTraderMargin) {
       return invalidResult('对标带单员保证金余额无效，无法计算本币等效杠杆');
     }
-    // House-money / ultra-low equity (0 < margin <= 1.0): align with Rust `∞` conservative 1.00x cap.
+    // House-money / ultra-low equity (0 < margin <= 0.01): align with Rust `∞` conservative 1.00x cap.
     targetLeverage = hasUltraLowEquityMargin ? 1 : input.trader_effective_leverage;
   } else if (
     !Number.isFinite(input.trader_effective_leverage) ||

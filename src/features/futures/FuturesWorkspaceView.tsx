@@ -1578,7 +1578,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
           symbolEffLev === null &&
           activeBenchSnap &&
           activeBenchSnap.margin_balance_usdt > 0 &&
-          activeBenchSnap.margin_balance_usdt <= 1.0 && (
+          activeBenchSnap.margin_balance_usdt <= 0.01 && (
             <div
               style={{
                 fontSize: 11,
@@ -1590,7 +1590,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
                 padding: '6px 8px',
               }}
             >
-              该带单员持仓中但保证金余额 ≤ 1.00 USDT（纯浮盈/零净值高危 ∞ 状态），算仓已按 1.00x 保守估算，请谨慎核对爆仓风险
+              该带单员持仓中但保证金余额 ≤ 0.01 USDT（纯浮盈/零净值高危 ∞ 状态），算仓已按 1.00x 保守估算，请谨慎核对爆仓风险
             </div>
           )}
         {activeBenchSymSummary.isHedge && (

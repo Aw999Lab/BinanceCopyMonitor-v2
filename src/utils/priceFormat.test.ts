@@ -99,7 +99,7 @@ describe('priceFormat', () => {
 
     expect(formatSymbolPrice(0.0000123, 'MICROCOINUSDT')).toBe('0.00001230');
     expect(formatSymbolPrice(0.0002512, 'NEIROUSDT')).toBe('0.0002512');
-    expect(formatSymbolPrice(0.00025, '1000SHIBUSDT')).toBe('0.0002500');
+    expect(formatSymbolPrice(0.00025, '1000SHIBUSDT')).toBe('0.000250');
     expect(formatSmartQty(0.0004, 'BTCUSDT')).toBe('0.0004');
     expect(formatSmartQty(-0.0000001, 'BTCUSDT')).toBe('0.000000');
     expect(formatSmartQty(0.004, 'MICROCOINUSDT', 1)).toBe('0.0040');
@@ -111,6 +111,8 @@ describe('priceFormat', () => {
     expect(formatSmartQty(50, '1000PEPEUSDT')).toBe('50');
     expect(formatSmartQty(150.125, 'BCHUSDT')).toBe('150.125');
     expect(formatSmartQty(0, 'BCHUSDT')).toBe('0.000');
+    expect(formatSmartQty(150.125, 'ORDIUSDT')).toBe('150.125');
+    expect(formatSmartQty(0, 'ORDIUSDT')).toBe('0.000');
     expect(formatCompactUsd(999_999)).toBe('1.00M');
     expect(formatCompactUsd(999_999_999)).toBe('1.00B');
     expect(formatCompactUsd(999.6)).toBe('1.0K');
