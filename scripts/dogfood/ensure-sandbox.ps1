@@ -18,7 +18,10 @@ $TmpDir = Join-Path $RunsRoot "tmp"
 New-Item -ItemType Directory -Force -Path $RunsRoot, $TmpDir | Out-Null
 
 . (Join-Path $PSScriptRoot "lib\concurrency.ps1")
-. (Join-Path $PSScriptRoot "lib\cleanup.ps1")
+$cleanupLib = Join-Path $PSScriptRoot "lib\cleanup.ps1"
+if (Test-Path -LiteralPath $cleanupLib) {
+    . $cleanupLib
+}
 $pwshPath = Resolve-SystemPwsh
 $nodePath = Resolve-SystemNode
 if (-not (Ensure-DogfoodNodeDeps -RepoRoot $RepoRoot -NodePath $nodePath)) {
@@ -87,7 +90,9 @@ try {
         throw "launch-smoke failed (exit=$($sp.ExitCode)): $outText`n$errText"
     }
 } finally {
-    Clear-DogfoodStaleArtifacts -RunsRoot $RunsRoot
+    if (Get-Command Clear-DogfoodStaleArtifacts -ErrorAction SilentlyContinue) {
+        Clear-DogfoodStaleArtifacts -RunsRoot $RunsRoot
+    }
 }
 
 & $nodePath (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 10000 --require-sandbox | Out-Null

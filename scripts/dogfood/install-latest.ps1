@@ -13,7 +13,10 @@ $ErrorActionPreference = "Stop"
 $usePortable = -not $Installer
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $PSScriptRoot "lib\concurrency.ps1")
-. (Join-Path $PSScriptRoot "lib\cleanup.ps1")
+$cleanupLib = Join-Path $PSScriptRoot "lib\cleanup.ps1"
+if (Test-Path -LiteralPath $cleanupLib) {
+    . $cleanupLib
+}
 
 function Assert-ReleaseAssetSha256 {
     param(
@@ -136,7 +139,9 @@ if ($usePortable) {
             # Ignore process enumeration failure during cleanup
         }
     }
-    Clear-DogfoodStaleArtifacts -RunsRoot $RunsDir -PreserveBinTags $preserveTags.ToArray() -PruneUnusedBins
+    if (Get-Command Clear-DogfoodStaleArtifacts -ErrorAction SilentlyContinue) {
+        Clear-DogfoodStaleArtifacts -RunsRoot $RunsDir -PreserveBinTags $preserveTags.ToArray() -PruneUnusedBins
+    }
 
     $state = [ordered]@{
         tag = $targetTag
@@ -239,7 +244,9 @@ try {
 }
 
 $exePath = Resolve-InstalledExe -Product $productName
-Clear-DogfoodStaleArtifacts -RunsRoot $RunsDir
+if (Get-Command Clear-DogfoodStaleArtifacts -ErrorAction SilentlyContinue) {
+    Clear-DogfoodStaleArtifacts -RunsRoot $RunsDir
+}
 if (-not $exePath) {
     throw "Installed binary binance-copy-monitor.exe not found under LOCALAPPDATA or ProgramFiles for product '$productName'"
 }
