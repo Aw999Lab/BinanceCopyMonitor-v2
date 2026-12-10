@@ -47,7 +47,8 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
           }
         },
         () => {},
-      );
+      )
+      ?.catch(() => {});
 
     void bridge
       .onAlertEvent((ev) => {
@@ -62,7 +63,8 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
           }
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     void bridge
       .onAlertToastSilentUpdate((ev) => {
@@ -77,7 +79,8 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
           }
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     return () => {
       mounted = false;

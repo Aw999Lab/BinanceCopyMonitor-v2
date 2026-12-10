@@ -7,7 +7,7 @@ use bcm_core::{
 };
 use futures_util::{SinkExt, StreamExt};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -38,6 +38,29 @@ pub const DEFAULT_FSTREAM_WS_BASES: &[&str] = &[
 
 const DEFAULT_WS_IDLE_ROTATE: Duration = Duration::from_secs(20);
 static WS_PREFER_FALLBACK_PROXY: AtomicBool = AtomicBool::new(false);
+static WS_JITTER_STATE: AtomicU64 = AtomicU64::new(0);
+
+fn jittered_ws_backoff_duration(backoff_ms: u64) -> Duration {
+    let seed = WS_JITTER_STATE.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x517c_c1b7_2722_0a95);
+    let mut z = seed ^ nanos.rotate_left(13);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z ^= z >> 31;
+    let max_extra = (backoff_ms / 4).max(40);
+    let extra = z % (max_extra + 1);
+    Duration::from_millis(backoff_ms.saturating_add(extra))
+}
+
+fn configure_ws_tcp_stream(tcp: &TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(20))
+        .with_interval(Duration::from_secs(5));
+    let _ = socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive);
+}
 
 /// Connection and packet-reception telemetry for the full-market anomaly & liquidation WS stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -358,7 +381,7 @@ pub fn spawn_futures_market_ws_stream(
                     {
                         tokio::select! {
                             _ = cancel.cancelled() => break,
-                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                            _ = tokio::time::sleep(jittered_ws_backoff_duration(backoff_ms)) => {}
                         }
                         backoff_ms = (backoff_ms * 2).min(10_000);
                     }
@@ -366,7 +389,7 @@ pub fn spawn_futures_market_ws_stream(
                 Err(_) => {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        _ = tokio::time::sleep(jittered_ws_backoff_duration(backoff_ms)) => {}
                     }
                     backoff_ms = (backoff_ms * 2).min(10_000);
                 }
@@ -723,7 +746,7 @@ pub fn spawn_anomaly_ws_stream_with_idle_timeout_and_status(
                     if !received_any_frame && connected_at_instant.elapsed() < Duration::from_secs(1) {
                         tokio::select! {
                             _ = cancel.cancelled() => break,
-                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                            _ = tokio::time::sleep(jittered_ws_backoff_duration(backoff_ms)) => {}
                         }
                         backoff_ms = (backoff_ms * 2).min(10_000);
                     }
@@ -737,7 +760,7 @@ pub fn spawn_anomaly_ws_stream_with_idle_timeout_and_status(
                     });
                     tokio::select! {
                         _ = cancel.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        _ = tokio::time::sleep(jittered_ws_backoff_duration(backoff_ms)) => {}
                     }
                     backoff_ms = (backoff_ms * 2).min(10_000);
                 }
@@ -1017,6 +1040,7 @@ async fn connect_ws_via_http_or_https_proxy(
     let tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
         .await
         .map_err(|e| format!("proxy connect failed: {e}"))?;
+    configure_ws_tcp_stream(&tcp);
 
     let mut stream = if proxy.scheme == ProxyScheme::Https {
         ensure_rustls_provider();
@@ -1083,6 +1107,7 @@ async fn connect_ws_via_socks5_proxy(
     let mut tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
         .await
         .map_err(|e| format!("socks5 proxy connect failed: {e}"))?;
+    configure_ws_tcp_stream(&tcp);
 
     let has_creds = proxy.username.is_some() || proxy.password.is_some();
     if has_creds {
@@ -1229,6 +1254,7 @@ async fn connect_ws_direct(
     let tcp = TcpStream::connect((dst_host.as_str(), dst_port))
         .await
         .map_err(|e| format!("ws direct tcp connect failed: {e}"))?;
+    configure_ws_tcp_stream(&tcp);
     let (ws, _) = tokio_tungstenite::client_async_tls(target_url, WsUnderlyingStream::Tcp(tcp))
         .await
         .map_err(|e| format!("ws direct handshake failed: {e}"))?;
@@ -1479,7 +1505,7 @@ pub fn spawn_mini_ticker_stream_with_idle_timeout(
                     {
                         tokio::select! {
                             _ = shutdown.cancelled() => break,
-                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                            _ = tokio::time::sleep(jittered_ws_backoff_duration(backoff_ms)) => {}
                         }
                         backoff_ms = (backoff_ms * 2).min(10_000);
                     }
@@ -1487,7 +1513,7 @@ pub fn spawn_mini_ticker_stream_with_idle_timeout(
                 Err(_) => {
                     tokio::select! {
                         _ = shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        _ = tokio::time::sleep(jittered_ws_backoff_duration(backoff_ms)) => {}
                     }
                     backoff_ms = (backoff_ms * 2).min(10_000);
                 }

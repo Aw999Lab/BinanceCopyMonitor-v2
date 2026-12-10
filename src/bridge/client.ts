@@ -664,7 +664,26 @@ const rawDefaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<RuntimeProfileInfo>('get_runtime_profile');
     }
-    return { profile: null, sandbox: false, has_alert_overlay: false, app_version: '' };
+    return {
+      profile: null,
+      sandbox: false,
+      has_alert_overlay: false,
+      app_version: '',
+      db_degraded: false,
+    };
+  },
+
+  async retryOpenPersistentDb() {
+    if (isTauriRuntime()) {
+      return invoke<RuntimeProfileInfo>('retry_open_persistent_db');
+    }
+    return {
+      profile: null,
+      sandbox: false,
+      has_alert_overlay: false,
+      app_version: '',
+      db_degraded: false,
+    };
   },
 
   async getStrategyState() {

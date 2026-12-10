@@ -80,6 +80,12 @@ interface DrawerProps {
   onClose: () => void;
   settings: AppSettings;
   settingsReady?: boolean;
+  settingsLoadError?: string | null;
+  onRetryLoadSettings?: () => void;
+  onUnlockDefaultSettings?: () => void;
+  dbDegraded?: boolean;
+  dbErrorSummary?: string | null;
+  onRetryOpenDb?: () => void;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   bridge: BcmBridge;
   initialEndpoints?: EndpointHealth[];
@@ -107,6 +113,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   onClose,
   settings,
   settingsReady = true,
+  settingsLoadError = null,
+  onRetryLoadSettings,
+  onUnlockDefaultSettings,
+  dbDegraded = false,
+  dbErrorSummary = null,
+  onRetryOpenDb,
   onSaveSettings,
   bridge,
   initialEndpoints,
@@ -784,21 +796,82 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         </div>
 
         <div className="bn-drawer-body">
-        {!settingsReady && (
+        {dbDegraded && (
           <div
-            role="status"
+            role="alert"
             style={{
               margin: '12px 18px 0',
-              padding: '8px 12px',
+              padding: '10px 12px',
               borderRadius: 6,
-              background: 'var(--color-CardBg)',
-              border: '1px solid var(--color-Line)',
-              color: 'var(--color-SecondaryText)',
+              background: 'rgba(246, 70, 93, 0.12)',
+              border: '1px solid var(--color-Sell)',
+              color: 'var(--color-Sell)',
               fontSize: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
             }}
           >
-            正在读取本地已保存配置，就绪后即可修改...
+            <div>
+              本地数据库处于只读保护模式：{dbErrorSummary ?? '磁盘数据库启动加锁失败'}
+              。为防止配置或密钥在退出后丢失，当前写入已暂停。
+            </div>
+            {onRetryOpenDb && (
+              <div>
+                <button type="button" className="bn-tiny-btn" onClick={onRetryOpenDb}>
+                  重试打开磁盘库
+                </button>
+              </div>
+            )}
           </div>
+        )}
+        {!settingsReady && (
+          settingsLoadError ? (
+            <div
+              role="alert"
+              style={{
+                margin: '12px 18px 0',
+                padding: '10px 12px',
+                borderRadius: 6,
+                background: 'rgba(246, 70, 93, 0.12)',
+                border: '1px solid var(--color-Sell)',
+                color: 'var(--color-Sell)',
+                fontSize: 12,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <div>本地配置读取失败：{settingsLoadError}</div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {onRetryLoadSettings && (
+                  <button type="button" className="bn-tiny-btn" onClick={onRetryLoadSettings}>
+                    重试读取
+                  </button>
+                )}
+                {onUnlockDefaultSettings && (
+                  <button type="button" className="bn-tiny-btn" onClick={onUnlockDefaultSettings}>
+                    使用默认配置恢复解锁
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div
+              role="status"
+              style={{
+                margin: '12px 18px 0',
+                padding: '8px 12px',
+                borderRadius: 6,
+                background: 'var(--color-CardBg)',
+                border: '1px solid var(--color-Line)',
+                color: 'var(--color-SecondaryText)',
+                fontSize: 12,
+              }}
+            >
+              正在读取本地已保存配置，就绪后即可修改...
+            </div>
+          )
         )}
         {feedbackMsg && (
           <div

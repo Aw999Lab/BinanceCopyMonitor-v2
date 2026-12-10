@@ -283,6 +283,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "ts-rs",
+ "windows-sys 0.59.0",
  "zeroize",
 ]
 
@@ -300,6 +301,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",

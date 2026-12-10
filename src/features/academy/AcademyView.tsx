@@ -13,7 +13,13 @@ interface AcademyViewProps {
 }
 
 const STORAGE_KEY = 'bcm_academy_completed_v1';
+const ACADEMY_STORAGE_VERSION = 1;
 const VALID_LESSON_IDS = new Set(ACADEMY_LESSONS.map((lesson) => lesson.id));
+
+interface AcademyStorageEnvelope {
+  version: number;
+  completedIds: string[];
+}
 
 function sanitizeCompletedIds(rawList: unknown[]): string[] {
   const seen = new Set<string>();
@@ -46,22 +52,51 @@ function filterAcademyLessons(
   });
 }
 
-function loadCompletedIds(): string[] {
-  if (typeof window === 'undefined' || !window.localStorage) return [];
+export function parseCompletedIdsRaw(raw: string | null): {
+  ids: string[];
+  parseFailed: boolean;
+} {
+  if (!raw) return { ids: [], parseFailed: false };
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? sanitizeCompletedIds(parsed) : [];
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return { ids: sanitizeCompletedIds(parsed), parseFailed: false };
+    }
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      Array.isArray((parsed as Partial<AcademyStorageEnvelope>).completedIds)
+    ) {
+      return {
+        ids: sanitizeCompletedIds((parsed as AcademyStorageEnvelope).completedIds),
+        parseFailed: false,
+      };
+    }
+    return { ids: [], parseFailed: true };
   } catch {
-    return [];
+    return { ids: [], parseFailed: true };
+  }
+}
+
+function loadCompletedIdsState(): { ids: string[]; parseFailed: boolean } {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return { ids: [], parseFailed: false };
+  }
+  try {
+    return parseCompletedIdsRaw(window.localStorage.getItem(STORAGE_KEY));
+  } catch {
+    return { ids: [], parseFailed: true };
   }
 }
 
 function saveCompletedIds(ids: string[]) {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(ids));
+    const payload: AcademyStorageEnvelope = {
+      version: ACADEMY_STORAGE_VERSION,
+      completedIds: sanitizeCompletedIds(ids),
+    };
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
   } catch {
     // Ignore storage quota / sandbox restrictions
   }
@@ -71,15 +106,35 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
   const [trackFilter, setTrackFilter] = useState<'all' | AcademyTrack>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string>(ACADEMY_LESSONS[0].id);
-  const [completedIds, setCompletedIds] = useState<string[]>(() => loadCompletedIds());
+  const initialStorageRef = useRef<{ ids: string[]; parseFailed: boolean } | null>(null);
+  if (initialStorageRef.current === null) {
+    initialStorageRef.current = loadCompletedIdsState();
+  }
+  const [completedIds, setCompletedIds] = useState<string[]>(() => initialStorageRef.current!.ids);
   const [quizSelection, setQuizSelection] = useState<Record<string, number>>({});
   const syllabusRef = useRef<HTMLElement | null>(null);
   const lessonButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const didMountRef = useRef(false);
+  const userMutatedRef = useRef(false);
 
   useEffect(() => {
+    if (!userMutatedRef.current) {
+      return;
+    }
     saveCompletedIds(completedIds);
   }, [completedIds]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== STORAGE_KEY) return;
+      const incoming = parseCompletedIdsRaw(ev.newValue);
+      if (incoming.parseFailed) return;
+      setCompletedIds((prev) => sanitizeCompletedIds([...prev, ...incoming.ids]));
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
   const filteredLessons = useMemo(
     () => filterAcademyLessons(trackFilter, searchQuery),
@@ -146,12 +201,14 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
   );
 
   const toggleCompleted = (id: string) => {
+    userMutatedRef.current = true;
     setCompletedIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
     );
   };
 
   const markCompletedAndNext = (currentId: string, nextId: string) => {
+    userMutatedRef.current = true;
     setCompletedIds((prev) => (prev.includes(currentId) ? prev : [...prev, currentId]));
     selectLesson(nextId);
   };

@@ -22,15 +22,17 @@ pub enum PortfolioStatus {
     Closed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum PositionSideLabel {
+    #[default]
     Long,
     Short,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub struct RawOrderFill {
@@ -46,7 +48,8 @@ pub struct RawOrderFill {
     pub order_update_time_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub struct RawPositionHistory {
@@ -67,7 +70,8 @@ pub struct RawPositionHistory {
     pub update_time_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub struct TraderPosition {
@@ -83,7 +87,8 @@ pub struct TraderPosition {
     pub is_hidden_penetrated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub struct ThreeTierLeverage {
@@ -95,10 +100,11 @@ pub struct ThreeTierLeverage {
     pub effective_leverage: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum TimelineActionKind {
+    #[default]
     OpenEntry,
     AddPosition,
     ReduceTakeProfit,
@@ -106,7 +112,8 @@ pub enum TimelineActionKind {
     FullClose,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub struct TimelineNode {
@@ -599,15 +606,12 @@ fn push_or_merge_timeline_node(
     avg_cost_after: f64,
     merge_window_ms: i64,
 ) {
-    let can_merge = nodes.last().is_some_and(|prev| {
+    if let Some(prev) = nodes.last_mut().filter(|prev| {
         prev.symbol == sym
             && prev.side == side
             && is_entry_kind(prev.action) == is_entry_kind(step_action)
             && (ts - prev.end_time_ms) <= merge_window_ms
-    });
-
-    if can_merge {
-        let prev = nodes.last_mut().expect("checked last");
+    }) {
         let combined_qty = prev.total_qty + step_qty;
         prev.avg_price = if combined_qty > 1e-12 {
             (prev.total_qty * prev.avg_price + step_qty * avg_price) / combined_qty
@@ -1454,5 +1458,58 @@ mod tests {
             "must NOT overwrite replayed entry_price with lifetime ph.avg_cost (71940.17), got {}",
             open[0].entry_price
         );
+    }
+
+    #[test]
+    fn test_timeline_node_merge_and_legacy_json_serde_defaults() {
+        let mut nodes = Vec::new();
+        push_or_merge_timeline_node(
+            &mut nodes,
+            "1".into(),
+            "BTCUSDT".into(),
+            PositionSideLabel::Long,
+            TimelineActionKind::OpenEntry,
+            1_000,
+            1.0,
+            50_000.0,
+            0.0,
+            0.0,
+            1.0,
+            50_000.0,
+            15_000,
+        );
+        push_or_merge_timeline_node(
+            &mut nodes,
+            "2".into(),
+            "BTCUSDT".into(),
+            PositionSideLabel::Long,
+            TimelineActionKind::AddPosition,
+            5_000,
+            1.0,
+            52_000.0,
+            0.0,
+            1.0,
+            2.0,
+            51_000.0,
+            15_000,
+        );
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].fill_count, 2);
+        assert!((nodes[0].avg_price - 51_000.0).abs() < 1e-6);
+
+        let partial_pos: TraderPosition = serde_json::from_str(r#"{"symbol":"BTCUSDT"}"#)
+            .expect("partial TraderPosition JSON must deserialize with defaults");
+        assert_eq!(partial_pos.symbol, "BTCUSDT");
+        assert_eq!(partial_pos.side, PositionSideLabel::Long);
+        assert!(!partial_pos.is_hidden_penetrated);
+
+        let partial_node: TimelineNode = serde_json::from_str(r#"{"id":"n1"}"#)
+            .expect("partial TimelineNode JSON must deserialize with defaults");
+        assert_eq!(partial_node.id, "n1");
+        assert_eq!(partial_node.action, TimelineActionKind::OpenEntry);
+
+        let partial_lev: ThreeTierLeverage = serde_json::from_str("{}")
+            .expect("empty ThreeTierLeverage JSON must deserialize with defaults");
+        assert_eq!(partial_lev.static_wallet_usdt, 0.0);
     }
 }

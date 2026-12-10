@@ -100,7 +100,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
     }
 
     let futures_client = state.futures_client().await;
-    let storage_for_secrets = state.storage.clone();
+    let storage_for_secrets = state.active_storage();
     let (ai_key_res, tn_key_res, tn_sec_res) = tokio::task::spawn_blocking(move || {
         (
             storage_for_secrets
@@ -183,7 +183,16 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                 {
                     Ok((rec_changed, untracked)) => {
                         if rec_changed {
-                            changed = true;
+                            if let Err(err) = state.persist_strategy_state().await {
+                                eprintln!("[bcm-app] strategy_worker failed to persist reconciled state: {err}");
+                                state
+                                    .append_strategy_log(
+                                        "ERROR",
+                                        "SYSTEM",
+                                        format!("策略对账状态写盘失败: {err}"),
+                                    )
+                                    .await;
+                            }
                         }
                         untracked_tn_syms = untracked;
                     }
@@ -338,6 +347,18 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
         .await;
         if sym_changed {
             changed = true;
+            if !epoch_stale(state, Some(start_epoch)) {
+                if let Err(err) = state.persist_strategy_state().await {
+                    eprintln!("[bcm-app] strategy_worker failed to persist per-symbol state for {sym}: {err}");
+                    state
+                        .append_strategy_log(
+                            "ERROR",
+                            sym,
+                            format!("单标的策略状态即时写盘失败: {err}"),
+                        )
+                        .await;
+                }
+            }
             if state.paper_portfolio.read().await.kill_switch_triggered {
                 break;
             }
@@ -863,6 +884,12 @@ pub(crate) async fn process_symbol_bars_with_options(
             expected_epoch,
         )
         .await;
+        if cfg.mode == ExecutionMode::BinanceTestnet
+            && !state.is_sandbox()
+            && !epoch_stale(state, expected_epoch)
+        {
+            let _ = state.persist_strategy_state().await;
+        }
     }
 
     if !should_abort_testnet_sync(state, expected_epoch).await {
@@ -2540,6 +2567,107 @@ mod tests {
         assert!(
             !dash.logs.iter().any(|l| l.message.contains("尚未配置")),
             "must NOT misreport decrypt error as missing secret"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_strategy_cycle_persists_per_symbol_immediately_without_waiting_full_loop() {
+        use bcm_binance::EndpointPool;
+        use bcm_core::ProxyMode;
+        use bcm_storage::{platform_cipher_for_db, Storage};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("strategy_per_sym.sqlite3");
+        let storage = Arc::new(
+            Storage::open(&db_path, platform_cipher_for_db(&db_path).expect("cipher"))
+                .expect("open disk storage"),
+        );
+        let state = Arc::new(AppCoreState::from_storage(storage).expect("from_storage"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let state_hook = state.clone();
+
+        // Build 60 valid Binance kline rows: [openTime, open, high, low, close, vol, closeTime, qVol, ...]
+        let mut rows = Vec::new();
+        for i in 0..60_i64 {
+            let p = 100.0 + (i as f64) * 0.4;
+            let open_ms = i * 60_000;
+            let close_ms = open_ms + 59_999;
+            rows.push(format!(
+                r#"[{open_ms},"{:.2}","{:.2}","{:.2}","{:.2}","1000.0",{close_ms},"100000.0",10,"500.0","50000.0","0"]"#,
+                p - 0.1,
+                p + 0.2,
+                p - 0.2,
+                p
+            ));
+        }
+        let klines_body = format!("[{}]", rows.join(","));
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let k_body = klines_body.clone();
+                let st = state_hook.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("exchangeInfo") {
+                        r#"{"symbols":[{"symbol":"BTCUSDT","pricePrecision":2,"quantityPrecision":3,"filters":[{"filterType":"LOT_SIZE","minQty":"0.001","stepSize":"0.001"},{"filterType":"MIN_NOTIONAL","notional":"5"}]}]}"#.to_string()
+                    } else if first_line.contains("symbol=ETHUSDT") {
+                        // Simulate interruption/reset while processing the 2nd symbol so the cycle aborts before loop end
+                        st.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+                        "[]".to_string()
+                    } else {
+                        k_body
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mock_pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("mock pool"),
+        );
+        *state.endpoint_pool.write().await = mock_pool;
+        {
+            let mut c = state.strategy_config.write().await;
+            c.auto_enabled = true;
+            c.symbols = vec!["BTCUSDT".into(), "ETHUSDT".into()];
+        }
+
+        assert!(
+            state
+                .active_storage()
+                .load_strategy_state()
+                .expect("load initial")
+                .is_none(),
+            "strategy_state table starts empty"
+        );
+
+        run_strategy_cycle_inner(None, &state).await;
+
+        let persisted = state
+            .active_storage()
+            .load_strategy_state()
+            .expect("load after cycle")
+            .expect("BTCUSDT must be persisted immediately even though ETHUSDT aborted mid-loop");
+        assert!(
+            persisted.1.contains("BTCUSDT"),
+            "persisted portfolio must record BTCUSDT bar progress: {}",
+            persisted.1
         );
     }
 }

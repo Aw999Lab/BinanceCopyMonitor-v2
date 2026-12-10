@@ -158,6 +158,14 @@ pub fn next_poll_anchor_after_error(now_ms: i64, err: &BinanceNetError) -> i64 {
     }
 }
 
+pub fn compute_copy_poller_global_throttle_ms(now_ms: i64, err: &BinanceNetError) -> Option<i64> {
+    if err.is_ip_banned() || err.is_rate_limited() {
+        Some(next_poll_anchor_after_error(now_ms, err))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn load_cached_snapshot(storage: &Storage, portfolio_id: &str) -> Option<TraderFullSnapshot> {
     storage
         .load_trader_snapshot_json(portfolio_id)
@@ -368,7 +376,7 @@ pub(crate) async fn process_polled_snapshot_with_kind(
             && last_db_persisted_ms.is_none_or(|t| now_ms.saturating_sub(t) >= 30_000));
 
     if should_persist {
-        let storage = state.storage.clone();
+        let storage = state.active_storage();
         let snap_for_db = reconciled.clone();
         let _ = tokio::task::spawn_blocking(move || {
             if let Ok(json_str) = serde_json::to_string(&snap_for_db) {
@@ -403,10 +411,20 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
         let mut last_polled: HashMap<String, i64> = HashMap::new();
         let mut last_full_hydration: HashMap<String, i64> = HashMap::new();
         let mut last_db_persisted: HashMap<String, i64> = HashMap::new();
+        let mut global_throttle_until_ms: i64 = 0;
 
         loop {
             if state.shutdown.is_cancelled() {
                 break;
+            }
+
+            let now_ms = current_epoch_ms();
+            if now_ms < global_throttle_until_ms {
+                let wait_ms = (global_throttle_until_ms - now_ms).clamp(50, 60_000) as u64;
+                tokio::select! {
+                    _ = state.shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => continue,
+                }
             }
 
             let watched = state.list_watched_traders_cached();
@@ -512,8 +530,15 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 let mut curr_snap = match fetch_res {
                     Ok(snap) => snap,
                     Err(err) => {
-                        let anchor = next_poll_anchor_after_error(current_epoch_ms(), &err);
+                        let err_now_ms = current_epoch_ms();
+                        let anchor = next_poll_anchor_after_error(err_now_ms, &err);
                         last_polled.insert(trader.portfolio_id.clone(), anchor);
+                        if let Some(global_until) =
+                            compute_copy_poller_global_throttle_ms(err_now_ms, &err)
+                        {
+                            global_throttle_until_ms = global_throttle_until_ms.max(global_until);
+                            break;
+                        }
                         continue;
                     }
                 };
@@ -898,8 +923,9 @@ mod tests {
         assert!(emit1);
         assert!(persist1);
 
-        let reads_after_first = state.storage.read_ops_count();
-        let writes_after_first = state.storage.write_ops_count();
+        let storage = state.active_storage();
+        let reads_after_first = storage.read_ops_count();
+        let writes_after_first = storage.write_ops_count();
 
         // Identical poll 1s later (only fetched_at_ms changed): 0 DB reads, 0 DB writes, 0 IPC emits
         let (_s2, emit2, persist2) =
@@ -908,8 +934,8 @@ mod tests {
                 .expect("unchanged");
         assert!(!emit2, "unchanged snapshot must not emit trader-snapshot-updated");
         assert!(!persist2, "unchanged snapshot must not write SQLite");
-        assert_eq!(state.storage.read_ops_count(), reads_after_first);
-        assert_eq!(state.storage.write_ops_count(), writes_after_first);
+        assert_eq!(storage.read_ops_count(), reads_after_first);
+        assert_eq!(storage.write_ops_count(), writes_after_first);
 
         // Mark-price-only tick 1s later (including margin_balance_usdt & static_wallet_usdt drift):
         // emits lightweight Delta IPC (not Full 300-order snapshot), throttles SQLite write (<30s)
@@ -922,8 +948,8 @@ mod tests {
                 .expect("mark tick");
         assert_eq!(kind3, SnapshotIpcKind::Delta);
         assert!(!persist3, "mark-price-only drift within 30s must not write SQLite");
-        assert_eq!(state.storage.read_ops_count(), reads_after_first);
-        assert_eq!(state.storage.write_ops_count(), writes_after_first);
+        assert_eq!(storage.read_ops_count(), reads_after_first);
+        assert_eq!(storage.write_ops_count(), writes_after_first);
 
         // Stale poll (older fetched_at_ms than latest_trader_snapshots) must be rejected
         assert!(
@@ -940,8 +966,8 @@ mod tests {
                 .expect("structural");
         assert_eq!(kind4, SnapshotIpcKind::Full);
         assert!(persist4);
-        assert_eq!(state.storage.read_ops_count(), reads_after_first);
-        assert_eq!(state.storage.write_ops_count(), writes_after_first + 1);
+        assert_eq!(storage.read_ops_count(), reads_after_first);
+        assert_eq!(storage.write_ops_count(), writes_after_first + 1);
     }
 
     #[test]
@@ -1100,5 +1126,24 @@ mod tests {
             "FragmentCoalescer::seen must stay capped under burst, got {}",
             guard.len()
         );
+    }
+
+    #[test]
+    fn test_copy_poller_global_throttle_activates_on_418_and_429() {
+        let ban_err = BinanceNetError::IpBanned {
+            message: "HTTP 418".into(),
+            cooldown_secs: 60,
+        };
+        assert_eq!(
+            compute_copy_poller_global_throttle_ms(10_000, &ban_err),
+            Some(40_000)
+        );
+        let rl_err = BinanceNetError::RateLimited("HTTP 429".into());
+        assert_eq!(
+            compute_copy_poller_global_throttle_ms(10_000, &rl_err),
+            Some(15_000)
+        );
+        let net_err = BinanceNetError::Transport("timeout".into());
+        assert_eq!(compute_copy_poller_global_throttle_ms(10_000, &net_err), None);
     }
 }

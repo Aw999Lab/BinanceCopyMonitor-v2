@@ -24,6 +24,104 @@ pub fn should_hide_on_window_close(label: &str) -> bool {
     label == "main"
 }
 
+pub fn should_hide_window_on_close(
+    label: &str,
+    sandbox_mode: bool,
+    tray_available: bool,
+) -> bool {
+    if sandbox_mode {
+        return false;
+    }
+    match label {
+        "alert-overlay" => true,
+        "main" => tray_available,
+        _ => false,
+    }
+}
+
+pub fn format_webview_startup_error_zh(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("0x800700aa")
+        || lower.contains("ebwebview")
+        || lower.contains("user data")
+        || lower.contains("in use")
+    {
+        format!(
+            "客户端界面启动失败：WebView2 数据目录（%LOCALAPPDATA%\\com.bcm.terminal\\EBWebView）正被其他进程占用或锁定。\n\n请先关闭残留的 binance-copy-monitor / msedgewebview2 进程后重试。\n\n技术详情：{err}"
+        )
+    } else if lower.contains("webview2")
+        || lower.contains("edge")
+        || lower.contains("runtime")
+        || lower.contains("0x80070002")
+    {
+        format!(
+            "客户端界面启动失败：未检测到可用的 Microsoft Edge WebView2 运行时。\n\n请安装或修复 Microsoft Edge WebView2 Runtime 后重新打开客户端。\n\n技术详情：{err}"
+        )
+    } else {
+        format!(
+            "客户端界面初始化失败，无法创建应用窗口。\n\n请检查显卡驱动或 WebView2 运行环境后重试。\n\n技术详情：{err}"
+        )
+    }
+}
+
+pub(crate) fn try_acquire_profile_lock(data_dir: &Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| format!("创建沙盒数据目录失败: {e}"))?;
+    let lock_path = data_dir.join("bcm-profile.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("打开沙盒互斥锁文件失败: {e}"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(
+            "同配置沙盒实例已在运行中，为防止多开踩踏同一个本地数据库，已阻止本次启动".to_string(),
+        ),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(format!("获取沙盒互斥锁失败: {e}"))
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn restore_desktop_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[cfg(all(desktop, windows, not(test)))]
+fn show_startup_error_dialog_windows(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let mut title_w: Vec<u16> = "BCM Terminal 启动失败".encode_utf16().collect();
+    title_w.push(0);
+    let mut body_w: Vec<u16> = message.encode_utf16().collect();
+    body_w.push(0);
+    // SAFETY: Null-terminated UTF-16 buffers valid for the synchronous MessageBoxW call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn handle_webview_build_failure(err: &str, is_sandbox: bool) {
+    let msg = format_webview_startup_error_zh(err);
+    eprintln!("[bcm-app] {msg}");
+    if !is_sandbox {
+        #[cfg(all(desktop, windows, not(test)))]
+        show_startup_error_dialog_windows(&msg);
+    }
+}
+
 pub fn runtime_profile_from(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() || trimmed.len() > 32 {
@@ -47,18 +145,18 @@ pub fn profile_data_dir(base: &Path, profile: Option<&str>) -> PathBuf {
 }
 
 #[cfg(desktop)]
-fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::CancellationToken) {
+fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::CancellationToken) -> bool {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     let Ok(show_item) = MenuItem::with_id(app, "show_main", "显示主界面", true, None::<&str>) else {
-        return;
+        return false;
     };
     let Ok(quit_item) = MenuItem::with_id(app, "quit_app", "退出程序", true, None::<&str>) else {
-        return;
+        return false;
     };
     let Ok(menu) = Menu::with_items(app, &[&show_item, &quit_item]) else {
-        return;
+        return false;
     };
 
     let mut builder = TrayIconBuilder::new()
@@ -71,18 +169,12 @@ fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::Cancellation
                 ..
             } = event
             {
-                if let Some(win) = tray.app_handle().get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                restore_desktop_main_window(tray.app_handle());
             }
         })
         .on_menu_event(move |app_handle, event| match event.id.as_ref() {
             "show_main" => {
-                if let Some(win) = app_handle.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                restore_desktop_main_window(app_handle);
             }
             "quit_app" => {
                 shutdown.cancel();
@@ -94,15 +186,23 @@ fn setup_desktop_tray(app: &tauri::App, shutdown: tokio_util::sync::Cancellation
     if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
     }
-    let _ = builder.build(app);
+    match builder.build(app) {
+        Ok(_) => true,
+        Err(err) => {
+            eprintln!("[bcm-app] failed to build desktop tray icon: {err}");
+            false
+        }
+    }
 }
 
 #[cfg(desktop)]
-fn setup_desktop_alert_overlay(app: &tauri::App) {
-    if app.get_webview_window("alert-overlay").is_some() {
-        return;
+pub(crate) fn build_desktop_alert_overlay_window(
+    app: &tauri::AppHandle,
+) -> Option<tauri::WebviewWindow> {
+    if let Some(existing) = app.get_webview_window("alert-overlay") {
+        return Some(existing);
     }
-    let _ = tauri::WebviewWindowBuilder::new(
+    match tauri::WebviewWindowBuilder::new(
         app,
         "alert-overlay",
         tauri::WebviewUrl::App("index.html#alert-overlay".into()),
@@ -118,7 +218,19 @@ fn setup_desktop_alert_overlay(app: &tauri::App) {
     .visible(false)
     .resizable(false)
     .focused(false)
-    .build();
+    .build()
+    {
+        Ok(win) => Some(win),
+        Err(err) => {
+            eprintln!("[bcm-app] failed to build alert-overlay window: {err}");
+            None
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn setup_desktop_alert_overlay(app: &tauri::App) {
+    let _ = build_desktop_alert_overlay_window(app.handle());
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -132,11 +244,7 @@ pub fn run() {
     let builder = {
         let b = if !is_sandbox {
             builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.unminimize();
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                restore_desktop_main_window(app);
             }))
         } else {
             builder
@@ -145,18 +253,22 @@ pub fn run() {
     };
 
     let setup_profile = active_profile.clone();
-    let app = builder
+    let app_build = builder
         .on_window_event(move |window, event| {
             #[cfg(not(desktop))]
             let _ = (window, event);
             #[cfg(desktop)]
             if let WindowEvent::CloseRequested { api, .. } = event {
-                let sandbox_mode = window
-                    .app_handle()
-                    .try_state::<Arc<AppCoreState>>()
+                let state_opt = window.app_handle().try_state::<Arc<AppCoreState>>();
+                let sandbox_mode = state_opt
+                    .as_ref()
                     .map(|s| s.is_sandbox())
                     .unwrap_or(is_sandbox);
-                if !sandbox_mode && should_hide_on_window_close(window.label()) {
+                let tray_available = state_opt
+                    .as_ref()
+                    .map(|s| s.is_tray_available())
+                    .unwrap_or(false);
+                if should_hide_window_on_close(window.label(), sandbox_mode, tray_available) {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -168,17 +280,32 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("com.bcm.terminal"));
             let data_dir = profile_data_dir(&base_data_dir, setup_profile.as_deref());
+            let profile_lock = if setup_profile.is_some() {
+                Some(try_acquire_profile_lock(&data_dir).map_err(|e| {
+                    eprintln!("[bcm-app] {e}");
+                    std::io::Error::other(e)
+                })?)
+            } else {
+                None
+            };
             let db_path = data_dir.join("bcm_v2.sqlite3");
 
-            let state = Arc::new(
-                AppCoreState::open_at(&db_path).unwrap_or_else(|err| {
+            let state = Arc::new(match AppCoreState::open_at(&db_path) {
+                Ok(s) => s,
+                Err(err) => {
                     eprintln!(
-                        "[bcm-app] failed to initialize persistent SQLite database ({err}); falling back to in-memory store"
+                        "[bcm-app] failed to initialize persistent SQLite database ({err}); entering read-only degraded in-memory mode"
                     );
-                    AppCoreState::new_in_memory()
-                        .expect("failed to initialize fallback in-memory state")
-                }),
-            );
+                    let fallback = AppCoreState::new_in_memory().map_err(|mem_err| {
+                        std::io::Error::other(format!("初始化内存兜底状态失败: {mem_err}"))
+                    })?;
+                    fallback.mark_db_degraded(&db_path, &err);
+                    fallback
+                }
+            });
+            if let Some(lock_file) = profile_lock {
+                state.set_profile_lock_file(lock_file);
+            }
             state.set_runtime_profile(setup_profile.clone());
             app.manage(state.clone());
 
@@ -190,7 +317,8 @@ pub fn run() {
                     let _ = win.set_always_on_bottom(true);
                 }
             } else {
-                setup_desktop_tray(app, state.shutdown.clone());
+                let tray_ok = setup_desktop_tray(app, state.shutdown.clone());
+                state.set_tray_available(tray_ok);
                 setup_desktop_alert_overlay(app);
             }
 
@@ -306,7 +434,7 @@ pub fn run() {
                     tokio::select! {
                         _ = state_maint.shutdown.cancelled() => break,
                         _ = ticker.tick() => {
-                            let storage = state_maint.storage.clone();
+                            let storage = state_maint.active_storage();
                             let _ = tokio::task::spawn_blocking(move || {
                                 let _ = storage.wal_checkpoint_truncate();
                             })
@@ -408,6 +536,7 @@ pub fn run() {
             commands::check_app_update,
             commands::install_app_update,
             commands::get_runtime_profile,
+            commands::retry_open_persistent_db,
             commands::get_strategy_state,
             commands::save_strategy_config,
             commands::run_strategy_backtest,
@@ -422,14 +551,23 @@ pub fn run() {
             commands::close_paper_meme_position,
             commands::reset_paper_meme_portfolio,
         ])
-        .build(tauri::generate_context!())
-        .expect("error while building Binance Copy Monitor Tauri application");
+        .build(tauri::generate_context!());
+
+    let app = match app_build {
+        Ok(app) => app,
+        Err(err) => {
+            let is_sandbox =
+                runtime_profile_from(std::env::var("BCM_PROFILE").ok().as_deref()).is_some();
+            handle_webview_build_failure(&err.to_string(), is_sandbox);
+            std::process::exit(1);
+        }
+    };
 
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit) {
             if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
                 state.shutdown.cancel();
-                let _ = state.storage.wal_checkpoint_truncate();
+                let _ = state.active_storage().wal_checkpoint_truncate();
             }
         }
     });
@@ -458,5 +596,37 @@ mod tests {
             base.join("profiles").join("dogfood")
         );
         assert_eq!(profile_data_dir(base, Some("../bad")), base);
+    }
+
+    #[test]
+    fn test_webview_startup_error_formatting_and_window_close_policy() {
+        let lock_msg = super::format_webview_startup_error_zh("HRESULT(0x800700AA) EBWebView in use");
+        assert!(lock_msg.contains("0x800700AA") || lock_msg.contains("占用"));
+
+        let missing_msg = super::format_webview_startup_error_zh("WebView2 runtime not found");
+        assert!(missing_msg.contains("WebView2"));
+
+        assert!(super::should_hide_window_on_close("main", false, true));
+        assert!(
+            !super::should_hide_window_on_close("main", false, false),
+            "when tray creation failed, closing main must exit instead of hiding forever"
+        );
+        assert!(
+            super::should_hide_window_on_close("alert-overlay", false, false),
+            "closing alert-overlay via Alt+F4 must hide instead of destroying window"
+        );
+        assert!(!super::should_hide_window_on_close("main", true, true));
+    }
+
+    #[test]
+    fn test_try_acquire_profile_lock_blocks_concurrent_same_profile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock1 = super::try_acquire_profile_lock(dir.path()).expect("first lock");
+        let err = super::try_acquire_profile_lock(dir.path())
+            .expect_err("second lock on same profile dir must fail cleanly");
+        assert!(err.contains("已在运行中"), "unexpected lock error: {err}");
+        drop(lock1);
+        let _lock2 = super::try_acquire_profile_lock(dir.path())
+            .expect("lock must succeed after first holder drops");
     }
 }

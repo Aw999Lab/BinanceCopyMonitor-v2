@@ -3,10 +3,10 @@ use bcm_core::{EndpointHealth, ProxyMode};
 use futures_util::future::join_all;
 use reqwest::header::{HeaderMap, HeaderValue};
 use std::collections::HashMap;
-#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::RwLock as StdRwLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
 pub const DEFAULT_FAPI_ENDPOINTS: &[&str] = &[
@@ -52,6 +52,179 @@ const MAX_IP_BAN_COOLDOWN_SECS: u64 = 300;
 const MIN_429_RETRY_AFTER_SECS: u64 = 1;
 const MAX_429_GATE_SECS: u64 = 60;
 const MAX_429_INLINE_RETRY_SECS: u64 = 10;
+
+static JITTER_STATE: AtomicU64 = AtomicU64::new(0);
+
+fn next_jitter_u64() -> u64 {
+    let seed = JITTER_STATE.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x517c_c1b7_2722_0a95);
+    let mut z = seed ^ nanos.rotate_left(17);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn jitter_duration_ms(min_ms: u64, max_ms: u64) -> Duration {
+    if max_ms <= min_ms {
+        return Duration::from_millis(min_ms);
+    }
+    let span = max_ms - min_ms + 1;
+    Duration::from_millis(min_ms + (next_jitter_u64() % span))
+}
+
+fn apply_backoff_jitter(base: Duration) -> Duration {
+    let base_ms = base.as_millis().min(u128::from(u64::MAX)) as u64;
+    if base_ms == 0 {
+        return Duration::ZERO;
+    }
+    let max_extra = (base_ms / 4).max(40);
+    let extra = next_jitter_u64() % (max_extra + 1);
+    Duration::from_millis(base_ms.saturating_add(extra))
+}
+
+#[derive(Debug, Default)]
+pub struct EgressCooldownRegistry {
+    entries: StdRwLock<HashMap<String, Instant>>,
+}
+
+impl EgressCooldownRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn active_until(&self, egress_key: &str) -> Option<Instant> {
+        let now = Instant::now();
+        let guard = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        guard.get(egress_key).copied().filter(|until| *until > now)
+    }
+
+    pub fn set_cooldown(&self, egress_key: &str, secs: u64) {
+        let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        let candidate = Instant::now() + Duration::from_secs(secs);
+        match guard.get_mut(egress_key) {
+            Some(existing) if *existing >= candidate => {}
+            Some(existing) => *existing = candidate,
+            None => {
+                guard.insert(egress_key.to_string(), candidate);
+            }
+        }
+    }
+
+    pub fn clear(&self, egress_key: &str) {
+        let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        guard.remove(egress_key);
+    }
+
+    pub fn clear_proxy_entries(&self) {
+        let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|k, _| !k.starts_with("proxy:"));
+    }
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn month_from_abbrev(raw: &str) -> Option<i64> {
+    match raw.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_hms(raw: &str) -> Option<(i64, i64, i64)> {
+    let mut parts = raw.split(':');
+    let h: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let s: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some()
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&m)
+        || !(0..=60).contains(&s)
+    {
+        return None;
+    }
+    Some((h, m, s))
+}
+
+fn parse_http_date_unix_secs(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_comma = if let Some((_, rest)) = trimmed.split_once(',') {
+        rest.trim()
+    } else {
+        trimmed
+    };
+    let tokens: Vec<&str> = after_comma.split_whitespace().collect();
+    let (year, month, day, h, m, s) = if tokens.len() == 5 && tokens[4].eq_ignore_ascii_case("GMT") {
+        // IMF-fixdate: 21 Oct 2015 07:28:00 GMT
+        let day: i64 = tokens[0].parse().ok()?;
+        let month = month_from_abbrev(tokens[1])?;
+        let year: i64 = tokens[2].parse().ok()?;
+        let (h, m, s) = parse_hms(tokens[3])?;
+        (year, month, day, h, m, s)
+    } else if tokens.len() == 3 && tokens[2].eq_ignore_ascii_case("GMT") && tokens[0].contains('-') {
+        // RFC 850: 21-Oct-15 07:28:00 GMT
+        let mut dp = tokens[0].split('-');
+        let day: i64 = dp.next()?.parse().ok()?;
+        let month = month_from_abbrev(dp.next()?)?;
+        let yy: i64 = dp.next()?.parse().ok()?;
+        if dp.next().is_some() {
+            return None;
+        }
+        let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+        let (h, m, s) = parse_hms(tokens[1])?;
+        (year, month, day, h, m, s)
+    } else if tokens.len() == 5 {
+        // asctime: Wed Oct 21 07:28:00 2015
+        let month = month_from_abbrev(tokens[1])?;
+        let day: i64 = tokens[2].parse().ok()?;
+        let (h, m, s) = parse_hms(tokens[3])?;
+        let year: i64 = tokens[4].parse().ok()?;
+        (year, month, day, h, m, s)
+    } else {
+        return None;
+    };
+
+    if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + h * 3_600 + m * 60 + s)
+}
+
+pub(crate) fn parse_retry_after_header_secs(headers: &HeaderMap, now_unix_secs: i64) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())?
+        .trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs);
+    }
+    let target_unix = parse_http_date_unix_secs(raw)?;
+    Some(target_unix.saturating_sub(now_unix_secs).max(0) as u64)
+}
 
 #[derive(Clone)]
 pub(crate) enum SystemProxyDetector {
@@ -114,7 +287,9 @@ pub struct EndpointPool {
     #[cfg(test)]
     skip_loopback_fallback: bool,
     state: RwLock<Vec<EndpointHealth>>,
-    cooldowns: StdRwLock<HashMap<(String, bool), Instant>>,
+    cooldowns: Arc<EgressCooldownRegistry>,
+    outcome_seq: AtomicU64,
+    last_outcome_seqs: StdRwLock<HashMap<String, u64>>,
     // Separate direct (`false`) and proxy (`true`) rate-limit gates so direct 429 never stalls proxy fallback.
     rate_limit_until: StdRwLock<(Option<Instant>, Option<Instant>)>,
 }
@@ -318,6 +493,13 @@ fn build_client(
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .connect_timeout(connect_timeout)
+        .read_timeout(timeout)
+        .tcp_keepalive(Duration::from_secs(30))
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .http2_keep_alive_timeout(Duration::from_secs(5))
+        .http2_keep_alive_while_idle(true)
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(45))
         .http2_adaptive_window(true)
         .default_headers(default_headers())
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) BinanceCopyMonitor/2.0");
@@ -409,14 +591,36 @@ impl EndpointPool {
         proxy_mode: ProxyMode,
         timeout: Duration,
     ) -> Result<Self, BinanceNetError> {
-        Self::new_with_detector(endpoints, proxy_mode, timeout, SystemProxyDetector::Os)
+        Self::new_with_detector_and_cooldowns(
+            endpoints,
+            proxy_mode,
+            timeout,
+            SystemProxyDetector::Os,
+            EgressCooldownRegistry::new(),
+        )
     }
 
-    fn new_with_detector(
+    pub fn new_with_cooldowns(
+        endpoints: Vec<String>,
+        proxy_mode: ProxyMode,
+        timeout: Duration,
+        cooldowns: Arc<EgressCooldownRegistry>,
+    ) -> Result<Self, BinanceNetError> {
+        Self::new_with_detector_and_cooldowns(
+            endpoints,
+            proxy_mode,
+            timeout,
+            SystemProxyDetector::Os,
+            cooldowns,
+        )
+    }
+
+    fn new_with_detector_and_cooldowns(
         endpoints: Vec<String>,
         proxy_mode: ProxyMode,
         timeout: Duration,
         detector: SystemProxyDetector,
+        cooldowns: Arc<EgressCooldownRegistry>,
     ) -> Result<Self, BinanceNetError> {
         if endpoints.is_empty() {
             return Err(BinanceNetError::InvalidPayload(
@@ -455,7 +659,9 @@ impl EndpointPool {
             #[cfg(test)]
             skip_loopback_fallback: true,
             state: RwLock::new(initial_state),
-            cooldowns: StdRwLock::new(HashMap::new()),
+            cooldowns,
+            outcome_seq: AtomicU64::new(0),
+            last_outcome_seqs: StdRwLock::new(HashMap::new()),
             rate_limit_until: StdRwLock::new((None, None)),
         })
     }
@@ -467,11 +673,12 @@ impl EndpointPool {
         timeout: Duration,
         detector_fn: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     ) -> Result<Self, BinanceNetError> {
-        Self::new_with_detector(
+        Self::new_with_detector_and_cooldowns(
             endpoints,
             proxy_mode,
             timeout,
             SystemProxyDetector::Mock(detector_fn),
+            EgressCooldownRegistry::new(),
         )
     }
 
@@ -482,11 +689,12 @@ impl EndpointPool {
         prefer_fallback: bool,
         timeout: Duration,
     ) -> Result<Self, BinanceNetError> {
-        let pool = Self::new_with_detector(
+        let pool = Self::new_with_detector_and_cooldowns(
             endpoints,
             ProxyMode::DirectFirstAuto,
             timeout,
             SystemProxyDetector::StaticFallback(fallback_proxy_url.to_string()),
+            EgressCooldownRegistry::new(),
         )?;
         pool.set_prefer_fallback_proxy(prefer_fallback);
         Ok(pool)
@@ -531,20 +739,25 @@ impl EndpointPool {
             return false;
         };
 
+        self.apply_refreshed_system_proxy(&latest_sig, next_clients)
+    }
+
+    fn apply_refreshed_system_proxy(
+        &self,
+        latest_sig: &Option<String>,
+        next_clients: PoolClients,
+    ) -> bool {
         {
             let mut guard = self.clients.write().unwrap_or_else(|p| p.into_inner());
             if matches!(guard.proxy_mode, ProxyMode::CustomProxy { .. })
-                || guard.system_proxy_sig == latest_sig
+                || &guard.system_proxy_sig == latest_sig
             {
                 return false;
             }
             *guard = next_clients;
         }
         // Clear proxy-scoped 418 cooldowns and 429 gate when system proxy changes (e.g. proxy A -> B).
-        {
-            let mut cd = self.cooldowns.write().unwrap_or_else(|p| p.into_inner());
-            cd.retain(|(_, via_proxy), _| !*via_proxy);
-        }
+        self.cooldowns.clear_proxy_entries();
         {
             let mut rl = self.rate_limit_until.write().unwrap_or_else(|p| p.into_inner());
             rl.1 = None;
@@ -578,7 +791,8 @@ impl EndpointPool {
             if current_sig == latest_sig {
                 return None;
             }
-            let next_clients = build_pool_clients(&proxy_mode, latest_sig.clone(), &detector, timeout).ok()?;
+            let next_clients =
+                build_pool_clients(&proxy_mode, latest_sig.clone(), &detector, timeout).ok()?;
             Some((latest_sig, next_clients))
         })
         .await
@@ -589,41 +803,24 @@ impl EndpointPool {
             return false;
         };
 
-        {
-            let mut guard = self.clients.write().unwrap_or_else(|p| p.into_inner());
-            if matches!(guard.proxy_mode, ProxyMode::CustomProxy { .. })
-                || guard.system_proxy_sig == latest_sig
-            {
-                return false;
-            }
-            *guard = next_clients;
-        }
-        {
-            let mut cd = self.cooldowns.write().unwrap_or_else(|p| p.into_inner());
-            cd.retain(|(_, via_proxy), _| !*via_proxy);
-        }
-        {
-            let mut rl = self.rate_limit_until.write().unwrap_or_else(|p| p.into_inner());
-            rl.1 = None;
-        }
-        self.set_prefer_fallback_proxy(false);
-        true
+        self.apply_refreshed_system_proxy(&latest_sig, next_clients)
+    }
+
+    fn current_unix_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
     }
 
     fn parse_retry_after_secs(headers: &HeaderMap) -> u64 {
-        headers
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
+        parse_retry_after_header_secs(headers, Self::current_unix_secs())
             .map(|secs| secs.clamp(MIN_IP_BAN_COOLDOWN_SECS, MAX_IP_BAN_COOLDOWN_SECS))
             .unwrap_or(DEFAULT_IP_BAN_COOLDOWN_SECS)
     }
 
     fn parse_429_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
-        headers
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
+        parse_retry_after_header_secs(headers, Self::current_unix_secs())
             .map(|secs| secs.clamp(MIN_429_RETRY_AFTER_SECS, MAX_429_GATE_SECS))
     }
 
@@ -715,8 +912,11 @@ impl EndpointPool {
         if code_u16 == 418 {
             let cooldown_secs = Self::parse_retry_after_secs(resp.headers());
             return Err((
-                BinanceNetError::IpBanned(format!("HTTP 418（冷却 {cooldown_secs} 秒）")),
-                None,
+                BinanceNetError::IpBanned {
+                    message: format!("HTTP 418（冷却 {cooldown_secs} 秒）"),
+                    cooldown_secs,
+                },
+                Some(Duration::from_secs(cooldown_secs)),
             ));
         }
         if code_u16 == 429 {
@@ -839,60 +1039,61 @@ impl EndpointPool {
         Ok((json, latency_ms))
     }
 
-    fn active_cooldown_until(&self, base_url: &str, via_proxy: bool) -> Option<Instant> {
-        let now = Instant::now();
-        let guard = self.cooldowns.read().unwrap_or_else(|p| p.into_inner());
-        guard
-            .get(&(base_url.to_string(), via_proxy))
-            .copied()
-            .filter(|until| *until > now)
-    }
-
-    fn set_cooldown_from_error(&self, base_url: &str, via_proxy: bool, err: &BinanceNetError) {
-        if let BinanceNetError::IpBanned(msg) = err {
-            let secs = msg
-                .split("冷却 ")
-                .nth(1)
-                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
-                .or_else(|| {
-                    msg.split("cooldown ")
-                        .nth(1)
-                        .and_then(|s| s.strip_suffix('s').or_else(|| s.split('s').next()))
-                })
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(DEFAULT_IP_BAN_COOLDOWN_SECS);
-            let mut guard = self.cooldowns.write().unwrap_or_else(|p| p.into_inner());
-            guard.insert(
-                (base_url.to_string(), via_proxy),
-                Instant::now() + Duration::from_secs(secs),
-            );
+    fn egress_key(&self, via_proxy: bool) -> String {
+        if !via_proxy {
+            return "direct".to_string();
+        }
+        let guard = self.clients.read().unwrap_or_else(|p| p.into_inner());
+        match &guard.proxy_mode {
+            ProxyMode::CustomProxy { url } => format!("proxy:custom:{url}"),
+            _ => match guard.system_proxy_sig.as_deref() {
+                Some(sig) => format!("proxy:sys:{sig}"),
+                None => "proxy:default".to_string(),
+            },
         }
     }
 
-    fn clear_cooldown(&self, base_url: &str, via_proxy: bool) {
-        let mut guard = self.cooldowns.write().unwrap_or_else(|p| p.into_inner());
-        guard.remove(&(base_url.to_string(), via_proxy));
+    fn active_cooldown_until(&self, via_proxy: bool) -> Option<Instant> {
+        let key = self.egress_key(via_proxy);
+        self.cooldowns.active_until(&key)
+    }
+
+    fn set_cooldown_from_error(&self, via_proxy: bool, err: &BinanceNetError) {
+        if let BinanceNetError::IpBanned { cooldown_secs, .. } = err {
+            let secs = (*cooldown_secs).clamp(MIN_IP_BAN_COOLDOWN_SECS, MAX_IP_BAN_COOLDOWN_SECS);
+            let key = self.egress_key(via_proxy);
+            self.cooldowns.set_cooldown(&key, secs);
+        }
+    }
+
+    fn clear_cooldown(&self, via_proxy: bool) {
+        let key = self.egress_key(via_proxy);
+        self.cooldowns.clear(&key);
     }
 
     async fn wait_rate_limit_gate(&self, via_proxy: bool) -> Result<(), BinanceNetError> {
-        let until = {
-            let guard = self.rate_limit_until.read().unwrap_or_else(|p| p.into_inner());
-            if via_proxy { guard.1 } else { guard.0 }
-        };
-        if let Some(deadline) = until {
+        loop {
+            let until = {
+                let guard = self.rate_limit_until.read().unwrap_or_else(|p| p.into_inner());
+                if via_proxy { guard.1 } else { guard.0 }
+            };
+            let Some(deadline) = until else {
+                return Ok(());
+            };
             let now = Instant::now();
-            if deadline > now {
-                let remaining = deadline.saturating_duration_since(now);
-                if remaining > Duration::from_secs(MAX_429_INLINE_RETRY_SECS) {
-                    let rem_secs = remaining.as_secs().max(1);
-                    return Err(BinanceNetError::RateLimited(format!(
-                        "HTTP 429（限流冷却剩余 {rem_secs} 秒）"
-                    )));
-                }
-                tokio::time::sleep(remaining).await;
+            if deadline <= now {
+                return Ok(());
             }
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining > Duration::from_secs(MAX_429_INLINE_RETRY_SECS) {
+                let rem_secs = remaining.as_secs().max(1);
+                return Err(BinanceNetError::RateLimited(format!(
+                    "HTTP 429（限流冷却剩余 {rem_secs} 秒）"
+                )));
+            }
+            let wait = remaining.saturating_add(jitter_duration_ms(30, 220));
+            tokio::time::sleep(wait).await;
         }
-        Ok(())
     }
 
     fn set_rate_limit_gate(&self, via_proxy: bool, duration: Duration) {
@@ -908,6 +1109,11 @@ impl EndpointPool {
     pub async fn probe_all(&self, health_path: &str) -> Vec<EndpointHealth> {
         self.refresh_system_proxy_if_changed_async(Duration::ZERO).await;
         let (primary_client, primary_proxy, fallback_client) = self.snapshot_clients();
+        let probe_start_seq = self.outcome_seq.load(Ordering::SeqCst);
+        let primary_cooldown_until = self.active_cooldown_until(primary_proxy);
+        let fallback_cooldown_until = fallback_client
+            .as_ref()
+            .and_then(|_| self.active_cooldown_until(true));
 
         let urls: Vec<String> = {
             let guard = self.state.read().await;
@@ -926,27 +1132,58 @@ impl EndpointPool {
                 .filter(|_| !skip_loopback || !base_url.starts_with("http://127.0.0.1"));
             let path = health_path.to_string();
             async move {
-                let primary_fut = Self::fetch_checked_with_timeout(
-                    &client,
-                    &base_url,
-                    &path,
-                    None,
-                    Some(probe_timeout),
-                );
-                let (primary_res, fallback_res) = match fallback {
-                    Some(sys_client) => {
-                        let fallback_fut = Self::fetch_checked_with_timeout(
-                            &sys_client,
+                let primary_fut = async {
+                    if let Some(until) = primary_cooldown_until {
+                        let rem_secs = until
+                            .saturating_duration_since(Instant::now())
+                            .as_secs()
+                            .max(1);
+                        Err(BinanceNetError::IpBanned {
+                            message: format!("HTTP 418（出口冷却剩余 {rem_secs} 秒）"),
+                            cooldown_secs: rem_secs,
+                        })
+                    } else {
+                        Self::fetch_checked_with_timeout(
+                            &client,
                             &base_url,
                             &path,
                             None,
                             Some(probe_timeout),
-                        );
-                        let (p, f) = tokio::join!(primary_fut, fallback_fut);
-                        (p, Some(f))
+                        )
+                        .await
                     }
-                    None => (primary_fut.await, None),
                 };
+                let fallback_fut = async {
+                    match fallback {
+                        Some(sys_client) => {
+                            if let Some(until) = fallback_cooldown_until {
+                                let rem_secs = until
+                                    .saturating_duration_since(Instant::now())
+                                    .as_secs()
+                                    .max(1);
+                                Some(Err(BinanceNetError::IpBanned {
+                                    message: format!(
+                                        "HTTP 418（代理出口冷却剩余 {rem_secs} 秒）"
+                                    ),
+                                    cooldown_secs: rem_secs,
+                                }))
+                            } else {
+                                Some(
+                                    Self::fetch_checked_with_timeout(
+                                        &sys_client,
+                                        &base_url,
+                                        &path,
+                                        None,
+                                        Some(probe_timeout),
+                                    )
+                                    .await,
+                                )
+                            }
+                        }
+                        None => None,
+                    }
+                };
+                let (primary_res, fallback_res) = tokio::join!(primary_fut, fallback_fut);
 
                 let mut cooldown_updates = Vec::new();
                 let health = match primary_res {
@@ -964,7 +1201,9 @@ impl EndpointPool {
                         }
                     }
                     Err(primary_err) => {
-                        cooldown_updates.push((primary_proxy, Some(primary_err.clone())));
+                        if primary_cooldown_until.is_none() {
+                            cooldown_updates.push((primary_proxy, Some(primary_err.clone())));
+                        }
                         match fallback_res {
                             Some(Ok((_, latency_ms))) => {
                                 cooldown_updates.push((true, None));
@@ -977,7 +1216,9 @@ impl EndpointPool {
                                 }
                             }
                             Some(Err(fb_err)) => {
-                                cooldown_updates.push((true, Some(fb_err.clone())));
+                                if fallback_cooldown_until.is_none() {
+                                    cooldown_updates.push((true, Some(fb_err.clone())));
+                                }
                                 let msg = if matches!(primary_err, BinanceNetError::Transport(_))
                                     && !matches!(fb_err, BinanceNetError::Transport(_))
                                 {
@@ -1012,13 +1253,31 @@ impl EndpointPool {
         for (health, cooldown_updates) in probed {
             for (via_proxy, err_opt) in cooldown_updates {
                 match err_opt {
-                    None => self.clear_cooldown(&health.base_url, via_proxy),
+                    None => self.clear_cooldown(via_proxy),
                     Some(err) => {
-                        self.set_cooldown_from_error(&health.base_url, via_proxy, &err);
+                        self.set_cooldown_from_error(via_proxy, &err);
                     }
                 }
             }
             results.push(health);
+        }
+
+        let mut guard = self.state.write().await;
+        let seq_snapshot = self
+            .last_outcome_seqs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for res in &mut results {
+            let had_newer_failure = seq_snapshot
+                .get(&res.base_url)
+                .is_some_and(|&seq| seq > probe_start_seq);
+            if had_newer_failure {
+                if let Some(live) = guard.iter().find(|e| e.base_url == res.base_url && !e.healthy)
+                {
+                    *res = live.clone();
+                }
+            }
         }
         sort_health_entries(&mut results);
 
@@ -1028,7 +1287,6 @@ impl EndpointPool {
             !primary_proxy && fallback_client.is_some() && !any_direct_healthy && any_proxy_healthy,
         );
 
-        let mut guard = self.state.write().await;
         *guard = results.clone();
         results
     }
@@ -1067,6 +1325,21 @@ impl EndpointPool {
         let mut any_throttle = false;
         let mut retry_after_hint: Option<Duration> = None;
 
+        if let Some(until) = self.active_cooldown_until(target.via_proxy) {
+            let rem_secs = until
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .max(1);
+            return Err(ClientPassFailure::Endpoints {
+                errors: vec![format!(
+                    "当前出口 IP 冷却中（HTTP 418，剩余 {rem_secs} 秒），已跳过全部镜像"
+                )],
+                any_non_transport: true,
+                any_throttle: false,
+                retry_after_hint: None,
+            });
+        }
+
         for base_url in urls {
             if target.abort_if_proxy_preferred && self.prefer_fallback_proxy() {
                 break;
@@ -1074,7 +1347,7 @@ impl EndpointPool {
             if target.skip_loopback && base_url.starts_with("http://127.0.0.1") {
                 continue;
             }
-            if let Some(until) = self.active_cooldown_until(base_url, target.via_proxy) {
+            if let Some(until) = self.active_cooldown_until(target.via_proxy) {
                 let rem_secs = until
                     .saturating_duration_since(Instant::now())
                     .as_secs()
@@ -1083,7 +1356,7 @@ impl EndpointPool {
                 errors.push(format!(
                     "{base_url} -> 当前出口 IP 冷却中（HTTP 418，剩余 {rem_secs} 秒）"
                 ));
-                continue;
+                break;
             }
             let fetch_res = if target.abort_if_proxy_preferred {
                 tokio::select! {
@@ -1116,7 +1389,7 @@ impl EndpointPool {
             };
             match fetch_res {
                 Ok((json, latency_ms)) => {
-                    self.clear_cooldown(base_url, target.via_proxy);
+                    self.clear_cooldown(target.via_proxy);
                     self.record_outcome(base_url, Some(latency_ms), true, target.via_proxy, None)
                         .await;
                     return Ok(json);
@@ -1157,12 +1430,13 @@ impl EndpointPool {
                         );
                     } else if matches!(err, BinanceNetError::BusinessBusy(_)) {
                         any_throttle = true;
+                        self.set_rate_limit_gate(target.via_proxy, Duration::from_millis(600));
                     }
                     let should_stop_pass = matches!(
                         err,
-                        BinanceNetError::RateLimited(_) | BinanceNetError::IpBanned(_)
+                        BinanceNetError::RateLimited(_) | BinanceNetError::IpBanned { .. }
                     );
-                    self.set_cooldown_from_error(base_url, target.via_proxy, &err);
+                    self.set_cooldown_from_error(target.via_proxy, &err);
                     if target.record_failures {
                         self.record_outcome(
                             base_url,
@@ -1199,31 +1473,29 @@ impl EndpointPool {
     ) -> Result<serde_json::Value, ClientPassFailure> {
         let mut attempt = 0usize;
         loop {
-            if attempt == 0 {
-                let gate_res = if target.abort_if_proxy_preferred {
-                    tokio::select! {
-                        biased;
-                        _ = self.wait_for_proxy_preferred() => {
-                            return Err(ClientPassFailure::Endpoints {
-                                errors: vec!["直连通道响应过慢，已切换至代理通道".into()],
-                                any_non_transport: false,
-                                any_throttle: false,
-                                retry_after_hint: None,
-                            });
-                        }
-                        res = self.wait_rate_limit_gate(target.via_proxy) => res,
+            let gate_res = if target.abort_if_proxy_preferred {
+                tokio::select! {
+                    biased;
+                    _ = self.wait_for_proxy_preferred() => {
+                        return Err(ClientPassFailure::Endpoints {
+                            errors: vec!["直连通道响应过慢，已切换至代理通道".into()],
+                            any_non_transport: false,
+                            any_throttle: false,
+                            retry_after_hint: None,
+                        });
                     }
-                } else {
-                    self.wait_rate_limit_gate(target.via_proxy).await
-                };
-                if let Err(gate_err) = gate_res {
-                    return Err(ClientPassFailure::Endpoints {
-                        errors: vec![gate_err.to_string()],
-                        any_non_transport: true,
-                        any_throttle: false,
-                        retry_after_hint: None,
-                    });
+                    res = self.wait_rate_limit_gate(target.via_proxy) => res,
                 }
+            } else {
+                self.wait_rate_limit_gate(target.via_proxy).await
+            };
+            if let Err(gate_err) = gate_res {
+                return Err(ClientPassFailure::Endpoints {
+                    errors: vec![gate_err.to_string()],
+                    any_non_transport: true,
+                    any_throttle: false,
+                    retry_after_hint: None,
+                });
             }
             match self.try_client_pass(target, urls, req).await {
                 Ok(json) => return Ok(json),
@@ -1244,7 +1516,9 @@ impl EndpointPool {
                         && !(target.abort_if_proxy_preferred && self.prefer_fallback_proxy())
                     {
                         let base_delay = Duration::from_millis(THROTTLE_RETRY_BACKOFF_MS[attempt]);
-                        let delay = retry_after_hint.map(|h| base_delay.max(h)).unwrap_or(base_delay);
+                        let delay = apply_backoff_jitter(
+                            retry_after_hint.map(|h| base_delay.max(h)).unwrap_or(base_delay),
+                        );
                         attempt += 1;
                         if target.abort_if_proxy_preferred {
                             let aborted = tokio::select! {
@@ -1411,6 +1685,14 @@ impl EndpointPool {
         via_proxy: bool,
         last_error: Option<String>,
     ) {
+        let seq = self.outcome_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut seq_guard = self
+                .last_outcome_seqs
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            seq_guard.insert(base_url.to_string(), seq);
+        }
         let mut guard = self.state.write().await;
         if let Some(entry) = guard.iter_mut().find(|e| e.base_url == base_url) {
             entry.latency_ms = latency_ms;

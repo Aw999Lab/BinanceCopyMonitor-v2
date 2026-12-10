@@ -273,6 +273,7 @@ export interface BcmBridge {
   installAppUpdate(): Promise<boolean>;
   onAppUpdateProgress(cb: (progress: AppUpdateProgress) => void): Promise<() => void>;
   getRuntimeProfile(): Promise<RuntimeProfileInfo>;
+  retryOpenPersistentDb?(): Promise<RuntimeProfileInfo>;
 
   getStrategyState(): Promise<StrategyDashboardState>;
   saveStrategyConfig(config: StrategyConfig): Promise<StrategyDashboardState>;

@@ -40,7 +40,7 @@ describe('Bundle splitting and entry isolation (#124, #280)', () => {
     ]) {
       expect(runtimeStaticImports).not.toContain(featurePath);
     }
-    expect(appSrc).toContain('lazy(');
+    expect(appSrc).toMatch(/\blazy(?:WithRetry)?\(/);
     expect(appSrc).toContain('Suspense');
   });
 

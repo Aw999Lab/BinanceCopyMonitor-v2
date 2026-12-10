@@ -68,7 +68,13 @@ fn build_cg_http_client_with_sig(
     detector: &SystemProxyDetector,
 ) -> reqwest::Client {
     ensure_rustls_provider();
-    let mut b = reqwest::Client::builder().timeout(Duration::from_millis(2_500));
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_millis(2_500))
+        .connect_timeout(Duration::from_millis(2_000))
+        .read_timeout(Duration::from_millis(2_500))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(45));
     match proxy_mode {
         ProxyMode::DirectFirstAuto | ProxyMode::SystemProxy => {
             if detector.uses_explicit_proxy_url() {

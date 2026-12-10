@@ -207,9 +207,10 @@ impl AnomalyRuntimeCoordinator {
             .get_settings_sync()
             .map(|s| s.voice_phone_enabled)
             .unwrap_or(false);
+        let storage = state.active_storage();
         let (out, triggered_updates) =
             self.compute_ticks_with_cfg(&cfg, &mut rules, voice_enabled, batch);
-        persist_anomaly_outcomes(&state.storage, &out);
+        persist_anomaly_outcomes(&storage, &out);
 
         if !triggered_updates.is_empty() {
             if let Err(err) = state.mark_price_alert_rules_triggered_sync(&triggered_updates) {
@@ -292,7 +293,8 @@ impl AnomalyRuntimeCoordinator {
             .unwrap_or(false);
         let out = self.compute_ws_event_with_cfg(&cfg, voice_enabled, ev);
         if let Some(ref em) = out {
-            persist_anomaly_outcomes(&state.storage, std::slice::from_ref(em));
+            let storage = state.active_storage();
+            persist_anomaly_outcomes(&storage, std::slice::from_ref(em));
         }
         out
     }
@@ -428,7 +430,7 @@ async fn persist_anomaly_batch_blocking(
     }
     let st = state.clone();
     tokio::task::spawn_blocking(move || {
-        persist_anomaly_outcomes(&st.storage, &emissions);
+        persist_anomaly_outcomes(&st.active_storage(), &emissions);
         if !triggered_updates.is_empty() {
             if let Err(err) = st.mark_price_alert_rules_triggered_sync(&triggered_updates) {
                 eprintln!(
@@ -603,7 +605,7 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let storage_for_seed = state.storage.clone();
+        let storage_for_seed = state.active_storage();
         let seeded_liqs = tokio::task::spawn_blocking(move || {
             let mut seed_coord = AnomalyRuntimeCoordinator::new();
             seed_coord.seed_from_storage(&storage_for_seed, startup_ms);
@@ -877,7 +879,10 @@ mod tests {
     #[test]
     fn test_rate_limit_backoff_duration_handles_ip_ban_and_429() {
         assert_eq!(
-            rate_limit_backoff_duration(&BinanceNetError::IpBanned("HTTP 418".into())),
+            rate_limit_backoff_duration(&BinanceNetError::IpBanned {
+                message: "HTTP 418".into(),
+                cooldown_secs: 60,
+            }),
             Duration::from_secs(90)
         );
         assert_eq!(
@@ -1026,7 +1031,8 @@ mod tests {
             .expect("upsert rule");
 
         let mut coord = AnomalyRuntimeCoordinator::new();
-        let reads_before = state.storage.read_ops_count();
+        let storage = state.active_storage();
+        let reads_before = storage.read_ops_count();
 
         // 50 tick batches + 10 WS events + 300-symbol funding scan must perform ZERO SQLite reads
         for i in 0..50_i64 {
@@ -1061,7 +1067,7 @@ mod tests {
         for i in 0..300 {
             let sym = format!("COIN{i}USDT");
             let _ = coord.process_funding_and_oi_with_cfg(
-                &state.storage,
+                &storage,
                 &loaded_cfg,
                 voice_enabled,
                 &sym,
@@ -1075,7 +1081,7 @@ mod tests {
         }
 
         assert_eq!(
-            state.storage.read_ops_count(),
+            storage.read_ops_count(),
             reads_before,
             "Hot-path tick, WS, and 300-symbol funding loops must perform 0 SQLite reads"
         );

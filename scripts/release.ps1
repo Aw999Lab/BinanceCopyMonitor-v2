@@ -56,7 +56,25 @@ try {
                 Write-Host "SKIP: stale local binary $candidate (older than HEAD); CI release.yml launch smoke covers the shipped artifact." -ForegroundColor Yellow
                 continue
             }
-            if (Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue) {
+            $concurrencyLib = Join-Path $PSScriptRoot "dogfood\lib\concurrency.ps1"
+            if (Test-Path -LiteralPath $concurrencyLib) {
+                . $concurrencyLib
+            }
+            $sandboxIds = [System.Collections.Generic.HashSet[int]]::new()
+            if (Get-Command Get-SandboxExeProcesses -ErrorAction SilentlyContinue) {
+                foreach ($sp in (Get-SandboxExeProcesses -RepoRoot $RepoRoot)) {
+                    [void]$sandboxIds.Add([int]$sp.ProcessId)
+                }
+            }
+            if (Get-Command Get-SandboxProcess -ErrorAction SilentlyContinue) {
+                $recProc = Get-SandboxProcess -RepoRoot $RepoRoot
+                if ($recProc) { [void]$sandboxIds.Add([int]$recProc.Id) }
+            }
+            $nonSandboxClient = @(Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue |
+                Where-Object { -not $sandboxIds.Contains([int]$_.Id) })
+            $userWv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" })
+            if ($nonSandboxClient.Count -gt 0 -or $userWv.Count -gt 0) {
                 Write-Host "User client is running; verifying fresh local binary via isolated 试用分身 sandbox smoke..." -ForegroundColor Cyan
                 $smokeDeadline = (Get-Date).AddMinutes(20)
                 while ($true) {

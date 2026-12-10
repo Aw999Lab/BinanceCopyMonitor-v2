@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { defaultBridge } from './bridge/client';
 import { formatUserErrorZh } from './bridge/formatZh';
 import { createCoalescedBridge } from './bridge/requestCoalescer';
@@ -23,6 +23,7 @@ import type {
   WatchedTraderRecord,
 } from './bridge/types';
 import { ErrorBoundary } from './design-system/ErrorBoundary';
+import { lazyWithRetry } from './design-system/lazyWithRetry';
 import { HelpTip } from './design-system/HelpTip';
 import {
   BinanceLogoSvg,
@@ -50,37 +51,37 @@ import { resetWindowScrollTop } from './utils/scroll';
 import { getLruMapEntry, setLruMapEntry } from './utils/lruCache';
 import { mapSymbolToUsdmChart, parseFuturesSymbolInput, resolveFuturesSymbolInput } from './utils/symbolInput';
 
-const CopyTradingView = lazy(() =>
+const CopyTradingView = lazyWithRetry(() =>
   import('./features/copy-trading/CopyTradingView').then((m) => ({
     default: m.CopyTradingView,
   })),
 );
-const AnomalyRadarView = lazy(() =>
+const AnomalyRadarView = lazyWithRetry(() =>
   import('./features/anomaly-radar/AnomalyRadarView').then((m) => ({
     default: m.AnomalyRadarView,
   })),
 );
-const SquareView = lazy(() =>
+const SquareView = lazyWithRetry(() =>
   import('./features/square/SquareView').then((m) => ({
     default: m.SquareView,
   })),
 );
-const AcademyView = lazy(() =>
+const AcademyView = lazyWithRetry(() =>
   import('./features/academy/AcademyView').then((m) => ({
     default: m.AcademyView,
   })),
 );
-const AutoStrategyView = lazy(() =>
+const AutoStrategyView = lazyWithRetry(() =>
   import('./features/strategy/AutoStrategyView').then((m) => ({
     default: m.AutoStrategyView,
   })),
 );
-const NotificationAndNetDrawer = lazy(() =>
+const NotificationAndNetDrawer = lazyWithRetry(() =>
   import('./features/settings/NotificationAndNetDrawer').then((m) => ({
     default: m.NotificationAndNetDrawer,
   })),
 );
-const SignalToast = lazy(() =>
+const SignalToast = lazyWithRetry(() =>
   import('./windows/alert-overlay/SignalToast').then((m) => ({
     default: m.SignalToast,
   })),
@@ -357,6 +358,14 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const lastPersistedSeqRef = useRef(0);
   const settingsHydratedRef = useRef(false);
   const [settingsReady, setSettingsReady] = useState(false);
+  const [settingsLoadError, setSettingsLoadError] = useState<string | null>(null);
+  const [partialLoadWarnings, setPartialLoadWarnings] = useState<string[]>([]);
+  const [retryingDb, setRetryingDb] = useState(false);
+  const [dismissedStartupBanner, setDismissedStartupBanner] = useState(false);
+  const [lazyResetSeq, setLazyResetSeq] = useState(0);
+  const [resumeResyncSeq, setResumeResyncSeq] = useState(0);
+  const lastResumeSyncAtRef = useRef(Date.now());
+  const isMountedRef = useRef(true);
   const settingsDirtyRef = useRef(false);
   const pendingThemeOverrideRef = useRef<AppSettings['theme'] | null>(null);
   const settingsSaveSeqRef = useRef(0);
@@ -376,12 +385,14 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     sandbox: false,
     has_alert_overlay: false,
     app_version: '',
+    db_degraded: false,
   });
   const runtimeProfileRef = useRef<RuntimeProfileInfo>({
     profile: null,
     sandbox: false,
     has_alert_overlay: false,
     app_version: '',
+    db_degraded: false,
   });
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -512,27 +523,15 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     };
   }, [bridge, section]);
 
-  useEffect(() => {
-    let mounted = true;
-    let unlistenTicks: (() => void) | undefined;
-    let unlistenAlerts: (() => void) | undefined;
-    let unlistenSilentAlerts: (() => void) | undefined;
-    let unlistenSnapshots: (() => void) | undefined;
-    let unlistenPositionDeltas: (() => void) | undefined;
-    let unlistenElf: (() => void) | undefined;
-    let unlistenLiq: (() => void) | undefined;
-    let unlistenAnomalyWsStatus: (() => void) | undefined;
-    let unlistenDeriv: (() => void) | undefined;
-    let unlistenSquarePost: (() => void) | undefined;
-    let unlistenUpdateProgress: (() => void) | undefined;
-    let endpointRefreshTimer: number | undefined;
-
-    void bridge
+  const loadSettingsFromBridge = useCallback(() => {
+    setSettingsLoadError(null);
+    return bridge
       .getSettings()
       .then((s) => {
-        if (!mounted) return;
+        if (!isMountedRef.current) return;
         settingsHydratedRef.current = true;
         setSettingsReady(true);
+        setSettingsLoadError(null);
         const pendingTheme = pendingThemeOverrideRef.current;
         if (pendingTheme !== null) {
           pendingThemeOverrideRef.current = null;
@@ -574,100 +573,170 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           lastPersistedSettingsRef.current = s;
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!isMountedRef.current) return;
+        setSettingsLoadError(formatUserErrorZh(err));
+      });
+  }, [bridge]);
 
-    const startupAlertsSeq = ++alertsSeqRef.current;
-    const startupPriceRulesSeq = ++priceRulesSeqRef.current;
+  const handleUnlockDefaultSettings = useCallback(() => {
+    settingsHydratedRef.current = true;
+    setSettingsReady(true);
+    setSettingsLoadError(null);
+  }, []);
 
-    void Promise.allSettled([
-      bridge.getInitialTicks(),
-      bridge.listAlerts(10),
-      bridge.getEndpointHealth(),
-      bridge.listWatchedTraders(),
-      bridge.getCachedTraderSnapshots(),
-      bridge.listElfAnomalies(120),
-      bridge.listPriceAlertRules(),
-      bridge.getAnomalyRuleConfig(),
-      bridge.listWatchedSquareCreators(),
-      bridge.listSquareBookmarks(),
-      bridge.listCachedSquarePosts(60),
-      bridge.getCachedCopyLobby(),
-    ]).then(([
-      initialRes,
-      rowsRes,
-      epsRes,
-      watchedRes,
-      snapsRes,
-      elfsRes,
-      pRulesRes,
-      aCfgRes,
-      sqCreatorsRes,
-      sqBookmarksRes,
-      sqCachedRes,
-      cachedLobbyRes,
-    ]) => {
-      if (!mounted) return;
-      if (initialRes.status === 'fulfilled') {
-        tickerStore.setInitial(initialRes.value);
-      }
-      if (rowsRes.status === 'fulfilled' && startupAlertsSeq === alertsSeqRef.current) {
-        setAlertHistory(rowsRes.value);
-      }
-      if (epsRes.status === 'fulfilled') {
-        const eps = epsRes.value;
-        if (!endpointsUpdatedByUserRef.current && !proxySwitchingRef.current) {
-          setEndpoints(eps);
-          if (eps.length === 0 || eps.some((e) => e.latency_ms === null)) {
-            endpointRefreshTimer = window.setTimeout(() => {
-              if (!mounted || endpointsUpdatedByUserRef.current || proxySwitchingRef.current) return;
-              void bridge
-                .getEndpointHealth()
-                .then((fresh) => {
-                  if (mounted && !endpointsUpdatedByUserRef.current && !proxySwitchingRef.current) {
-                    setEndpoints(fresh);
-                  }
-                })
-                .catch(() => {});
-            }, 3500);
+  const loadStartupPersistedLists = useCallback(
+    (onNeedsEndpointPoll?: () => void) => {
+      const startupAlertsSeq = ++alertsSeqRef.current;
+      const startupPriceRulesSeq = ++priceRulesSeqRef.current;
+
+      return Promise.allSettled([
+        bridge.getInitialTicks(),
+        bridge.listAlerts(10),
+        bridge.getEndpointHealth(),
+        bridge.listWatchedTraders(),
+        bridge.getCachedTraderSnapshots(),
+        bridge.listElfAnomalies(120),
+        bridge.listPriceAlertRules(),
+        bridge.getAnomalyRuleConfig(),
+        bridge.listWatchedSquareCreators(),
+        bridge.listSquareBookmarks(),
+        bridge.listCachedSquarePosts(60),
+        bridge.getCachedCopyLobby(),
+      ]).then(
+        ([
+          initialRes,
+          rowsRes,
+          epsRes,
+          watchedRes,
+          snapsRes,
+          elfsRes,
+          pRulesRes,
+          aCfgRes,
+          sqCreatorsRes,
+          sqBookmarksRes,
+          sqCachedRes,
+          cachedLobbyRes,
+        ]) => {
+          if (!isMountedRef.current) return;
+          const failedLabels: string[] = [];
+          if (initialRes.status === 'fulfilled') {
+            tickerStore.setInitial(initialRes.value);
           }
-        }
+          if (rowsRes.status === 'fulfilled' && startupAlertsSeq === alertsSeqRef.current) {
+            setAlertHistory(rowsRes.value);
+          } else if (rowsRes.status === 'rejected') {
+            failedLabels.push('历史告警记录');
+          }
+          if (epsRes.status === 'fulfilled') {
+            const eps = epsRes.value;
+            if (!endpointsUpdatedByUserRef.current && !proxySwitchingRef.current) {
+              setEndpoints(eps);
+              if (eps.length === 0 || eps.some((e) => e.latency_ms === null)) {
+                onNeedsEndpointPoll?.();
+              }
+            }
+          }
+          if (watchedRes.status === 'fulfilled') {
+            const watched = watchedRes.value;
+            setWatchedTraders(watched);
+            if (watched.length > 0) {
+              setBenchmarkTraderId((prev) => prev ?? watched[0].portfolio_id);
+            }
+          } else {
+            failedLabels.push('监控带单员列表');
+          }
+          if (snapsRes.status === 'fulfilled') {
+            const nextSnaps: Record<string, TraderFullSnapshot> = {};
+            for (const sn of snapsRes.value) {
+              nextSnaps[sn.portfolio_id] = sn;
+            }
+            setTraderSnapshots((prev) => ({ ...nextSnaps, ...prev }));
+          }
+          if (elfsRes.status === 'fulfilled') {
+            setElfAnomalies((prev) => mergeElfAnomalies(elfsRes.value, prev, 120));
+          }
+          if (pRulesRes.status === 'fulfilled' && startupPriceRulesSeq === priceRulesSeqRef.current) {
+            setPriceRules(pRulesRes.value);
+          } else if (pRulesRes.status === 'rejected') {
+            failedLabels.push('价格预警规则');
+          }
+          if (aCfgRes.status === 'fulfilled') {
+            setAnomalyConfig(aCfgRes.value);
+          }
+          if (sqCreatorsRes.status === 'fulfilled') {
+            setWatchedSquareCreators(sqCreatorsRes.value);
+          }
+          if (sqBookmarksRes.status === 'fulfilled') {
+            setSquareBookmarks(sqBookmarksRes.value);
+          }
+          if (sqCachedRes.status === 'fulfilled') {
+            setCachedSquarePosts((prev) => mergeSquarePosts(prev, sqCachedRes.value, 60));
+          }
+          if (cachedLobbyRes.status === 'fulfilled' && cachedLobbyRes.value) {
+            const warmPage = cachedLobbyRes.value;
+            setCachedCopyLobbyEntry((prev) => prev ?? { page: warmPage, updatedAtMs: 0 });
+          }
+          setPartialLoadWarnings(failedLabels);
+        },
+      );
+    },
+    [bridge, tickerStore],
+  );
+
+  const handleRetryOpenDb = useCallback(async () => {
+    if (!bridge.retryOpenPersistentDb || retryingDb) return;
+    setRetryingDb(true);
+    try {
+      const nextProf = await bridge.retryOpenPersistentDb();
+      if (!isMountedRef.current) return;
+      runtimeProfileRef.current = nextProf;
+      setRuntimeProfile(nextProf);
+      setDismissedStartupBanner(false);
+      await loadSettingsFromBridge();
+      await loadStartupPersistedLists();
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setPartialLoadWarnings((prev) =>
+        prev.includes('磁盘数据库重连') ? prev : [...prev, `磁盘数据库重连(${formatUserErrorZh(err)})`],
+      );
+    } finally {
+      if (isMountedRef.current) {
+        setRetryingDb(false);
       }
-      if (watchedRes.status === 'fulfilled') {
-        const watched = watchedRes.value;
-        setWatchedTraders(watched);
-        if (watched.length > 0) {
-          setBenchmarkTraderId((prev) => prev ?? watched[0].portfolio_id);
-        }
-      }
-      if (snapsRes.status === 'fulfilled') {
-        const nextSnaps: Record<string, TraderFullSnapshot> = {};
-        for (const sn of snapsRes.value) {
-          nextSnaps[sn.portfolio_id] = sn;
-        }
-        setTraderSnapshots((prev) => ({ ...nextSnaps, ...prev }));
-      }
-      if (elfsRes.status === 'fulfilled') {
-        setElfAnomalies((prev) => mergeElfAnomalies(elfsRes.value, prev, 120));
-      }
-      if (pRulesRes.status === 'fulfilled' && startupPriceRulesSeq === priceRulesSeqRef.current) {
-        setPriceRules(pRulesRes.value);
-      }
-      if (aCfgRes.status === 'fulfilled') {
-        setAnomalyConfig(aCfgRes.value);
-      }
-      if (sqCreatorsRes.status === 'fulfilled') {
-        setWatchedSquareCreators(sqCreatorsRes.value);
-      }
-      if (sqBookmarksRes.status === 'fulfilled') {
-        setSquareBookmarks(sqBookmarksRes.value);
-      }
-      if (sqCachedRes.status === 'fulfilled') {
-        setCachedSquarePosts((prev) => mergeSquarePosts(prev, sqCachedRes.value, 60));
-      }
-      if (cachedLobbyRes.status === 'fulfilled' && cachedLobbyRes.value) {
-        const warmPage = cachedLobbyRes.value;
-        setCachedCopyLobbyEntry((prev) => prev ?? { page: warmPage, updatedAtMs: 0 });
-      }
+    }
+  }, [bridge, loadSettingsFromBridge, loadStartupPersistedLists, retryingDb]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    let mounted = true;
+    let unlistenTicks: (() => void) | undefined;
+    let unlistenAlerts: (() => void) | undefined;
+    let unlistenSilentAlerts: (() => void) | undefined;
+    let unlistenSnapshots: (() => void) | undefined;
+    let unlistenPositionDeltas: (() => void) | undefined;
+    let unlistenElf: (() => void) | undefined;
+    let unlistenLiq: (() => void) | undefined;
+    let unlistenAnomalyWsStatus: (() => void) | undefined;
+    let unlistenDeriv: (() => void) | undefined;
+    let unlistenSquarePost: (() => void) | undefined;
+    let unlistenUpdateProgress: (() => void) | undefined;
+    let endpointRefreshTimer: number | undefined;
+
+    void loadSettingsFromBridge();
+
+    void loadStartupPersistedLists(() => {
+      endpointRefreshTimer = window.setTimeout(() => {
+        if (!mounted || endpointsUpdatedByUserRef.current || proxySwitchingRef.current) return;
+        void bridge
+          .getEndpointHealth()
+          .then((fresh) => {
+            if (mounted && !endpointsUpdatedByUserRef.current && !proxySwitchingRef.current) {
+              setEndpoints(fresh);
+            }
+          })
+          .catch(() => {});
+      }, 3500);
     });
 
     // Fetch live BTC derivatives overview independently so slow network calls never block theme/settings hydration.
@@ -700,7 +769,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenTicks = fn;
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     void bridge
       .onAlertEvent((ev) => {
@@ -728,7 +798,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenAlerts = fn;
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     void bridge
       .onAlertToastSilentUpdate((ev) => {
@@ -756,7 +827,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenSilentAlerts = fn;
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     void bridge
       .onTraderSnapshotUpdated((snap) => {
@@ -775,7 +847,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenSnapshots = fn;
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     void bridge
       .onTraderPositionsDelta?.((delta) => {
@@ -797,13 +870,14 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           };
         });
       })
-      .then(
+      ?.then(
         (fn) => {
           if (!mounted) fn?.();
           else unlistenPositionDeltas = fn;
         },
         () => {},
-      );
+      )
+      ?.catch(() => {});
 
     void bridge
       .onElfAnomalyEvent((item) => {
@@ -825,7 +899,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenElf = fn;
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     void bridge
       .getAnomalyWsStatus?.()
@@ -845,7 +920,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenLiq = fn;
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     void bridge
       .onAnomalyWsStatus?.((status) => {
@@ -858,7 +934,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenAnomalyWsStatus = fn;
         },
         () => {},
-      );
+      )
+      ?.catch(() => {});
 
     void bridge
       .onDerivativesOverviewUpdated((ov) => {
@@ -883,7 +960,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenDeriv = fn;
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     void bridge
       .onSquareNewPost((post) => {
@@ -896,7 +974,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenSquarePost = fn;
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     void bridge
       .onAppUpdateProgress((progress) => {
@@ -909,7 +988,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           else unlistenUpdateProgress = fn;
         },
         () => {},
-      );
+      )
+      .catch(() => {});
 
     void bridge
       .getRuntimeProfile()
@@ -944,6 +1024,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
 
     return () => {
       mounted = false;
+      isMountedRef.current = false;
       if (endpointRefreshTimer !== undefined) {
         window.clearTimeout(endpointRefreshTimer);
       }
@@ -959,7 +1040,42 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       unlistenSquarePost?.();
       unlistenUpdateProgress?.();
     };
-  }, [bridge, tickerStore]);
+  }, [bridge, loadSettingsFromBridge, loadStartupPersistedLists, tickerStore]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const triggerResumeResync = (forceImmediate: boolean) => {
+      const now = Date.now();
+      if (!forceImmediate && now - lastResumeSyncAtRef.current < 10_000) {
+        return;
+      }
+      lastResumeSyncAtRef.current = now;
+      if (!settingsHydratedRef.current) {
+        void loadSettingsFromBridge();
+      }
+      void loadStartupPersistedLists();
+      setResumeResyncSeq((n) => n + 1);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        triggerResumeResync(false);
+      }
+    };
+    const onFocus = () => {
+      triggerResumeResync(false);
+    };
+    const onOnline = () => {
+      triggerResumeResync(true);
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [loadSettingsFromBridge, loadStartupPersistedLists]);
 
   useEffect(() => {
     const overlayHandlesIt = settings.popup_enabled && runtimeProfile.has_alert_overlay;
@@ -1497,6 +1613,76 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         </div>
       </header>
 
+      {(runtimeProfile.db_degraded ||
+        partialLoadWarnings.length > 0 ||
+        (!dismissedStartupBanner && (runtimeProfile.startup_warnings?.length ?? 0) > 0)) && (
+        <div
+          role="alert"
+          data-testid="startup-recovery-banner"
+          style={{
+            padding: '8px 16px',
+            background: runtimeProfile.db_degraded
+              ? 'rgba(246, 70, 93, 0.14)'
+              : 'rgba(240, 185, 11, 0.12)',
+            borderBottom: '1px solid var(--color-Line)',
+            color: runtimeProfile.db_degraded
+              ? 'var(--color-Sell)'
+              : 'var(--color-PrimaryYellow)',
+            fontSize: 12,
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {runtimeProfile.db_degraded && (
+              <span>
+                只读保护模式：{runtimeProfile.db_error_summary ?? '本地数据库打开失败'}
+                （为防配置与密钥丢失，已拦截写入操作）
+              </span>
+            )}
+            {partialLoadWarnings.length > 0 && (
+              <span>部分本地持久化数据读取失败（{partialLoadWarnings.join('、')}），请重试加载</span>
+            )}
+            {!runtimeProfile.db_degraded &&
+              !dismissedStartupBanner &&
+              runtimeProfile.startup_warnings?.map((w, idx) => <span key={idx}>{w}</span>)}
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+            {runtimeProfile.db_degraded && bridge.retryOpenPersistentDb && (
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                disabled={retryingDb}
+                onClick={() => void handleRetryOpenDb()}
+              >
+                {retryingDb ? '重连中...' : '重试打开磁盘库'}
+              </button>
+            )}
+            {partialLoadWarnings.length > 0 && (
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => void loadStartupPersistedLists()}
+              >
+                重试读取
+              </button>
+            )}
+            {!runtimeProfile.db_degraded && partialLoadWarnings.length === 0 && (
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={() => setDismissedStartupBanner(true)}
+              >
+                知道了
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {section === 'futures' && (
         <ErrorBoundary scope="page" pageLabel="行情走马灯" resetKey={`${section}:${activeSymbol}`}>
           <TickerTapeBar
@@ -1534,6 +1720,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             bottomTab={bottomTab}
             onChangeBottomTab={setBottomTab}
             scrollToBottomSeq={futuresBottomJumpSeq}
+            resumeResyncSeq={resumeResyncSeq}
             onNavigateCopy={handleNavigateCopy}
             onNavigateData={handleNavigateData}
             onOpenDrawer={handleOpenFuturesDrawer}
@@ -1545,7 +1732,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         <ErrorBoundary
           scope="page"
           pageLabel="带单监控大厅"
-          resetKey={section}
+          resetKey={`${section}:${lazyResetSeq}`}
+          onReset={() => setLazyResetSeq((n) => n + 1)}
           onBackHome={() => setSection('futures')}
         >
           <Suspense fallback={null}>
@@ -1569,7 +1757,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         <ErrorBoundary
           scope="page"
           pageLabel="衍生品筹码与短线精灵"
-          resetKey={section}
+          resetKey={`${section}:${lazyResetSeq}`}
+          onReset={() => setLazyResetSeq((n) => n + 1)}
           onBackHome={() => setSection('futures')}
         >
           <Suspense fallback={null}>
@@ -1602,7 +1791,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         <ErrorBoundary
           scope="page"
           pageLabel="币安广场"
-          resetKey={section}
+          resetKey={`${section}:${lazyResetSeq}`}
+          onReset={() => setLazyResetSeq((n) => n + 1)}
           onBackHome={() => setSection('futures')}
         >
           <Suspense fallback={null}>
@@ -1631,7 +1821,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         <ErrorBoundary
           scope="page"
           pageLabel="交易学院"
-          resetKey={section}
+          resetKey={`${section}:${lazyResetSeq}`}
+          onReset={() => setLazyResetSeq((n) => n + 1)}
           onBackHome={() => setSection('futures')}
         >
           <Suspense fallback={null}>
@@ -1644,7 +1835,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         <ErrorBoundary
           scope="page"
           pageLabel="AI 策略与回测"
-          resetKey={section}
+          resetKey={`${section}:${lazyResetSeq}`}
+          onReset={() => setLazyResetSeq((n) => n + 1)}
           onBackHome={() => setSection('futures')}
         >
           <Suspense fallback={null}>
@@ -1771,55 +1963,78 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       {activeToast &&
         !(settings.popup_enabled && runtimeProfile.has_alert_overlay) &&
         (settings.popup_enabled || activeToast.explicitDemo) && (
-          <Suspense fallback={null}>
-            <SignalToast
-              event={activeToast.event}
-              onDismiss={handleDismissToast}
-              onJumpToSymbol={(sym) => {
-                setActiveToast(null);
-                handleJumpToFuturesChart(sym);
-              }}
-              hint={
-                !settings.popup_enabled
-                  ? '后台自动弹窗当前默认关闭，如需实盘自动弹窗可在右上角设置中开启'
-                  : undefined
-              }
-              onOpenSettings={
-                !settings.popup_enabled
-                  ? () => {
-                      setActiveToast(null);
-                      openDrawer('notify');
-                    }
-                  : undefined
-              }
-            />
-          </Suspense>
+          <ErrorBoundary
+            scope="page"
+            pageLabel="信号弹窗"
+            compact
+            resetKey={`${activeToast.event.id}:${lazyResetSeq}`}
+            onReset={() => setLazyResetSeq((n) => n + 1)}
+            onBackHome={handleDismissToast}
+          >
+            <Suspense fallback={null}>
+              <SignalToast
+                event={activeToast.event}
+                onDismiss={handleDismissToast}
+                onJumpToSymbol={(sym) => {
+                  setActiveToast(null);
+                  handleJumpToFuturesChart(sym);
+                }}
+                hint={
+                  !settings.popup_enabled
+                    ? '后台自动弹窗当前默认关闭，如需实盘自动弹窗可在右上角设置中开启'
+                    : undefined
+                }
+                onOpenSettings={
+                  !settings.popup_enabled
+                    ? () => {
+                        setActiveToast(null);
+                        openDrawer('notify');
+                      }
+                    : undefined
+                }
+              />
+            </Suspense>
+          </ErrorBoundary>
         )}
 
       {drawerMounted && (
-        <Suspense fallback={null}>
-          <NotificationAndNetDrawer
-            open={drawerOpen}
-            initialTab={drawerTab}
-            onClose={handleCloseDrawer}
-            settings={settings}
-            settingsReady={settingsReady}
-            onSaveSettings={handleSaveSettings}
-            bridge={bridge}
-            initialEndpoints={endpoints}
-            onEndpointsUpdated={handleEndpointsUpdated}
-            onProxySwitchingChange={handleProxySwitchingChange}
-            updateInfo={updateInfo}
-            appVersion={runtimeProfile.app_version}
-            checkingUpdate={checkingUpdate}
-            installingUpdate={installingUpdate}
-            updateProgress={updateProgress}
-            updateError={updateError}
-            updateNotice={updateNotice}
-            onCheckUpdate={handleCheckUpdate}
-            onInstallUpdate={handleInstallUpdate}
-          />
-        </Suspense>
+        <ErrorBoundary
+          scope="page"
+          pageLabel="设置与网络诊断"
+          resetKey={`${drawerTab}:${drawerOpen ? 'open' : 'closed'}:${lazyResetSeq}`}
+          onReset={() => setLazyResetSeq((n) => n + 1)}
+          onBackHome={handleCloseDrawer}
+        >
+          <Suspense fallback={null}>
+            <NotificationAndNetDrawer
+              open={drawerOpen}
+              initialTab={drawerTab}
+              onClose={handleCloseDrawer}
+              settings={settings}
+              settingsReady={settingsReady}
+              settingsLoadError={settingsLoadError}
+              onRetryLoadSettings={() => void loadSettingsFromBridge()}
+              onUnlockDefaultSettings={handleUnlockDefaultSettings}
+              dbDegraded={runtimeProfile.db_degraded}
+              dbErrorSummary={runtimeProfile.db_error_summary}
+              onRetryOpenDb={() => void handleRetryOpenDb()}
+              onSaveSettings={handleSaveSettings}
+              bridge={bridge}
+              initialEndpoints={endpoints}
+              onEndpointsUpdated={handleEndpointsUpdated}
+              onProxySwitchingChange={handleProxySwitchingChange}
+              updateInfo={updateInfo}
+              appVersion={runtimeProfile.app_version}
+              checkingUpdate={checkingUpdate}
+              installingUpdate={installingUpdate}
+              updateProgress={updateProgress}
+              updateError={updateError}
+              updateNotice={updateNotice}
+              onCheckUpdate={handleCheckUpdate}
+              onInstallUpdate={handleInstallUpdate}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
     </div>
   );
