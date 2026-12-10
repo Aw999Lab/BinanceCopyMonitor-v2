@@ -127,10 +127,10 @@ export function isElfItemBullish(item: ElfAnomalyItem): boolean {
       }
       return item.is_bullish;
     case 'WhaleTrade':
-      if (headline.includes('卖出') || headline.includes('砸盘')) {
+      if (headline.includes('卖出') || headline.includes('砸盘') || headline.includes('空单')) {
         return false;
       }
-      if (headline.includes('买入') || headline.includes('吃单')) {
+      if (headline.includes('买入') || headline.includes('吃单') || headline.includes('多单')) {
         return true;
       }
       return item.is_bullish;

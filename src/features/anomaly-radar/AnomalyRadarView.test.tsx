@@ -3,7 +3,12 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { defaultBridge } from '../../bridge/client';
-import type { AnomalyRuleConfig, BcmBridge, DerivativesOverview } from '../../bridge/types';
+import type {
+  AnomalyRuleConfig,
+  BcmBridge,
+  DerivativesOverview,
+  ElfAnomalyItem,
+} from '../../bridge/types';
 import { createAnomalyStore } from '../../stores/anomalyStore';
 import { AnomalyRadarView } from './AnomalyRadarView';
 
@@ -1101,4 +1106,77 @@ describe('AnomalyRadarView symbol-prefixed 1H liq KPIs, dust <$1 tape, single-ro
       vi.useRealTimers();
     }
   });
+
+  it('renders directional red/green badges (大单卖出 / 大单买入) for WhaleTrade and switches ETHUSDT 15m cleanly (#406, #392)', async () => {
+    const user = userEvent.setup();
+    const btcOverview = makeOverview({ symbol: 'BTCUSDT' });
+    const ethOverview = makeOverview({ symbol: 'ETHUSDT', period: '15m', mark_price: 3624.8 });
+    const getDerivativesOverview = vi.fn().mockImplementation(async (sym: string, period?: string) => {
+      if (sym === 'ETHUSDT') return { ...ethOverview, period: period ?? '5m' };
+      return btcOverview;
+    });
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getDerivativesOverview,
+      onDerivativesOverviewUpdated: vi.fn().mockResolvedValue(() => {}),
+    };
+
+    const sellWhale: ElfAnomalyItem = {
+      id: 'whale-sell-1',
+      kind: 'WhaleTrade',
+      symbol: 'BTCUSDT',
+      is_bullish: false,
+      headline: '[短线精灵] BTCUSDT 主力大笔主动砸盘卖出 $580.7K',
+      detail: '成交价 48,137.70 · 数量 12.06',
+      price: 48137.7,
+      delta_pct: null,
+      notional_usdt: 580_700,
+      phone_triggered: false,
+      timestamp_ms: 1796540200000,
+    };
+    const buyWhale: ElfAnomalyItem = {
+      id: 'whale-buy-1',
+      kind: 'WhaleTrade',
+      symbol: 'ETHUSDT',
+      is_bullish: true,
+      headline: '[短线精灵] ETHUSDT 主力大笔主动吃单买入 $820.0K',
+      detail: '成交价 3,620.00 · 数量 226.52',
+      price: 3620.0,
+      delta_pct: null,
+      notional_usdt: 820_000,
+      phone_triggered: false,
+      timestamp_ms: 1796540100000,
+    };
+
+    render(
+      <AnomalyRadarView
+        bridge={bridge}
+        elfItems={[sellWhale, buyWhale]}
+        anomalyStore={createAnomalyStore()}
+        rules={[]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={btcOverview}
+      />,
+    );
+
+    const sellBadge = await screen.findByText('大单卖出');
+    expect(sellBadge).toHaveStyle({
+      background: 'var(--color-DepthSellBg)',
+      color: 'var(--color-Sell)',
+    });
+    const buyBadge = screen.getByText('大单买入');
+    expect(buyBadge).toHaveStyle({
+      background: 'var(--color-DepthBuyBg)',
+      color: 'var(--color-Buy)',
+    });
+
+    // Switch symbol to ETHUSDT & period to 15m without error (#392)
+    await user.click(screen.getByRole('button', { name: 'ETHUSDT' }));
+    await user.click(screen.getByRole('tab', { name: '15m' }));
+    expect(await screen.findByText('ETHUSDT 合约持仓量 (OI)')).toBeInTheDocument();
+  }, 15000);
 });

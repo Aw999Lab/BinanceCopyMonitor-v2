@@ -115,6 +115,17 @@ pub struct TraderFullSnapshot {
     pub position_history: Vec<RawPositionHistory>,
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub fetched_at_ms: i64,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(optional, type = "number"))]
+    pub positions_fetched_at_ms: Option<i64>,
+}
+
+impl TraderFullSnapshot {
+    pub fn effective_positions_fetched_at_ms(&self) -> i64 {
+        self.positions_fetched_at_ms
+            .filter(|&ts| ts > 0)
+            .unwrap_or(self.fetched_at_ms)
+    }
 }
 
 fn num_f64(v: Option<&Value>) -> f64 {
@@ -467,7 +478,7 @@ impl CopyTradeClient {
             )
             .await?;
         ensure_bapi_ok(&root, "order-history")?;
-        let page = Self::parse_orders(Some(&root));
+        let page = Self::parse_orders(Some(&root))?;
         let count = page.len();
         let next_cursor = if count < ORDER_HISTORY_PAGE_SIZE {
             None
@@ -506,7 +517,7 @@ impl CopyTradeClient {
             .and_then(|d| d.get("total"))
             .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse::<u64>().ok()))
             .map(|t| t as usize);
-        let items = Self::parse_position_history(Some(&hist_root));
+        let items = Self::parse_position_history(Some(&hist_root))?;
         Ok((items, total))
     }
 
@@ -826,7 +837,7 @@ impl CopyTradeClient {
             let (pub_res, page1_res, pos_hist_res) = tokio::join!(pub_fut, page1_fut, pos_hist_fut);
             let pub_root = pub_res?;
             ensure_bapi_ok(&pub_root, "lead-data/positions")?;
-            let pub_positions = Self::parse_public_positions(Some(&pub_root), mark_prices);
+            let pub_positions = Self::parse_public_positions(Some(&pub_root), mark_prices)?;
             let (orders_p1, next_cursor_2) = page1_res?;
             let (hist_p1, hist_total) = pos_hist_res?;
 
@@ -933,7 +944,8 @@ impl CopyTradeClient {
             timeline,
             recent_orders,
             position_history,
-            fetched_at_ms: current_epoch_ms().max(now_ms),
+            fetched_at_ms: now_ms,
+            positions_fetched_at_ms: Some(now_ms),
         })
     }
 
@@ -1001,7 +1013,7 @@ impl CopyTradeClient {
                 ))
                 .await?;
             ensure_bapi_ok(&pub_root, "lead-data/positions")?;
-            let pub_positions = Self::parse_public_positions(Some(&pub_root), mark_prices);
+            let pub_positions = Self::parse_public_positions(Some(&pub_root), mark_prices)?;
             let orders = cached.map(|c| c.recent_orders.clone()).unwrap_or_default();
             let hist = cached
                 .map(|c| c.position_history.clone())
@@ -1105,7 +1117,8 @@ impl CopyTradeClient {
             timeline,
             recent_orders,
             position_history,
-            fetched_at_ms: current_epoch_ms().max(now_ms),
+            fetched_at_ms: now_ms,
+            positions_fetched_at_ms: Some(now_ms),
         })
     }
 
@@ -1148,19 +1161,23 @@ impl CopyTradeClient {
             recent_orders: Vec::new(),
             position_history: Vec::new(),
             fetched_at_ms: now_ms,
+            positions_fetched_at_ms: Some(now_ms),
         }
     }
 
-    fn parse_orders(root: Option<&Value>) -> Vec<RawOrderFill> {
+    fn parse_orders(root: Option<&Value>) -> Result<Vec<RawOrderFill>, BinanceNetError> {
         let Some(list) = root
             .and_then(|r| r.get("data"))
             .and_then(|d| d.get("list"))
             .and_then(|l| l.as_array())
         else {
-            return Vec::new();
+            return Err(BinanceNetError::InvalidPayload(
+                "order-history missing data.list array".into(),
+            ));
         };
 
-        list.iter()
+        Ok(list
+            .iter()
             .filter_map(|row| {
                 let symbol = row.get("symbol")?.as_str()?.to_string();
                 let side = row.get("side")?.as_str()?.to_string();
@@ -1180,19 +1197,24 @@ impl CopyTradeClient {
                     order_update_time_ms: num_i64(row.get("orderUpdateTime")),
                 })
             })
-            .collect()
+            .collect())
     }
 
-    fn parse_position_history(root: Option<&Value>) -> Vec<RawPositionHistory> {
+    fn parse_position_history(
+        root: Option<&Value>,
+    ) -> Result<Vec<RawPositionHistory>, BinanceNetError> {
         let Some(list) = root
             .and_then(|r| r.get("data"))
             .and_then(|d| d.get("list"))
             .and_then(|l| l.as_array())
         else {
-            return Vec::new();
+            return Err(BinanceNetError::InvalidPayload(
+                "position-history missing data.list array".into(),
+            ));
         };
 
-        list.iter()
+        Ok(list
+            .iter()
             .filter_map(|row| {
                 let symbol = row.get("symbol")?.as_str()?.to_string();
                 let side = row.get("side")?.as_str()?.to_string();
@@ -1224,21 +1246,21 @@ impl CopyTradeClient {
                     update_time_ms: num_i64(row.get("updateTime")),
                 })
             })
-            .collect()
+            .collect())
     }
 
     fn parse_public_positions(
         root: Option<&Value>,
         mark_prices: &HashMap<String, f64>,
-    ) -> Vec<TraderPosition> {
-        let Some(list) = root
-            .and_then(|r| r.get("data"))
-            .and_then(|d| d.as_array())
-        else {
-            return Vec::new();
+    ) -> Result<Vec<TraderPosition>, BinanceNetError> {
+        let Some(list) = root.and_then(|r| r.get("data")).and_then(|d| d.as_array()) else {
+            return Err(BinanceNetError::InvalidPayload(
+                "lead-data/positions missing data array".into(),
+            ));
         };
 
-        list.iter()
+        Ok(list
+            .iter()
             .filter_map(|row| {
                 let raw_amt = num_f64(row.get("positionAmount"));
                 if raw_amt.abs() <= 1e-8 {
@@ -1302,7 +1324,7 @@ impl CopyTradeClient {
                     is_hidden_penetrated: false,
                 })
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -2440,7 +2462,8 @@ mod tests {
         });
         let mut marks = HashMap::new();
         marks.insert("ETHUSDT".to_string(), 3100.0);
-        let parsed = CopyTradeClient::parse_public_positions(Some(&payload), &marks);
+        let parsed = CopyTradeClient::parse_public_positions(Some(&payload), &marks)
+            .expect("valid positions array");
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].symbol, "ETHUSDT");
         assert!((parsed[0].mark_price - 3100.0).abs() < 1e-6);
@@ -3061,5 +3084,134 @@ mod tests {
             eth_at_boundary, 8,
             "same-millisecond fills spanning page 1 and page 2 must all be preserved"
         );
+    }
+
+    #[tokio::test]
+    async fn test_code_000000_null_data_returns_invalid_payload_not_empty_positions() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("lead-portfolio/detail?portfolioId=NULL_POS") {
+                        r#"{"code":"000000","data":{"leadPortfolioId":"NULL_POS","nickname":"异常空仓测试","status":"ACTIVE","marginBalance":"50000.0","positionShow":true},"success":true}"#
+                    } else if first_line.contains("lead-portfolio/detail?portfolioId=NULL_ORD") {
+                        r#"{"code":"000000","data":{"leadPortfolioId":"NULL_ORD","nickname":"异常空单测试","status":"ACTIVE","marginBalance":"50000.0","positionShow":false},"success":true}"#
+                    } else if first_line.contains("lead-data/positions?portfolioId=NULL_POS") {
+                        r#"{"code":"000000","data":null,"success":true}"#
+                    } else if first_line.contains("order-history") {
+                        r#"{"code":"000000","data":{"total":0,"list":null},"success":true}"#
+                    } else if first_line.contains("position-history") {
+                        r#"{"code":"000000","data":{"total":0,"list":[]},"success":true}"#
+                    } else if first_line.contains("lead-portfolio/performance?") {
+                        r#"{"code":"000000","data":{"roi":1.0,"pnl":10.0,"mdd":1.0,"winRate":50.0,"winOrders":1,"totalOrder":2},"success":true}"#
+                    } else if first_line.contains("lead-portfolio/chart-data?") {
+                        r#"{"code":"000000","data":[],"success":true}"#
+                    } else if first_line.contains("lead-portfolio/performance/coin?") {
+                        r#"{"code":"000000","data":{"data":[]},"success":true}"#
+                    } else {
+                        r#"{"code":"000000","data":null,"success":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+
+        let err_pos = client
+            .fetch_trader_snapshot("NULL_POS", "30D", &HashMap::new())
+            .await
+            .expect_err("data: null on lead-data/positions must return InvalidPayload, not empty vec");
+        assert!(
+            matches!(err_pos, BinanceNetError::InvalidPayload(_)),
+            "expected InvalidPayload for null positions data, got {err_pos:?}"
+        );
+
+        let err_ord = client
+            .fetch_trader_snapshot("NULL_ORD", "30D", &HashMap::new())
+            .await
+            .expect_err("data.list: null on order-history must return InvalidPayload, not empty vec");
+        assert!(
+            matches!(err_ord, BinanceNetError::InvalidPayload(_)),
+            "expected InvalidPayload for null order list, got {err_ord:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_timestamps_reflect_collection_start_not_completion() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.contains("portfolioId=SLOW_REQ") {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                    let body = if first_line.contains("lead-portfolio/detail?") {
+                        r#"{"code":"000000","data":{"leadPortfolioId":"p1","nickname":"t","status":"ACTIVE","marginBalance":"50000.0","positionShow":true},"success":true}"#
+                    } else if first_line.contains("lead-data/positions?") {
+                        r#"{"code":"000000","data":[],"success":true}"#
+                    } else {
+                        r#"{"code":"000000","data":{"total":0,"list":[]},"success":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+
+        let marks = HashMap::new();
+        let slow_fut = client.fetch_trader_positions_fast("SLOW_REQ", None, None, &marks);
+        let fast_fut = async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            client
+                .fetch_trader_positions_fast("FAST_REQ", None, None, &marks)
+                .await
+        };
+        let (slow_res, fast_res) = tokio::join!(slow_fut, fast_fut);
+        let slow = slow_res.expect("slow ok");
+        let fast = fast_res.expect("fast ok");
+        assert!(
+            slow.fetched_at_ms < fast.fetched_at_ms,
+            "earlier slow request ({}) must have smaller fetched_at_ms than later fast request ({})",
+            slow.fetched_at_ms,
+            fast.fetched_at_ms
+        );
+        assert_eq!(slow.positions_fetched_at_ms, Some(slow.fetched_at_ms));
+        assert_eq!(fast.positions_fetched_at_ms, Some(fast.fetched_at_ms));
     }
 }

@@ -618,59 +618,68 @@ impl ShortTermElfEngine {
         let cd_ms = cooldown_ms(config.symbol_cooldown_secs);
         let mut out = Vec::new();
 
-        // 1) Custom user price alert rules (evaluated on every tick including first tick)
-        for rule in rules.iter_mut() {
-            if !rule.enabled
-                || !rule.symbol.trim().eq_ignore_ascii_case(&sym)
-                || !rule.target_price.is_finite()
-                || rule.target_price <= 0.0
-            {
-                continue;
-            }
-            let hit = match rule.condition {
-                PriceCondition::CrossAbove => price >= rule.target_price,
-                PriceCondition::CrossBelow => price <= rule.target_price,
-            };
-            if !hit {
-                continue;
-            }
+        let is_stale_price_precheck = ts > 0
+            && self
+                .windows
+                .get(&sym)
+                .and_then(|win| win.last_price_ts)
+                .is_some_and(|prev_ts| ts < prev_ts);
 
-            let rule_cd_key = format!("prule:{}:{}", rule.id, rule.created_at_ms);
-            if !rule.one_shot && !self.try_claim_cooldown(&rule_cd_key, ts, cd_ms) {
-                continue;
-            }
-            if rule.one_shot {
-                rule.enabled = false;
-            }
-            rule.triggered_at_ms = Some(ts);
+        // 1) Custom user price alert rules (evaluated only on fresh in-order ticks)
+        if !is_stale_price_precheck {
+            for rule in rules.iter_mut() {
+                if !rule.enabled
+                    || !rule.symbol.trim().eq_ignore_ascii_case(&sym)
+                    || !rule.target_price.is_finite()
+                    || rule.target_price <= 0.0
+                {
+                    continue;
+                }
+                let hit = match rule.condition {
+                    PriceCondition::CrossAbove => price >= rule.target_price,
+                    PriceCondition::CrossBelow => price <= rule.target_price,
+                };
+                if !hit {
+                    continue;
+                }
 
-            let is_bull = rule.condition == PriceCondition::CrossAbove;
-            let dir_cn = if is_bull { "向上突破" } else { "向下跌破" };
-            let note_suffix = if rule.note.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", rule.note.trim())
-            };
-            out.push(self.build_emission(
-                AnomalyKind::PriceTargetHit,
-                &sym,
-                is_bull,
-                format!(
-                    "[点位预警] {sym} {dir_cn} {}",
-                    format_smart_price(rule.target_price, None, Some(&sym))
-                ),
-                format!(
-                    "当前成交价 {}{note_suffix}",
-                    format_smart_price(price, None, Some(&sym))
-                ),
-                price,
-                None,
-                None,
-                rule.phone_call_enabled,
-                rule_cd_key,
-                ts,
-                Some(rule.id.clone()),
-            ));
+                let rule_cd_key = format!("prule:{}:{}", rule.id, rule.created_at_ms);
+                if !rule.one_shot && !self.try_claim_cooldown(&rule_cd_key, ts, cd_ms) {
+                    continue;
+                }
+                if rule.one_shot {
+                    rule.enabled = false;
+                }
+                rule.triggered_at_ms = Some(ts);
+
+                let is_bull = rule.condition == PriceCondition::CrossAbove;
+                let dir_cn = if is_bull { "向上突破" } else { "向下跌破" };
+                let note_suffix = if rule.note.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", rule.note.trim())
+                };
+                out.push(self.build_emission(
+                    AnomalyKind::PriceTargetHit,
+                    &sym,
+                    is_bull,
+                    format!(
+                        "[点位预警] {sym} {dir_cn} {}",
+                        format_smart_price(rule.target_price, None, Some(&sym))
+                    ),
+                    format!(
+                        "当前成交价 {}{note_suffix}",
+                        format_smart_price(price, None, Some(&sym))
+                    ),
+                    price,
+                    None,
+                    None,
+                    rule.phone_call_enabled,
+                    rule_cd_key,
+                    ts,
+                    Some(rule.id.clone()),
+                ));
+            }
         }
 
         // Snapshot previous state before mutating window
@@ -3051,5 +3060,69 @@ mod tests {
             "expected $1.23B in OI surge detail, got: {}",
             oi_ev.item.detail
         );
+    }
+
+    #[test]
+    fn test_ingest_ticker_stale_tick_does_not_trigger_price_alert_or_exhaust_one_shot() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+
+        // 1) Seed latest WS price at ts = 20_000 (price = 95_000)
+        assert!(engine
+            .ingest_ticker(
+                &mk_tick("BTCUSDT", 95_000.0, 96_000.0, 94_500.0, 1.0e9, 20_000),
+                &cfg,
+                &mut [],
+            )
+            .is_empty());
+
+        // 2) User sets a one-shot phone alert below 94_000
+        let mut rules = vec![PriceAlertRule {
+            id: "prule-stale-guard".into(),
+            symbol: "BTCUSDT".into(),
+            condition: PriceCondition::CrossBelow,
+            target_price: 94_000.0,
+            note: "跌破94000".into(),
+            phone_call_enabled: true,
+            one_shot: true,
+            enabled: true,
+            created_at_ms: 20_100,
+            triggered_at_ms: None,
+        }];
+
+        // 3) Out-of-order older REST snapshot (ts = 19_000 < 20_000) with price = 93_500 arrives late
+        let stale_emissions = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 93_500.0, 96_000.0, 93_000.0, 0.98e9, 19_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            stale_emissions.is_empty(),
+            "stale out-of-order tick must not trigger PriceAlertRule, got: {stale_emissions:?}"
+        );
+        assert!(
+            rules[0].enabled,
+            "one-shot rule must stay enabled when stale tick arrives"
+        );
+        assert!(
+            rules[0].triggered_at_ms.is_none(),
+            "triggered_at_ms must stay None for stale tick"
+        );
+
+        // 4) Fresh tick at ts = 21_000 crossing below 94_000 DOES trigger cleanly
+        let fresh_emissions = engine.ingest_ticker(
+            &mk_tick("BTCUSDT", 93_800.0, 96_000.0, 93_500.0, 1.02e9, 21_000),
+            &cfg,
+            &mut rules,
+        );
+        assert_eq!(
+            fresh_emissions
+                .iter()
+                .filter(|e| e.item.kind == AnomalyKind::PriceTargetHit)
+                .count(),
+            1,
+            "fresh tick crossing below target must trigger PriceTargetHit"
+        );
+        assert!(!rules[0].enabled);
     }
 }

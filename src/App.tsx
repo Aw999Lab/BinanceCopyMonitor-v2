@@ -218,13 +218,21 @@ function pruneTraderSnapshots(
   return kept;
 }
 
+function snapshotPositionsFetchedAt(snap: TraderFullSnapshot): number {
+  return snap.positions_fetched_at_ms && snap.positions_fetched_at_ms > 0
+    ? snap.positions_fetched_at_ms
+    : snap.fetched_at_ms;
+}
+
 function mergeIncomingTraderSnapshot(
   prev: Record<string, TraderFullSnapshot>,
   snap: TraderFullSnapshot,
   preserveDifferentRangeMetrics: boolean,
 ): Record<string, TraderFullSnapshot> {
   const existing = prev[snap.portfolio_id];
-  if (existing && snap.fetched_at_ms < existing.fetched_at_ms) {
+  const incomingPosTs = snapshotPositionsFetchedAt(snap);
+  const existingPosTs = existing ? snapshotPositionsFetchedAt(existing) : 0;
+  if (existing && incomingPosTs < existingPosTs) {
     if (
       preserveDifferentRangeMetrics ||
       !existing.time_range ||
@@ -252,6 +260,7 @@ function mergeIncomingTraderSnapshot(
         total_orders: snap.total_orders,
         roi_curve: snap.roi_curve,
         coin_preferences: snap.coin_preferences,
+        fetched_at_ms: Math.max(existing.fetched_at_ms, snap.fetched_at_ms),
       },
     };
   }
@@ -278,7 +287,8 @@ function mergeIncomingTraderSnapshot(
         timeline: snap.timeline,
         recent_orders: snap.recent_orders,
         position_history: snap.position_history,
-        fetched_at_ms: snap.fetched_at_ms,
+        fetched_at_ms: Math.max(existing.fetched_at_ms, snap.fetched_at_ms),
+        positions_fetched_at_ms: incomingPosTs,
       },
     };
   }
@@ -1000,14 +1010,15 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         }
         setTraderSnapshots((prev) => {
           const existing = prev[delta.portfolio_id];
-          if (!existing || delta.fetched_at_ms < existing.fetched_at_ms) {
+          if (!existing || delta.fetched_at_ms < snapshotPositionsFetchedAt(existing)) {
             return prev;
           }
           return {
             ...prev,
             [delta.portfolio_id]: {
               ...existing,
-              fetched_at_ms: delta.fetched_at_ms,
+              fetched_at_ms: Math.max(existing.fetched_at_ms, delta.fetched_at_ms),
+              positions_fetched_at_ms: delta.fetched_at_ms,
               margin_balance_usdt: delta.margin_balance_usdt,
               leverage_summary: delta.leverage_summary,
               positions: delta.positions,

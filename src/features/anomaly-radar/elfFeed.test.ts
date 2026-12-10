@@ -249,4 +249,27 @@ describe('elfFeed helpers', () => {
     const merged = mergeElfAnomalies([natOld, solBreak], [natNew, crml], 120);
     expect(merged.map((x) => x.id)).toEqual(['nat-2', 'crml-1', 'sol-1']);
   });
+
+  it('resolves WhaleTrade bullish/bearish direction from headline even if is_bullish is stale (#406)', () => {
+    expect(
+      isElfItemBullish(
+        mkElf({
+          id: 'whale-sell-stale',
+          kind: 'WhaleTrade',
+          is_bullish: true,
+          headline: '[短线精灵] BTCUSDT 主力大笔主动砸盘卖出 $580.7K',
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      isElfItemBullish(
+        mkElf({
+          id: 'whale-buy-stale',
+          kind: 'WhaleTrade',
+          is_bullish: false,
+          headline: '[短线精灵] BTCUSDT 主力大笔主动吃单买入 $880.0K',
+        }),
+      ),
+    ).toBe(true);
+  });
 });

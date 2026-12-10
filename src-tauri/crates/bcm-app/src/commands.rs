@@ -608,6 +608,7 @@ pub struct AppCoreState {
     pub anomaly_ws_cancel: Mutex<Option<CancellationToken>>,
     pub ws_stream_lock: tokio::sync::Mutex<()>,
     pub network_epoch: AtomicU64,
+    pub network_epoch_notify: Arc<Notify>,
     pub proxy_probe_cancel: Mutex<Option<CancellationToken>>,
     pub overlay_gen: Arc<OverlayGeneration>,
     pub last_popup_at_ms: Mutex<i64>,
@@ -1302,6 +1303,7 @@ impl AppCoreState {
             anomaly_ws_cancel: Mutex::new(None),
             ws_stream_lock: tokio::sync::Mutex::new(()),
             network_epoch: AtomicU64::new(0),
+            network_epoch_notify: Arc::new(Notify::new()),
             proxy_probe_cancel: Mutex::new(None),
             overlay_gen: Arc::new(OverlayGeneration::default()),
             last_popup_at_ms: Mutex::new(0),
@@ -1672,6 +1674,28 @@ impl AppCoreState {
     pub const SQUARE_FEED_CACHE_TTL_MS: i64 = 45_000;
     pub const COPY_LOBBY_CACHE_TTL_MS: i64 = 25_000;
 
+    pub fn network_epoch(&self) -> u64 {
+        self.network_epoch.load(Ordering::SeqCst)
+    }
+
+    pub async fn sleep_until_timeout_or_network_epoch(
+        &self,
+        dur: Duration,
+        observed_epoch: u64,
+    ) -> bool {
+        let notified = self.network_epoch_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.network_epoch() != observed_epoch {
+            return true;
+        }
+        tokio::select! {
+            _ = self.shutdown.cancelled() => false,
+            _ = &mut notified => true,
+            _ = tokio::time::sleep(dur) => false,
+        }
+    }
+
     pub async fn bump_network_epoch_and_clear_caches(&self) {
         self.network_epoch.fetch_add(1, Ordering::SeqCst);
         self.derivatives_cache.write().await.clear();
@@ -1680,6 +1704,7 @@ impl AppCoreState {
         self.square_feed_cache.write().await.clear();
         self.copy_lobby_cache.write().await.clear();
         self.trader_snapshot_cache.write().await.clear();
+        self.network_epoch_notify.notify_waiters();
     }
 
     fn normalize_copy_lobby_key(query: &LobbyQuery) -> CopyLobbyCacheKey {
@@ -1779,14 +1804,16 @@ impl AppCoreState {
                 }
             }
             let mut w = self.copy_lobby_cache.write().await;
-            if w.len() >= 24 {
-                let cutoff = done_ms.saturating_sub(Self::COPY_LOBBY_CACHE_TTL_MS);
-                w.retain(|_, (ts, _)| *ts >= cutoff);
+            if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
                 if w.len() >= 24 {
-                    w.clear();
+                    let cutoff = done_ms.saturating_sub(Self::COPY_LOBBY_CACHE_TTL_MS);
+                    w.retain(|_, (ts, _)| *ts >= cutoff);
+                    if w.len() >= 24 {
+                        w.clear();
+                    }
                 }
+                w.insert(key, (done_ms, page.clone()));
             }
-            w.insert(key, (done_ms, page.clone()));
         }
         Ok(page)
     }
@@ -1841,6 +1868,18 @@ impl AppCoreState {
         query: &SquareFeedQuery,
         max_age_ms: i64,
     ) -> Result<SquareFeedPage, BinanceNetError> {
+        self.get_or_fetch_square_feed_with_client_and_source(client, query, max_age_ms)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    /// Returns `(page, served_from_cache)` so pollers can distinguish live fetches from TTL cache hits.
+    pub async fn get_or_fetch_square_feed_with_client_and_source(
+        &self,
+        client: &SquareClient,
+        query: &SquareFeedQuery,
+        max_age_ms: i64,
+    ) -> Result<(SquareFeedPage, bool), BinanceNetError> {
         let key = Self::normalize_square_feed_key(query);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1850,7 +1889,7 @@ impl AppCoreState {
             let guard = self.square_feed_cache.read().await;
             if let Some(cached) = guard.get(&key) {
                 if now_ms.saturating_sub(cached.fetched_at_ms) <= max_age_ms {
-                    return Ok(cached.clone());
+                    return Ok((cached.clone(), true));
                 }
             }
         }
@@ -1866,7 +1905,7 @@ impl AppCoreState {
             let guard = self.square_feed_cache.read().await;
             if let Some(cached) = guard.get(&key) {
                 if now_after.saturating_sub(cached.fetched_at_ms) <= max_age_ms {
-                    return Ok(cached.clone());
+                    return Ok((cached.clone(), true));
                 }
             }
         }
@@ -1882,7 +1921,7 @@ impl AppCoreState {
                     .map(|raw| (p.id.clone(), p.author_id.clone(), p.published_at_sec, raw))
             })
             .collect();
-        if !to_cache.is_empty() {
+        if !to_cache.is_empty() && self.network_epoch.load(Ordering::SeqCst) == req_epoch {
             let storage = self.active_storage();
             let _ = tokio::task::spawn_blocking(move || {
                 if let Err(err) = storage.upsert_square_cached_posts(&to_cache) {
@@ -1893,16 +1932,18 @@ impl AppCoreState {
         }
         if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
             let mut w = self.square_feed_cache.write().await;
-            if w.len() >= 32 {
-                let cutoff = now_ms.saturating_sub(Self::SQUARE_FEED_CACHE_TTL_MS);
-                w.retain(|_, v| v.fetched_at_ms >= cutoff);
+            if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
                 if w.len() >= 32 {
-                    w.clear();
+                    let cutoff = now_ms.saturating_sub(Self::SQUARE_FEED_CACHE_TTL_MS);
+                    w.retain(|_, v| v.fetched_at_ms >= cutoff);
+                    if w.len() >= 32 {
+                        w.clear();
+                    }
                 }
+                w.insert(key, page.clone());
             }
-            w.insert(key, page.clone());
         }
-        Ok(page)
+        Ok((page, false))
     }
 
     fn normalize_derivatives_cache_key(symbol: &str, period: &str) -> (String, String) {
@@ -1971,9 +2012,11 @@ impl AppCoreState {
                     .unwrap_or(0);
                 if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
                     let mut w = self.funding_cache.write().await;
-                    *w = fresh.clone();
-                    self.funding_cache_updated_at_ms
-                        .store(fresh_ms, Ordering::Relaxed);
+                    if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
+                        *w = fresh.clone();
+                        self.funding_cache_updated_at_ms
+                            .store(fresh_ms, Ordering::Relaxed);
+                    }
                 }
                 rates = fresh;
             }
@@ -2031,24 +2074,26 @@ impl AppCoreState {
         }
         if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
             let mut w = self.derivatives_cache.write().await;
-            if w.len() >= MAX_DERIVATIVES_CACHE_ENTRIES && !w.contains_key(&key) {
-                let cutoff = ov
-                    .fetched_at_ms
-                    .saturating_sub(Self::DERIVATIVES_CACHE_TTL_MS);
-                w.retain(|_, v| v.fetched_at_ms >= cutoff);
-                while w.len() >= MAX_DERIVATIVES_CACHE_ENTRIES {
-                    if let Some(oldest_key) = w
-                        .iter()
-                        .min_by_key(|(_, v)| v.fetched_at_ms)
-                        .map(|(k, _)| k.clone())
-                    {
-                        w.remove(&oldest_key);
-                    } else {
-                        break;
+            if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
+                if w.len() >= MAX_DERIVATIVES_CACHE_ENTRIES && !w.contains_key(&key) {
+                    let cutoff = ov
+                        .fetched_at_ms
+                        .saturating_sub(Self::DERIVATIVES_CACHE_TTL_MS);
+                    w.retain(|_, v| v.fetched_at_ms >= cutoff);
+                    while w.len() >= MAX_DERIVATIVES_CACHE_ENTRIES {
+                        if let Some(oldest_key) = w
+                            .iter()
+                            .min_by_key(|(_, v)| v.fetched_at_ms)
+                            .map(|(k, _)| k.clone())
+                        {
+                            w.remove(&oldest_key);
+                        } else {
+                            break;
+                        }
                     }
                 }
+                w.insert(key, ov.clone());
             }
-            w.insert(key, ov.clone());
         }
         Ok(ov)
     }
@@ -2079,7 +2124,9 @@ impl AppCoreState {
         }
         cache
             .get(key)
-            .filter(|(_, snap)| now_ms.saturating_sub(snap.fetched_at_ms) <= max_age_ms)
+            .filter(|(_, snap)| {
+                now_ms.saturating_sub(snap.effective_positions_fetched_at_ms()) <= max_age_ms
+            })
             .map(|(_, snap)| snap.clone())
     }
 
@@ -2169,7 +2216,15 @@ impl AppCoreState {
     pub async fn save_trader_snapshot_if_not_stale(&self, snap: &TraderFullSnapshot) {
         let prev = self.load_latest_trader_snapshot(&snap.portfolio_id).await;
         if let Some(ref db) = prev {
-            if db.time_range == snap.time_range && db.fetched_at_ms > snap.fetched_at_ms {
+            let db_pos_ts = db.effective_positions_fetched_at_ms();
+            let snap_pos_ts = snap.effective_positions_fetched_at_ms();
+            if db_pos_ts > snap_pos_ts {
+                return;
+            }
+            if db_pos_ts == snap_pos_ts
+                && db.time_range == snap.time_range
+                && db.fetched_at_ms > snap.fetched_at_ms
+            {
                 return;
             }
         }
@@ -2208,10 +2263,14 @@ impl AppCoreState {
         if max_age_ms > 0 {
             if let Some(persisted) = self.load_latest_trader_snapshot(&key.0).await {
                 if persisted.time_range == key.1
-                    && now_ms.saturating_sub(persisted.fetched_at_ms) <= max_age_ms
+                    && now_ms.saturating_sub(persisted.effective_positions_fetched_at_ms())
+                        <= max_age_ms
                 {
-                    self.record_fresh_trader_snapshot(&persisted, persisted.fetched_at_ms)
-                        .await;
+                    self.record_fresh_trader_snapshot(
+                        &persisted,
+                        persisted.effective_positions_fetched_at_ms(),
+                    )
+                    .await;
                     return Ok(persisted);
                 }
             }
@@ -2249,12 +2308,13 @@ impl AppCoreState {
             base.total_orders = stats.total_orders;
             base.roi_curve = stats.roi_curve;
             base.coin_preferences = stats.coin_preferences;
+            base.positions_fetched_at_ms = Some(base_pos_ts);
             base.fetched_at_ms = stats.fetched_at_ms;
             (base, base_pos_ts)
         } else {
             let marks = self.snapshot_mark_prices().await;
             let fetched = client.fetch_trader_snapshot(&key.0, &key.1, &marks).await?;
-            let pos_ts = fetched.fetched_at_ms;
+            let pos_ts = fetched.effective_positions_fetched_at_ms();
             (fetched, pos_ts)
         };
 
@@ -3049,6 +3109,54 @@ impl AppCoreState {
         next.retain(|r| r.id.trim() != trimmed);
         *cache = Arc::new(next.clone());
         Ok(next)
+    }
+
+    pub fn mark_price_alert_rules_triggered_in_memory(
+        &self,
+        updates: &[(String, bool, i64)],
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut cache = self
+            .price_alert_rules_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let list_mut = Arc::make_mut(&mut *cache);
+        for (rid, disable, ts) in updates {
+            let trimmed = rid.trim();
+            if let Some(rule) = list_mut.iter_mut().find(|r| r.id == trimmed) {
+                if *disable {
+                    rule.enabled = false;
+                }
+                rule.triggered_at_ms = Some(*ts);
+            }
+        }
+    }
+
+    pub fn persist_price_alert_rules_triggered_to_storage(
+        &self,
+        updates: &[(String, bool, i64)],
+    ) -> Result<(), String> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let storage = self.active_storage();
+        let mut errors: Vec<String> = Vec::new();
+        for (rid, disable, ts) in updates {
+            let trimmed = rid.trim();
+            if let Err(err) = storage.mark_price_alert_rule_triggered(rid, *disable, *ts) {
+                eprintln!(
+                    "[bcm-app] failed to persist triggered price alert rule '{trimmed}': {err}"
+                );
+                errors.push(format!("{trimmed}: {err}"));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("部分价格预警触发状态落盘失败: {}", errors.join("; ")))
+        }
     }
 
     pub fn mark_price_alert_rules_triggered_sync(
@@ -10839,6 +10947,108 @@ mod tests {
         assert!(
             probe.iter().all(|h| !h.healthy && h.via_proxy),
             "fail-closed SystemProxy pool must keep via_proxy=true and fail closed: {probe:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sleep_until_timeout_or_network_epoch_wakes_immediately_on_bump() {
+        let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
+        let ep0 = state.network_epoch();
+        let st_clone = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            st_clone.bump_network_epoch_and_clear_caches().await;
+        });
+
+        let start = tokio::time::Instant::now();
+        let woken = state
+            .sleep_until_timeout_or_network_epoch(Duration::from_secs(30), ep0)
+            .await;
+        let elapsed = start.elapsed();
+        assert!(woken, "sleep must return true when woken by network_epoch bump");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "network_epoch bump must wake 30s backoff sleep immediately (took {elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_range_switch_preserves_positions_fetched_at_ms_over_stats_timestamp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("lead-portfolio/detail?") {
+                        r#"{"code":"000000","data":{"leadPortfolioId":"p_range_ts","nickname":"周期切换测试","status":"ACTIVE","marginBalance":"50000.0","positionShow":true},"success":true}"#
+                    } else if first.contains("lead-data/positions?") {
+                        r#"{"code":"000000","data":[],"success":true}"#
+                    } else if first.contains("lead-portfolio/performance?") {
+                        r#"{"code":"000000","data":{"roi":20.0,"pnl":1000.0,"mdd":3.0,"winRate":60.0,"winOrders":3,"totalOrder":5},"success":true}"#
+                    } else if first.contains("lead-portfolio/chart-data?") {
+                        r#"{"code":"000000","data":[],"success":true}"#
+                    } else if first.contains("lead-portfolio/performance/coin?") {
+                        r#"{"code":"000000","data":{"data":[]},"success":true}"#
+                    } else {
+                        r#"{"code":"000000","data":{"total":0,"list":[]},"success":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+        let state = AppCoreState::new_in_memory().expect("state");
+
+        let s30 = state
+            .get_or_fetch_trader_snapshot_with_client(
+                &client,
+                "p_range_ts",
+                "30D",
+                AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
+            )
+            .await
+            .expect("30D fetch");
+        let orig_pos_ts = s30.effective_positions_fetched_at_ms();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let s7 = state
+            .get_or_fetch_trader_snapshot_with_client(
+                &client,
+                "p_range_ts",
+                "7D",
+                AppCoreState::TRADER_SNAPSHOT_CACHE_TTL_MS,
+            )
+            .await
+            .expect("7D switch");
+        assert_eq!(s7.time_range, "7D");
+        assert_eq!(
+            s7.positions_fetched_at_ms,
+            Some(orig_pos_ts),
+            "time_range switch reusing cached positions must preserve original positions_fetched_at_ms"
+        );
+        assert!(
+            s7.fetched_at_ms >= orig_pos_ts,
+            "stats fetched_at_ms should update without clobbering positions_fetched_at_ms"
         );
     }
 }
