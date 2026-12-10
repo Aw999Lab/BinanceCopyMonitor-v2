@@ -13,39 +13,71 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to fetch origin and tags."
     }
-    $branch = (git branch --show-current).Trim()
-    if ($branch -ne "main") {
-        throw "Refusing to cut release tag '$Tag': current branch is '$branch' (must be 'main')."
+    $branchRaw = & git branch --show-current
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to determine current git branch."
+    }
+    $branch = ($branchRaw | Out-String).Trim()
+    $isDetached = [string]::IsNullOrWhiteSpace($branch)
+    if (-not $isDetached -and $branch -ne "main") {
+        throw "Refusing to cut release tag '$Tag': current branch is '$branch' (must be 'main' or detached HEAD)."
     }
 
-    $dirty = git status --porcelain
+    $dirtyRaw = & git status --porcelain
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to inspect git working tree status."
+    }
+    $dirty = ($dirtyRaw | Out-String).Trim()
     if ($dirty) {
         throw "Refusing to cut release tag '$Tag': working tree is not clean."
     }
 
-    $headSha = (git rev-parse HEAD).Trim()
-    $originSha = (git rev-parse origin/main).Trim()
+    $headSha = ((& git rev-parse HEAD) | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($headSha)) {
+        throw "Failed to resolve HEAD commit."
+    }
+    $originSha = ((& git rev-parse origin/main) | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($originSha)) {
+        throw "Failed to resolve origin/main commit."
+    }
+    if ($isDetached) {
+        Write-Host "INFO: Release worktree is in detached HEAD state ($headSha); verifying origin/main ancestry..." -ForegroundColor Cyan
+    }
     if ($headSha -ne $originSha) {
-        git merge-base --is-ancestor $headSha origin/main
+        & git merge-base --is-ancestor $headSha origin/main
         if ($LASTEXITCODE -ne 0) {
             throw "Refusing to cut release tag '$Tag': local HEAD ($headSha) is not an ancestor of origin/main ($originSha)."
         }
-        $newerTags = @(git tag --contains $headSha --list "v*" | Where-Object { $_ -and ($_ -ne $Tag) })
+        $newerTags = @(& git tag --contains $headSha --list "v*" | Where-Object { $_ -and ($_ -ne $Tag) })
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to inspect release tags after HEAD ($headSha)."
+        }
         if ($newerTags.Count -gt 0) {
             throw "Refusing to cut release tag '$Tag': newer release tag(s) already exist after HEAD ($headSha): $($newerTags -join ', ')."
         }
-        $skippedCommits = @(git log "$headSha..origin/main" --oneline)
+        $skippedCommits = @(& git log "$headSha..origin/main" --oneline)
         Write-Host ("INFO: origin/main ($originSha) moved ahead by {0} commit(s) after snapshot ($headSha); tagging verified snapshot ancestor:" -f $skippedCommits.Count) -ForegroundColor Yellow
         $skippedCommits | ForEach-Object { Write-Host ("  - {0}" -f $_) -ForegroundColor Yellow }
     }
 
-    $existingTagsOnHead = (git tag --points-at HEAD)
-    if ($existingTagsOnHead) {
+    $existingTagsOnHead = @(& git tag --points-at HEAD | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to inspect tags pointing at HEAD ($headSha)."
+    }
+    if ($existingTagsOnHead.Count -gt 0) {
         throw "Refusing to cut release tag '$Tag': HEAD ($headSha) is already tagged with: $($existingTagsOnHead -join ', ')."
     }
 
+    $existingTargetTag = ((& git tag -l $Tag) | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to inspect existing tag '$Tag'."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($existingTargetTag)) {
+        throw "Refusing to cut release tag '$Tag': tag '$Tag' already exists."
+    }
+
     Write-Host "==> Pre-flight check: ensure desktop release exe passed ./scripts/smoke-launch.ps1 -CheckSecondInstance (if fresh local release binary exists)..." -ForegroundColor Cyan
-    $headTime = [datetime]::Parse((git log -1 --format=%cI HEAD).Trim())
+    $headTime = [datetime]::Parse(((git log -1 --format=%cI HEAD) | Out-String).Trim())
     $localCandidates = @(
         (Join-Path $RepoRoot "src-tauri\target\x86_64-pc-windows-msvc\release\binance-copy-monitor.exe"),
         (Join-Path $RepoRoot "src-tauri\target\release\binance-copy-monitor.exe")
