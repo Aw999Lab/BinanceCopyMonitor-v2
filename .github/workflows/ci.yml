@@ -249,7 +249,7 @@ jobs:
     name: macOS (Apple Silicon + Intel) Gates
     needs: [detect-changes, verify-frontend]
     if: needs.detect-changes.outputs.run_rust == 'true'
-    runs-on: macos-latest
+    runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","macOS","ARM64","macmini-m6"]' || '"macos-latest"') }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -263,6 +263,7 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo registry and target
+        if: runner.environment != 'self-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "src-tauri -> target"

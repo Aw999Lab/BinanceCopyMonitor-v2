@@ -548,4 +548,12 @@ fi
       }
     }
   });
+
+  it('routes verify-macos to self-hosted only for trusted internal PRs/main and falls back to macos-latest for external forks', () => {
+    const ciYml = fs.readFileSync(path.join(process.cwd(), '.github', 'workflows', 'ci.yml'), 'utf8');
+    const verifyMacosBlock = ciYml.match(/verify-macos:[\s\S]*?(?=\n\s{2}verify-android:)/)?.[0] || '';
+    expect(verifyMacosBlock).toContain('github.event.pull_request.head.repo.full_name == github.repository');
+    expect(verifyMacosBlock).toContain('macos-latest');
+    expect(verifyMacosBlock).toContain('self-hosted');
+  });
 });
