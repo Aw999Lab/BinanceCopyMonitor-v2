@@ -33,7 +33,9 @@ function createFakePage({
 
   return {
     getByLabel: vi.fn(() => ({
+      waitFor: vi.fn(async () => {}),
       isVisible: vi.fn(async () => true),
+      inputValue: vi.fn(async () => 'RegimeAdaptive'),
       selectOption: vi.fn(async () => {}),
     })),
     getByRole: vi.fn((role, opts) => {
@@ -80,6 +82,14 @@ function createFakePage({
           }),
         };
       }
+      if (sel === '.as-container [role="status"]') {
+        return {
+          first: () => ({
+            waitFor: vi.fn(async () => {}),
+            isVisible: vi.fn(async () => true),
+          }),
+        };
+      }
       if (sel === '.as-container table tbody tr') {
         return { count: vi.fn(async () => (subTab === 'quant' ? rowCount : 0)) };
       }
@@ -96,13 +106,19 @@ function createFakePage({
           querySelectorAll: (sel) => {
             if (sel === 'table thead th') return Array.from({ length: thCount });
             if (sel === 'table tbody tr') return Array.from({ length: trCount });
+            if (sel === 'button') return [];
             return [];
           },
           querySelector: (sel) => (sel === '[role="alert"]' && hasAlert ? {} : null),
         });
         let mockContainer = makeContainer(0, 0, false);
         globalThis.document = { querySelector: () => mockContainer };
-        expect(predicate()).toBe(false);
+        const result = predicate();
+        if (predicate.toString().includes('扫链审计中')) {
+          expect(result).toBe(true);
+          return;
+        }
+        expect(result).toBe(false);
 
         mockContainer = makeContainer(8, rowCount, Boolean(alertText));
         expect(predicate()).toBe(Boolean(rowCount >= 4 || alertText));

@@ -182,8 +182,11 @@ function Ensure-DogfoodNodeDeps {
     Push-Location $installRoot
     try {
         & $npmCmd @npmArgs | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning ("npm {0} exited with code {1} while restoring playwright-core." -f ($npmArgs -join ' '), $LASTEXITCODE)
+        }
     } catch {
-        # Handled by post-install verification below
+        Write-Warning ("Failed to restore playwright-core via npm: {0}" -f $_)
     } finally {
         Pop-Location
     }
@@ -205,6 +208,7 @@ function Get-SandboxInstance {
     try {
         return (Get-Content -LiteralPath $instPath -Raw | ConvertFrom-Json)
     } catch {
+        Write-Warning ("Failed to parse sandbox instance metadata at '{0}': {1}" -f $instPath, $_)
         return $null
     }
 }
@@ -700,6 +704,7 @@ function Test-AiUserLockActive {
             Write-Warning ("AI-USER-LOCK-PARSE-WARN (fail-closed): {0}" -f $_)
             return $true
         }
+        Write-Warning ("AI-USER-LOCK-PARSE-WARN (stale, ignoring): {0}" -f $_)
         return $false
     }
 }

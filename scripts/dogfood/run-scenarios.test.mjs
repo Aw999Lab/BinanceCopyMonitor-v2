@@ -292,4 +292,192 @@ describe('dogfood scenario runner disconnect handling', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('marks report failed and records unexecuted scenarios when browser disconnects between scenarios (#496)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-inter-disconnect-'));
+    try {
+      const screenshotsDir = path.join(tmpDir, 'screenshots');
+      fs.mkdirSync(screenshotsDir, { recursive: true });
+
+      let connected = true;
+      let secondScenarioCalled = false;
+      const fakePage = {
+        isClosed: () => !connected,
+        url: () => 'http://tauri.localhost/',
+        locator: () => ({ isVisible: async () => false }),
+        evaluate: async () => ({}),
+        bringToFront: async () => {},
+        screenshot: async () => {},
+        keyboard: { press: async () => {} },
+      };
+      const fakeBrowser = {
+        isConnected: () => connected,
+      };
+
+      const { executeScenarios } = await import('./run-scenarios.mjs');
+      const report = await executeScenarios({
+        browser: fakeBrowser,
+        page: fakePage,
+        scenarios: [
+          {
+            file: '01-first.mjs',
+            name: 'first',
+            run: async () => {
+              // Browser dies right after first scenario finishes cleanly
+              connected = false;
+              return { ok: true };
+            },
+          },
+          {
+            file: '02-second.mjs',
+            name: 'second',
+            run: async () => {
+              secondScenarioCalled = true;
+              return { ok: true };
+            },
+          },
+          {
+            file: '03-third.mjs',
+            name: 'third',
+            run: async () => ({ ok: true }),
+          },
+        ],
+        screenshotsDir,
+        version: 'v0.5.26',
+        runId: 'inter-disconnect-test',
+      });
+
+      expect(secondScenarioCalled).toBe(false);
+      expect(report.status).toBe('failed');
+      const failEntry = report.scenarios.find((s) => s.status === 'failed');
+      expect(failEntry).toBeDefined();
+      expect(failEntry.error).toMatch(/disconnected|closed/i);
+      expect(failEntry.error).toContain('second');
+      expect(failEntry.error).toContain('third');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails scenario on critical local requestfailed while tolerating external CDN noise (#496)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-reqfailed-'));
+    try {
+      const screenshotsDir = path.join(tmpDir, 'screenshots');
+      fs.mkdirSync(screenshotsDir, { recursive: true });
+
+      const fakePage = {
+        url: () => 'http://tauri.localhost/',
+        locator: () => ({ isVisible: async () => false }),
+        evaluate: async () => ({}),
+        bringToFront: async () => {},
+        screenshot: async () => {},
+        keyboard: { press: async () => {} },
+      };
+      const fakeBrowser = { isConnected: () => true };
+      const currentRequestFailures = [];
+
+      const { executeScenarios } = await import('./run-scenarios.mjs');
+      const report = await executeScenarios({
+        browser: fakeBrowser,
+        page: fakePage,
+        scenarios: [
+          {
+            file: '01-ext-cdn-noise.mjs',
+            name: 'ext-cdn-noise',
+            run: async () => {
+              currentRequestFailures.push({
+                at: '2026-12-11T00:00:00.000Z',
+                url: 'https://bin.bnbstatic.com/static/fonts/bn/v2/BinanceNova-Regular.woff2',
+                resourceType: 'font',
+                method: 'GET',
+                failureText: 'net::ERR_CONNECTION_TIMED_OUT',
+              });
+              return { ok: true };
+            },
+          },
+          {
+            file: '02-local-asset-fail.mjs',
+            name: 'local-asset-fail',
+            run: async () => {
+              currentRequestFailures.push({
+                at: '2026-12-11T00:00:01.000Z',
+                url: 'http://tauri.localhost/assets/AutoStrategyView-chunk.js',
+                resourceType: 'script',
+                method: 'GET',
+                failureText: 'net::ERR_FAILED',
+              });
+              return { ok: true };
+            },
+          },
+        ],
+        screenshotsDir,
+        version: 'v0.5.26',
+        runId: 'reqfailed-test',
+        currentConsoleErrors: [],
+        currentPageErrors: [],
+        currentRequestFailures,
+      });
+
+      expect(report.scenarios[0].status).toBe('passed');
+      expect(report.scenarios[1].status).toBe('failed');
+      expect(report.scenarios[1].error).toMatch(/requestfailed|AutoStrategyView-chunk\.js/i);
+      expect(report.status).toBe('failed');
+      expect(report.requestFailures).toHaveLength(2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves unhandled pageerror emitted just before browser disconnect (#496)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-disconnect-pageerr-'));
+    try {
+      const screenshotsDir = path.join(tmpDir, 'screenshots');
+      fs.mkdirSync(screenshotsDir, { recursive: true });
+
+      let connected = true;
+      const fakePage = {
+        url: () => 'http://tauri.localhost/',
+        locator: () => ({ isVisible: async () => false }),
+        evaluate: async () => ({}),
+        bringToFront: async () => {},
+        screenshot: async () => {},
+        keyboard: { press: async () => {} },
+      };
+      const fakeBrowser = { isConnected: () => connected };
+      const currentPageErrors = [];
+
+      const { executeScenarios } = await import('./run-scenarios.mjs');
+      const report = await executeScenarios({
+        browser: fakeBrowser,
+        page: fakePage,
+        scenarios: [
+          {
+            file: '01-first.mjs',
+            run: async () => {
+              connected = false;
+              currentPageErrors.push({ at: '2026-12-11T00:00:00.000Z', text: 'Uncaught crash right before exit' });
+              throw new Error('Target page, context or browser has been closed');
+            },
+          },
+          {
+            file: '02-copy-trading.mjs',
+            run: async () => ({ ok: true }),
+          },
+        ],
+        screenshotsDir,
+        version: 'v0.5.27',
+        runId: 'disconnect-pageerr-test',
+        currentConsoleErrors: [],
+        currentPageErrors,
+        currentRequestFailures: [],
+      });
+
+      expect(report.status).toBe('failed');
+      const gateEntry = report.scenarios.find((s) => s.name === 'console-errors-gate');
+      expect(gateEntry).toBeDefined();
+      expect(gateEntry.error).toContain('Uncaught crash right before exit');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -294,6 +294,10 @@
     color: var(--color-PrimaryText);
     font-weight: 600;
   }
+  .sq-mobile-tab:focus-visible {
+    outline: 2px solid var(--color-PrimaryYellow);
+    outline-offset: -2px;
+  }
   .sq-mobile-tab.active::after {
     content: '';
     position: absolute;

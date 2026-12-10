@@ -227,13 +227,19 @@ describe('AcademyView track sync, empty search reset, bottom completion, and Les
     expect(reader.querySelector('.ac-done-badge')).toBeNull();
 
     // Wrong quiz answer keeps single footer completion button
-    await user.click(screen.getByRole('button', { name: /A\. 约 4\.0%/ }));
+    const optA = screen.getByRole('button', { name: /A\. 约 4\.0%/ });
+    expect(optA).toHaveAttribute('aria-pressed', 'false');
+    await user.click(optA);
+    expect(optA).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByText(/解析提示：/)).toBeInTheDocument();
     expect(countCompletionButtons()).toHaveLength(1);
     expect(within(reader).getByRole('button', { name: '标记本课已学完' })).toBeInTheDocument();
 
     // Answer quiz correctly -> replaces footer toggle with single 标记已学完并进入下一课 CTA
-    await user.click(screen.getByRole('button', { name: /B\. 约 3\.6%/ }));
+    const optB = screen.getByRole('button', { name: /B\. 约 3\.6%/ });
+    await user.click(optB);
+    expect(optB).toHaveAttribute('aria-pressed', 'true');
+    expect(optA).toHaveAttribute('aria-pressed', 'false');
     expect(screen.getByText(/回答正确：/)).toBeInTheDocument();
     expect(countCompletionButtons()).toHaveLength(1);
     expect(within(reader).queryByRole('button', { name: '标记本课已学完' })).not.toBeInTheDocument();

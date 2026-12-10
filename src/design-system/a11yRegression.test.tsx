@@ -296,10 +296,10 @@ describe('Accessibility & keyboard navigation (#255)', () => {
     const compareTab = screen.getByRole('tab', { name: /个人仓位对照/ });
     expect(watchedTab).toHaveAttribute('aria-selected', 'true');
 
-    // Keyboard activation on watched position row
-    const watchedRow = screen.getByLabelText('切换至 ETHUSDT 并对标 带单甲');
-    expect(watchedRow).toHaveAttribute('tabindex', '0');
-    watchedRow.focus();
+    // Keyboard activation on watched position row uses native button trigger (no tr[tabindex="0"] wrapping HelpTip)
+    const watchedTrigger = screen.getByRole('button', { name: '切换至 ETHUSDT 并对标 带单甲' });
+    expect(watchedTrigger.closest('tr')).not.toHaveAttribute('tabindex');
+    watchedTrigger.focus();
     await user.keyboard('{Enter}');
     expect(onChangeSymbol).toHaveBeenCalledWith('ETHUSDT');
     expect(onChangeBenchmarkTrader).toHaveBeenCalledWith('pid-1');
@@ -775,8 +775,10 @@ describe('Accessibility & keyboard navigation (#255)', () => {
       />,
     );
 
-    const card = await screen.findByRole('button', { name: `查看 ${post.author_name} 帖子详情` });
-    card.focus();
+    const openDetailTrigger = await screen.findByRole('button', {
+      name: `查看评论 (${post.comment_count})`,
+    });
+    openDetailTrigger.focus();
     await user.keyboard('{Enter}');
 
     const backBtn = await screen.findByRole('button', { name: '← 返回广场' });
@@ -785,11 +787,11 @@ describe('Accessibility & keyboard navigation (#255)', () => {
     });
 
     await user.click(backBtn);
-    const restoredCard = await screen.findByRole('button', {
-      name: `查看 ${post.author_name} 帖子详情`,
+    const restoredTrigger = await screen.findByRole('button', {
+      name: `查看评论 (${post.comment_count})`,
     });
     await waitFor(() => {
-      expect(document.activeElement).toBe(restoredCard);
+      expect(document.activeElement).toBe(restoredTrigger);
     });
   }, 15_000);
 
@@ -923,10 +925,269 @@ describe('Accessibility & keyboard navigation (#255)', () => {
       );
     }
     render(<SquareSidebarHarness />);
-    await user.click(await screen.findByRole('button', { name: '移除' }));
+    await user.click(await screen.findByRole('button', { name: /移除监控博主/ }));
     const manualInput = await screen.findByLabelText('广场作者 ID 或用户名');
     await waitFor(() => {
       expect(document.activeElement).toBe(manualInput);
     });
+  }, 15_000);
+
+  it('removes nested-interactive role="button" from cards, deduplicates table row Tab stops, and exposes landmarks, aria-pressed, aria-current, contextual labels, and % slider labels (#492)', async () => {
+    const snap = makeSnapshot('pid-492', '无障碍测试员');
+    const copyBridge = {
+      ...defaultBridge,
+      queryCopyLobby: vi.fn().mockResolvedValue({
+        total: 1,
+        items: [
+          {
+            portfolio_id: 'pid-492',
+            nickname: '无障碍测试员',
+            avatar_url: null,
+            status: 'Active',
+            position_show: true,
+            current_copy_count: 10,
+            max_copy_count: 100,
+            aum: 50000,
+            roi: 25,
+            pnl: 5000,
+            mdd: 5,
+            sharp_ratio: 2.1,
+            win_rate: 70,
+            tags: [],
+            sparkline: [],
+          },
+        ],
+      }),
+      getTraderSnapshot: vi.fn().mockResolvedValue(snap),
+    } as unknown as BcmBridge;
+
+    const { container: ctContainer, unmount: unmountCt } = render(
+      <CopyTradingView
+        bridge={copyBridge}
+        watched={[]}
+        cachedSnapshots={{}}
+        onRefreshWatched={vi.fn()}
+        onCacheSnapshot={vi.fn()}
+        onSelectTraderForFutures={vi.fn()}
+      />,
+    );
+    await screen.findByText('无障碍测试员');
+    expect(ctContainer.querySelector('main.ct-container')).toBeInTheDocument();
+    expect(within(ctContainer).getByRole('heading', { level: 1 })).toBeInTheDocument();
+    const ctCard = ctContainer.querySelector('.ct-card') as HTMLElement;
+    expect(ctCard).not.toHaveAttribute('role', 'button');
+    expect(ctCard).not.toHaveAttribute('tabindex');
+    unmountCt();
+
+    const overview = makeDerivativesOverview();
+    overview.funding_top_positive = [
+      {
+        symbol: 'BTCUSDT',
+        funding_rate_pct: 0.05,
+        funding_interval_hours: 8,
+        mark_price: 96000,
+        index_price: 95990,
+        annualized_pct: 54.75,
+        next_funding_time_ms: 1796428800000,
+      },
+    ];
+    const radarBridge: BcmBridge = {
+      ...defaultBridge,
+      getDerivativesOverview: vi.fn().mockResolvedValue(overview),
+      onDerivativesOverviewUpdated: vi.fn().mockResolvedValue(() => {}),
+    };
+    const { container: arContainer, unmount: unmountAr } = render(
+      <AnomalyRadarView
+        bridge={radarBridge}
+        activeSymbol="BTCUSDT"
+        elfItems={[
+          {
+            id: 'elf-492',
+            symbol: 'SOLUSDT',
+            kind: 'RapidPump',
+            is_bullish: true,
+            headline: 'SOLUSDT 急速拉升',
+            detail: '1m +3.2%',
+            price: 180,
+            delta_pct: 3.2,
+            notional_usdt: 200000,
+            phone_triggered: false,
+            timestamp_ms: 1796425200000,
+          },
+        ]}
+        liveLiqs={[
+          {
+            symbol: 'ETHUSDT',
+            side: 'SELL',
+            price: 3200,
+            qty: 100,
+            notional_usdt: 320000,
+            timestamp_ms: 1796425200000,
+          },
+        ]}
+        rules={[
+          {
+            id: 'rule-492',
+            symbol: 'DOGEUSDT',
+            condition: 'CrossAbove',
+            target_price: 0.45,
+            note: '',
+            phone_call_enabled: false,
+            one_shot: true,
+            enabled: true,
+            triggered_at_ms: null,
+            created_at_ms: 1796425200000,
+          },
+        ]}
+        ruleConfig={{
+          rapid_move_1m_pct: 2.2,
+          rapid_move_5m_pct: 4.0,
+          volume_surge_mult: 3.5,
+          whale_trade_usdt: 500_000,
+          single_liq_usdt: 200_000,
+          cascade_liq_60s_usdt: 500_000,
+          extreme_funding_pct: 0.1,
+          oi_surge_5m_pct: 3.0,
+          symbol_cooldown_secs: 300,
+          phone_on_rapid_move: false,
+          phone_on_liquidation_cascade: false,
+          phone_on_oi_funding: false,
+        }}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={overview}
+      />,
+    );
+    await waitFor(() => expect(radarBridge.getDerivativesOverview).toHaveBeenCalled());
+    expect(arContainer.querySelector('main.ar-container')).toBeInTheDocument();
+    expect(within(arContainer).getByRole('heading', { level: 1 })).toBeInTheDocument();
+    const elfCard = arContainer.querySelector('.ar-elf-card-clickable') as HTMLElement;
+    expect(elfCard).not.toHaveAttribute('role', 'button');
+    expect(elfCard).not.toHaveAttribute('tabindex');
+    const fundingSymBtn = within(arContainer).getByRole('button', { name: '切换雷达至 BTCUSDT' });
+    expect(fundingSymBtn.closest('tr')).not.toHaveAttribute('tabindex');
+    const liqSymBtn = within(arContainer).getByRole('button', { name: '切换雷达至 ETHUSDT' });
+    expect(liqSymBtn.closest('tr')).not.toHaveAttribute('tabindex');
+    unmountAr();
+
+    const { container: fwContainer, unmount: unmountFw } = render(
+      <FuturesWorkspaceView
+        bridge={defaultBridge}
+        settings={TEST_SETTINGS}
+        activeSymbol="BTCUSDT"
+        onChangeSymbol={vi.fn()}
+        alertHistory={[]}
+        watchedTraders={[]}
+        traderSnapshots={{}}
+        benchmarkTraderId={null}
+        onChangeBenchmarkTrader={vi.fn()}
+        elfAnomalies={[]}
+        btcDerivatives={makeDerivativesOverview()}
+        onBtcDerivativesLoaded={vi.fn()}
+        bottomTab="watched_positions"
+        onChangeBottomTab={vi.fn()}
+        onNavigateCopy={vi.fn()}
+        onNavigateData={vi.fn()}
+        onOpenDrawer={vi.fn()}
+      />,
+    );
+    expect(within(fwContainer).getByRole('heading', { level: 1 })).toBeInTheDocument();
+    expect(within(fwContainer).getByRole('button', { name: '跟单比例 25%' })).toBeInTheDocument();
+    expect(within(fwContainer).getByRole('button', { name: '跟单比例 100%' })).toBeInTheDocument();
+    unmountFw();
+
+    const { container: sqContainer, unmount: unmountSq } = render(
+      <SquareView
+        bridge={{
+          ...defaultBridge,
+          querySquareFeed: vi.fn().mockResolvedValue({
+            posts: [
+              {
+                id: 'post-492',
+                card_type: 'BUZZ_SHORT',
+                is_long_article: false,
+                title: null,
+                body: '测试广场正文 $BTC',
+                author_id: 'uid-492',
+                username: 'tester492',
+                author_name: '广场测试员',
+                author_avatar: null,
+                author_verified: false,
+                published_at_sec: 1796425200,
+                like_count: 1,
+                comment_count: 2,
+                quote_count: 0,
+                view_count: 100,
+                images: [],
+                coin_tags: [],
+                futures_shares: [],
+                quoted_post: null,
+                link_url: null,
+              },
+            ],
+            has_more: false,
+          }),
+          listWatchedSquareCreators: vi.fn().mockResolvedValue([]),
+          listSquareBookmarks: vi.fn().mockResolvedValue([]),
+        }}
+        watchedCreators={[
+          {
+            author_id: 'uid-watch-1',
+            username: 'w1',
+            author_name: '已监控作者A',
+            avatar_url: null,
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            last_seen_post_id: null,
+            last_seen_post_ts: 0,
+            added_at_ms: 1,
+          },
+        ]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+      />,
+    );
+    await within(sqContainer).findByText(/测试广场正文/);
+    expect(within(sqContainer).getByRole('heading', { level: 1 })).toBeInTheDocument();
+    const article = sqContainer.querySelector('article.sq-post-card') as HTMLElement;
+    expect(article).not.toHaveAttribute('role', 'button');
+    expect(article).not.toHaveAttribute('tabindex');
+    expect(within(sqContainer).getAllByRole('button', { name: /监控博主 广场测试员/ }).length).toBeGreaterThanOrEqual(1);
+    expect(within(sqContainer).getByRole('button', { name: /移除监控博主 已监控作者A/ })).toBeInTheDocument();
+    const allCoinChips = within(sqContainer).getAllByRole('button', { name: '全部' });
+    expect(allCoinChips[0]).toHaveAttribute('aria-pressed', 'true');
+    unmountSq();
+
+    const baseStrategyState = await defaultBridge.getStrategyState();
+    const strategyReports = await defaultBridge.compareStrategyPresets('BTCUSDT', '1h');
+    const { container: asContainer, unmount: unmountAs } = render(
+      <AutoStrategyView
+        bridge={{
+          ...defaultBridge,
+          getStrategyState: vi.fn().mockResolvedValue(baseStrategyState),
+          getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+        }}
+        initialCache={{
+          state: null,
+          secretStatus: null,
+          reports: strategyReports.slice(0, 2),
+          selectedReportPreset: strategyReports[0].preset,
+          btSymbol: 'BTCUSDT',
+          btInterval: '1h',
+        }}
+      />,
+    );
+    expect(asContainer.querySelector('main.as-container')).toBeInTheDocument();
+    const activeRow = await within(asContainer).findByLabelText(
+      `查看 ${strategyReports[0].preset_label} 策略曲线与模拟成交`,
+    );
+    expect(activeRow).toHaveAttribute('aria-current', 'true');
+    unmountAs();
   }, 15_000);
 });

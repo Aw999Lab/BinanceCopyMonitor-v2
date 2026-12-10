@@ -8,6 +8,7 @@ interface SignalToastProps {
   event: AlertEvent;
   onDismiss?: () => void;
   standalone?: boolean;
+  pendingQueueCount?: number;
   hint?: string;
   onOpenSettings?: () => void;
   onJumpToSymbol?: (symbol: string) => void;
@@ -17,6 +18,7 @@ export function SignalToast({
   event,
   onDismiss,
   standalone = false,
+  pendingQueueCount = 0,
   hint,
   onOpenSettings,
   onJumpToSymbol,
@@ -55,6 +57,7 @@ export function SignalToast({
         minHeight: standalone ? '100vh' : undefined,
         maxHeight: standalone ? '100vh' : 'calc(100vh - 48px)',
         overflowY: 'auto',
+        overflowX: 'hidden',
         boxSizing: 'border-box',
         background: 'var(--color-CardBg)',
         border: '1px solid var(--color-Line)',
@@ -68,8 +71,8 @@ export function SignalToast({
         gap: 6,
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
           {event.severity === 'CriticalPhone' && (
             <span style={{ color: 'var(--color-PrimaryYellow)', display: 'inline-flex' }}>
               <PhoneWaveIcon size={14} />
@@ -81,6 +84,18 @@ export function SignalToast({
           <span className="num" style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
             {timeStr}
           </span>
+          {pendingQueueCount > 0 && (
+            <span
+              className="micro-badge num"
+              style={{
+                color: 'var(--color-PrimaryYellow)',
+                borderColor: 'rgba(240, 185, 11, 0.35)',
+                fontWeight: 600,
+              }}
+            >
+              还有 {pendingQueueCount} 条
+            </span>
+          )}
         </div>
         {onDismiss && (
           <button
@@ -105,10 +120,30 @@ export function SignalToast({
           </button>
         )}
       </div>
-      <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--color-PrimaryText)' }}>
+      <div
+        data-testid="signal-toast-title"
+        style={{
+          fontSize: 14,
+          fontWeight: 700,
+          color: 'var(--color-PrimaryText)',
+          overflowWrap: 'anywhere',
+          wordBreak: 'break-word',
+          minWidth: 0,
+        }}
+      >
         {event.title}
       </div>
-      <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', lineHeight: '18px' }}>
+      <div
+        data-testid="signal-toast-summary"
+        style={{
+          fontSize: 12,
+          color: 'var(--color-SecondaryText)',
+          lineHeight: '18px',
+          overflowWrap: 'anywhere',
+          wordBreak: 'break-word',
+          minWidth: 0,
+        }}
+      >
         {event.summary}
       </div>
       {event.symbol && onJumpToSymbol && !standalone && (

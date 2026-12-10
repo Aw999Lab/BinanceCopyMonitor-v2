@@ -13,6 +13,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -498,11 +502,16 @@ jobs:
             release-assets/latest.json
 
       - name: Summarize Pending Linked Issues for Release Follow-up
-        if: always() && steps.meta.outputs.tag != ''
+        if: success() && steps.meta.outputs.tag != ''
         env:
           RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          node scripts/collect-release-issues.mjs --tag "$RESOLVED_TAG" --query-gh --summary "$GITHUB_STEP_SUMMARY" --out release-assets/pending-issues.md || true
+          EXTRA_ARGS=()
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            EXTRA_ARGS+=(--allow-head-fallback)
+          fi
+          node scripts/collect-release-issues.mjs --tag "$RESOLVED_TAG" --query-gh --summary "$GITHUB_STEP_SUMMARY" --out release-assets/pending-issues.md "${EXTRA_ARGS[@]}" || true

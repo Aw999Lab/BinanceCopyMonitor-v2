@@ -788,11 +788,11 @@ describe('Issue #267 async lifecycle, seq cleanup, cache persistence & re-entran
       />,
     );
 
-    // Rapidly click copyRatio stops 0.25 -> 0.5 -> 0.75 -> 1 -> 1.25 within debounce window
-    fireEvent.click(screen.getByRole('button', { name: '跟单比例 0.25' }));
-    fireEvent.click(screen.getByRole('button', { name: '跟单比例 0.75' }));
-    fireEvent.click(screen.getByRole('button', { name: '跟单比例 1' }));
-    fireEvent.click(screen.getByRole('button', { name: '跟单比例 1.25' }));
+    // Rapidly click copyRatio stops 25% -> 75% -> 100% -> 125% within debounce window
+    fireEvent.click(screen.getByRole('button', { name: '跟单比例 25%' }));
+    fireEvent.click(screen.getByRole('button', { name: '跟单比例 75%' }));
+    fireEvent.click(screen.getByRole('button', { name: '跟单比例 100%' }));
+    fireEvent.click(screen.getByRole('button', { name: '跟单比例 125%' }));
 
     await waitFor(
       () => {
@@ -892,7 +892,7 @@ describe('Issue #267 async lifecycle, seq cleanup, cache persistence & re-entran
     expect(await screen.findByText('测试长文标题')).toBeInTheDocument();
 
     // Double-click '+ 监控博主' rapidly -> only 1 IPC call while in flight
-    const watchBtn = screen.getByRole('button', { name: '+ 监控博主' });
+    const watchBtn = screen.getByRole('button', { name: /\+ 监控博主/ });
     await user.click(watchBtn);
     expect(watchBtn).toBeDisabled();
     await user.click(watchBtn);
@@ -1427,7 +1427,7 @@ describe('Issue #313 cross-ratio & cross-timeframe async race isolation', () => 
     const { rerender } = render(<FuturesWorkspaceView {...props} />);
 
     // First run with ratio 0.25
-    await user.click(screen.getByRole('button', { name: '跟单比例 0.25' }));
+    await user.click(screen.getByRole('button', { name: '跟单比例 25%' }));
     await waitFor(() => {
       expect(compareSpy).toHaveBeenCalledWith('p1', 0.25, '30D');
     });
@@ -1467,7 +1467,7 @@ describe('Issue #313 cross-ratio & cross-timeframe async race isolation', () => 
     expect(await screen.findByText('0.25比例旧报告')).toBeInTheDocument();
 
     // Switch ratio to 1.00 while request is pending -> old 0.25 report MUST NOT remain displayed under 100%
-    await user.click(screen.getByRole('button', { name: '跟单比例 1' }));
+    await user.click(screen.getByRole('button', { name: '跟单比例 100%' }));
     expect(screen.queryByText('0.25比例旧报告')).not.toBeInTheDocument();
     await waitFor(() => {
       expect(compareSpy).toHaveBeenCalledWith('p1', 1, '30D');

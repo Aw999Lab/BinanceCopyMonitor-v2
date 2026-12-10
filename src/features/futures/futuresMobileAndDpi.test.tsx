@@ -675,13 +675,15 @@ describe('Futures fractional DPI, input interactions & narrow mobile layout (#35
         expect(ctView.container.querySelector('.ct-card')).not.toBeNull();
       });
       const ctCard = ctView.container.querySelector('.ct-card') as HTMLElement;
-      expect(ctCard).toHaveAttribute('tabindex', '0');
-      expect(ctCard).toHaveAttribute('role', 'button');
-      fireEvent.keyDown(ctCard, { key: 'Enter' });
+      expect(ctCard).not.toHaveAttribute('tabindex');
+      expect(ctCard).not.toHaveAttribute('role', 'button');
+      const detailBtn = ctCard.querySelector('button.bn-btn-yellow') as HTMLButtonElement;
+      expect(detailBtn).not.toBeNull();
+      fireEvent.click(detailBtn);
       expect(await screen.findByRole('button', { name: '← 返回带单列表' })).toBeInTheDocument();
       ctView.unmount();
 
-      // 5) AnomalyRadarView .ar-elf-card-clickable has tabIndex=0, role=button & activates on Space
+      // 5) AnomalyRadarView .ar-elf-card-clickable avoids nested-interactive role="button" while inner button activates symbol switch (#492)
       const onChangeArSym = vi.fn();
       const arView = render(
         <AnomalyRadarView
@@ -702,9 +704,11 @@ describe('Futures fractional DPI, input interactions & narrow mobile layout (#35
         expect(arView.container.querySelector('.ar-elf-card-clickable')).not.toBeNull();
       });
       const elfCard = arView.container.querySelector('.ar-elf-card-clickable') as HTMLElement;
-      expect(elfCard).toHaveAttribute('tabindex', '0');
-      expect(elfCard).toHaveAttribute('role', 'button');
-      fireEvent.keyDown(elfCard, { key: ' ' });
+      expect(elfCard).not.toHaveAttribute('tabindex');
+      expect(elfCard).not.toHaveAttribute('role', 'button');
+      const symBtn = elfCard.querySelector('button.ar-sym-btn') as HTMLButtonElement;
+      expect(symBtn).not.toBeNull();
+      fireEvent.click(symBtn);
       expect(onChangeArSym).toHaveBeenCalled();
       arView.unmount();
     } finally {

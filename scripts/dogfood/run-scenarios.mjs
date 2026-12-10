@@ -55,6 +55,44 @@ export function filterUnexpectedConsoleErrors(errors, allowedPatterns = []) {
   });
 }
 
+export function isCriticalLocalRequestUrl(url) {
+  return /^(?:https?:\/\/(?:tauri\.localhost|asset\.localhost|localhost|127\.0\.0\.1)(?::\d+)?\/|tauri:\/\/)/i.test(
+    String(url || ''),
+  );
+}
+
+const TRANSIENT_EXTERNAL_NET_ERR_RE =
+  /ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_|ERR_TIMED_OUT|ERR_INTERNET_DISCONNECTED|ERR_PROXY_CONNECTION_FAILED|ERR_ADDRESS_UNREACHABLE|ERR_SSL_|ERR_HTTP2_|ERR_QUIC_PROTOCOL_ERROR|ERR_NETWORK_CHANGED/i;
+
+export function filterUnexpectedRequestFailures(failures, allowedPatterns = []) {
+  const patterns = Array.isArray(allowedPatterns) ? allowedPatterns : [];
+  return (failures || []).filter((entry) => {
+    const url = String(entry?.url ?? '');
+    const failureText = String(entry?.failureText ?? '');
+    const resourceType = String(entry?.resourceType ?? '');
+    if (/net::ERR_ABORTED/i.test(failureText)) {
+      return false;
+    }
+    // Local app chunks/assets/IPC resources must never fail silently
+    if (isCriticalLocalRequestUrl(url)) {
+      return true;
+    }
+    if (
+      patterns.some((pat) => {
+        if (pat instanceof RegExp) return pat.test(url) || pat.test(failureText);
+        return typeof pat === 'string' && pat.length > 0 && (url.includes(pat) || failureText.includes(pat));
+      })
+    ) {
+      return false;
+    }
+    // External CDN fonts/images may fail in isolated/offline sandboxes without being an app bug
+    if ((resourceType === 'font' || resourceType === 'image') && TRANSIENT_EXTERNAL_NET_ERR_RE.test(failureText)) {
+      return false;
+    }
+    return true;
+  });
+}
+
 export async function executeScenarios({
   browser,
   page,
@@ -65,9 +103,12 @@ export async function executeScenarios({
   runId = 'unknown',
   currentConsoleErrors = [],
   currentPageErrors = [],
+  currentRequestFailures = [],
   reportConsoleErrors = currentConsoleErrors,
   reportPageErrors = currentPageErrors,
+  reportRequestFailures = currentRequestFailures,
   allowedConsoleErrorPatterns = [],
+  allowedRequestFailurePatterns = [],
 }) {
   const scenarioEntries = scenarios ?? listScenarioFiles(scenariosDir);
 
@@ -79,16 +120,44 @@ export async function executeScenarios({
     status: 'passed',
     consoleErrors: reportConsoleErrors,
     pageErrors: reportPageErrors,
+    requestFailures: reportRequestFailures,
     scenarios: [],
   };
 
   const preOrInterConsoleErrors = [];
   const preOrInterPageErrors = [];
+  const preOrInterRequestFailures = [];
   let checkedConsoleCursor = 0;
   let checkedPageCursor = 0;
+  let checkedReqFailCursor = 0;
 
-  for (const entry of scenarioEntries) {
+  for (let idx = 0; idx < scenarioEntries.length; idx += 1) {
+    const entry = scenarioEntries[idx];
     if (isBrowserConnectionLost(null, browser, page)) {
+      const remaining = scenarioEntries
+        .slice(idx)
+        .map((e) => e.name || (e.file ? e.file.replace(/^\d+-/, '').replace(/\.mjs$/, '') : 'unknown'));
+      const firstRemaining = scenarioEntries[idx];
+      const firstName = remaining[0] || 'browser-disconnect';
+      if (currentPageErrors.length > checkedPageCursor) {
+        preOrInterPageErrors.push(...currentPageErrors.slice(checkedPageCursor));
+      }
+      if (currentRequestFailures.length > checkedReqFailCursor) {
+        preOrInterRequestFailures.push(...currentRequestFailures.slice(checkedReqFailCursor));
+      }
+      report.status = 'failed';
+      report.scenarios.push({
+        name: firstName,
+        file: firstRemaining?.file || 'runtime',
+        status: 'failed',
+        durationMs: 0,
+        error: `Target page, context or browser has been closed: disconnected before running remaining scenario(s): ${remaining.join(', ')}`,
+        screenshot: null,
+        consoleErrors: currentConsoleErrors.slice(checkedConsoleCursor),
+      });
+      checkedConsoleCursor = currentConsoleErrors.length;
+      checkedPageCursor = currentPageErrors.length;
+      checkedReqFailCursor = currentRequestFailures.length;
       break;
     }
     const mod = entry.run ? entry : await import(pathToFileURL(entry.path).href);
@@ -97,16 +166,25 @@ export async function executeScenarios({
     const t0 = Date.now();
     const cErrStart = currentConsoleErrors.length;
     const pErrStart = currentPageErrors.length;
+    const rErrStart = currentRequestFailures.length;
     if (cErrStart > checkedConsoleCursor) {
       preOrInterConsoleErrors.push(...currentConsoleErrors.slice(checkedConsoleCursor, cErrStart));
     }
     if (pErrStart > checkedPageCursor) {
       preOrInterPageErrors.push(...currentPageErrors.slice(checkedPageCursor, pErrStart));
     }
+    if (rErrStart > checkedReqFailCursor) {
+      preOrInterRequestFailures.push(...currentRequestFailures.slice(checkedReqFailCursor, rErrStart));
+    }
     const scenarioAllowed = [
       ...allowedConsoleErrorPatterns,
       ...(Array.isArray(entry.allowedConsoleErrorPatterns) ? entry.allowedConsoleErrorPatterns : []),
       ...(Array.isArray(mod.allowedConsoleErrorPatterns) ? mod.allowedConsoleErrorPatterns : []),
+    ];
+    const scenarioReqAllowed = [
+      ...allowedRequestFailurePatterns,
+      ...(Array.isArray(entry.allowedRequestFailurePatterns) ? entry.allowedRequestFailurePatterns : []),
+      ...(Array.isArray(mod.allowedRequestFailurePatterns) ? mod.allowedRequestFailurePatterns : []),
     ];
 
     const ctx = {
@@ -123,7 +201,9 @@ export async function executeScenarios({
       const durationMs = Date.now() - t0;
       const newPageErrors = currentPageErrors.slice(pErrStart);
       const newConsoleErrors = currentConsoleErrors.slice(cErrStart);
+      const newRequestFailures = currentRequestFailures.slice(rErrStart);
       const unexpectedConsoleErrors = filterUnexpectedConsoleErrors(newConsoleErrors, scenarioAllowed);
+      const unexpectedReqFailures = filterUnexpectedRequestFailures(newRequestFailures, scenarioReqAllowed);
       if (newPageErrors.length > 0) {
         throw new Error(`Uncaught pageerror during scenario: ${newPageErrors.map((e) => e.text).join('; ')}`);
       }
@@ -133,6 +213,14 @@ export async function executeScenarios({
           ? `Content Security Policy violation during scenario (${cspCount} CSP / ${unexpectedConsoleErrors.length} console errors)`
           : `Unexpected console.error during scenario (${unexpectedConsoleErrors.length})`;
         throw new Error(`${prefix}: ${unexpectedConsoleErrors.slice(0, 3).map((e) => e.text).join('; ')}`);
+      }
+      if (unexpectedReqFailures.length > 0) {
+        throw new Error(
+          `Critical requestfailed during scenario (${unexpectedReqFailures.length}): ${unexpectedReqFailures
+            .slice(0, 3)
+            .map((r) => `${r.url} (${r.failureText})`)
+            .join('; ')}`,
+        );
       }
       report.scenarios.push({
         name: scenarioName,
@@ -165,8 +253,15 @@ export async function executeScenarios({
         consoleErrors: currentConsoleErrors.slice(cErrStart),
       });
       if (connectionLost) {
+        if (currentPageErrors.length > pErrStart) {
+          preOrInterPageErrors.push(...currentPageErrors.slice(pErrStart));
+        }
+        if (currentRequestFailures.length > rErrStart) {
+          preOrInterRequestFailures.push(...currentRequestFailures.slice(rErrStart));
+        }
         checkedConsoleCursor = currentConsoleErrors.length;
         checkedPageCursor = currentPageErrors.length;
+        checkedReqFailCursor = currentRequestFailures.length;
         break;
       }
       // Dismiss any leftover modal/drawer so one scenario failure doesn't block subsequent scenarios
@@ -174,6 +269,7 @@ export async function executeScenarios({
     }
     checkedConsoleCursor = currentConsoleErrors.length;
     checkedPageCursor = currentPageErrors.length;
+    checkedReqFailCursor = currentRequestFailures.length;
   }
 
   if (currentConsoleErrors.length > checkedConsoleCursor) {
@@ -181,6 +277,9 @@ export async function executeScenarios({
   }
   if (currentPageErrors.length > checkedPageCursor) {
     preOrInterPageErrors.push(...currentPageErrors.slice(checkedPageCursor));
+  }
+  if (currentRequestFailures.length > checkedReqFailCursor) {
+    preOrInterRequestFailures.push(...currentRequestFailures.slice(checkedReqFailCursor));
   }
   if (reportConsoleErrors !== currentConsoleErrors) {
     for (const entry of reportConsoleErrors || []) {
@@ -196,12 +295,27 @@ export async function executeScenarios({
       }
     }
   }
+  if (reportRequestFailures !== currentRequestFailures) {
+    for (const entry of reportRequestFailures || []) {
+      if (!currentRequestFailures.includes(entry)) {
+        preOrInterRequestFailures.push(entry);
+      }
+    }
+  }
 
   const outOfScenarioUnexpectedConsole = filterUnexpectedConsoleErrors(
     preOrInterConsoleErrors,
     allowedConsoleErrorPatterns,
   );
-  if (outOfScenarioUnexpectedConsole.length > 0 || preOrInterPageErrors.length > 0) {
+  const outOfScenarioUnexpectedReqFailures = filterUnexpectedRequestFailures(
+    preOrInterRequestFailures,
+    allowedRequestFailurePatterns,
+  );
+  if (
+    outOfScenarioUnexpectedConsole.length > 0 ||
+    preOrInterPageErrors.length > 0 ||
+    outOfScenarioUnexpectedReqFailures.length > 0
+  ) {
     report.status = 'failed';
     const cspCount = outOfScenarioUnexpectedConsole.filter((e) => isCspConsoleError(e.text)).length;
     const parts = [];
@@ -215,6 +329,14 @@ export async function executeScenarios({
         ? `Content Security Policy violation during startup/run (${cspCount} CSP / ${outOfScenarioUnexpectedConsole.length} console errors)`
         : `Unexpected console.error during startup/run (${outOfScenarioUnexpectedConsole.length})`;
       parts.push(`${prefix}: ${outOfScenarioUnexpectedConsole.slice(0, 3).map((e) => e.text).join('; ')}`);
+    }
+    if (outOfScenarioUnexpectedReqFailures.length > 0) {
+      parts.push(
+        `Critical requestfailed outside scenario (${outOfScenarioUnexpectedReqFailures.length}): ${outOfScenarioUnexpectedReqFailures
+          .slice(0, 3)
+          .map((r) => `${r.url} (${r.failureText})`)
+          .join('; ')}`,
+      );
     }
     report.scenarios.push({
       name: 'console-errors-gate',
@@ -239,6 +361,7 @@ export async function runCli(argv = process.argv.slice(2)) {
 
   const consoleErrors = [];
   const pageErrors = [];
+  const requestFailures = [];
   let browser;
   let report;
 
@@ -255,6 +378,17 @@ export async function runCli(argv = process.argv.slice(2)) {
     page.on('pageerror', (err) => {
       pageErrors.push({ at: new Date().toISOString(), text: String(err) });
     });
+    page.on('requestfailed', (req) => {
+      const failureText = req.failure()?.errorText || 'unknown';
+      if (/net::ERR_ABORTED/i.test(failureText)) return;
+      requestFailures.push({
+        at: new Date().toISOString(),
+        url: req.url(),
+        resourceType: req.resourceType(),
+        method: req.method(),
+        failureText,
+      });
+    });
 
     report = await executeScenarios({
       browser,
@@ -265,6 +399,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       runId: path.basename(args.outDir),
       currentConsoleErrors: consoleErrors,
       currentPageErrors: pageErrors,
+      currentRequestFailures: requestFailures,
     });
   } finally {
     if (browser) {
@@ -284,6 +419,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     `- **Finished**: ${report.finishedAt}`,
     `- **Console Errors**: ${report.consoleErrors.length}`,
     `- **Page Errors**: ${report.pageErrors.length}`,
+    `- **Request Failures**: ${(report.requestFailures || []).length}`,
     ``,
     `| Scenario | Status | Duration | Details / Error |`,
     `| --- | --- | --- | --- |`,

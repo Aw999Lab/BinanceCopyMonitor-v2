@@ -57,22 +57,40 @@ export async function run(page, ctx) {
     throw new Error('AutoStrategyView expected rendered SVG equity curve after backtest comparison');
   }
 
-  // Exercise RiskGuard preset switching (EventDrivenAoying), API drawer toggle, and save
+  // Exercise RiskGuard preset switching (EventDrivenAoying), API drawer toggle, save, and restore
   const presetSelect = page.getByLabel('主执行策略预设');
-  if (await presetSelect.isVisible().catch(() => false)) {
-    await presetSelect.selectOption('EventDrivenAoying');
-  }
+  await presetSelect.waitFor({ state: 'visible', timeout: 8000 });
+  const originalPreset = typeof presetSelect.inputValue === 'function'
+    ? await presetSelect.inputValue()
+    : 'RegimeAdaptive';
   const apiToggleBtn = page.getByRole('button', { name: /配置 Testnet API 与 AI 过滤|收起 Testnet & AI 密钥配置/ });
-  if (await apiToggleBtn.isVisible().catch(() => false)) {
-    await apiToggleBtn.click();
-    await apiToggleBtn.click();
-  }
+  await apiToggleBtn.waitFor({ state: 'visible', timeout: 8000 });
   const saveCfgBtn = page.getByRole('button', { name: '仅保存配置 / 停止托管' });
-  if (await saveCfgBtn.isVisible().catch(() => false)) {
+  await saveCfgBtn.waitFor({ state: 'visible', timeout: 8000 });
+
+  try {
+    await presetSelect.selectOption('EventDrivenAoying');
+    await apiToggleBtn.click();
+    await apiToggleBtn.click();
     await saveCfgBtn.click();
+    await page.getByText(/已保存风控与策略配置/).first().waitFor({ state: 'visible', timeout: 8000 });
+  } finally {
+    if (originalPreset && originalPreset !== 'EventDrivenAoying') {
+      await presetSelect.selectOption(originalPreset);
+      await saveCfgBtn.click();
+      await page.getByText(/已保存风控与策略配置/).first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
+    }
   }
+
+  // Exercise Kill Switch trigger and reset so sandbox ends in a clean un-tripped state
   const killBtn = page.getByRole('button', { name: /紧急一键全平/ });
   await killBtn.waitFor({ state: 'visible', timeout: 5000 });
+  await killBtn.click();
+  await page.getByText('已熔断 (Kill Switch)').waitFor({ state: 'visible', timeout: 8000 });
+  const resetStrategyBtn = page.getByRole('button', { name: /重置模拟盘 \/ 解除熔断/ });
+  await resetStrategyBtn.waitFor({ state: 'visible', timeout: 8000 });
+  await resetStrategyBtn.click();
+  await page.getByText(/熔断锁已解除/).first().waitFor({ state: 'visible', timeout: 8000 });
 
   const rowCount = await page.locator('.as-container table tbody tr').count();
 
@@ -83,10 +101,34 @@ export async function run(page, ctx) {
   await page.getByText(/链上 P 小将 · 枯坐抓金狗雷达/).first().waitFor({ state: 'visible', timeout: 8000 });
   const memeOverflowPx = await assertNoHorizontalOverflow(page, 'MemeRadarTab');
 
-  // Trigger scan_golden_dogs_now and verify deterministic sandbox candidates + honeypot guard
+  // Exercise chain filter buttons and save config feedback
+  const solChainBtn = page.getByRole('button', { name: 'Solana', exact: true });
+  await solChainBtn.waitFor({ state: 'visible', timeout: 5000 });
+  await solChainBtn.click();
+  const allChainBtn = page.getByRole('button', { name: /全链/ });
+  await allChainBtn.waitFor({ state: 'visible', timeout: 5000 });
+  await allChainBtn.click();
+
+  const saveMemeCfgBtn = page.getByRole('button', { name: '保存扫链配置' });
+  await saveMemeCfgBtn.waitFor({ state: 'visible', timeout: 5000 });
+  await saveMemeCfgBtn.click();
+  await page.getByText(/链上 P 小将扫链与风控配置已保存/).first().waitFor({ state: 'visible', timeout: 8000 });
+
+  // Trigger scan_golden_dogs_now and wait until async scan finishes before inspecting alerts/candidates
   const scanNowBtn = page.getByRole('button', { name: '立即扫链', exact: true });
   await scanNowBtn.waitFor({ state: 'visible', timeout: 8000 });
   await scanNowBtn.click();
+  await page.waitForFunction(
+    () => {
+      const container = document.querySelector('.as-container');
+      if (!container) return false;
+      const btns = Array.from(container.querySelectorAll('button'));
+      return !btns.some((b) => b.textContent?.includes('扫链审计中...'));
+    },
+    null,
+    { timeout: 15000 },
+  );
+  await scanNowBtn.waitFor({ state: 'visible', timeout: 8000 });
 
   const memeAlertEl = page.locator('.as-container [role="alert"]').first();
   if (await memeAlertEl.isVisible().catch(() => false)) {
@@ -95,6 +137,10 @@ export async function run(page, ctx) {
       throw new Error(`MemeRadarTab surfaced error alert: ${errText.trim()}`);
     }
   }
+
+  const copyCaBtn = page.getByRole('button', { name: /复制 .*CA|复制 CA/ }).first();
+  await copyCaBtn.waitFor({ state: 'visible', timeout: 8000 });
+  await copyCaBtn.click();
 
   const snipeBtn = page.getByRole('button', { name: '模拟冲狗' }).first();
   await snipeBtn.waitFor({ state: 'visible', timeout: 10000 });
@@ -105,17 +151,15 @@ export async function run(page, ctx) {
   }
 
   await snipeBtn.click();
-  const sellBtn = page.getByRole('button', { name: '立即模拟卖出' }).first();
+  const sellBtn = page.getByRole('button', { name: /立即模拟卖出/ }).first();
   await sellBtn.waitFor({ state: 'visible', timeout: 8000 });
   await sellBtn.click();
-
-  const saveMemeCfgBtn = page.getByRole('button', { name: '保存扫链配置' });
-  await saveMemeCfgBtn.waitFor({ state: 'visible', timeout: 5000 });
-  await saveMemeCfgBtn.click();
+  await page.getByText(/已模拟卖出/).first().waitFor({ state: 'visible', timeout: 8000 });
 
   const resetMemeBtn = page.getByRole('button', { name: '重置模拟盘' });
   await resetMemeBtn.waitFor({ state: 'visible', timeout: 5000 });
   await resetMemeBtn.click();
+  await page.getByText(/链上金狗模拟盘已重置/).first().waitFor({ state: 'visible', timeout: 8000 });
 
   // Switch back to Quant tab before screenshot
   await page.getByRole('tab', { name: /合约量化/ }).click();

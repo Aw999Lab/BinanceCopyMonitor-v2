@@ -521,11 +521,11 @@ describe('Issues #367 & #368 regressions: responsive SVGs, IME/modifier guards, 
     await waitFor(() => expect(alertCb).toBeDefined());
 
     // 1. Copy-ratio slider button responds to ArrowRight without breaking
-    const stop05 = await screen.findByRole('button', { name: '跟单比例 0.5' });
+    const stop05 = await screen.findByRole('button', { name: '跟单比例 50%' });
     stop05.focus();
     await user.keyboard('{ArrowRight}');
-    expect(screen.getByRole('button', { name: '跟单比例 0.75' })).toHaveFocus();
-    expect(screen.getByRole('button', { name: '跟单比例 0.75' })).toHaveClass('active');
+    expect(screen.getByRole('button', { name: '跟单比例 75%' })).toHaveFocus();
+    expect(screen.getByRole('button', { name: '跟单比例 75%' })).toHaveClass('active');
 
     // 2. SignalToast renders above drawer backdrop (zIndex >= 120) and dismisses on Escape
     alertCb!({

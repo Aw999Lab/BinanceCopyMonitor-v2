@@ -17,7 +17,6 @@ import {
   handleTablistKeyDown,
   hasBlockingOverlayOpen,
   hasModifierKey,
-  interactiveCardProps,
   isEditableKeyboardTarget,
   isImeComposing,
   trapFocusKeyDown,
@@ -1418,7 +1417,7 @@ export const SquareView = memo(function SquareView({
     );
   };
 
-  const renderEngagementBar = (post: SquarePost) => {
+  const renderEngagementBar = (post: SquarePost, attachRestoreRef = false) => {
     const isSaved = bookmarkedIds.has(post.id);
     return (
       <div
@@ -1433,6 +1432,17 @@ export const SquareView = memo(function SquareView({
         className="num"
       >
         <button
+          ref={
+            attachRestoreRef
+              ? (el) => {
+                  if (el) {
+                    postCardRefs.current[post.id] = el;
+                  } else {
+                    delete postCardRefs.current[post.id];
+                  }
+                }
+              : undefined
+          }
           type="button"
           className="bn-pill-tab"
           aria-label={`查看评论 (${post.comment_count})`}
@@ -1587,6 +1597,7 @@ export const SquareView = memo(function SquareView({
           <button
             key={`mob-${coin}`}
             type="button"
+            aria-pressed={selectedCoin === coin}
             className={`bn-pill-tab ${selectedCoin === coin ? 'active' : ''}`}
             onClick={() => navigateFeedList(leftTab, coin)}
           >
@@ -1663,6 +1674,7 @@ export const SquareView = memo(function SquareView({
                 <button
                   key={coin}
                   type="button"
+                  aria-pressed={selectedCoin === coin}
                   className={`bn-pill-tab ${selectedCoin === coin ? 'active' : ''}`}
                   onClick={() => navigateFeedList(leftTab, coin)}
                 >
@@ -1702,6 +1714,7 @@ export const SquareView = memo(function SquareView({
 
         {/* Middle Feed / In-App Detail + Comments Column */}
         <main ref={midColumnRef} tabIndex={-1} className="sq-mid" style={{ outline: 'none' }}>
+          <h1 className="sr-only">广场动态信息流</h1>
           {detailPost ? (
             <div>
               <div
@@ -1980,6 +1993,7 @@ export const SquareView = memo(function SquareView({
                 >
                   <button
                     type="button"
+                    aria-pressed={selectedCreatorFilter === null}
                     className={`bn-pill-tab ${selectedCreatorFilter === null ? 'active' : ''}`}
                     onClick={() => setSelectedCreatorFilter(null)}
                   >
@@ -1989,6 +2003,7 @@ export const SquareView = memo(function SquareView({
                     <button
                       key={c.author_id}
                       type="button"
+                      aria-pressed={selectedCreatorFilter === c.author_id}
                       className={`bn-pill-tab ${selectedCreatorFilter === c.author_id ? 'active' : ''}`}
                       onClick={() => setSelectedCreatorFilter(c.author_id)}
                     >
@@ -2106,19 +2121,12 @@ export const SquareView = memo(function SquareView({
                 return (
                   <article
                     key={post.id}
-                    ref={(el) => {
-                      if (el) {
-                        postCardRefs.current[post.id] = el;
-                      } else {
-                        delete postCardRefs.current[post.id];
-                      }
-                    }}
                     className="sq-post-card"
                     style={{ cursor: 'pointer' }}
-                    {...interactiveCardProps(`查看 ${post.author_name} 帖子详情`, () => {
+                    onClick={() => {
                       if (window.getSelection()?.toString().trim()) return;
                       openPostDetail(post);
-                    })}
+                    }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
@@ -2140,6 +2148,7 @@ export const SquareView = memo(function SquareView({
 
                       <button
                         type="button"
+                        aria-label={watched ? `取消监控博主 ${post.author_name}` : `+ 监控博主 ${post.author_name}`}
                         className={watched ? 'bn-btn-yellow' : 'bn-tiny-btn'}
                         style={{ height: 26, fontSize: 11, padding: '0 10px', flexShrink: 0 }}
                         disabled={Boolean(
@@ -2194,7 +2203,7 @@ export const SquareView = memo(function SquareView({
                     {renderFuturesShareCard(post)}
                     {renderQuoteCard(post)}
                     {renderCoinTagsRow(post)}
-                    {renderEngagementBar(post)}
+                    {renderEngagementBar(post, true)}
                   </article>
                 );
               })}
@@ -2340,6 +2349,7 @@ export const SquareView = memo(function SquareView({
                           }
                         }}
                         type="button"
+                        aria-label={`移除监控博主 ${creator.author_name}`}
                         className="bn-tiny-btn"
                         title={`移除监控博主 ${creator.author_name}`}
                         disabled={Boolean(pendingWatchKeys[creator.author_id])}
@@ -2446,6 +2456,7 @@ export const SquareView = memo(function SquareView({
                       </div>
                       <button
                         type="button"
+                        aria-label={watched ? `取消监控 ${p.author_name}` : `+ 监控 ${p.author_name}`}
                         className={watched ? 'bn-btn-yellow' : 'bn-tiny-btn'}
                         style={{ height: 24, fontSize: 11, flexShrink: 0 }}
                         disabled={Boolean(

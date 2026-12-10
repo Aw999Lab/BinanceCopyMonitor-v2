@@ -139,7 +139,7 @@
 .ar-elf-card-clickable:focus-visible {
   border-color: var(--color-PrimaryYellow);
   outline: 2px solid var(--color-PrimaryYellow);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
 .ar-elf-card-active {

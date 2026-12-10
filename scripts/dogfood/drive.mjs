@@ -55,8 +55,10 @@ async function applyPersistedViewport(page) {
       });
       return vp;
     }
-  } catch {
-    // Ignore invalid viewport file
+  } catch (err) {
+    console.warn(
+      `[drive] Failed to apply persisted viewport from ${VIEWPORT_FILE}: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
   return null;
 }

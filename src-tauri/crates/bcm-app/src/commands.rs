@@ -611,6 +611,7 @@ pub struct AppCoreState {
     pub network_epoch_notify: Arc<Notify>,
     pub proxy_probe_cancel: Mutex<Option<CancellationToken>>,
     pub overlay_gen: Arc<OverlayGeneration>,
+    pub overlay_pending_alerts: Arc<Mutex<VecDeque<AlertEvent>>>,
     pub last_popup_at_ms: Mutex<i64>,
     pub shutdown: CancellationToken,
     pub update_install_in_flight: AtomicBool,
@@ -1307,6 +1308,7 @@ impl AppCoreState {
             network_epoch_notify: Arc::new(Notify::new()),
             proxy_probe_cancel: Mutex::new(None),
             overlay_gen: Arc::new(OverlayGeneration::default()),
+            overlay_pending_alerts: Arc::new(Mutex::new(VecDeque::new())),
             last_popup_at_ms: Mutex::new(0),
             shutdown: CancellationToken::new(),
             update_install_in_flight: AtomicBool::new(false),
@@ -1626,6 +1628,72 @@ impl AppCoreState {
 
     pub fn set_notify_bus_for_test(&mut self, notify_bus: Arc<NotificationBus>) {
         self.notify_bus = notify_bus;
+    }
+
+    pub fn record_overlay_alert(&self, ev: AlertEvent) {
+        let _ = self.record_overlay_alert_and_bump(ev);
+    }
+
+    pub fn record_overlay_alert_and_bump(&self, ev: AlertEvent) -> (u64, Vec<AlertEvent>) {
+        let mut guard = self
+            .overlay_pending_alerts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let gen_id = self.overlay_gen.bump();
+        if let Some(pos) = guard.iter().position(|x| x.id == ev.id) {
+            guard[pos] = ev;
+        } else {
+            if guard.len() >= 20 {
+                guard.pop_front();
+            }
+            guard.push_back(ev);
+        }
+        (gen_id, guard.iter().cloned().collect())
+    }
+
+    pub fn update_overlay_alert_silent(&self, ev: AlertEvent) -> Option<Vec<AlertEvent>> {
+        let mut guard = self
+            .overlay_pending_alerts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = guard.iter().position(|x| x.id == ev.id) {
+            guard[pos] = ev;
+            return Some(guard.iter().cloned().collect());
+        }
+        None
+    }
+
+    pub fn remove_overlay_alert_and_bump(&self, id: &str) -> (u64, Vec<AlertEvent>) {
+        let mut guard = self
+            .overlay_pending_alerts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let gen_id = self.overlay_gen.bump();
+        guard.retain(|x| x.id != id);
+        (gen_id, guard.iter().cloned().collect())
+    }
+
+    pub fn list_overlay_pending_alerts(&self) -> Vec<AlertEvent> {
+        self.overlay_pending_alerts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn clear_overlay_alerts(&self) {
+        let _ = self.clear_overlay_alerts_and_bump();
+    }
+
+    pub fn clear_overlay_alerts_and_bump(&self) -> u64 {
+        let mut guard = self
+            .overlay_pending_alerts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let gen_id = self.overlay_gen.bump();
+        guard.clear();
+        gen_id
     }
 
     pub async fn copy_client(&self) -> CopyTradeClient {
@@ -3516,7 +3584,8 @@ impl AppCoreState {
         }
         let _ = app.emit("settings-updated", &settings_for_emit);
         if !popup_enabled {
-            let _ = self.overlay_gen.bump();
+            let _ = self.clear_overlay_alerts_and_bump();
+            let _ = app.emit_to("alert-overlay", "alert-overlay-sync", Vec::<AlertEvent>::new());
             #[cfg(desktop)]
             if let Some(overlay) = app.get_webview_window("alert-overlay") {
                 let _ = overlay.hide();
@@ -4105,7 +4174,7 @@ impl AppCoreState {
 #[cfg(any(desktop, test))]
 pub(crate) const ALERT_OVERLAY_LOGICAL_WIDTH: f64 = 380.0;
 #[cfg(any(desktop, test))]
-pub(crate) const ALERT_OVERLAY_LOGICAL_HEIGHT: f64 = 148.0;
+pub(crate) const ALERT_OVERLAY_LOGICAL_HEIGHT: f64 = 184.0;
 #[cfg(any(desktop, test))]
 const ALERT_OVERLAY_MARGIN_X_LOGICAL: f64 = 20.0;
 #[cfg(any(desktop, test))]
@@ -4171,6 +4240,39 @@ pub(crate) fn compute_alert_overlay_position(
     }
 }
 
+#[cfg(desktop)]
+fn schedule_overlay_auto_hide(
+    app: AppHandle,
+    gen_tracker: Arc<OverlayGeneration>,
+    pending_alerts: Arc<Mutex<VecDeque<AlertEvent>>>,
+    gen_id: u64,
+) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let cleared = {
+            let mut guard = pending_alerts.lock().unwrap_or_else(|p| p.into_inner());
+            if gen_tracker.is_current(gen_id) {
+                guard.clear();
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            let _ = app.emit_to("alert-overlay", "alert-overlay-sync", Vec::<AlertEvent>::new());
+            let app_main = app.clone();
+            let gen_check = gen_tracker.clone();
+            let _ = app.run_on_main_thread(move || {
+                if gen_check.is_current(gen_id) {
+                    if let Some(overlay) = app_main.get_webview_window("alert-overlay") {
+                        let _ = overlay.hide();
+                    }
+                }
+            });
+        }
+    });
+}
+
 pub fn present_alert_on_host(
     app: &AppHandle,
     state: &AppCoreState,
@@ -4178,6 +4280,9 @@ pub fn present_alert_on_host(
     wake_popup_and_tts: bool,
 ) {
     if !wake_popup_and_tts {
+        if let Some(snapshot) = state.update_overlay_alert_silent(ev.clone()) {
+            let _ = app.emit_to("alert-overlay", "alert-overlay-sync", &snapshot);
+        }
         let _ = app.emit("alert-toast-silent-update", ev);
         return;
     }
@@ -4192,8 +4297,11 @@ pub fn present_alert_on_host(
         return;
     }
 
+    let (gen_id, snapshot) = state.record_overlay_alert_and_bump(ev.clone());
+    let _ = app.emit_to("alert-overlay", "alert-overlay-sync", &snapshot);
+
     #[cfg(not(desktop))]
-    let _ = state;
+    let _ = gen_id;
 
     #[cfg(target_os = "android")]
     if !state.is_sandbox() {
@@ -4281,15 +4389,12 @@ pub fn present_alert_on_host(
             }
         }
         let _ = overlay.show();
-        let gen_id = state.overlay_gen.bump();
-        let gen_tracker = state.overlay_gen.clone();
-        let overlay_clone = overlay.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(6)).await;
-            if gen_tracker.is_current(gen_id) {
-                let _ = overlay_clone.hide();
-            }
-        });
+        schedule_overlay_auto_hide(
+            app.clone(),
+            state.overlay_gen.clone(),
+            state.overlay_pending_alerts.clone(),
+            gen_id,
+        );
     }
 }
 
@@ -4493,11 +4598,41 @@ pub async fn trigger_demo_alert(
 }
 
 #[tauri::command]
+pub async fn get_overlay_pending_alerts(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<Vec<AlertEvent>, String> {
+    Ok(state.list_overlay_pending_alerts())
+}
+
+#[tauri::command]
 pub async fn dismiss_alert_overlay(
     app: AppHandle,
     state: State<'_, Arc<AppCoreState>>,
+    alert_id: Option<String>,
 ) -> Result<(), String> {
-    let _ = state.overlay_gen.bump();
+    if let Some(id) = alert_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let (gen_id, snapshot) = state.remove_overlay_alert_and_bump(id);
+        let _ = app.emit_to("alert-overlay", "alert-overlay-sync", &snapshot);
+        #[cfg(not(desktop))]
+        let _ = gen_id;
+        #[cfg(desktop)]
+        if snapshot.is_empty() {
+            if let Some(overlay) = app.get_webview_window("alert-overlay") {
+                let _ = overlay.hide();
+            }
+        } else {
+            schedule_overlay_auto_hide(
+                app,
+                state.overlay_gen.clone(),
+                state.overlay_pending_alerts.clone(),
+                gen_id,
+            );
+        }
+        return Ok(());
+    }
+
+    let _ = state.clear_overlay_alerts_and_bump();
+    let _ = app.emit_to("alert-overlay", "alert-overlay-sync", Vec::<AlertEvent>::new());
     #[cfg(not(desktop))]
     let _ = app;
     #[cfg(desktop)]
@@ -6898,12 +7033,61 @@ mod tests {
     fn test_overlay_generation_and_close_to_tray_policy() {
         assert!(crate::should_hide_on_window_close("main"));
         assert!(!crate::should_hide_on_window_close("other"));
+        const {
+            assert!(
+                ALERT_OVERLAY_LOGICAL_HEIGHT >= 176.0,
+                "overlay height must leave room for multi-line title/summary without immediate scrollbar clipping"
+            );
+        }
 
         let tracker = OverlayGeneration::default();
         let g1 = tracker.bump();
         let g2 = tracker.bump();
         assert!(!tracker.is_current(g1));
         assert!(tracker.is_current(g2));
+    }
+
+    #[tokio::test]
+    async fn test_overlay_pending_alerts_buffer_dedups_and_clears() {
+        let state = AppCoreState::new_in_memory().expect("in-memory app state");
+        let make_ev = |id: &str, title: &str| AlertEvent {
+            id: id.to_string(),
+            category: AlertCategory::TraderAction,
+            severity: AlertSeverity::CriticalPhone,
+            cooldown_key: format!("k:{id}"),
+            title: title.to_string(),
+            summary: "summary".to_string(),
+            symbol: Some("BTCUSDT".to_string()),
+            timestamp_ms: 1796426900000,
+        };
+
+        let (g1, snap1) = state.record_overlay_alert_and_bump(make_ev("ev-1", "首条"));
+        let (g2, _) = state.record_overlay_alert_and_bump(make_ev("ev-2", "次条"));
+        let (g3, list) = state.record_overlay_alert_and_bump(make_ev("ev-1", "首条更新"));
+        assert_eq!(snap1.len(), 1);
+        assert!(g1 < g2 && g2 < g3);
+        assert!(!state.overlay_gen.is_current(g1));
+        assert!(state.overlay_gen.is_current(g3));
+
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "ev-1");
+        assert_eq!(list[0].title, "首条更新");
+        assert_eq!(list[1].id, "ev-2");
+
+        assert!(state.update_overlay_alert_silent(make_ev("absent", "无此项")).is_none());
+        let list2 = state
+            .update_overlay_alert_silent(make_ev("ev-2", "静默更新"))
+            .expect("existing ev-2 updated");
+        assert_eq!(list2[1].title, "静默更新");
+
+        let (g4, after_remove) = state.remove_overlay_alert_and_bump("ev-1");
+        assert!(g4 > g3);
+        assert_eq!(after_remove.len(), 1);
+        assert_eq!(after_remove[0].id, "ev-2");
+
+        let g5 = state.clear_overlay_alerts_and_bump();
+        assert!(g5 > g4);
+        assert!(state.list_overlay_pending_alerts().is_empty());
     }
 
     #[tokio::test]
@@ -8739,7 +8923,7 @@ mod tests {
 
     #[test]
     fn test_compute_alert_overlay_position_handles_high_dpi_and_negative_monitors() {
-        // 1.0x: 1920x1032 work area at (0, 0) -> 380x148 overlay with (20, 16) margin
+        // 1.0x: 1920x1032 work area at (0, 0) -> 380x184 overlay with (20, 16) margin
         let l_1x = compute_alert_overlay_position(
             0,
             0,
@@ -8750,14 +8934,14 @@ mod tests {
             ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
         );
         assert_eq!(l_1x.x, 1920 - 380 - 20);
-        assert_eq!(l_1x.y, 1032 - 148 - 16);
-        assert_eq!((l_1x.width, l_1x.height), (380, 148));
+        assert_eq!(l_1x.y, 1032 - 184 - 16);
+        assert_eq!((l_1x.width, l_1x.height), (380, 184));
 
         // 1.25x, 1.333x, 1.75x fractional DPI scales
         for (scale, exp_w, exp_h, exp_mx, exp_my) in [
-            (1.25, 475, 185, 25, 20),
-            (1.333, 507, 197, 27, 21),
-            (1.75, 665, 259, 35, 28),
+            (1.25, 475, 230, 25, 20),
+            (1.333, 507, 245, 27, 21),
+            (1.75, 665, 322, 35, 28),
         ] {
             let layout = compute_alert_overlay_position(
                 0,
@@ -8773,7 +8957,7 @@ mod tests {
             assert_eq!(layout.y + exp_h as i32, 1380 - exp_my);
         }
 
-        // 1.5x Windows scaling: 2880x1548 work area at (0, 0) -> 570x222 overlay with (30, 24) margin
+        // 1.5x Windows scaling: 2880x1548 work area at (0, 0) -> 570x276 overlay with (30, 24) margin
         let l_15x = compute_alert_overlay_position(
             0,
             0,
@@ -8784,10 +8968,10 @@ mod tests {
             ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
         );
         assert_eq!(l_15x.x + 570, 2880 - 30);
-        assert_eq!(l_15x.y + 222, 1548 - 24);
-        assert_eq!((l_15x.width, l_15x.height), (570, 222));
+        assert_eq!(l_15x.y + 276, 1548 - 24);
+        assert_eq!((l_15x.width, l_15x.height), (570, 276));
 
-        // 2.0x macOS Retina / 4K scaling: 3840x2064 work area at (0, 0) -> 760x296 overlay with (40, 32) margin
+        // 2.0x macOS Retina / 4K scaling: 3840x2064 work area at (0, 0) -> 760x368 overlay with (40, 32) margin
         let l_2x = compute_alert_overlay_position(
             0,
             0,
@@ -8798,8 +8982,8 @@ mod tests {
             ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
         );
         assert_eq!(l_2x.x + 760, 3840 - 40);
-        assert_eq!(l_2x.y + 296, 2064 - 32);
-        assert_eq!((l_2x.width, l_2x.height), (760, 296));
+        assert_eq!(l_2x.y + 368, 2064 - 32);
+        assert_eq!((l_2x.width, l_2x.height), (760, 368));
 
         // 150% DPI on 1920x1080 physical display: 1920x1020 work area -> must NOT clip off right/bottom
         let l_1080_15x = compute_alert_overlay_position(
@@ -8812,7 +8996,7 @@ mod tests {
             ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
         );
         assert_eq!(l_1080_15x.x + 570, 1920 - 30);
-        assert_eq!(l_1080_15x.y + 222, 1020 - 24);
+        assert_eq!(l_1080_15x.y + 276, 1020 - 24);
 
         // Secondary monitor to the left/above primary with negative physical origin
         let l_neg = compute_alert_overlay_position(
@@ -8825,9 +9009,9 @@ mod tests {
             ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
         );
         assert_eq!(l_neg.x, -2560 + 2560 - 570 - 30);
-        assert_eq!(l_neg.y, -300 + 1368 - 222 - 24);
+        assert_eq!(l_neg.y, -300 + 1368 - 276 - 24);
         assert!(l_neg.x >= -2560 && l_neg.x + 570 <= 0);
-        assert!(l_neg.y >= -300 && l_neg.y + 222 <= -300 + 1368);
+        assert!(l_neg.y >= -300 && l_neg.y + 276 <= -300 + 1368);
 
         // Very small monitor & zero work area -> clamp cleanly to monitor origin
         let l_tiny = compute_alert_overlay_position(
@@ -8874,8 +9058,8 @@ mod tests {
             ALERT_OVERLAY_MARGIN_X_LOGICAL,
             ALERT_OVERLAY_FALLBACK_MARGIN_Y_LOGICAL,
         );
-        assert_eq!((l_fb.x, l_fb.y), (1920 - 380 - 20, 1080 - 148 - 64));
-        assert_eq!((l_fb.width, l_fb.height), (380, 148));
+        assert_eq!((l_fb.x, l_fb.y), (1920 - 380 - 20, 1080 - 184 - 64));
+        assert_eq!((l_fb.width, l_fb.height), (380, 184));
     }
 
     #[tokio::test]

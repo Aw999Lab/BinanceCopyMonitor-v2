@@ -37,19 +37,28 @@ export function extractCandidateIssueNumbers(commits) {
   return [...all].sort((a, b) => a - b);
 }
 
-export function collectCommitsWithBodiesSince(prevTag, currentTag = '', limit = 300) {
-  try {
-    let endRef = 'HEAD';
-    if (currentTag) {
-      try {
-        execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${currentTag}`], {
-          stdio: 'ignore',
-        });
-        endRef = currentTag;
-      } catch {
-        endRef = 'HEAD';
+export function collectCommitsWithBodiesSince(prevTag, currentTag = '', limit = 300, options = {}) {
+  const allowHeadFallback = Boolean(options?.allowHeadFallback);
+  let endRef = 'HEAD';
+  if (currentTag) {
+    try {
+      execFileSync('git', ['rev-parse', '--verify', '--quiet', `refs/tags/${currentTag}`], {
+        stdio: 'ignore',
+      });
+      endRef = currentTag;
+    } catch (tagErr) {
+      if (!allowHeadFallback) {
+        throw new Error(
+          `[collect-release-issues] Tag refs/tags/${currentTag} not found locally; pass --allow-head-fallback to inspect HEAD (${redactHomePaths(tagErr instanceof Error ? tagErr.message : String(tagErr))})`,
+        );
       }
+      console.warn(
+        `[collect-release-issues] Tag refs/tags/${currentTag} not found locally; falling back to HEAD due to --allow-head-fallback`,
+      );
+      endRef = 'HEAD';
     }
+  }
+  try {
     const range = prevTag ? `${prevTag}..${endRef}` : endRef;
     const out = execFileSync(
       'git',
@@ -69,7 +78,10 @@ export function collectCommitsWithBodiesSince(prevTag, currentTag = '', limit = 
         };
       })
       .filter((c) => c.subject.length > 0 || c.body.length > 0);
-  } catch {
+  } catch (err) {
+    console.warn(
+      `[collect-release-issues] git log failed for range (${prevTag || 'ROOT'}..${endRef}): ${redactHomePaths(err instanceof Error ? err.message : String(err))}`,
+    );
     return [];
   }
 }
@@ -175,6 +187,10 @@ function parseCliArgs(argv) {
       parsed['query-gh'] = 'true';
       continue;
     }
+    if (arg === '--allow-head-fallback') {
+      parsed['allow-head-fallback'] = 'true';
+      continue;
+    }
     if (arg.startsWith('--') && i + 1 < argv.length) {
       parsed[arg.slice(2)] = argv[i + 1];
       i += 1;
@@ -189,7 +205,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const { tag } = normalizeTagAndVersion(rawTag);
   const repo = args.repo || process.env.GITHUB_REPOSITORY || DEFAULT_REPO;
   const prevTag = args['prev-tag'] !== undefined ? args['prev-tag'] : findPreviousTag(tag);
-  const commits = collectCommitsWithBodiesSince(prevTag, tag);
+  const commits = collectCommitsWithBodiesSince(prevTag, tag, 300, {
+    allowHeadFallback: args['allow-head-fallback'] === 'true',
+  });
   const candidateNumbers = extractCandidateIssueNumbers(commits);
 
   let queriedGitHub = false;

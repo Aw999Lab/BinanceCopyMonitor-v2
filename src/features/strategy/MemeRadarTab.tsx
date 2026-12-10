@@ -625,9 +625,9 @@ export function MemeRadarTab({
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 14, fontWeight: 700, color: 'var(--color-PrimaryText)' }}>
+            <h1 style={{ fontSize: 14, fontWeight: 700, color: 'var(--color-PrimaryText)', margin: 0 }}>
               链上 P 小将 · 枯坐抓金狗雷达（SOL / BSC / Base · 零私钥纯模拟）
-            </span>
+            </h1>
             <HelpTip
               label="链上雷达与防貔貅原理"
               text="自动扫描 Solana、BSC、Base 链上刚出现异动的新币（俗称「抓金狗/土狗」），并用 RugCheck 与 GoPlus 自动检查合约是否只能买不能卖（「貔貅盘」）或暗藏高额交易税，再通过虚拟资金演练「模拟买入（冲狗）」与翻倍自动出本。"
@@ -813,6 +813,7 @@ export function MemeRadarTab({
                 <button
                   key={ch.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => {
                     dirtyDraftRef.current = true;
                     setDraftConfig({ ...draftConfig, chain: ch.id });
@@ -1239,6 +1240,13 @@ export function MemeRadarTab({
                       </button>
                       <button
                         type="button"
+                        aria-label={
+                          copyCaFeedback?.key === candKey
+                            ? copyCaFeedback.status === 'copied'
+                              ? `已复制 ${cand.symbol} CA`
+                              : `复制 ${cand.symbol} CA 失败`
+                            : `复制 ${cand.symbol} CA`
+                        }
                         className="bn-tiny-btn"
                         title={
                           copyCaFeedback?.key === candKey && copyCaFeedback.status === 'failed'
@@ -1263,6 +1271,7 @@ export function MemeRadarTab({
                       {safeUrl && (
                         <button
                           type="button"
+                          aria-label={`在 DexScreener 查看 ${cand.symbol}`}
                           className="bn-tiny-btn"
                           onClick={() => void handleOpenDex(safeUrl)}
                         >
@@ -1403,6 +1412,7 @@ export function MemeRadarTab({
                     })()}
                     <button
                       type="button"
+                      aria-label={`立即模拟卖出 ${pos.symbol}`}
                       className="bn-tiny-btn"
                       disabled={busyKey === pos.id}
                       onClick={() => void handleClosePosition(pos.id, pos.symbol)}

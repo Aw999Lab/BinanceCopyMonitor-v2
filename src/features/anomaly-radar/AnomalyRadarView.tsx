@@ -6,8 +6,6 @@ import {
   handleSearchInputKeyDown,
   handleTablistKeyDown,
   hasModifierKey,
-  interactiveCardProps,
-  interactiveRowProps,
   isImeComposing,
   tryFocusSearchInput,
 } from '../../design-system/a11y';
@@ -210,7 +208,8 @@ function FundingLeaderboardCard({
               return (
                 <tr
                   key={item.symbol}
-                  {...interactiveRowProps(`切换雷达至 ${item.symbol}`, () => onSelectSymbol(item.symbol))}
+                  className="bn-tbl-row-interactive"
+                  onClick={() => onSelectSymbol(item.symbol)}
                 >
                   <td>
                     <button
@@ -1422,7 +1421,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   };
 
   return (
-    <div className="ar-container">
+    <main className="ar-container">
       {/* Top Symbol / Period / Sub-View Bar */}
       <div
         className="ar-card"
@@ -1440,7 +1439,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             <svg width="18" height="18" viewBox="0 0 24 24" fill="var(--color-PrimaryYellow)" aria-hidden="true">
               <path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z" />
             </svg>
-            <span style={{ fontSize: 16, fontWeight: 700 }}>数据与异动 · 衍生品筹码与短线精灵</span>
+            <h1 style={{ fontSize: 16, fontWeight: 700, margin: 0 }}>数据与异动 · 衍生品筹码与短线精灵</h1>
           </div>
 
           {QUICK_SYMBOLS.map((sym) => (
@@ -2116,7 +2115,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                         return (
                           <tr
                             key={`${liq.symbol}-${liq.timestamp_ms}-${idx}`}
-                            {...interactiveRowProps(`切换雷达至 ${liq.symbol}`, () => selectSymbol(liq.symbol))}
+                            className="bn-tbl-row-interactive"
+                            onClick={() => selectSymbol(liq.symbol)}
                           >
                             <td>{formatTimeZh(liq.timestamp_ms)}</td>
                             <td>
@@ -2233,7 +2233,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   <div
                     key={item.id}
                     className={`ar-elf-card ar-elf-card-clickable ${isActiveSym ? 'ar-elf-card-active' : ''}`}
-                    {...interactiveCardProps(`切换雷达至 ${item.symbol} 异动`, () => selectSymbol(item.symbol))}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => selectSymbol(item.symbol)}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -2582,6 +2583,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                             <button
                               type="button"
                               className="bn-tiny-btn"
+                              aria-label={`${status.toggleLabel} ${r.symbol} 点位预警`}
                               style={{ whiteSpace: 'nowrap' }}
                               disabled={isBusy}
                               onClick={() => void handleTogglePriceRule(r)}
@@ -2591,6 +2593,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                             <button
                               type="button"
                               className="bn-tiny-btn"
+                              aria-label={`删除 ${r.symbol} 点位预警`}
                               style={{ whiteSpace: 'nowrap' }}
                               disabled={isBusy}
                               onClick={() => void handleDeletePriceRule(r)}
@@ -2692,6 +2695,6 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           </div>
         </div>
       )}
-    </div>
+    </main>
   );
 });
