@@ -321,6 +321,19 @@ export const defaultBridge: BcmBridge = {
     return () => {};
   },
 
+  async onTraderPositionsDelta(cb: (delta: import('./types').TraderPositionsDelta) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<import('./types').TraderPositionsDelta>(
+        'trader-positions-delta',
+        (ev) => {
+          cb(ev.payload);
+        },
+      );
+      return unlisten;
+    }
+    return () => {};
+  },
+
   async getDerivativesOverview(symbol: string, period = '5m') {
     if (isTauriRuntime()) {
       return invoke<DerivativesOverview>('get_derivatives_overview', { symbol, period });

@@ -414,6 +414,7 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             tokio::time::Instant::now() + Duration::from_secs(5),
             Duration::from_secs(30),
         );
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut seen_fallback: HashMap<String, (String, i64)> = HashMap::new();
 
         loop {
@@ -422,10 +423,19 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 _ = ticker.tick() => {}
             }
 
-            let mut creators = match state.storage.list_watched_square_creators() {
-                Ok(c) => c,
-                Err(err) => {
+            let storage_for_list = state.storage.clone();
+            let creators_res = tokio::task::spawn_blocking(move || {
+                storage_for_list.list_watched_square_creators()
+            })
+            .await;
+            let mut creators = match creators_res {
+                Ok(Ok(c)) => c,
+                Ok(Err(err)) => {
                     eprintln!("[bcm-app] square_poller failed to list watched creators: {err}");
+                    continue;
+                }
+                Err(err) => {
+                    eprintln!("[bcm-app] square_poller list creators task panicked: {err}");
                     continue;
                 }
             };
@@ -502,17 +512,33 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 })
                 .collect();
             if !to_cache.is_empty() {
-                if let Err(err) = state.storage.upsert_square_cached_posts(&to_cache) {
-                    eprintln!("[bcm-app] square_poller failed to cache square posts: {err}");
-                }
+                let storage_for_cache = state.storage.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = storage_for_cache.upsert_square_cached_posts(&to_cache) {
+                        eprintln!("[bcm-app] square_poller failed to cache square posts: {err}");
+                    }
+                })
+                .await;
             }
 
             let diff = detect_new_square_posts(&creators, &combined, current_epoch_ms());
-            let _ = persist_square_seen_updates_with_fallback(
-                &state.storage,
-                &mut seen_fallback,
-                &diff.seen_updates,
-            );
+            if !diff.seen_updates.is_empty() {
+                let storage_for_seen = state.storage.clone();
+                let updates = diff.seen_updates.clone();
+                let mut fb_moved = std::mem::take(&mut seen_fallback);
+                if let Ok(fb_back) = tokio::task::spawn_blocking(move || {
+                    let _ = persist_square_seen_updates_with_fallback(
+                        &storage_for_seen,
+                        &mut fb_moved,
+                        &updates,
+                    );
+                    fb_moved
+                })
+                .await
+                {
+                    seen_fallback = fb_back;
+                }
+            }
 
             for (ev, post) in diff.new_post_alerts {
                 let _ = app.emit("square-new-post", &post);

@@ -20,6 +20,7 @@ import type { SecretStatus } from '../../src-tauri/crates/bcm-app/bindings/Secre
 import type { StrategyDashboardState } from '../../src-tauri/crates/bcm-app/bindings/StrategyDashboardState';
 import type { StrategyLogEntry } from '../../src-tauri/crates/bcm-app/bindings/StrategyLogEntry';
 import type { TestChannelResult } from '../../src-tauri/crates/bcm-app/bindings/TestChannelResult';
+import type { TraderPositionsDelta } from '../../src-tauri/crates/bcm-app/bindings/TraderPositionsDelta';
 import type { AiFilterConfig } from '../../src-tauri/crates/bcm-strategy/bindings/AiFilterConfig';
 import type { AutoPosition } from '../../src-tauri/crates/bcm-strategy/bindings/AutoPosition';
 import type { BacktestReport } from '../../src-tauri/crates/bcm-strategy/bindings/BacktestReport';
@@ -184,6 +185,7 @@ export type {
   TimelineNode,
   TraderFullSnapshot,
   TraderPosition,
+  TraderPositionsDelta,
   VoicePhoneProvider,
   WatchedSquareCreatorRecord,
   WatchedTraderRecord,
@@ -228,6 +230,7 @@ export interface BcmBridge {
   upsertWatchedTrader(record: WatchedTraderRecord): Promise<WatchedTraderRecord[]>;
   removeWatchedTrader(portfolioId: string): Promise<WatchedTraderRecord[]>;
   onTraderSnapshotUpdated(cb: (snap: TraderFullSnapshot) => void): Promise<() => void>;
+  onTraderPositionsDelta?(cb: (delta: TraderPositionsDelta) => void): Promise<() => void>;
 
   getDerivativesOverview(symbol: string, period?: string): Promise<DerivativesOverview>;
   listElfAnomalies(limit: number): Promise<ElfAnomalyItem[]>;

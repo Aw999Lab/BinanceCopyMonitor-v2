@@ -109,6 +109,8 @@ pub struct EndpointPool {
     system_proxy_detector: SystemProxyDetector,
     prefer_proxy_tx: tokio::sync::watch::Sender<bool>,
     request_timeout: Duration,
+    last_proxy_check: std::sync::Mutex<Option<Instant>>,
+    proxy_check_interval: Duration,
     #[cfg(test)]
     skip_loopback_fallback: bool,
     state: RwLock<Vec<EndpointHealth>>,
@@ -437,12 +439,19 @@ impl EndpointPool {
             })
             .collect();
 
+        let proxy_check_interval = match &detector {
+            SystemProxyDetector::Os => Duration::from_secs(3),
+            #[cfg(test)]
+            SystemProxyDetector::StaticFallback(_) | SystemProxyDetector::Mock(_) => Duration::ZERO,
+        };
         let (prefer_proxy_tx, _) = tokio::sync::watch::channel(false);
         Ok(Self {
             clients: StdRwLock::new(clients),
             system_proxy_detector: detector,
             prefer_proxy_tx,
             request_timeout: timeout,
+            last_proxy_check: std::sync::Mutex::new(Some(Instant::now())),
+            proxy_check_interval,
             #[cfg(test)]
             skip_loopback_fallback: true,
             state: RwLock::new(initial_state),
@@ -532,6 +541,63 @@ impl EndpointPool {
             *guard = next_clients;
         }
         // Clear proxy-scoped 418 cooldowns and 429 gate when system proxy changes (e.g. proxy A -> B).
+        {
+            let mut cd = self.cooldowns.write().unwrap_or_else(|p| p.into_inner());
+            cd.retain(|(_, via_proxy), _| !*via_proxy);
+        }
+        {
+            let mut rl = self.rate_limit_until.write().unwrap_or_else(|p| p.into_inner());
+            rl.1 = None;
+        }
+        self.set_prefer_fallback_proxy(false);
+        true
+    }
+
+    async fn refresh_system_proxy_if_changed_async(&self, min_interval: Duration) -> bool {
+        let (proxy_mode, current_sig) = {
+            let guard = self.clients.read().unwrap_or_else(|p| p.into_inner());
+            if matches!(guard.proxy_mode, ProxyMode::CustomProxy { .. }) {
+                return false;
+            }
+            (guard.proxy_mode.clone(), guard.system_proxy_sig.clone())
+        };
+
+        if !min_interval.is_zero() {
+            let mut last_guard = self.last_proxy_check.lock().unwrap_or_else(|p| p.into_inner());
+            let now = Instant::now();
+            if last_guard.is_some_and(|prev| now.saturating_duration_since(prev) < min_interval) {
+                return false;
+            }
+            *last_guard = Some(now);
+        }
+
+        let detector = self.system_proxy_detector.clone();
+        let timeout = self.request_timeout;
+        let prepared = tokio::task::spawn_blocking(move || {
+            let latest_sig = detector.current_signature();
+            if current_sig == latest_sig {
+                return None;
+            }
+            let next_clients = build_pool_clients(&proxy_mode, latest_sig.clone(), &detector, timeout).ok()?;
+            Some((latest_sig, next_clients))
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some((latest_sig, next_clients)) = prepared else {
+            return false;
+        };
+
+        {
+            let mut guard = self.clients.write().unwrap_or_else(|p| p.into_inner());
+            if matches!(guard.proxy_mode, ProxyMode::CustomProxy { .. })
+                || guard.system_proxy_sig == latest_sig
+            {
+                return false;
+            }
+            *guard = next_clients;
+        }
         {
             let mut cd = self.cooldowns.write().unwrap_or_else(|p| p.into_inner());
             cd.retain(|(_, via_proxy), _| !*via_proxy);
@@ -840,7 +906,7 @@ impl EndpointPool {
     }
 
     pub async fn probe_all(&self, health_path: &str) -> Vec<EndpointHealth> {
-        self.refresh_system_proxy_if_changed();
+        self.refresh_system_proxy_if_changed_async(Duration::ZERO).await;
         let (primary_client, primary_proxy, fallback_client) = self.snapshot_clients();
 
         let urls: Vec<String> = {
@@ -1216,7 +1282,8 @@ impl EndpointPool {
         post_body: Option<&serde_json::Value>,
         extra_headers: Option<&[(&str, &str)]>,
     ) -> Result<serde_json::Value, BinanceNetError> {
-        self.refresh_system_proxy_if_changed();
+        self.refresh_system_proxy_if_changed_async(self.proxy_check_interval)
+            .await;
         let (primary_client, primary_uses_proxy, fallback_proxy_client) = self.snapshot_clients();
 
         let urls: Vec<String> = {

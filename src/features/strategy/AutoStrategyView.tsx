@@ -927,6 +927,38 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         </div>
       </div>
 
+      {/* Beginner 1-2-3 Quickstart & Zero-Real-Money Simulation Guarantee */}
+      <div
+        style={{
+          background: 'rgba(46, 189, 133, 0.08)',
+          border: '1px solid rgba(46, 189, 133, 0.28)',
+          borderRadius: 8,
+          padding: '10px 14px',
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 10,
+          fontSize: 12,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span
+            className="micro-badge"
+            style={{
+              background: 'rgba(46, 189, 133, 0.18)',
+              color: 'var(--color-Buy)',
+              fontWeight: 700,
+            }}
+          >
+            默认 1,000 U 本地虚拟盘 · 免 API · 零真金风险
+          </span>
+          <span style={{ color: 'var(--color-SecondaryText)' }}>
+            新手 3 步试用：① 点「对比 5 套策略」跑实盘回测 → ② 下方确认策略与 RiskGuard 风控 → ③ 点「开启自动托管」纯虚拟资金运行
+          </span>
+        </div>
+      </div>
+
       {(statusMessage || errorMessage) && (
         <div
           role={errorMessage ? 'alert' : 'status'}

@@ -155,9 +155,16 @@ export const CopyTradingView = memo(function CopyTradingView({
   const onCacheLobbyRef = useRef(onCacheLobby);
   onCacheLobbyRef.current = onCacheLobby;
 
-  const trimmedSearch = searchInput.trim().slice(0, 64);
-  const isDirectPortfolioId = /^\d{15,}$/.test(trimmedSearch);
-  const effectiveSearchInput = isDirectPortfolioId ? '' : trimmedSearch;
+  const trimmedSearch = searchInput.trim().slice(0, 256);
+  const directPortfolioId = (() => {
+    if (/^\d{15,}$/.test(trimmedSearch)) return trimmedSearch;
+    const urlMatch =
+      trimmedSearch.match(/lead-details\/(\d{15,})/i) ??
+      trimmedSearch.match(/portfolioId=(\d{15,})/i);
+    return urlMatch ? urlMatch[1] : null;
+  })();
+  const isDirectPortfolioId = directPortfolioId !== null;
+  const effectiveSearchInput = isDirectPortfolioId ? '' : trimmedSearch.slice(0, 64);
 
   useEffect(() => {
     if (!effectiveSearchInput) {
@@ -908,26 +915,26 @@ export const CopyTradingView = memo(function CopyTradingView({
             <div className="ct-search-wrap" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
               <div
                 className="bn-field ct-search-field"
-                style={{ width: 286, height: 38, background: 'var(--color-BasicBg)', borderColor: 'var(--color-Line)' }}
+                style={{ width: 320, height: 38, background: 'var(--color-BasicBg)', borderColor: 'var(--color-Line)' }}
               >
                 <input
-                  placeholder="搜索交易员昵称或粘贴 Portfolio ID"
-                  maxLength={64}
+                  placeholder="搜索交易员昵称或粘贴带单主页链接或 ID"
+                  maxLength={256}
                   value={searchInput}
-                  onChange={(e) => setSearchInput(e.target.value.slice(0, 64))}
+                  onChange={(e) => setSearchInput(e.target.value.slice(0, 256))}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && isDirectPortfolioId) {
-                      void openTraderDetail(trimmedSearch);
+                    if (e.key === 'Enter' && directPortfolioId) {
+                      void openTraderDetail(directPortfolioId);
                     }
                   }}
                 />
               </div>
-              {isDirectPortfolioId && (
+              {directPortfolioId && (
                 <button
                   type="button"
                   className="bn-btn-yellow"
                   style={{ height: 38 }}
-                  onClick={() => void openTraderDetail(trimmedSearch)}
+                  onClick={() => void openTraderDetail(directPortfolioId)}
                 >
                   直达穿透
                 </button>
@@ -1208,7 +1215,18 @@ export const CopyTradingView = memo(function CopyTradingView({
                 {watched.length === 0 && (
                   <tr>
                     <td colSpan={6} style={{ color: 'var(--color-TertiaryText)', padding: 24 }}>
-                      尚未添加监控带单员，可在大厅点击任意交易员或粘贴 Portfolio ID 加入重点监控。
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+                        <span>
+                          尚未添加监控带单员，可在公域榜单点击任意交易员，或粘贴币安带单主页链接 / Portfolio ID 加入重点监控。
+                        </span>
+                        <button
+                          type="button"
+                          className="bn-btn-yellow"
+                          onClick={() => setLobbyTab('all')}
+                        >
+                          去公域榜单挑选
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 )}

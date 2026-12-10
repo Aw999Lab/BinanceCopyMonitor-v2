@@ -15,6 +15,7 @@ const SCENARIO_ZH_LABELS = {
   'anomaly-radar': '数据与异动',
   square: '币安广场',
   academy: '交易学院',
+  'ai-strategy': 'AI 策略',
   'theme-and-network': '主题与网络',
   'app-alive-after-scenarios': '运行存活检查',
 };

@@ -3295,7 +3295,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // 4. Copy-Trading sibling: desktop search field widened to >= 280px
     await user.click(screen.getByRole('button', { name: '跟单交易' }));
-    const ctSearchInput = await screen.findByPlaceholderText('搜索交易员昵称或粘贴 Portfolio ID');
+    const ctSearchInput = await screen.findByPlaceholderText('搜索交易员昵称或粘贴带单主页链接或 ID');
     const ctField = ctSearchInput.closest('.ct-search-field') as HTMLElement | null;
     expect(ctField).toBeTruthy();
     expect(parseFloat(ctField?.style.width || '0')).toBeGreaterThanOrEqual(280);
@@ -3396,7 +3396,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     ]);
 
     // 5. Search keeps sorted order and updates heading to 搜索结果
-    const searchInput = screen.getByPlaceholderText('搜索交易员昵称或粘贴 Portfolio ID');
+    const searchInput = screen.getByPlaceholderText('搜索交易员昵称或粘贴带单主页链接或 ID');
     await user.type(searchInput, 'Trader');
     expect(await screen.findByRole('heading', { name: '搜索结果' })).toBeInTheDocument();
     expect(getCardNamesInOrder()).toEqual([

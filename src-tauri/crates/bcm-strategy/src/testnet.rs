@@ -5,8 +5,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ts_rs::TS;
+
+fn shared_testnet_http_client() -> Result<Client, String> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(5))
+                .pool_max_idle_per_host(4)
+                .build()
+                .map_err(|e| format!("HTTP client 初始化失败: {e}"))
+        })
+        .clone()
+}
 
 pub const BINANCE_FUTURES_TESTNET_URL: &str = "https://testnet.binancefuture.com";
 
@@ -169,10 +184,7 @@ impl TestnetExecutor {
             "Testnet URL",
         )?;
 
-        let client = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| format!("HTTP client 初始化失败: {e}"))?;
+        let client = shared_testnet_http_client()?;
         Ok(Self {
             base_url: base,
             client,

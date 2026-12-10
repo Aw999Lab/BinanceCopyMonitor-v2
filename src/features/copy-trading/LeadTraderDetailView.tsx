@@ -703,6 +703,21 @@ export function LeadTraderDetailView({
             >
               正在加载 {timeRange} 资产偏好...
             </div>
+          ) : snapshot.coin_preferences.length === 0 ? (
+            <div
+              style={{
+                height: 156,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: 'var(--color-TertiaryText)',
+                fontSize: 13,
+                textAlign: 'center',
+                padding: '0 12px',
+              }}
+            >
+              暂无 {effectiveDisplayRange} 成交资产偏好分布数据
+            </div>
           ) : (
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-around', flexWrap: 'wrap', gap: 16 }}>
               <svg width="156" height="156" viewBox="0 0 42 42">
@@ -1001,6 +1016,13 @@ export function LeadTraderDetailView({
                     <td><span className="micro-badge">{formatPositionStatus(ph.status)}</span></td>
                   </tr>
                 ))}
+                {snapshot.position_history.length === 0 && (
+                  <tr>
+                    <td colSpan={7} style={{ color: 'var(--color-TertiaryText)', padding: 24 }}>
+                      暂无近期历史仓位记录（可能未公开历史仓位或近周期无平仓）
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
@@ -1055,6 +1077,13 @@ export function LeadTraderDetailView({
                     </td>
                   </tr>
                 ))}
+                {snapshot.recent_orders.length === 0 && (
+                  <tr>
+                    <td colSpan={6} style={{ color: 'var(--color-TertiaryText)', padding: 24 }}>
+                      暂无最新公开成交记录
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
