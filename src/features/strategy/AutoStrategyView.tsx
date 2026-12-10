@@ -1078,6 +1078,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             justifyContent: 'space-between',
             gap: 10,
             flexWrap: 'wrap',
+            overflowWrap: 'anywhere',
           }}
         >
           <span>{errorMessage ?? statusMessage}</span>

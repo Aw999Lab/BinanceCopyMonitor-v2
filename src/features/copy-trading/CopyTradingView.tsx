@@ -182,6 +182,8 @@ export const CopyTradingView = memo(function CopyTradingView({
     timeRange: string;
     dataType: string;
     searchQuery: string;
+    hideFull: boolean;
+    noMorePages: boolean;
   }>({
     items: [],
     total: 0,
@@ -189,7 +191,11 @@ export const CopyTradingView = memo(function CopyTradingView({
     timeRange: '30D',
     dataType: 'PNL',
     searchQuery: '',
+    hideFull: false,
+    noMorePages: false,
   });
+  const lobbyStateRef = useRef(lobbyState);
+  lobbyStateRef.current = lobbyState;
   const [hasLiveLobbyResult, setHasLiveLobbyResult] = useState(false);
   const [loadingLobby, setLoadingLobby] = useState(false);
   const [loadingMoreLobby, setLoadingMoreLobby] = useState(false);
@@ -324,6 +330,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   const loadLobby = useCallback(
     async (force = false) => {
       const reqSeq = ++lobbyReqSeqRef.current;
+      setLoadingMoreLobby(false);
       if (!force) {
         setHasLiveLobbyResult(false);
       }
@@ -349,6 +356,8 @@ export const CopyTradingView = memo(function CopyTradingView({
           timeRange,
           dataType,
           searchQuery: debouncedNickname,
+          hideFull,
+          noMorePages: page.items.length === 0,
         });
         setHasLiveLobbyResult(true);
         if (isDefaultLobbyQuery && page.items.length > 0) {
@@ -356,15 +365,26 @@ export const CopyTradingView = memo(function CopyTradingView({
         }
       } catch (err) {
         if (reqSeq !== lobbyReqSeqRef.current) return;
-        setHasLiveLobbyResult(false);
-        setLobbyState({
-          items: [],
-          total: 0,
-          pageNumber: 1,
-          timeRange,
-          dataType,
-          searchQuery: debouncedNickname,
-        });
+        const cur = lobbyStateRef.current;
+        const canPreserveExisting =
+          cur.items.length > 0 &&
+          cur.timeRange === timeRange &&
+          cur.dataType === dataType &&
+          cur.searchQuery === debouncedNickname &&
+          cur.hideFull === hideFull;
+        if (!canPreserveExisting) {
+          setHasLiveLobbyResult(false);
+          setLobbyState({
+            items: [],
+            total: 0,
+            pageNumber: 1,
+            timeRange,
+            dataType,
+            searchQuery: debouncedNickname,
+            hideFull,
+            noMorePages: false,
+          });
+        }
         setLobbyError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
       } finally {
         if (reqSeq === lobbyReqSeqRef.current) {
@@ -380,16 +400,19 @@ export const CopyTradingView = memo(function CopyTradingView({
     const isFilterSwitch =
       prevLobbyQueryKeyRef.current !== null && prevLobbyQueryKeyRef.current !== curQueryKey;
     prevLobbyQueryKeyRef.current = curQueryKey;
+    setLoadingMoreLobby(false);
     const warmCached = cachedLobbyRef.current;
     const warmUpdatedAt = cachedLobbyUpdatedAtMsRef.current;
     if (!isFilterSwitch && isDefaultLobbyQuery && warmCached && warmCached.items.length > 0) {
       setLobbyState({
         items: warmCached.items,
         total: warmCached.total,
-        pageNumber: 1,
+        pageNumber: Math.max(1, Math.ceil(warmCached.items.length / 20)),
         timeRange,
         dataType,
         searchQuery: debouncedNickname,
+        hideFull,
+        noMorePages: false,
       });
       if (warmUpdatedAt > 0 && Date.now() - warmUpdatedAt < COPY_LOBBY_CACHE_TTL_MS) {
         setHasLiveLobbyResult(true);
@@ -397,6 +420,7 @@ export const CopyTradingView = memo(function CopyTradingView({
         setLobbyError(null);
         return () => {
           lobbyReqSeqRef.current += 1;
+          setLoadingMoreLobby(false);
         };
       }
     } else {
@@ -407,14 +431,17 @@ export const CopyTradingView = memo(function CopyTradingView({
         timeRange,
         dataType,
         searchQuery: debouncedNickname,
+        hideFull,
+        noMorePages: false,
       });
     }
     setHasLiveLobbyResult(false);
     void loadLobby(false);
     return () => {
       lobbyReqSeqRef.current += 1;
+      setLoadingMoreLobby(false);
     };
-  }, [loadLobby, timeRange, dataType, debouncedNickname, isDefaultLobbyQuery]);
+  }, [loadLobby, timeRange, dataType, hideFull, debouncedNickname, isDefaultLobbyQuery]);
 
   const handleLoadMoreLobby = async () => {
     if (loadingLobby || loadingMoreLobby) return;
@@ -432,13 +459,35 @@ export const CopyTradingView = memo(function CopyTradingView({
         hide_full: hideFull,
       });
       if (reqSeq !== lobbyReqSeqRef.current) return;
+      const curSnapshot = lobbyStateRef.current;
+      const seenBefore = new Set(curSnapshot.items.map((it) => it.portfolio_id));
+      const nextMerged = [...curSnapshot.items];
+      let addedNew = 0;
+      for (const it of page.items) {
+        if (!seenBefore.has(it.portfolio_id)) {
+          seenBefore.add(it.portfolio_id);
+          nextMerged.push(it);
+          addedNew += 1;
+        }
+      }
+      const exhausted = page.items.length === 0 || addedNew === 0;
       setLobbyState((prev) => {
+        if (
+          prev.timeRange !== timeRange ||
+          prev.dataType !== dataType ||
+          prev.searchQuery !== debouncedNickname ||
+          prev.hideFull !== hideFull
+        ) {
+          return prev;
+        }
         const seen = new Set(prev.items.map((it) => it.portfolio_id));
         const merged = [...prev.items];
+        let added = 0;
         for (const it of page.items) {
           if (!seen.has(it.portfolio_id)) {
             seen.add(it.portfolio_id);
             merged.push(it);
+            added += 1;
           }
         }
         return {
@@ -446,8 +495,12 @@ export const CopyTradingView = memo(function CopyTradingView({
           items: merged,
           total: page.total,
           pageNumber: nextPage,
+          noMorePages: page.items.length === 0 || added === 0,
         };
       });
+      if (!exhausted && isDefaultLobbyQuery && nextMerged.length > 0) {
+        onCacheLobbyRef.current?.({ total: page.total, items: nextMerged }, true);
+      }
     } catch (err) {
       if (reqSeq !== lobbyReqSeqRef.current) return;
       setLobbyError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
@@ -553,7 +606,8 @@ export const CopyTradingView = memo(function CopyTradingView({
     () => sortLobbyCards(displayedItems, displayDataType),
     [displayedItems, displayDataType],
   );
-  const hasMoreLobby = hasLiveLobbyResult && lobbyState.total > lobbyState.items.length;
+  const hasMoreLobby =
+    hasLiveLobbyResult && !lobbyState.noMorePages && lobbyState.total > lobbyState.items.length;
 
   if (selectedId) {
     const activeSnap = cachedSnapshots[selectedId];
@@ -641,7 +695,13 @@ export const CopyTradingView = memo(function CopyTradingView({
   }
 
   const handleConfirmUnwatch = async (portfolioId: string) => {
-    if (pendingCardWatchRef.current.has(portfolioId)) return;
+    if (
+      pendingCardWatchRef.current.has(portfolioId) ||
+      pendingUpdateRef.current.has(portfolioId) ||
+      pendingRemoveRef.current.has(portfolioId)
+    ) {
+      return;
+    }
     pendingCardWatchRef.current.add(portfolioId);
     setPendingCardWatchPids((prev) => ({ ...prev, [portfolioId]: true }));
     setLobbyError(null);
@@ -671,7 +731,13 @@ export const CopyTradingView = memo(function CopyTradingView({
       setConfirmUnwatchPid(card.portfolio_id);
       return;
     }
-    if (pendingCardWatchRef.current.has(card.portfolio_id)) return;
+    if (
+      pendingCardWatchRef.current.has(card.portfolio_id) ||
+      pendingUpdateRef.current.has(card.portfolio_id) ||
+      pendingRemoveRef.current.has(card.portfolio_id)
+    ) {
+      return;
+    }
     pendingCardWatchRef.current.add(card.portfolio_id);
     setPendingCardWatchPids((prev) => ({ ...prev, [card.portfolio_id]: true }));
     setLobbyError(null);
@@ -716,30 +782,45 @@ export const CopyTradingView = memo(function CopyTradingView({
     record: WatchedTraderRecord,
     patch: Partial<Pick<WatchedTraderRecord, 'tier' | 'phone_call_enabled'>>,
   ) => {
-    if (pendingUpdateRef.current.has(record.portfolio_id)) return;
-    pendingUpdateRef.current.add(record.portfolio_id);
-    setUpdatingWatchedPids((prev) => ({ ...prev, [record.portfolio_id]: true }));
+    const pid = record.portfolio_id;
+    if (
+      pendingUpdateRef.current.has(pid) ||
+      pendingRemoveRef.current.has(pid) ||
+      pendingCardWatchRef.current.has(pid)
+    ) {
+      return;
+    }
+    pendingUpdateRef.current.add(pid);
+    setUpdatingWatchedPids((prev) => ({ ...prev, [pid]: true }));
     setWatchedActionError(null);
     try {
       const nextList = await bridge.upsertWatchedTrader({
         ...record,
         ...patch,
       });
-      onRefreshWatched(nextList);
+      if (!pendingRemoveRef.current.has(pid)) {
+        onRefreshWatched(nextList);
+      }
     } catch (err) {
       setWatchedActionError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
-      pendingUpdateRef.current.delete(record.portfolio_id);
+      pendingUpdateRef.current.delete(pid);
       setUpdatingWatchedPids((prev) => {
         const next = { ...prev };
-        delete next[record.portfolio_id];
+        delete next[pid];
         return next;
       });
     }
   };
 
   const handleQuickUnwatch = async (portfolioId: string) => {
-    if (pendingRemoveRef.current.has(portfolioId)) return;
+    if (
+      pendingRemoveRef.current.has(portfolioId) ||
+      pendingUpdateRef.current.has(portfolioId) ||
+      pendingCardWatchRef.current.has(portfolioId)
+    ) {
+      return;
+    }
     pendingRemoveRef.current.add(portfolioId);
     setRemovingPids((prev) => ({ ...prev, [portfolioId]: true }));
     setWatchedActionError(null);
@@ -1322,7 +1403,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                 fontSize: 12,
               }}
             >
-              取消监控失败：{watchedActionError}
+              监控操作失败：{watchedActionError}
             </div>
           )}
           <div className="bn-table-scroll">
@@ -1422,7 +1503,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                             className="bn-tiny-btn"
                             aria-label={unwatchLabel}
                             style={{ color: 'var(--color-Sell)', border: '1px solid var(--color-Sell)' }}
-                            disabled={isRemoving}
+                            disabled={isRemoving || Boolean(updatingWatchedPids[w.portfolio_id])}
                             onClick={() => void handleQuickUnwatch(w.portfolio_id)}
                           >
                             {isRemoving ? '移除中...' : '取消监控'}

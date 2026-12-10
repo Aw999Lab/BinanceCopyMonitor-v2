@@ -639,7 +639,7 @@ fn push_or_merge_timeline_node(
         prev.symbol == sym
             && prev.side == side
             && is_entry_kind(prev.action) == is_entry_kind(step_action)
-            && (ts - prev.end_time_ms) <= merge_window_ms
+            && ts.saturating_sub(prev.end_time_ms) <= merge_window_ms
     }) {
         let combined_qty = prev.total_qty + step_qty;
         prev.avg_price = if combined_qty > 1e-12 {
@@ -1675,5 +1675,33 @@ mod tests {
             "moving entry price must stay 51000.0, not lifetime ph.avg_cost 50666.67, got {}",
             open[0].entry_price
         );
+    }
+
+    #[test]
+    fn test_build_operation_timeline_extreme_negative_timestamps_no_overflow() {
+        let orders = vec![
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "BUY".into(),
+                position_side: "LONG".into(),
+                executed_qty: 1.0,
+                avg_price: 50_000.0,
+                total_pnl: 0.0,
+                order_time_ms: i64::MIN + 10,
+                order_update_time_ms: i64::MIN + 10,
+            },
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "BUY".into(),
+                position_side: "LONG".into(),
+                executed_qty: 1.0,
+                avg_price: 51_000.0,
+                total_pnl: 0.0,
+                order_time_ms: 1_000,
+                order_update_time_ms: 1_000,
+            },
+        ];
+        let nodes = build_operation_timeline(&orders, 300_000);
+        assert_eq!(nodes.len(), 2);
     }
 }

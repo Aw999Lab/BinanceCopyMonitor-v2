@@ -633,7 +633,9 @@ pub struct AppCoreState {
     pub save_settings_lock: tokio::sync::Mutex<()>,
     pub settings_cache: StdRwLock<AppSettings>,
     pub anomaly_config_cache: StdRwLock<AnomalyRuleConfig>,
-    pub price_alert_rules_cache: StdRwLock<Vec<PriceAlertRule>>,
+    pub price_alert_rules_cache: StdRwLock<Arc<Vec<PriceAlertRule>>>,
+    pub alert_dispatch_queue_sem: Arc<tokio::sync::Semaphore>,
+    pub alert_dispatch_sem: Arc<tokio::sync::Semaphore>,
     pub watched_traders_cache: StdRwLock<Vec<WatchedTraderRecord>>,
     pub watched_traders_notify: Arc<Notify>,
     pub watched_traders_epoch: AtomicU64,
@@ -948,12 +950,12 @@ impl AppCoreState {
                     serde_json::from_str::<MemeSniperConfig>(&cfg_json).map(MemeSniperConfig::sanitize);
                 let port_res = serde_json::from_str::<MemeSniperPortfolio>(&port_json);
                 match (cfg_res, port_res) {
-                    (Ok(c), Ok(p)) => (c, p, false, None),
+                    (Ok(c), Ok(p)) if MemeSniperPortfolio::is_sane(&p) => (c, p, false, None),
                     (cfg_r, port_r) => {
                         let reason = match (&cfg_r, &port_r) {
                             (Err(e), _) => format!("金狗配置 JSON 损坏: {e}"),
                             (_, Err(e)) => format!("金狗持仓 JSON 损坏: {e}"),
-                            _ => "未知解析错误".to_string(),
+                            (_, Ok(_)) => "金狗持仓/资金数据存在非有限或越界数值".to_string(),
                         };
                         let msg = format!(
                             "启动读取金狗狙击状态异常（{reason}）；已暂停自动扫链并锁定磁盘写回以保护原存档"
@@ -1231,7 +1233,9 @@ impl AppCoreState {
             save_settings_lock: tokio::sync::Mutex::new(()),
             settings_cache: StdRwLock::new(settings),
             anomaly_config_cache: StdRwLock::new(initial_anomaly_cfg),
-            price_alert_rules_cache: StdRwLock::new(initial_price_rules),
+            price_alert_rules_cache: StdRwLock::new(Arc::new(initial_price_rules)),
+            alert_dispatch_queue_sem: Arc::new(tokio::sync::Semaphore::new(64)),
+            alert_dispatch_sem: Arc::new(tokio::sync::Semaphore::new(8)),
             watched_traders_cache: StdRwLock::new(initial_watched_traders),
             watched_traders_notify: Arc::new(Notify::new()),
             watched_traders_epoch: AtomicU64::new(0),
@@ -1407,7 +1411,7 @@ impl AppCoreState {
         }
         {
             let mut pr = self.price_alert_rules_cache.write().unwrap_or_else(|p| p.into_inner());
-            *pr = price_rules;
+            *pr = Arc::new(price_rules);
         }
         {
             let mut wt = self.watched_traders_cache.write().unwrap_or_else(|p| p.into_inner());
@@ -1809,7 +1813,8 @@ impl AppCoreState {
         period: &str,
         max_age_ms: i64,
     ) -> Result<DerivativesOverview, BinanceNetError> {
-        let key = Self::normalize_derivatives_cache_key(symbol, period);
+        let clean_sym = bcm_binance::validate_symbol(symbol)?;
+        let key = Self::normalize_derivatives_cache_key(&clean_sym, period);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -1869,14 +1874,21 @@ impl AppCoreState {
         let funding_ts = self.funding_cache_updated_at_ms.load(Ordering::Relaxed);
         let allow_snapshot_price = !rates.is_empty()
             && funding_ts > 0
-            && funding_now_ms.saturating_sub(funding_ts) <= Self::DERIVATIVES_CACHE_TTL_MS;
-        let liqs: Vec<LiquidationOrderTick> = self
-            .recent_liquidations
-            .read()
-            .await
-            .iter()
-            .cloned()
-            .collect();
+            && funding_now_ms.saturating_sub(funding_ts) <= Self::FUNDING_CACHE_TTL_MS;
+        let liqs: Vec<LiquidationOrderTick> = {
+            let guard = self.recent_liquidations.read().await;
+            let total_len = guard.len();
+            guard
+                .iter()
+                .enumerate()
+                .filter(|(idx, l)| {
+                    idx + 30 >= total_len
+                        || (l.symbol.eq_ignore_ascii_case(&clean_sym)
+                            && funding_now_ms.saturating_sub(l.timestamp_ms) <= 3_600_000)
+                })
+                .map(|(_, l)| l.clone())
+                .collect()
+        };
         let storage_cg = self.active_storage();
         let (cg_key, cg_key_err) = match tokio::task::spawn_blocking(move || {
             storage_cg.get_secret("coinglass_api_key")
@@ -2006,17 +2018,23 @@ impl AppCoreState {
     }
 
     pub async fn load_latest_trader_snapshot(&self, portfolio_id: &str) -> Option<TraderFullSnapshot> {
-        let pid = portfolio_id.trim();
-        if pid.is_empty() {
+        let Ok(pid) = bcm_binance::validate_portfolio_id(portfolio_id) else {
             return None;
-        }
+        };
         {
             let guard = self.latest_trader_snapshots.read().await;
             if let Some(entry) = guard.get(pid) {
                 return entry.clone();
             }
         }
-        let from_db = crate::copy_poller::load_cached_snapshot(&self.active_storage(), pid);
+        let storage = self.active_storage();
+        let pid_owned = pid.to_string();
+        let from_db = tokio::task::spawn_blocking(move || {
+            crate::copy_poller::load_cached_snapshot(&storage, &pid_owned)
+        })
+        .await
+        .ok()
+        .flatten();
         let watched = self.list_watched_traders_cached();
         let mut w = self.latest_trader_snapshots.write().await;
         if let Some(entry) = w.get(pid) {
@@ -2044,11 +2062,14 @@ impl AppCoreState {
                 return;
             }
         }
-        if let Ok(json_str) = serde_json::to_string(snap) {
-            let _ = self
-                .active_storage()
-                .save_trader_snapshot_json(&snap.portfolio_id, &json_str);
-        }
+        let storage = self.active_storage();
+        let snap_owned = snap.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(json_str) = serde_json::to_string(&snap_owned) {
+                let _ = storage.save_trader_snapshot_json(&snap_owned.portfolio_id, &json_str);
+            }
+        })
+        .await;
         self.update_latest_trader_snapshot(snap).await;
     }
 
@@ -2059,7 +2080,8 @@ impl AppCoreState {
         time_range: &str,
         max_age_ms: i64,
     ) -> Result<TraderFullSnapshot, BinanceNetError> {
-        let key = Self::normalize_trader_snapshot_key(portfolio_id, time_range);
+        let clean_pid = bcm_binance::validate_portfolio_id(portfolio_id)?;
+        let key = Self::normalize_trader_snapshot_key(clean_pid, time_range);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -2731,11 +2753,19 @@ impl AppCoreState {
         Ok(())
     }
 
-    pub fn list_price_alert_rules_cached(&self) -> Vec<PriceAlertRule> {
+    pub fn list_price_alert_rules_arc(&self) -> Arc<Vec<PriceAlertRule>> {
         self.price_alert_rules_cache
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub fn list_price_alert_rules_cached(&self) -> Vec<PriceAlertRule> {
+        (**self
+            .price_alert_rules_cache
+            .read()
+            .unwrap_or_else(|p| p.into_inner()))
+        .clone()
     }
 
     pub fn upsert_price_alert_rule_sync(
@@ -2744,8 +2774,13 @@ impl AppCoreState {
     ) -> Result<Vec<PriceAlertRule>, String> {
         self.ensure_db_writable()?;
         let trimmed_id = rule.id.trim();
-        if trimmed_id.is_empty() || trimmed_id.len() > 128 {
-            return Err("预警规则 ID 不能为空且长度不得超过 128 个字符".into());
+        if trimmed_id.is_empty()
+            || trimmed_id.len() > 128
+            || trimmed_id
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err("预警规则 ID 不能为空、不可包含空白或控制字符且长度不得超过 128 个字符".into());
         }
         let sym = rule.symbol.trim();
         if sym.is_empty()
@@ -2780,7 +2815,7 @@ impl AppCoreState {
         let next = storage
             .list_price_alert_rules()
             .map_err(|e| e.to_string())?;
-        *cache = next.clone();
+        *cache = Arc::new(next.clone());
         Ok(next)
     }
 
@@ -2877,8 +2912,10 @@ impl AppCoreState {
             .delete_price_alert_rule(id)
             .map_err(|e| e.to_string())?;
         let trimmed = id.trim();
-        cache.retain(|r| r.id.trim() != trimmed);
-        Ok(cache.clone())
+        let mut next = (**cache).clone();
+        next.retain(|r| r.id.trim() != trimmed);
+        *cache = Arc::new(next.clone());
+        Ok(next)
     }
 
     pub fn mark_price_alert_rules_triggered_sync(
@@ -2911,7 +2948,8 @@ impl AppCoreState {
                 }
             };
             if should_update_cache {
-                if let Some(rule) = cache.iter_mut().find(|r| r.id == trimmed) {
+                let list_mut = Arc::make_mut(&mut *cache);
+                if let Some(rule) = list_mut.iter_mut().find(|r| r.id == trimmed) {
                     if *disable {
                         rule.enabled = false;
                     }
@@ -3286,6 +3324,9 @@ impl AppCoreState {
         }
         let storage = self.active_storage();
         let trimmed = value.trim();
+        if trimmed.len() > 2048 {
+            return Err("密钥或配置链接长度超出 2048 字符上限".into());
+        }
         if trimmed.is_empty() {
             storage.delete_secret(key).map_err(|e| e.to_string())
         } else {
@@ -3574,6 +3615,21 @@ impl AppCoreState {
             }
         }
         primary
+    }
+
+    pub fn spawn_alert_dispatch(self: &Arc<Self>, event: AlertEvent) {
+        let Ok(queue_permit) = self.alert_dispatch_queue_sem.clone().try_acquire_owned() else {
+            eprintln!("[bcm-app] alert dispatch queue saturated (>64), skipping queued task");
+            return;
+        };
+        let state_bg = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let _queue_guard = queue_permit;
+            let Ok(_exec_permit) = state_bg.alert_dispatch_sem.acquire().await else {
+                return;
+            };
+            let _ = state_bg.dispatch_and_record_alert(&event).await;
+        });
     }
 
     pub async fn dispatch_and_record_alert(
@@ -10251,6 +10307,201 @@ mod tests {
         assert_eq!(
             legacy_loaded.web_link, None,
             "stale SQLite bookmark with untrusted web_link must be scrubbed to None on read"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_invalid_inputs_rejected_upfront_without_polluting_cache_or_locks() {
+        let state = AppCoreState::new_in_memory().expect("state");
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec!["http://127.0.0.1:1".into()],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(1),
+            )
+            .expect("pool"),
+        );
+        let copy_client = CopyTradeClient::new(pool.clone());
+        let deriv_client = DerivativesClient::new(pool);
+
+        // 1. Invalid portfolio_id must fail upfront without polluting latest_trader_snapshots or inflight
+        let bad_pid = "bad pid!\n";
+        let err = state
+            .get_or_fetch_trader_snapshot_with_client(&copy_client, bad_pid, "30D", 15_000)
+            .await
+            .expect_err("invalid portfolio_id must fail");
+        assert!(err.to_string().contains("invalid portfolio_id"));
+        assert!(state.latest_trader_snapshots.read().await.is_empty());
+        assert!(state.trader_snapshot_inflight.lock().await.is_empty());
+
+        // 2. Invalid symbol must fail upfront without creating derivatives_inflight entry
+        let bad_sym = "BAD SYMBOL!\r\n";
+        let derr = state
+            .get_or_fetch_derivatives_overview_with_client(&deriv_client, bad_sym, "5m", 12_000)
+            .await
+            .expect_err("invalid symbol must fail");
+        assert!(derr.to_string().contains("invalid contract symbol"));
+        assert!(state.derivatives_inflight.lock().await.is_empty());
+
+        // 3. Price alert rule id with internal whitespace/control char must be rejected
+        assert!(state
+            .upsert_price_alert_rule_sync(&PriceAlertRule {
+                id: "rule\n1".into(),
+                symbol: "BTCUSDT".into(),
+                condition: bcm_anomaly::PriceCondition::CrossAbove,
+                target_price: 90_000.0,
+                note: String::new(),
+                enabled: true,
+                one_shot: true,
+                created_at_ms: 1_000,
+                triggered_at_ms: None,
+                phone_call_enabled: false,
+            })
+            .is_err());
+
+        // 4. Oversized secret must be rejected
+        assert!(state
+            .save_secret_sync("pushplus_token", &"a".repeat(8192))
+            .is_err());
+    }
+
+    #[test]
+    fn test_hydrate_meme_state_locks_corrupt_non_sane_portfolio() {
+        let storage = Storage::open_in_memory(
+            bcm_storage::platform_cipher_in_memory().expect("cipher"),
+        )
+        .expect("mem storage");
+        let bad_port = serde_json::json!({
+            "initial_capital_usdt": 500.0,
+            "cash_usdt": -100.0,
+            "equity_usdt": 0.0,
+            "realized_pnl_usdt": 0.0,
+            "open_positions": [{
+                "id": "bad-1",
+                "chain": "solana",
+                "token_address": "So11111111111111111111111111111111111111112",
+                "symbol": "BAD",
+                "name": "Bad",
+                "entry_price_usd": -1.0,
+                "current_price_usd": 1.0,
+                "qty": 0.0,
+                "cost_usdt": -5.0,
+                "realized_usdt": 0.0,
+                "doubled_principal_out": false,
+                "stop_loss_price_usd": 0.5,
+                "buy_tax_pct": 0.0,
+                "sell_tax_pct": 0.0,
+                "unrealized_pnl_usdt": 0.0,
+                "unrealized_pnl_pct": 0.0,
+                "dex_url": "",
+                "opened_at_ms": 1000
+            }],
+            "closed_trades": []
+        });
+        storage
+            .save_meme_sniper_state("{}", &bad_port.to_string())
+            .expect("save bad meme state");
+        let (_cfg, _port, locked, warn) = AppCoreState::hydrate_meme_state(&storage);
+        assert!(locked, "corrupt/non-sane meme portfolio must lock persistence");
+        assert!(warn.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_derivatives_overview_reuses_funding_cache_past_12s_within_batch_ttl() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let single_prem_hits = Arc::new(AtomicUsize::new(0));
+        let single_prem_hits_srv = single_prem_hits.clone();
+
+        tokio::spawn(async move {
+            let fut_next = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)
+                + 3_600_000;
+            while let Ok((mut s, _)) = listener.accept().await {
+                let prem_hits = single_prem_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("/fapi/v1/premiumIndex?symbol=") {
+                        prem_hits.fetch_add(1, Ordering::SeqCst);
+                        format!(
+                            r#"{{"symbol":"SOLUSDT","markPrice":"200.0","indexPrice":"200.0","lastFundingRate":"0.0001","nextFundingTime":{fut_next}}}"#
+                        )
+                    } else if first.contains("/fapi/v1/fundingInfo") {
+                        "[]".to_string()
+                    } else if first.contains("/fapi/v1/openInterest") {
+                        r#"{"symbol":"SOLUSDT","openInterest":"10000"}"#.to_string()
+                    } else if first.contains("/futures/data/openInterestHist") {
+                        r#"[{"symbol":"SOLUSDT","sumOpenInterest":"10000","sumOpenInterestValue":"2000000","timestamp":1796453400000}]"#.to_string()
+                    } else if first.contains("/futures/data/topLongShortPositionRatio") {
+                        r#"[{"symbol":"SOLUSDT","longAccount":"0.55","shortAccount":"0.45","longShortRatio":"1.22","timestamp":1796453400000}]"#.to_string()
+                    } else if first.contains("/futures/data/takerlongshortRatio") {
+                        r#"[{"buySellRatio":"1.05","buyVol":"525","sellVol":"500","timestamp":1796453400000}]"#.to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = DerivativesClient::new(pool);
+        let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        {
+            let mut fc = state.funding_cache.write().await;
+            *fc = vec![bcm_anomaly::FundingRateRankItem {
+                symbol: "SOLUSDT".into(),
+                mark_price: 200.0,
+                index_price: 200.0,
+                funding_rate_pct: 0.01,
+                funding_interval_hours: 8,
+                annualized_pct: 10.95,
+                next_funding_time_ms: now_ms + 3_600_000,
+            }];
+        }
+        // Simulate 15 seconds elapsed since anomaly_worker populated funding_cache
+        state
+            .funding_cache_updated_at_ms
+            .store(now_ms - 15_000, Ordering::Relaxed);
+
+        let ov = state
+            .get_or_fetch_derivatives_overview_with_client(
+                &client,
+                "SOLUSDT",
+                "5m",
+                AppCoreState::DERIVATIVES_CACHE_TTL_MS,
+            )
+            .await
+            .expect("overview");
+        assert!((ov.mark_price - 200.0).abs() < 1e-6);
+        assert_eq!(
+            single_prem_hits.load(Ordering::SeqCst),
+            0,
+            "fresh funding_cache within batch TTL must avoid extra /fapi/v1/premiumIndex?symbol= request"
         );
     }
 }

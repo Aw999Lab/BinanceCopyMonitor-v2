@@ -629,11 +629,7 @@ async fn run_single_trader_poll(
         for (ev, first_in_burst) in emitted {
             present_alert_on_host(app_handle, &state, &ev, first_in_burst);
             if first_in_burst {
-                let st = state.clone();
-                let ev_clone = ev.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = st.dispatch_and_record_alert(&ev_clone).await;
-                });
+                state.spawn_alert_dispatch(ev);
             }
         }
     }

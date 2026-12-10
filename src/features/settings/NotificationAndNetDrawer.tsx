@@ -1525,8 +1525,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               <div style={{ color: 'var(--color-TertiaryText)', fontSize: 12 }}>
                 可选 CoinGlass Open API Key（爆仓增强 · 当前：{formatSecretStatusLabel(secretStatus?.coinglass_api_key_masked)}）
               </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <div className="bn-field" style={{ flex: 1, height: 32 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <div className="bn-field" style={{ flex: '1 1 180px', minWidth: 0, height: 32 }}>
                   <input
                     type="password"
                     maxLength={512}
@@ -2033,7 +2033,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     gap: 6,
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <div style={{ fontWeight: 700, color: 'var(--color-PrimaryYellow)', fontSize: 13 }}>
                       发现新版本 v{updateInfo.latest_version}
                     </div>

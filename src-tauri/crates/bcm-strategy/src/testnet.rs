@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
@@ -16,6 +17,59 @@ use ts_rs::TS;
 pub const BINANCE_FUTURES_TESTNET_URL: &str = "https://testnet.binancefuture.com";
 
 static TESTNET_HTTP_POOL: SharedProxyHttpClient = SharedProxyHttpClient::new();
+
+#[derive(Default)]
+struct SharedTestnetTimeState {
+    offset_ms: AtomicI64,
+    synced: AtomicBool,
+}
+
+type PositionModeCache = StdRwLock<HashMap<(String, u64), Arc<AtomicU8>>>;
+
+static SHARED_TESTNET_TIME_MAP: OnceLock<StdRwLock<HashMap<String, Arc<SharedTestnetTimeState>>>> =
+    OnceLock::new();
+static SHARED_TESTNET_POS_MODE_MAP: OnceLock<PositionModeCache> = OnceLock::new();
+
+fn api_key_fingerprint(api_key: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in api_key.trim().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn shared_time_state(base_url: &str) -> Arc<SharedTestnetTimeState> {
+    let map = SHARED_TESTNET_TIME_MAP.get_or_init(|| StdRwLock::new(HashMap::new()));
+    if let Ok(guard) = map.read() {
+        if let Some(existing) = guard.get(base_url) {
+            return existing.clone();
+        }
+    }
+    let mut guard = map.write().unwrap_or_else(|p| p.into_inner());
+    guard
+        .entry(base_url.to_string())
+        .or_insert_with(|| Arc::new(SharedTestnetTimeState::default()))
+        .clone()
+}
+
+fn shared_position_mode(base_url: &str, api_key: &str) -> Arc<AtomicU8> {
+    let key = (base_url.to_string(), api_key_fingerprint(api_key));
+    let map = SHARED_TESTNET_POS_MODE_MAP.get_or_init(|| StdRwLock::new(HashMap::new()));
+    if let Ok(guard) = map.read() {
+        if let Some(existing) = guard.get(&key) {
+            return existing.clone();
+        }
+    }
+    let mut guard = map.write().unwrap_or_else(|p| p.into_inner());
+    if guard.len() > 64 {
+        guard.clear();
+    }
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(AtomicU8::new(0)))
+        .clone()
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
@@ -182,10 +236,7 @@ pub struct TestnetExecutor {
     base_url: String,
     clients: ProxyHttpClients,
     is_loopback: bool,
-    /// 0 = unknown, 1 = one-way, 2 = hedge (dualSidePosition=true)
-    position_mode: AtomicU8,
-    time_offset_ms: AtomicI64,
-    time_synced: AtomicBool,
+    shared_time: Arc<SharedTestnetTimeState>,
 }
 
 impl TestnetExecutor {
@@ -224,13 +275,12 @@ impl TestnetExecutor {
         let clients = TESTNET_HTTP_POOL
             .get_or_build(proxy_mode, Duration::from_secs(10), None)
             .map_err(|e| format!("HTTP client 初始化失败: {e}"))?;
+        let shared_time = shared_time_state(&base);
         Ok(Self {
             base_url: base,
             clients,
             is_loopback,
-            position_mode: AtomicU8::new(0),
-            time_offset_ms: AtomicI64::new(0),
-            time_synced: AtomicBool::new(false),
+            shared_time,
         })
     }
 
@@ -257,8 +307,10 @@ impl TestnetExecutor {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            self.time_offset_ms.store(srv_ms - local_ms, Ordering::Relaxed);
-            self.time_synced.store(true, Ordering::Relaxed);
+            self.shared_time
+                .offset_ms
+                .store(srv_ms - local_ms, Ordering::Relaxed);
+            self.shared_time.synced.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -276,7 +328,7 @@ impl TestnetExecutor {
         if key.is_empty() || secret.is_empty() {
             return Err("请先配置 Binance Futures Testnet API Key 与 Secret".into());
         }
-        if !self.is_loopback && !self.time_synced.load(Ordering::Relaxed) {
+        if !self.is_loopback && !self.shared_time.synced.load(Ordering::Relaxed) {
             let _ = self.sync_server_time().await;
         }
 
@@ -286,7 +338,7 @@ impl TestnetExecutor {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                let now_ms = local_ms + self.time_offset_ms.load(Ordering::Relaxed);
+                let now_ms = local_ms + self.shared_time.offset_ms.load(Ordering::Relaxed);
 
                 let mut query_parts: Vec<String> = params
                     .iter()
@@ -342,7 +394,7 @@ impl TestnetExecutor {
                         continue;
                     }
                     if matches!(code, Some(-4061) | Some(-1106)) {
-                        self.position_mode.store(0, Ordering::Release);
+                        shared_position_mode(&self.base_url, key).store(0, Ordering::Release);
                     }
                     let msg = body
                         .get("msg")
@@ -370,7 +422,8 @@ impl TestnetExecutor {
     }
 
     async fn fetch_is_hedge_mode(&self, api_key: &str, api_secret: &str) -> bool {
-        match self.position_mode.load(Ordering::Acquire) {
+        let mode_slot = shared_position_mode(&self.base_url, api_key);
+        match mode_slot.load(Ordering::Acquire) {
             1 => return false,
             2 => return true,
             _ => {}
@@ -390,8 +443,7 @@ impl TestnetExecutor {
                     .get("dualSidePosition")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                self.position_mode
-                    .store(if is_hedge { 2 } else { 1 }, Ordering::Release);
+                mode_slot.store(if is_hedge { 2 } else { 1 }, Ordering::Release);
                 is_hedge
             }
             Err(_) => false,
@@ -552,9 +604,9 @@ impl TestnetExecutor {
             });
         }
         if saw_hedge_side {
-            self.position_mode.store(2, Ordering::Release);
+            shared_position_mode(&self.base_url, api_key).store(2, Ordering::Release);
         } else if saw_both_side {
-            self.position_mode.store(1, Ordering::Release);
+            shared_position_mode(&self.base_url, api_key).store(1, Ordering::Release);
         }
         Ok(out)
     }
@@ -2304,6 +2356,69 @@ mod tests {
         assert!(
             (short_stop - 96420.3).abs() < 1e-9,
             "96420.3 on 0.1 tick must not slip up 1 tick, got {short_stop}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_testnet_executor_shares_position_mode_across_rebuilds() {
+        use std::sync::atomic::AtomicUsize;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let dual_calls = Arc::new(AtomicUsize::new(0));
+        let dual_calls_srv = dual_calls.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let dual_cnt = dual_calls_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("");
+                    let body = if line.contains("/fapi/v1/positionSide/dual") {
+                        dual_cnt.fetch_add(1, Ordering::SeqCst);
+                        r#"{"dualSidePosition":true}"#.to_string()
+                    } else if line.contains("type=STOP_MARKET") {
+                        r#"{"orderId":8202}"#.to_string()
+                    } else {
+                        r#"{"orderId":8201,"status":"FILLED","executedQty":"0.05","avgPrice":"50000"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let req = TestnetOrderRequest {
+            symbol: "BTCUSDT",
+            side: PositionSideLabel::Long,
+            qty: 0.05,
+            stop_price: 49_000.0,
+            take_profit_price: None,
+            client_order_id: "bcm_cache_1",
+            spec: None,
+        };
+        let exec1 = TestnetExecutor::new(Some(&base)).expect("exec1");
+        exec1
+            .place_market_order_with_stop("tn_shared_key", "tn_sec", &req)
+            .await
+            .expect("first order");
+        drop(exec1);
+
+        let exec2 = TestnetExecutor::new(Some(&base)).expect("exec2");
+        exec2
+            .place_market_order_with_stop("tn_shared_key", "tn_sec", &req)
+            .await
+            .expect("second order");
+
+        assert_eq!(
+            dual_calls.load(Ordering::SeqCst),
+            1,
+            "rebuilding TestnetExecutor for same (base_url, api_key) must reuse cached position_mode"
         );
     }
 }

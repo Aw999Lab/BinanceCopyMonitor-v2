@@ -265,6 +265,8 @@ export const SquareView = memo(function SquareView({
   const [feedPosts, setFeedPosts] = useState<SquarePost[]>(
     () => initialContext?.feedPosts ?? [],
   );
+  const feedPostsRef = useRef<SquarePost[]>(feedPosts);
+  feedPostsRef.current = feedPosts;
   const [pageIndex, setPageIndex] = useState<number>(
     () => initialContext?.pageIndex ?? 1,
   );
@@ -308,6 +310,8 @@ export const SquareView = memo(function SquareView({
   const [comments, setComments] = useState<SquareComment[]>(
     () => initialContext?.comments ?? [],
   );
+  const commentsRef = useRef<SquareComment[]>(comments);
+  commentsRef.current = comments;
   const [commentPage, setCommentPage] = useState<number>(
     () => initialContext?.commentPage ?? 1,
   );
@@ -519,6 +523,10 @@ export const SquareView = memo(function SquareView({
         if (!append && tab === 'Discover' && coin === '全部' && res.posts.length > 0) {
           onCachePostsRef.current?.(res.posts);
         }
+        const prevSeenIds = append ? new Set(feedPostsRef.current.map((p) => p.id)) : null;
+        const addedNewCount = prevSeenIds
+          ? res.posts.filter((p) => !prevSeenIds.has(p.id)).length
+          : res.posts.length;
         setFeedPosts((prev) => {
           if (!append) return res.posts.slice(0, MAX_SQUARE_FEED_POSTS);
           const seen = new Set(prev.map((p) => p.id));
@@ -527,7 +535,7 @@ export const SquareView = memo(function SquareView({
             MAX_SQUARE_FEED_POSTS,
           );
         });
-        setHasMoreFeed(res.has_more);
+        setHasMoreFeed(res.has_more && (!append || (res.posts.length > 0 && addedNewCount > 0)));
       } catch (err) {
         if (reqId !== feedSeqRef.current) return;
         setFeedError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
@@ -610,6 +618,10 @@ export const SquareView = memo(function SquareView({
         const res = await bridge.getSquareComments(postId, page, 20);
         if (reqId !== commentSeqRef.current) return;
         setCommentPage(res.page_index);
+        const prevCommentIds = append ? new Set(commentsRef.current.map((c) => c.comment_id)) : null;
+        const addedCommentCount = prevCommentIds
+          ? res.comments.filter((c) => !prevCommentIds.has(c.comment_id)).length
+          : res.comments.length;
         setComments((prev) => {
           if (!append) return res.comments.slice(0, MAX_SQUARE_COMMENTS);
           const seen = new Set(prev.map((c) => c.comment_id));
@@ -618,7 +630,9 @@ export const SquareView = memo(function SquareView({
             MAX_SQUARE_COMMENTS,
           );
         });
-        setHasMoreComments(res.has_more);
+        setHasMoreComments(
+          res.has_more && (!append || (res.comments.length > 0 && addedCommentCount > 0)),
+        );
       } catch (err) {
         if (reqId !== commentSeqRef.current) return;
         setCommentsError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
@@ -1423,6 +1437,7 @@ export const SquareView = memo(function SquareView({
                       border: '1px solid var(--color-Sell)',
                       color: 'var(--color-Sell)',
                       fontSize: 12,
+                      overflowWrap: 'anywhere',
                     }}
                   >
                     {actionErrorMsg}
@@ -1432,7 +1447,7 @@ export const SquareView = memo(function SquareView({
                 {(() => {
                   const title = detailPost.title ? formatSquareText(detailPost.title) : '';
                   return title ? (
-                    <h2 style={{ fontSize: 18, fontWeight: 700, lineHeight: '26px', marginTop: 14 }}>
+                    <h2 style={{ fontSize: 18, fontWeight: 700, lineHeight: '26px', marginTop: 14, overflowWrap: 'anywhere' }}>
                       {title}
                     </h2>
                   ) : null;
@@ -1512,7 +1527,7 @@ export const SquareView = memo(function SquareView({
                     <AuthorAvatar name={cmt.nickname} url={cmt.avatar_url} size={32} />
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <b style={{ fontSize: 13 }}>{cmt.nickname}</b>
+                        <b style={{ fontSize: 13, overflowWrap: 'anywhere' }}>{cmt.nickname}</b>
                         {cmt.verified_type > 0 && <SquareVerifiedBadgeSvg size={12} />}
                         {cmt.is_author && (
                           <span className="micro-badge" style={{ color: 'var(--color-PrimaryYellow)' }}>
@@ -1649,6 +1664,7 @@ export const SquareView = memo(function SquareView({
                     border: '1px solid var(--color-Sell)',
                     color: 'var(--color-Sell)',
                     fontSize: 12,
+                    overflowWrap: 'anywhere',
                   }}
                 >
                   {actionErrorMsg}
@@ -1757,7 +1773,7 @@ export const SquareView = memo(function SquareView({
                         <AuthorAvatar name={post.author_name} url={post.author_avatar} size={40} />
                         <div style={{ minWidth: 0 }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                            <b style={{ fontSize: 14 }}>{post.author_name}</b>
+                            <b style={{ fontSize: 14, overflowWrap: 'anywhere' }}>{post.author_name}</b>
                             {post.author_verified && <SquareVerifiedBadgeSvg size={13} />}
                             <span className="micro-badge" style={{ color: 'var(--color-TertiaryText)' }}>
                               {post.is_long_article ? '长文' : '短帖'}
@@ -1790,7 +1806,7 @@ export const SquareView = memo(function SquareView({
                     </div>
 
                     {formattedTitle ? (
-                      <h3 style={{ fontSize: 15, fontWeight: 700, lineHeight: '22px', marginTop: 10 }}>
+                      <h3 style={{ fontSize: 15, fontWeight: 700, lineHeight: '22px', marginTop: 10, overflowWrap: 'anywhere' }}>
                         {formattedTitle}
                       </h3>
                     ) : null}
@@ -1912,7 +1928,7 @@ export const SquareView = memo(function SquareView({
             </form>
 
             {creatorStatusMsg && (
-              <div role="status" aria-live="polite" style={{ marginTop: 8, fontSize: 11, color: 'var(--color-Buy)' }}>
+              <div role="status" aria-live="polite" style={{ marginTop: 8, fontSize: 11, color: 'var(--color-Buy)', overflowWrap: 'anywhere' }}>
                 {creatorStatusMsg}
               </div>
             )}

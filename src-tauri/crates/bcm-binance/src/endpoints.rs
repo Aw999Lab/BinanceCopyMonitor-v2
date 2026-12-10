@@ -123,7 +123,9 @@ impl EgressCooldownRegistry {
 
     pub fn set_cooldown(&self, egress_key: &str, secs: u64) {
         let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
-        let candidate = Instant::now() + Duration::from_secs(secs);
+        let now = Instant::now();
+        guard.retain(|_, until| *until > now);
+        let candidate = now + Duration::from_secs(secs);
         match guard.get_mut(egress_key) {
             Some(existing) if *existing >= candidate => {}
             Some(existing) => *existing = candidate,
@@ -2368,5 +2370,25 @@ mod ua_tests {
         if cfg!(not(target_os = "windows")) {
             assert!(!HTTP_BROWSER_USER_AGENT.contains("Windows NT"));
         }
+    }
+}
+
+#[cfg(test)]
+mod cooldown_tests {
+    use super::EgressCooldownRegistry;
+
+    #[test]
+    fn test_egress_cooldown_registry_evicts_expired_entries_on_set() {
+        let reg = EgressCooldownRegistry::new();
+        reg.set_cooldown("proxy:custom:http://127.0.0.1:9001", 0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        reg.set_cooldown("proxy:custom:http://127.0.0.1:9002", 60);
+        let guard = reg.entries.read().expect("read lock");
+        assert_eq!(
+            guard.len(),
+            1,
+            "expired cooldown entries must be purged when inserting new entries"
+        );
+        assert!(guard.contains_key("proxy:custom:http://127.0.0.1:9002"));
     }
 }

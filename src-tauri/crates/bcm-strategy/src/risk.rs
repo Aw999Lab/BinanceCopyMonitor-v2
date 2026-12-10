@@ -766,4 +766,13 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_sanitize_config_trims_and_bounds_ai_filter_model() {
+        let mut cfg = StrategyConfig::default();
+        cfg.ai_filter.model = format!("gpt-4o\n\r\0{}", "x".repeat(300));
+        let clean = RiskGuard::sanitize_config(cfg);
+        assert!(clean.ai_filter.model.chars().count() <= 128);
+        assert!(!clean.ai_filter.model.chars().any(char::is_control));
+    }
 }

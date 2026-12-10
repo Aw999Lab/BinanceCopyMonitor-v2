@@ -440,6 +440,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     updatedAtMs: number;
   } | null>(null);
   const traderSnapshotsRef = useRef<Record<string, TraderFullSnapshot>>({});
+  const pendingDeltaHydrateRef = useRef<Set<string>>(new Set());
   const [benchmarkTraderId, setBenchmarkTraderId] = useState<string | null>(null);
   const benchmarkTraderIdRef = useRef<string | null>(null);
   const activeCopyTraderIdRef = useRef<string | null>(null);
@@ -917,6 +918,30 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     void bridge
       .onTraderPositionsDelta?.((delta) => {
         if (!mounted) return;
+        const hasCached = Boolean(traderSnapshotsRef.current[delta.portfolio_id]);
+        if (!hasCached) {
+          if (!pendingDeltaHydrateRef.current.has(delta.portfolio_id)) {
+            pendingDeltaHydrateRef.current.add(delta.portfolio_id);
+            void bridge
+              .getTraderSnapshot(delta.portfolio_id, '30D')
+              .then((snap) => {
+                if (!mounted) return;
+                setTraderSnapshots((prev) =>
+                  pruneTraderSnapshots(
+                    mergeIncomingTraderSnapshot(prev, snap, true),
+                    watchedTradersRef.current,
+                    benchmarkTraderIdRef.current,
+                    activeCopyTraderIdRef.current,
+                  ),
+                );
+              })
+              .catch(() => {})
+              .finally(() => {
+                pendingDeltaHydrateRef.current.delete(delta.portfolio_id);
+              });
+          }
+          return;
+        }
         setTraderSnapshots((prev) => {
           const existing = prev[delta.portfolio_id];
           if (!existing || delta.fetched_at_ms < existing.fetched_at_ms) {
@@ -1542,9 +1567,15 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const handleRefreshWatched = useCallback((next: WatchedTraderRecord[]) => {
     const prevWatched = watchedTradersRef.current;
     const nextIds = new Set(next.map((w) => w.portfolio_id));
-    const hasRemoved = prevWatched.some((w) => !nextIds.has(w.portfolio_id));
+    const removedIds = new Set(
+      prevWatched.filter((w) => !nextIds.has(w.portfolio_id)).map((w) => w.portfolio_id),
+    );
+    const hasRemoved = removedIds.size > 0;
     const curBench = benchmarkTraderIdRef.current;
-    const nextBench = curBench && nextIds.has(curBench) ? curBench : (next[0]?.portfolio_id ?? null);
+    const nextBench =
+      curBench && (nextIds.has(curBench) || !removedIds.has(curBench))
+        ? curBench
+        : (next[0]?.portfolio_id ?? null);
     watchedTradersRef.current = next;
     benchmarkTraderIdRef.current = nextBench;
     setWatchedTraders(next);

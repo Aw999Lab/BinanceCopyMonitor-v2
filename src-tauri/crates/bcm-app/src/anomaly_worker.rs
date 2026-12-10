@@ -468,11 +468,7 @@ fn emit_and_dispatch_nonblocking(
         let _ = app.emit("elf-anomaly-event", &em.item);
         if should_route_to_host_alert(&em.item) {
             present_alert_on_host(app, state, &em.alert, should_wake_host_popup(&em.item));
-            let state_bg = state.clone();
-            let alert_bg = em.alert.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = state_bg.dispatch_and_record_alert(&alert_bg).await;
-            });
+            state.spawn_alert_dispatch(em.alert);
         }
     }
 }
@@ -661,13 +657,23 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                     match tick_msg {
                         Ok(batch) => {
                             let cfg = state.get_anomaly_config_cached();
-                            let mut rules = state.list_price_alert_rules_cached();
+                            let rules_arc = state.list_price_alert_rules_arc();
+                            let has_matching_rule = rules_arc.iter().any(|r| {
+                                r.enabled
+                                    && batch
+                                        .iter()
+                                        .any(|t| r.symbol.trim().eq_ignore_ascii_case(t.symbol.trim()))
+                            });
                             let voice_enabled = state
                                 .get_settings_sync()
                                 .map(|s| s.voice_phone_enabled)
                                 .unwrap_or(false);
-                            let (emissions, triggered_updates) =
-                                coord.compute_ticks_with_cfg(&cfg, &mut rules, voice_enabled, &batch);
+                            let (emissions, triggered_updates) = if has_matching_rule {
+                                let mut rules = (*rules_arc).clone();
+                                coord.compute_ticks_with_cfg(&cfg, &mut rules, voice_enabled, &batch)
+                            } else {
+                                coord.compute_ticks_with_cfg(&cfg, &mut [], voice_enabled, &batch)
+                            };
                             if !emissions.is_empty() || !triggered_updates.is_empty() {
                                 let persisted = persist_anomaly_batch_blocking(
                                     &state,
