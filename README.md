@@ -4,9 +4,9 @@
 
 # BCM Terminal
 
-### 币安跟单穿透 · 衍生品清算雷达 · 量化 AI 策略终端
+### 币安跟单穿透 · 衍生品清算雷达 · 确定性量化策略终端
 
-**把 U 本位专业看盘、带单员隐藏仓位穿透、短线精灵异动雷达、CoinGlass 清算磁吸墙与量化/AI 回测模拟盘，收进同一个轻量级原生客户端。**<br>
+**把 U 本位专业看盘、带单员隐藏仓位穿透、短线精灵异动雷达、清算磁吸估算与量化回测模拟盘，收进同一个轻量级原生客户端。**<br>
 <sub>原名 `BinanceCopyMonitor v2` · 基于 Tauri 2（Rust + React 19）构建 · 全量本地 SQLite 落盘与系统级密钥加密</sub>
 
 <br>
@@ -24,10 +24,6 @@
 **[立即下载安装包](https://github.com/Aw999Lab/bcm-terminal/releases/latest)** &nbsp;·&nbsp; **[核心亮点](#核心亮点)** &nbsp;·&nbsp; **[高清界面预览](#高清界面预览)** &nbsp;·&nbsp; **[全平台下载](#全平台下载)** &nbsp;·&nbsp; **[架构设计](#架构设计)** &nbsp;·&nbsp; **[中文问题反馈](https://github.com/Aw999Lab/bcm-terminal/issues/new/choose)**
 
 <br>
-
-<img src="./docs/screenshots/promo-poster.jpg" width="100%" alt="BCM Terminal 官方宣传海报">
-
-<br><br>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/hero-futures-dark.png">
@@ -47,8 +43,8 @@
 | --- | --- | --- |
 | **合约看盘 & 等比算仓** | 官方网页卡顿冗余、跟单仓位靠手算 | 1:1 币安深/浅原皮、多周期实盘 K 线、同屏叠加带单员均价/强平线与 8 档清算磁吸带、一键等比算仓 |
 | **隐藏带单仓位穿透** | 带单员隐藏持仓看不清真实风险 | 基于公开历史成交与平仓锚点回放还原净持仓、展示**标称/静态名义/实时有效**三口径杠杆与 `15s` 拆单时间线 |
-| **短线精灵 & 清算雷达** | 急拉急砸来不及盯盘、异动提醒轰炸 | 实时聚合 OI、大户多空比、8 档清算墙与 8 类盘口异动流，支持多通道强提醒与 5 分钟防轰炸冷却锁 |
-| **量化 + AI 策略引擎** | 有想法没工具回测与模拟验证 | 内置 `bcm-strategy` 引擎：支持历史回测、本地 Paper 模拟盘与 Binance Futures Testnet 测试网执行 |
+| **短线精灵 & 清算雷达** | 急拉急砸来不及盯盘、异动提醒轰炸 | 实时聚合 OI、大户多空比、本地估算 8 档清算磁吸带（可选接 CoinGlass Key 增强 1H 爆仓统计）与 10 类盘口异动流，支持多通道强提醒与 5 分钟冷却锁 |
+| **量化策略引擎（含可选 AI 过滤）** | 有想法没工具回测与模拟验证 | 内置 `bcm-strategy` 确定性量化引擎（ADX/ATR/突破/均值回归/事件驱动）：支持历史回测、本地 Paper 模拟盘与 Binance Futures Testnet 测试网执行，默认关闭的外部 OpenAI 兼容过滤可按需自备 Key 开启 |
 | **纯净广场 & 交易学院** | 刷广场被广告/发帖流干扰 | 剥离发帖与广告的只读广场（支持 `$BTC` 标签一键跳 K 线）+ 12 节离线量化风控与仓位实战课 |
 | **免梯自适应 & 本地加密** | 节点易断连、担心密钥泄露 | `.com` / `.info` 多镜像并发测速与自动代理回退；本地 SQLite WAL 落盘，Windows DPAPI / ChaCha20-Poly1305 零明文加密 |
 
@@ -84,9 +80,9 @@
   <br><sub>▲ 衍生品筹码墙与短线精灵实时异动流</sub>
 </p>
 
-### 3. 量化 + AI 策略引擎（历史回测 · 模拟盘 · Testnet 托管）
+### 3. 量化策略引擎（历史回测 · 模拟盘 · Testnet 托管 · 可选 AI 过滤）
 
-支持 5 套策略预设（含 AI 自适应、趋势突破、均值回归、浮盈滚仓与熬鹰事件驱动）基于币安实盘 K 线横向回测（含双边吃单费与滑点），提供本地 Paper 模拟盘与 `testnet.binancefuture.com` 自动托管、RiskGuard 硬风控底线、AI 行情共振二次过滤、链上金狗雷达与紧急一键全平（Kill Switch）。
+支持 5 套确定性策略预设（含自适应切换 `RegimeAdaptive`、趋势突破、均值回归、浮盈滚仓与熬鹰事件驱动）基于币安实盘 K 线横向回测（含双边吃单费与滑点），提供本地 Paper 模拟盘与 `testnet.binancefuture.com` 自动托管、RiskGuard 硬风控底线、可选外部 OpenAI 兼容模型二次过滤（默认关闭，需自备 API Key）、链上金狗雷达与紧急一键全平（Kill Switch）。
 
 <p align="center">
   <img src="./docs/screenshots/ai-strategy.png" width="100%" alt="AI 策略回测对比与模拟盘托管">
@@ -137,11 +133,11 @@
 | 操作系统 | 架构 | 推荐产物 |
 | --- | --- | --- |
 | **Windows 10 / 11** | `amd64` / `arm64` | `*-windows-amd64-setup.exe` / `*-windows-arm64-setup.exe`（安装包）或 `*-windows-amd64.exe` / `*-windows-arm64.exe`（免安装便携版） |
-| **macOS** | Apple Silicon / Intel | `*-darwin-arm64.dmg` / `*-darwin-amd64.dmg` |
-| **Linux** | `amd64` / `arm64` | `*-linux-amd64.deb` / `*-linux-arm64.deb` |
-| **Android** | `arm64` | `*-android-arm64.apk`（已签名可直装；附带 `*-android-arm64.apk.idsig` 为 `apksigner` 生成的 APK Signature Scheme v4 增量安装校验侧车文件，仅 `adb install --incremental` 调试场景使用，手机端日常直装无需下载） |
+| **macOS** | Apple Silicon / Intel | `*-darwin-arm64.dmg` / `*-darwin-amd64.dmg`（或 `.zip` / `.app.tar.gz`；未公证 ad-hoc 签名首次打开若提示已损坏，可执行 `xattr -cr "/Applications/BCM Terminal.app"`） |
+| **Linux** | `amd64` / `arm64` | `*-linux-amd64.deb` / `*-linux-arm64.deb`（及独立二进制 `*-linux-amd64` / `*-linux-arm64`） |
+| **Android** | `arm64` | `*-android-arm64.apk`（已签名可直装；`.apk.idsig` 仅 `adb install --incremental` 增量调试使用） |
 
-> **命名与数据目录兼容说明**：应用窗口标题与桌面品牌统一为 **BCM Terminal**，Release 下载产物沿用 `BinanceCopyMonitor-v2-*` 前缀（兼容历史版本与自动更新链接），安装与运行时数据目录统一绑定包标识符 `com.bcm.terminal`（Windows 位于 `%APPDATA%\com.bcm.terminal` 与 `%LOCALAPPDATA%\com.bcm.terminal`，Windows NSIS 安装器会自动迁移旧版 `Binance` 安装目录与快捷方式，不会破坏现有本地数据库或加密密钥）。
+> **命名与数据目录兼容说明**：应用窗口标题与桌面品牌统一为 **BCM Terminal**，Release 下载产物沿用 `BinanceCopyMonitor-v2-*` 前缀（兼容历史版本与自动更新链接），安装与运行时数据目录统一绑定包标识符 `com.bcm.terminal`（Windows 位于 `%APPDATA%\com.bcm.terminal` 与 `%LOCALAPPDATA%\com.bcm.terminal`，macOS 位于 `~/Library/Application Support/com.bcm.terminal`，Linux 位于 `~/.local/share/com.bcm.terminal`；Windows NSIS 安装器会自动迁移旧版 `Binance` 安装目录与快捷方式，不会破坏现有本地数据库或加密密钥）。
 
 ---
 
@@ -155,7 +151,7 @@ flowchart TB
     IPC["Tauri 2 强类型 IPC 桥接层 (bcm-app)"]
     CORE["bcm-core<br/>隐藏仓位回放 · 三口径杠杆 · 15s拆单 · 等比算仓"]
     ANOM["bcm-anomaly<br/>短线精灵 · 8档清算磁吸带 · 价格预警"]
-    STRAT["bcm-strategy<br/>量化+AI 回测 · 模拟盘 · Testnet 执行"]
+    STRAT["bcm-strategy<br/>确定性回测 · 模拟盘 · Testnet 执行"]
     NET["bcm-binance<br/>多镜像连接池 · 418退避 · WebSocket实时流"]
     NOTIFY["bcm-notify<br/>多通道通知 · 5分钟冷却防轰炸锁"]
     DB["bcm-storage<br/>SQLite WAL · Win32 DPAPI / ChaCha20-Poly1305"]
@@ -178,11 +174,13 @@ npm install
 # 2. 启动桌面开发热更新
 npm run tauri:dev
 
-# 3. 运行全量质量门禁（TypeScript + Vitest + Vite Build + Cargo Test + Clippy）
+# 3. 运行质量门禁（极速增量 / 全量：TypeScript + Vitest + Vite Build + Cargo Test + Clippy + 不变量）
+./scripts/check.ps1 -Fast
 ./scripts/check.ps1
 
-# 4. 打包当前平台正式版（本地默认读取 tauri.conf.json 中的基线版本号；CI 发版会通过 -c 注入 Git Tag 版本号）
-# 如需在本地构建时指定版本号，可传入：npm run tauri:build -- -c '{"version":"0.5.16"}'
+# 4. 打包当前平台正式版（Linux 需先安装 webkit2gtk-4.1 / libayatana-appindicator3-dev / librsvg2-dev）
+# 本地默认读取 tauri.conf.json 中的基线版本号；CI 发版会通过 -c 注入 Git Tag 版本号，也可本地指定：
+# npm run tauri:build -- -c '{"version":"0.5.22"}'
 npm run tauri:build
 ```
 

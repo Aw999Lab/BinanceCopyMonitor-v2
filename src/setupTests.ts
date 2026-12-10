@@ -1,5 +1,10 @@
-import '@testing-library/jest-dom/vitest';
+import type {} from '@testing-library/jest-dom/vitest';
+import * as matchers from '@testing-library/jest-dom/matchers';
+import { expect } from 'vitest';
 import { configure } from '@testing-library/react';
+
+// Extend the local Vitest instance explicitly so junction-linked .worktrees/* share the same expect registry.
+expect.extend(matchers);
 
 configure({ asyncUtilTimeout: 5000 });
 
@@ -19,3 +24,4 @@ if (typeof window !== 'undefined') {
     writable: true,
   });
 }
+
