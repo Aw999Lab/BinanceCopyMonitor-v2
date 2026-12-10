@@ -483,7 +483,7 @@ impl DerivativesClient {
         let json: Value = resp.json().await.map_err(|e| {
             let clean = bcm_core::redact_url_userinfo(&e.without_url().to_string());
             eprintln!("[bcm-binance] CoinGlass JSON parse failed: {clean}");
-            format!("CoinGlass 响应解析失败: {clean}")
+            "CoinGlass 响应格式异常，请稍后重试".to_string()
         })?;
         let code = json.get("code").and_then(|v| v.as_str());
         if code != Some("0") {
@@ -492,7 +492,7 @@ impl DerivativesClient {
             eprintln!("[bcm-binance] CoinGlass business error code={code:?}: {msg}");
             return Err(format!(
                 "CoinGlass 接口返回异常 (code={}): {msg}",
-                code.unwrap_or("<missing>")
+                code.unwrap_or("未知")
             ));
         }
         let Some(list) = json.get("data").and_then(|v| v.as_array()) else {

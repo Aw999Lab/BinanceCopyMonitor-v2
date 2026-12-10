@@ -51,11 +51,11 @@ export function SignalToast({
       className={standalone ? undefined : 'bn-signal-toast'}
       style={{
         position: standalone ? 'relative' : 'fixed',
-        ...(standalone ? { top: 0, right: 0 } : { bottom: 24, right: 16 }),
+        ...(standalone ? { top: 0, right: 0 } : { bottom: 36, right: 16 }),
         width: standalone ? '100%' : 'min(368px, calc(100vw - 32px))',
         maxWidth: standalone ? undefined : 'calc(100vw - 32px)',
         minHeight: standalone ? '100vh' : undefined,
-        maxHeight: standalone ? '100vh' : 'calc(100vh - 48px)',
+        maxHeight: standalone ? '100vh' : 'calc(100vh - 56px)',
         overflowY: 'auto',
         overflowX: 'hidden',
         boxSizing: 'border-box',

@@ -13,11 +13,18 @@ const CHANNEL_LABEL_ZH: Record<string, string> = {
 
 const FIELD_LABEL_ZH: Record<string, string> = {
   feishu_webhook_url: '飞书 Webhook 地址',
+  feishu_webhook: '飞书 Webhook',
   pushplus_token: 'PushPlus Token',
   wxpusher_app_token: 'WxPusher AppToken',
   wxpusher_uid: 'WxPusher UID',
   miaotixing_id: '喵提醒 ID',
   ntfy_topic_url: 'ntfy 安卓频道',
+  coinglass_api_key: 'CoinGlass API Key',
+  binance_readonly_api_key: 'Binance 只读 API Key',
+  binance_readonly_api_secret: 'Binance 只读 API Secret',
+  binance_testnet_api_key: 'Testnet API Key',
+  binance_testnet_api_secret: 'Testnet API Secret',
+  ai_filter_api_key: 'AI 过滤密钥',
 };
 
 /** Maps internal Rust `ChannelKind` / legacy channel identifiers into readable Chinese names. */
@@ -198,7 +205,35 @@ export function formatUserErrorZh(
     const inner = normalized.replace(/^接口返回数据异常：/, '').trim();
     const innerLower = inner.toLowerCase();
     if (innerLower.includes('invalid portfolio_id')) {
-      return '带单员 Portfolio ID 格式无效，请粘贴纯数字 ID';
+      return '带单员 Portfolio ID 格式无效，仅支持 1–64 位字母、数字、下划线或连字符（常见为 15 位以上纯数字）';
+    }
+    if (
+      innerLower.includes('lead-portfolio/detail failed') ||
+      innerLower.includes('missing portfolio detail data')
+    ) {
+      return '未找到该带单员项目详情或项目已下线，请核对带单 ID 是否正确';
+    }
+    if (innerLower.includes('unsupported kline interval')) {
+      return '不支持的 K 线时间周期，请切换 1m/5m/15m/1h/4h/1d 后重试';
+    }
+    if (innerLower.includes('invalid contract symbol')) {
+      return '合约交易对格式无效，请输入如 BTCUSDT 的字母数字合约代码';
+    }
+    if (innerLower.includes('no valid klines returned')) {
+      return '未获取到有效 K 线行情数据，请稍后重试或切换代理节点';
+    }
+    if (innerLower.includes('empty order book returned')) {
+      return '当前盘口深度返回为空，请稍后重试或切换代理节点';
+    }
+    if (innerLower.includes('invalid square post_id')) {
+      return '广场帖子 ID 格式无效，无法读取详情';
+    }
+    if (
+      innerLower.includes('missing data.') ||
+      innerLower.includes('expected array from') ||
+      innerLower.includes('no valid tickers returned')
+    ) {
+      return '币安接口返回数据结构异常（缺少必要字段），请稍后重试或切换代理节点';
     }
     if (inner.includes('-2015') || inner.includes('-2014') || inner.includes('-1022')) {
       return 'API Key、密钥签名或 IP 白名单权限校验失败，请核对配置与合约权限';
@@ -212,11 +247,18 @@ export function formatUserErrorZh(
     if (innerLower.includes('operation timed out') || innerLower.includes('timed out') || innerLower.includes('timeout')) {
       return '网络请求超时，请检查本机网络或切换代理节点';
     }
-    if (innerLower.includes('returned success=false')) {
-      return '币安接口返回业务失败（请稍后重试或切换代理节点）';
+    if (innerLower.includes('returned success=false') || innerLower.includes('failed (')) {
+      return '币安接口返回业务异常，请稍后重试或核对输入内容';
     }
     if (innerLower.includes('http 400')) {
-      return `请求参数不被接口接受（${inner}），请检查输入内容是否合法`;
+      const hasRedacted = inner.includes('***@') || inner.includes('[本地路径已脱敏]');
+      if (hasRedacted) {
+        return `请求参数不被接口接受（${inner}），请检查输入内容是否合法`;
+      }
+      const codeMatch = inner.match(/错误码\s*(-?\d+)/) ?? inner.match(/code\s*=\s*(-?\d+)/i);
+      return codeMatch
+        ? `请求参数不被接口接受（错误码 ${codeMatch[1]}），请检查输入内容是否合法`
+        : '请求参数不被接口接受，请检查输入内容是否合法';
     }
   }
 
@@ -233,8 +275,9 @@ export function formatUserErrorZh(
       return '网络请求超时，请检查本机网络或切换代理节点';
     }
     if (innerLower.includes('http 400')) {
-      return `Testnet 请求参数不被接口接受（${inner}），请检查输入内容是否合法`;
+      return 'Testnet 请求参数不被接口接受，请检查输入内容或下单参数是否合法';
     }
+    return `Testnet 请求失败：${formatUserErrorZh(inner, options)}`;
   }
 
   if (lower.includes('custom proxy url must not be empty')) {
@@ -305,10 +348,71 @@ export function formatUserErrorZh(
     if (inner.includes('-1121') || innerLower.includes('invalid symbol')) {
       return 'Testnet 连通失败：合约交易对无效（-1121），请检查标的拼写';
     }
-    if (/testnet http \d+/i.test(inner)) {
-      return `Testnet 连通失败（${inner}），请核对测试网 API Key/Secret 与权限配置`;
+    const httpMatch = inner.match(/testnet\s+http\s+(\d{3})/i);
+    if (httpMatch) {
+      const status = httpMatch[1];
+      const codeMatch = inner.match(/code\s*=\s*(-?\d+)/i) ?? inner.match(/\((-?\d{4})\)/);
+      const codeSuffix = codeMatch ? `，错误码 ${codeMatch[1]}` : '';
+      if (
+        status === '401' ||
+        status === '403' ||
+        inner.includes('-2015') ||
+        inner.includes('-2014') ||
+        inner.includes('-1022')
+      ) {
+        return `Testnet 连通失败（HTTP ${status}${codeSuffix}）：请核对测试网 API Key/Secret 与权限配置`;
+      }
+      if (status === '429') {
+        return `Testnet 连通失败（HTTP 429${codeSuffix}）：请求过于频繁，请稍后重试`;
+      }
+      return `Testnet 连通失败（HTTP ${status}${codeSuffix}）：请核对测试网 API Key/Secret 与参数配置`;
     }
     return `Testnet 连通失败：${formatUserErrorZh(inner, options)}`;
+  }
+
+  if (normalized.startsWith('CoinGlass ')) {
+    const cgHttpMatch = normalized.match(/HTTP\s+(\d{3})/i);
+    if (cgHttpMatch) {
+      const status = cgHttpMatch[1];
+      if (status === '401' || status === '403') {
+        return `CoinGlass 接口鉴权失败（HTTP ${status}），请核对 CoinGlass API Key 是否有效`;
+      }
+      if (status === '429') {
+        return 'CoinGlass 接口请求过于频繁或额度已耗尽（HTTP 429），请稍后重试';
+      }
+      return `CoinGlass 接口返回异常（HTTP ${status}），请稍后重试`;
+    }
+    if (lower.includes('error sending request') || lower.includes('timed out') || lower.includes('timeout')) {
+      return 'CoinGlass 网络请求超时或连接失败，请检查本机网络或代理配置';
+    }
+    if (
+      normalized.includes('响应解析失败') ||
+      normalized.includes('响应格式异常') ||
+      lower.includes('error decoding response body') ||
+      lower.includes('expected value at line')
+    ) {
+      return 'CoinGlass 接口返回了异常数据格式，请稍后重试';
+    }
+    if (normalized.includes('返回异常')) {
+      const codeMatch = normalized.match(/code\s*=\s*([^\s)]+)/i);
+      const codeVal = codeMatch?.[1];
+      return codeVal && codeVal !== '<missing>'
+        ? `CoinGlass 接口返回业务异常（状态码 ${codeVal}），请核对 API Key 或配额`
+        : 'CoinGlass 接口返回业务异常，请核对 API Key 或配额';
+    }
+  }
+
+  if (
+    lower.includes('error decoding response body') ||
+    lower.includes('expected value at line') ||
+    normalized.includes('响应读取失败') ||
+    normalized.includes('响应解析失败')
+  ) {
+    return '接口响应读取或解析失败（可能受网络波动或节点异常影响），请稍后重试';
+  }
+
+  if (normalized.startsWith('打开系统浏览器失败')) {
+    return '打开系统浏览器失败，请检查系统默认浏览器设置或手动复制链接打开';
   }
 
   if (lower.includes('network transport error') || normalized.startsWith('网络传输异常：')) {

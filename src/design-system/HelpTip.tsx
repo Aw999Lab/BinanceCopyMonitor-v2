@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { isImeComposing } from './a11y';
 
 interface HelpTipProps {
@@ -48,32 +48,44 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
     left: 0,
   });
   const btnRef = useRef<HTMLButtonElement | null>(null);
+  const popRef = useRef<HTMLDivElement | null>(null);
 
   const pinned = tipMode === 2;
   const open = tipMode !== 0;
 
-  const updatePosition = () => {
+  const updatePosition = (measuredHeight?: number) => {
     const el = btnRef.current;
     if (!el || typeof window === 'undefined') return;
     const rect = el.getBoundingClientRect();
     const width = 250;
+    const tipHeight = measuredHeight && measuredHeight > 0 ? measuredHeight : 180;
     const vw = window.innerWidth || 1440;
     const vh = window.innerHeight || 900;
     if (placement === 'left' && rect.left >= width + 16) {
       const left = Math.max(8, rect.left - width - 8);
-      const top = Math.max(8, Math.min(rect.top - 12, vh - 148));
+      const top = Math.max(8, Math.min(rect.top - 12, vh - tipHeight - 12));
       setCoords({ top, left });
       return;
     }
     const left = Math.max(8, Math.min(rect.left + rect.width / 2 - width / 2, vw - width - 8));
     const preferTop = placement === 'top' || placement === 'left';
-    const placeBelow = preferTop ? rect.top < 140 : rect.bottom + 8 + 130 <= vh || rect.top < 140;
+    const spaceBelow = vh - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    const placeBelow = preferTop
+      ? spaceAbove < tipHeight && spaceBelow > spaceAbove
+      : spaceBelow >= tipHeight || spaceBelow >= spaceAbove;
     if (placeBelow) {
-      setCoords({ top: rect.bottom + 6, left });
+      setCoords({ top: Math.min(rect.bottom + 6, Math.max(8, vh - tipHeight - 8)), left });
     } else {
       setCoords({ bottom: Math.max(8, vh - rect.top + 6), left });
     }
   };
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const measured = popRef.current?.getBoundingClientRect().height ?? 0;
+    updatePosition(measured > 0 ? measured : undefined);
+  }, [open, placement, text, label]);
 
   useEffect(() => {
     const syncMode = (next: TipState) => {
@@ -172,12 +184,15 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
       </button>
       {open && (
         <div
+          ref={popRef}
           id={tooltipId}
           role="tooltip"
           className="bn-help-tip-pop"
           style={{
             ...(coords.bottom !== undefined ? { bottom: coords.bottom } : { top: coords.top }),
             left: coords.left,
+            maxHeight: 'calc(100vh - 24px)',
+            overflowY: 'auto',
           }}
         >
           <div className="bn-help-tip-title">{label}</div>

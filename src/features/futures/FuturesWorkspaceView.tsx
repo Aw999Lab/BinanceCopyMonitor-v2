@@ -1983,15 +1983,15 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                         ? interactiveRowProps(`切换至 ${symTarget} K线`, () => onChangeSymbol(symTarget))
                         : {})}
                     >
-                      <td>{formatTimeZh(item.event.timestamp_ms)}</td>
-                      <td>
+                      <td style={{ whiteSpace: 'nowrap' }}>{formatTimeZh(item.event.timestamp_ms)}</td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
                         <b>{item.event.symbol ?? '系统'}</b>
                       </td>
                       <td style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
                         {item.event.title}
                       </td>
                       <td>{item.event.summary}</td>
-                      <td>{formatDeliveredChannelsZh(item.delivered_channels, popupEnabled)}</td>
+                      <td style={{ whiteSpace: 'nowrap' }}>{formatDeliveredChannelsZh(item.delivered_channels, popupEnabled)}</td>
                     </tr>
                   );
                 })}
@@ -2076,7 +2076,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                         onChangeBenchmarkTrader(row.portfolioId);
                       }}
                     >
-                      <td style={{ fontWeight: 600 }}>
+                      <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
                         <button
                           type="button"
                           className="ar-sym-btn"
@@ -2090,7 +2090,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                           {row.nickname}
                         </button>
                       </td>
-                      <td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
                         <b>{row.pos.symbol}</b>{' '}
                         {row.pos.is_hidden_penetrated && (
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -2104,6 +2104,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                       </td>
                       <td
                         style={{
+                          whiteSpace: 'nowrap',
                           color: row.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
                           fontWeight: 600,
                         }}
@@ -2120,16 +2121,17 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                       <td
                         className="num-col"
                         style={{
+                          whiteSpace: 'nowrap',
                           color: row.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
                         }}
                       >
                         {row.pos.side === 'Long' ? '+' : '-'}
                         {formatSmartQty(row.pos.qty, row.pos.symbol)}
                       </td>
-                      <td className="num-col">
+                      <td className="num-col" style={{ whiteSpace: 'nowrap' }}>
                         {formatSmartPrice(row.pos.entry_price, undefined, row.pos.symbol)}
                       </td>
-                      <td className="num-col">
+                      <td className="num-col" style={{ whiteSpace: 'nowrap' }}>
                         {formatSmartPrice(row.pos.mark_price, undefined, row.pos.symbol)}
                       </td>
                       {(() => {
@@ -2143,6 +2145,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                           <td
                             className="num-col"
                             style={{
+                              whiteSpace: 'nowrap',
                               color: pnlTone.color,
                               fontWeight: 600,
                             }}

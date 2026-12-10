@@ -48,6 +48,8 @@ interface LeadDetailProps {
   onJumpToFuturesChart: (symbol?: string) => void;
   proxyMode?: import('../../bridge/types').ProxyMode;
   focusBackSeq?: number;
+  voicePhoneEnabled?: boolean;
+  onOpenNotifySettings?: () => void;
 }
 
 const DONUT_COLORS = ['#1E80FF', 'var(--color-PrimaryYellow)', 'var(--color-Buy)', 'var(--color-Sell)', '#8C62FF', 'var(--color-EmphasizeText)'];
@@ -110,18 +112,21 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
   }, []);
 
   const finitePoints = points.filter((p) => Number.isFinite(p.value));
+  const chartHeight = 216;
   if (finitePoints.length < 2) {
     return (
-      <div
-        style={{
-          height: 216,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          color: 'var(--color-TertiaryText)',
-        }}
-      >
-        暂无历史曲线数据
+      <div ref={wrapRef} style={{ width: '100%', minWidth: 0, marginTop: 10 }}>
+        <div
+          style={{
+            height: chartHeight,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            color: 'var(--color-TertiaryText)',
+          }}
+        >
+          暂无历史曲线数据
+        </div>
       </div>
     );
   }
@@ -133,7 +138,6 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
     if (pt.value > maxVal) maxVal = pt.value;
   }
   const span = Math.max(1e-4, maxVal - minVal);
-  const chartHeight = 216;
   const yTop = 24;
   const yBot = 192;
   const maxLabel = formatPct(maxVal, 1);
@@ -150,7 +154,7 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
   const toX = (i: number) => x0 + (i / (finitePoints.length - 1)) * (x1 - x0);
 
   return (
-    <div ref={wrapRef} style={{ width: '100%', marginTop: 10 }}>
+    <div ref={wrapRef} style={{ width: '100%', minWidth: 0, marginTop: 10 }}>
       <svg
         viewBox={`0 0 ${chartWidth} ${chartHeight}`}
         style={{ width: '100%', height: chartHeight, display: 'block' }}
@@ -257,6 +261,8 @@ export function LeadTraderDetailView({
   onJumpToFuturesChart,
   proxyMode,
   focusBackSeq = 0,
+  voicePhoneEnabled,
+  onOpenNotifySettings,
 }: LeadDetailProps) {
   // Only enter loading-placeholder mode while an actual time-range fetch is in flight;
   // once settled, display snapshot.time_range so cards never deadlock in loading state.
@@ -469,7 +475,7 @@ export function LeadTraderDetailView({
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 210, flex: '0 1 auto' }}>
           {!watchedRecord ? (
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               <button
                 ref={joinVipBtnRef}
                 type="button"
@@ -492,6 +498,11 @@ export function LeadTraderDetailView({
               >
                 观察池
               </button>
+              <HelpTip
+                label="监控档位区别"
+                placement="left"
+                text="重点监控 (1s)：每秒轮询开平仓变化并默认开启该带单员语音电话直呼；观察池 (15s)：每 15 秒静默轮询并弹窗记录，不自动拨打电话。"
+              />
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -537,6 +548,16 @@ export function LeadTraderDetailView({
                 />
                 <span style={{ color: 'var(--color-SecondaryText)' }}>开平仓触发国内语音电话直呼</span>
               </label>
+              {watchedRecord.phone_call_enabled && voicePhoneEnabled === false && (
+                <div style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span>全局语音电话总开关当前未开启，需在设置启用后才拨号</span>
+                  {onOpenNotifySettings && (
+                    <button type="button" className="bn-tiny-btn" onClick={onOpenNotifySettings}>
+                      去开启
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
           {watchError && (
@@ -646,7 +667,7 @@ export function LeadTraderDetailView({
             </div>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 13, fontSize: 13 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
               <DashedTipLabel
                 label="跟单者盈亏"
                 tipText="所有跟随该带单员的跟单用户合计赚取或亏损的金额；带单员自己赚钱时，跟单者仍可能因滑点、分批进出或本金比例差异而亏损。"
@@ -663,35 +684,35 @@ export function LeadTraderDetailView({
                   : '--'}
               </b>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
               <DashedTipLabel
                 label="夏普比率"
                 tipText="衡量承担每单位波动风险换取的超额收益；数值越高通常代表收益越稳健，大于 1.5 较优，负值说明跑输无风险基准。"
               />
               <b>{isPendingRangeSwitch ? '--' : formatFixed(snapshot.sharp_ratio, 2)}</b>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
               <DashedTipLabel
                 label="最大回撤"
                 tipText="统计周期内账户净值从最高点跌到后续最低点的最大跌幅百分比；数值越小代表抗风险与回撤控制能力越强。"
               />
               <b>{isPendingRangeSwitch ? '--' : formatPct(snapshot.mdd_30d, 2)}</b>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
               <DashedTipLabel
                 label="胜率"
                 tipText="盈利平仓单数占总已平仓单数的比例；高胜率若伴随单笔大亏仍可能总体亏损，需结合最大回撤与盈亏比一起看。"
               />
               <b>{isPendingRangeSwitch ? '--' : formatPct(snapshot.win_rate_30d, 2)}</b>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
               <DashedTipLabel
                 label="获胜仓位"
                 tipText="统计周期内最终以正收益平仓结算的仓位笔数。"
               />
               <b>{isPendingRangeSwitch ? '--' : snapshot.win_orders}</b>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
               <DashedTipLabel
                 label="总仓位数量"
                 tipText="统计周期内带单员已完成开平仓结算的全部仓位笔数。"
@@ -861,7 +882,7 @@ export function LeadTraderDetailView({
                   );
                 })}
               </svg>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px 24px', fontSize: 12 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: '12px 24px', fontSize: 12 }}>
                 {snapshot.coin_preferences.slice(0, 6).map((coin, idx) => (
                   <div key={coin.asset}>
                     <div
@@ -978,7 +999,7 @@ export function LeadTraderDetailView({
               <tbody>
                 {snapshot.positions.map((pos) => (
                   <tr key={pos.symbol + '-' + pos.side}>
-                    <td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
                       <button
                         type="button"
                         className="ar-sym-btn"
@@ -989,10 +1010,10 @@ export function LeadTraderDetailView({
                       </button>{' '}
                       <span className="micro-badge">永续</span>
                     </td>
-                    <td style={{ color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                    <td style={{ whiteSpace: 'nowrap', color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
                       {pos.side === 'Long' ? '做多' : '做空'}
                     </td>
-                    <td className="num-col">
+                    <td className="num-col" style={{ whiteSpace: 'nowrap' }}>
                       {isFiniteNumber(pos.leverage) ? (
                         `${pos.leverage_inferred ? '~' : ''}${pos.leverage}x`
                       ) : (
@@ -1004,15 +1025,16 @@ export function LeadTraderDetailView({
                         </span>
                       )}
                     </td>
-                    <td className="num-col" style={{ color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                    <td className="num-col" style={{ whiteSpace: 'nowrap', color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
                       {pos.side === 'Long' ? '+' : '-'}
                       {formatSmartQty(pos.qty, pos.symbol)}
                     </td>
-                    <td className="num-col">{formatSmartPrice(pos.entry_price, undefined, pos.symbol)}</td>
-                    <td className="num-col">{formatSmartPrice(pos.mark_price, undefined, pos.symbol)}</td>
+                    <td className="num-col" style={{ whiteSpace: 'nowrap' }}>{formatSmartPrice(pos.entry_price, undefined, pos.symbol)}</td>
+                    <td className="num-col" style={{ whiteSpace: 'nowrap' }}>{formatSmartPrice(pos.mark_price, undefined, pos.symbol)}</td>
                     <td
                       className="num-col"
                       style={{
+                        whiteSpace: 'nowrap',
                         color: getSignedDisplayTone(pos.unrealized_pnl, 2, pos.roe_pct, 2).color,
                         fontWeight: 600,
                       }}
@@ -1123,17 +1145,17 @@ export function LeadTraderDetailView({
                 <tr>
                   <th>合约</th>
                   <th>方向</th>
-                  <th className="num-col">杠杆</th>
+                  <th className="num-col">面板杠杆</th>
                   <th className="num-col">开仓均价</th>
                   <th className="num-col">平仓均价</th>
-                  <th className="num-col">平仓盈亏</th>
+                  <th className="num-col">已实现盈亏</th>
                   <th>状态</th>
                 </tr>
               </thead>
               <tbody>
                 {snapshot.position_history.map((ph, idx) => (
                   <tr key={ph.symbol + '-' + ph.opened_ms + '-' + idx}>
-                    <td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
                       <button
                         type="button"
                         className="ar-sym-btn"
@@ -1143,13 +1165,14 @@ export function LeadTraderDetailView({
                         <b>{ph.symbol}</b>
                       </button>
                     </td>
-                    <td>{formatPositionSide(ph.side)}</td>
-                    <td className="num-col">{isFiniteNumber(ph.leverage) ? `${ph.leverage}x` : '--'}</td>
-                    <td className="num-col">{formatSmartPrice(ph.avg_cost, undefined, ph.symbol)}</td>
-                    <td className="num-col">{formatSmartPrice(ph.avg_close_price, undefined, ph.symbol)}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>{formatPositionSide(ph.side)}</td>
+                    <td className="num-col" style={{ whiteSpace: 'nowrap' }}>{isFiniteNumber(ph.leverage) ? `${ph.leverage}x` : '--'}</td>
+                    <td className="num-col" style={{ whiteSpace: 'nowrap' }}>{formatSmartPrice(ph.avg_cost, undefined, ph.symbol)}</td>
+                    <td className="num-col" style={{ whiteSpace: 'nowrap' }}>{formatSmartPrice(ph.avg_close_price, undefined, ph.symbol)}</td>
                     <td
                       className="num-col"
                       style={{
+                        whiteSpace: 'nowrap',
                         color: getSignedDisplayTone(ph.closing_pnl, 2).color,
                       }}
                     >
@@ -1157,7 +1180,7 @@ export function LeadTraderDetailView({
                         ? `${getSignedDisplayTone(ph.closing_pnl, 2).prefix}${formatUsd(ph.closing_pnl)} USDT`
                         : '--'}
                     </td>
-                    <td><span className="micro-badge">{formatPositionStatus(ph.status)}</span></td>
+                    <td style={{ whiteSpace: 'nowrap' }}><span className="micro-badge">{formatPositionStatus(ph.status)}</span></td>
                   </tr>
                 ))}
                 {snapshot.position_history.length === 0 && (
@@ -1182,14 +1205,14 @@ export function LeadTraderDetailView({
                   <th>方向</th>
                   <th className="num-col">成交数量</th>
                   <th className="num-col">成交均价</th>
-                  <th className="num-col">实现盈亏</th>
+                  <th className="num-col">已实现盈亏</th>
                 </tr>
               </thead>
               <tbody>
                 {snapshot.recent_orders.map((ord, idx) => (
                   <tr key={ord.symbol + '-' + ord.order_update_time_ms + '-' + idx}>
-                    <td>{formatDateTimeZh(ord.order_update_time_ms)}</td>
-                    <td>
+                    <td style={{ whiteSpace: 'nowrap' }}>{formatDateTimeZh(ord.order_update_time_ms)}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
                       <button
                         type="button"
                         className="ar-sym-btn"
@@ -1199,12 +1222,13 @@ export function LeadTraderDetailView({
                         <b>{ord.symbol}</b>
                       </button>
                     </td>
-                    <td>{formatOrderDirection(ord.side, ord.position_side)}</td>
-                    <td className="num-col">{formatSmartQty(ord.executed_qty, ord.symbol)}</td>
-                    <td className="num-col">{formatSmartPrice(ord.avg_price, undefined, ord.symbol)}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>{formatOrderDirection(ord.side, ord.position_side)}</td>
+                    <td className="num-col" style={{ whiteSpace: 'nowrap' }}>{formatSmartQty(ord.executed_qty, ord.symbol)}</td>
+                    <td className="num-col" style={{ whiteSpace: 'nowrap' }}>{formatSmartPrice(ord.avg_price, undefined, ord.symbol)}</td>
                     <td
                       className="num-col"
                       style={{
+                        whiteSpace: 'nowrap',
                         color: isFiniteNumber(ord.total_pnl) && !isDisplayZero(ord.total_pnl, 2)
                           ? isDisplayNonNegative(ord.total_pnl, 2)
                             ? 'var(--color-Buy)'

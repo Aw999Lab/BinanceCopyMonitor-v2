@@ -1773,7 +1773,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(bridge.getSquareComments).toHaveBeenCalledWith('394922678479415', 1, 20);
     expect(await screen.findByText(/直播计算 93800 接多是真的稳/)).toBeInTheDocument();
     expect(screen.getByText('置顶')).toBeInTheDocument();
-    expect(screen.getByText(/已移除评论框/)).toBeInTheDocument();
+    expect(screen.getByText(/只读浏览模式/)).toBeInTheDocument();
 
     // Click $SOL coin tag inside detail view -> jumps straight to 合约 SOLUSDT K-line
     await user.click(screen.getByRole('button', { name: /\$SOL.*K线→/ }));
@@ -2577,7 +2577,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
 
     const toast = await screen.findByRole('alert');
-    expect(toast).toHaveStyle({ bottom: '24px', right: '16px' });
+    expect(toast).toHaveStyle({ bottom: '36px', right: '16px' });
     unmount();
 
     // Desktop mode (has_alert_overlay: true) must NOT render a second in-app toast
@@ -6808,7 +6808,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText(/该带单员当前无 BTCUSDT 持仓；以下按其全账户总有效杠杆 \(~7\.71x\) 推算/)).toBeInTheDocument();
   }, 15000);
 
-  it('supports one-click 取消监控 directly from 跟单交易 -> 我的监控 table row (#175)', async () => {
+  it('supports two-step 取消监控 confirmation directly from 跟单交易 -> 我的监控 table row (#175, #449)', async () => {
     const user = userEvent.setup();
     const removeWatchedTrader = vi.fn().mockResolvedValue([]);
     const bridge = createMockBridge({
@@ -6833,6 +6833,9 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByRole('button', { name: '穿透详情与时间线' })).toBeInTheDocument();
     const quickUnwatchBtn = screen.getByRole('button', { name: '取消监控 鎏渊' });
     await user.click(quickUnwatchBtn);
+    expect(removeWatchedTrader).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: '确认移除 鎏渊' }));
 
     await waitFor(() => {
       expect(removeWatchedTrader).toHaveBeenCalledWith('5108371059752839168');

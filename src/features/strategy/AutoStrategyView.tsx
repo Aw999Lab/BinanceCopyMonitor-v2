@@ -1804,7 +1804,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   </div>
                 </div>
                 {isCatalystExpanded && (
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: 10 }}>
                     <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                       <span style={{ color: 'var(--color-SecondaryText)' }}>当前事件预期差方向</span>
                       <select
@@ -2133,7 +2133,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 <tbody>
                   {portfolio.open_positions.map((pos) => (
                     <tr key={pos.symbol} style={{ borderBottom: '1px solid var(--color-Line)' }}>
-                      <td style={{ padding: '6px 4px', fontWeight: 700 }}>
+                      <td style={{ padding: '6px 4px', fontWeight: 700, whiteSpace: 'nowrap' }}>
                         {pos.symbol} ({pos.side === 'Long' ? '多' : '空'})
                         {pos.partial_taken && (
                           <span
@@ -2148,10 +2148,10 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                           </span>
                         )}
                       </td>
-                      <td className="num-col" style={{ padding: '6px 4px' }}>
+                      <td className="num-col" style={{ padding: '6px 4px', whiteSpace: 'nowrap' }}>
                         {formatSmartQty(pos.qty, pos.symbol)} · {pos.leverage}x
                       </td>
-                      <td className="num-col" style={{ padding: '6px 4px' }}>
+                      <td className="num-col" style={{ padding: '6px 4px', whiteSpace: 'nowrap' }}>
                         {formatSmartPrice(pos.entry_price, undefined, pos.symbol)} /{' '}
                         <span style={{ color: 'var(--color-Sell)' }}>
                           {formatSmartPrice(pos.stop_price, undefined, pos.symbol)}
@@ -2161,6 +2161,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                         className="num-col"
                         style={{
                           padding: '6px 4px',
+                          whiteSpace: 'nowrap',
                           color: getSignedDisplayTone(pos.unrealized_pnl_usdt, 2).color,
                         }}
                       >
@@ -2221,23 +2222,24 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                       const trTone = getSignedDisplayTone(tr.pnl_usdt, 2, tr.pnl_pct, 1);
                       return (
                         <tr key={tr.id} style={{ borderBottom: '1px solid var(--color-Line)' }}>
-                          <td style={{ padding: '5px 4px', color: 'var(--color-TertiaryText)' }}>
+                          <td style={{ padding: '5px 4px', color: 'var(--color-TertiaryText)', whiteSpace: 'nowrap' }}>
                             {formatShortDateTime(tr.closed_at_ms)}
                           </td>
-                          <td style={{ padding: '5px 4px', fontWeight: 600 }}>
+                          <td style={{ padding: '5px 4px', fontWeight: 600, whiteSpace: 'nowrap' }}>
                             {tr.symbol} ({tr.side === 'Long' ? '多' : '空'})
                           </td>
-                          <td className="num-col" style={{ padding: '5px 4px' }}>
+                          <td className="num-col" style={{ padding: '5px 4px', whiteSpace: 'nowrap' }}>
                             {formatSmartPrice(tr.entry_price, undefined, tr.symbol)} →{' '}
                             {formatSmartPrice(tr.exit_price, undefined, tr.symbol)}
                           </td>
-                          <td className="num-col" style={{ padding: '5px 4px' }}>
+                          <td className="num-col" style={{ padding: '5px 4px', whiteSpace: 'nowrap' }}>
                             {formatSmartQty(tr.qty, tr.symbol)} · {tr.leverage}x
                           </td>
                           <td
                             className="num-col"
                             style={{
                               padding: '5px 4px',
+                              whiteSpace: 'nowrap',
                               color: trTone.color,
                               fontWeight: 600,
                             }}

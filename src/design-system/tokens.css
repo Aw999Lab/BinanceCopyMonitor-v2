@@ -389,7 +389,7 @@ body[data-section]:not([data-section='futures']) {
 
 .futures-workspace {
   display: grid;
-  grid-template-columns: 1fr 260px 300px;
+  grid-template-columns: minmax(0, 1fr) 260px 300px;
   gap: 4px;
   padding: 4px 4px 32px;
   background: var(--color-TradeBg);
@@ -494,7 +494,7 @@ body[data-section]:not([data-section='futures']) {
 
 .chart-body {
   display: grid;
-  grid-template-columns: 38px 1fr;
+  grid-template-columns: 38px minmax(0, 1fr);
   height: 400px;
 }
 
@@ -542,7 +542,7 @@ body[data-section]:not([data-section='futures']) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 0.85fr);
   gap: 4px;
-  padding: 0 12px;
+  padding: 0 8px;
   min-height: 20px;
   align-items: center;
   font-size: 12px;
@@ -561,6 +561,11 @@ body[data-section]:not([data-section='futures']) {
   white-space: nowrap;
 }
 
+.ob-row:not(.ob-head-row) span {
+  font-size: clamp(10.5px, 0.78vw, 11.5px);
+  letter-spacing: -0.02em;
+}
+
 .ob-trade-row {
   display: grid;
   grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.15fr) minmax(0, 0.85fr);
@@ -575,6 +580,11 @@ body[data-section]:not([data-section='futures']) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ob-trade-row:not(.ob-head-row) span {
+  font-size: clamp(10px, 0.75vw, 11px);
+  letter-spacing: -0.02em;
 }
 
 .ob-bar {
@@ -784,7 +794,7 @@ table.bn-net-tbl th.bn-net-col-latency {
 
 .bn-wxpusher-inputs {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
   gap: 8px;
 }
 
@@ -821,7 +831,7 @@ table.bn-net-tbl th.bn-net-col-latency {
 }
 
 .bn-signal-toast {
-  bottom: 24px;
+  bottom: 36px;
   right: 16px;
 }
 
@@ -1118,9 +1128,7 @@ html.bn-drawer-open body {
     inset: -8px -2px;
   }
   .bn-net-col-host {
-    max-width: 140px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .bn-net-col-latency {
     min-width: 64px;
@@ -1210,7 +1218,7 @@ html.bn-drawer-open body {
     height: 0;
   }
   .chart-body {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     height: 340px;
   }
   .draw-bar {

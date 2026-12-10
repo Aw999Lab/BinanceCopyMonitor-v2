@@ -1110,7 +1110,7 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
                 Some(bcm_binance::CLIENT_USER_AGENT),
             )
             .await
-            .map_err(|e| format!("链上扫链 HTTP 客户端初始化失败: {e}"))?,
+            .map_err(|_| "链上扫链 HTTP 客户端初始化失败，请检查代理配置".to_string())?,
     );
 
     let boosts_url = format!("{dex_base}/token-boosts/latest/v1");

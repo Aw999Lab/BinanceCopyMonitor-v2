@@ -420,6 +420,22 @@ fn validate_optional_trusted_media_url(
     Ok(Some(url))
 }
 
+fn secret_key_label_zh(key: &str) -> &'static str {
+    match key {
+        "feishu_webhook" | "feishu_webhook_url" => "飞书 Webhook",
+        "pushplus_token" => "PushPlus Token",
+        "wxpusher_app_token" => "WxPusher AppToken",
+        "wxpusher_uid" => "WxPusher UID",
+        "miaotixing_id" => "喵提醒 ID",
+        "ntfy_topic_url" => "ntfy 推送频道",
+        "coinglass_api_key" => "CoinGlass API Key",
+        "binance_readonly_api_key" | "binance_readonly_api_secret" => "Binance 只读 API 密钥",
+        "binance_testnet_api_key" | "binance_testnet_api_secret" => "Testnet API 密钥",
+        "ai_filter_api_key" => "AI 过滤密钥",
+        _ => "配置密钥",
+    }
+}
+
 fn parse_sanitized_square_post(raw: &str) -> Option<SquarePost> {
     let mut post = serde_json::from_str::<SquarePost>(raw).ok()?;
     sanitize_square_post_media(&mut post);
@@ -3382,7 +3398,7 @@ impl AppCoreState {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         {
-            return Err("带单员 Portfolio ID 格式无效，请填写字母数字组合".into());
+            return Err("带单员 Portfolio ID 格式无效，仅支持 1–64 位字母、数字、下划线或连字符".into());
         }
         let nick = record.nickname.trim();
         if nick.chars().count() > 128 || nick.chars().any(char::is_control) {
@@ -4060,14 +4076,15 @@ impl AppCoreState {
             .await
             .map_err(|e| format!("读取告警通道密钥任务异常: {e}"))??;
             let mut res = self.notify_bus.dispatch(event, &settings, &secrets).await;
-            for (failed_key, err) in decrypt_errors {
+            for (failed_key, _err) in decrypt_errors {
+                let key_label = secret_key_label_zh(&failed_key);
                 let kind = match failed_key.as_str() {
                     "pushplus_token" => {
                         if settings.wechat_pushplus_enabled {
                             res.errors.retain(|(c, _)| *c != ChannelKind::WechatPushPlus);
                             res.errors.push((
                                 ChannelKind::WechatPushPlus,
-                                format!("已保存的密钥 ({failed_key}) 无法解密，请重新保存：{err}"),
+                                format!("已保存的{key_label}无法解密，请重新保存"),
                             ));
                         }
                         if settings.voice_phone_enabled
@@ -4077,7 +4094,7 @@ impl AppCoreState {
                             res.errors.retain(|(c, _)| *c != ChannelKind::VoicePhonePushPlus);
                             res.errors.push((
                                 ChannelKind::VoicePhonePushPlus,
-                                format!("已保存的密钥 ({failed_key}) 无法解密，请重新保存：{err}"),
+                                format!("已保存的{key_label}无法解密，请重新保存"),
                             ));
                         }
                         continue;
@@ -4102,7 +4119,7 @@ impl AppCoreState {
                     res.errors.retain(|(c, _)| *c != ch);
                     res.errors.push((
                         ch,
-                        format!("已保存的密钥 ({failed_key}) 无法解密，请重新保存：{err}"),
+                        format!("已保存的{key_label}无法解密，请重新保存"),
                     ));
                 }
             }
@@ -4175,14 +4192,15 @@ impl AppCoreState {
             ChannelKind::VoicePhoneMiaotixing => &["miaotixing_id"],
             ChannelKind::NtfyPush => &["ntfy_topic_url"],
         };
-        if let Some((failed_key, err)) = decrypt_errors
+        if let Some((failed_key, _err)) = decrypt_errors
             .iter()
             .find(|(k, _)| required_keys.contains(&k.as_str()))
         {
+            let key_label = secret_key_label_zh(failed_key);
             return Ok(TestChannelResult {
                 ok: false,
                 message: sanitize_error_for_ui(&format!(
-                    "{label} 已保存的密钥 ({failed_key}) 无法解密（可能更换设备或主密钥已重建），请重新保存：{err}"
+                    "{label} 已保存的{key_label}无法解密（可能更换设备或主密钥已重建），请重新保存"
                 )),
             });
         }
@@ -6159,8 +6177,8 @@ impl AppCoreState {
                         }
                     }
                 }
-                (Err(err), _) | (_, Err(err)) => {
-                    testnet_close_err = Some(format!("Testnet API 密钥无法解密，请重新保存并核查持仓 ({err})"));
+                (Err(_err), _) | (_, Err(_err)) => {
+                    testnet_close_err = Some("Testnet API 密钥无法解密，请重新保存并核查持仓".to_string());
                 }
                 _ => {}
             }
@@ -6895,7 +6913,7 @@ pub async fn open_external_url(app: AppHandle, url: String) -> Result<(), String
     sanitize_ui_result(
         app.opener()
             .open_url(safe_url, None::<&str>)
-            .map_err(|e| format!("打开系统浏览器失败: {e}")),
+            .map_err(|_| "打开系统浏览器失败，请检查默认浏览器设置或手动复制链接打开".to_string()),
     )
 }
 
@@ -9722,11 +9740,30 @@ mod tests {
             "test_channel must report decryption failure instead of '未配置', got: {}",
             res.message
         );
+        assert!(
+            !res.message.contains("feishu_webhook")
+                && !res.message.contains("failed to decrypt"),
+            "test_channel must not expose internal key names or raw English errors: {}",
+            res.message
+        );
     }
 
     #[test]
     fn test_command_input_validations_for_trader_bookmark_rules_and_settings() {
         let state = AppCoreState::new_in_memory().expect("in-memory state");
+
+        let bad_pid_err = state
+            .upsert_watched_trader_sync(&WatchedTraderRecord {
+                portfolio_id: "bad/id!".into(),
+                nickname: "异常带单员".into(),
+                avatar_url: None,
+                tier: bcm_core::WatchTier::StandardSilent,
+                alerts_enabled: true,
+                phone_call_enabled: false,
+                added_at_ms: 1_000,
+            })
+            .expect_err("invalid portfolio_id must be rejected");
+        assert!(bad_pid_err.contains("1–64 位字母、数字、下划线或连字符"));
 
         let bad_trader_url = state.upsert_watched_trader_sync(&WatchedTraderRecord {
             portfolio_id: "5108371059752839168".into(),

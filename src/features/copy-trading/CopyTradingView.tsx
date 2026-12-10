@@ -60,6 +60,8 @@ interface CopyTradingProps {
   onSelectTraderForFutures: (portfolioId: string, symbol?: string) => void;
   proxyMode?: ProxyMode;
   onOpenNetworkSettings?: () => void;
+  voicePhoneEnabled?: boolean;
+  onOpenNotifySettings?: () => void;
 }
 
 function LeadDetailLoadingSkeleton({
@@ -194,6 +196,8 @@ export const CopyTradingView = memo(function CopyTradingView({
   onSelectTraderForFutures,
   proxyMode,
   onOpenNetworkSettings,
+  voicePhoneEnabled,
+  onOpenNotifySettings,
 }: CopyTradingProps) {
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
@@ -234,15 +238,21 @@ export const CopyTradingView = memo(function CopyTradingView({
     message: string;
   } | null>(null);
   const [confirmUnwatchPid, setConfirmUnwatchPid] = useState<string | null>(null);
+  const [confirmWatchedTabUnwatchPid, setConfirmWatchedTabUnwatchPid] = useState<string | null>(null);
+  const [watchedEmptyInput, setWatchedEmptyInput] = useState('');
   const [pollerSyncError, setPollerSyncError] = useState<string | null>(null);
   const unwatchTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const watchedTabUnwatchTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const confirmCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const pendingFocusSearchRef = useRef(false);
   const lobbyTabRef = useRef(lobbyTab);
   lobbyTabRef.current = lobbyTab;
+  const watchedTabConfirmCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const prevConfirmPidRef = useRef<string | null>(null);
+  const prevWatchedTabConfirmPidRef = useRef<string | null>(null);
   const restoreUnwatchFocusPidRef = useRef<string | null>(null);
+  const restoreWatchedTabUnwatchFocusPidRef = useRef<string | null>(null);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailFocusSeq, setDetailFocusSeq] = useState(0);
@@ -340,6 +350,20 @@ export const CopyTradingView = memo(function CopyTradingView({
     prevConfirmPidRef.current = confirmUnwatchPid;
   }, [confirmUnwatchPid]);
 
+  useEffect(() => {
+    if (
+      confirmWatchedTabUnwatchPid &&
+      confirmWatchedTabUnwatchPid !== prevWatchedTabConfirmPidRef.current
+    ) {
+      watchedTabConfirmCancelBtnRef.current?.focus();
+    } else if (!confirmWatchedTabUnwatchPid && restoreWatchedTabUnwatchFocusPidRef.current) {
+      const targetPid = restoreWatchedTabUnwatchFocusPidRef.current;
+      restoreWatchedTabUnwatchFocusPidRef.current = null;
+      watchedTabUnwatchTriggerRefs.current[targetPid]?.focus();
+    }
+    prevWatchedTabConfirmPidRef.current = confirmWatchedTabUnwatchPid;
+  }, [confirmWatchedTabUnwatchPid]);
+
   const lobbyReqSeqRef = useRef(0);
   const detailReqSeqRef = useRef(0);
   const cachedSnapshotsRef = useRef(cachedSnapshots);
@@ -359,16 +383,37 @@ export const CopyTradingView = memo(function CopyTradingView({
   onActiveTraderChangeRef.current = onActiveTraderChange;
   const prevLobbyQueryKeyRef = useRef<string | null>(null);
 
-  const trimmedSearch = searchInput.trim().slice(0, 256);
-  const directPortfolioId = (() => {
-    if (/^\d{15,}$/.test(trimmedSearch)) return trimmedSearch;
+  const extractPortfolioIdFromInput = (raw: string): string | null => {
+    const trimmed = raw.trim().slice(0, 256);
+    if (/^\d{15,}$/.test(trimmed)) return trimmed;
     const urlMatch =
-      trimmedSearch.match(/lead-details\/(\d{15,})/i) ??
-      trimmedSearch.match(/portfolioId=(\d{15,})/i);
+      trimmed.match(/lead-details\/(\d{15,})/i) ??
+      trimmed.match(/portfolioId=(\d{15,})/i);
     return urlMatch ? urlMatch[1] : null;
-  })();
+  };
+  const getPortfolioInputHint = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (!trimmed || extractPortfolioIdFromInput(trimmed) !== null) return null;
+    if (/https?:\/\/|binance\.com|lead-details|portfolioId/i.test(trimmed)) {
+      return '未能从输入中识别到有效的带单 Portfolio ID（需包含 /lead-details/数字ID 或 portfolioId=数字ID，通常为 15 位以上纯数字），请核对链接是否完整。';
+    }
+    if (/^\d{6,14}$/.test(trimmed)) {
+      return '检测到较短纯数字：若要直达穿透带单员，请粘贴完整 15 位以上纯数字 Portfolio ID 或币安带单主页链接。';
+    }
+    return null;
+  };
+
+  const trimmedSearch = searchInput.trim().slice(0, 256);
+  const directPortfolioId = extractPortfolioIdFromInput(trimmedSearch);
   const isDirectPortfolioId = directPortfolioId !== null;
-  const effectiveSearchInput = isDirectPortfolioId ? '' : trimmedSearch.slice(0, 64);
+  const searchFormatHint = getPortfolioInputHint(trimmedSearch);
+  const looksLikeUrlInput =
+    !isDirectPortfolioId && /https?:\/\/|binance\.com|lead-details|portfolioId/i.test(trimmedSearch);
+  const effectiveSearchInput = isDirectPortfolioId || looksLikeUrlInput ? '' : trimmedSearch.slice(0, 64);
+
+  const trimmedWatchedEmptyInput = watchedEmptyInput.trim().slice(0, 256);
+  const watchedEmptyPortfolioId = extractPortfolioIdFromInput(trimmedWatchedEmptyInput);
+  const watchedEmptyHint = getPortfolioInputHint(trimmedWatchedEmptyInput);
 
   useEffect(() => {
     if (!effectiveSearchInput) {
@@ -839,6 +884,8 @@ export const CopyTradingView = memo(function CopyTradingView({
               }}
               watchedRecord={watchedRec}
               proxyMode={proxyMode}
+              voicePhoneEnabled={voicePhoneEnabled}
+              onOpenNotifySettings={onOpenNotifySettings}
               onUpsertWatch={async (tier: WatchTier, phoneEnabled: boolean) => {
                 try {
                   const nextList = await bridge.upsertWatchedTrader({
@@ -926,6 +973,10 @@ export const CopyTradingView = memo(function CopyTradingView({
     setLobbyError(null);
     const existing = watched.find((w) => w.portfolio_id === card.portfolio_id);
     const tier: WatchTier = overrideTier ?? 'StandardSilent';
+    const nextPhoneEnabled =
+      overrideTier === 'VipSubSecond'
+        ? true
+        : (existing?.phone_call_enabled ?? false);
     try {
       const nextList = await bridge.upsertWatchedTrader({
         portfolio_id: card.portfolio_id,
@@ -933,7 +984,7 @@ export const CopyTradingView = memo(function CopyTradingView({
         avatar_url: card.avatar_url,
         tier,
         alerts_enabled: existing?.alerts_enabled ?? true,
-        phone_call_enabled: existing?.phone_call_enabled ?? false,
+        phone_call_enabled: nextPhoneEnabled,
         added_at_ms: existing?.added_at_ms ?? Date.now(),
       });
       onRefreshWatched(nextList);
@@ -942,11 +993,11 @@ export const CopyTradingView = memo(function CopyTradingView({
         tier === 'VipSubSecond'
           ? {
               card,
-              message: `已将「${card.nickname}」升级为 1s 重点监控（可在详情页或「我的监控」开启语音电话提醒）。`,
+              message: `已将「${card.nickname}」升级为 1s 重点监控（已开启语音电话直呼${voicePhoneEnabled === false ? '；需在「通知与电话」开启总开关后生效' : ''}）。`,
             }
           : {
               card,
-              message: `已将「${card.nickname}」加入 15s 观察池（未开电话提醒）。如需 1s 重点监控或语音电话叫醒，请升级档位或进入详情页开启。`,
+              message: `已将「${card.nickname}」加入 15s 观察池（仅弹窗提醒，未开电话）。如需 1s 重点监控并开启语音电话，可点击右侧升级或进入详情页调整。`,
             },
       );
     } catch (err) {
@@ -1012,6 +1063,7 @@ export const CopyTradingView = memo(function CopyTradingView({
     try {
       const nextList = await bridge.removeWatchedTrader(portfolioId);
       onRefreshWatched(nextList);
+      setConfirmWatchedTabUnwatchPid((prev) => (prev === portfolioId ? null : prev));
     } catch (err) {
       pendingQuickUnwatchIdxRef.current = null;
       setWatchedActionError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
@@ -1031,7 +1083,7 @@ export const CopyTradingView = memo(function CopyTradingView({
     const roiText = formatSignedPct(card.roi, 2);
     const pnlPositive = isDisplayNonNegative(card.pnl, 0);
     const pnlText = isFiniteNumber(card.pnl)
-      ? `${pnlPositive ? '+' : ''}${formatLocaleNumber(card.pnl, { maximumFractionDigits: 0 })} U`
+      ? `${pnlPositive ? '+' : ''}${formatLocaleNumber(card.pnl, { maximumFractionDigits: 0 })} USDT`
       : '--';
     const aumText = formatLobbyAum(card.aum);
     const mddText = formatPct(card.mdd, 1);
@@ -1130,7 +1182,7 @@ export const CopyTradingView = memo(function CopyTradingView({
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(3, 1fr)',
+              gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
               gap: 6,
               paddingTop: 10,
               borderTop: '1px solid var(--color-LineSubtle)',
@@ -1148,12 +1200,24 @@ export const CopyTradingView = memo(function CopyTradingView({
               <div><b>{aumText}</b></div>
             </div>
             <div>
-              <div style={{ color: 'var(--color-TertiaryText)' }}>最大回撤</div>
-              <b>{mddText}</b>
+              <div style={{ color: 'var(--color-TertiaryText)', display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                <span>最大回撤</span>
+                <HelpTip
+                  label="最大回撤"
+                  text="统计周期内账户净值从最高点跌到后续最低点的最大跌幅百分比；数值越小代表抗风险与回撤控制能力越强。"
+                />
+              </div>
+              <div><b>{mddText}</b></div>
             </div>
             <div style={{ textAlign: 'right' }}>
-              <div style={{ color: 'var(--color-TertiaryText)' }}>夏普比率</div>
-              <b>{formatFixed(card.sharp_ratio, 2)}</b>
+              <div style={{ color: 'var(--color-TertiaryText)', display: 'inline-flex', alignItems: 'center', gap: 3, justifyContent: 'flex-end' }}>
+                <span>夏普比率</span>
+                <HelpTip
+                  label="夏普比率"
+                  text="衡量承担每单位波动风险换取的超额收益；数值越高通常代表收益越稳健，大于 1.5 较优，负值说明跑输无风险基准。"
+                />
+              </div>
+              <div><b>{formatFixed(card.sharp_ratio, 2)}</b></div>
             </div>
           </div>
 
@@ -1253,8 +1317,12 @@ export const CopyTradingView = memo(function CopyTradingView({
         <div className="ct-hero-card">
           <div className="ct-hero-card-head">
             <div>
-              <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--color-PrimaryText)' }}>
-                热门带单员直达穿透
+              <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--color-PrimaryText)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span>热门带单员直达穿透</span>
+                <HelpTip
+                  label="穿透隐藏持仓"
+                  text="当带单员关闭公开持仓展示时，系统会通过近 60 天公开成交与平仓历史回放反推当前移动开仓均价与净持仓；点击任意带单员或粘贴币安带单链接即可直达查看。"
+                />
               </div>
               <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginTop: 3 }}>
                 一键查看真实有效杠杆与 60 天操作时间线
@@ -1409,9 +1477,27 @@ export const CopyTradingView = memo(function CopyTradingView({
             </div>
           </div>
 
+          {searchFormatHint && (
+            <div
+              role="status"
+              style={{
+                marginBottom: 12,
+                padding: '8px 12px',
+                borderRadius: 6,
+                background: 'var(--color-CardBg)',
+                border: '1px solid var(--color-PrimaryYellow)',
+                color: 'var(--color-PrimaryYellow)',
+                fontSize: 12,
+              }}
+            >
+              {searchFormatHint}
+            </div>
+          )}
+
           {watchFeedback && (
             <div
               role="status"
+              className="ct-watch-feedback"
               style={{
                 marginBottom: 14,
                 padding: '10px 14px',
@@ -1428,7 +1514,7 @@ export const CopyTradingView = memo(function CopyTradingView({
               }}
             >
               <span>{watchFeedback.message}</span>
-              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              <div style={{ display: 'flex', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
                 {!watchFeedback.message.includes('升级为 1s') && (
                   <button
                     type="button"
@@ -1442,6 +1528,18 @@ export const CopyTradingView = memo(function CopyTradingView({
                     升级 1s 重点监控
                   </button>
                 )}
+                {watchFeedback.message.includes('升级为 1s') &&
+                  voicePhoneEnabled === false &&
+                  onOpenNotifySettings && (
+                    <button
+                      type="button"
+                      className="bn-btn-yellow"
+                      style={{ height: 26, padding: '0 10px', fontSize: 11 }}
+                      onClick={onOpenNotifySettings}
+                    >
+                      开启电话总开关
+                    </button>
+                  )}
                 <button
                   type="button"
                   className="bn-tiny-btn"
@@ -1563,7 +1661,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                         </div>
                         <div className="ct-skeleton-line" style={{ width: 92, height: 42 }} />
                       </div>
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6, paddingTop: 10, borderTop: '1px solid var(--color-LineSubtle)' }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 6, paddingTop: 10, borderTop: '1px solid var(--color-LineSubtle)' }}>
                         <div className="ct-skeleton-line" style={{ height: 28 }} />
                         <div className="ct-skeleton-line" style={{ height: 28 }} />
                         <div className="ct-skeleton-line" style={{ height: 28 }} />
@@ -1626,12 +1724,110 @@ export const CopyTradingView = memo(function CopyTradingView({
               监控操作失败：{watchedActionError}
             </div>
           )}
+          {watched.length > 0 &&
+            voicePhoneEnabled === false &&
+            watched.some((w) => w.phone_call_enabled) &&
+            onOpenNotifySettings && (
+              <div
+                role="status"
+                style={{
+                  marginBottom: 10,
+                  padding: '8px 12px',
+                  borderRadius: 6,
+                  background: 'var(--color-CardBg)',
+                  border: '1px solid var(--color-PrimaryYellow)',
+                  color: 'var(--color-PrimaryYellow)',
+                  fontSize: 12,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span>部分监控带单员已开启电话叫醒，但全局语音电话总开关当前处于关闭状态。</span>
+                <button type="button" className="bn-tiny-btn" onClick={onOpenNotifySettings}>
+                  去开启电话总开关
+                </button>
+              </div>
+            )}
+          {watched.length === 0 ? (
+            <div
+              style={{
+                background: 'var(--color-CardBg)',
+                border: '1px solid var(--color-Line)',
+                borderRadius: 10,
+                padding: 18,
+                color: 'var(--color-TertiaryText)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 12,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
+                <span>
+                  尚未添加监控带单员，可在公域榜单点击任意交易员，或直接粘贴币安带单主页链接 / Portfolio ID 直达穿透并加入监控。
+                </span>
+                <button
+                  ref={goToAllLobbyBtnRef}
+                  type="button"
+                  className="bn-btn-yellow"
+                  onClick={() => setLobbyTab('all')}
+                >
+                  去公域榜单挑选
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <div
+                  className="bn-field"
+                  style={{ width: 320, maxWidth: '100%', height: 34, background: 'var(--color-BasicBg)', borderColor: 'var(--color-Line)' }}
+                >
+                  <input
+                    aria-label="在我的监控粘贴带单主页链接或 Portfolio ID"
+                    placeholder="粘贴带单主页链接或 15 位以上 Portfolio ID"
+                    maxLength={256}
+                    value={watchedEmptyInput}
+                    onChange={(e) => setWatchedEmptyInput(e.target.value.slice(0, 256))}
+                    onKeyDown={(e) => {
+                      if (isImeComposing(e) || hasModifierKey(e)) return;
+                      if (e.key === 'Enter' && watchedEmptyPortfolioId) {
+                        void openTraderDetail(watchedEmptyPortfolioId);
+                      }
+                    }}
+                  />
+                </div>
+                {watchedEmptyPortfolioId && (
+                  <button
+                    type="button"
+                    className="bn-btn-yellow"
+                    style={{ height: 34 }}
+                    onClick={() => void openTraderDetail(watchedEmptyPortfolioId)}
+                  >
+                    直达穿透
+                  </button>
+                )}
+              </div>
+              {watchedEmptyHint && (
+                <div style={{ fontSize: 12, color: 'var(--color-PrimaryYellow)' }}>
+                  {watchedEmptyHint}
+                </div>
+              )}
+            </div>
+          ) : (
           <div className="bn-table-scroll">
             <table className="bn-tbl num">
               <thead>
                 <tr>
                   <th>带单员</th>
-                  <th>监控档位</th>
+                  <th>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <span>监控档位</span>
+                      <HelpTip
+                        label="监控档位"
+                        text="重点 (1s)：每秒轮询持仓与开平仓变动；观察池 (15s)：每 15 秒巡检，适合长线观察。"
+                      />
+                    </span>
+                  </th>
                   <th>持仓数</th>
                   <th>名义 / 实际杠杆</th>
                   <th>电话叫醒</th>
@@ -1642,11 +1838,13 @@ export const CopyTradingView = memo(function CopyTradingView({
                 {watched.map((w) => {
                   const snap = cachedSnapshots[w.portfolio_id];
                   const levDisplay = formatLeverageSummaryDisplay(snap);
-                  const unwatchLabel = `取消监控 ${w.nickname.trim() || w.portfolio_id}`;
+                  const displayName = w.nickname.trim() || w.portfolio_id;
+                  const unwatchLabel = `取消监控 ${displayName}`;
                   const isRemoving = Boolean(removingPids[w.portfolio_id]);
+                  const isConfirmingRemove = confirmWatchedTabUnwatchPid === w.portfolio_id;
                   return (
                     <tr key={w.portfolio_id}>
-                      <td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
                         <button
                           type="button"
                           className="ct-trader-link-btn"
@@ -1655,7 +1853,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                           {w.nickname} →
                         </button>
                       </td>
-                      <td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
                         <button
                           type="button"
                           className="bn-tiny-btn"
@@ -1679,8 +1877,8 @@ export const CopyTradingView = memo(function CopyTradingView({
                           {w.tier === 'VipSubSecond' ? '重点 (1s)' : '观察池 (15s)'}
                         </button>
                       </td>
-                      <td>{snap ? `${snap.positions.length} 个仓位` : '待同步'}</td>
-                      <td>
+                      <td style={{ whiteSpace: 'nowrap' }}>{snap ? `${snap.positions.length} 个仓位` : '待同步'}</td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
                         <span style={snap ? { color: levDisplay.nominalColor } : undefined}>
                           {levDisplay.nominalText}
                         </span>{' '}
@@ -1689,7 +1887,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                           {levDisplay.effectiveText}
                         </b>
                       </td>
-                      <td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
                         <button
                           type="button"
                           className="bn-tiny-btn"
@@ -1709,7 +1907,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                           {w.phone_call_enabled ? '已开启' : '关闭'}
                         </button>
                       </td>
-                      <td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                           <button
                             ref={(el) => {
@@ -1726,49 +1924,81 @@ export const CopyTradingView = memo(function CopyTradingView({
                             穿透详情与时间线
                           </button>
                           <button
-                            ref={(el) => {
-                              if (el) {
-                                quickUnwatchBtnRefs.current[w.portfolio_id] = el;
-                              } else {
-                                delete quickUnwatchBtnRefs.current[w.portfolio_id];
-                              }
-                            }}
                             type="button"
                             className="bn-tiny-btn"
-                            aria-label={unwatchLabel}
-                            style={{ color: 'var(--color-Sell)', border: '1px solid var(--color-Sell)' }}
-                            disabled={isRemoving || Boolean(updatingWatchedPids[w.portfolio_id])}
-                            onClick={() => void handleQuickUnwatch(w.portfolio_id)}
+                            aria-label={`在合约 K 线算仓查看 ${displayName}`}
+                            onClick={() =>
+                              onSelectTraderForFutures(w.portfolio_id, snap?.positions[0]?.symbol)
+                            }
                           >
-                            {isRemoving ? '移除中...' : '取消监控'}
+                            K线/算仓
                           </button>
+                          {isConfirmingRemove ? (
+                            <span
+                              style={{ display: 'inline-flex', gap: 4, alignItems: 'center' }}
+                              onKeyDown={(e) => {
+                                if (isImeComposing(e)) return;
+                                if (e.key === 'Escape') {
+                                  e.stopPropagation();
+                                  restoreWatchedTabUnwatchFocusPidRef.current = w.portfolio_id;
+                                  setConfirmWatchedTabUnwatchPid(null);
+                                }
+                              }}
+                            >
+                              <button
+                                type="button"
+                                className="bn-tiny-btn"
+                                aria-label={`确认移除 ${displayName}`}
+                                disabled={isRemoving || Boolean(updatingWatchedPids[w.portfolio_id])}
+                                style={{ color: 'var(--color-Sell)', border: '1px solid var(--color-Sell)' }}
+                                onClick={() => void handleQuickUnwatch(w.portfolio_id)}
+                              >
+                                {isRemoving ? '移除中...' : '确认移除'}
+                              </button>
+                              <button
+                                ref={watchedTabConfirmCancelBtnRef}
+                                type="button"
+                                className="bn-tiny-btn"
+                                aria-label={`取消移除 ${displayName}`}
+                                disabled={isRemoving || Boolean(updatingWatchedPids[w.portfolio_id])}
+                                onClick={() => {
+                                  restoreWatchedTabUnwatchFocusPidRef.current = w.portfolio_id;
+                                  setConfirmWatchedTabUnwatchPid(null);
+                                }}
+                              >
+                                取消
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              ref={(el) => {
+                                if (el) {
+                                  quickUnwatchBtnRefs.current[w.portfolio_id] = el;
+                                  watchedTabUnwatchTriggerRefs.current[w.portfolio_id] = el;
+                                } else {
+                                  delete quickUnwatchBtnRefs.current[w.portfolio_id];
+                                  delete watchedTabUnwatchTriggerRefs.current[w.portfolio_id];
+                                }
+                              }}
+                              type="button"
+                              className="bn-tiny-btn"
+                              aria-label={unwatchLabel}
+                              style={{ color: 'var(--color-Sell)', border: '1px solid var(--color-Sell)' }}
+                              disabled={isRemoving || Boolean(updatingWatchedPids[w.portfolio_id])}
+                              onClick={() => setConfirmWatchedTabUnwatchPid(w.portfolio_id)}
+                            >
+                              {isRemoving ? '移除中...' : '取消监控'}
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
                   );
                 })}
-                {watched.length === 0 && (
-                  <tr>
-                    <td colSpan={6} style={{ color: 'var(--color-TertiaryText)', padding: 24 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
-                        <span>
-                          尚未添加监控带单员，可在公域榜单点击任意交易员，或粘贴币安带单主页链接 / Portfolio ID 加入重点监控。
-                        </span>
-                        <button
-                          ref={goToAllLobbyBtnRef}
-                          type="button"
-                          className="bn-btn-yellow"
-                          onClick={() => setLobbyTab('all')}
-                        >
-                          去公域榜单挑选
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                )}
               </tbody>
             </table>
           </div>
+          )}
         </div>
       )}
     </main>

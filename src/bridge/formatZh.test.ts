@@ -209,4 +209,64 @@ describe('formatZh localization helpers (#145)', () => {
     expect(formattedCn).not.toContain(unixDir);
     expect(formattedCn).toContain('测试未通过：[本地路径已脱敏]');
   });
+
+  it('translates InvalidPayload, Testnet HTTP, CoinGlass, notify/onchain, and secret key names cleanly (#451)', () => {
+    expect(
+      formatUserErrorZh('接口返回数据异常：lead-portfolio/detail failed (400001): Portfolio not found'),
+    ).toBe('未找到该带单员项目详情或项目已下线，请核对带单 ID 是否正确');
+
+    expect(
+      formatUserErrorZh('接口返回数据异常：missing portfolio detail data for 5108371059752839168'),
+    ).toBe('未找到该带单员项目详情或项目已下线，请核对带单 ID 是否正确');
+
+    expect(
+      formatUserErrorZh('接口返回数据异常：unsupported kline interval: 3m'),
+    ).toContain('不支持的 K 线时间周期');
+
+    expect(
+      formatUserErrorZh('接口返回数据异常：invalid contract symbol: BTC/USDT'),
+    ).toContain('合约交易对格式无效');
+
+    expect(
+      formatUserErrorZh('接口返回数据异常：no valid klines returned for BTCUSDT 15m'),
+    ).toContain('未获取到有效 K 线行情数据');
+
+    expect(
+      formatUserErrorZh('接口返回数据异常：empty order book returned for BTCUSDT'),
+    ).toContain('当前盘口深度返回为空');
+
+    expect(
+      formatUserErrorZh('接口返回数据异常：invalid square post_id: bad!'),
+    ).toContain('广场帖子 ID 格式无效');
+
+    expect(
+      formatUserErrorZh('接口返回数据异常：square community feed missing data.contents'),
+    ).toContain('币安接口返回数据结构异常');
+
+    expect(
+      formatUserErrorZh('接口返回数据异常：square comment list failed (999): internal pgc failed'),
+    ).toContain('币安接口返回业务异常');
+
+    const testnetAuth = formatUserErrorZh(
+      'Testnet 连通失败: Testnet HTTP 401 Unauthorized (code=-2015): Invalid API-key, IP, or permissions for action.',
+    );
+    expect(testnetAuth).toContain('HTTP 401');
+    expect(testnetAuth).toContain('-2015');
+    expect(testnetAuth).toContain('请核对测试网 API Key/Secret');
+    expect(testnetAuth).not.toContain('Unauthorized');
+    expect(testnetAuth).not.toContain('Invalid API-key');
+
+    const cgErr = formatUserErrorZh('CoinGlass 接口返回 HTTP 401 Unauthorized');
+    expect(cgErr).toContain('CoinGlass');
+    expect(cgErr).toContain('401');
+    expect(cgErr).not.toContain('Unauthorized');
+
+    const cgDecode = formatUserErrorZh('CoinGlass 响应解析失败: expected value at line 1 column 1');
+    expect(cgDecode).toContain('CoinGlass');
+    expect(cgDecode).not.toContain('expected value at line');
+
+    const tnDecode = formatUserErrorZh('Testnet 响应读取失败 (502): error decoding response body');
+    expect(tnDecode).toContain('响应读取或解析失败');
+    expect(tnDecode).not.toContain('error decoding response body');
+  });
 });

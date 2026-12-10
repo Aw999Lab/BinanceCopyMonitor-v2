@@ -840,6 +840,7 @@ describe('Accessibility & keyboard navigation (#255)', () => {
     const { unmount: unmountCopy } = render(<SiblingCopyHarness />);
     await user.click(screen.getByRole('tab', { name: '我的监控 (1)' }));
     await user.click(await screen.findByRole('button', { name: `取消监控 ${snap.nickname}` }));
+    await user.click(await screen.findByRole('button', { name: `确认移除 ${snap.nickname}` }));
     const goPickBtn = await screen.findByRole('button', { name: '去公域榜单挑选' });
     await waitFor(() => {
       expect(document.activeElement).toBe(goPickBtn);

@@ -648,49 +648,58 @@ export function MemeRadarTab({
         </button>
       </div>
 
-      {(copyErrorMsg || errorMsg || radarState?.last_error) && (
-        <div
-          role="alert"
-          style={{
-            padding: '8px 12px',
-            borderRadius: 6,
-            fontSize: 12,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            background: 'rgba(246, 70, 93, 0.12)',
-            color: 'var(--color-Sell)',
-            border: '1px solid rgba(246, 70, 93, 0.35)',
-            overflowWrap: 'anywhere',
-            flexWrap: 'wrap',
-          }}
-        >
-          <span>{copyErrorMsg ?? errorMsg ?? radarState?.last_error}</span>
-          {((errorMsg && !draftConfig) || onOpenNetworkSettings) && (
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-              {errorMsg && !draftConfig && (
-                <button
-                  type="button"
-                  className="bn-tiny-btn"
-                  onClick={() => void loadRadarState()}
-                >
-                  重试加载
-                </button>
-              )}
-              {onOpenNetworkSettings && (
-                <button
-                  type="button"
-                  className="bn-tiny-btn"
-                  onClick={onOpenNetworkSettings}
-                >
-                  打开免梯网络
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+      {(() => {
+        const displayError =
+          copyErrorMsg ??
+          errorMsg ??
+          (radarState?.last_error
+            ? formatUserErrorZh(radarState.last_error, { proxyMode })
+            : null);
+        if (!displayError) return null;
+        return (
+          <div
+            role="alert"
+            style={{
+              padding: '8px 12px',
+              borderRadius: 6,
+              fontSize: 12,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              background: 'rgba(246, 70, 93, 0.12)',
+              color: 'var(--color-Sell)',
+              border: '1px solid rgba(246, 70, 93, 0.35)',
+              overflowWrap: 'anywhere',
+              flexWrap: 'wrap',
+            }}
+          >
+            <span>{displayError}</span>
+            {((errorMsg && !draftConfig) || onOpenNetworkSettings) && (
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                {errorMsg && !draftConfig && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={() => void loadRadarState()}
+                  >
+                    重试加载
+                  </button>
+                )}
+                {onOpenNetworkSettings && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={onOpenNetworkSettings}
+                  >
+                    打开免梯网络
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {(copyStatusMsg || statusMsg) && (
         <div
@@ -838,7 +847,7 @@ export function MemeRadarTab({
           <div
             className="as-risk-grid"
             style={{
-              gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 150px), 1fr))',
               alignItems: 'end',
             }}
           >
