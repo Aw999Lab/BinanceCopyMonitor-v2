@@ -137,7 +137,7 @@
 | **Linux** | `amd64` / `arm64` | `*-linux-amd64.deb` / `*-linux-arm64.deb`（及独立二进制 `*-linux-amd64` / `*-linux-arm64`） |
 | **Android** | `arm64` | `*-android-arm64.apk`（已签名可直装；`.apk.idsig` 仅 `adb install --incremental` 增量调试使用） |
 
-> **命名与数据目录兼容说明**：应用窗口标题与桌面品牌统一为 **BCM Terminal**，Release 下载产物沿用 `BinanceCopyMonitor-v2-*` 前缀（兼容历史版本与自动更新链接），安装与运行时数据目录统一绑定包标识符 `com.bcm.terminal`（Windows 位于 `%APPDATA%\com.bcm.terminal` 与 `%LOCALAPPDATA%\com.bcm.terminal`，macOS 位于 `~/Library/Application Support/com.bcm.terminal`，Linux 位于 `~/.local/share/com.bcm.terminal`；Windows NSIS 安装器会自动迁移旧版 `Binance` 安装目录与快捷方式，不会破坏现有本地数据库或加密密钥）。
+> **命名与数据目录兼容说明**：应用窗口标题与桌面品牌统一为 **BCM Terminal**，Release 下载产物沿用 `BinanceCopyMonitor-v2-*` 前缀（兼容历史版本与自动更新链接）；产物中的 `*.sig`、`latest.json` 与 `SHA256SUMS` 分别供客户端内置在线更新验签与完整性校验使用，普通手动安装无需下载。安装与运行时数据目录统一绑定包标识符 `com.bcm.terminal`（Windows 位于 `%APPDATA%\com.bcm.terminal` 与 `%LOCALAPPDATA%\com.bcm.terminal`，macOS 位于 `~/Library/Application Support/com.bcm.terminal`，Linux 位于 `~/.local/share/com.bcm.terminal`；Windows NSIS 安装器会自动迁移旧版 `Binance` 安装目录与快捷方式，不会破坏现有本地数据库或加密密钥）。
 
 ---
 
@@ -180,7 +180,7 @@ npm run tauri:dev
 
 # 4. 打包当前平台正式版（Linux 需先安装 webkit2gtk-4.1 / libayatana-appindicator3-dev / librsvg2-dev）
 # 本地默认读取 tauri.conf.json 中的基线版本号；CI 发版会通过 -c 注入 Git Tag 版本号，也可本地指定：
-# npm run tauri:build -- -c '{"version":"0.5.22"}'
+# npm run tauri:build -- -c '{"version":"0.5.23"}'
 npm run tauri:build
 ```
 

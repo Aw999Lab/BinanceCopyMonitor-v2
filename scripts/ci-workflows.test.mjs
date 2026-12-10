@@ -70,6 +70,11 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(ciYml).toContain("cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}");
     expect(ciYml).toContain('scripts/ci-path-filter.mjs');
     expect(ciYml).toContain('verify-privacy:');
+    expect(ciYml).toContain('node scripts/check-invariants.mjs');
+    const verifyFeBlock = ciYml.match(/verify-frontend:[\s\S]*?(?=\n\s{2}verify-windows)/)?.[0] || '';
+    expect(verifyFeBlock).toContain('node scripts/check-invariants.mjs');
+    expect(ciYml).toContain('verify-windows-scripts:');
+    expect(ciYml).toContain("needs.detect-changes.outputs.run_windows_scripts == 'true'");
     expect(ciYml).toContain("needs.detect-changes.outputs.run_rust == 'true'");
     expect(ciYml).toContain('verify-android:');
     expect(ciYml).toContain('aarch64-linux-android');

@@ -122,3 +122,29 @@ function Resolve-SharedCargoTargetDir {
 
     return (Join-Path (Join-Path $commonParentFull "src-tauri") "target")
 }
+
+function Resolve-SccacheBaseDirs {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RepoRoot,
+        [string]$CurrentBaseDirs = $env:SCCACHE_BASEDIRS
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($CurrentBaseDirs)) {
+        $global:LASTEXITCODE = 0
+        return $null
+    }
+
+    $sharedTarget = Resolve-SharedCargoTargetDir -RepoRoot $RepoRoot -CurrentTargetDir ""
+    if (-not $sharedTarget) {
+        return $null
+    }
+
+    $resolvedObj = Resolve-Path -LiteralPath $RepoRoot -ErrorAction SilentlyContinue | Select-Object -First 1
+    $resolvedWorktree = if ($resolvedObj) { ConvertTo-NormalizedDirPath -PathValue $resolvedObj.Path } else { $null }
+    $commonParent = Split-Path -Parent (Split-Path -Parent $sharedTarget)
+    if ($resolvedWorktree -and $commonParent) {
+        return ($resolvedWorktree + [System.IO.Path]::PathSeparator + $commonParent)
+    }
+    return $commonParent
+}

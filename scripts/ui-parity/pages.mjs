@@ -31,6 +31,15 @@ export const PAGES = [
       mobile: '广场',
     },
   },
+  {
+    id: 'strategy',
+    label: 'AI 策略',
+    officialUrl: 'https://www.binance.com/zh-CN/trading-bots',
+    oursTabs: {
+      desktop: 'AI 策略',
+      mobile: 'AI策略',
+    },
+  },
 ];
 
 export const BRAND_TOKENS = [

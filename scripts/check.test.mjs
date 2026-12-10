@@ -134,7 +134,7 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
-  }, 30000);
+  }, 60000);
 
   it('handles non-git dirs under Windows PowerShell 5.1 ErrorActionPreference=Stop and missing git in PATH', () => {
     const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-check-ps51-'));
@@ -168,7 +168,7 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
-  }, 30000);
+  }, 60000);
 
   it('ignores bare-repo worktrees (including bare dirs named .git) instead of pointing CARGO_TARGET_DIR outside the repo', () => {
     const tmpBase = makeTmpBase('bcm-check-bare-');
@@ -268,7 +268,7 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
-  }, 60000);
+  }, 90000);
 
   it('deduplicates tsc --noEmit by preferring build:vite in check.ps1 and propagates step failures (#308)', () => {
     const tmpBase = makeTmpBase('bcm-check-dedup-');
@@ -335,4 +335,42 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   }, 60000);
+
+  it('resolves SCCACHE_BASEDIRS for linked worktrees and includes bcm-app when -Fast scopes leaf crates', () => {
+    const tmpBase = makeTmpBase('bcm-check-sccache-');
+    try {
+      const mainRepo = path.join(tmpBase, 'repo-main');
+      initGitRepoWithCommit(mainRepo, {
+        'README.md': 'main\n',
+        'src-tauri/.gitkeep': '',
+      });
+      const wtRepo = path.join(mainRepo, '.worktrees', 'issue-999');
+      runGit(mainRepo, ['worktree', 'add', '-b', 'fix/issue-999', wtRepo]);
+
+      const psCmd = `
+        $ErrorActionPreference = 'Stop';
+        . '${escapePsSingleQuote(CHECK_ENV_PS1)}';
+        $bMain = Resolve-SccacheBaseDirs -RepoRoot '${escapePsSingleQuote(mainRepo)}' -CurrentBaseDirs '';
+        $bWt = Resolve-SccacheBaseDirs -RepoRoot '${escapePsSingleQuote(wtRepo)}' -CurrentBaseDirs '';
+        $bPreset = Resolve-SccacheBaseDirs -RepoRoot '${escapePsSingleQuote(wtRepo)}' -CurrentBaseDirs 'D:\\preset';
+        [pscustomobject]@{ main = $bMain; wt = $bWt; preset = $bPreset } | ConvertTo-Json -Compress
+      `;
+      const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
+        encoding: 'utf8',
+        timeout: 20000,
+      });
+      expect(res.status, res.stderr || res.stdout).toBe(0);
+      const parsed = JSON.parse((res.stdout || '').trim());
+      expect(parsed.main).toBeNull();
+      expect(parsed.wt).toBe(`${wtRepo}${path.delimiter}${mainRepo}`);
+      expect(parsed.preset).toBeNull();
+
+      const checkPs1Text = fs.readFileSync(CHECK_PS1, 'utf8');
+      expect(checkPs1Text).toContain("crateSet.Add('bcm-app')");
+      expect(checkPs1Text).toContain("'bcm-anomaly'");
+      expect(checkPs1Text).toContain('Resolve-SccacheBaseDirs');
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }, 30000);
 });

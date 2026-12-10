@@ -15,6 +15,7 @@ describe('ci-path-filter', () => {
       runFrontend: false,
       runRust: false,
       runAndroid: false,
+      runWindowsScripts: false,
       reason: 'docs-only',
     });
   });
@@ -27,18 +28,20 @@ describe('ci-path-filter', () => {
         runFrontend: true,
         runRust: false,
         runAndroid: false,
+        runWindowsScripts: false,
         reason: 'frontend-only',
       });
     }
   });
 
-  it('runs frontend checks without Rust/Android builds for pure src/** or JS script changes', () => {
+  it('runs frontend checks without Rust/Android builds for pure src/** or JS/dogfood script changes', () => {
     const srcOnly = classifyChangedFiles(['src/App.tsx', 'src/features/futures/FuturesWorkspaceView.tsx']);
     expect(srcOnly).toEqual({
       docsOnly: false,
       runFrontend: true,
       runRust: false,
       runAndroid: false,
+      runWindowsScripts: false,
       reason: 'frontend-only',
     });
 
@@ -48,16 +51,29 @@ describe('ci-path-filter', () => {
       runFrontend: true,
       runRust: false,
       runAndroid: false,
+      runWindowsScripts: false,
+      reason: 'frontend-only',
+    });
+
+    const dogfoodPsOnly = classifyChangedFiles(['scripts/dogfood/run.ps1', 'scripts/dogfood/lib/concurrency.ps1']);
+    expect(dogfoodPsOnly).toEqual({
+      docsOnly: false,
+      runFrontend: true,
+      runRust: false,
+      runAndroid: false,
+      runWindowsScripts: true,
       reason: 'frontend-only',
     });
   });
 
-  it('triggers full Rust, desktop, and Android checks when src-tauri/**, workflows, manifests, or ps1 scripts change', () => {
+  it('triggers full Rust, desktop, and Android checks when src-tauri/**, workflows, manifests, or core infra ps1 scripts change', () => {
     for (const file of [
       'src-tauri/crates/bcm-app/src/lib.rs',
       '.github/workflows/ci.yml',
       '.github/workflows/release.yml',
       'scripts/check.ps1',
+      'scripts/release.ps1',
+      'scripts/smoke-launch.ps1',
       'scripts/lib/check-env.ps1',
       'scripts/check.test.mjs',
       'package.json',

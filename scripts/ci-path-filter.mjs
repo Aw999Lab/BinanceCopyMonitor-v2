@@ -7,9 +7,14 @@ const RUST_OR_INFRA_PATTERNS = [
   /^\.github\/workflows\//,
   /^Cargo\.(toml|lock)$/,
   /^package(-lock)?\.json$/,
-  /^scripts\/.*\.ps1$/,
+  /^scripts\/(?:check|release|smoke-launch)\.ps1$/,
+  /^scripts\/lib\/.*\.ps1$/,
   /^scripts\/check\.test\.mjs$/,
   /^scripts\/sign-android-apk\.sh$/,
+];
+
+const WINDOWS_SCRIPT_PATTERNS = [
+  /^scripts\/dogfood\/.*\.ps1$/,
 ];
 
 const FRONTEND_OR_SCRIPT_PATTERNS = [
@@ -52,11 +57,13 @@ export function classifyChangedFiles(files, options = {}) {
       runFrontend: true,
       runRust: true,
       runAndroid: true,
+      runWindowsScripts: true,
       reason: forceAll || eventName === 'workflow_dispatch' ? 'forced-or-dispatch' : 'empty-or-unknown-diff',
     };
   }
 
   let hasRustOrInfra = false;
+  let hasWindowsScripts = false;
   let hasFrontendOrScript = false;
   let hasUnknown = false;
 
@@ -66,6 +73,9 @@ export function classifyChangedFiles(files, options = {}) {
 
     if (matchesAny(filePath, RUST_OR_INFRA_PATTERNS)) {
       hasRustOrInfra = true;
+    } else if (matchesAny(filePath, WINDOWS_SCRIPT_PATTERNS)) {
+      hasWindowsScripts = true;
+      hasFrontendOrScript = true;
     } else if (matchesAny(filePath, FRONTEND_OR_SCRIPT_PATTERNS)) {
       hasFrontendOrScript = true;
     } else if (!matchesAny(filePath, DOCS_OR_META_PATTERNS)) {
@@ -76,6 +86,7 @@ export function classifyChangedFiles(files, options = {}) {
   const runRust = hasRustOrInfra || hasUnknown;
   const runFrontend = runRust || hasFrontendOrScript;
   const runAndroid = runRust;
+  const runWindowsScripts = runRust || hasWindowsScripts;
   const docsOnly = !runRust && !runFrontend;
 
   const reason = docsOnly
@@ -91,6 +102,7 @@ export function classifyChangedFiles(files, options = {}) {
     runFrontend,
     runRust,
     runAndroid,
+    runWindowsScripts,
     reason,
   };
 }
@@ -148,6 +160,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       `run_frontend=${result.runFrontend}`,
       `run_rust=${result.runRust}`,
       `run_android=${result.runAndroid}`,
+      `run_windows_scripts=${result.runWindowsScripts}`,
       `reason=${result.reason}`,
     ];
     fs.appendFileSync(ghOut, `${lines.join('\n')}\n`, 'utf8');

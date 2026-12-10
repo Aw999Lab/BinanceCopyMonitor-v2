@@ -50,7 +50,9 @@ if (Test-Path -LiteralPath $lockFile) {
     }
 }
 
-Set-Content -LiteralPath $lockFile -Value "$PID" -Encoding ASCII
+$lockTmp = "$lockFile.tmp.$PID"
+Set-Content -LiteralPath $lockTmp -Value "$PID" -Encoding ASCII
+Move-Item -LiteralPath $lockTmp -Destination $lockFile -Force
 $startedFresh = $false
 $sandboxUnsupported = $false
 try {
@@ -276,7 +278,9 @@ try {
                 try {
                     $st = (Get-Content -LiteralPath $repFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).status
                     $isPassed = ($st -eq "passed")
-                } catch {}
+                } catch {
+                    Write-Warning ("DOGFOOD-REPORT-PARSE-WARN ({0}): {1}" -f $repFile, $_)
+                }
             }
             if ($isPassed) {
                 $passedKeep++
@@ -290,7 +294,9 @@ try {
                 }
             }
         }
-    } catch {}
+    } catch {
+        Write-Warning ("DOGFOOD-PRUNE-WARN: {0}" -f $_)
+    }
     if (Test-Path -LiteralPath $lockFile) {
         $owner = (Get-Content -LiteralPath $lockFile -Raw -ErrorAction SilentlyContinue)
         if ($owner -and $owner.Trim() -eq "$PID") {

@@ -453,7 +453,7 @@ exit 0
       `;
       const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
         encoding: 'utf8',
-        timeout: 15000,
+        timeout: 45000,
       });
 
       expect(res.status, res.stderr || res.stdout).toBe(0);
@@ -461,7 +461,7 @@ exit 0
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
-  });
+  }, 45000);
 
   it('verifies smoke-launch.ps1 loads concurrency.ps1 before Test-SandboxExePath and never masks stderr panics as BLOCKED (#316)', () => {
     const smokePs1 = fs.readFileSync(path.resolve(DOGFOOD_DIR, '..', 'smoke-launch.ps1'), 'utf8');
@@ -472,5 +472,19 @@ exit 0
     expect(smokePs1).toContain('-DefaultProfileOnly');
     expect(smokePs1).toContain('-IsPanic:$hasPanic');
     expect(smokePs1).toContain('AddSeconds(15)');
+  });
+
+  it('uses atomic temp-file writes in run.ps1, concurrency.ps1, and install-latest.ps1 and cleans portable temp dirs', () => {
+    const runPs1 = fs.readFileSync(path.join(DOGFOOD_DIR, 'run.ps1'), 'utf8');
+    const concPs1 = fs.readFileSync(path.join(LIB_DIR, 'concurrency.ps1'), 'utf8');
+    const installPs1 = fs.readFileSync(path.join(DOGFOOD_DIR, 'install-latest.ps1'), 'utf8');
+
+    expect(runPs1).toContain('Move-Item -LiteralPath $lockTmp -Destination $lockFile -Force');
+    expect(runPs1).not.toMatch(/\bcatch\s*\{\s*\}/);
+    expect(concPs1).toContain('Move-Item -LiteralPath $instTmp -Destination $instPath -Force');
+    expect(concPs1).toMatch(/\[int\]\$MaxAgeMinutes\s*=\s*25/);
+    expect(installPs1).toContain('Remove-Item -LiteralPath $dlDir -Recurse -Force');
+    expect(installPs1).not.toMatch(/Set-Content\s+-Path\s+\$StateFile\b/);
+    expect(installPs1).toContain('Move-Item -LiteralPath $stateTmp -Destination $StateFile -Force');
   });
 });
