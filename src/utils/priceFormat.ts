@@ -1,4 +1,8 @@
-import { defaultSymbolTradeSpec, isKnownSymbolTradeSpec } from '../features/futures/copySizing';
+import {
+  coinMContractSizeUsd,
+  defaultSymbolTradeSpec,
+  isKnownSymbolTradeSpec,
+} from '../features/futures/copySizing';
 
 /** Return true iff `val` is a finite JS number (excludes NaN, ±Infinity, null, undefined). */
 export function isFiniteNumber(val: unknown): val is number {
@@ -43,6 +47,39 @@ export function isDisplayNegative(val: unknown, digits = 2): boolean {
 export function isDisplayNonNegative(val: unknown, digits = 2): boolean {
   if (!isFiniteNumber(val)) return false;
   return !isDisplayNegative(val, digits);
+}
+
+/**
+ * Derive display color token and sign prefix for signed PnL/return values,
+ * preventing tiny negative values (e.g. -0.001 with -0.2%) from rendering as green `+0.00`.
+ */
+export function getSignedDisplayTone(
+  val: unknown,
+  digits = 2,
+  secondaryVal?: unknown,
+  secondaryDigits = 1,
+): { color: string; prefix: string } {
+  if (!isFiniteNumber(val)) {
+    return { color: 'var(--color-SecondaryText)', prefix: '' };
+  }
+  if (isDisplayZero(val, digits)) {
+    if (
+      secondaryVal !== undefined &&
+      isFiniteNumber(secondaryVal) &&
+      !isDisplayZero(secondaryVal, secondaryDigits)
+    ) {
+      return {
+        color: isDisplayNegative(secondaryVal, secondaryDigits)
+          ? 'var(--color-Sell)'
+          : 'var(--color-Buy)',
+        prefix: '',
+      };
+    }
+    return { color: 'var(--color-SecondaryText)', prefix: '' };
+  }
+  return isDisplayNegative(val, digits)
+    ? { color: 'var(--color-Sell)', prefix: '' }
+    : { color: 'var(--color-Buy)', prefix: '+' };
 }
 
 /** Format any numeric value with fixed decimals, normalizing `-0` and returning `fallback` for non-finite values. */
@@ -109,15 +146,22 @@ export function formatDateTimeZh(
   return d.toLocaleString('zh-CN', options);
 }
 
-/** Format USD notional compactly without currency prefix (e.g. `1.23B`, `4.56M`, `78.9K`), normalizing `-0` to `0`. */
+/** Format USD notional compactly without currency prefix (e.g. `1.23B`, `4.56M`, `78.9K`), promoting across rounding boundaries and normalizing `-0` to `0`. */
 export function formatCompactUsd(val: unknown, fallback = '--'): string {
   if (!isFiniteNumber(val)) return fallback;
   const abs = Math.abs(val);
   if (abs < 0.5) return '0';
-  if (abs >= 1_000_000_000) return `${(val / 1_000_000_000).toFixed(2)}B`;
-  if (abs >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
-  if (abs >= 1_000) return `${(val / 1_000).toFixed(1)}K`;
-  return val.toFixed(0);
+  const sign = val < 0 ? '-' : '';
+  if (abs >= 1_000_000_000 || Number((abs / 1_000_000).toFixed(2)) >= 1_000) {
+    return `${sign}${(abs / 1_000_000_000).toFixed(2)}B`;
+  }
+  if (abs >= 1_000_000 || Number((abs / 1_000).toFixed(1)) >= 1_000) {
+    return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+  }
+  if (abs >= 1_000 || Number(abs.toFixed(0)) >= 1_000) {
+    return `${sign}${(abs / 1_000).toFixed(1)}K`;
+  }
+  return `${sign}${abs.toFixed(0)}`;
 }
 
 /** Format USD notional compactly with `$` prefix and leading sign (`-$54.10M`, `$0`), never `$-0`. */
@@ -195,12 +239,15 @@ export function formatSmartPrice(
 /** Derive display decimal precision for contract quantities so tiny positions (e.g. 0.0004 BTC) never truncate to 0.000. */
 export function smartQtyDecimals(qty: number, symbol?: string): number {
   const cleanSym = symbol?.trim();
+  const knownOrCoinM = Boolean(
+    cleanSym && (isKnownSymbolTradeSpec(cleanSym) || coinMContractSizeUsd(cleanSym) !== null),
+  );
   const specQty = cleanSym ? defaultSymbolTradeSpec(cleanSym).quantity_precision : 3;
   if (!isFiniteNumber(qty) || qty === 0) {
-    return specQty;
+    return knownOrCoinM ? specQty : 3;
   }
   const abs = Math.abs(qty);
-  if (abs >= 1000 && specQty === 0) {
+  if (knownOrCoinM && specQty === 0 && abs >= 0.5) {
     return 0;
   }
   let magDecimals = 2;
@@ -215,9 +262,7 @@ export function smartQtyDecimals(qty: number, symbol?: string): number {
   } else {
     magDecimals = 6;
   }
-  return cleanSym && isKnownSymbolTradeSpec(cleanSym)
-    ? Math.max(specQty, magDecimals)
-    : Math.max(2, magDecimals);
+  return knownOrCoinM ? Math.max(specQty, magDecimals) : Math.max(3, magDecimals);
 }
 
 /** Format contract quantity with adaptive precision while preserving tiny quantities and normalizing `-0`. */

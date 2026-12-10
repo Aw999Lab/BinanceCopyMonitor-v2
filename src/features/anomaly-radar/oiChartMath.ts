@@ -91,7 +91,12 @@ export function formatOiAxisLabels(
   };
 
   if (maxV > minV) {
-    while (decimals < 4 && fmt(maxV, decimals) === fmt(minV, decimals)) {
+    while (
+      decimals < 4 &&
+      (fmt(maxV, decimals) === fmt(midV, decimals) ||
+        fmt(midV, decimals) === fmt(minV, decimals) ||
+        fmt(maxV, decimals) === fmt(minV, decimals))
+    ) {
       decimals += 1;
     }
   }

@@ -3,7 +3,11 @@ import { formatUserErrorZh } from '../../bridge/formatZh';
 import {
   formatCompactDollar,
   formatFixed,
-  isDisplayNonNegative,
+  formatPct,
+  formatSignedPct,
+  formatSmartPrice,
+  getSignedDisplayTone,
+  isFiniteNumber,
 } from '../../utils/priceFormat';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { normalizeSafeHttpUrl } from '../../utils/url';
@@ -30,10 +34,9 @@ const CHAIN_OPTIONS: { id: OnchainChain; label: string }[] = [
 ];
 
 function formatTokenPrice(price: number): string {
-  if (!Number.isFinite(price) || price <= 0) return '$0';
-  if (price >= 1) return `$${price.toFixed(4)}`;
-  if (price >= 0.0001) return `$${price.toFixed(6)}`;
-  return `$${price.toExponential(3)}`;
+  if (!isFiniteNumber(price) || price <= 0) return '--';
+  if (price < 1e-7) return `$${price.toExponential(3)}`;
+  return `$${formatSmartPrice(price)}`;
 }
 
 function sanitizeHttpsHref(url: string): string | null {
@@ -451,8 +454,8 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
               总净值 {portfolio ? formatFixed(portfolio.equity_usdt, 2) : '500.00'} U · 可用{' '}
               {portfolio ? formatFixed(portfolio.cash_usdt, 2) : '500.00'} U · 已实现盈亏{' '}
               {portfolio
-                ? `${isDisplayNonNegative(portfolio.realized_pnl_usdt, 2) ? '+' : ''}${formatFixed(portfolio.realized_pnl_usdt, 2)}`
-                : '+0.00'}{' '}
+                ? `${getSignedDisplayTone(portfolio.realized_pnl_usdt, 2).prefix}${formatFixed(portfolio.realized_pnl_usdt, 2)}`
+                : '0.00'}{' '}
               U
             </div>
           </div>
@@ -891,29 +894,23 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                     <span>1h量 {formatCompactDollar(cand.vol_h1_usd, '$0')}</span>
                     <span
                       style={{
-                        color: isDisplayNonNegative(cand.price_change_m5_pct, 1)
-                          ? 'var(--color-Buy)'
-                          : 'var(--color-Sell)',
+                        color: getSignedDisplayTone(cand.price_change_m5_pct, 1).color,
                       }}
                     >
-                      5m {isDisplayNonNegative(cand.price_change_m5_pct, 1) ? '+' : ''}
-                      {formatFixed(cand.price_change_m5_pct, 1)}%
+                      5m {formatSignedPct(cand.price_change_m5_pct, 1)}
                     </span>
                     <span
                       style={{
-                        color: isDisplayNonNegative(cand.price_change_h1_pct, 1)
-                          ? 'var(--color-Buy)'
-                          : 'var(--color-Sell)',
+                        color: getSignedDisplayTone(cand.price_change_h1_pct, 1).color,
                       }}
                     >
-                      1h {isDisplayNonNegative(cand.price_change_h1_pct, 1) ? '+' : ''}
-                      {formatFixed(cand.price_change_h1_pct, 1)}%
+                      1h {formatSignedPct(cand.price_change_h1_pct, 1)}
                     </span>
                     <span>
                       1h 买/卖 {cand.buys_h1}/{cand.sells_h1}
                     </span>
                     <span>
-                      税率 买{formatFixed(cand.audit.buy_tax_pct, 1)}% / 卖{formatFixed(cand.audit.sell_tax_pct, 1)}%
+                      税率 买{formatPct(cand.audit.buy_tax_pct, 1)} / 卖{formatPct(cand.audit.sell_tax_pct, 1)}
                     </span>
                   </div>
 
@@ -987,19 +984,29 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                     </div>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <span
-                      className="num"
-                      style={{
-                        fontSize: 12,
-                        fontWeight: 700,
-                        color: isDisplayNonNegative(pos.unrealized_pnl_usdt, 2)
-                          ? 'var(--color-Buy)'
-                          : 'var(--color-Sell)',
-                      }}
-                    >
-                      {isDisplayNonNegative(pos.unrealized_pnl_usdt, 2) ? '+' : ''}
-                      {formatFixed(pos.unrealized_pnl_usdt, 2)}U ({formatFixed(pos.unrealized_pnl_pct, 1)}%)
-                    </span>
+                    {(() => {
+                      const posTone = getSignedDisplayTone(
+                        pos.unrealized_pnl_usdt,
+                        2,
+                        pos.unrealized_pnl_pct,
+                        1,
+                      );
+                      return (
+                        <span
+                          className="num"
+                          style={{
+                            fontSize: 12,
+                            fontWeight: 700,
+                            color: posTone.color,
+                          }}
+                        >
+                          {isFiniteNumber(pos.unrealized_pnl_usdt)
+                            ? `${posTone.prefix}${formatFixed(pos.unrealized_pnl_usdt, 2)}U`
+                            : '--'}{' '}
+                          ({formatPct(pos.unrealized_pnl_pct, 1)})
+                        </span>
+                      );
+                    })()}
                     <button
                       type="button"
                       className="bn-tiny-btn"
@@ -1043,32 +1050,35 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                 </tr>
               </thead>
               <tbody>
-                {portfolio.closed_trades.slice(0, 12).map((tr) => (
-                  <tr key={tr.id} style={{ borderTop: '1px solid var(--color-Line)' }}>
-                    <td style={{ padding: '5px 6px', fontWeight: 600 }}>
-                      {tr.symbol} ({tr.chain})
-                    </td>
-                    <td className="num-col" style={{ padding: '5px 6px' }}>
-                      {formatTokenPrice(tr.entry_price_usd)} → {formatTokenPrice(tr.exit_price_usd)}
-                    </td>
-                    <td
-                      className="num-col"
-                      style={{
-                        padding: '5px 6px',
-                        fontWeight: 600,
-                        color: isDisplayNonNegative(tr.pnl_usdt, 2)
-                          ? 'var(--color-Buy)'
-                          : 'var(--color-Sell)',
-                      }}
-                    >
-                      {isDisplayNonNegative(tr.pnl_usdt, 2) ? '+' : ''}
-                      {formatFixed(tr.pnl_usdt, 2)}U ({formatFixed(tr.pnl_pct, 1)}%)
-                    </td>
-                    <td style={{ padding: '5px 6px', color: 'var(--color-SecondaryText)' }}>
-                      {tr.close_reason}
-                    </td>
-                  </tr>
-                ))}
+                {portfolio.closed_trades.slice(0, 12).map((tr) => {
+                  const trTone = getSignedDisplayTone(tr.pnl_usdt, 2, tr.pnl_pct, 1);
+                  return (
+                    <tr key={tr.id} style={{ borderTop: '1px solid var(--color-Line)' }}>
+                      <td style={{ padding: '5px 6px', fontWeight: 600 }}>
+                        {tr.symbol} ({tr.chain})
+                      </td>
+                      <td className="num-col" style={{ padding: '5px 6px' }}>
+                        {formatTokenPrice(tr.entry_price_usd)} → {formatTokenPrice(tr.exit_price_usd)}
+                      </td>
+                      <td
+                        className="num-col"
+                        style={{
+                          padding: '5px 6px',
+                          fontWeight: 600,
+                          color: trTone.color,
+                        }}
+                      >
+                        {isFiniteNumber(tr.pnl_usdt)
+                          ? `${trTone.prefix}${formatFixed(tr.pnl_usdt, 2)}U`
+                          : '--'}{' '}
+                        ({formatPct(tr.pnl_pct, 1)})
+                      </td>
+                      <td style={{ padding: '5px 6px', color: 'var(--color-SecondaryText)' }}>
+                        {tr.close_reason}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}

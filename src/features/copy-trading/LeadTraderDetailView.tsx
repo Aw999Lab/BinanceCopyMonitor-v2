@@ -18,6 +18,7 @@ import {
   formatSignedPct,
   formatSmartPrice,
   formatSmartQty,
+  getSignedDisplayTone,
   isDisplayNonNegative,
   isDisplayZero,
   isFiniteNumber,
@@ -131,8 +132,8 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
   const chartHeight = 216;
   const yTop = 24;
   const yBot = 192;
-  const maxLabel = `${maxVal.toFixed(1)}%`;
-  const minLabel = `${minVal.toFixed(1)}%`;
+  const maxLabel = formatPct(maxVal, 1);
+  const minLabel = formatPct(minVal, 1);
 
   const toY = (v: number) => yBot - ((v - minVal) / span) * (yBot - yTop);
   const zeroY = toY(0);
@@ -580,17 +581,14 @@ export function LeadTraderDetailView({
                 style={{
                   fontSize: 20,
                   fontWeight: 700,
-                  color:
-                    !isPendingRangeSwitch && isFiniteNumber(snapshot.pnl_30d)
-                      ? isDisplayNonNegative(snapshot.pnl_30d, 2)
-                        ? 'var(--color-Buy)'
-                        : 'var(--color-Sell)'
-                      : 'var(--color-SecondaryText)',
+                  color: !isPendingRangeSwitch
+                    ? getSignedDisplayTone(snapshot.pnl_30d, 2, snapshot.roi_30d, 2).color
+                    : 'var(--color-SecondaryText)',
                   marginTop: 4,
                 }}
               >
                 {!isPendingRangeSwitch && isFiniteNumber(snapshot.pnl_30d)
-                  ? `${isDisplayNonNegative(snapshot.pnl_30d, 2) ? '+' : ''}${formatUsd(snapshot.pnl_30d)} USDT`
+                  ? `${getSignedDisplayTone(snapshot.pnl_30d, 2, snapshot.roi_30d, 2).prefix}${formatUsd(snapshot.pnl_30d)} USDT`
                   : '--'}
               </div>
             </div>
@@ -603,16 +601,13 @@ export function LeadTraderDetailView({
               />
               <b
                 style={{
-                  color:
-                    !isPendingRangeSwitch && isFiniteNumber(snapshot.copier_pnl_usdt)
-                      ? isDisplayNonNegative(snapshot.copier_pnl_usdt, 2)
-                        ? 'var(--color-Buy)'
-                        : 'var(--color-Sell)'
-                      : 'var(--color-SecondaryText)',
+                  color: !isPendingRangeSwitch
+                    ? getSignedDisplayTone(snapshot.copier_pnl_usdt, 2).color
+                    : 'var(--color-SecondaryText)',
                 }}
               >
                 {!isPendingRangeSwitch && isFiniteNumber(snapshot.copier_pnl_usdt)
-                  ? `${isDisplayNonNegative(snapshot.copier_pnl_usdt, 2) ? '+' : ''}${formatUsd(snapshot.copier_pnl_usdt)} USDT`
+                  ? `${getSignedDisplayTone(snapshot.copier_pnl_usdt, 2).prefix}${formatUsd(snapshot.copier_pnl_usdt)} USDT`
                   : '--'}
               </b>
             </div>
@@ -963,16 +958,12 @@ export function LeadTraderDetailView({
                     <td
                       className="num-col"
                       style={{
-                        color: isFiniteNumber(pos.unrealized_pnl)
-                          ? isDisplayNonNegative(pos.unrealized_pnl, 2)
-                            ? 'var(--color-Buy)'
-                            : 'var(--color-Sell)'
-                          : 'var(--color-SecondaryText)',
+                        color: getSignedDisplayTone(pos.unrealized_pnl, 2, pos.roe_pct, 2).color,
                         fontWeight: 600,
                       }}
                     >
                       {isFiniteNumber(pos.unrealized_pnl)
-                        ? `${isDisplayNonNegative(pos.unrealized_pnl, 2) ? '+' : ''}${formatUsd(pos.unrealized_pnl)} USDT`
+                        ? `${getSignedDisplayTone(pos.unrealized_pnl, 2, pos.roe_pct, 2).prefix}${formatUsd(pos.unrealized_pnl)} USDT`
                         : '--'}{' '}
                       ({formatSignedPct(pos.roe_pct, 2)})
                     </td>
@@ -1036,19 +1027,20 @@ export function LeadTraderDetailView({
                     </div>
                   </div>
                   <div style={{ textAlign: 'right' }}>
-                    {isFiniteNumber(node.realized_pnl) && Math.abs(node.realized_pnl) > 1e-4 ? (
-                      <b
-                        style={{
-                          fontSize: 14,
-                          color: isDisplayNonNegative(node.realized_pnl, 2)
-                            ? 'var(--color-Buy)'
-                            : 'var(--color-Sell)',
-                        }}
-                      >
-                        已锁盈亏 {isDisplayNonNegative(node.realized_pnl, 2) ? '+' : ''}
-                        {formatUsd(node.realized_pnl)} USDT
-                      </b>
-                    ) : (
+                    {isFiniteNumber(node.realized_pnl) && Math.abs(node.realized_pnl) > 1e-4 ? (() => {
+                      const realizedTone = getSignedDisplayTone(node.realized_pnl, 2);
+                      return (
+                        <b
+                          style={{
+                            fontSize: 14,
+                            color: realizedTone.color,
+                          }}
+                        >
+                          已锁盈亏 {realizedTone.prefix}
+                          {formatUsd(node.realized_pnl)} USDT
+                        </b>
+                      );
+                    })() : (
                       <b>
                         持仓 {formatTimelinePositionQty(node.qty_before, node.symbol, node.side)} →{' '}
                         {formatTimelinePositionQty(node.qty_after, node.symbol, node.side)}
@@ -1104,15 +1096,11 @@ export function LeadTraderDetailView({
                     <td
                       className="num-col"
                       style={{
-                        color: isFiniteNumber(ph.closing_pnl)
-                          ? isDisplayNonNegative(ph.closing_pnl, 2)
-                            ? 'var(--color-Buy)'
-                            : 'var(--color-Sell)'
-                          : 'var(--color-SecondaryText)',
+                        color: getSignedDisplayTone(ph.closing_pnl, 2).color,
                       }}
                     >
                       {isFiniteNumber(ph.closing_pnl)
-                        ? `${isDisplayNonNegative(ph.closing_pnl, 2) ? '+' : ''}${formatUsd(ph.closing_pnl)} USDT`
+                        ? `${getSignedDisplayTone(ph.closing_pnl, 2).prefix}${formatUsd(ph.closing_pnl)} USDT`
                         : '--'}
                     </td>
                     <td><span className="micro-badge">{formatPositionStatus(ph.status)}</span></td>

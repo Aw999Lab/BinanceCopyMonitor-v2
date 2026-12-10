@@ -103,4 +103,15 @@ describe('priceFormat', () => {
     expect(formatSmartQty(0.004, 'MICROCOINUSDT', 1)).toBe('0.0040');
     expect(formatSmartQty(125000, '1000PEPEUSDT')).toBe('125,000');
   });
+
+  it('preserves integer-step qty precision, unlisted 3-decimal qty, and compact USD rounding carry (#429)', () => {
+    expect(formatSmartQty(500, 'DOGEUSDT')).toBe('500');
+    expect(formatSmartQty(50, '1000PEPEUSDT')).toBe('50');
+    expect(formatSmartQty(150.125, 'BCHUSDT')).toBe('150.125');
+    expect(formatSmartQty(0, 'BCHUSDT')).toBe('0.000');
+    expect(formatCompactUsd(999_999)).toBe('1.00M');
+    expect(formatCompactUsd(999_999_999)).toBe('1.00B');
+    expect(formatCompactUsd(999.6)).toBe('1.0K');
+    expect(formatCompactDollar(-999_999)).toBe('-$1.00M');
+  });
 });

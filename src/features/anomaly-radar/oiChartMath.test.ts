@@ -62,6 +62,12 @@ describe('oiChartMath', () => {
     expect(mid).toBe('$19.313B');
     expect(bot).toBe('$19.311B');
     expect(top).not.toBe(bot);
+
+    const [top2, mid2, bot2] = formatOiAxisLabels(5_006_000_000, 5_003_000_000, 5_000_000_000);
+    expect(top2).toBe('$5.006B');
+    expect(mid2).toBe('$5.003B');
+    expect(bot2).toBe('$5.000B');
+    expect(new Set([top2, mid2, bot2]).size).toBe(3);
   });
 
   it('centers flat OI series and computes accurate time span labels across 5m..4h ranges', () => {

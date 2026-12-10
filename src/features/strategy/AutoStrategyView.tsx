@@ -5,9 +5,12 @@ import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a
 import { HelpTip } from '../../design-system/HelpTip';
 import {
   formatLocaleNumber,
+  formatPct,
+  formatSignedPct,
   formatSmartPrice,
   formatSmartQty,
   formatTimeZh,
+  getSignedDisplayTone,
   isDisplayNonNegative,
   isDisplayZero,
   isFiniteNumber,
@@ -1238,23 +1241,20 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                           className="num-col"
                           style={{
                             padding: '8px 6px',
-                            color: isDisplayNonNegative(rep.total_return_pct, 2)
-                              ? 'var(--color-Buy)'
-                              : 'var(--color-Sell)',
+                            color: getSignedDisplayTone(rep.total_return_pct, 2).color,
                             fontWeight: 700,
                           }}
                         >
-                          {isDisplayNonNegative(rep.total_return_pct, 2) ? '+' : ''}
-                          {formatNum(rep.total_return_pct)}%
+                          {formatSignedPct(rep.total_return_pct, 2)}
                         </td>
                         <td className="num-col" style={{ padding: '8px 6px', color: 'var(--color-Sell)' }}>
                           {!isFiniteNumber(rep.max_drawdown_pct)
                             ? '--'
                             : isDisplayZero(rep.max_drawdown_pct, 2)
                               ? '0.00%'
-                              : `-${formatNum(Math.abs(rep.max_drawdown_pct))}%`}
+                              : formatPct(-Math.abs(rep.max_drawdown_pct), 2)}
                         </td>
-                        <td className="num-col" style={{ padding: '8px 6px' }}>{formatNum(rep.win_rate_pct, 1)}%</td>
+                        <td className="num-col" style={{ padding: '8px 6px' }}>{formatPct(rep.win_rate_pct, 1)}</td>
                         <td className="num-col" style={{ padding: '8px 6px' }}>
                           {rep.total_trades === 0
                             ? '--'
@@ -1302,9 +1302,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                     <polyline
                       fill="none"
                       stroke={
-                        isDisplayNonNegative(activeReport.total_return_pct, 2)
-                          ? 'var(--color-Buy)'
-                          : 'var(--color-Sell)'
+                        !isFiniteNumber(activeReport.total_return_pct)
+                          ? 'var(--color-SecondaryText)'
+                          : isDisplayNonNegative(activeReport.total_return_pct, 2)
+                            ? 'var(--color-Buy)'
+                            : 'var(--color-Sell)'
                       }
                       strokeWidth="2"
                       strokeLinecap="round"
@@ -1321,23 +1323,20 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   {activeReport.trades.length === 0 ? (
                     <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }}>本周期未触发达标开仓信号</div>
                   ) : (
-                    activeReport.trades.slice(-6).reverse().map((tr) => (
-                      <div key={tr.id} className="num" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, padding: '3px 0', borderBottom: '1px solid var(--color-Line)' }}>
-                        <span>
-                          {tr.side === 'Long' ? '多' : '空'} {tr.symbol} ({tr.close_reason})
-                        </span>
-                        <span
-                          style={{
-                            color: isDisplayNonNegative(tr.pnl_usdt, 2)
-                              ? 'var(--color-Buy)'
-                              : 'var(--color-Sell)',
-                          }}
-                        >
-                          {isDisplayNonNegative(tr.pnl_usdt, 2) ? '+' : ''}
-                          {formatNum(tr.pnl_usdt)}U ({formatNum(tr.pnl_pct, 1)}%)
-                        </span>
-                      </div>
-                    ))
+                    activeReport.trades.slice(-6).reverse().map((tr) => {
+                      const trTone = getSignedDisplayTone(tr.pnl_usdt, 2, tr.pnl_pct, 1);
+                      return (
+                        <div key={tr.id} className="num" style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, padding: '3px 0', borderBottom: '1px solid var(--color-Line)' }}>
+                          <span>
+                            {tr.side === 'Long' ? '多' : '空'} {tr.symbol} ({tr.close_reason})
+                          </span>
+                          <span style={{ color: trTone.color }}>
+                            {isFiniteNumber(tr.pnl_usdt) ? `${trTone.prefix}${formatNum(tr.pnl_usdt)}U` : '--'} (
+                            {formatPct(tr.pnl_pct, 1)})
+                          </span>
+                        </div>
+                      );
+                    })
                   )}
                 </div>
               </div>
@@ -1824,13 +1823,12 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                         className="num-col"
                         style={{
                           padding: '6px 4px',
-                          color: isDisplayNonNegative(pos.unrealized_pnl_usdt, 2)
-                            ? 'var(--color-Buy)'
-                            : 'var(--color-Sell)',
+                          color: getSignedDisplayTone(pos.unrealized_pnl_usdt, 2).color,
                         }}
                       >
-                        {isDisplayNonNegative(pos.unrealized_pnl_usdt, 2) ? '+' : ''}
-                        {formatNum(pos.unrealized_pnl_usdt)}U
+                        {isFiniteNumber(pos.unrealized_pnl_usdt)
+                          ? `${getSignedDisplayTone(pos.unrealized_pnl_usdt, 2).prefix}${formatNum(pos.unrealized_pnl_usdt)}U`
+                          : '--'}
                       </td>
                     </tr>
                   ))}
@@ -1852,13 +1850,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                     胜 {wins}/{portfolio.closed_trades.length} · 累计净盈亏{' '}
                     <span
                       style={{
-                        color: isDisplayNonNegative(totalPnl, 2)
-                          ? 'var(--color-Buy)'
-                          : 'var(--color-Sell)',
+                        color: getSignedDisplayTone(totalPnl, 2).color,
                         fontWeight: 700,
                       }}
                     >
-                      {isDisplayNonNegative(totalPnl, 2) ? '+' : ''}
+                      {getSignedDisplayTone(totalPnl, 2).prefix}
                       {formatNum(totalPnl)}U
                     </span>
                   </span>
@@ -1883,39 +1879,40 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                     </tr>
                   </thead>
                   <tbody>
-                    {portfolio.closed_trades.slice(0, 30).map((tr) => (
-                      <tr key={tr.id} style={{ borderBottom: '1px solid var(--color-Line)' }}>
-                        <td style={{ padding: '5px 4px', color: 'var(--color-TertiaryText)' }}>
-                          {formatShortDateTime(tr.closed_at_ms)}
-                        </td>
-                        <td style={{ padding: '5px 4px', fontWeight: 600 }}>
-                          {tr.symbol} ({tr.side === 'Long' ? '多' : '空'})
-                        </td>
-                        <td className="num-col" style={{ padding: '5px 4px' }}>
-                          {formatSmartPrice(tr.entry_price, undefined, tr.symbol)} →{' '}
-                          {formatSmartPrice(tr.exit_price, undefined, tr.symbol)}
-                        </td>
-                        <td className="num-col" style={{ padding: '5px 4px' }}>
-                          {formatSmartQty(tr.qty, tr.symbol)} · {tr.leverage}x
-                        </td>
-                        <td
-                          className="num-col"
-                          style={{
-                            padding: '5px 4px',
-                            color: isDisplayNonNegative(tr.pnl_usdt, 2)
-                              ? 'var(--color-Buy)'
-                              : 'var(--color-Sell)',
-                            fontWeight: 600,
-                          }}
-                        >
-                          {isDisplayNonNegative(tr.pnl_usdt, 2) ? '+' : ''}
-                          {formatNum(tr.pnl_usdt)}U ({formatNum(tr.pnl_pct, 1)}%)
-                        </td>
-                        <td style={{ padding: '5px 4px', color: 'var(--color-SecondaryText)' }}>
-                          {tr.close_reason}
-                        </td>
-                      </tr>
-                    ))}
+                    {portfolio.closed_trades.slice(0, 30).map((tr) => {
+                      const trTone = getSignedDisplayTone(tr.pnl_usdt, 2, tr.pnl_pct, 1);
+                      return (
+                        <tr key={tr.id} style={{ borderBottom: '1px solid var(--color-Line)' }}>
+                          <td style={{ padding: '5px 4px', color: 'var(--color-TertiaryText)' }}>
+                            {formatShortDateTime(tr.closed_at_ms)}
+                          </td>
+                          <td style={{ padding: '5px 4px', fontWeight: 600 }}>
+                            {tr.symbol} ({tr.side === 'Long' ? '多' : '空'})
+                          </td>
+                          <td className="num-col" style={{ padding: '5px 4px' }}>
+                            {formatSmartPrice(tr.entry_price, undefined, tr.symbol)} →{' '}
+                            {formatSmartPrice(tr.exit_price, undefined, tr.symbol)}
+                          </td>
+                          <td className="num-col" style={{ padding: '5px 4px' }}>
+                            {formatSmartQty(tr.qty, tr.symbol)} · {tr.leverage}x
+                          </td>
+                          <td
+                            className="num-col"
+                            style={{
+                              padding: '5px 4px',
+                              color: trTone.color,
+                              fontWeight: 600,
+                            }}
+                          >
+                            {isFiniteNumber(tr.pnl_usdt) ? `${trTone.prefix}${formatNum(tr.pnl_usdt)}U` : '--'} (
+                            {formatPct(tr.pnl_pct, 1)})
+                          </td>
+                          <td style={{ padding: '5px 4px', color: 'var(--color-SecondaryText)' }}>
+                            {tr.close_reason}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
