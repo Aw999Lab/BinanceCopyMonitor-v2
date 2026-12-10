@@ -6,6 +6,7 @@ const CHANNEL_LABEL_ZH: Record<string, string> = {
   WechatWxPusher: 'WxPusher 微信',
   VoicePhonePushPlus: 'PushPlus 语音电话',
   VoicePhoneMiaotixing: '喵提醒语音电话',
+  NtfyPush: 'ntfy 安卓免费强提醒',
   Popup: '本机置顶弹窗',
   TTS: '语音播报',
 };
@@ -16,6 +17,7 @@ const FIELD_LABEL_ZH: Record<string, string> = {
   wxpusher_app_token: 'WxPusher AppToken',
   wxpusher_uid: 'WxPusher UID',
   miaotixing_id: '喵提醒 ID',
+  ntfy_topic_url: 'ntfy 安卓频道',
 };
 
 /** Maps internal Rust `ChannelKind` / legacy channel identifiers into readable Chinese names. */

@@ -151,6 +151,12 @@ pub struct AppSettings {
     pub voice_phone_provider: VoicePhoneProvider,
     pub voice_phone_enabled: bool,
     pub personal_readonly_api_enabled: bool,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub ntfy_enabled: Option<bool>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub alert_sound_mode: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -167,6 +173,8 @@ impl Default for AppSettings {
             voice_phone_provider: VoicePhoneProvider::PushPlusVoice,
             voice_phone_enabled: false,
             personal_readonly_api_enabled: false,
+            ntfy_enabled: Some(false),
+            alert_sound_mode: Some("chime_and_voice".into()),
         }
     }
 }

@@ -68,6 +68,8 @@ const FALLBACK_SETTINGS: AppSettings = {
   voice_phone_provider: 'PushPlusVoice',
   voice_phone_enabled: false,
   personal_readonly_api_enabled: false,
+  ntfy_enabled: false,
+  alert_sound_mode: 'chime_and_voice',
 };
 
 let localSettings: AppSettings = { ...FALLBACK_SETTINGS };
@@ -121,6 +123,7 @@ const rawDefaultBridge: BcmBridge = {
       has_wxpusher_app_token: false,
       has_wxpusher_uid: false,
       has_miaotixing_id: false,
+      has_ntfy_topic_url: false,
       has_coinglass_api_key: false,
       has_binance_readonly_api_key: false,
       has_binance_readonly_api_secret: false,
@@ -132,6 +135,7 @@ const rawDefaultBridge: BcmBridge = {
       wxpusher_app_token_masked: '<empty>',
       wxpusher_uid_masked: '<empty>',
       miaotixing_id_masked: '<empty>',
+      ntfy_topic_url_masked: '<empty>',
       coinglass_api_key_masked: '<empty>',
       binance_readonly_api_key_masked: '<empty>',
       binance_readonly_api_secret_masked: '<empty>',

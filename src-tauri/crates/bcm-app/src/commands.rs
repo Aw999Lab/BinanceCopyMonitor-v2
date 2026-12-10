@@ -60,6 +60,7 @@ const ALLOWED_SECRET_KEYS: &[&str] = &[
     "wxpusher_app_token",
     "wxpusher_uid",
     "miaotixing_id",
+    "ntfy_topic_url",
     "coinglass_api_key",
     "binance_readonly_api_key",
     "binance_readonly_api_secret",
@@ -236,6 +237,9 @@ pub struct SecretStatus {
     pub has_wxpusher_uid: bool,
     pub has_miaotixing_id: bool,
     #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub has_ntfy_topic_url: Option<bool>,
+    #[serde(default)]
     pub has_coinglass_api_key: bool,
     #[serde(default)]
     pub has_binance_readonly_api_key: bool,
@@ -252,6 +256,9 @@ pub struct SecretStatus {
     pub wxpusher_app_token_masked: String,
     pub wxpusher_uid_masked: String,
     pub miaotixing_id_masked: String,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub ntfy_topic_url_masked: Option<String>,
     #[serde(default)]
     pub coinglass_api_key_masked: String,
     #[serde(default)]
@@ -3264,6 +3271,9 @@ impl AppCoreState {
             if key == "feishu_webhook" {
                 bcm_notify::channels::validate_feishu_webhook_url(trimmed)
                     .map_err(|e| e.to_string())?;
+            } else if key == "ntfy_topic_url" {
+                bcm_notify::channels::validate_ntfy_topic_url(trimmed)
+                    .map_err(|e| e.to_string())?;
             }
             storage
                 .set_secret(key, trimmed)
@@ -3296,6 +3306,7 @@ impl AppCoreState {
             wxpusher_app_token: self.read_secret_checked("wxpusher_app_token", &mut errors),
             wxpusher_uid: self.read_secret_checked("wxpusher_uid", &mut errors),
             miaotixing_id: self.read_secret_checked("miaotixing_id", &mut errors),
+            ntfy_topic_url: self.read_secret_checked("ntfy_topic_url", &mut errors),
         };
         Ok((secrets, errors))
     }
@@ -3341,6 +3352,11 @@ impl AppCoreState {
             secrets.miaotixing_id.as_deref().map(String::as_str),
             &decrypt_errors,
         );
+        let (has_ntfy_topic_url, ntfy_topic_url_masked) = mask_opt(
+            "ntfy_topic_url",
+            secrets.ntfy_topic_url.as_deref().map(String::as_str),
+            &decrypt_errors,
+        );
         let mut mask_key = |k: &str| -> (bool, String) {
             let val = self.read_secret_checked(k, &mut decrypt_errors);
             mask_opt(k, val.as_deref().map(String::as_str), &decrypt_errors)
@@ -3369,6 +3385,7 @@ impl AppCoreState {
             has_wxpusher_app_token,
             has_wxpusher_uid,
             has_miaotixing_id,
+            has_ntfy_topic_url: Some(has_ntfy_topic_url),
             has_coinglass_api_key,
             has_binance_readonly_api_key,
             has_binance_readonly_api_secret,
@@ -3380,6 +3397,7 @@ impl AppCoreState {
             wxpusher_app_token_masked,
             wxpusher_uid_masked,
             miaotixing_id_masked,
+            ntfy_topic_url_masked: Some(ntfy_topic_url_masked),
             coinglass_api_key_masked,
             binance_readonly_api_key_masked,
             binance_readonly_api_secret_masked,
@@ -3568,6 +3586,9 @@ impl AppCoreState {
                     {
                         Some(ChannelKind::VoicePhoneMiaotixing)
                     }
+                    "ntfy_topic_url" if settings.ntfy_enabled.unwrap_or(false) => {
+                        Some(ChannelKind::NtfyPush)
+                    }
                     _ => None,
                 };
                 if let Some(ch) = kind {
@@ -3632,6 +3653,7 @@ impl AppCoreState {
             ChannelKind::WechatPushPlus | ChannelKind::VoicePhonePushPlus => &["pushplus_token"],
             ChannelKind::WechatWxPusher => &["wxpusher_app_token", "wxpusher_uid"],
             ChannelKind::VoicePhoneMiaotixing => &["miaotixing_id"],
+            ChannelKind::NtfyPush => &["ntfy_topic_url"],
         };
         if let Some((failed_key, err)) = decrypt_errors
             .iter()

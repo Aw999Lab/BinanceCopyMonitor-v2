@@ -3,6 +3,7 @@ import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import { handleTablistKeyDown, trapFocusKeyDown } from '../../design-system/a11y';
 import { formatLocaleNumber, isFiniteNumber } from '../../utils/priceFormat';
+import { normalizeAlertSoundMode, playAlertAudio, stopAlertAudio } from '../../utils/alertAudio';
 import { prefersReducedMotion } from '../../utils/scroll';
 import {
   analyzeNetworkHealth,
@@ -149,6 +150,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const [pushplusInput, setPushplusInput] = useState('');
   const [feishuInput, setFeishuInput] = useState('');
   const [miaotixingInput, setMiaotixingInput] = useState('');
+  const [ntfyInput, setNtfyInput] = useState('');
   const [wxAppTokenInput, setWxAppTokenInput] = useState('');
   const [wxUidInput, setWxUidInput] = useState('');
   const [coinglassKeyInput, setCoinglassKeyInput] = useState('');
@@ -363,6 +365,16 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       '请输入喵提醒码 ID 后再保存',
       () => '喵提醒 ID 已加密保存',
       () => setMiaotixingInput(''),
+    );
+
+  const handleSaveNtfy = () =>
+    saveSingleSecret(
+      'ntfy_topic_url',
+      ntfyInput,
+      '请输入 ntfy 私密频道名（如 bcm-my-secret）或完整地址后再保存',
+      () => 'ntfy 安卓免费强提醒频道已加密保存',
+      () => setNtfyInput(''),
+      '保存 ntfy 频道失败',
     );
 
   const handleSaveWxPusher = async () => {
@@ -721,6 +733,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const voiceReady = settings.voice_phone_enabled && voiceSecretConfigured;
   const pushplusConfigured = Boolean(secretStatus?.has_pushplus_token);
   const miaotixingConfigured = Boolean(secretStatus?.has_miaotixing_id);
+  const ntfyConfigured = Boolean(secretStatus?.has_ntfy_topic_url);
   const feishuConfigured = Boolean(secretStatus?.has_feishu_webhook);
   const wxpusherConfigured = Boolean(
     secretStatus?.has_wxpusher_app_token && secretStatus?.has_wxpusher_uid,
@@ -1160,18 +1173,64 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 />
               </label>
               <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                <span>实时语音播报（文字转语音 TTS，默认开启）</span>
+                <span>声音与语音播报（默认清脆提示音 + 自然人声）</span>
                 <input
                   type="checkbox"
                   aria-label="自然语音 TTS 实时念单"
                   disabled={!settingsReady}
                   checked={settings.tts_enabled}
-                  onChange={(e) =>
-                    void applySettingsSafely({ tts_enabled: e.target.checked })
-                  }
+                  onChange={(e) => {
+                    if (!e.target.checked) stopAlertAudio();
+                    void applySettingsSafely({ tts_enabled: e.target.checked });
+                  }}
                   style={{ accentColor: '#FCD535', flexShrink: 0 }}
                 />
               </label>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                <select
+                  aria-label="声音提醒模式"
+                  disabled={!settingsReady || !settings.tts_enabled}
+                  value={normalizeAlertSoundMode(settings.alert_sound_mode)}
+                  onChange={(e) =>
+                    void applySettingsSafely({ alert_sound_mode: e.target.value })
+                  }
+                  style={{
+                    flex: '1 1 180px',
+                    height: 34,
+                    borderRadius: 6,
+                    border: '1px solid var(--color-Line)',
+                    background: 'var(--color-Input)',
+                    color: 'var(--color-PrimaryText)',
+                    padding: '0 8px',
+                    fontSize: 12,
+                  }}
+                >
+                  <option value="chime_and_voice">清脆叮咚 + 自然人声（推荐）</option>
+                  <option value="chime_only">仅清脆提示音（最安静）</option>
+                  <option value="urgent_alarm">紧急强响铃 + 自然人声</option>
+                  <option value="voice_only">仅自然人声播报</option>
+                </select>
+                <button
+                  type="button"
+                  className="bn-btn-gray"
+                  disabled={!settingsReady}
+                  onClick={() =>
+                    playAlertAudio(
+                      {
+                        title: 'BTCUSDT 点位预警演示',
+                        summary: '比特币已触发预设价格，请及时确认行情。',
+                        symbol: 'BTCUSDT',
+                      },
+                      settings.alert_sound_mode,
+                    )
+                  }
+                >
+                  试听声音
+                </button>
+                <button type="button" className="bn-btn-gray" onClick={() => stopAlertAudio()}>
+                  停止
+                </button>
+              </div>
               <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span>
                   个人微信推送 (PushPlus)
@@ -1311,6 +1370,65 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               </div>
               <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
                 获取方式：WxPusher 后台创建应用获得 AppToken，关注对应公众号后复制个人 UID。
+              </div>
+
+              <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginTop: 4 }}>
+                <span>
+                  安卓 0 元免费强叫醒 · ntfy（替代付费语音电话 · 当前：{formatSecretStatusLabel(secretStatus?.ntfy_topic_url_masked)}）
+                  <span style={{ display: 'block', fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                    紧急点位按最高优先级（urgent）推送，安卓端可直接触发长响铃与震动
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  aria-label="开启安卓 ntfy 免费强提醒"
+                  disabled={!settingsReady}
+                  checked={Boolean(settings.ntfy_enabled)}
+                  onChange={(e) =>
+                    void applySettingsSafely({ ntfy_enabled: e.target.checked })
+                  }
+                  style={{ accentColor: '#FCD535', flexShrink: 0 }}
+                />
+              </label>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
+                  <input
+                    type="password"
+                    aria-label="ntfy 私密频道名或地址"
+                    placeholder="输入私密频道名（如 bcm-my-secret）或 https://ntfy.sh/..."
+                    value={ntfyInput}
+                    onChange={(e) => setNtfyInput(e.target.value)}
+                  />
+                </div>
+                <button type="button" className="bn-btn-gray" onClick={() => void handleSaveNtfy()}>
+                  保存 ntfy 配置
+                </button>
+                {ntfyConfigured && (
+                  <button
+                    type="button"
+                    className="bn-btn-gray"
+                    aria-label="清除 ntfy 配置"
+                    onClick={() => void clearSecrets(['ntfy_topic_url'], '已清除 ntfy 频道配置')}
+                  >
+                    清除
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={ntfyConfigured && settings.ntfy_enabled ? 'bn-btn-yellow' : 'bn-btn-gray'}
+                  disabled={!ntfyConfigured}
+                  title={!ntfyConfigured ? '请先保存 ntfy 私密频道名或地址' : undefined}
+                  style={{
+                    opacity: ntfyConfigured ? 1 : 0.55,
+                    cursor: ntfyConfigured ? 'pointer' : 'not-allowed',
+                  }}
+                  onClick={() => void handleTestChannel('NtfyPush')}
+                >
+                  发送安卓强提醒测试
+                </button>
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}>
+                0 元配对方法：安卓安装开源 ntfy App → 订阅同名私密频道（建议随机长串如 bcm-你的暗号）→ 将频道铃声设为强提醒。
               </div>
             </div>
 

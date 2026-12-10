@@ -1485,6 +1485,7 @@ mod tests {
             voice_phone_provider: VoicePhoneProvider::Miaotixing,
             voice_phone_enabled: true,
             personal_readonly_api_enabled: false,
+            ..AppSettings::default()
         };
         store.save_settings(&custom).expect("save settings");
         drop(store);

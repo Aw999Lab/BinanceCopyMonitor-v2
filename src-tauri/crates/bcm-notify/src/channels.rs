@@ -10,6 +10,7 @@ fn field_label_zh(name: &str) -> &str {
         "wxpusher_app_token" => "WxPusher AppToken",
         "wxpusher_uid" => "WxPusher UID",
         "miaotixing_id" => "喵提醒 ID",
+        "ntfy_topic_url" => "ntfy 安卓频道",
         other => other,
     }
 }
@@ -66,6 +67,53 @@ pub fn validate_feishu_webhook_url(raw: &str) -> Result<String, NotifyError> {
     Ok(trimmed.to_string())
 }
 
+/// Validates an ntfy topic shorthand (e.g. `bcm-my-secret`) or full HTTPS/loopback topic URL,
+/// returning `(server_root_url, topic_name)`.
+pub fn validate_ntfy_topic_url(raw: &str) -> Result<(String, String), NotifyError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(NotifyError::InvalidConfig(
+            "ntfy 安卓频道不能为空，请先填写私密频道名或完整地址".into(),
+        ));
+    }
+    if !trimmed.contains("://") {
+        let valid_short = (3..=64).contains(&trimmed.len())
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !valid_short {
+            return Err(NotifyError::InvalidConfig(
+                "ntfy 频道名格式无效：请填写 3–64 位字母/数字/-/_（如 bcm-my-secret），或完整 https://ntfy.sh/... 地址".into(),
+            ));
+        }
+        return Ok(("https://ntfy.sh".to_string(), trimmed.to_string()));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
+        NotifyError::InvalidConfig(format!(
+            "ntfy 频道地址格式无效（{e}），请核对完整 https:// 地址或直接填写频道名"
+        ))
+    })?;
+    bcm_core::validate_https_or_loopback_parts(
+        parsed.scheme(),
+        parsed.host_str(),
+        !parsed.username().is_empty() || parsed.password().is_some(),
+        "ntfy 频道地址",
+    )
+    .map_err(NotifyError::InvalidConfig)?;
+
+    let topic = parsed.path().trim_matches('/');
+    if topic.is_empty() || topic.contains('/') || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(NotifyError::InvalidConfig(
+            "ntfy 频道地址末尾必须只包含单个频道名（例如 https://ntfy.sh/你的私密频道）".into(),
+        ));
+    }
+    let origin = parsed.origin().ascii_serialization();
+    if !origin.starts_with("http://") && !origin.starts_with("https://") {
+        return Err(NotifyError::InvalidConfig("ntfy 频道地址缺少有效的服务器源".into()));
+    }
+    Ok((origin, topic.to_string()))
+}
+
 pub fn validate_channel_credentials(
     kind: ChannelKind,
     secrets: &ChannelSecrets,
@@ -90,6 +138,11 @@ pub fn validate_channel_credentials(
         }
         ChannelKind::VoicePhoneMiaotixing => {
             require_non_blank(secrets.miaotixing_id.as_deref(), "miaotixing_id")?;
+            Ok(())
+        }
+        ChannelKind::NtfyPush => {
+            let raw = require_non_blank(secrets.ntfy_topic_url.as_deref(), "ntfy_topic_url")?;
+            validate_ntfy_topic_url(raw)?;
             Ok(())
         }
     }
@@ -211,6 +264,44 @@ pub async fn send_channel_payload(
                 .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code"], &[0, 200]).await
         }
+        ChannelKind::NtfyPush => {
+            let raw = secrets
+                .ntfy_topic_url
+                .as_deref()
+                .map(String::as_str)
+                .unwrap_or("")
+                .trim();
+            let (server_root, topic) = validate_ntfy_topic_url(raw)?;
+            let priority = if event.severity == AlertSeverity::CriticalPhone {
+                5
+            } else {
+                4
+            };
+            let tags: &[&str] = if event.severity == AlertSeverity::CriticalPhone {
+                &["rotating_light", "bell"]
+            } else {
+                &["chart_with_upwards_trend"]
+            };
+            let body = json!({
+                "topic": topic,
+                "title": truncate_chars(&event.title, 120),
+                "message": truncate_chars(&event.summary, 600),
+                "priority": priority,
+                "tags": tags
+            });
+            let resp = http
+                .send_request_with_fallback(&server_root, |c| c.post(&server_root).json(&body))
+                .await
+                .map_err(map_reqwest_err)?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(NotifyError::HttpFailed(format!(
+                    "ntfy 推送返回异常状态（HTTP {}），请核对频道名称或网络连通性",
+                    status.as_u16()
+                )));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -325,5 +416,20 @@ mod tests {
             .expect("markdown content");
         assert!(content.contains("紧急强提醒（电话）"), "expected Chinese label: {content}");
         assert!(!content.contains("CriticalPhone"), "must not leak Debug enum: {content}");
+    }
+
+    #[test]
+    fn test_validate_ntfy_topic_url_accepts_shorthand_and_rejects_bad_paths() {
+        assert_eq!(
+            validate_ntfy_topic_url("bcm-my-alert_01").unwrap(),
+            ("https://ntfy.sh".to_string(), "bcm-my-alert_01".to_string())
+        );
+        assert_eq!(
+            validate_ntfy_topic_url("https://ntfy.sh/btc-signal").unwrap(),
+            ("https://ntfy.sh".to_string(), "btc-signal".to_string())
+        );
+        assert!(validate_ntfy_topic_url("ab").is_err());
+        assert!(validate_ntfy_topic_url("https://ntfy.sh/").is_err());
+        assert!(validate_ntfy_topic_url("https://ntfy.sh/a/b").is_err());
     }
 }

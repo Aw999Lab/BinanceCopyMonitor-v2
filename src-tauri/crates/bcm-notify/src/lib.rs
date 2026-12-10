@@ -40,6 +40,7 @@ pub enum ChannelKind {
     WechatWxPusher,
     VoicePhonePushPlus,
     VoicePhoneMiaotixing,
+    NtfyPush,
 }
 
 impl ChannelKind {
@@ -51,6 +52,7 @@ impl ChannelKind {
             Self::WechatWxPusher => "WxPusher 微信",
             Self::VoicePhonePushPlus => "PushPlus 语音电话",
             Self::VoicePhoneMiaotixing => "喵提醒语音电话",
+            Self::NtfyPush => "ntfy 安卓免费强提醒",
         }
     }
 }
@@ -64,6 +66,7 @@ pub struct ChannelSecrets {
     pub wxpusher_app_token: Option<Zeroizing<String>>,
     pub wxpusher_uid: Option<Zeroizing<String>>,
     pub miaotixing_id: Option<Zeroizing<String>>,
+    pub ntfy_topic_url: Option<Zeroizing<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +184,7 @@ impl NotificationBus {
     }
 
     pub fn new_with_endpoints_no_proxy(endpoints: NotifyEndpointOverrides) -> Self {
+        ensure_rustls_provider();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .connect_timeout(Duration::from_secs(3))
@@ -281,6 +285,9 @@ impl NotificationBus {
         }
         if settings.wxpusher_enabled {
             msg_channels.push(ChannelKind::WechatWxPusher);
+        }
+        if settings.ntfy_enabled.unwrap_or(false) {
+            msg_channels.push(ChannelKind::NtfyPush);
         }
 
         let http = self.http_clients();
@@ -769,6 +776,7 @@ mod tests {
         assert_eq!(ChannelKind::WechatWxPusher.label_zh(), "WxPusher 微信");
         assert_eq!(ChannelKind::VoicePhonePushPlus.label_zh(), "PushPlus 语音电话");
         assert_eq!(ChannelKind::VoicePhoneMiaotixing.label_zh(), "喵提醒语音电话");
+        assert_eq!(ChannelKind::NtfyPush.label_zh(), "ntfy 安卓免费强提醒");
 
         let (empty_url, _, _) = spawn_capture_server("200 OK", "", Duration::ZERO).await;
         let bus = NotificationBus::new_with_endpoints_no_proxy(NotifyEndpointOverrides {
@@ -866,5 +874,56 @@ mod tests {
         assert!(res2.is_ok(), "direct notify failed: {res2:?}");
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
         assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_ntfy_push_validates_topic_and_dispatches_urgent_utf8_json_payload() {
+        let (ntfy_url, hits, bodies) = spawn_capture_server("200 OK", r#"{"id":"ok1"}"#, Duration::ZERO).await;
+        let bus = NotificationBus::new_with_endpoints_no_proxy(NotifyEndpointOverrides::default());
+
+        let invalid_err = bus
+            .send_test(
+                ChannelKind::NtfyPush,
+                &ChannelSecrets {
+                    ntfy_topic_url: Some(Zeroizing::new("http://evil.example.com/my-topic".into())),
+                    ..ChannelSecrets::default()
+                },
+            )
+            .await
+            .expect_err("non-https remote ntfy URL must fail")
+            .to_string();
+        assert!(invalid_err.contains("HTTPS") || invalid_err.contains("https"), "got: {invalid_err}");
+
+        let settings = AppSettings {
+            ntfy_enabled: Some(true),
+            ..AppSettings::default()
+        };
+        let secrets = ChannelSecrets {
+            ntfy_topic_url: Some(Zeroizing::new(format!("{ntfy_url}/bcm-android-test"))),
+            ..ChannelSecrets::default()
+        };
+
+        let mut ev = sample_event(AlertSeverity::CriticalPhone, "BTCUSDT:urgent");
+        ev.title = "比特币突破预警".into();
+        ev.summary = "价格已站上关键位，安卓端立即强响铃".into();
+        let out = bus.dispatch(&ev, &settings, &secrets).await;
+        assert!(out.errors.is_empty(), "errors: {:?}", out.errors);
+        assert_eq!(out.delivered, vec![ChannelKind::NtfyPush]);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let payload: serde_json::Value =
+            serde_json::from_str(&bodies.lock().unwrap()[0]).expect("ntfy json payload");
+        assert_eq!(payload["topic"], "bcm-android-test");
+        assert_eq!(payload["title"], "比特币突破预警");
+        assert_eq!(payload["priority"], 5);
+        assert_eq!(payload["tags"], serde_json::json!(["rotating_light", "bell"]));
+
+        let mut info_ev = sample_event(AlertSeverity::Important, "ETHUSDT:move");
+        info_ev.title = "以太坊异动".into();
+        let out2 = bus.dispatch(&info_ev, &settings, &secrets).await;
+        assert!(out2.errors.is_empty(), "errors: {:?}", out2.errors);
+        let payload2: serde_json::Value =
+            serde_json::from_str(&bodies.lock().unwrap()[1]).expect("ntfy json payload 2");
+        assert_eq!(payload2["priority"], 4);
     }
 }

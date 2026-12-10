@@ -200,6 +200,7 @@ export type SecretKey =
   | 'wxpusher_app_token'
   | 'wxpusher_uid'
   | 'miaotixing_id'
+  | 'ntfy_topic_url'
   | 'coinglass_api_key'
   | 'binance_readonly_api_key'
   | 'binance_readonly_api_secret'

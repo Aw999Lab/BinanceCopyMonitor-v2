@@ -43,6 +43,7 @@ import {
 } from './features/futures/FuturesWorkspaceView';
 import type { DrawerTabKind } from './features/settings/NotificationAndNetDrawer';
 import { analyzeNetworkHealth } from './features/settings/networkDiagnostics';
+import { playAlertAudio } from './utils/alertAudio';
 import type { SquareViewContext } from './features/square/SquareView';
 import type { StrategyViewCache } from './features/strategy/AutoStrategyView';
 import { createAnomalyStore } from './stores/anomalyStore';
@@ -129,6 +130,8 @@ const INITIAL_SETTINGS: AppSettings = {
   voice_phone_provider: 'PushPlusVoice',
   voice_phone_enabled: false,
   personal_readonly_api_enabled: false,
+  ntfy_enabled: false,
+  alert_sound_mode: 'chime_and_voice',
 };
 
 const TAPE_SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'DOGEUSDT', 'XRPUSDT', 'SUIUSDT'];
@@ -143,19 +146,6 @@ function calcChangePct(tick: TickerTick): number {
   }
   const pct = ((tick.last_price - tick.open_price) / tick.open_price) * 100;
   return Number.isFinite(pct) ? pct : 0;
-}
-
-function speakAlertIfAvailable(ev: AlertEvent) {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-  try {
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(`${ev.title}。${ev.summary}`);
-    utter.lang = 'zh-CN';
-    utter.rate = 1.1;
-    window.speechSynthesis.speak(utter);
-  } catch {
-    // Ignore environments without speech engine
-  }
 }
 
 const MAX_FUTURES_MARKET_CACHE_ENTRIES = 16;
@@ -811,7 +801,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           setActiveToast({ event: ev, explicitDemo: isExplicitDemo });
         }
         if (settingsRef.current.tts_enabled) {
-          speakAlertIfAvailable(ev);
+          playAlertAudio(ev, settingsRef.current.alert_sound_mode);
         }
         const alertsSeq = ++alertsSeqRef.current;
         void bridge
