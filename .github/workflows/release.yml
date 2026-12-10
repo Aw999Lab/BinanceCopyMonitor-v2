@@ -90,7 +90,7 @@ jobs:
         if: matrix.arch == 'amd64'
         shell: pwsh
         run: |
-          ./scripts/dogfood/launch-smoke.ps1 -Sandbox -Exe "dist-release/BinanceCopyMonitor-v2-windows-amd64.exe" -Seconds 15 -StopAfterSmoke -Port 9334
+          ./scripts/dogfood/launch-smoke.ps1 -Sandbox -Exe "dist-release/BinanceCopyMonitor-v2-windows-amd64.exe" -Seconds 20 -StopAfterSmoke -Port 9334
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify Windows amd64 NSIS Installer Silent Install & Smoke Launch
@@ -107,7 +107,7 @@ jobs:
             throw "NSIS installed executable missing at $installedExe"
           }
           try {
-            ./scripts/dogfood/launch-smoke.ps1 -Sandbox -Exe $installedExe -Seconds 12 -StopAfterSmoke -Port 9335
+            ./scripts/dogfood/launch-smoke.ps1 -Sandbox -Exe $installedExe -Seconds 20 -StopAfterSmoke -Port 9335
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             $uninstaller = Join-Path $env:LOCALAPPDATA "BCM Terminal\uninstall.exe"

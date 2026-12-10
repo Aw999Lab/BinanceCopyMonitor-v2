@@ -107,42 +107,81 @@ $prevBcmProfile = $env:BCM_PROFILE
 $dogfoodWebViewDir = Join-Path $RepoRoot "dogfood-runs\webview2-$Port"
 New-Item -ItemType Directory -Force -Path $dogfoodWebViewDir | Out-Null
 
+$webviewArgsValue = if ($Sandbox) {
+    "--remote-debugging-port=$Port --disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows"
+} else {
+    "--remote-debugging-port=$Port"
+}
 if ($Sandbox) {
     $env:BCM_PROFILE = if ($StopAfterSmoke -or $Port -ne 9333) { "dogfood-smoke-$Port" } else { "dogfood" }
-    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port --disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows"
-} else {
-    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port"
 }
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $webviewArgsValue
 $env:WEBVIEW2_USER_DATA_FOLDER = $dogfoodWebViewDir
 $launchStart = Get-Date
 
-$proc = $null
-try {
-    Write-Host "==> Launching $ExePath (sandbox=$Sandbox) with CDP port $Port (observing ${Seconds}s)..." -ForegroundColor Cyan
-    $proc = Start-Process -FilePath $ExePath `
-        -RedirectStandardOutput $stdoutFile `
-        -RedirectStandardError $stderrFile `
-        -PassThru
-    if ($Sandbox -and -not $StopAfterSmoke -and $proc) {
-        Write-SandboxInstance -RepoRoot $RepoRoot -ProcessId $proc.Id -Port $Port -ExePath $ExePath
+function Test-WindowsAdministrator {
+    if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
+        return $false
     }
-} finally {
-    if ($null -eq $prevWebViewArgs) {
-        Remove-Item Env:\WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
-    } else {
-        $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $prevWebViewArgs
-    }
-    if ($null -eq $prevWebViewData) {
-        Remove-Item Env:\WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
-    } else {
-        $env:WEBVIEW2_USER_DATA_FOLDER = $prevWebViewData
-    }
-    if ($null -eq $prevBcmProfile) {
-        Remove-Item Env:\BCM_PROFILE -ErrorAction SilentlyContinue
-    } else {
-        $env:BCM_PROFILE = $prevBcmProfile
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
     }
 }
+
+function Set-CiElevatedWebView2Policy {
+    param(
+        [string[]]$AppIds,
+        [string]$AdditionalBrowserArguments,
+        [string]$UserDataFolder,
+        [System.Collections.Generic.List[object]]$Snapshots
+    )
+    $entries = @(
+        @{ KeyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'; Value = $AdditionalBrowserArguments },
+        @{ KeyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\UserDataFolder'; Value = $UserDataFolder }
+    )
+    foreach ($entry in $entries) {
+        $keyPath = $entry.KeyPath
+        if (-not (Test-Path -LiteralPath $keyPath)) {
+            New-Item -Path $keyPath -Force | Out-Null
+        }
+        foreach ($appId in $AppIds) {
+            if ([string]::IsNullOrWhiteSpace($appId)) { continue }
+            $existing = Get-ItemProperty -LiteralPath $keyPath -Name $appId -ErrorAction SilentlyContinue
+            $hadVal = ($null -ne $existing)
+            $prevVal = if ($hadVal) { $existing.$appId } else { $null }
+            $Snapshots.Add([pscustomobject]@{
+                KeyPath   = $keyPath
+                Name      = $appId
+                HadValue  = $hadVal
+                PrevValue = $prevVal
+            })
+            New-ItemProperty -Path $keyPath -Name $appId -Value $entry.Value -PropertyType String -Force | Out-Null
+        }
+    }
+}
+
+function Restore-CiElevatedWebView2Policy {
+    param([System.Collections.Generic.List[object]]$Snapshots)
+    if ($null -eq $Snapshots) { return }
+    foreach ($snap in $Snapshots) {
+        if ($null -eq $snap) { continue }
+        if ($snap.HadValue) {
+            New-ItemProperty -Path $snap.KeyPath -Name $snap.Name -Value $snap.PrevValue -PropertyType String -Force -ErrorAction SilentlyContinue | Out-Null
+        } else {
+            Remove-ItemProperty -LiteralPath $snap.KeyPath -Name $snap.Name -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+$policySnapshots = [System.Collections.Generic.List[object]]::new()
+$proc = $null
+$cdpVerified = $false
+$cdpOutput = ""
+$failedReason = $null
 
 function Stop-SmokeTargetAndWebView {
     param($AppProc, [int]$TargetPort)
@@ -178,63 +217,98 @@ function Invoke-CdpHealthCheck {
     }
 }
 
-$cdpVerified = $false
-$cdpOutput = ""
-$failedReason = $null
-
-for ($elapsed = 1; $elapsed -le $Seconds; $elapsed++) {
-    Start-Sleep -Seconds 1
-    $proc.Refresh()
-    if ($proc.HasExited) {
-        $failedReason = "Process exited prematurely at ${elapsed}s with exit code $($proc.ExitCode)"
-        break
+try {
+    if ($Sandbox -and ($env:GITHUB_ACTIONS -eq 'true') -and (Test-WindowsAdministrator)) {
+        Write-Host "==> Elevated CI runner detected; applying temporary HKLM WebView2 policy for $ExeName (port=$Port)..." -ForegroundColor Cyan
+        Set-CiElevatedWebView2Policy `
+            -AppIds @($ExeName, "com.bcm.terminal") `
+            -AdditionalBrowserArguments $webviewArgsValue `
+            -UserDataFolder $dogfoodWebViewDir `
+            -Snapshots $policySnapshots
+    }
+    try {
+        Write-Host "==> Launching $ExePath (sandbox=$Sandbox) with CDP port $Port (observing ${Seconds}s)..." -ForegroundColor Cyan
+        $proc = Start-Process -FilePath $ExePath `
+            -RedirectStandardOutput $stdoutFile `
+            -RedirectStandardError $stderrFile `
+            -PassThru
+        if ($Sandbox -and -not $StopAfterSmoke -and $proc) {
+            Write-SandboxInstance -RepoRoot $RepoRoot -ProcessId $proc.Id -Port $Port -ExePath $ExePath
+        }
+    } finally {
+        if ($null -eq $prevWebViewArgs) {
+            Remove-Item Env:\WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS -ErrorAction SilentlyContinue
+        } else {
+            $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $prevWebViewArgs
+        }
+        if ($null -eq $prevWebViewData) {
+            Remove-Item Env:\WEBVIEW2_USER_DATA_FOLDER -ErrorAction SilentlyContinue
+        } else {
+            $env:WEBVIEW2_USER_DATA_FOLDER = $prevWebViewData
+        }
+        if ($null -eq $prevBcmProfile) {
+            Remove-Item Env:\BCM_PROFILE -ErrorAction SilentlyContinue
+        } else {
+            $env:BCM_PROFILE = $prevBcmProfile
+        }
     }
 
-    if (Test-Path $stderrFile) {
-        $liveStderr = Get-Content $stderrFile -Raw -ErrorAction SilentlyContinue
-        if ($liveStderr -match "panicked at|there is no reactor running|fatal runtime error") {
-            $failedReason = "Detected panic in stderr while running at ${elapsed}s"
+    for ($elapsed = 1; $elapsed -le $Seconds; $elapsed++) {
+        Start-Sleep -Seconds 1
+        $proc.Refresh()
+        if ($proc.HasExited) {
+            $failedReason = "Process exited prematurely at ${elapsed}s with exit code $($proc.ExitCode)"
             break
         }
+
+        if (Test-Path $stderrFile) {
+            $liveStderr = Get-Content $stderrFile -Raw -ErrorAction SilentlyContinue
+            if ($liveStderr -match "panicked at|there is no reactor running|fatal runtime error") {
+                $failedReason = "Detected panic in stderr while running at ${elapsed}s"
+                break
+            }
+        }
+
+        if (-not $cdpVerified -and $elapsed -ge 4 -and (Test-CdpListening -CdpPort $Port)) {
+            $res = Invoke-CdpHealthCheck -NodeExe $nodePath -CdpPort $Port -TimeoutMs 8000 -AppProc $proc
+            if ($res.Ok) {
+                $cdpVerified = $true
+                $cdpOutput = $res.Output
+                Write-Host "==> CDP DOM check passed at ${elapsed}s: $cdpOutput" -ForegroundColor Green
+            }
+        }
     }
 
-    if (-not $cdpVerified -and $elapsed -ge 4 -and (Test-CdpListening -CdpPort $Port)) {
-        $res = Invoke-CdpHealthCheck -NodeExe $nodePath -CdpPort $Port -TimeoutMs 8000 -AppProc $proc
-        if ($res.Ok) {
-            $cdpVerified = $true
+    if (-not $failedReason -and -not $cdpVerified) {
+        if (Test-CdpListening -CdpPort $Port) {
+            $res = Invoke-CdpHealthCheck -NodeExe $nodePath -CdpPort $Port -TimeoutMs 8000 -AppProc $proc
             $cdpOutput = $res.Output
-            Write-Host "==> CDP DOM check passed at ${elapsed}s: $cdpOutput" -ForegroundColor Green
+            if ($res.Ok) {
+                $cdpVerified = $true
+                Write-Host "==> CDP DOM check passed: $cdpOutput" -ForegroundColor Green
+            }
+        }
+        if (-not $cdpVerified) {
+            if ($CdpBestEffort) {
+                Write-Warning "CDP endpoint 127.0.0.1:$Port did not respond in CdpBestEffort mode, but process PID=$($proc.Id) survived ${Seconds}s."
+            } else {
+                $failedReason = "CDP endpoint 127.0.0.1:$Port unreachable or #root empty after ${Seconds}s. Details: $cdpOutput"
+            }
         }
     }
-}
 
-if (-not $failedReason -and -not $cdpVerified) {
-    if (Test-CdpListening -CdpPort $Port) {
-        $res = Invoke-CdpHealthCheck -NodeExe $nodePath -CdpPort $Port -TimeoutMs 8000 -AppProc $proc
-        $cdpOutput = $res.Output
-        if ($res.Ok) {
-            $cdpVerified = $true
-            Write-Host "==> CDP DOM check passed: $cdpOutput" -ForegroundColor Green
+    if ($StopAfterSmoke -or $failedReason) {
+        Stop-SmokeTargetAndWebView -AppProc $proc -TargetPort $Port
+    }
+    if ($StopAfterSmoke) {
+        $ownedPid = if ($proc) { [int]$proc.Id } else { 0 }
+        Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port -TargetPid $ownedPid
+        if ($Port -ne 9333 -and (Test-Path -LiteralPath $dogfoodWebViewDir)) {
+            Remove-Item -LiteralPath $dogfoodWebViewDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
-    if (-not $cdpVerified) {
-        if ($CdpBestEffort) {
-            Write-Warning "CDP endpoint 127.0.0.1:$Port did not respond in CdpBestEffort mode, but process PID=$($proc.Id) survived ${Seconds}s."
-        } else {
-            $failedReason = "CDP endpoint 127.0.0.1:$Port unreachable or #root empty after ${Seconds}s. Details: $cdpOutput"
-        }
-    }
-}
-
-if ($StopAfterSmoke -or $failedReason) {
-    Stop-SmokeTargetAndWebView -AppProc $proc -TargetPort $Port
-}
-if ($StopAfterSmoke) {
-    $ownedPid = if ($proc) { [int]$proc.Id } else { 0 }
-    Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port -TargetPid $ownedPid
-    if ($Port -ne 9333 -and (Test-Path -LiteralPath $dogfoodWebViewDir)) {
-        Remove-Item -LiteralPath $dogfoodWebViewDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
+} finally {
+    Restore-CiElevatedWebView2Policy -Snapshots $policySnapshots
 }
 
 if ($failedReason) {
