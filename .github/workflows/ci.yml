@@ -192,10 +192,19 @@ jobs:
           cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-pc-windows-msvc -p bcm-app --bin binance-copy-monitor --release --features custom-protocol
 
   verify-linux:
-    name: Linux (Ubuntu WebKitGTK) Gates
+    name: Linux (${{ matrix.arch }} Ubuntu WebKitGTK) Gates
     needs: [detect-changes, verify-frontend]
     if: needs.detect-changes.outputs.run_rust == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-22.04
+          - arch: arm64
+            os: ubuntu-22.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -222,6 +231,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "src-tauri -> target"
+          key: ci-linux-${{ matrix.arch }}
 
       - name: Download prebuilt frontend dist
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -365,7 +375,19 @@ jobs:
           cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --workspace --lib
           cargo clippy --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --workspace --lib -- -D warnings
           cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android -p bcm-app --lib --release --features custom-protocol
-          npx tauri android init --ci --skip-targets-install
+          bash scripts/configure-gradle-network.sh
+          for attempt in 1 2 3; do
+            if npx tauri android init --ci --skip-targets-install; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::tauri android init failed after 3 attempts" >&2
+              exit 1
+            fi
+            SLEEP_SEC=$((attempt * 15))
+            echo "tauri android init attempt $attempt failed; retrying in ${SLEEP_SEC}s..."
+            sleep "$SLEEP_SEC"
+          done
           CFG_SKIP_BUILD='{"build":{"beforeBuildCommand":""}}'
           for attempt in 1 2 3; do
             if npx tauri android build --apk --target aarch64 --ci -c "$CFG_SKIP_BUILD"; then

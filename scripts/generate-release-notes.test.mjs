@@ -75,6 +75,12 @@ describe('generate-release-notes', () => {
       const commits = [
         { sha: '0000001', subject: 'chore(audit): 夜间自动体检记录' },
         { sha: '0000002', subject: 'perf(scripts): 优化内部脚本' },
+        { sha: '0000003', subject: 'test: 补充单元测试' },
+        { sha: '0000004', subject: 'ci(linux): 调整流水线' },
+        { sha: '0000005', subject: 'docs(lessons): 更新游标' },
+        { sha: '0000006', subject: 'docs,test,ui: 同步文档与截图' },
+        { sha: '0000007', subject: 'refactor(core): 内部结构整理' },
+        { sha: '0000008', subject: 'style: 代码格式化' },
         ...Array.from({ length: 33 }, (_, i) => ({
           sha: `abc00${String(i).padStart(2, '0')}`,
           subject: `fix(ui): 用户可见体验改进 #${i + 1}`,
@@ -89,6 +95,12 @@ describe('generate-release-notes', () => {
 
       expect(notes).not.toContain('chore(audit):');
       expect(notes).not.toContain('perf(scripts):');
+      expect(notes).not.toContain('test: 补充单元测试');
+      expect(notes).not.toContain('ci(linux):');
+      expect(notes).not.toContain('docs(lessons):');
+      expect(notes).not.toContain('docs,test,ui:');
+      expect(notes).not.toContain('refactor(core):');
+      expect(notes).not.toContain('style: 代码格式化');
       expect(notes).toContain('用户可见体验改进 #30');
       expect(notes).not.toContain('用户可见体验改进 #31');
       expect(notes).toContain('另有 3 条提交未展开');
