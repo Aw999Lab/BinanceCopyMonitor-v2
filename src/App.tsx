@@ -167,6 +167,25 @@ function isSameProxyMode(a: AppSettings['proxy_mode'], b: AppSettings['proxy_mod
   return true;
 }
 
+function areEndpointListsEqual(a: EndpointHealth[], b: EndpointHealth[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.base_url !== y.base_url ||
+      x.healthy !== y.healthy ||
+      x.via_proxy !== y.via_proxy ||
+      x.latency_ms !== y.latency_ms ||
+      x.last_error !== y.last_error
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function pruneTraderSnapshots(
   map: Record<string, TraderFullSnapshot>,
   watchedList: WatchedTraderRecord[],
@@ -369,6 +388,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const secretStatusUpdatedAtMsRef = useRef(0);
   const [lazyResetSeq, setLazyResetSeq] = useState(0);
   const [resumeResyncSeq, setResumeResyncSeq] = useState(0);
+  const [onlineResyncSeq, setOnlineResyncSeq] = useState(0);
   const lastResumeSyncAtRef = useRef(Date.now());
   const isMountedRef = useRef(true);
   const settingsDirtyRef = useRef(false);
@@ -379,8 +399,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const priceRulesSeqRef = useRef(0);
   const endpointsUpdatedByUserRef = useRef(false);
   const [section, setSection] = useState<NavSection>('futures');
+  const sectionRef = useRef<NavSection>('futures');
   const [squareResetSeq, setSquareResetSeq] = useState(0);
   const prevSectionRef = useRef<NavSection>(section);
+  const squareCacheBootstrappedRef = useRef(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const appShellRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -506,6 +528,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   watchedTradersRef.current = watchedTraders;
   benchmarkTraderIdRef.current = benchmarkTraderId;
   cachedSquarePostsRef.current = cachedSquarePosts;
+  sectionRef.current = section;
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
@@ -538,11 +561,12 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
 
   useEffect(() => {
     if (section !== 'square') return;
-    if (cachedSquarePostsRef.current.length > 0) return;
+    if (squareCacheBootstrappedRef.current || cachedSquarePostsRef.current.length > 0) return;
     let active = true;
     void bridge
       .listCachedSquarePosts(60)
       .then((rows) => {
+        squareCacheBootstrappedRef.current = true;
         if (!active || rows.length === 0) return;
         setCachedSquarePosts((prev) => mergeSquarePosts(rows, prev, 60));
       })
@@ -665,12 +689,18 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           if (epsRes.status === 'fulfilled') {
             const eps = epsRes.value;
             if (!endpointsUpdatedByUserRef.current && !proxySwitchingRef.current) {
-              setEndpoints(eps);
+              setEndpoints((prev) => (areEndpointListsEqual(prev, eps) ? prev : eps));
               if (eps.length === 0 || eps.some((e) => e.latency_ms === null)) {
                 onNeedsEndpointPoll?.();
               }
             }
           }
+          const resolvedWatched =
+            watchedRes.status === 'fulfilled' ? watchedRes.value : watchedTradersRef.current;
+          const resolvedBench =
+            watchedRes.status === 'fulfilled' && watchedRes.value.length > 0
+              ? (benchmarkTraderIdRef.current ?? watchedRes.value[0].portfolio_id)
+              : benchmarkTraderIdRef.current;
           if (watchedRes.status === 'fulfilled') {
             const watched = watchedRes.value;
             setWatchedTraders(watched);
@@ -685,7 +715,14 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             for (const sn of snapsRes.value) {
               nextSnaps[sn.portfolio_id] = sn;
             }
-            setTraderSnapshots((prev) => ({ ...nextSnaps, ...prev }));
+            setTraderSnapshots((prev) =>
+              pruneTraderSnapshots(
+                { ...nextSnaps, ...prev },
+                resolvedWatched,
+                resolvedBench,
+                activeCopyTraderIdRef.current,
+              ),
+            );
           }
           if (elfsRes.status === 'fulfilled') {
             setElfAnomalies((prev) => mergeElfAnomalies(elfsRes.value, prev, 120));
@@ -705,6 +742,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             setSquareBookmarks(sqBookmarksRes.value);
           }
           if (sqCachedRes.status === 'fulfilled') {
+            if (sqCachedRes.value.length > 0) {
+              squareCacheBootstrappedRef.current = true;
+            }
             setCachedSquarePosts((prev) => mergeSquarePosts(prev, sqCachedRes.value, 60));
           }
           if (cachedLobbyRes.status === 'fulfilled' && cachedLobbyRes.value) {
@@ -1094,11 +1134,12 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
 
     endpointPeriodicTimer = window.setInterval(() => {
       if (!mounted || proxySwitchingRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
       void bridge
         .getEndpointHealth()
         .then((fresh) => {
           if (mounted && !proxySwitchingRef.current) {
-            setEndpoints(fresh);
+            setEndpoints((prev) => (areEndpointListsEqual(prev, fresh) ? prev : fresh));
           }
         })
         .catch(() => {});
@@ -1192,15 +1233,45 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
     const triggerResumeResync = (forceImmediate: boolean) => {
       const now = Date.now();
-      if (!forceImmediate && now - lastResumeSyncAtRef.current < 10_000) {
+      const elapsed = now - lastResumeSyncAtRef.current;
+      if (!forceImmediate && elapsed < 10_000) {
         return;
       }
       lastResumeSyncAtRef.current = now;
       if (!settingsHydratedRef.current) {
         void loadSettingsFromBridge();
       }
-      void loadStartupPersistedLists();
-      setResumeResyncSeq((n) => n + 1);
+      if (forceImmediate) {
+        void loadStartupPersistedLists();
+        setOnlineResyncSeq((n) => n + 1);
+        return;
+      }
+      if (elapsed >= 120_000) {
+        const resyncAlertsSeq = ++alertsSeqRef.current;
+        void bridge
+          .listAlerts(10)
+          .then((rows) => {
+            if (isMountedRef.current && resyncAlertsSeq === alertsSeqRef.current) {
+              setAlertHistory(rows);
+            }
+          })
+          .catch((err) => {
+            console.warn('[bcm] resume listAlerts failed:', err);
+          });
+        void bridge
+          .getEndpointHealth()
+          .then((fresh) => {
+            if (isMountedRef.current && !proxySwitchingRef.current) {
+              setEndpoints((prev) => (areEndpointListsEqual(prev, fresh) ? prev : fresh));
+            }
+          })
+          .catch((err) => {
+            console.warn('[bcm] resume getEndpointHealth failed:', err);
+          });
+      }
+      if (sectionRef.current === 'futures') {
+        setResumeResyncSeq((n) => n + 1);
+      }
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
@@ -1323,6 +1394,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           futuresDerivCacheRef.current.clear();
           setBtcDerivativesUpdatedAtMs(0);
           setCachedCopyLobbyEntry((prev) => (prev ? { page: prev.page, updatedAtMs: 0 } : null));
+          strategyCacheRef.current = {
+            ...strategyCacheRef.current,
+            memeRadarState: null,
+            memeRadarUpdatedAtMs: 0,
+          };
           squareContextRef.current = {
             ...squareContextRef.current,
             feedFetchedAtMs: 0,
@@ -2042,6 +2118,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             resumeResyncSeq={resumeResyncSeq}
             storageProfile={runtimeProfile.profile}
             storageProfileReady={runtimeProfileLoaded}
+            onlineResyncSeq={onlineResyncSeq}
             onNavigateCopy={handleNavigateCopy}
             onNavigateData={handleNavigateData}
             onOpenDrawer={handleOpenFuturesDrawer}
@@ -2178,6 +2255,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onBacktestStart={handleStartStrategyBacktest}
               onBacktestPatch={handlePatchStrategyBacktest}
               backtestSyncSeq={strategyBacktestSyncSeq}
+              cacheEpoch={proxyCacheEpoch}
               proxyMode={settings.proxy_mode}
               onOpenNetworkSettings={() => openDrawer('network')}
               onSecretStatusChange={handleSecretStatusChange}

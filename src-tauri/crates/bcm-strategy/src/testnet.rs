@@ -240,14 +240,7 @@ pub struct TestnetExecutor {
 }
 
 impl TestnetExecutor {
-    pub fn new(custom_base_url: Option<&str>) -> Result<Self, String> {
-        Self::new_with_proxy(custom_base_url, &ProxyMode::DirectFirstAuto)
-    }
-
-    pub fn new_with_proxy(
-        custom_base_url: Option<&str>,
-        proxy_mode: &ProxyMode,
-    ) -> Result<Self, String> {
+    fn parse_and_validate_base_url(custom_base_url: Option<&str>) -> Result<(String, bool), String> {
         let base = custom_base_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -271,17 +264,48 @@ impl TestnetExecutor {
             !parsed.username().is_empty() || parsed.password().is_some(),
             "Testnet URL",
         )?;
+        Ok((base, is_loopback))
+    }
 
-        let clients = TESTNET_HTTP_POOL
-            .get_or_build(proxy_mode, Duration::from_secs(10), None)
-            .map_err(|e| format!("HTTP client 初始化失败: {e}"))?;
-        let shared_time = shared_time_state(&base);
-        Ok(Self {
-            base_url: base,
+    fn from_clients(base_url: String, is_loopback: bool, clients: ProxyHttpClients) -> Self {
+        let shared_time = shared_time_state(&base_url);
+        Self {
+            base_url,
             clients,
             is_loopback,
             shared_time,
-        })
+        }
+    }
+
+    pub fn new(custom_base_url: Option<&str>) -> Result<Self, String> {
+        Self::new_with_proxy(custom_base_url, &ProxyMode::DirectFirstAuto)
+    }
+
+    pub fn new_with_proxy(
+        custom_base_url: Option<&str>,
+        proxy_mode: &ProxyMode,
+    ) -> Result<Self, String> {
+        let (base, is_loopback) = Self::parse_and_validate_base_url(custom_base_url)?;
+        let clients = TESTNET_HTTP_POOL
+            .get_or_build(proxy_mode, Duration::from_secs(10), None)
+            .map_err(|e| format!("HTTP client 初始化失败: {e}"))?;
+        Ok(Self::from_clients(base, is_loopback, clients))
+    }
+
+    pub async fn new_async(custom_base_url: Option<&str>) -> Result<Self, String> {
+        Self::new_with_proxy_async(custom_base_url, &ProxyMode::DirectFirstAuto).await
+    }
+
+    pub async fn new_with_proxy_async(
+        custom_base_url: Option<&str>,
+        proxy_mode: &ProxyMode,
+    ) -> Result<Self, String> {
+        let (base, is_loopback) = Self::parse_and_validate_base_url(custom_base_url)?;
+        let clients = TESTNET_HTTP_POOL
+            .get_or_build_async(proxy_mode, Duration::from_secs(10), None)
+            .await
+            .map_err(|e| format!("HTTP client 初始化失败: {e}"))?;
+        Ok(Self::from_clients(base, is_loopback, clients))
     }
 
     pub fn proxy_mode(&self) -> &ProxyMode {

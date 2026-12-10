@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import baseTokensCss from './base-tokens.css?raw';
 import tokensCss from './tokens.css?raw';
-const combinedTokensCss = `${baseTokensCss}\n${tokensCss}`;
+const featureCssMap = import.meta.glob('../features/**/*.css', {
+  query: '?raw',
+  eager: true,
+  import: 'default',
+}) as Record<string, string>;
+const combinedTokensCss = [baseTokensCss, tokensCss, ...Object.values(featureCssMap)].join('\n');
 const allTsxRaw = import.meta.glob('../**/*.tsx', {
   query: '?raw',
   eager: true,

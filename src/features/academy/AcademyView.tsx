@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import './academy.css';
 import { handleTablistKeyDown } from '../../design-system/a11y';
 import { prefersReducedMotion, resetWindowScrollTop, scrollItemIntoContainerView } from '../../utils/scroll';
 import { getProfileScopedStorageKey } from '../../utils/storageNamespace';

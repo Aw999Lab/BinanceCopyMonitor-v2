@@ -21,9 +21,18 @@ import type {
   ProxyMode,
 } from '../../bridge/types';
 
+export interface MemeRadarViewCache {
+  state: MemeRadarDashboardState | null;
+  updatedAtMs: number;
+}
+
+const MEME_STATE_CACHE_TTL_MS = 30_000;
+
 interface MemeRadarTabProps {
   bridge: BcmBridge;
   proxyMode?: ProxyMode;
+  initialCache?: MemeRadarViewCache;
+  onCacheUpdate?: (cache: MemeRadarViewCache) => void;
   onOpenNetworkSettings?: () => void;
 }
 
@@ -116,21 +125,36 @@ function memeAddrKey(chain: string, addr: string): string {
   return `${c}:${a}`;
 }
 
-export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeRadarTabProps) {
+export function MemeRadarTab({
+  bridge,
+  proxyMode,
+  initialCache,
+  onCacheUpdate,
+  onOpenNetworkSettings,
+}: MemeRadarTabProps) {
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
-  const [radarState, setRadarState] = useState<MemeRadarDashboardState | null>(null);
-  const [draftConfig, setDraftConfig] = useState<MemeSniperConfig | null>(null);
-  const [numDrafts, setNumDrafts] = useState({
-    budget: '50',
-    minLiq: '15000',
-    minFdv: '30000',
-    maxFdv: '15000000',
-    minScore: '65',
-    stopLoss: '35',
-    maxOpen: '5',
+  const [radarState, setRadarState] = useState<MemeRadarDashboardState | null>(
+    () => initialCache?.state ?? null,
+  );
+  const [draftConfig, setDraftConfig] = useState<MemeSniperConfig | null>(
+    () => initialCache?.state?.config ?? null,
+  );
+  const [numDrafts, setNumDrafts] = useState(() => {
+    const cfg = initialCache?.state?.config;
+    return {
+      budget: String(cfg?.budget_per_snipe_usdt ?? 50),
+      minLiq: String(cfg?.min_liquidity_usd ?? 15000),
+      minFdv: String(cfg?.min_fdv_usd ?? 30000),
+      maxFdv: String(cfg?.max_fdv_usd ?? 15000000),
+      minScore: String(cfg?.min_score ?? 65),
+      stopLoss: String(cfg?.stop_loss_pct ?? 35),
+      maxOpen: String(cfg?.max_open_dogs ?? 5),
+    };
   });
-  const [resetCapInput, setResetCapInput] = useState('500');
+  const [resetCapInput, setResetCapInput] = useState(() =>
+    String(initialCache?.state?.config.initial_capital_usdt ?? 500),
+  );
   const [scanning, setScanning] = useState(false);
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
@@ -142,6 +166,16 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
   const mountedRef = useRef(true);
   const dirtyDraftRef = useRef(false);
   const pendingActionRef = useRef<'save' | 'reset' | null>(null);
+  const updatedAtMsRef = useRef<number>(initialCache?.updatedAtMs ?? 0);
+  const onCacheUpdateRef = useRef(onCacheUpdate);
+  onCacheUpdateRef.current = onCacheUpdate;
+
+  const commitRadarState = (next: MemeRadarDashboardState) => {
+    const now = Date.now();
+    updatedAtMsRef.current = now;
+    setRadarState(next);
+    onCacheUpdateRef.current?.({ state: next, updatedAtMs: now });
+  };
 
   const syncDraftFromConfig = (cfg: MemeSniperConfig) => {
     dirtyDraftRef.current = false;
@@ -163,7 +197,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
     try {
       const st = await bridge.getMemeRadarState();
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setRadarState(st);
+      commitRadarState(st);
       if (!dirtyDraftRef.current) {
         syncDraftFromConfig(st.config);
         setResetCapInput(String(st.config.initial_capital_usdt));
@@ -177,14 +211,21 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
   useEffect(() => {
     mountedRef.current = true;
     let mounted = true;
-    void loadRadarState();
+    const hasFreshCache = Boolean(
+      initialCache?.state &&
+        updatedAtMsRef.current > 0 &&
+        Date.now() - updatedAtMsRef.current < MEME_STATE_CACHE_TTL_MS,
+    );
+    if (!hasFreshCache) {
+      void loadRadarState();
+    }
 
     let unlisten: (() => void) | undefined;
     void bridge
       .onMemeRadarUpdated((st) => {
         if (!mounted || mutationCountRef.current > 0) return;
         reqSeqRef.current += 1;
-        setRadarState(st);
+        commitRadarState(st);
         if (!dirtyDraftRef.current) {
           syncDraftFromConfig(st.config);
         }
@@ -220,7 +261,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
     try {
       const next = await bridge.scanGoldenDogsNow();
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setRadarState(next);
+      commitRadarState(next);
       if (!dirtyDraftRef.current) {
         syncDraftFromConfig(next.config);
       }
@@ -318,7 +359,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
     try {
       const next = await bridge.saveMemeSniperConfig(payload);
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setRadarState(next);
+      commitRadarState(next);
       syncDraftFromConfig(next.config);
       setStatusMsg('链上 P 小将扫链与风控配置已保存');
     } catch (err) {
@@ -342,7 +383,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
     try {
       const next = await bridge.paperSnipeGoldenDog(cand.token_address, cand.chain);
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setRadarState(next);
+      commitRadarState(next);
       setStatusMsg(`已模拟冲狗 ${cand.symbol}（零私钥本地记账）`);
     } catch (err) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
@@ -376,7 +417,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
     try {
       const next = await bridge.closePaperMemePosition(positionId);
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setRadarState(next);
+      commitRadarState(next);
       setStatusMsg(`已模拟卖出 ${symbol}`);
     } catch (err) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
@@ -405,7 +446,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
     try {
       const next = await bridge.resetPaperMemePortfolio(parsedCap);
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setRadarState(next);
+      commitRadarState(next);
       syncDraftFromConfig(next.config);
       setResetCapInput(String(next.config.initial_capital_usdt));
       setStatusMsg(`链上金狗模拟盘已重置为 ${parsedCap} USDT`);

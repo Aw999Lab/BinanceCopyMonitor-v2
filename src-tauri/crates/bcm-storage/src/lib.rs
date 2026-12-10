@@ -273,6 +273,7 @@ impl Storage {
         if let Err(e) = conn.execute_batch(
             "
             PRAGMA busy_timeout = 5000;
+            PRAGMA auto_vacuum = INCREMENTAL;
             PRAGMA journal_mode = WAL;
             PRAGMA journal_size_limit = 67108864;
             PRAGMA synchronous = NORMAL;
@@ -495,6 +496,17 @@ impl Storage {
         })();
         if let Err(outcome) = migration_res {
             return *outcome;
+        }
+
+        if newer_schema_version.is_none() {
+            let av_mode: i64 = conn
+                .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+                .unwrap_or(0);
+            if av_mode != 2 {
+                if let Err(e) = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;") {
+                    return classify_sqlite_error(e);
+                }
+            }
         }
 
         OpenOutcome::Ok(Self {
@@ -1038,6 +1050,38 @@ impl Storage {
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
+    }
+
+    pub fn freelist_count(&self) -> Result<usize, StorageError> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row("PRAGMA freelist_count;", [], |r| r.get(0))
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn reclaim_freelist_if_needed(
+        &self,
+        min_freelist_pages: usize,
+        max_pages: usize,
+    ) -> Result<usize, StorageError> {
+        if max_pages == 0 {
+            return Ok(0);
+        }
+        let conn = self.lock_conn()?;
+        let before: i64 = conn
+            .query_row("PRAGMA freelist_count;", [], |r| r.get(0))
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let before_usize = before.max(0) as usize;
+        if before_usize < min_freelist_pages {
+            return Ok(0);
+        }
+        conn.execute_batch(&format!("PRAGMA incremental_vacuum({max_pages});"))
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let after: i64 = conn
+            .query_row("PRAGMA freelist_count;", [], |r| r.get(0))
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(before_usize.saturating_sub(after.max(0) as usize))
     }
 
     pub fn load_trader_snapshot_json(
@@ -2661,6 +2705,12 @@ mod tests {
         }
         let newer = Storage::open(&db_path, cipher).expect("open newer schema db");
         assert_eq!(newer.newer_schema_version(), Some(99));
+        assert_eq!(
+            newer
+                .reclaim_freelist_if_needed(0, 64)
+                .expect("reclaim skips newer schema"),
+            0
+        );
     }
 
     #[test]
@@ -2873,6 +2923,72 @@ mod tests {
         assert_eq!(
             good_row.avatar_url.as_deref(),
             Some("https://public.bnbstatic.com/good.png")
+        );
+    }
+
+    #[test]
+    fn test_incremental_auto_vacuum_and_freelist_reclamation() {
+        let dir = tempdir().expect("tempdir");
+        let fresh_path = dir.path().join("fresh_vacuum.sqlite3");
+        let cipher = platform_cipher_for_db(&fresh_path).expect("cipher");
+        let fresh_store = Storage::open(&fresh_path, cipher.clone()).expect("open fresh");
+        let fresh_mode: i64 = fresh_store
+            .lock_conn()
+            .expect("lock")
+            .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+            .expect("query auto_vacuum");
+        assert_eq!(fresh_mode, 2, "fresh DB must enable auto_vacuum = INCREMENTAL (2)");
+
+        // Legacy DB created with auto_vacuum = NONE (0) should migrate to INCREMENTAL (2)
+        let legacy_path = dir.path().join("legacy_vacuum.sqlite3");
+        {
+            let raw = Connection::open(&legacy_path).expect("raw sqlite");
+            raw.execute_batch(
+                "
+                PRAGMA auto_vacuum = NONE;
+                CREATE TABLE kv_settings (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);
+                INSERT INTO kv_settings (id, json) VALUES (1, '{}');
+                ",
+            )
+            .expect("seed legacy db");
+        }
+        let legacy_store = Storage::open(&legacy_path, cipher).expect("open legacy");
+        let migrated_mode: i64 = legacy_store
+            .lock_conn()
+            .expect("lock")
+            .query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
+            .expect("query migrated auto_vacuum");
+        assert_eq!(
+            migrated_mode, 2,
+            "existing legacy DB must migrate to auto_vacuum = INCREMENTAL (2)"
+        );
+
+        // Generate significant freelist pages by inserting and deleting bulky cached snapshots
+        let big_payload = "x".repeat(8192);
+        for i in 0..80 {
+            let pid = format!("temp-snap-{i}");
+            legacy_store
+                .save_trader_snapshot_json(&pid, &format!(r#"{{"portfolio_id":"{pid}","pad":"{big_payload}"}}"#))
+                .expect("insert snapshot");
+        }
+        {
+            let conn = legacy_store.lock_conn().expect("lock");
+            conn.execute("DELETE FROM trader_snapshots;", [])
+                .expect("delete all snapshots");
+        }
+        let freelist_before = legacy_store.freelist_count().expect("freelist before");
+        assert!(
+            freelist_before > 10,
+            "expected >10 freelist pages after bulk delete, got {freelist_before}"
+        );
+        let reclaimed = legacy_store
+            .reclaim_freelist_if_needed(1, 512)
+            .expect("reclaim freelist");
+        assert!(reclaimed > 0, "expected reclaimed pages > 0, got {reclaimed}");
+        let freelist_after = legacy_store.freelist_count().expect("freelist after");
+        assert!(
+            freelist_after < freelist_before,
+            "freelist_after ({freelist_after}) must be < freelist_before ({freelist_before})"
         );
     }
 }

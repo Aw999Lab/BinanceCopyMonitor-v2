@@ -1,0 +1,69 @@
+/* ==================== Auto Strategy Responsive Layout ==================== */
+.as-container {
+  padding: 16px 20px 80px;
+  max-width: 1360px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.as-backtest-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.as-risk-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 10px;
+  font-size: 12px;
+}
+
+.as-risk-symbols-field {
+  grid-column: 1 / -1;
+}
+
+.as-reset-capital-field {
+  width: 142px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border-color: var(--color-Line);
+  gap: 6px;
+}
+
+.as-reset-capital-field:focus-within {
+  border-color: var(--color-PrimaryYellow);
+}
+
+.as-api-grid {
+  margin-top: 6px;
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--color-SecondaryBg);
+  border: 1px solid var(--color-Line);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 12px;
+  font-size: 12px;
+}
+
+.as-portfolio-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 767px) {
+  .as-container {
+    padding: 12px 12px calc(76px + env(safe-area-inset-bottom));
+  }
+  .as-backtest-split,
+  .as-api-grid,
+  .as-portfolio-grid {
+    grid-template-columns: 1fr;
+  }
+}

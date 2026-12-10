@@ -175,7 +175,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                 .get_settings_sync()
                 .map(|s| s.proxy_mode)
                 .unwrap_or_default();
-            match TestnetExecutor::new_with_proxy(None, &proxy_mode) {
+            match TestnetExecutor::new_with_proxy_async(None, &proxy_mode).await {
                 Ok(exec) => match reconcile_testnet_portfolio_with_epoch(
                     state,
                     &exec,
@@ -629,7 +629,7 @@ async fn maybe_sync_testnet(
         .get_settings_sync()
         .map(|s| s.proxy_mode)
         .unwrap_or_default();
-    match TestnetExecutor::new_with_proxy(testnet_base_url, &proxy_mode) {
+    match TestnetExecutor::new_with_proxy_async(testnet_base_url, &proxy_mode).await {
         Ok(exec) => {
             sync_paper_action_to_testnet_with_epoch_and_unpnl(
                 state,
@@ -794,7 +794,7 @@ pub(crate) async fn process_symbol_bars_with_options(
                 .get_settings_sync()
                 .map(|s| s.proxy_mode)
                 .unwrap_or_default();
-            match TestnetExecutor::new_with_proxy(testnet_base_url, &proxy_mode) {
+            match TestnetExecutor::new_with_proxy_async(testnet_base_url, &proxy_mode).await {
                 Ok(exec) => match reconcile_testnet_portfolio_with_epoch(
                     state,
                     &exec,
@@ -1260,7 +1260,7 @@ async fn maybe_sync_closed_other_symbols_to_testnet(
         .get_settings_sync()
         .map(|s| s.proxy_mode)
         .unwrap_or_default();
-    match TestnetExecutor::new_with_proxy(testnet_base_url, &proxy_mode) {
+    match TestnetExecutor::new_with_proxy_async(testnet_base_url, &proxy_mode).await {
         Ok(exec) => match exec.close_symbols(k, s, other_syms, &specs).await {
             Ok(actions) => {
                 for act in actions {

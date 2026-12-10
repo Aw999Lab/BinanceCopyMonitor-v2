@@ -1004,11 +1004,12 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
     let clean = cfg.clone().sanitize();
     let clients = std::sync::Arc::new(
         ONCHAIN_SCAN_HTTP_POOL
-            .get_or_build(
+            .get_or_build_async(
                 proxy_mode,
                 Duration::from_secs(8),
                 Some(bcm_binance::CLIENT_USER_AGENT),
             )
+            .await
             .map_err(|e| format!("链上扫链 HTTP 客户端初始化失败: {e}"))?,
     );
 
@@ -1463,11 +1464,13 @@ pub async fn fetch_token_prices_usd_with_base_url_and_proxy(
     if pairs.is_empty() {
         return HashMap::new();
     }
-    let Ok(clients) = ONCHAIN_PRICE_HTTP_POOL.get_or_build(
-        proxy_mode,
-        Duration::from_secs(6),
-        Some(bcm_binance::CLIENT_USER_AGENT),
-    )
+    let Ok(clients) = ONCHAIN_PRICE_HTTP_POOL
+        .get_or_build_async(
+            proxy_mode,
+            Duration::from_secs(6),
+            Some(bcm_binance::CLIENT_USER_AGENT),
+        )
+        .await
     else {
         return HashMap::new();
     };

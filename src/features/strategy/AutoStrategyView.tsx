@@ -1,8 +1,10 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import './strategy.css';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel, summarizeUndecryptableKeys } from '../../bridge/secretFormat';
 import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
 import { HelpTip } from '../../design-system/HelpTip';
+import { lazyWithRetry } from '../../design-system/lazyWithRetry';
 import {
   formatLocaleNumber,
   formatPct,
@@ -26,19 +28,26 @@ import type {
   BcmBridge,
   EventCatalystBias,
   ExecutionMode,
+  MemeRadarDashboardState,
   ProxyMode,
   SecretStatus,
   StrategyConfig,
   StrategyDashboardState,
   StrategyPreset,
 } from '../../bridge/types';
-import { MemeRadarTab } from './MemeRadarTab';
+import type { MemeRadarViewCache } from './MemeRadarTab';
+
+const LazyMemeRadarTab = lazyWithRetry(() =>
+  import('./MemeRadarTab').then((m) => ({ default: m.MemeRadarTab })),
+);
 
 export interface StrategyViewCache {
   state: StrategyDashboardState | null;
   stateUpdatedAtMs?: number;
   secretStatus: SecretStatus | null;
   secretStatusUpdatedAtMs?: number;
+  memeRadarState?: MemeRadarDashboardState | null;
+  memeRadarUpdatedAtMs?: number;
   reports: BacktestReport[];
   lastBacktestRisk?: StrategyConfig['risk'] | null;
   selectedReportPreset: StrategyPreset;
@@ -64,6 +73,7 @@ interface AutoStrategyViewProps {
     >,
   ) => void;
   backtestSyncSeq?: number;
+  cacheEpoch?: number;
   proxyMode?: ProxyMode;
   onOpenNetworkSettings?: () => void;
   onSecretStatusChange?: (status: SecretStatus) => void;
@@ -253,6 +263,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   onBacktestStart,
   onBacktestPatch,
   backtestSyncSeq = 0,
+  cacheEpoch = 0,
   proxyMode,
   onOpenNetworkSettings,
   onSecretStatusChange,
@@ -323,6 +334,17 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   const mountedRef = useRef(true);
   const stateUpdatedAtMsRef = useRef<number>(initialCache?.stateUpdatedAtMs ?? 0);
   const secretStatusUpdatedAtMsRef = useRef<number>(initialCache?.secretStatusUpdatedAtMs ?? 0);
+  const [memeCache, setMemeCache] = useState<MemeRadarViewCache>(() => ({
+    state: initialCache?.memeRadarState ?? null,
+    updatedAtMs: initialCache?.memeRadarUpdatedAtMs ?? 0,
+  }));
+  const prevCacheEpochRef = useRef(cacheEpoch);
+  useEffect(() => {
+    if (prevCacheEpochRef.current === cacheEpoch) return;
+    prevCacheEpochRef.current = cacheEpoch;
+    stateUpdatedAtMsRef.current = 0;
+    setMemeCache({ state: null, updatedAtMs: 0 });
+  }, [cacheEpoch]);
   const onBacktestStartRef = useRef(onBacktestStart);
   onBacktestStartRef.current = onBacktestStart;
   const onBacktestPatchRef = useRef(onBacktestPatch);
@@ -332,6 +354,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     stateUpdatedAtMs: stateUpdatedAtMsRef.current,
     secretStatus,
     secretStatusUpdatedAtMs: secretStatusUpdatedAtMsRef.current,
+    memeRadarState: memeCache.state,
+    memeRadarUpdatedAtMs: memeCache.updatedAtMs,
     reports,
     lastBacktestRisk,
     selectedReportPreset,
@@ -348,6 +372,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     stateUpdatedAtMs: stateUpdatedAtMsRef.current,
     secretStatus,
     secretStatusUpdatedAtMs: secretStatusUpdatedAtMsRef.current,
+    memeRadarState: memeCache.state,
+    memeRadarUpdatedAtMs: memeCache.updatedAtMs,
     reports,
     lastBacktestRisk,
     selectedReportPreset,
@@ -358,7 +384,17 @@ export const AutoStrategyView = memo(function AutoStrategyView({
 
   useEffect(() => {
     onCacheUpdateRef.current?.(cacheSnapshotRef.current);
-  }, [state, secretStatus, reports, lastBacktestRisk, selectedReportPreset, btSymbol, btInterval, btLimit]);
+  }, [
+    state,
+    secretStatus,
+    memeCache,
+    reports,
+    lastBacktestRisk,
+    selectedReportPreset,
+    btSymbol,
+    btInterval,
+    btLimit,
+  ]);
 
   const markPendingAction = (action: 'save' | 'reset') => {
     pendingActionRef.current = action;
@@ -951,11 +987,21 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       </div>
 
       {strategyTab === 'meme' ? (
-        <MemeRadarTab
-          bridge={bridge}
-          proxyMode={proxyMode}
-          onOpenNetworkSettings={onOpenNetworkSettings}
-        />
+        <Suspense
+          fallback={
+            <div style={{ padding: 24, color: 'var(--color-SecondaryText)', fontSize: 12 }}>
+              正在加载链上金狗雷达...
+            </div>
+          }
+        >
+          <LazyMemeRadarTab
+            bridge={bridge}
+            proxyMode={proxyMode}
+            initialCache={memeCache}
+            onCacheUpdate={setMemeCache}
+            onOpenNetworkSettings={onOpenNetworkSettings}
+          />
+        </Suspense>
       ) : (
         <>
           {/* Top Safety Banner & Kill Switch */}

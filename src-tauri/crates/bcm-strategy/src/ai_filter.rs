@@ -106,11 +106,14 @@ pub async fn evaluate_with_ai_context_with_proxy(
         }
     };
 
-    let clients = match AI_HTTP_POOL.get_or_build(
-        proxy_mode,
-        Duration::from_secs(cfg.timeout_secs.clamp(2, 15)),
-        None,
-    ) {
+    let clients = match AI_HTTP_POOL
+        .get_or_build_async(
+            proxy_mode,
+            Duration::from_secs(cfg.timeout_secs.clamp(2, 15)),
+            None,
+        )
+        .await
+    {
         Ok(c) => c,
         Err(reason) => {
             return AiVerdict {

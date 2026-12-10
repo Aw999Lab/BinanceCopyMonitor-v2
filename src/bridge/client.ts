@@ -1,6 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { formatChannelLabelZh } from './formatZh';
 import { createCoalescedBridge } from './requestCoalescer';
 import { normalizeSafeHttpUrl } from '../utils/url';
 import type {
@@ -157,6 +156,7 @@ const rawDefaultBridge: BcmBridge = {
     if (isTauriRuntime()) {
       return invoke<TestChannelResult>('test_channel', { kind });
     }
+    const { formatChannelLabelZh } = await import('./formatZh');
     return {
       ok: true,
       message: `[浏览器预览模式] 已模拟触发 ${formatChannelLabelZh(kind)}`,

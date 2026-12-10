@@ -29,6 +29,18 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
   const inflightDerivatives = new Map<string, ReturnType<BcmBridge['getDerivativesOverview']>>();
   const inflightLobby = new Map<string, ReturnType<BcmBridge['queryCopyLobby']>>();
   const inflightSquare = new Map<string, ReturnType<BcmBridge['querySquareFeed']>>();
+  let inflightSecretStatus: ReturnType<BcmBridge['getSecretStatus']> | null = null;
+
+  const getSecretStatus: BcmBridge['getSecretStatus'] = () => {
+    if (inflightSecretStatus) return inflightSecretStatus;
+    const pending = Promise.resolve(bridge.getSecretStatus()).finally(() => {
+      if (inflightSecretStatus === pending) {
+        inflightSecretStatus = null;
+      }
+    });
+    inflightSecretStatus = pending;
+    return pending;
+  };
 
   const getDerivativesOverview: BcmBridge['getDerivativesOverview'] = (symbol, period) => {
     const normPeriod = period ?? '5m';
@@ -89,6 +101,7 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
       if (prop === 'getDerivativesOverview') return getDerivativesOverview;
       if (prop === 'queryCopyLobby') return queryCopyLobby;
       if (prop === 'querySquareFeed') return querySquareFeed;
+      if (prop === 'getSecretStatus') return getSecretStatus;
       const val = Reflect.get(target, prop, receiver);
       return typeof val === 'function' ? val.bind(target) : val;
     },

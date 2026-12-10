@@ -1,4 +1,5 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import './square.css';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   BcmBridge,
@@ -57,6 +58,7 @@ export interface SquareViewContext {
 const SQUARE_FEED_CACHE_TTL_MS = 30_000;
 const MAX_SQUARE_FEED_POSTS = 160;
 const MAX_SQUARE_COMMENTS = 200;
+const MAX_FAILED_IMG_URLS = 200;
 const COIN_FILTER_CHIPS = ['全部', 'BTC', 'ETH', 'SOL', 'BNB', 'DOGE', 'XRP'] as const;
 const SQUARE_AUTHOR_INPUT_MAX_LEN = 64;
 const SQUARE_KEYWORD_INPUT_MAX_LEN = 120;
@@ -1138,7 +1140,22 @@ export const SquareView = memo(function SquareView({
               alt={`配图 ${idx + 1}`}
               className="sq-img-thumb"
               referrerPolicy="no-referrer"
-              onError={() => setFailedImgUrls((prev) => ({ ...prev, [imgUrl]: true }))}
+              onError={() =>
+                setFailedImgUrls((prev) => {
+                  if (prev[imgUrl]) return prev;
+                  const keys = Object.keys(prev);
+                  if (keys.length < MAX_FAILED_IMG_URLS) {
+                    return { ...prev, [imgUrl]: true };
+                  }
+                  const next: Record<string, boolean> = {};
+                  const keepStart = keys.length - (MAX_FAILED_IMG_URLS - 1);
+                  for (let i = keepStart; i < keys.length; i += 1) {
+                    next[keys[i]] = true;
+                  }
+                  next[imgUrl] = true;
+                  return next;
+                })
+              }
             />
           </button>
         ))}

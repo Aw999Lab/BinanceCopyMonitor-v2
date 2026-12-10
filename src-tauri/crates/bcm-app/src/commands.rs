@@ -602,11 +602,11 @@ pub struct AppCoreState {
     pub futures_sub_seq: AtomicU64,
     pub futures_stream_gen: Arc<AtomicU64>,
     pub futures_ws_status_tx: watch::Sender<FuturesWsStatus>,
-    pub futures_stream_lock: Mutex<()>,
+    pub futures_stream_lock: tokio::sync::Mutex<()>,
     pub last_ws_mini_ticker_ms: Arc<AtomicI64>,
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
     pub anomaly_ws_cancel: Mutex<Option<CancellationToken>>,
-    pub ws_stream_lock: Mutex<()>,
+    pub ws_stream_lock: tokio::sync::Mutex<()>,
     pub network_epoch: AtomicU64,
     pub proxy_probe_cancel: Mutex<Option<CancellationToken>>,
     pub overlay_gen: Arc<OverlayGeneration>,
@@ -671,6 +671,44 @@ pub(crate) fn sanitize_db_error_summary(raw_err: &str) -> String {
     } else {
         "本地 SQLite 数据库初始化失败，已进入只读保护模式".to_string()
     }
+}
+
+fn read_secret_checked_from_storage(
+    storage: &Storage,
+    key: &str,
+    decrypt_errors: &mut Vec<(String, String)>,
+) -> Option<zeroize::Zeroizing<String>> {
+    match storage.get_secret(key) {
+        Ok(val) => val,
+        Err(err) => {
+            eprintln!("[bcm-app] failed to decrypt secret '{key}': {err}");
+            decrypt_errors.push((key.to_string(), err.to_string()));
+            None
+        }
+    }
+}
+
+fn load_channel_secrets_with_errors_from_storage(
+    storage: &Storage,
+) -> Result<(ChannelSecrets, Vec<(String, String)>), String> {
+    let mut errors = Vec::new();
+    let secrets = ChannelSecrets {
+        feishu_webhook_url: read_secret_checked_from_storage(
+            storage,
+            "feishu_webhook",
+            &mut errors,
+        ),
+        pushplus_token: read_secret_checked_from_storage(storage, "pushplus_token", &mut errors),
+        wxpusher_app_token: read_secret_checked_from_storage(
+            storage,
+            "wxpusher_app_token",
+            &mut errors,
+        ),
+        wxpusher_uid: read_secret_checked_from_storage(storage, "wxpusher_uid", &mut errors),
+        miaotixing_id: read_secret_checked_from_storage(storage, "miaotixing_id", &mut errors),
+        ntfy_topic_url: read_secret_checked_from_storage(storage, "ntfy_topic_url", &mut errors),
+    };
+    Ok((secrets, errors))
 }
 
 impl AppCoreState {
@@ -1015,11 +1053,15 @@ impl AppCoreState {
             let mut cg_guard = self.derivatives_http_pool.write().await;
             apply_cg(&mut cg_guard, &next_proxy);
         }
-        self.notify_bus
-            .sync_proxy(&next_proxy, bcm_binance::current_system_proxy_signature());
+        let notify_bus = self.notify_bus.clone();
+        let proxy_for_sync = next_proxy.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            notify_bus.sync_proxy(&proxy_for_sync, bcm_binance::current_system_proxy_signature());
+        })
+        .await;
         bcm_binance::reset_ws_prefer_fallback_proxy();
         self.bump_network_epoch_and_clear_caches().await;
-        self.restart_ws_stream(next_proxy);
+        self.restart_ws_stream_async(next_proxy).await;
     }
 
     pub(crate) fn from_storage(storage: Arc<Storage>) -> Result<Self, String> {
@@ -1202,11 +1244,11 @@ impl AppCoreState {
             futures_sub_seq: AtomicU64::new(0),
             futures_stream_gen: Arc::new(AtomicU64::new(0)),
             futures_ws_status_tx,
-            futures_stream_lock: Mutex::new(()),
+            futures_stream_lock: tokio::sync::Mutex::new(()),
             last_ws_mini_ticker_ms: Arc::new(AtomicI64::new(0)),
             ws_worker_cancel: Mutex::new(None),
             anomaly_ws_cancel: Mutex::new(None),
-            ws_stream_lock: Mutex::new(()),
+            ws_stream_lock: tokio::sync::Mutex::new(()),
             network_epoch: AtomicU64::new(0),
             proxy_probe_cancel: Mutex::new(None),
             overlay_gen: Arc::new(OverlayGeneration::default()),
@@ -1546,14 +1588,34 @@ impl AppCoreState {
             .get_settings_sync()
             .map(|s| s.proxy_mode)
             .unwrap_or_default();
-        {
+        if matches!(proxy, ProxyMode::CustomProxy { .. }) {
             let guard = self.derivatives_http_pool.read().await;
             if guard.matches_proxy(&proxy) {
                 return guard.build_client(pool);
             }
+        } else {
+            let current_sig =
+                tokio::task::spawn_blocking(bcm_binance::current_system_proxy_signature)
+                    .await
+                    .ok()
+                    .flatten();
+            let guard = self.derivatives_http_pool.read().await;
+            if guard.matches_proxy_mode_and_sig(&proxy, current_sig.as_deref()) {
+                return guard.build_client(pool);
+            }
         }
-        let mut w = self.derivatives_http_pool.write().await;
-        w.client_for(pool, &proxy)
+        let proxy_for_build = proxy.clone();
+        if let Ok((cg_sig, cg_client)) = tokio::task::spawn_blocking(move || {
+            DerivativesHttpPool::build_cg_client_for(&proxy_for_build)
+        })
+        .await
+        {
+            let mut w = self.derivatives_http_pool.write().await;
+            w.apply_prepared_proxy(&proxy, cg_sig, cg_client);
+            return w.build_client(pool);
+        }
+        let guard = self.derivatives_http_pool.read().await;
+        guard.build_client(pool)
     }
 
     pub const DERIVATIVES_CACHE_TTL_MS: i64 = 12_000;
@@ -2195,12 +2257,16 @@ impl AppCoreState {
         *guard = Some(app);
     }
 
-    pub fn subscribe_futures_stream(&self, symbol: &str, interval: &str) -> Result<(), String> {
+    /// Must only be called outside a Tokio runtime (e.g. `spawn_blocking` or sync unit tests).
+    #[cfg(test)]
+    pub(crate) fn subscribe_futures_stream(&self, symbol: &str, interval: &str) -> Result<(), String> {
         let seq = self.futures_sub_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.subscribe_futures_stream_with_seq(symbol, interval, seq)
     }
 
-    pub fn subscribe_futures_stream_with_seq(
+    /// Must only be called outside a Tokio runtime (e.g. `spawn_blocking` or sync unit tests).
+    #[cfg(test)]
+    pub(crate) fn subscribe_futures_stream_with_seq(
         &self,
         symbol: &str,
         interval: &str,
@@ -2208,12 +2274,27 @@ impl AppCoreState {
     ) -> Result<(), String> {
         let sym = validate_futures_symbol(symbol).map_err(|e| e.to_string())?;
         let int = normalize_kline_interval(interval).map_err(|e| e.to_string())?;
-        let _stream_guard = self
-            .futures_stream_lock
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _stream_guard = self.futures_stream_lock.blocking_lock();
+        self.subscribe_futures_stream_locked(sym, int, seq);
+        Ok(())
+    }
+
+    pub async fn subscribe_futures_stream_with_seq_async(
+        &self,
+        symbol: &str,
+        interval: &str,
+        seq: u64,
+    ) -> Result<(), String> {
+        let sym = validate_futures_symbol(symbol).map_err(|e| e.to_string())?;
+        let int = normalize_kline_interval(interval).map_err(|e| e.to_string())?;
+        let _stream_guard = self.futures_stream_lock.lock().await;
+        self.subscribe_futures_stream_locked(sym, int, seq);
+        Ok(())
+    }
+
+    fn subscribe_futures_stream_locked(&self, sym: String, int: &'static str, seq: u64) {
         if self.futures_sub_seq.load(Ordering::SeqCst) != seq {
-            return Ok(());
+            return;
         }
         let same_sub = {
             let mut sub = self
@@ -2234,7 +2315,7 @@ impl AppCoreState {
                 .as_ref()
                 .is_some_and(|tok| !tok.is_cancelled());
             if ws_running {
-                return Ok(());
+                return;
             }
         }
         let proxy = self
@@ -2242,14 +2323,11 @@ impl AppCoreState {
             .map(|s| s.proxy_mode)
             .unwrap_or_default();
         self.restart_futures_ws_stream_locked(proxy);
-        Ok(())
     }
 
-    pub fn restart_futures_ws_stream(&self, proxy_mode: ProxyMode) {
-        let _stream_guard = self
-            .futures_stream_lock
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+    /// Must only be called outside a Tokio runtime (e.g. Tauri `.setup()` or sync tests).
+    pub(crate) fn restart_futures_ws_stream(&self, proxy_mode: ProxyMode) {
+        let _stream_guard = self.futures_stream_lock.blocking_lock();
         self.restart_futures_ws_stream_locked(proxy_mode);
     }
 
@@ -2594,11 +2672,8 @@ impl AppCoreState {
         out
     }
 
-    pub fn restart_anomaly_ws_stream(&self, proxy_mode: ProxyMode) {
-        let _stream_guard = self
-            .ws_stream_lock
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+    pub async fn restart_anomaly_ws_stream_async(&self, proxy_mode: ProxyMode) {
+        let _stream_guard = self.ws_stream_lock.lock().await;
         self.restart_anomaly_ws_stream_locked(proxy_mode);
     }
 
@@ -2640,11 +2715,21 @@ impl AppCoreState {
         ));
     }
 
-    pub fn restart_ws_stream(&self, proxy_mode: ProxyMode) {
-        let _stream_guard = self
-            .ws_stream_lock
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+    /// Must only be called outside a Tokio runtime (e.g. Tauri `.setup()` or sync tests).
+    pub(crate) fn restart_ws_stream(&self, proxy_mode: ProxyMode) {
+        let _stream_guard = self.ws_stream_lock.blocking_lock();
+        self.restart_ws_stream_inner(proxy_mode.clone());
+        self.restart_futures_ws_stream(proxy_mode);
+    }
+
+    pub async fn restart_ws_stream_async(&self, proxy_mode: ProxyMode) {
+        let _stream_guard = self.ws_stream_lock.lock().await;
+        let _futures_guard = self.futures_stream_lock.lock().await;
+        self.restart_ws_stream_inner(proxy_mode.clone());
+        self.restart_futures_ws_stream_locked(proxy_mode);
+    }
+
+    fn restart_ws_stream_inner(&self, proxy_mode: ProxyMode) {
         bcm_binance::reset_ws_prefer_fallback_proxy();
         let rt = tauri::async_runtime::handle();
         let _rt_guard = rt.inner().enter();
@@ -2698,8 +2783,7 @@ impl AppCoreState {
             }
         });
 
-        self.restart_anomaly_ws_stream_locked(proxy_mode.clone());
-        self.restart_futures_ws_stream(proxy_mode);
+        self.restart_anomaly_ws_stream_locked(proxy_mode);
     }
 
     pub fn get_settings_sync(&self) -> Result<AppSettings, String> {
@@ -3364,29 +3448,13 @@ impl AppCoreState {
         key: &str,
         decrypt_errors: &mut Vec<(String, String)>,
     ) -> Option<zeroize::Zeroizing<String>> {
-        match self.active_storage().get_secret(key) {
-            Ok(val) => val,
-            Err(err) => {
-                eprintln!("[bcm-app] failed to decrypt secret '{key}': {err}");
-                decrypt_errors.push((key.to_string(), err.to_string()));
-                None
-            }
-        }
+        read_secret_checked_from_storage(&self.active_storage(), key, decrypt_errors)
     }
 
     pub fn load_channel_secrets_with_errors(
         &self,
     ) -> Result<(ChannelSecrets, Vec<(String, String)>), String> {
-        let mut errors = Vec::new();
-        let secrets = ChannelSecrets {
-            feishu_webhook_url: self.read_secret_checked("feishu_webhook", &mut errors),
-            pushplus_token: self.read_secret_checked("pushplus_token", &mut errors),
-            wxpusher_app_token: self.read_secret_checked("wxpusher_app_token", &mut errors),
-            wxpusher_uid: self.read_secret_checked("wxpusher_uid", &mut errors),
-            miaotixing_id: self.read_secret_checked("miaotixing_id", &mut errors),
-            ntfy_topic_url: self.read_secret_checked("ntfy_topic_url", &mut errors),
-        };
-        Ok((secrets, errors))
+        load_channel_secrets_with_errors_from_storage(&self.active_storage())
     }
 
     pub fn load_channel_secrets_sync(&self) -> Result<ChannelSecrets, String> {
@@ -3503,22 +3571,29 @@ impl AppCoreState {
     async fn refresh_runtime_system_proxy_pools(&self, proxy_mode: ProxyMode) {
         let fapi_pool = self.endpoint_pool.read().await.clone();
         let bapi_pool = self.bapi_pool.read().await.clone();
+        let (latest_sig, fapi_refreshed, bapi_refreshed) = tokio::task::spawn_blocking(move || {
+            let latest_sig = bcm_binance::current_system_proxy_signature();
+            let fapi_refreshed = fapi_pool.refresh_system_proxy_if_changed();
+            let bapi_refreshed = bapi_pool.refresh_system_proxy_if_changed();
+            (latest_sig, fapi_refreshed, bapi_refreshed)
+        })
+        .await
+        .unwrap_or((None, false, false));
+
         let cg_needs_refresh = {
             let cg_guard = self.derivatives_http_pool.read().await;
-            !cg_guard.matches_proxy(&proxy_mode)
+            !cg_guard.matches_proxy_mode_and_sig(&proxy_mode, latest_sig.as_deref())
         };
-        let proxy_for_blocking = proxy_mode.clone();
-        let (latest_sig, fapi_refreshed, bapi_refreshed, cg_prepared) =
+        let cg_prepared = if cg_needs_refresh {
+            let proxy_for_blocking = proxy_mode.clone();
             tokio::task::spawn_blocking(move || {
-                let latest_sig = bcm_binance::current_system_proxy_signature();
-                let fapi_refreshed = fapi_pool.refresh_system_proxy_if_changed();
-                let bapi_refreshed = bapi_pool.refresh_system_proxy_if_changed();
-                let cg_prepared = cg_needs_refresh
-                    .then(|| DerivativesHttpPool::build_cg_client_for(&proxy_for_blocking));
-                (latest_sig, fapi_refreshed, bapi_refreshed, cg_prepared)
+                DerivativesHttpPool::build_cg_client_for(&proxy_for_blocking)
             })
             .await
-            .unwrap_or_else(|_| (None, false, false, None));
+            .ok()
+        } else {
+            None
+        };
 
         let state_sig_changed = {
             let mut guard = self
@@ -3538,11 +3613,17 @@ impl AppCoreState {
         } else {
             false
         };
-        let notify_refreshed = self.notify_bus.sync_proxy(&proxy_mode, latest_sig);
+        let notify_bus = self.notify_bus.clone();
+        let proxy_for_notify = proxy_mode.clone();
+        let notify_refreshed = tokio::task::spawn_blocking(move || {
+            notify_bus.sync_proxy(&proxy_for_notify, latest_sig)
+        })
+        .await
+        .unwrap_or(false);
         if state_sig_changed || fapi_refreshed || bapi_refreshed || cg_refreshed || notify_refreshed {
             bcm_binance::reset_ws_prefer_fallback_proxy();
             self.bump_network_epoch_and_clear_caches().await;
-            self.restart_ws_stream(proxy_mode);
+            self.restart_ws_stream_async(proxy_mode).await;
         }
     }
 
@@ -3640,11 +3721,18 @@ impl AppCoreState {
             DispatchOutcome::default()
         } else {
             let settings = self.get_settings_sync()?;
-            self.notify_bus.sync_proxy(
-                &settings.proxy_mode,
-                bcm_binance::current_system_proxy_signature(),
-            );
-            let (secrets, decrypt_errors) = self.load_channel_secrets_with_errors()?;
+            let notify_bus = self.notify_bus.clone();
+            let storage = self.active_storage();
+            let proxy_for_sync = settings.proxy_mode.clone();
+            let (secrets, decrypt_errors) = tokio::task::spawn_blocking(move || {
+                notify_bus.sync_proxy(
+                    &proxy_for_sync,
+                    bcm_binance::current_system_proxy_signature(),
+                );
+                load_channel_secrets_with_errors_from_storage(&storage)
+            })
+            .await
+            .map_err(|e| format!("读取告警通道密钥任务异常: {e}"))??;
             let mut res = self.notify_bus.dispatch(event, &settings, &secrets).await;
             for (failed_key, err) in decrypt_errors {
                 let kind = match failed_key.as_str() {
@@ -3699,8 +3787,11 @@ impl AppCoreState {
             .iter()
             .map(|c| c.label_zh().to_string())
             .collect();
-        self.active_storage()
-            .append_alert(event, &delivered_names)
+        let storage = self.active_storage();
+        let event_owned = event.clone();
+        tokio::task::spawn_blocking(move || storage.append_alert(&event_owned, &delivered_names))
+            .await
+            .map_err(|e| format!("写入告警历史任务异常: {e}"))?
             .map_err(|e| e.to_string())?;
         Ok(outcome)
     }
@@ -3737,9 +3828,14 @@ impl AppCoreState {
             .get_settings_sync()
             .map(|s| s.proxy_mode)
             .unwrap_or_default();
-        self.notify_bus
-            .sync_proxy(&proxy_mode, bcm_binance::current_system_proxy_signature());
-        let (secrets, decrypt_errors) = self.load_channel_secrets_with_errors()?;
+        let notify_bus = self.notify_bus.clone();
+        let storage = self.active_storage();
+        let (secrets, decrypt_errors) = tokio::task::spawn_blocking(move || {
+            notify_bus.sync_proxy(&proxy_mode, bcm_binance::current_system_proxy_signature());
+            load_channel_secrets_with_errors_from_storage(&storage)
+        })
+        .await
+        .map_err(|e| format!("读取测试通道密钥任务异常: {e}"))??;
         let label = kind.label_zh();
         let required_keys: &[&str] = match kind {
             ChannelKind::FeishuWebhook => &["feishu_webhook"],
@@ -4357,7 +4453,7 @@ pub async fn save_anomaly_rule_config(
             .get_settings_sync()
             .map(|s| s.proxy_mode)
             .unwrap_or_default();
-        state.restart_anomaly_ws_stream(proxy);
+        state.restart_anomaly_ws_stream_async(proxy).await;
     }
     Ok(config)
 }
@@ -4426,13 +4522,10 @@ pub async fn subscribe_futures_market(
 ) -> Result<(), String> {
     state.set_futures_app_handle(app);
     let seq = state.futures_sub_seq.fetch_add(1, Ordering::SeqCst) + 1;
-    let st = state.inner().clone();
     sanitize_ui_result(
-        tokio::task::spawn_blocking(move || {
-            st.subscribe_futures_stream_with_seq(&symbol, &interval, seq)
-        })
-        .await
-        .map_err(|e| format!("订阅合约行情流任务异常: {e}"))?,
+        state
+            .subscribe_futures_stream_with_seq_async(&symbol, &interval, seq)
+            .await,
     )
 }
 
@@ -5587,7 +5680,7 @@ impl AppCoreState {
                         .get_settings_sync()
                         .map(|s| s.proxy_mode)
                         .unwrap_or_default();
-                    match TestnetExecutor::new_with_proxy(None, &proxy_mode) {
+                    match TestnetExecutor::new_with_proxy_async(None, &proxy_mode).await {
                         Ok(exec) => {
                             match exec
                                 .emergency_close_all(&key, &sec, &cancel_syms, &specs)
@@ -6254,7 +6347,8 @@ pub async fn test_testnet_connection(
         .get_settings_sync()
         .map(|s| s.proxy_mode)
         .unwrap_or_default();
-    let exec = sanitize_ui_result(TestnetExecutor::new_with_proxy(None, &proxy_mode))?;
+    let exec =
+        sanitize_ui_result(TestnetExecutor::new_with_proxy_async(None, &proxy_mode).await)?;
     match exec.fetch_usdt_balance(&key, &sec).await {
         Ok(bal) => Ok(TestChannelResult {
             ok: true,
@@ -8837,12 +8931,14 @@ mod tests {
         // #265: Stale subscribe_futures_stream_with_seq must be ignored
         let curr_seq = state.futures_sub_seq.fetch_add(1, Ordering::SeqCst) + 1;
         state
-            .subscribe_futures_stream_with_seq("ETHUSDT", "15m", curr_seq)
+            .subscribe_futures_stream_with_seq_async("ETHUSDT", "15m", curr_seq)
+            .await
             .expect("latest seq accepted");
         // Now advance seq and invoke stale seq -> active subscription must remain ETHUSDT
         let _newer = state.futures_sub_seq.fetch_add(1, Ordering::SeqCst) + 1;
         state
-            .subscribe_futures_stream_with_seq("SOLUSDT", "1m", curr_seq)
+            .subscribe_futures_stream_with_seq_async("SOLUSDT", "1m", curr_seq)
+            .await
             .expect("stale seq ignored cleanly");
         assert_eq!(
             state
@@ -9608,7 +9704,9 @@ mod tests {
         *state.futures_ws_cancel.lock().unwrap() = Some(fut_tok.clone());
         *state.anomaly_ws_cancel.lock().unwrap() = Some(anom_tok.clone());
 
-        state.restart_anomaly_ws_stream(ProxyMode::DirectFirstAuto);
+        state
+            .restart_anomaly_ws_stream_async(ProxyMode::DirectFirstAuto)
+            .await;
         assert!(anom_tok.is_cancelled(), "anomaly WS token must restart");
         assert!(
             !ws_tok.is_cancelled() && !fut_tok.is_cancelled(),
@@ -10503,5 +10601,51 @@ mod tests {
             0,
             "fresh funding_cache within batch TTL must avoid extra /fapi/v1/premiumIndex?symbol= request"
         );
+    }
+
+    #[tokio::test]
+    async fn test_async_nonblocking_alert_dispatch_derivatives_client_and_ws_restart() {
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory state"));
+
+        // 1) derivatives_client rebuilds cleanly when proxy changes without holding write lock during build
+        let mut s = state.get_settings_sync().expect("settings");
+        s.proxy_mode = ProxyMode::CustomProxy {
+            url: "http://127.0.0.1:18080".into(),
+        };
+        state.save_settings_sync(s).expect("save settings");
+        let _dc = state.derivatives_client().await;
+        {
+            let guard = state.derivatives_http_pool.read().await;
+            assert!(guard.matches_proxy(&ProxyMode::CustomProxy {
+                url: "http://127.0.0.1:18080".into(),
+            }));
+        }
+
+        // 2) async WS restart variants run cleanly inside Tokio without blocking std::sync::Mutex
+        state.restart_ws_stream_async(ProxyMode::DirectFirstAuto).await;
+        state
+            .restart_anomaly_ws_stream_async(ProxyMode::DirectFirstAuto)
+            .await;
+
+        // 3) dispatch_and_record_alert offloads sync_proxy/secrets/append_alert to spawn_blocking
+        let ev = AlertEvent {
+            id: "async-ev-424".into(),
+            category: AlertCategory::SystemTest,
+            severity: AlertSeverity::Info,
+            cooldown_key: "SYS:424".into(),
+            title: "异步派发测试".into(),
+            summary: "验证阻塞操作已卸载至 spawn_blocking".into(),
+            symbol: Some("BTCUSDT".into()),
+            timestamp_ms: 1_796_500_000_000,
+        };
+        let outcome = state
+            .dispatch_and_record_alert(&ev)
+            .await
+            .expect("dispatch_and_record_alert");
+        assert!(outcome.errors.is_empty());
+        let recorded = state.list_alerts_sync(5).expect("list alerts");
+        assert!(recorded.iter().any(|r| r.event.id == "async-ev-424"));
+
+        state.shutdown.cancel();
     }
 }
