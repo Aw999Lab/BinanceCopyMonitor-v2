@@ -37,29 +37,49 @@ System.setProperty('org.gradle.internal.repository.initial.backoff', '500')
 
 def fallbackMavenUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
 
-def prependGoogleMirror = { repoHandler ->
-    def mirror = repoHandler.maven {
-        name = 'GoogleMavenCentralMirror'
-        url = uri(fallbackMavenUrl)
-    }
-    repoHandler.remove(mirror)
-    repoHandler.add(0, mirror)
-}
-
 gradle.settingsEvaluated { settings ->
-    prependGoogleMirror(settings.pluginManagement.repositories)
+    settings.pluginManagement.repositories {
+        gradlePluginPortal()
+        google()
+        mavenCentral()
+        maven {
+            name = 'GoogleMavenCentralMirror'
+            url = uri(fallbackMavenUrl)
+        }
+    }
     def drm = settings.dependencyResolutionManagement
-    if (drm.repositoriesMode.get().name() != 'PREFER_PROJECT') {
-        prependGoogleMirror(drm.repositories)
+    if (drm.repositoriesMode.get().name() != 'PREFER_PROJECT' && !drm.repositories.isEmpty()) {
+        drm.repositories {
+            maven {
+                name = 'GoogleMavenCentralMirror'
+                url = uri(fallbackMavenUrl)
+            }
+        }
     }
 }
 
 gradle.allprojects { proj ->
-    prependGoogleMirror(proj.buildscript.repositories)
-    try {
-        prependGoogleMirror(proj.repositories)
-    } catch (Exception ignored) {
-        // Respect FAIL_ON_PROJECT_REPOS or PREFER_SETTINGS if project repositories are forbidden.
+    proj.buildscript.repositories {
+        google()
+        mavenCentral()
+        maven {
+            name = 'GoogleMavenCentralMirror'
+            url = uri(fallbackMavenUrl)
+        }
+    }
+    proj.afterEvaluate {
+        try {
+            if (!proj.repositories.isEmpty()) {
+                proj.repositories {
+                    maven {
+                        name = 'GoogleMavenCentralMirror'
+                        url = uri(fallbackMavenUrl)
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Respect FAIL_ON_PROJECT_REPOS or PREFER_SETTINGS if project repositories are forbidden.
+        }
     }
 }
 EOF

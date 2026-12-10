@@ -160,6 +160,7 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
         );
         expect(props.match(/BEGIN BCM GRADLE NETWORK RESILIENCE/g)).toHaveLength(1);
         expect(props).toContain('systemProp.org.gradle.internal.repository.max.retries=5');
+        expect(initScript).toContain('gradlePluginPortal()');
         expect(initScript).toContain('GoogleMavenCentralMirror');
       } finally {
         fs.rmSync(tmpHome, { recursive: true, force: true });
