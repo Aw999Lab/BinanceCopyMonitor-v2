@@ -665,6 +665,37 @@ impl AppCoreState {
         }
     }
 
+    pub fn record_startup_warning(&self, warning: impl Into<String>) {
+        let msg = warning.into();
+        let trimmed = msg.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.startup_warnings.write() {
+            if !guard.iter().any(|existing| existing == trimmed) {
+                guard.push(trimmed.to_string());
+            }
+        }
+    }
+
+    pub fn mark_ephemeral_memory_only(&self, warning: impl Into<String>) {
+        self.db_degraded.store(true, Ordering::SeqCst);
+        self.settings_persistence_locked.store(true, Ordering::SeqCst);
+        self.anomaly_cfg_persistence_locked.store(true, Ordering::SeqCst);
+        self.strategy_persistence_locked.store(true, Ordering::SeqCst);
+        self.meme_persistence_locked.store(true, Ordering::SeqCst);
+        if let Ok(mut p) = self.db_path.write() {
+            *p = None;
+        }
+        if let Ok(mut s) = self.db_error_summary.write() {
+            *s = Some(
+                "应用数据目录及备用持久化目录均不可用（已禁止落盘临时目录），当前处于仅内存保护模式"
+                    .to_string(),
+            );
+        }
+        self.record_startup_warning(warning);
+    }
+
     pub fn mark_db_degraded(&self, db_path: &Path, raw_err: &str) {
         let summary = sanitize_db_error_summary(raw_err);
         self.db_degraded.store(true, Ordering::SeqCst);
@@ -690,8 +721,19 @@ impl AppCoreState {
 
     pub fn ensure_db_writable(&self) -> Result<(), String> {
         if self.db_degraded.load(Ordering::SeqCst) {
+            let has_disk_path = self
+                .db_path
+                .read()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+            if has_disk_path {
+                return Err(
+                    "本地数据库处于降级只读保护模式（启动打开磁盘库失败），为防配置或密钥退出后丢失，已拦截本次写入；请关闭占用进程后点击「重试打开磁盘库」"
+                        .into(),
+                );
+            }
             return Err(
-                "本地数据库处于降级只读保护模式（启动打开磁盘库失败），为防配置或密钥退出后丢失，已拦截本次写入；请关闭占用进程后点击「重试打开磁盘库」"
+                "当前处于仅内存保护模式（应用数据目录不可用，已禁止落盘临时目录），为防配置或密钥退出后丢失，已拦截本次写入；请修复目录权限后重启"
                     .into(),
             );
         }
