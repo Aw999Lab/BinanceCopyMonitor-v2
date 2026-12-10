@@ -349,7 +349,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
         style={{
           background: 'var(--color-CardBg)',
           border: '1px solid var(--color-Line)',
-          borderRadius: 8,
+          borderRadius: 16,
           padding: 14,
           display: 'flex',
           flexWrap: 'wrap',
@@ -371,7 +371,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
           className="bn-btn-yellow"
           disabled={scanning}
           onClick={() => void handleScanNow()}
-          style={{ padding: '8px 14px', borderRadius: 6, fontWeight: 700, fontSize: 13 }}
+          style={{ padding: '8px 14px', fontWeight: 700, fontSize: 13 }}
         >
           {scanning ? '扫链审计中...' : '立即扫链'}
         </button>
@@ -436,7 +436,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
           style={{
             background: 'var(--color-CardBg)',
             border: '1px solid var(--color-Line)',
-            borderRadius: 8,
+            borderRadius: 16,
             padding: 14,
             display: 'flex',
             flexDirection: 'column',
@@ -542,6 +542,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                 aria-label="单笔模拟预算 (USDT)"
                 type="text"
                 inputMode="decimal"
+                className="num"
                 value={numDrafts.budget}
                 onChange={(e) => {
                   dirtyDraftRef.current = true;
@@ -563,6 +564,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                 aria-label="最低流动性 (USD)"
                 type="text"
                 inputMode="numeric"
+                className="num"
                 value={numDrafts.minLiq}
                 onChange={(e) => {
                   dirtyDraftRef.current = true;
@@ -584,6 +586,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                 aria-label="最低 FDV (USD)"
                 type="text"
                 inputMode="numeric"
+                className="num"
                 value={numDrafts.minFdv}
                 onChange={(e) => {
                   dirtyDraftRef.current = true;
@@ -605,6 +608,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                 aria-label="最高 FDV (USD)"
                 type="text"
                 inputMode="numeric"
+                className="num"
                 value={numDrafts.maxFdv}
                 onChange={(e) => {
                   dirtyDraftRef.current = true;
@@ -626,6 +630,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                 aria-label="最低金狗评分"
                 type="text"
                 inputMode="numeric"
+                className="num"
                 value={numDrafts.minScore}
                 onChange={(e) => {
                   dirtyDraftRef.current = true;
@@ -647,6 +652,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                 aria-label="硬止损跌幅 (%)"
                 type="text"
                 inputMode="decimal"
+                className="num"
                 value={numDrafts.stopLoss}
                 onChange={(e) => {
                   dirtyDraftRef.current = true;
@@ -668,6 +674,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                 aria-label="最大同时持有数"
                 type="text"
                 inputMode="numeric"
+                className="num"
                 value={numDrafts.maxOpen}
                 onChange={(e) => {
                   dirtyDraftRef.current = true;
@@ -691,7 +698,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                 className="bn-btn-yellow"
                 disabled={saving}
                 onClick={() => void handleSaveConfig()}
-                style={{ padding: '6px 14px', borderRadius: 4, fontSize: 12, fontWeight: 700 }}
+                style={{ padding: '6px 14px', fontSize: 12, fontWeight: 700 }}
               >
                 {saving ? '保存中...' : '保存扫链配置'}
               </button>
@@ -707,6 +714,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                 aria-label="链上金狗模拟盘初始资金"
                 type="text"
                 inputMode="decimal"
+                className="num"
                 value={resetCapInput}
                 onChange={(e) => setResetCapInput(e.target.value)}
                 style={{
@@ -737,7 +745,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
         style={{
           background: 'var(--color-CardBg)',
           border: '1px solid var(--color-Line)',
-          borderRadius: 8,
+          borderRadius: 16,
           padding: 14,
           display: 'flex',
           flexDirection: 'column',
@@ -836,7 +844,6 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                         onClick={() => void handleSnipe(cand)}
                         style={{
                           padding: '5px 12px',
-                          borderRadius: 4,
                           fontSize: 12,
                           fontWeight: 700,
                           opacity: !cand.audit.passed || held ? 0.5 : 1,
@@ -927,7 +934,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
           style={{
             background: 'var(--color-CardBg)',
             border: '1px solid var(--color-Line)',
-            borderRadius: 8,
+            borderRadius: 16,
             padding: 14,
             minWidth: 0,
           }}
@@ -1013,7 +1020,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
           style={{
             background: 'var(--color-CardBg)',
             border: '1px solid var(--color-Line)',
-            borderRadius: 8,
+            borderRadius: 16,
             padding: 14,
             minWidth: 0,
             overflowX: 'auto',
@@ -1027,25 +1034,26 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
               暂无已结算土狗交易。
             </div>
           ) : (
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11 }}>
+            <table className="num" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11 }}>
               <thead>
-                <tr style={{ color: 'var(--color-SecondaryText)', textAlign: 'left' }}>
-                  <th style={{ padding: '4px 6px' }}>代币</th>
-                  <th style={{ padding: '4px 6px' }}>入场 → 退出</th>
-                  <th style={{ padding: '4px 6px' }}>净盈亏</th>
-                  <th style={{ padding: '4px 6px' }}>原因</th>
+                <tr style={{ color: 'var(--color-SecondaryText)' }}>
+                  <th style={{ padding: '4px 6px', textAlign: 'left' }}>代币</th>
+                  <th className="num-col" style={{ padding: '4px 6px' }}>入场 → 退出</th>
+                  <th className="num-col" style={{ padding: '4px 6px' }}>净盈亏</th>
+                  <th style={{ padding: '4px 6px', textAlign: 'left' }}>原因</th>
                 </tr>
               </thead>
-              <tbody className="num">
+              <tbody>
                 {portfolio.closed_trades.slice(0, 12).map((tr) => (
                   <tr key={tr.id} style={{ borderTop: '1px solid var(--color-Line)' }}>
                     <td style={{ padding: '5px 6px', fontWeight: 600 }}>
                       {tr.symbol} ({tr.chain})
                     </td>
-                    <td style={{ padding: '5px 6px' }}>
+                    <td className="num-col" style={{ padding: '5px 6px' }}>
                       {formatTokenPrice(tr.entry_price_usd)} → {formatTokenPrice(tr.exit_price_usd)}
                     </td>
                     <td
+                      className="num-col"
                       style={{
                         padding: '5px 6px',
                         fontWeight: 600,

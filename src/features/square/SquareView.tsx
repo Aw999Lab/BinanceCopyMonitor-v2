@@ -1930,7 +1930,7 @@ export const SquareView = memo(function SquareView({
                           <div style={{ fontWeight: 600, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {creator.author_name}
                           </div>
-                          <div style={{ fontSize: 10, color: 'var(--color-TertiaryText)' }}>
+                          <div className="num" style={{ fontSize: 10, color: 'var(--color-TertiaryText)' }}>
                             {creator.last_seen_post_ts
                               ? `最近捕获 ${formatSquareTime(creator.last_seen_post_ts)}`
                               : '等待首次同步最新动态'}

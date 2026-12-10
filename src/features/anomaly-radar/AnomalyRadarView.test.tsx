@@ -832,4 +832,104 @@ describe('AnomalyRadarView invalid symbol resilience, leaderboard preservation, 
     expect(await screen.findByText('FRESHERPOSUSDT')).toBeInTheDocument();
     expect(screen.getByText('NEWNEGUSDT')).toBeInTheDocument();
   });
+
+  it('right-aligns numeric columns (.num-col) across funding, liquidation, and price alert tables (#295)', async () => {
+    const user = userEvent.setup();
+    const overview = makeOverview({
+      funding_top_positive: [
+        {
+          symbol: 'KOMAUSDT',
+          mark_price: 0.0452,
+          index_price: 0.0451,
+          funding_rate_pct: 0.125,
+          annualized_pct: 136.9,
+          funding_interval_hours: 8,
+          next_funding_time_ms: Date.now() + 3_600_000,
+        },
+      ],
+    });
+    const { container } = render(
+      <AnomalyRadarView
+        bridge={makeBridge(overview)}
+        activeSymbol="BTCUSDT"
+        elfItems={[]}
+        liveLiqs={[
+          {
+            symbol: 'BTCUSDT',
+            side: 'SELL',
+            price: 95000,
+            qty: 3.5,
+            notional_usdt: 332500,
+            timestamp_ms: 1_796_539_000_000,
+          },
+        ]}
+        anomalyWsStatus={{
+          connected: true,
+          active_endpoint: 'fstream.binance.com/market',
+          using_proxy: false,
+          last_error: null,
+          connected_at_ms: Date.now(),
+          last_frame_at_ms: Date.now(),
+          last_liq_at_ms: Date.now(),
+          total_frames: 10,
+          total_liq_events: 1,
+        }}
+        rules={[
+          {
+            id: 'rule-1',
+            symbol: 'BTCUSDT',
+            condition: 'CrossAbove',
+            target_price: 100000,
+            note: '突破位',
+            phone_call_enabled: false,
+            one_shot: true,
+            enabled: true,
+            triggered_at_ms: null,
+            created_at_ms: 1_796_530_000_000,
+          },
+        ]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={overview}
+      />,
+    );
+
+    expect(await screen.findByText('KOMAUSDT')).toBeInTheDocument();
+    const tables = Array.from(container.querySelectorAll('table.bn-tbl'));
+    expect(tables.length).toBeGreaterThanOrEqual(3);
+
+    // Funding table (first table): 标记价, 当期费率, 年化 -> .num-col
+    const fundingHeaders = Array.from(tables[0].querySelectorAll('thead th'));
+    expect(fundingHeaders[2]).toHaveClass('num-col');
+    expect(fundingHeaders[3]).toHaveClass('num-col');
+    expect(fundingHeaders[4]).toHaveClass('num-col');
+    const fundingCells = Array.from(tables[0].querySelectorAll('tbody tr:first-child td'));
+    expect(fundingCells[2]).toHaveClass('num-col');
+    expect(fundingCells[3]).toHaveClass('num-col');
+    expect(fundingCells[4]).toHaveClass('num-col');
+
+    // Liquidation tape table: 执行价格, 强平名义金额 -> .num-col
+    const liqTable = tables.find((t) => t.textContent?.includes('强平名义金额'))!;
+    expect(liqTable).toBeTruthy();
+    const liqHeaders = Array.from(liqTable.querySelectorAll('thead th'));
+    expect(liqHeaders[3]).toHaveClass('num-col');
+    expect(liqHeaders[4]).toHaveClass('num-col');
+    const liqCells = Array.from(liqTable.querySelectorAll('tbody tr:first-child td'));
+    expect(liqCells[3]).toHaveClass('num-col');
+    expect(liqCells[4]).toHaveClass('num-col');
+
+    // Switch to rules tab -> price alert rules table: 条件与目标价 -> .num-col
+    await user.click(screen.getByRole('tab', { name: /电话预警与异动阈值/ }));
+    const ruleTable = Array.from(container.querySelectorAll('table.bn-tbl')).find((t) =>
+      t.textContent?.includes('条件与目标价'),
+    )!;
+    expect(ruleTable).toBeTruthy();
+    const ruleHeaders = Array.from(ruleTable.querySelectorAll('thead th'));
+    expect(ruleHeaders[1]).toHaveClass('num-col');
+    const ruleCells = Array.from(ruleTable.querySelectorAll('tbody tr:first-child td'));
+    expect(ruleCells[1]).toHaveClass('num-col');
+  }, 15000);
 });

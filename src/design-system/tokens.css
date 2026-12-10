@@ -242,6 +242,7 @@ body[data-section]:not([data-section='futures']) {
 @media (prefers-reduced-motion: reduce) {
   .bn-btn-yellow,
   .bn-btn-spinner,
+  .bn-progress-indeterminate,
   .bn-footer-btn,
   .ct-card,
   .ar-elf-card-clickable,
@@ -648,6 +649,13 @@ table.bn-tbl td {
   border-bottom: 1px solid var(--color-LineSubtle);
 }
 
+.num-col,
+table.bn-tbl th.num-col,
+table.bn-tbl td.num-col {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 table.bn-net-tbl th,
 table.bn-net-tbl td {
   padding: 9px 8px;
@@ -915,6 +923,14 @@ html.bn-drawer-open body {
 .bn-drawer-tabs {
   gap: 14px;
   overflow-x: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.bn-drawer-tabs::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .bn-drawer-body {
@@ -922,8 +938,6 @@ html.bn-drawer-open body {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--color-ScrollThumb) transparent;
 }
 
 .bn-drawer-body::-webkit-scrollbar {
@@ -951,8 +965,6 @@ html.bn-drawer-open body {
   width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
-  scrollbar-color: var(--color-ScrollThumb) transparent;
   background-image:
     linear-gradient(to right, var(--color-BasicBg), var(--color-BasicBg)),
     linear-gradient(to right, var(--color-BasicBg), var(--color-BasicBg)),
@@ -1288,7 +1300,7 @@ html.bn-drawer-open body {
 .ct-hero-card {
   background: var(--color-CardBg);
   border: 1px solid var(--color-Line);
-  border-radius: 12px;
+  border-radius: 16px;
   padding: 16px 18px;
   display: flex;
   flex-direction: column;
@@ -1380,7 +1392,7 @@ html.bn-drawer-open body {
   gap: 14px;
   height: 100%;
   cursor: pointer;
-  transition: border-color 0.15s ease;
+  transition: border-color 150ms linear;
 }
 
 .ct-card:hover {
@@ -1586,7 +1598,7 @@ html.bn-drawer-open body {
   min-width: 0;
   background: var(--color-BasicBg);
   border: 1px solid var(--color-Line);
-  border-radius: 10px;
+  border-radius: 16px;
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
@@ -1618,8 +1630,6 @@ html.bn-drawer-open body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--color-ScrollThumb) transparent;
 }
 
 @media (max-width: 1080px) {
@@ -1698,7 +1708,7 @@ html.bn-drawer-open body {
 .ar-card {
   background: var(--color-BasicBg);
   border: 1px solid var(--color-Line);
-  border-radius: 12px;
+  border-radius: 16px;
   padding: 16px;
   min-width: 0;
 }
@@ -1872,8 +1882,6 @@ table.bn-tbl.ar-compact-tbl td {
   min-width: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--color-ScrollThumb) transparent;
 }
 
 .sq-nav-btn {
@@ -1916,14 +1924,12 @@ table.bn-tbl.ar-compact-tbl td {
   min-width: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--color-ScrollThumb) transparent;
 }
 
 .sq-post-card {
   padding: 16px 20px;
   border-bottom: 1px solid var(--color-LineSubtle);
-  transition: background 0.12s ease;
+  transition: background-color 150ms linear;
 }
 
 .sq-post-card:hover {
@@ -2312,7 +2318,7 @@ table.bn-tbl.ar-compact-tbl td {
 .ac-syllabus {
   background: var(--color-BasicBg);
   border: 1px solid var(--color-Line);
-  border-radius: 12px;
+  border-radius: 16px;
   padding: 8px;
   display: flex;
   flex-direction: column;
@@ -2322,8 +2328,6 @@ table.bn-tbl.ar-compact-tbl td {
   max-height: clamp(320px, calc(100vh - 152px), 760px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--color-ScrollThumb) transparent;
 }
 
 .ac-syllabus::-webkit-scrollbar {
@@ -2366,7 +2370,7 @@ table.bn-tbl.ar-compact-tbl td {
 .ac-reader {
   background: var(--color-BasicBg);
   border: 1px solid var(--color-Line);
-  border-radius: 12px;
+  border-radius: 16px;
   padding: 20px 22px;
   display: flex;
   flex-direction: column;
@@ -2612,6 +2616,18 @@ table.bn-tbl.ar-compact-tbl td {
   .as-api-grid,
   .as-portfolio-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .bn-drawer-body,
+  .bn-table-scroll,
+  .ar-elf-list,
+  .sq-left,
+  .sq-right,
+  .ac-syllabus {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-ScrollThumb) transparent;
   }
 }
 

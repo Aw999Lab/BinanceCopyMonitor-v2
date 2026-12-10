@@ -364,6 +364,7 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
                     第 {String(lesson.number).padStart(2, '0')} 课 · {lesson.trackLabel}
                   </span>
                   <span
+                    className="num"
                     style={{
                       fontSize: 10,
                       padding: '1px 6px',
@@ -417,7 +418,7 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <span className="bn-badge-tag">
+                <span className="bn-badge-tag num">
                   第 {String(activeLesson.number).padStart(2, '0')} 课 · {activeLesson.trackLabel}
                 </span>
                 <span className="micro-badge">{activeLesson.level}</span>

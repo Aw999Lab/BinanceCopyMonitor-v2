@@ -448,4 +448,104 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
       screen.getByText(/点击「拉取币安实盘 K 线并对比 5 套策略」按钮/),
     ).toBeInTheDocument();
   });
+
+  it('enforces tabular-nums (.num), right-aligned .num-col tables, and taste/binance card/button radii (#295)', async () => {
+    const baseState = await defaultBridge.getStrategyState();
+    const baseReport = await defaultBridge.runStrategyBacktest('BTCUSDT', '1h', 'TrendBreakout');
+    const stateWithTrades = {
+      ...baseState,
+      portfolio: {
+        ...baseState.portfolio,
+        open_positions: [
+          {
+            symbol: 'BTCUSDT',
+            side: 'Long' as const,
+            entry_price: 95000,
+            mark_price: 95850,
+            stop_price: 94000,
+            take_profit_price: 97000,
+            liquidation_price: 88000,
+            qty: 0.05,
+            leverage: 5,
+            margin_used_usdt: 950,
+            unrealized_pnl_usdt: 42.5,
+            opened_at_ms: 1796425000000,
+            partial_taken: false,
+            pyramid_count: 0,
+            atr_at_entry: 500,
+          },
+        ],
+        closed_trades: [
+          {
+            id: 'cl-btc-1',
+            symbol: 'BTCUSDT',
+            side: 'Long' as const,
+            entry_price: 94000,
+            exit_price: 95200,
+            qty: 0.05,
+            leverage: 5,
+            pnl_usdt: 58.2,
+            pnl_pct: 6.1,
+            fee_usdt: 1.8,
+            close_reason: '止盈',
+            opened_at_ms: 1796420000000,
+            closed_at_ms: 1796425000000,
+          },
+        ],
+      },
+    };
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(stateWithTrades),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+    };
+
+    const { container } = render(
+      <AutoStrategyView
+        bridge={bridge}
+        initialCache={{
+          state: stateWithTrades,
+          secretStatus: null,
+          reports: [baseReport],
+          selectedReportPreset: 'TrendBreakout',
+          btSymbol: 'BTCUSDT',
+          btInterval: '1h',
+        }}
+      />,
+    );
+
+    expect(await screen.findByText(/资金曲线预览/)).toBeInTheDocument();
+    const curveTitle = screen.getByText(/资金曲线预览/);
+    expect(curveTitle).toHaveClass('num');
+
+    const riskGrid = container.querySelector('.as-risk-grid');
+    expect(riskGrid).toBeTruthy();
+    const riskInputs = Array.from(riskGrid!.querySelectorAll('input[inputmode]'));
+    expect(riskInputs).toHaveLength(4);
+    for (const inp of riskInputs) {
+      expect(inp).toHaveClass('num');
+    }
+
+    // Backtest comparison table: numeric headers and cells use .num-col
+    const tables = Array.from(container.querySelectorAll('table'));
+    expect(tables.length).toBeGreaterThanOrEqual(3);
+    const backtestHeaders = Array.from(tables[0].querySelectorAll('thead th'));
+    expect(backtestHeaders[0]).not.toHaveClass('num-col');
+    for (const th of backtestHeaders.slice(1)) {
+      expect(th).toHaveClass('num-col');
+    }
+    const backtestRowCells = Array.from(tables[0].querySelectorAll('tbody tr:first-child td'));
+    for (const td of backtestRowCells.slice(1)) {
+      expect(td).toHaveClass('num-col');
+    }
+
+    // Section cards follow taste/binance 16px card radius and yellow CTA buttons follow 8px button radius
+    const section1 = screen.getByText(/1\. 五套策略历史回测横向对比/).closest('section') as HTMLElement;
+    expect(section1.style.borderRadius).toBe('16px');
+    const yellowBtns = Array.from(container.querySelectorAll('button.bn-btn-yellow')) as HTMLButtonElement[];
+    expect(yellowBtns.length).toBeGreaterThan(0);
+    for (const btn of yellowBtns) {
+      expect(btn.style.borderRadius).not.toBe('4px');
+    }
+  });
 });

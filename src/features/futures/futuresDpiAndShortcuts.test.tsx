@@ -434,4 +434,108 @@ describe('FuturesWorkspaceView high-DPI Canvas & keyboard shortcuts (#242)', () 
       getContextSpy.mockRestore();
     }
   }, 15000);
+
+  it('applies .num to numeric controls/tabs, .num-col to watched position numeric columns, and aligned canvas font stack (#295)', async () => {
+    const baseCtx = createDpiSpyContext();
+    const fontAssignments: string[] = [];
+    const trackedCtx = {
+      ...baseCtx.ctx,
+      get font() {
+        return baseCtx.ctx.font;
+      },
+      set font(val: string) {
+        baseCtx.ctx.font = val;
+        fontAssignments.push(val);
+      },
+    };
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (trackedCtx as unknown as CanvasRenderingContext2D) : null,
+      );
+    const rectSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 760,
+      bottom: 430,
+      width: 760,
+      height: 430,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    try {
+      const bridge = defaultBridge;
+      const [settings, initialTicks, derivatives] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('BTCUSDT', '15m'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+      const snap = await bridge.getTraderSnapshot('demo-leader-1');
+      const pid = snap.portfolio_id;
+
+      const { container } = render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[
+            {
+              portfolio_id: pid,
+              nickname: snap.nickname,
+              avatar_url: null,
+              tier: 'VipSubSecond',
+              alerts_enabled: true,
+              phone_call_enabled: true,
+              added_at_ms: Date.now(),
+            },
+          ]}
+          traderSnapshots={{ [pid]: snap }}
+          benchmarkTraderId={pid}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="watched_positions"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(fontAssignments.length).toBeGreaterThan(0);
+      });
+      expect(fontAssignments.some((f) => f.includes('BinanceNova') && f.includes('Inter'))).toBe(true);
+      expect(fontAssignments.some((f) => /^\d+px Arial$/.test(f))).toBe(false);
+
+      expect(screen.getByRole('combobox', { name: '盘口聚合精度' })).toHaveClass('num');
+      expect(screen.getByRole('combobox', { name: '对标带单员' })).toHaveClass('num');
+      const numericTabs = Array.from(
+        container.querySelectorAll('.f-bottom-panel [role="tab"], .chart-tf-bar [role="tab"]'),
+      );
+      expect(numericTabs.length).toBeGreaterThanOrEqual(9);
+      for (const tab of numericTabs) {
+        expect(tab).toHaveClass('num');
+      }
+
+      const posTable = container.querySelector('.f-bottom-panel table.bn-tbl');
+      if (posTable) {
+        const headers = Array.from(posTable.querySelectorAll('thead th'));
+        // 持仓数量 (3), 开仓均价 (4), 标记价格 (5), 未实现盈亏 (6)
+        for (const idx of [3, 4, 5, 6]) {
+          expect(headers[idx]).toHaveClass('num-col');
+        }
+      }
+    } finally {
+      getContextSpy.mockRestore();
+      rectSpy.mockRestore();
+    }
+  }, 15000);
 });

@@ -165,14 +165,14 @@ function FundingLeaderboardCard({
     <div className="ar-card">
       <div style={{ fontWeight: 700, marginBottom: 8 }}>{title}</div>
       <div className="bn-table-scroll">
-        <table className="bn-tbl ar-compact-tbl">
+        <table className="bn-tbl ar-compact-tbl num">
           <thead>
             <tr>
               <th>永续合约</th>
               <th>周期</th>
-              <th>标记价</th>
-              <th>当期费率</th>
-              <th>年化</th>
+              <th className="num-col">标记价</th>
+              <th className="num-col">当期费率</th>
+              <th className="num-col">年化</th>
               {onJumpToFuturesChart && <th>操作</th>}
             </tr>
           </thead>
@@ -216,8 +216,9 @@ function FundingLeaderboardCard({
                       {sanitizeFundingIntervalHours(item.funding_interval_hours)}h
                     </span>
                   </td>
-                  <td>{formatSmartPrice(item.mark_price, undefined, item.symbol)}</td>
+                  <td className="num-col">{formatSmartPrice(item.mark_price, undefined, item.symbol)}</td>
                   <td
+                    className="num-col"
                     style={{
                       color: getFundingRateVisualMeta(item.funding_rate_pct).color,
                       fontWeight: 600,
@@ -227,7 +228,7 @@ function FundingLeaderboardCard({
                       ? `${isDisplayNonNegative(item.funding_rate_pct, 4) ? '+' : ''}${formatFixed(item.funding_rate_pct, 4)}%`
                       : '--'}
                   </td>
-                  <td>
+                  <td className="num-col">
                     {isFiniteNumber(annualizedVal)
                       ? `${isDisplayNonNegative(annualizedVal, 1) ? '+' : ''}${annualized}%`
                       : '--'}
@@ -1968,14 +1969,14 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   全量强平实时入流（无金额过滤门槛）· 精灵大额提醒阈值：单笔 &gt;= {formatThresholdUsdCompact(ruleConfig.single_liq_usdt)} / 60s 连环 &gt;= {formatThresholdUsdCompact(ruleConfig.cascade_liq_60s_usdt)}
                 </div>
                 <div className="bn-table-scroll">
-                  <table className="bn-tbl ar-compact-tbl">
+                  <table className="bn-tbl ar-compact-tbl num">
                     <thead>
                       <tr>
                         <th>时间</th>
                         <th>合约</th>
                         <th>强平类型</th>
-                        <th>执行价格</th>
-                        <th>强平名义金额</th>
+                        <th className="num-col">执行价格</th>
+                        <th className="num-col">强平名义金额</th>
                         {onJumpToFuturesChart && <th>操作</th>}
                       </tr>
                     </thead>
@@ -2009,8 +2010,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                             >
                               {isLongLiq ? '多单爆仓' : '空单爆仓'}
                             </td>
-                            <td>{formatSmartPrice(liq.price, undefined, liq.symbol)}</td>
-                            <td style={{ fontWeight: 600 }}>{formatCompactUsd(liq.notional_usdt)}</td>
+                            <td className="num-col">{formatSmartPrice(liq.price, undefined, liq.symbol)}</td>
+                            <td className="num-col" style={{ fontWeight: 600 }}>{formatCompactUsd(liq.notional_usdt)}</td>
                             {onJumpToFuturesChart && (
                               <td>
                                 <button
@@ -2385,7 +2386,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 <thead>
                   <tr>
                     <th>合约</th>
-                    <th>条件与目标价</th>
+                    <th className="num-col">条件与目标价</th>
                     <th>战术备注</th>
                     <th>电话</th>
                     <th>状态</th>
@@ -2401,6 +2402,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                       <tr key={r.id}>
                         <td style={{ whiteSpace: 'nowrap' }}><b>{r.symbol}</b></td>
                         <td
+                          className="num-col"
                           style={{
                             whiteSpace: 'nowrap',
                             color: r.condition === 'CrossAbove' ? 'var(--color-Buy)' : 'var(--color-Sell)',

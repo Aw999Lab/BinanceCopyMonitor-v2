@@ -80,8 +80,6 @@
   box-sizing: border-box;
   margin: 0;
   padding: 0;
-  scrollbar-width: thin;
-  scrollbar-color: var(--color-ScrollThumb) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -100,12 +98,6 @@
 
 *::-webkit-scrollbar-thumb:hover {
   background: var(--color-ScrollThumbHover);
-}
-
-html,
-body {
-  scrollbar-width: thin;
-  scrollbar-color: var(--color-ScrollThumb) transparent;
 }
 
 html::-webkit-scrollbar,
@@ -130,10 +122,23 @@ body::-webkit-scrollbar-thumb:hover {
   background: var(--color-ScrollThumbHover);
 }
 
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-ScrollThumb) transparent;
+  }
+
+  html,
+  body {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-ScrollThumb) transparent;
+  }
+}
+
 body {
   background: var(--color-SecondaryBg);
   color: var(--color-PrimaryText);
-  font-family: BinanceNova, -apple-system, BlinkMacSystemFont, 'Microsoft YaHei UI', Arial, sans-serif;
+  font-family: BinanceNova, 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', Arial, sans-serif;
   font-size: 12px;
   line-height: 18px;
   -webkit-font-smoothing: antialiased;
@@ -161,7 +166,7 @@ select {
   gap: 3px;
   height: 18px;
   padding: 0 6px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--color-Input);
   color: var(--color-PrimaryText);
   font-size: 11px;

@@ -284,4 +284,15 @@ describe('AcademyView track sync, empty search reset, bottom completion, and Les
     render(<AcademyView onNavigateTarget={vi.fn()} />);
     expect(screen.getByText(/已完成 1 \/ 12 课 \(8%\)/)).toBeInTheDocument();
   });
+
+  it('applies tabular-nums (.num) to lesson duration tags and active lesson number badge (#295)', () => {
+    render(<AcademyView onNavigateTarget={vi.fn()} />);
+    const reader = screen.getByRole('article', { name: '课程正文' });
+    const activeBadge = within(reader).getByText(/第 01 课 ·/);
+    expect(activeBadge).toHaveClass('num');
+
+    const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
+    const durationTag = within(syllabus).getAllByText(/^\d+m$/)[0];
+    expect(durationTag).toHaveClass('num');
+  });
 });

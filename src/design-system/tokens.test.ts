@@ -208,13 +208,17 @@ describe('Binance design-system layout tokens', () => {
     document.body.append(body);
     document.documentElement.classList.add('bn-drawer-open');
     try {
-      expect(getComputedStyle(body).scrollbarWidth).toBe('thin');
       expect(getComputedStyle(document.documentElement).overflow).toBe('hidden');
       expect(getComputedStyle(document.body).overflow).toBe('hidden');
     } finally {
       document.documentElement.classList.remove('bn-drawer-open');
       body.remove();
     }
+    expect(css).toMatch(/\.bn-drawer-tabs\s*\{[^}]*scrollbar-width:\s*none;/s);
+    expect(css).toMatch(/\.bn-drawer-tabs::-webkit-scrollbar\s*\{[^}]*display:\s*none;/s);
+    expect(css).toMatch(/\.bn-drawer-body::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/s);
+    expect(css).toMatch(/\.bn-drawer-body::-webkit-scrollbar-thumb\s*\{[^}]*border-radius:\s*3px;/s);
+    expect(css).toMatch(/@supports\s+not\s+selector\(::-webkit-scrollbar\)\s*\{[^}]*\.bn-drawer-body[\s\S]*?scrollbar-width:\s*thin;/s);
   });
 
   it('keeps AnomalyRadar right-hand Elf panel sticky with viewport-bounded internal scroll on desktop and resets on narrow screens (#179)', () => {
@@ -371,16 +375,16 @@ describe('Binance design-system layout tokens', () => {
       expect(syllabusStyle.top).toBe('128px');
       expect(syllabusStyle.overflowY).toBe('auto');
       expect(syllabusStyle.overscrollBehavior).toBe('contain');
-      expect(syllabusStyle.scrollbarWidth).toBe('thin');
       expect(itemStyle.flexShrink).toBe('0');
     } finally {
       syllabus.remove();
     }
 
     expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*max-height:\s*clamp\(320px,\s*calc\(100vh - 152px\),\s*760px\);/s);
-    expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*scrollbar-color:\s*var\(--color-ScrollThumb\)\s*transparent;/s);
+    expect(css).toMatch(/\.ac-syllabus\s*\{[^}]*border-radius:\s*16px;/s);
     expect(css).toMatch(/\.ac-syllabus::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/s);
     expect(css).toMatch(/\.ac-syllabus::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-ScrollThumb\);/s);
+    expect(css).toMatch(/@supports\s+not\s+selector\(::-webkit-scrollbar\)\s*\{[^}]*\.ac-syllabus[\s\S]*?scrollbar-width:\s*thin;/s);
 
     const tabletIdx = css.indexOf('@media (max-width: 960px)');
     expect(tabletIdx).toBeGreaterThan(-1);
@@ -457,15 +461,30 @@ describe('Binance design-system layout tokens', () => {
     expect(css).toMatch(/\[data-theme='light'\][\s\S]*?--color-ScrollThumb:\s*[^;]+;/);
     expect(css).toMatch(/\[data-theme='light'\][\s\S]*?--color-ScrollThumbHover:\s*[^;]+;/);
 
-    const htmlStyle = getComputedStyle(document.documentElement);
-    expect(htmlStyle.scrollbarWidth).toBe('thin');
-
-    expect(css).toMatch(/html,\s*body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--color-ScrollThumb\)\s*transparent;/s);
+    expect(css).toMatch(/@supports\s+not\s+selector\(::-webkit-scrollbar\)\s*\{[\s\S]*html,\s*body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--color-ScrollThumb\)\s+transparent;/s);
     expect(css).toMatch(/html::-webkit-scrollbar-thumb,\s*body::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-ScrollThumb\);/s);
     expect(css).toMatch(/html::-webkit-scrollbar-thumb:hover,\s*body::-webkit-scrollbar-thumb:hover\s*\{[^}]*background:\s*var\(--color-ScrollThumbHover\);/s);
     expect(css).toMatch(/\*::-webkit-scrollbar[\s\S]*?width:\s*6px;/s);
     expect(css).toMatch(/\*::-webkit-scrollbar-track[\s\S]*?background:\s*transparent;/s);
     expect(css).toMatch(/\*::-webkit-scrollbar-thumb[\s\S]*?background:\s*var\(--color-ScrollThumb\);/s);
+
+    // Right-aligned numeric table columns (#295)
+    const numTh = document.createElement('th');
+    numTh.className = 'num-col';
+    const numTbl = document.createElement('table');
+    numTbl.className = 'bn-tbl';
+    const thead = document.createElement('thead');
+    const tr = document.createElement('tr');
+    tr.append(numTh);
+    thead.append(tr);
+    numTbl.append(thead);
+    document.body.append(numTbl);
+    try {
+      expect(getComputedStyle(numTh).textAlign).toBe('right');
+      expect(getComputedStyle(numTh).fontVariantNumeric).toBe('tabular-nums');
+    } finally {
+      numTbl.remove();
+    }
 
     // Ensure horizontal strip scrollbars remain hidden
     const tape = document.createElement('div');

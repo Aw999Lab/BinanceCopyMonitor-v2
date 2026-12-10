@@ -20,6 +20,7 @@ import type {
   WatchedTraderRecord,
 } from '../../bridge/types';
 import { HelpTip, dismissHelpTips } from '../../design-system/HelpTip';
+import { canvasFont } from '../../design-system/fonts';
 import { getLruMapEntry, setLruMapEntry } from '../../utils/lruCache';
 import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
 import { prefersReducedMotion } from '../../utils/scroll';
@@ -392,7 +393,7 @@ function drawFittedAxisText(
   y: number,
   maxWidth: number,
   baseFont: string,
-  compactFont = '9px Arial',
+  compactFont = canvasFont(9),
 ) {
   ctx.font = baseFont;
   if (ctx.measureText(text).width > maxWidth) {
@@ -697,6 +698,7 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
           </div>
           <select
             aria-label="盘口聚合精度"
+            className="num"
             value={tickMult}
             onChange={(e) => onChangeTickMult(Number(e.target.value))}
             style={{
@@ -1133,7 +1135,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
           </div>
           <select
             aria-label="对标带单员"
-            className="ct-select"
+            className="ct-select num"
             style={{ width: '100%', height: 34, fontSize: 12 }}
             value={activeBenchSnap?.portfolio_id ?? ''}
             onChange={(e) => onChangeBenchmarkTrader(e.target.value)}
@@ -1536,7 +1538,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
           role="tab"
           aria-selected={bottomTab === 'watched_positions'}
           tabIndex={bottomTab === 'watched_positions' ? 0 : -1}
-          className={`bn-pill-tab ${bottomTab === 'watched_positions' ? 'active' : ''}`}
+          className={`bn-pill-tab num ${bottomTab === 'watched_positions' ? 'active' : ''}`}
           onClick={() => onChangeBottomTab('watched_positions')}
         >
           监控带单持仓 ({allWatchedPositions.length})
@@ -1546,7 +1548,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
           role="tab"
           aria-selected={bottomTab === 'alerts'}
           tabIndex={bottomTab === 'alerts' ? 0 : -1}
-          className={`bn-pill-tab ${bottomTab === 'alerts' ? 'active' : ''}`}
+          className={`bn-pill-tab num ${bottomTab === 'alerts' ? 'active' : ''}`}
           onClick={() => onChangeBottomTab('alerts')}
         >
           最近信号与电话触发日志 ({alertHistory.length})
@@ -1556,7 +1558,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
           role="tab"
           aria-selected={bottomTab === 'personal_compare'}
           tabIndex={bottomTab === 'personal_compare' ? 0 : -1}
-          className={`bn-pill-tab ${bottomTab === 'personal_compare' ? 'active' : ''}`}
+          className={`bn-pill-tab num ${bottomTab === 'personal_compare' ? 'active' : ''}`}
           onClick={() => onChangeBottomTab('personal_compare')}
         >
           个人仓位对照
@@ -1690,10 +1692,10 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                       />
                     </span>
                   </th>
-                  <th>持仓数量</th>
-                  <th>开仓均价</th>
-                  <th>标记价格</th>
-                  <th>
+                  <th className="num-col">持仓数量</th>
+                  <th className="num-col">开仓均价</th>
+                  <th className="num-col">标记价格</th>
+                  <th className="num-col">
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                       <span>未实现盈亏 (保证金回报率)</span>
                       <HelpTip
@@ -1743,6 +1745,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                           : '全仓'}
                       </td>
                       <td
+                        className="num-col"
                         style={{
                           color: row.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
                         }}
@@ -1750,13 +1753,14 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                         {row.pos.side === 'Long' ? '+' : '-'}
                         {formatSmartQty(row.pos.qty, row.pos.symbol)}
                       </td>
-                      <td>
+                      <td className="num-col">
                         {formatSmartPrice(row.pos.entry_price, undefined, row.pos.symbol)}
                       </td>
-                      <td>
+                      <td className="num-col">
                         {formatSmartPrice(row.pos.mark_price, undefined, row.pos.symbol)}
                       </td>
                       <td
+                        className="num-col"
                         style={{
                           color:
                             isFiniteNumber(row.pos.unrealized_pnl) &&
@@ -1910,9 +1914,9 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                           />
                         </span>
                       </th>
-                      <th>带单仓位 (占比)</th>
-                      <th>个人仓位 (占比)</th>
-                      <th>
+                      <th className="num-col">带单仓位 (占比)</th>
+                      <th className="num-col">个人仓位 (占比)</th>
+                      <th className="num-col">
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                           <span>占比偏差</span>
                           <HelpTip
@@ -1921,7 +1925,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                           />
                         </span>
                       </th>
-                      <th>均价滑点</th>
+                      <th className="num-col">均价滑点</th>
                       <th>诊断建议</th>
                     </tr>
                   </thead>
@@ -1972,17 +1976,18 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                               {statusBadge.text}
                             </span>
                           </td>
-                          <td>
+                          <td className="num-col">
                             {isFiniteNumber(row.trader_qty) && row.trader_qty > 0
                               ? `${formatSmartQty(row.trader_qty, row.symbol)} (${formatPct(row.trader_weight_pct, 1)})`
                               : '--'}
                           </td>
-                          <td>
+                          <td className="num-col">
                             {isFiniteNumber(row.personal_qty) && row.personal_qty > 0
                               ? `${formatSmartQty(row.personal_qty, row.symbol)} (${formatPct(row.personal_weight_pct, 1)})`
                               : '--'}
                           </td>
                           <td
+                            className="num-col"
                             style={{
                               color:
                                 isFiniteNumber(row.weight_diff_pct) && Math.abs(row.weight_diff_pct) <= 3
@@ -1993,7 +1998,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                           >
                             {formatSignedPct(row.weight_diff_pct, 1)}
                           </td>
-                          <td>
+                          <td className="num-col">
                             {formatSignedPct(row.entry_slippage_pct, 2)}
                           </td>
                           <td style={{ color: 'var(--color-SecondaryText)', maxWidth: 260 }}>
@@ -3613,7 +3618,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       if (drawBars.length === 0 || !chartScale) {
         traderAxisTagsRef.current = [];
         ctx.fillStyle = isLight ? '#5E6673' : '#96A0AD';
-        ctx.font = '12px Arial';
+        ctx.font = canvasFont(12);
         ctx.fillText(
           showEmptyChartLoading ? `正在加载 ${activeSymbolNorm} ${interval} K 线数据...` : '暂无 K 线数据',
           20,
@@ -3644,7 +3649,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const timeAxisY = plotBot + volH + 12;
       ctx.save();
       ctx.fillStyle = isLight ? '#5E6673' : '#96A0AD';
-      ctx.font = '10px Arial';
+      ctx.font = canvasFont(10);
       for (let t = 0; t < timeTickCount; t += 1) {
         const idx =
           timeTickCount === 1
@@ -3705,7 +3710,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           const placeLeft = cx > candlePlotW * 0.65;
           const label = placeLeft ? `${priceStr} →` : `← ${priceStr}`;
           ctx.save();
-          ctx.font = '10px Arial';
+          ctx.font = canvasFont(10);
           ctx.fillStyle = isLight ? '#474D57' : '#B7BDC6';
           const tw = ctx.measureText(label).width;
           const lx = placeLeft ? Math.max(4, cx - tw - 4) : Math.min(candlePlotW - tw - 4, cx + 4);
@@ -3860,11 +3865,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             plotBot,
             isLight,
             measureTextWidth: (text) => {
-              ctx.font = '11px Arial';
+              ctx.font = canvasFont(11);
               return ctx.measureText(text).width;
             },
             measureAxisTextWidth: (text) => {
-              ctx.font = '10px Arial';
+              ctx.font = canvasFont(10);
               return ctx.measureText(text).width;
             },
           });
@@ -3882,7 +3887,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               ctx.setLineDash([]);
             }
             drawRoundedPillFrame(ctx, pill.x, pill.y, pill.w, pill.h, 4, pill.bgColor, pill.borderColor);
-            ctx.font = '11px Arial';
+            ctx.font = canvasFont(11);
             ctx.fillStyle = pill.textColor;
             ctx.fillText(pill.text, pill.textX, pill.textY);
             ctx.restore();
@@ -4107,7 +4112,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       }
 
       if (showLiqOverlay && liquidationBands.length > 0) {
-        ctx.font = '10px Arial';
+        ctx.font = canvasFont(10);
         const overlayLiq = layoutLiquidationBandOverlays({
           bands: liquidationBands,
           candlePlotW,
@@ -4178,14 +4183,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           plotW + 6,
           tick.textY,
           axisW - 9,
-          '11px Arial',
+          canvasFont(11),
         );
       }
 
       for (const tag of adjustedAxisTags) {
         ctx.save();
         drawRoundedPillFrame(ctx, tag.x, tag.y, tag.w, tag.h, 3, tag.bgColor, tag.borderColor);
-        ctx.font = '10px Arial';
+        ctx.font = canvasFont(10);
         ctx.fillStyle = tag.textColor;
         ctx.fillText(tag.text, tag.textX, tag.textY, Math.max(20, tag.w - 4));
         ctx.restore();
@@ -4202,8 +4207,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           plotW + 6,
           livePriceY + 4,
           axisW - 9,
-          'bold 10px Arial',
-          'bold 9px Arial',
+          canvasFont(10, 'bold'),
+          canvasFont(9, 'bold'),
         );
       }
 
@@ -4241,15 +4246,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             plotW + 6,
             pillY + 4,
             axisW - 9,
-            '10px Arial',
-            '9px Arial',
+            canvasFont(10),
+            canvasFont(9),
           );
         }
 
         const hoveredBar = visibleBars[hoverIdx];
         if (hoveredBar) {
           const timeText = formatAxisTimestamp(hoveredBar.open_time_ms, interval);
-          ctx.font = '10px Arial';
+          ctx.font = canvasFont(10);
           const tw = Math.ceil(ctx.measureText(timeText).width) + 10;
           const tx = Math.min(Math.max(2, cx - tw / 2), Math.max(2, candlePlotW - tw - 2));
           const ty = plotBot + volH + 1;
@@ -4802,7 +4807,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     role="tab"
                     aria-selected={interval === tf}
                     tabIndex={interval === tf ? 0 : -1}
-                    className={`tf-btn ${interval === tf ? 'active' : ''}`}
+                    className={`tf-btn num ${interval === tf ? 'active' : ''}`}
                     onClick={() => setInterval(tf)}
                   >
                     {tf}
@@ -5213,7 +5218,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     traderOverlayLines.map((line) => (
                       <span
                         key={`${line.portfolioId}-${line.pos.symbol}-${line.pos.side}`}
-                        className="micro-badge"
+                        className="micro-badge num"
                         style={{
                           border: `1px solid ${line.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)'}`,
                         }}
@@ -5255,7 +5260,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   {liquidationBands.map((band) => (
                     <span
                       key={`${band.leverage_tier}-${band.is_short_liquidation ? 's' : 'l'}`}
-                      className="micro-badge"
+                      className="micro-badge num"
                       style={{
                         flexShrink: 0,
                         color: band.is_short_liquidation ? 'var(--color-Buy)' : 'var(--color-Sell)',

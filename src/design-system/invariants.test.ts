@@ -80,11 +80,41 @@ describe('Correct-by-Construction UI Invariants', () => {
     expect(extractCssVar(lightBlock, '--color-BtnBg').toLowerCase()).toBe('#fcd535');
   });
 
-  it('enforces global slim themed scrollbars for both light and dark modes (#188)', () => {
-    expect(combinedTokensCss).toMatch(/html,\s*body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--color-ScrollThumb\)\s+transparent;/s);
+  it('enforces global slim themed scrollbars without WebView2 scrollbar-width conflict (#188, #295)', () => {
+    // Strip @supports not selector(::-webkit-scrollbar) fallback blocks before checking
+    // that no unguarded scrollbar-width: thin / scrollbar-color coexists with ::-webkit-scrollbar
+    // (Chromium 121+ / Windows WebView2 suppresses ::-webkit-scrollbar whenever scrollbar-width != auto).
+    const withoutFirefoxFallback = combinedTokensCss.replace(
+      /@supports\s+not\s+selector\(::-webkit-scrollbar\)\s*\{[\s\S]*?\n\}/g,
+      '',
+    );
+    expect(withoutFirefoxFallback).not.toMatch(/scrollbar-width:\s*thin\s*;/);
+    expect(withoutFirefoxFallback).not.toMatch(/scrollbar-color\s*:/);
+
+    expect(combinedTokensCss).toMatch(
+      /@supports\s+not\s+selector\(::-webkit-scrollbar\)\s*\{[\s\S]*html,\s*body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--color-ScrollThumb\)\s+transparent;/s,
+    );
     expect(combinedTokensCss).toMatch(/html::-webkit-scrollbar,\s*body::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/s);
     expect(combinedTokensCss).toMatch(/html::-webkit-scrollbar-thumb,\s*body::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-ScrollThumb\);/s);
     expect(combinedTokensCss).toMatch(/html::-webkit-scrollbar-thumb:hover,\s*body::-webkit-scrollbar-thumb:hover\s*\{[^}]*background:\s*var\(--color-ScrollThumbHover\);/s);
+    expect(combinedTokensCss).toMatch(/\.bn-drawer-tabs\s*\{[^}]*scrollbar-width:\s*none;/s);
+    expect(combinedTokensCss).toMatch(/\.bn-drawer-tabs::-webkit-scrollbar\s*\{[^}]*display:\s*none;/s);
+  });
+
+  it('enforces offline Inter/Segoe UI font fallback, right-aligned .num-col, and taste/binance radius & motion parity (#295)', () => {
+    expect(combinedTokensCss).toMatch(
+      /font-family:\s*BinanceNova,\s*['"]?Inter['"]?,[\s\S]*?['"]Segoe UI['"],\s*['"]Microsoft YaHei UI['"]/,
+    );
+    expect(combinedTokensCss).toMatch(/table\.bn-tbl\s+th\.num-col[\s\S]*?text-align:\s*right;/s);
+    expect(combinedTokensCss).toMatch(/\.micro-badge\s*\{[^}]*border-radius:\s*4px;/s);
+    for (const cls of ['.ct-hero-card', '.ar-kpi-card', '.ar-card', '.ac-syllabus', '.ac-reader']) {
+      expect(combinedTokensCss).toMatch(new RegExp(`\\${cls}\\s*\\{[^}]*border-radius:\\s*16px;`, 's'));
+    }
+    expect(combinedTokensCss).toMatch(/\.ct-card\s*\{[^}]*transition:\s*border-color\s+150ms\s+linear;/s);
+    expect(combinedTokensCss).toMatch(/\.sq-post-card\s*\{[^}]*transition:\s*background-color\s+150ms\s+linear;/s);
+    expect(combinedTokensCss).toMatch(
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.bn-progress-indeterminate[\s\S]*?\.ct-card[\s\S]*?\.sq-post-card[\s\S]*?transition:\s*none;/s,
+    );
   });
 
   it('forbids leaking raw untranslated placeholder/system tokens across all UI components (#373)', () => {

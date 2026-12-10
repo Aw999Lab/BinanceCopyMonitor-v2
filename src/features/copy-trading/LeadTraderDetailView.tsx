@@ -811,7 +811,7 @@ export function LeadTraderDetailView({
             role="tab"
             aria-selected={bottomTab === 'positions'}
             tabIndex={bottomTab === 'positions' ? 0 : -1}
-            className={`bn-line-tab ${bottomTab === 'positions' ? 'active' : ''}`}
+            className={`bn-line-tab num ${bottomTab === 'positions' ? 'active' : ''}`}
             onClick={() => setBottomTab('positions')}
           >
             仓位 ({snapshot.positions.length} · {snapshot.position_show ? '公开' : '隐藏已穿透'})
@@ -821,7 +821,7 @@ export function LeadTraderDetailView({
             role="tab"
             aria-selected={bottomTab === 'timeline'}
             tabIndex={bottomTab === 'timeline' ? 0 : -1}
-            className={`bn-line-tab ${bottomTab === 'timeline' ? 'active' : ''}`}
+            className={`bn-line-tab num ${bottomTab === 'timeline' ? 'active' : ''}`}
             onClick={() => setBottomTab('timeline')}
           >
             操作时间线 ({snapshot.timeline.length})
@@ -831,7 +831,7 @@ export function LeadTraderDetailView({
             role="tab"
             aria-selected={bottomTab === 'pos_hist'}
             tabIndex={bottomTab === 'pos_hist' ? 0 : -1}
-            className={`bn-line-tab ${bottomTab === 'pos_hist' ? 'active' : ''}`}
+            className={`bn-line-tab num ${bottomTab === 'pos_hist' ? 'active' : ''}`}
             onClick={() => setBottomTab('pos_hist')}
           >
             仓位历史记录 ({snapshot.position_history.length})
@@ -841,7 +841,7 @@ export function LeadTraderDetailView({
             role="tab"
             aria-selected={bottomTab === 'orders'}
             tabIndex={bottomTab === 'orders' ? 0 : -1}
-            className={`bn-line-tab ${bottomTab === 'orders' ? 'active' : ''}`}
+            className={`bn-line-tab num ${bottomTab === 'orders' ? 'active' : ''}`}
             onClick={() => setBottomTab('orders')}
           >
             最新操作记录 ({snapshot.recent_orders.length})
@@ -872,11 +872,11 @@ export function LeadTraderDetailView({
                 <tr>
                   <th>合约</th>
                   <th>方向</th>
-                  <th>面板杠杆</th>
-                  <th>持仓数量</th>
-                  <th>开仓均价</th>
-                  <th>标记价格</th>
-                  <th>未实现盈亏 (回报率)</th>
+                  <th className="num-col">面板杠杆</th>
+                  <th className="num-col">持仓数量</th>
+                  <th className="num-col">开仓均价</th>
+                  <th className="num-col">标记价格</th>
+                  <th className="num-col">未实现盈亏 (回报率)</th>
                 </tr>
               </thead>
               <tbody>
@@ -896,18 +896,19 @@ export function LeadTraderDetailView({
                     <td style={{ color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
                       {pos.side === 'Long' ? '做多' : '做空'}
                     </td>
-                    <td>
+                    <td className="num-col">
                       {isFiniteNumber(pos.leverage)
                         ? `${pos.leverage_inferred ? '~' : ''}${pos.leverage}x`
                         : '--'}
                     </td>
-                    <td style={{ color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                    <td className="num-col" style={{ color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
                       {pos.side === 'Long' ? '+' : '-'}
                       {formatSmartQty(pos.qty, pos.symbol)}
                     </td>
-                    <td>{formatSmartPrice(pos.entry_price, undefined, pos.symbol)}</td>
-                    <td>{formatSmartPrice(pos.mark_price, undefined, pos.symbol)}</td>
+                    <td className="num-col">{formatSmartPrice(pos.entry_price, undefined, pos.symbol)}</td>
+                    <td className="num-col">{formatSmartPrice(pos.mark_price, undefined, pos.symbol)}</td>
                     <td
+                      className="num-col"
                       style={{
                         color: isFiniteNumber(pos.unrealized_pnl)
                           ? isDisplayNonNegative(pos.unrealized_pnl, 2)
@@ -1023,10 +1024,10 @@ export function LeadTraderDetailView({
                 <tr>
                   <th>合约</th>
                   <th>方向</th>
-                  <th>杠杆</th>
-                  <th>开仓均价</th>
-                  <th>平仓均价</th>
-                  <th>平仓盈亏</th>
+                  <th className="num-col">杠杆</th>
+                  <th className="num-col">开仓均价</th>
+                  <th className="num-col">平仓均价</th>
+                  <th className="num-col">平仓盈亏</th>
                   <th>状态</th>
                 </tr>
               </thead>
@@ -1044,10 +1045,11 @@ export function LeadTraderDetailView({
                       </button>
                     </td>
                     <td>{formatPositionSide(ph.side)}</td>
-                    <td>{isFiniteNumber(ph.leverage) ? `${ph.leverage}x` : '--'}</td>
-                    <td>{formatSmartPrice(ph.avg_cost, undefined, ph.symbol)}</td>
-                    <td>{formatSmartPrice(ph.avg_close_price, undefined, ph.symbol)}</td>
+                    <td className="num-col">{isFiniteNumber(ph.leverage) ? `${ph.leverage}x` : '--'}</td>
+                    <td className="num-col">{formatSmartPrice(ph.avg_cost, undefined, ph.symbol)}</td>
+                    <td className="num-col">{formatSmartPrice(ph.avg_close_price, undefined, ph.symbol)}</td>
                     <td
+                      className="num-col"
                       style={{
                         color: isFiniteNumber(ph.closing_pnl)
                           ? isDisplayNonNegative(ph.closing_pnl, 2)
@@ -1083,9 +1085,9 @@ export function LeadTraderDetailView({
                   <th>时间</th>
                   <th>合约</th>
                   <th>方向</th>
-                  <th>成交数量</th>
-                  <th>成交均价</th>
-                  <th>实现盈亏</th>
+                  <th className="num-col">成交数量</th>
+                  <th className="num-col">成交均价</th>
+                  <th className="num-col">实现盈亏</th>
                 </tr>
               </thead>
               <tbody>
@@ -1107,9 +1109,10 @@ export function LeadTraderDetailView({
                       </button>
                     </td>
                     <td>{formatOrderDirection(ord.side, ord.position_side)}</td>
-                    <td>{formatSmartQty(ord.executed_qty, ord.symbol)}</td>
-                    <td>{formatSmartPrice(ord.avg_price, undefined, ord.symbol)}</td>
+                    <td className="num-col">{formatSmartQty(ord.executed_qty, ord.symbol)}</td>
+                    <td className="num-col">{formatSmartPrice(ord.avg_price, undefined, ord.symbol)}</td>
                     <td
+                      className="num-col"
                       style={{
                         color: isFiniteNumber(ord.total_pnl) && !isDisplayZero(ord.total_pnl, 2)
                           ? isDisplayNonNegative(ord.total_pnl, 2)

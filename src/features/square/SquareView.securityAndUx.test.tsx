@@ -330,4 +330,40 @@ describe('SquareView security, detail images, cross-tab coin filter, live ticker
       expect(mobileRefreshBtn).toHaveTextContent('刷新');
     });
   });
+
+  it('applies tabular-nums (.num) to watched creator last-captured timestamps in sidebar (#295)', async () => {
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockResolvedValue({ posts: [], has_more: false, fetched_at_ms: 1 }),
+    };
+
+    render(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[
+          {
+            author_id: 'author-295',
+            username: 'monitor_test_295',
+            author_name: '监控测试号',
+            avatar_url: '',
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            last_seen_post_id: 'post-295',
+            last_seen_post_ts: 1_796_539_000_000,
+            added_at_ms: 1_796_530_000_000,
+          },
+        ]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+        proxyMode={{ kind: 'direct_first_auto' }}
+      />,
+    );
+
+    const capturedLabel = await screen.findByText(/最近捕获 /);
+    expect(capturedLabel).toHaveClass('num');
+  });
 });

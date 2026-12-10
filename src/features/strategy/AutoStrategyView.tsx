@@ -923,7 +923,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         style={{
           background: 'var(--color-CardBg)',
           border: '1px solid var(--color-Line)',
-          borderRadius: 8,
+          borderRadius: 16,
           padding: '14px 16px',
           display: 'flex',
           flexWrap: 'wrap',
@@ -975,7 +975,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               background: '#F6465D',
               color: '#FFFFFF',
               border: 'none',
-              borderRadius: 6,
+              borderRadius: 8,
               padding: '10px 16px',
               fontWeight: 700,
               fontSize: 13,
@@ -996,7 +996,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         style={{
           background: 'rgba(46, 189, 133, 0.08)',
           border: '1px solid rgba(46, 189, 133, 0.28)',
-          borderRadius: 8,
+          borderRadius: 16,
           padding: '10px 14px',
           display: 'flex',
           flexWrap: 'wrap',
@@ -1056,19 +1056,19 @@ export const AutoStrategyView = memo(function AutoStrategyView({
 
       {/* 4-Strategy Live Backtest Comparison */}
       <section
-        style={{
-          background: 'var(--color-CardBg)',
-          border: '1px solid var(--color-Line)',
-          borderRadius: 8,
-          padding: 16,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 12,
-        }}
-      >
-        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-          <div>
-            <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>1. 五套策略历史回测横向对比（实盘 K 线 · 含双边手续费与滑点）</h2>
+          style={{
+            background: 'var(--color-CardBg)',
+            border: '1px solid var(--color-Line)',
+            borderRadius: 16,
+            padding: 16,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 12,
+          }}
+        >
+          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+            <div>
+              <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>1. 五套策略历史回测横向对比（实盘 K 线 · 含双边手续费与滑点）</h2>
             <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', marginTop: 2 }}>
               真实扣除双边 0.05% 吃单费与 0.03% 滑点（未计入永续合约资金费率），优先模拟强平/止损与 2R 减半保本，直观对比高收益滚仓实验与低回撤稳健方案的真实胜率与爆仓率。
             </div>
@@ -1127,6 +1127,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             </select>
             <select
               aria-label="回测样本K线数"
+              className="num"
               value={btLimit}
               onChange={(e) => setBtLimit(Number(e.target.value))}
               style={{
@@ -1149,7 +1150,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               className="bn-btn-yellow"
               disabled={comparing}
               onClick={() => void handleCompareBacktest()}
-              style={{ padding: '7px 14px', fontSize: 12, borderRadius: 4, fontWeight: 700 }}
+              style={{ padding: '7px 14px', fontSize: 12, fontWeight: 700 }}
             >
               {comparing ? '回测计算中...' : '拉取币安实盘 K 线并对比 5 套策略'}
             </button>
@@ -1181,12 +1182,12 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             <div className="bn-table-scroll">
               <table className="num" style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
                 <thead>
-                  <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)', textAlign: 'left' }}>
-                    <th style={{ padding: '8px 6px' }}>策略预设</th>
-                    <th style={{ padding: '8px 6px' }}>总收益率</th>
-                    <th style={{ padding: '8px 6px' }}>最大回撤</th>
-                    <th style={{ padding: '8px 6px' }}>胜率</th>
-                    <th style={{ padding: '8px 6px' }}>
+                  <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)' }}>
+                    <th style={{ padding: '8px 6px', textAlign: 'left' }}>策略预设</th>
+                    <th className="num-col" style={{ padding: '8px 6px' }}>总收益率</th>
+                    <th className="num-col" style={{ padding: '8px 6px' }}>最大回撤</th>
+                    <th className="num-col" style={{ padding: '8px 6px' }}>胜率</th>
+                    <th className="num-col" style={{ padding: '8px 6px' }}>
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                         <span>盈亏比</span>
                         <HelpTip
@@ -1195,7 +1196,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                         />
                       </span>
                     </th>
-                    <th style={{ padding: '8px 6px' }}>
+                    <th className="num-col" style={{ padding: '8px 6px' }}>
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                         <span>夏普</span>
                         <HelpTip
@@ -1204,8 +1205,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                         />
                       </span>
                     </th>
-                    <th style={{ padding: '8px 6px' }}>成交笔数</th>
-                    <th style={{ padding: '8px 6px' }}>强平次数</th>
+                    <th className="num-col" style={{ padding: '8px 6px' }}>成交笔数</th>
+                    <th className="num-col" style={{ padding: '8px 6px' }}>强平次数</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1232,6 +1233,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                           )}
                         </td>
                         <td
+                          className="num-col"
                           style={{
                             padding: '8px 6px',
                             color: isDisplayNonNegative(rep.total_return_pct, 2)
@@ -1243,22 +1245,22 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                           {isDisplayNonNegative(rep.total_return_pct, 2) ? '+' : ''}
                           {formatNum(rep.total_return_pct)}%
                         </td>
-                        <td style={{ padding: '8px 6px', color: 'var(--color-Sell)' }}>
+                        <td className="num-col" style={{ padding: '8px 6px', color: 'var(--color-Sell)' }}>
                           {!isFiniteNumber(rep.max_drawdown_pct)
                             ? '--'
                             : isDisplayZero(rep.max_drawdown_pct, 2)
                               ? '0.00%'
                               : `-${formatNum(Math.abs(rep.max_drawdown_pct))}%`}
                         </td>
-                        <td style={{ padding: '8px 6px' }}>{formatNum(rep.win_rate_pct, 1)}%</td>
-                        <td style={{ padding: '8px 6px' }}>
+                        <td className="num-col" style={{ padding: '8px 6px' }}>{formatNum(rep.win_rate_pct, 1)}%</td>
+                        <td className="num-col" style={{ padding: '8px 6px' }}>
                           {rep.total_trades === 0
                             ? '--'
                             : rep.profit_factor >= 99
                               ? '∞ (无亏损)'
                               : formatNum(rep.profit_factor)}
                         </td>
-                        <td style={{ padding: '8px 6px' }}>
+                        <td className="num-col" style={{ padding: '8px 6px' }}>
                           {rep.total_trades === 0 ? '--' : formatNum(rep.sharpe_ratio)}
                           {smallSample && (
                             <span className="micro-badge" style={{ color: 'var(--color-PrimaryYellow)', marginLeft: 4 }}>
@@ -1266,8 +1268,9 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                             </span>
                           )}
                         </td>
-                        <td style={{ padding: '8px 6px' }}>{rep.total_trades}</td>
+                        <td className="num-col" style={{ padding: '8px 6px' }}>{rep.total_trades}</td>
                         <td
+                          className="num-col"
                           style={{
                             padding: '8px 6px',
                             color: rep.liquidation_count > 0 ? 'var(--color-Sell)' : 'var(--color-SecondaryText)',
@@ -1285,8 +1288,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
 
             {activeReport && (
               <div className="as-backtest-split">
-                <div style={{ background: 'var(--color-SecondaryBg)', borderRadius: 6, padding: 12, minWidth: 0 }}>
-                  <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
+                <div style={{ background: 'var(--color-SecondaryBg)', borderRadius: 8, padding: 12, minWidth: 0 }}>
+                  <div className="num" style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
                     资金曲线预览 · {activeReport.preset_label}（{formatNum(activeReport.initial_capital_usdt)} → {formatNum(activeReport.final_equity_usdt)} USDT）
                   </div>
                   <svg viewBox="0 0 320 84" style={{ width: '100%', height: 90 }}>
@@ -1302,8 +1305,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                     />
                   </svg>
                 </div>
-                <div style={{ background: 'var(--color-SecondaryBg)', borderRadius: 6, padding: 12, maxHeight: 140, overflowY: 'auto', minWidth: 0 }}>
-                  <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
+                <div style={{ background: 'var(--color-SecondaryBg)', borderRadius: 8, padding: 12, maxHeight: 140, overflowY: 'auto', minWidth: 0 }}>
+                  <div className="num" style={{ fontSize: 12, color: 'var(--color-SecondaryText)', marginBottom: 6 }}>
                     最近回测模拟成交 ({activeReport.trades.length})
                   </div>
                   {activeReport.trades.length === 0 ? (
@@ -1344,7 +1347,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           style={{
             background: 'var(--color-CardBg)',
             border: '1px solid var(--color-Line)',
-            borderRadius: 8,
+            borderRadius: 16,
             padding: 16,
             display: 'flex',
             flexDirection: 'column',
@@ -1382,7 +1385,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 onPointerDown={() => markPendingAction('save')}
                 onMouseDown={() => markPendingAction('save')}
                 onClick={() => void handleSaveAndToggle(true)}
-                style={{ padding: '7px 14px', fontSize: 12, borderRadius: 4, fontWeight: 700 }}
+                style={{ padding: '7px 14px', fontSize: 12, fontWeight: 700 }}
               >
                 开启自动托管
               </button>
@@ -1430,6 +1433,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               <input
                 type="text"
                 inputMode="decimal"
+                className="num"
                 value={riskDrafts.risk_per_trade_pct}
                 onChange={(e) => handleRiskInputChange('risk_per_trade_pct', e.target.value)}
                 onBlur={(e) => handleRiskInputBlur('risk_per_trade_pct', e.relatedTarget)}
@@ -1442,6 +1446,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               <input
                 type="text"
                 inputMode="numeric"
+                className="num"
                 value={riskDrafts.max_leverage}
                 onChange={(e) => handleRiskInputChange('max_leverage', e.target.value)}
                 onBlur={(e) => handleRiskInputBlur('max_leverage', e.relatedTarget)}
@@ -1454,6 +1459,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               <input
                 type="text"
                 inputMode="decimal"
+                className="num"
                 value={riskDrafts.daily_max_drawdown_pct}
                 onChange={(e) => handleRiskInputChange('daily_max_drawdown_pct', e.target.value)}
                 onBlur={(e) => handleRiskInputBlur('daily_max_drawdown_pct', e.relatedTarget)}
@@ -1486,6 +1492,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 aria-label="最大同时持仓数 (1–5)"
                 type="text"
                 inputMode="numeric"
+                className="num"
                 value={riskDrafts.max_open_positions}
                 onChange={(e) => handleRiskInputChange('max_open_positions', e.target.value)}
                 onBlur={(e) => handleRiskInputBlur('max_open_positions', e.relatedTarget)}
@@ -1676,7 +1683,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   <button
                     type="button"
                     className="bn-btn-yellow"
-                    style={{ padding: '4px 10px', borderRadius: 4 }}
+                    style={{ padding: '4px 10px', height: 28, fontSize: 12 }}
                     disabled={testingTestnet}
                     onClick={() => void handleTestTestnet()}
                   >
@@ -1750,7 +1757,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
 
       {/* Portfolio, Positions & Logs */}
       <section className="as-portfolio-grid">
-        <div style={{ background: 'var(--color-CardBg)', border: '1px solid var(--color-Line)', borderRadius: 8, padding: 14, minWidth: 0 }}>
+        <div style={{ background: 'var(--color-CardBg)', border: '1px solid var(--color-Line)', borderRadius: 16, padding: 14, minWidth: 0 }}>
           <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 10 }}>
             <h3 style={{ fontSize: 14, fontWeight: 700, margin: 0 }}>3. 模拟盘净值与当前持仓</h3>
             <span className="num" style={{ fontSize: 12, color: 'var(--color-PrimaryYellow)', fontWeight: 700 }}>
@@ -1770,11 +1777,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             <div className="bn-table-scroll">
               <table className="num" style={{ width: '100%', fontSize: 12, borderCollapse: 'collapse' }}>
                 <thead>
-                  <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)', textAlign: 'left' }}>
-                    <th style={{ padding: '6px 4px' }}>合约</th>
-                    <th style={{ padding: '6px 4px' }}>数量 / 杠杆</th>
-                    <th style={{ padding: '6px 4px' }}>开仓 / 止损</th>
-                    <th style={{ padding: '6px 4px' }}>浮盈亏</th>
+                  <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)' }}>
+                    <th style={{ padding: '6px 4px', textAlign: 'left' }}>合约</th>
+                    <th className="num-col" style={{ padding: '6px 4px' }}>数量 / 杠杆</th>
+                    <th className="num-col" style={{ padding: '6px 4px' }}>开仓 / 止损</th>
+                    <th className="num-col" style={{ padding: '6px 4px' }}>浮盈亏</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1795,16 +1802,17 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                           </span>
                         )}
                       </td>
-                      <td style={{ padding: '6px 4px' }}>
+                      <td className="num-col" style={{ padding: '6px 4px' }}>
                         {formatSmartQty(pos.qty, pos.symbol)} · {pos.leverage}x
                       </td>
-                      <td style={{ padding: '6px 4px' }}>
+                      <td className="num-col" style={{ padding: '6px 4px' }}>
                         {formatSmartPrice(pos.entry_price, undefined, pos.symbol)} /{' '}
                         <span style={{ color: 'var(--color-Sell)' }}>
                           {formatSmartPrice(pos.stop_price, undefined, pos.symbol)}
                         </span>
                       </td>
                       <td
+                        className="num-col"
                         style={{
                           padding: '6px 4px',
                           color: isDisplayNonNegative(pos.unrealized_pnl_usdt, 2)
@@ -1824,7 +1832,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
 
           <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--color-Line)' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 8 }}>
-              <h4 style={{ fontSize: 13, fontWeight: 700, margin: 0 }}>
+              <h4 className="num" style={{ fontSize: 13, fontWeight: 700, margin: 0 }}>
                 历史已平仓复盘 ({portfolio?.closed_trades.length ?? 0})
               </h4>
               {portfolio && portfolio.closed_trades.length > 0 && (() => {
@@ -1856,13 +1864,13 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               <div className="bn-table-scroll" style={{ maxHeight: 190, overflowY: 'auto' }}>
                 <table className="num" style={{ width: '100%', fontSize: 11, borderCollapse: 'collapse' }}>
                   <thead>
-                    <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)', textAlign: 'left' }}>
-                      <th style={{ padding: '5px 4px' }}>平仓时间</th>
-                      <th style={{ padding: '5px 4px' }}>合约</th>
-                      <th style={{ padding: '5px 4px' }}>开仓 → 平仓</th>
-                      <th style={{ padding: '5px 4px' }}>数量 / 杠杆</th>
-                      <th style={{ padding: '5px 4px' }}>净盈亏</th>
-                      <th style={{ padding: '5px 4px' }}>平仓原因</th>
+                    <tr style={{ color: 'var(--color-TertiaryText)', borderBottom: '1px solid var(--color-Line)' }}>
+                      <th style={{ padding: '5px 4px', textAlign: 'left' }}>平仓时间</th>
+                      <th style={{ padding: '5px 4px', textAlign: 'left' }}>合约</th>
+                      <th className="num-col" style={{ padding: '5px 4px' }}>开仓 → 平仓</th>
+                      <th className="num-col" style={{ padding: '5px 4px' }}>数量 / 杠杆</th>
+                      <th className="num-col" style={{ padding: '5px 4px' }}>净盈亏</th>
+                      <th style={{ padding: '5px 4px', textAlign: 'left' }}>平仓原因</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1874,14 +1882,15 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                         <td style={{ padding: '5px 4px', fontWeight: 600 }}>
                           {tr.symbol} ({tr.side === 'Long' ? '多' : '空'})
                         </td>
-                        <td style={{ padding: '5px 4px' }}>
+                        <td className="num-col" style={{ padding: '5px 4px' }}>
                           {formatSmartPrice(tr.entry_price, undefined, tr.symbol)} →{' '}
                           {formatSmartPrice(tr.exit_price, undefined, tr.symbol)}
                         </td>
-                        <td style={{ padding: '5px 4px' }}>
+                        <td className="num-col" style={{ padding: '5px 4px' }}>
                           {formatSmartQty(tr.qty, tr.symbol)} · {tr.leverage}x
                         </td>
                         <td
+                          className="num-col"
                           style={{
                             padding: '5px 4px',
                             color: isDisplayNonNegative(tr.pnl_usdt, 2)
@@ -1905,7 +1914,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           </div>
         </div>
 
-        <div style={{ background: 'var(--color-CardBg)', border: '1px solid var(--color-Line)', borderRadius: 8, padding: 14, maxHeight: 260, overflowY: 'auto', minWidth: 0 }}>
+        <div style={{ background: 'var(--color-CardBg)', border: '1px solid var(--color-Line)', borderRadius: 16, padding: 14, maxHeight: 260, overflowY: 'auto', minWidth: 0 }}>
           <h3 style={{ fontSize: 14, fontWeight: 700, margin: '0 0 10px' }}>
             4. 策略与风控执行日志
             {state && state.logs.length > MAX_VISIBLE_STRATEGY_LOGS && (

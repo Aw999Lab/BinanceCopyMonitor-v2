@@ -466,4 +466,81 @@ describe('Copy-Trading sub-cent precision, negative-zero, and ∞ leverage parit
     const effEl = within(row).getByText(/高危 \(∞\)/);
     expect(effEl).toHaveStyle({ color: 'var(--color-Sell)' });
   });
+
+  it('right-aligns numeric columns (.num-col) in LeadTraderDetailView positions, position_history, and orders tables (#295)', async () => {
+    const user = userEvent.setup();
+    const snap = makeMockSnapshot([]);
+    snap.positions = [
+      {
+        symbol: 'BTCUSDT',
+        side: 'Long',
+        qty: 0.5,
+        entry_price: 90000,
+        mark_price: 92000,
+        unrealized_pnl: 1000,
+        roe_pct: 10,
+        leverage: 10,
+        leverage_inferred: false,
+        is_hidden_penetrated: false,
+      },
+    ];
+    snap.position_history = [
+      {
+        symbol: 'ETHUSDT',
+        side: 'Long',
+        leverage: 5,
+        avg_cost: 3200,
+        avg_close_price: 3300,
+        closing_pnl: 500,
+        status: 'Closed',
+        opened_ms: 1796400000000,
+        closed_ms: 1796405000000,
+        max_open_interest: 10,
+        closed_volume: 10,
+        update_time_ms: 1796405000000,
+      },
+    ];
+    snap.recent_orders = [
+      {
+        symbol: 'SOLUSDT',
+        side: 'BUY',
+        position_side: 'LONG',
+        executed_qty: 10,
+        avg_price: 180,
+        total_pnl: 120,
+        order_time_ms: 1796400000000,
+        order_update_time_ms: 1796400000000,
+      },
+    ];
+
+    const { container } = render(
+      <LeadTraderDetailView
+        snapshot={snap}
+        watchedRecord={undefined}
+        timeRange="7D"
+        onChangeTimeRange={vi.fn()}
+        onBack={vi.fn()}
+        onUpsertWatch={vi.fn().mockResolvedValue(undefined)}
+        onRemoveWatch={vi.fn().mockResolvedValue(undefined)}
+        onJumpToFuturesChart={vi.fn()}
+      />,
+    );
+
+    const posHeaders = Array.from(container.querySelectorAll('table.bn-tbl thead th'));
+    for (const idx of [2, 3, 4, 5, 6]) {
+      expect(posHeaders[idx]).toHaveClass('num-col');
+    }
+
+    await user.click(screen.getByRole('tab', { name: /仓位历史记录/ }));
+    const histHeaders = Array.from(container.querySelectorAll('table.bn-tbl thead th'));
+    for (const idx of [2, 3, 4, 5]) {
+      expect(histHeaders[idx]).toHaveClass('num-col');
+    }
+
+    await user.click(screen.getByRole('tab', { name: /最新操作记录/ }));
+    const ordHeaders = Array.from(container.querySelectorAll('table.bn-tbl thead th'));
+    for (const idx of [3, 4, 5]) {
+      expect(ordHeaders[idx]).toHaveClass('num-col');
+    }
+  }, 15000);
 });
