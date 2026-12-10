@@ -300,6 +300,29 @@ impl RiskGuard {
         }
     }
 
+    pub fn validate_take_profit(
+        side: PositionSideLabel,
+        entry_price: f64,
+        take_profit_price: f64,
+    ) -> Result<(), String> {
+        if !entry_price.is_finite()
+            || entry_price <= 0.0
+            || !take_profit_price.is_finite()
+            || take_profit_price <= 0.0
+        {
+            return Err("止盈价必须为大于 0 的有限正数".into());
+        }
+        match side {
+            PositionSideLabel::Long if take_profit_price <= entry_price => {
+                Err("做多止盈价必须严格高于入场价".into())
+            }
+            PositionSideLabel::Short if take_profit_price >= entry_price => {
+                Err("做空止盈价必须严格低于入场价".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn compute_order_qty(input: &OrderSizingInput<'_>) -> Result<(f64, f64), String> {
         Self::validate_stop_loss(input.side, input.entry_price, input.stop_price)?;
         if !input.equity_usdt.is_finite()

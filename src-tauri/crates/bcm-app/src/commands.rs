@@ -67,10 +67,13 @@ const ALLOWED_SECRET_KEYS: &[&str] = &[
 pub(crate) struct FuturesEmitThrottle {
     trade_interval: Duration,
     depth_interval: Duration,
+    kline_interval: Duration,
     last_trade_emit: Option<Instant>,
     last_depth_emit: Option<Instant>,
+    last_kline_emit: Option<Instant>,
     pending_trade: Option<PublicTradeTick>,
     pending_depth: Option<OrderBookSnapshot>,
+    pending_kline: Option<FuturesKlineUpdate>,
 }
 
 impl FuturesEmitThrottle {
@@ -78,10 +81,38 @@ impl FuturesEmitThrottle {
         Self {
             trade_interval,
             depth_interval,
+            kline_interval: trade_interval,
             last_trade_emit: None,
             last_depth_emit: None,
+            last_kline_emit: None,
             pending_trade: None,
             pending_depth: None,
+            pending_kline: None,
+        }
+    }
+
+    pub(crate) fn on_kline(
+        &mut self,
+        now: Instant,
+        upd: FuturesKlineUpdate,
+    ) -> Option<FuturesKlineUpdate> {
+        let force_immediate = upd.bar.is_closed
+            || self.pending_kline.as_ref().is_some_and(|p| {
+                p.bar.open_time_ms != upd.bar.open_time_ms
+                    || p.symbol != upd.symbol
+                    || p.interval != upd.interval
+            });
+        let can_emit = force_immediate
+            || self
+                .last_kline_emit
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= self.kline_interval);
+        if can_emit {
+            self.last_kline_emit = Some(now);
+            self.pending_kline = None;
+            Some(upd)
+        } else {
+            self.pending_kline = Some(upd);
+            None
         }
     }
 
@@ -124,11 +155,24 @@ impl FuturesEmitThrottle {
             .as_ref()
             .and(self.last_depth_emit)
             .and_then(|t| t.checked_add(self.depth_interval));
-        match (trade_due, depth_due) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let kline_due = self
+            .pending_kline
+            .as_ref()
+            .and(self.last_kline_emit)
+            .and_then(|t| t.checked_add(self.kline_interval));
+        [trade_due, depth_due, kline_due].into_iter().flatten().min()
+    }
+
+    pub(crate) fn flush_due_kline(&mut self, now: Instant) -> Option<FuturesKlineUpdate> {
+        let kline_due = self.pending_kline.is_some()
+            && self
+                .last_kline_emit
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= self.kline_interval);
+        if kline_due {
+            self.last_kline_emit = Some(now);
+            self.pending_kline.take()
+        } else {
+            None
         }
     }
 
@@ -481,6 +525,7 @@ pub struct AppCoreState {
     pub anomaly_ws_rx: Mutex<Option<mpsc::Receiver<AnomalyWsEvent>>>,
     pub anomaly_ws_status_tx: watch::Sender<AnomalyWsStatus>,
     pub funding_cache: RwLock<Vec<FundingRateRankItem>>,
+    pub funding_cache_updated_at_ms: AtomicI64,
     pub derivatives_cache: RwLock<HashMap<(String, String), DerivativesOverview>>,
     pub derivatives_inflight: tokio::sync::Mutex<InflightLockMap>,
     pub square_feed_cache: RwLock<HashMap<SquareFeedCacheKey, SquareFeedPage>>,
@@ -814,6 +859,7 @@ impl AppCoreState {
             anomaly_ws_rx: Mutex::new(Some(anomaly_ws_rx)),
             anomaly_ws_status_tx,
             funding_cache: RwLock::new(Vec::new()),
+            funding_cache_updated_at_ms: AtomicI64::new(0),
             derivatives_cache: RwLock::new(HashMap::new()),
             derivatives_inflight: tokio::sync::Mutex::new(HashMap::new()),
             square_feed_cache: RwLock::new(HashMap::new()),
@@ -1052,11 +1098,15 @@ impl AppCoreState {
             .unwrap_or(now_ms);
         if Self::is_default_copy_lobby_key(&key) && !page.items.is_empty() {
             if let Ok(raw) = serde_json::to_string(&page) {
-                let _ = self.storage.save_copy_lobby_cache_json(
-                    DEFAULT_COPY_LOBBY_CACHE_KEY,
-                    &raw,
-                    done_ms,
-                );
+                let storage = self.storage.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = storage.save_copy_lobby_cache_json(
+                        DEFAULT_COPY_LOBBY_CACHE_KEY,
+                        &raw,
+                        done_ms,
+                    );
+                })
+                .await;
             }
         }
         {
@@ -1158,9 +1208,13 @@ impl AppCoreState {
             })
             .collect();
         if !to_cache.is_empty() {
-            if let Err(err) = self.storage.upsert_square_cached_posts(&to_cache) {
-                eprintln!("[bcm-app] failed to cache square feed posts: {err}");
-            }
+            let storage = self.storage.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = storage.upsert_square_cached_posts(&to_cache) {
+                    eprintln!("[bcm-app] failed to cache square feed posts: {err}");
+                }
+            })
+            .await;
         }
         {
             let mut w = self.square_feed_cache.write().await;
@@ -1228,11 +1282,25 @@ impl AppCoreState {
         let mut rates = self.funding_cache.read().await.clone();
         if rates.is_empty() {
             if let Ok(fresh) = client.fetch_perpetual_funding_rates().await {
+                let fresh_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
                 let mut w = self.funding_cache.write().await;
                 *w = fresh.clone();
+                self.funding_cache_updated_at_ms
+                    .store(fresh_ms, Ordering::Relaxed);
                 rates = fresh;
             }
         }
+        let funding_now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let funding_ts = self.funding_cache_updated_at_ms.load(Ordering::Relaxed);
+        let allow_snapshot_price = !rates.is_empty()
+            && funding_ts > 0
+            && funding_now_ms.saturating_sub(funding_ts) <= Self::DERIVATIVES_CACHE_TTL_MS;
         let liqs: Vec<LiquidationOrderTick> = self
             .recent_liquidations
             .read()
@@ -1240,18 +1308,28 @@ impl AppCoreState {
             .iter()
             .cloned()
             .collect();
-        let (cg_key, cg_key_err) = match self.storage.get_secret("coinglass_api_key") {
-            Ok(v) => (v, None),
-            Err(err) => {
+        let storage_cg = self.storage.clone();
+        let (cg_key, cg_key_err) = match tokio::task::spawn_blocking(move || {
+            storage_cg.get_secret("coinglass_api_key")
+        })
+        .await
+        {
+            Ok(Ok(v)) => (v, None),
+            Ok(Err(err)) => {
                 eprintln!("[bcm-app] failed to decrypt secret 'coinglass_api_key': {err}");
                 (None, Some("已保存的 CoinGlass API Key 无法解密，请重新保存".to_string()))
             }
+            Err(err) => {
+                eprintln!("[bcm-app] spawn_blocking failed for coinglass_api_key: {err}");
+                (None, None)
+            }
         };
         let mut ov = client
-            .fetch_derivatives_overview(
+            .fetch_derivatives_overview_with_snapshot_freshness(
                 &key.0,
                 &key.1,
                 &rates,
+                allow_snapshot_price,
                 &liqs,
                 cg_key.as_deref().map(String::as_str),
             )
@@ -1656,12 +1734,16 @@ impl AppCoreState {
                 tokio::select! {
                     _ = child_cancel.cancelled() => break,
                     _ = flush_sleep => {
-                        let (tr_opt, ob_opt) = throttle.flush_due(Instant::now());
+                        let now = Instant::now();
+                        let (tr_opt, ob_opt) = throttle.flush_due(now);
                         if let Some(tr) = tr_opt {
                             let _ = app.emit("futures-trade-tick", &tr);
                         }
                         if let Some(ob) = ob_opt {
                             let _ = app.emit("futures-depth-update", ob);
+                        }
+                        if let Some(kl) = throttle.flush_due_kline(now) {
+                            let _ = app.emit("futures-kline-update", kl);
                         }
                     }
                     ev_opt = rx.recv() => {
@@ -1690,10 +1772,12 @@ impl AppCoreState {
                                         event_time_ms: aligned_ms,
                                     }]);
                                 }
-                                let _ = app.emit(
-                                    "futures-kline-update",
+                                if let Some(emit_kl) = throttle.on_kline(
+                                    Instant::now(),
                                     FuturesKlineUpdate { symbol, interval, bar },
-                                );
+                                ) {
+                                    let _ = app.emit("futures-kline-update", emit_kl);
+                                }
                             }
                             FuturesWsEvent::Depth(ob) => {
                                 if let Some(emit_ob) = throttle.on_depth(Instant::now(), ob) {
@@ -2994,7 +3078,10 @@ pub async fn save_secret(
     value: String,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<(), String> {
-    state.save_secret_sync(&key, &value)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.save_secret_sync(&key, &value))
+        .await
+        .map_err(|e| format!("保存密钥任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3034,7 +3121,10 @@ pub async fn list_alerts(
     limit: usize,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<StoredAlertRecord>, String> {
-    state.list_alerts_sync(limit)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.list_alerts_sync(limit))
+        .await
+        .map_err(|e| format!("读取告警记录任务异常: {e}"))?
 }
 
 pub fn trade_tick_to_ticker_update(tr: &PublicTradeTick, now_ms: i64) -> Option<TickerTick> {
@@ -3171,7 +3261,10 @@ pub async fn query_copy_lobby(
 pub async fn get_cached_copy_lobby(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Option<LobbyPage>, String> {
-    state.load_cached_copy_lobby_sync()
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.load_cached_copy_lobby_sync())
+        .await
+        .map_err(|e| format!("读取跟单大厅缓存任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3218,7 +3311,10 @@ pub async fn upsert_watched_trader(
     record: WatchedTraderRecord,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedTraderRecord>, String> {
-    state.upsert_watched_trader_sync(&record)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.upsert_watched_trader_sync(&record))
+        .await
+        .map_err(|e| format!("保存监控带单员任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3226,7 +3322,10 @@ pub async fn remove_watched_trader(
     portfolio_id: String,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedTraderRecord>, String> {
-    state.remove_watched_trader_sync(&portfolio_id)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.remove_watched_trader_sync(&portfolio_id))
+        .await
+        .map_err(|e| format!("移除监控带单员任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3252,10 +3351,11 @@ pub async fn list_elf_anomalies(
     limit: usize,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<ElfAnomalyItem>, String> {
-    state
-        .storage
-        .list_elf_anomalies(limit.clamp(1, 300))
-        .map_err(|e| e.to_string())
+    let storage = state.storage.clone();
+    let clamped = limit.clamp(1, 300);
+    tokio::task::spawn_blocking(move || storage.list_elf_anomalies(clamped).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("读取短线精灵记录任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3304,7 +3404,10 @@ pub async fn save_anomaly_rule_config(
     validate_anomaly_rule_config(&config)?;
     let _save_guard = state.save_settings_lock.lock().await;
     let prev_whale = state.get_anomaly_config_cached().whale_trade_usdt;
-    state.save_anomaly_config_sync(&config)?;
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.save_anomaly_config_sync(&config))
+        .await
+        .map_err(|e| format!("保存异动配置任务异常: {e}"))??;
     if (prev_whale - config.whale_trade_usdt).abs() > 1.0 {
         let proxy = state
             .get_settings_sync()
@@ -3327,7 +3430,10 @@ pub async fn upsert_price_alert_rule(
     rule: PriceAlertRule,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<PriceAlertRule>, String> {
-    state.upsert_price_alert_rule_sync(&rule)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.upsert_price_alert_rule_sync(&rule))
+        .await
+        .map_err(|e| format!("保存点位预警规则任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3335,7 +3441,10 @@ pub async fn delete_price_alert_rule(
     id: String,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<PriceAlertRule>, String> {
-    state.delete_price_alert_rule_sync(&id)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.delete_price_alert_rule_sync(&id))
+        .await
+        .map_err(|e| format!("删除点位预警规则任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3403,10 +3512,12 @@ pub async fn get_square_comments(
 pub async fn list_watched_square_creators(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedSquareCreatorRecord>, String> {
-    state
-        .storage
-        .list_watched_square_creators()
-        .map_err(|e| e.to_string())
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        storage.list_watched_square_creators().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("读取关注博主任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3414,7 +3525,10 @@ pub async fn upsert_watched_square_creator(
     record: WatchedSquareCreatorRecord,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedSquareCreatorRecord>, String> {
-    state.upsert_watched_square_creator_sync(&record)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.upsert_watched_square_creator_sync(&record))
+        .await
+        .map_err(|e| format!("保存关注博主任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3422,28 +3536,35 @@ pub async fn remove_watched_square_creator(
     author_id: String,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedSquareCreatorRecord>, String> {
-    state
-        .storage
-        .remove_watched_square_creator(&author_id)
-        .map_err(|e| e.to_string())?;
-    state
-        .storage
-        .list_watched_square_creators()
-        .map_err(|e| e.to_string())
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        storage
+            .remove_watched_square_creator(&author_id)
+            .map_err(|e| e.to_string())?;
+        storage
+            .list_watched_square_creators()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("移除关注博主任务异常: {e}"))?
 }
 
 #[tauri::command]
 pub async fn list_square_bookmarks(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<SquarePost>, String> {
-    let rows = state
-        .storage
-        .list_square_bookmark_jsons()
-        .map_err(|e| e.to_string())?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|raw| serde_json::from_str::<SquarePost>(&raw).ok())
-        .collect())
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let rows = storage
+            .list_square_bookmark_jsons()
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|raw| serde_json::from_str::<SquarePost>(&raw).ok())
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("读取广场收藏任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3451,7 +3572,10 @@ pub async fn toggle_square_bookmark(
     post: SquarePost,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<SquarePost>, String> {
-    state.toggle_square_bookmark_sync(&post)
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.toggle_square_bookmark_sync(&post))
+        .await
+        .map_err(|e| format!("切换广场收藏任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -3459,21 +3583,31 @@ pub async fn list_cached_square_posts(
     limit: usize,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<SquarePost>, String> {
-    let rows = state
-        .storage
-        .list_square_cached_post_jsons(limit.clamp(1, 250))
-        .map_err(|e| e.to_string())?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|raw| serde_json::from_str::<SquarePost>(&raw).ok())
-        .collect())
+    let storage = state.storage.clone();
+    let clamped = limit.clamp(1, 250);
+    tokio::task::spawn_blocking(move || {
+        let rows = storage
+            .list_square_cached_post_jsons(clamped)
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|raw| serde_json::from_str::<SquarePost>(&raw).ok())
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("读取广场缓存任务异常: {e}"))?
 }
 
 #[tauri::command]
 pub async fn get_personal_account_snapshot(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<PersonalAccountSnapshot, String> {
-    let (api_key, api_secret) = state.load_personal_api_credentials_sync()?;
+    let st = state.inner().clone();
+    let (api_key, api_secret) = tokio::task::spawn_blocking(move || {
+        st.load_personal_api_credentials_sync()
+    })
+    .await
+    .map_err(|e| format!("读取个人只读 API 密钥任务异常: {e}"))??;
     let client = state.personal_client().await;
     client
         .fetch_personal_account(&api_key, &api_secret)
@@ -3488,7 +3622,12 @@ pub async fn compare_personal_with_trader(
     time_range: Option<String>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<PositionComparisonReport, String> {
-    let (api_key, api_secret) = state.load_personal_api_credentials_sync()?;
+    let st = state.inner().clone();
+    let (api_key, api_secret) = tokio::task::spawn_blocking(move || {
+        st.load_personal_api_credentials_sync()
+    })
+    .await
+    .map_err(|e| format!("读取个人只读 API 密钥任务异常: {e}"))??;
     let pid = portfolio_id.trim().to_string();
     if pid.is_empty() {
         return Err("请选择要对照的带单员".into());
@@ -3757,10 +3896,13 @@ pub async fn check_app_update(
             .get_settings_sync()
             .map(|s| s.proxy_mode)
             .unwrap_or_default();
+        let has_sys_proxy = tokio::task::spawn_blocking(has_effective_system_proxy)
+            .await
+            .unwrap_or(false);
         let (update, _) = check_desktop_updater(
             &app,
             &proxy_mode,
-            has_effective_system_proxy(),
+            has_sys_proxy,
             None,
             None,
         )
@@ -3851,7 +3993,9 @@ pub async fn install_app_update(
             .get_settings_sync()
             .map(|s| s.proxy_mode)
             .unwrap_or_default();
-        let has_sys_proxy = has_effective_system_proxy();
+        let has_sys_proxy = tokio::task::spawn_blocking(has_effective_system_proxy)
+            .await
+            .unwrap_or(false);
         let (Some(update), used_strategy) = check_desktop_updater(
             &app,
             &proxy_mode,
@@ -3934,11 +4078,16 @@ impl AppCoreState {
         }
         let cfg = self.strategy_config.read().await.clone();
         let port = self.paper_portfolio.read().await.clone();
-        let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
-        let port_json = serde_json::to_string(&port).map_err(|e| e.to_string())?;
-        self.storage
-            .save_strategy_state(&cfg_json, &port_json)
-            .map_err(|e| e.to_string())
+        let storage = self.storage.clone();
+        tokio::task::spawn_blocking(move || {
+            let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+            let port_json = serde_json::to_string(&port).map_err(|e| e.to_string())?;
+            storage
+                .save_strategy_state(&cfg_json, &port_json)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("策略状态写盘任务异常: {e}"))?
     }
 
     pub async fn get_futures_specs_snapshot(&self) -> HashMap<String, SymbolTradeSpec> {
@@ -4100,10 +4249,16 @@ impl AppCoreState {
 
         let mut testnet_close_err: Option<String> = None;
         if cfg.mode == ExecutionMode::BinanceTestnet && !self.is_sandbox() {
-            match (
-                self.storage.get_secret("binance_testnet_api_key"),
-                self.storage.get_secret("binance_testnet_api_secret"),
-            ) {
+            let storage = self.storage.clone();
+            let (key_res, sec_res) = tokio::task::spawn_blocking(move || {
+                (
+                    storage.get_secret("binance_testnet_api_key"),
+                    storage.get_secret("binance_testnet_api_secret"),
+                )
+            })
+            .await
+            .map_err(|e| format!("读取 Testnet 密钥任务异常: {e}"))?;
+            match (key_res, sec_res) {
                 (Ok(Some(key)), Ok(Some(sec))) => {
                     let specs = self.get_futures_specs_snapshot().await;
                     let mut cancel_syms = cfg.symbols.clone();
@@ -4176,15 +4331,19 @@ impl AppCoreState {
         };
         // Historical backtests replay past K-lines, so do not silence signals with live pause switch.
         event_cfg.pause_before_macro_event = false;
-        Ok(run_backtest_with_spec_and_event(
-            &sym,
-            int,
-            preset,
-            &bars,
-            &effective_risk,
-            Some(&spec),
-            Some(&event_cfg),
-        ))
+        tokio::task::spawn_blocking(move || {
+            run_backtest_with_spec_and_event(
+                &sym,
+                int,
+                preset,
+                &bars,
+                &effective_risk,
+                Some(&spec),
+                Some(&event_cfg),
+            )
+        })
+        .await
+        .map_err(|e| format!("回测计算任务异常: {e}"))
     }
 
     pub async fn compare_strategy_presets_sync(
@@ -4204,20 +4363,24 @@ impl AppCoreState {
             )
         };
         event_cfg.pause_before_macro_event = false;
-        Ok(StrategyPreset::all()
-            .iter()
-            .map(|&preset| {
-                run_backtest_with_spec_and_event(
-                    &sym,
-                    int,
-                    preset,
-                    &bars,
-                    &effective_risk,
-                    Some(&spec),
-                    Some(&event_cfg),
-                )
-            })
-            .collect())
+        tokio::task::spawn_blocking(move || {
+            StrategyPreset::all()
+                .iter()
+                .map(|&preset| {
+                    run_backtest_with_spec_and_event(
+                        &sym,
+                        int,
+                        preset,
+                        &bars,
+                        &effective_risk,
+                        Some(&spec),
+                        Some(&event_cfg),
+                    )
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| format!("多策略对比回测任务异常: {e}"))
     }
 
     pub async fn persist_meme_sniper_state(&self) -> Result<(), String> {
@@ -4226,11 +4389,16 @@ impl AppCoreState {
         }
         let cfg = self.meme_sniper_config.read().await.clone();
         let port = self.meme_sniper_portfolio.read().await.clone();
-        let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
-        let port_json = serde_json::to_string(&port).map_err(|e| e.to_string())?;
-        self.storage
-            .save_meme_sniper_state(&cfg_json, &port_json)
-            .map_err(|e| e.to_string())
+        let storage = self.storage.clone();
+        tokio::task::spawn_blocking(move || {
+            let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+            let port_json = serde_json::to_string(&port).map_err(|e| e.to_string())?;
+            storage
+                .save_meme_sniper_state(&cfg_json, &port_json)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("金狗状态写盘任务异常: {e}"))?
     }
 
     pub async fn meme_open_price_pairs(&self) -> Vec<(String, String)> {
@@ -4637,16 +4805,21 @@ pub async fn test_testnet_connection(
             message: "试用分身已屏蔽 Testnet 外发请求".into(),
         });
     }
-    let key = state
-        .storage
-        .get_secret("binance_testnet_api_key")
-        .map_err(|_| "已保存的 Testnet API Key 无法解密（可能更换设备或主密钥已重建），请重新保存".to_string())?
-        .unwrap_or_default();
-    let sec = state
-        .storage
-        .get_secret("binance_testnet_api_secret")
-        .map_err(|_| "已保存的 Testnet API Secret 无法解密（可能更换设备或主密钥已重建），请重新保存".to_string())?
-        .unwrap_or_default();
+    let storage = state.storage.clone();
+    let (key, sec) = tokio::task::spawn_blocking(
+        move || -> Result<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>), String> {
+        let key = storage
+            .get_secret("binance_testnet_api_key")
+            .map_err(|_| "已保存的 Testnet API Key 无法解密（可能更换设备或主密钥已重建），请重新保存".to_string())?
+            .unwrap_or_default();
+        let sec = storage
+            .get_secret("binance_testnet_api_secret")
+            .map_err(|_| "已保存的 Testnet API Secret 无法解密（可能更换设备或主密钥已重建），请重新保存".to_string())?
+            .unwrap_or_default();
+        Ok((key, sec))
+    })
+    .await
+    .map_err(|e| format!("读取 Testnet 密钥任务异常: {e}"))??;
     let exec = TestnetExecutor::new(None)?;
     match exec.fetch_usdt_balance(&key, &sec).await {
         Ok(bal) => Ok(TestChannelResult {
@@ -4966,6 +5139,33 @@ mod tests {
         assert!(flushed_tr2.is_none());
         assert_eq!(flushed_ob2.unwrap().updated_at_ms, 200);
         assert!(throttle.next_flush_at().is_none());
+
+        // Kline throttling: intra-bar forming updates coalesce within 120ms, closed bar flushes immediately
+        let mk_kline = |close: f64, is_closed: bool| FuturesKlineUpdate {
+            symbol: "SOLUSDT".to_string(),
+            interval: "15m".to_string(),
+            bar: bcm_core::KlineBar {
+                open_time_ms: 1796451300000,
+                open: 210.0,
+                high: close + 0.5,
+                low: 209.5,
+                close,
+                volume: 100.0,
+                close_time_ms: 1796452200000,
+                quote_volume: 21000.0,
+                is_closed,
+            },
+        };
+        let t1 = t0 + Duration::from_millis(200);
+        assert_eq!(throttle.on_kline(t1, mk_kline(210.5, false)).unwrap().bar.close, 210.5);
+        assert!(throttle.on_kline(t1 + Duration::from_millis(30), mk_kline(210.8, false)).is_none());
+        assert!(throttle.on_kline(t1 + Duration::from_millis(60), mk_kline(211.2, false)).is_none());
+        assert!(throttle.flush_due_kline(t1 + Duration::from_millis(100)).is_none());
+        let flushed_kl = throttle.flush_due_kline(t1 + Duration::from_millis(120)).unwrap();
+        assert_eq!(flushed_kl.bar.close, 211.2);
+        // Closed bar bypasses throttle immediately
+        let closed_kl = throttle.on_kline(t1 + Duration::from_millis(130), mk_kline(211.9, true)).unwrap();
+        assert!(closed_kl.bar.is_closed);
     }
 
     #[test]

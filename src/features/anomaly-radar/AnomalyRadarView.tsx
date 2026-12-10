@@ -1616,29 +1616,59 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   </span>
                 </div>
 
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {shortBands.map((b) => renderLiquidationBandRow(b, liqBandDecimals, true))}
+                {overview ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {shortBands.map((b) => renderLiquidationBandRow(b, liqBandDecimals, true))}
 
+                    <div
+                      style={{
+                        padding: '6px 12px',
+                        borderRadius: 6,
+                        border: '1px dashed var(--color-PrimaryYellow)',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                        fontWeight: 700,
+                        color: 'var(--color-PrimaryYellow)',
+                      }}
+                    >
+                      <span>当前合约标记价锚点</span>
+                      <span>{formatSmartPrice(overview.mark_price, liqBandDecimals)} USDT</span>
+                    </div>
+
+                    {longBands.map((b) => renderLiquidationBandRow(b, liqBandDecimals, false))}
+
+                    {shortBands.length === 0 && longBands.length === 0 && (
+                      <div
+                        style={{
+                          padding: '10px 12px',
+                          textAlign: 'center',
+                          color: 'var(--color-TertiaryText)',
+                          fontSize: 12,
+                        }}
+                      >
+                        当前标的暂无可估算的 10x–100x 清算密集区（OI 或标记价不足）
+                      </div>
+                    )}
+                  </div>
+                ) : (
                   <div
                     style={{
-                      padding: '6px 12px',
+                      padding: '18px 12px',
                       borderRadius: 6,
-                      border: '1px dashed var(--color-PrimaryYellow)',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      flexWrap: 'wrap',
-                      gap: 6,
-                      fontWeight: 700,
-                      color: 'var(--color-PrimaryYellow)',
+                      border: '1px dashed var(--color-Line)',
+                      textAlign: 'center',
+                      color: 'var(--color-TertiaryText)',
+                      fontSize: 12,
                     }}
                   >
-                    <span>当前合约标记价锚点</span>
-                    <span>{overview ? formatSmartPrice(overview.mark_price, liqBandDecimals) : '--'} USDT</span>
+                    {loading
+                      ? `正在拉取 ${symbol} 持仓量与多空筹码估算清算磁吸区...`
+                      : `暂无 ${symbol} 清算磁吸估算数据，可点击上方「立即刷新」重试`}
                   </div>
-
-                  {longBands.map((b) => renderLiquidationBandRow(b, liqBandDecimals, false))}
-                </div>
+                )}
               </div>
 
               {/* OI Curve + Long/Short Ratio Dual Cards */}

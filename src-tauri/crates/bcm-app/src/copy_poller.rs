@@ -4,13 +4,33 @@ use bcm_binance::{
 };
 use bcm_core::{
     build_operation_timeline, diff_positions_for_alerts, AlertEvent, PortfolioStatus,
-    TraderPosition, WatchTier,
+    ThreeTierLeverage, TraderPosition, WatchTier,
 };
 use bcm_storage::{Storage, WatchedTraderRecord};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
+use ts_rs::TS;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TraderPositionsDelta {
+    pub portfolio_id: String,
+    #[ts(type = "number")]
+    pub fetched_at_ms: i64,
+    pub margin_balance_usdt: f64,
+    pub leverage_summary: ThreeTierLeverage,
+    pub positions: Vec<TraderPosition>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapshotIpcKind {
+    None,
+    Delta,
+    Full,
+}
 
 pub struct FragmentCoalescer {
     window_ms: i64,
@@ -297,12 +317,12 @@ pub fn snapshot_has_ui_changes(prev: &TraderFullSnapshot, curr: &TraderFullSnaps
         || prev.leverage_summary != curr.leverage_summary
 }
 
-pub(crate) async fn process_polled_snapshot(
+pub(crate) async fn process_polled_snapshot_with_kind(
     state: &AppCoreState,
     curr_snap: TraderFullSnapshot,
     last_db_persisted_ms: Option<i64>,
     now_ms: i64,
-) -> Option<(TraderFullSnapshot, bool, bool)> {
+) -> Option<(TraderFullSnapshot, SnapshotIpcKind, bool)> {
     let pid_lock =
         acquire_inflight_lock(&state.trader_snapshot_inflight, curr_snap.portfolio_id.clone())
             .await;
@@ -316,22 +336,44 @@ pub(crate) async fn process_polled_snapshot(
     let structural_changed = latest_mem
         .as_ref()
         .is_none_or(|prev| snapshot_has_structural_changes(prev, &reconciled));
+    let emit_kind = if structural_changed {
+        SnapshotIpcKind::Full
+    } else if ui_changed {
+        SnapshotIpcKind::Delta
+    } else {
+        SnapshotIpcKind::None
+    };
     let should_persist = structural_changed
         || (ui_changed
             && last_db_persisted_ms.is_none_or(|t| now_ms.saturating_sub(t) >= 30_000));
 
     if should_persist {
-        if let Ok(json_str) = serde_json::to_string(&reconciled) {
-            let _ = state
-                .storage
-                .save_trader_snapshot_json(&reconciled.portfolio_id, &json_str);
-        }
+        let storage = state.storage.clone();
+        let snap_for_db = reconciled.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(json_str) = serde_json::to_string(&snap_for_db) {
+                let _ = storage.save_trader_snapshot_json(&snap_for_db.portfolio_id, &json_str);
+            }
+        })
+        .await;
     }
     state.update_latest_trader_snapshot(&reconciled).await;
     state
         .record_fresh_trader_snapshot(&reconciled, reconciled.fetched_at_ms)
         .await;
-    Some((reconciled, ui_changed, should_persist))
+    Some((reconciled, emit_kind, should_persist))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn process_polled_snapshot(
+    state: &AppCoreState,
+    curr_snap: TraderFullSnapshot,
+    last_db_persisted_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<(TraderFullSnapshot, bool, bool)> {
+    process_polled_snapshot_with_kind(state, curr_snap, last_db_persisted_ms, now_ms)
+        .await
+        .map(|(snap, kind, persisted)| (snap, kind != SnapshotIpcKind::None, persisted))
 }
 
 pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
@@ -460,16 +502,29 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 }
 
                 let prev_persist_ms = last_db_persisted.get(&trader.portfolio_id).copied();
-                let Some((curr_snap, should_emit_ipc, did_persist)) =
-                    process_polled_snapshot(&state, curr_snap, prev_persist_ms, poll_started).await
+                let Some((curr_snap, emit_kind, did_persist)) =
+                    process_polled_snapshot_with_kind(&state, curr_snap, prev_persist_ms, poll_started).await
                 else {
                     continue;
                 };
                 if did_persist {
                     last_db_persisted.insert(trader.portfolio_id.clone(), poll_started);
                 }
-                if should_emit_ipc {
-                    let _ = app.emit("trader-snapshot-updated", &curr_snap);
+                match emit_kind {
+                    SnapshotIpcKind::Full => {
+                        let _ = app.emit("trader-snapshot-updated", &curr_snap);
+                    }
+                    SnapshotIpcKind::Delta => {
+                        let delta = TraderPositionsDelta {
+                            portfolio_id: curr_snap.portfolio_id.clone(),
+                            fetched_at_ms: curr_snap.fetched_at_ms,
+                            margin_balance_usdt: curr_snap.margin_balance_usdt,
+                            leverage_summary: curr_snap.leverage_summary.clone(),
+                            positions: curr_snap.positions.clone(),
+                        };
+                        let _ = app.emit("trader-positions-delta", &delta);
+                    }
+                    SnapshotIpcKind::None => {}
                 }
 
                 // Always evaluate alert diffs against PollerAlertTracker's own baseline even if
@@ -830,15 +885,15 @@ mod tests {
         assert_eq!(state.storage.write_ops_count(), writes_after_first);
 
         // Mark-price-only tick 1s later (including margin_balance_usdt & static_wallet_usdt drift):
-        // emits IPC for live PnL, throttles SQLite write (<30s)
+        // emits lightweight Delta IPC (not Full 300-order snapshot), throttles SQLite write (<30s)
         let mut mark_tick_snap = make_snap(12_000, 90_100.0, 1.0);
         mark_tick_snap.margin_balance_usdt = 50_105.0;
         mark_tick_snap.leverage_summary.static_wallet_usdt = 50_005.0;
-        let (_s3, emit3, persist3) =
-            process_polled_snapshot(&state, mark_tick_snap, Some(10_000), 12_000)
+        let (_s3, kind3, persist3) =
+            process_polled_snapshot_with_kind(&state, mark_tick_snap, Some(10_000), 12_000)
                 .await
                 .expect("mark tick");
-        assert!(emit3);
+        assert_eq!(kind3, SnapshotIpcKind::Delta);
         assert!(!persist3, "mark-price-only drift within 30s must not write SQLite");
         assert_eq!(state.storage.read_ops_count(), reads_after_first);
         assert_eq!(state.storage.write_ops_count(), writes_after_first);
@@ -851,12 +906,12 @@ mod tests {
             "stale poller snapshot must not overwrite newer snapshot"
         );
 
-        // Structural position change (qty 1.0 -> 2.0): emits IPC AND persists to SQLite immediately
-        let (_s4, emit4, persist4) =
-            process_polled_snapshot(&state, make_snap(13_000, 90_100.0, 2.0), Some(10_000), 13_000)
+        // Structural position change (qty 1.0 -> 2.0): emits Full IPC AND persists to SQLite immediately
+        let (_s4, kind4, persist4) =
+            process_polled_snapshot_with_kind(&state, make_snap(13_000, 90_100.0, 2.0), Some(10_000), 13_000)
                 .await
                 .expect("structural");
-        assert!(emit4);
+        assert_eq!(kind4, SnapshotIpcKind::Full);
         assert!(persist4);
         assert_eq!(state.storage.read_ops_count(), reads_after_first);
         assert_eq!(state.storage.write_ops_count(), writes_after_first + 1);

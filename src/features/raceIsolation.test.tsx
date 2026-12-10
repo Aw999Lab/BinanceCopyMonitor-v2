@@ -538,7 +538,7 @@ describe('Issue #89 in-flight race & cross-symbol state isolation', () => {
     await waitFor(() => expect(lobbySpy).toHaveBeenCalledTimes(1));
 
     // Rapid typing in lobby search must debounce instead of firing per character
-    const searchBox = screen.getByPlaceholderText(/搜索交易员昵称或粘贴 Portfolio ID/);
+    const searchBox = screen.getByPlaceholderText(/搜索交易员昵称或粘贴带单主页链接或 ID/);
     fireEvent.change(searchBox, { target: { value: '熬' } });
     fireEvent.change(searchBox, { target: { value: '熬鹰' } });
     fireEvent.change(searchBox, { target: { value: '熬鹰资' } });

@@ -546,6 +546,26 @@ impl DerivativesClient {
         recent_liqs: &[LiquidationOrderTick],
         coinglass_api_key: Option<&str>,
     ) -> Result<DerivativesOverview, BinanceNetError> {
+        self.fetch_derivatives_overview_with_snapshot_freshness(
+            symbol,
+            period,
+            funding_snapshot,
+            true,
+            recent_liqs,
+            coinglass_api_key,
+        )
+        .await
+    }
+
+    pub async fn fetch_derivatives_overview_with_snapshot_freshness(
+        &self,
+        symbol: &str,
+        period: &str,
+        funding_snapshot: &[FundingRateRankItem],
+        allow_snapshot_price: bool,
+        recent_liqs: &[LiquidationOrderTick],
+        coinglass_api_key: Option<&str>,
+    ) -> Result<DerivativesOverview, BinanceNetError> {
         let sym = validate_symbol(symbol)?;
         let per = normalize_period(period);
         let now_ms = SystemTime::now()
@@ -577,9 +597,23 @@ impl DerivativesClient {
         };
 
         let interval_fut = self.resolve_overview_funding_interval_hours(&sym, funding_snapshot, now_ms);
+        let cached_prem = if allow_snapshot_price {
+            funding_snapshot
+                .iter()
+                .find(|r| r.symbol.eq_ignore_ascii_case(&sym) && r.mark_price > 0.0)
+        } else {
+            None
+        };
+        let prem_raw_fut = async {
+            if cached_prem.is_some() {
+                Ok(None)
+            } else {
+                self.pool.get_json(&prem_path).await.map(Some)
+            }
+        };
 
         let (prem_res, rt_oi_res, oi_res, oi_5m_res, ls_res, tk_res, cg_res, funding_interval_hours) = tokio::join!(
-            self.pool.get_json(&prem_path),
+            prem_raw_fut,
             self.pool.get_json(&rt_oi_path),
             self.pool.get_json(&oi_path),
             oi_5m_fut,
@@ -589,7 +623,7 @@ impl DerivativesClient {
             interval_fut,
         );
 
-        let prem = prem_res?;
+        let prem_opt = prem_res?;
         let rt_oi_val = rt_oi_res?;
         let oi_root = oi_res?;
         let oi_5m_opt = oi_5m_res?;
@@ -617,12 +651,26 @@ impl DerivativesClient {
             ))
         })?;
 
-        let mark_price = parse_f64(prem.get("markPrice"));
-        let index_price = parse_f64(prem.get("indexPrice"));
-        let funding_rate_pct = parse_f64(prem.get("lastFundingRate")) * 100.0;
+        let (mark_price, index_price, funding_rate_pct, next_funding_time_ms) =
+            if let Some(prem) = prem_opt {
+                (
+                    parse_f64(prem.get("markPrice")),
+                    parse_f64(prem.get("indexPrice")),
+                    parse_f64(prem.get("lastFundingRate")) * 100.0,
+                    parse_i64(prem.get("nextFundingTime")),
+                )
+            } else if let Some(item) = cached_prem {
+                (
+                    item.mark_price,
+                    item.index_price,
+                    item.funding_rate_pct,
+                    item.next_funding_time_ms,
+                )
+            } else {
+                unreachable!("cached_prem is Some when prem_opt is None")
+            };
         let annualized_pct =
             compute_annualized_funding_pct(funding_rate_pct, funding_interval_hours);
-        let next_funding_time_ms = parse_i64(prem.get("nextFundingTime"));
 
         let oi_series = parse_oi_series_json(&oi_root);
         let kpi_5m_series = if per == "5m" {
@@ -1228,5 +1276,99 @@ mod tests {
             .await
             .expect_err("5m OI sub-endpoint error during 4h overview must propagate Err");
         assert!(!oi_err.to_string().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_fetch_derivatives_overview_reuses_fresh_snapshot_and_refreshes_stale_snapshot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let single_prem_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = single_prem_hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let h = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("/fapi/v1/premiumIndex?symbol=BTCUSDT") {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        r#"{"symbol":"BTCUSDT","markPrice":"50200.0","indexPrice":"50190.0","lastFundingRate":"0.0002","nextFundingTime":1796457600000}"#
+                    } else if first.contains("/fapi/v1/fundingInfo") {
+                        r#"[{"symbol":"BTCUSDT","fundingIntervalHours":8}]"#
+                    } else if first.contains("/fapi/v1/openInterest?symbol=BTCUSDT") {
+                        r#"{"symbol":"BTCUSDT","openInterest":"100.0","time":1796453400000}"#
+                    } else if first.contains("/futures/data/openInterestHist") {
+                        r#"[{"symbol":"BTCUSDT","sumOpenInterest":"90.0","sumOpenInterestValue":"4500000.0","timestamp":1796453100000},{"symbol":"BTCUSDT","sumOpenInterest":"100.0","sumOpenInterestValue":"5000000.0","timestamp":1796453400000}]"#
+                    } else if first.contains("/futures/data/topLongShortPositionRatio") {
+                        r#"[{"symbol":"BTCUSDT","longAccount":"0.55","shortAccount":"0.45","longShortRatio":"1.22","timestamp":1796453400000}]"#
+                    } else if first.contains("/futures/data/takerlongshortRatio") {
+                        r#"[{"buySellRatio":"1.1","buyVol":"110.0","sellVol":"100.0","timestamp":1796453400000}]"#
+                    } else {
+                        "[]"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = DerivativesClient::new(pool);
+        let snapshot = vec![FundingRateRankItem {
+            symbol: "BTCUSDT".into(),
+            mark_price: 50_000.0,
+            index_price: 49_995.0,
+            funding_rate_pct: 0.01,
+            annualized_pct: 10.95,
+            funding_interval_hours: 8,
+            next_funding_time_ms: 1_796_457_600_000,
+        }];
+
+        // Fresh snapshot: reuses mark_price=50000 without calling single-symbol premiumIndex
+        let fresh_ov = client
+            .fetch_derivatives_overview_with_snapshot_freshness(
+                "BTCUSDT",
+                "5m",
+                &snapshot,
+                true,
+                &[],
+                None,
+            )
+            .await
+            .expect("fresh overview");
+        assert_eq!(fresh_ov.mark_price, 50_000.0);
+        assert_eq!(single_prem_hits.load(Ordering::SeqCst), 0);
+
+        // Stale snapshot (allow_snapshot_price=false): fetches fresh single-symbol premiumIndex (50200.0)
+        let stale_ov = client
+            .fetch_derivatives_overview_with_snapshot_freshness(
+                "BTCUSDT",
+                "5m",
+                &snapshot,
+                false,
+                &[],
+                None,
+            )
+            .await
+            .expect("stale fallback overview");
+        assert_eq!(stale_ov.mark_price, 50_200.0);
+        assert_eq!(single_prem_hits.load(Ordering::SeqCst), 1);
     }
 }

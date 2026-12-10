@@ -1,5 +1,7 @@
-use crate::indicators::{adx_at, atr_series, bollinger_at, donchian_prev, ema_series, rsi_series};
-use crate::risk::{EventCatalystBias, EventCatalystConfig, StrategyPreset};
+use crate::indicators::{
+    adx_at, adx_series, atr_series, bollinger_at, donchian_prev, ema_series, rsi_series,
+};
+use crate::risk::{EventCatalystBias, EventCatalystConfig, RiskGuard, StrategyPreset};
 use bcm_core::{KlineBar, PositionSideLabel};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -61,6 +63,39 @@ pub fn evaluate_signal_at(
     )
 }
 
+/// Precomputed O(N) indicator series for deterministic single-pass backtest evaluation.
+#[derive(Debug, Clone)]
+pub struct PrecomputedIndicators {
+    pub ema20: Vec<Option<f64>>,
+    pub ema50: Vec<Option<f64>>,
+    pub atr14: Vec<Option<f64>>,
+    pub rsi14: Vec<Option<f64>>,
+    pub adx14: Vec<Option<f64>>,
+}
+
+impl PrecomputedIndicators {
+    pub fn new(bars: &[KlineBar]) -> Self {
+        let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+        Self {
+            ema20: ema_series(&closes, 20),
+            ema50: ema_series(&closes, 50),
+            atr14: atr_series(bars, 14),
+            rsi14: rsi_series(bars, 14),
+            adx14: adx_series(bars, 14),
+        }
+    }
+}
+
+fn clamp_short_take_profit(close: f64, raw_tp: f64) -> f64 {
+    let floor = (close * 0.05).max(1e-8);
+    let clamped = raw_tp.max(floor);
+    if RiskGuard::validate_take_profit(PositionSideLabel::Short, close, clamped).is_ok() {
+        clamped
+    } else {
+        (close * 0.99).max(1e-8)
+    }
+}
+
 /// Evaluates the strategy with optional event-driven catalyst & macro pause context.
 pub fn evaluate_signal_at_with_event(
     preset: StrategyPreset,
@@ -75,11 +110,12 @@ pub fn evaluate_signal_at_with_event(
         return hold(MarketRegime::Warmup, "K线样本不足，等待预热");
     }
 
-    let closes: Vec<f64> = bars[..=end_idx].iter().map(|b| b.close).collect();
+    let prefix = &bars[..=end_idx];
+    let closes: Vec<f64> = prefix.iter().map(|b| b.close).collect();
     let ema20_vec = ema_series(&closes, 20);
     let ema50_vec = ema_series(&closes, 50);
-    let atr_vec = atr_series(&bars[..=end_idx], 14);
-    let rsi_vec = rsi_series(&bars[..=end_idx], 14);
+    let atr_vec = atr_series(prefix, 14);
+    let rsi_vec = rsi_series(prefix, 14);
 
     let (Some(ema20), Some(ema50), Some(atr), Some(rsi)) = (
         ema20_vec[end_idx],
@@ -89,11 +125,88 @@ pub fn evaluate_signal_at_with_event(
     ) else {
         return hold(MarketRegime::Warmup, "指标计算预热中");
     };
+    let adx = adx_at(prefix, end_idx, 14).unwrap_or(20.0);
 
+    evaluate_signal_from_values(
+        preset,
+        bars,
+        end_idx,
+        open_side,
+        unrealized_r,
+        pyramid_count,
+        event_cfg,
+        ema20,
+        ema50,
+        atr,
+        rsi,
+        adx,
+    )
+}
+
+/// Evaluates the strategy at `end_idx` using O(N) precomputed indicator series (zero per-bar prefix allocations).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_signal_with_indicators(
+    preset: StrategyPreset,
+    bars: &[KlineBar],
+    end_idx: usize,
+    indicators: &PrecomputedIndicators,
+    open_side: Option<PositionSideLabel>,
+    unrealized_r: f64,
+    pyramid_count: u32,
+    event_cfg: Option<&EventCatalystConfig>,
+) -> StrategySignal {
+    if bars.is_empty() || end_idx >= bars.len() || end_idx < 52 {
+        return hold(MarketRegime::Warmup, "K线样本不足，等待预热");
+    }
+    let (Some(ema20), Some(ema50), Some(atr), Some(rsi)) = (
+        indicators.ema20.get(end_idx).copied().flatten(),
+        indicators.ema50.get(end_idx).copied().flatten(),
+        indicators.atr14.get(end_idx).copied().flatten(),
+        indicators.rsi14.get(end_idx).copied().flatten(),
+    ) else {
+        return hold(MarketRegime::Warmup, "指标计算预热中");
+    };
+    let adx = indicators
+        .adx14
+        .get(end_idx)
+        .copied()
+        .flatten()
+        .unwrap_or(20.0);
+
+    evaluate_signal_from_values(
+        preset,
+        bars,
+        end_idx,
+        open_side,
+        unrealized_r,
+        pyramid_count,
+        event_cfg,
+        ema20,
+        ema50,
+        atr,
+        rsi,
+        adx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_signal_from_values(
+    preset: StrategyPreset,
+    bars: &[KlineBar],
+    end_idx: usize,
+    open_side: Option<PositionSideLabel>,
+    unrealized_r: f64,
+    pyramid_count: u32,
+    event_cfg: Option<&EventCatalystConfig>,
+    ema20: f64,
+    ema50: f64,
+    atr: f64,
+    rsi: f64,
+    adx: f64,
+) -> StrategySignal {
     let bar = &bars[end_idx];
     let prev_bar = &bars[end_idx - 1];
     let atr_pct = (atr / bar.close.max(1e-9)) * 100.0;
-    let adx = adx_at(&bars[..=end_idx], end_idx, 14).unwrap_or(20.0);
 
     let regime = if atr_pct > 4.0 {
         MarketRegime::ExtremeVolatility
@@ -161,10 +274,9 @@ pub fn evaluate_signal_at_with_event(
                 return hold(regime, "顺势持仓跟踪中");
             }
 
-            let Some((_, prev_high)) = donchian_prev(&bars[..=end_idx], end_idx, 20) else {
+            let Some((prev_low, prev_high)) = donchian_prev(&bars[..=end_idx], end_idx, 20) else {
                 return hold(regime, "唐奇安通道样本不足");
             };
-            let (prev_low, _) = donchian_prev(&bars[..=end_idx], end_idx, 20).unwrap();
 
             if ema20 > ema50 && bar.close > prev_high && rsi < 82.0 {
                 let stop = bar.close - 2.0 * atr;
@@ -182,7 +294,7 @@ pub fn evaluate_signal_at_with_event(
             if ema20 < ema50 && bar.close < prev_low && rsi > 18.0 {
                 let stop = bar.close + 2.0 * atr;
                 let tp_dist = (6.0 * atr).max(4.0 * atr + bar.close * 0.0015);
-                let tp = (bar.close - tp_dist).max(1e-8);
+                let tp = clamp_short_take_profit(bar.close, bar.close - tp_dist);
                 return StrategySignal {
                     action: SignalAction::OpenShort,
                     stop_price: Some(stop),
@@ -236,7 +348,7 @@ pub fn evaluate_signal_at_with_event(
                 let stop = (bar.high.max(prev_bar.high)) + 0.8 * atr;
                 let risk_dist = (stop - bar.close).max(1e-8);
                 let min_tp_dist = (2.2 * risk_dist).max(2.0 * risk_dist + bar.close * 0.0015);
-                let tp = bb_mid.min(bar.close - min_tp_dist).max(1e-8);
+                let tp = clamp_short_take_profit(bar.close, bb_mid.min(bar.close - min_tp_dist));
                 return StrategySignal {
                     action: SignalAction::OpenShort,
                     stop_price: Some(stop),
@@ -349,7 +461,7 @@ pub fn evaluate_signal_at_with_event(
                 let risk_dist = (raw_stop - bar.close).clamp(0.8 * atr, 3.0 * atr);
                 let stop = bar.close + risk_dist;
                 let tp_dist = (2.5 * risk_dist).max(2.0 * risk_dist + bar.close * 0.0015);
-                let tp = (bar.close - tp_dist).max(1e-8);
+                let tp = clamp_short_take_profit(bar.close, bar.close - tp_dist);
                 let tag = if setup_b_euphoria {
                     format!("熬鹰反亢奋 (短线 +{short_chg_pct:.1}%, 区间分位 {pos_pct:.0}%)")
                 } else {
@@ -591,5 +703,63 @@ mod tests {
             Some(&bull_cfg),
         );
         assert_eq!(sig_bull.action, SignalAction::OpenLong);
+    }
+
+    #[test]
+    fn test_high_atr_short_take_profit_stays_meaningfully_positive() {
+        // Construct high-ATR downtrend with alternating swings so RSI > 18 and 6*ATR > bar.close
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let trend = 26.0 - (i as f64) * 0.25;
+            let wave = if i % 2 == 0 { 1.4 } else { -1.2 };
+            let p = trend + wave;
+            bars.push(make_bar(i * 60_000, p + 0.5, p + 3.2, p - 3.2, p));
+        }
+        // Breakdown candle below prior 20-bar low (~8.35) with ATR ~4.6 -> 6*ATR (~27) > close (7.0)
+        bars.push(make_bar(55 * 60_000, 12.5, 13.0, 6.5, 7.0));
+
+        let sig = evaluate_signal_at(
+            StrategyPreset::TrendBreakout,
+            &bars,
+            bars.len() - 1,
+            None,
+            0.0,
+            0,
+        );
+        assert_eq!(sig.action, SignalAction::OpenShort);
+        let tp = sig.take_profit_price.expect("short tp");
+        let close = bars.last().unwrap().close;
+        assert!(
+            tp >= close * 0.05 && tp < close,
+            "high-ATR short take_profit ({tp}) must stay >= 5% of close ({close}) and < close"
+        );
+        assert!(RiskGuard::validate_take_profit(PositionSideLabel::Short, close, -2.0).is_err());
+        assert!(RiskGuard::validate_take_profit(PositionSideLabel::Short, close, tp).is_ok());
+    }
+
+    #[test]
+    fn test_precomputed_indicators_match_pointwise_evaluation_across_all_presets() {
+        let mut bars = Vec::new();
+        for i in 0..90 {
+            let phase = (i as f64) * 0.35;
+            let p = 100.0 + phase.sin() * 6.0 + (i as f64) * 0.12;
+            bars.push(make_bar(i * 60_000, p - 0.4, p + 1.1, p - 1.1, p));
+        }
+        let pre = PrecomputedIndicators::new(&bars);
+        let adx_all = adx_series(&bars, 14);
+        for i in 0..bars.len() {
+            match (adx_all[i], adx_at(&bars[..=i], i, 14)) {
+                (Some(a), Some(b)) => assert!((a - b).abs() < 1e-12, "adx mismatch at {i}: {a} vs {b}"),
+                (None, None) => {}
+                (a, b) => panic!("adx Some/None mismatch at {i}: {a:?} vs {b:?}"),
+            }
+        }
+        for preset in StrategyPreset::all() {
+            for i in 0..bars.len() {
+                let s1 = evaluate_signal_at_with_event(preset, &bars, i, None, 0.0, 0, None);
+                let s2 = evaluate_signal_with_indicators(preset, &bars, i, &pre, None, 0.0, 0, None);
+                assert_eq!(s1, s2, "mismatch for {preset:?} at bar {i}");
+            }
+        }
     }
 }

@@ -248,10 +248,17 @@ pub fn run() {
 
             let state_rest_ticker = state.clone();
             tauri::async_runtime::spawn(async move {
+                let mut consecutive_errs: u32 = 0;
                 loop {
+                    let backoff_wait = if consecutive_errs > 0 {
+                        let exp_secs = (6u64 << consecutive_errs.min(3)).min(30);
+                        Duration::from_secs(exp_secs)
+                    } else {
+                        Duration::from_secs(5)
+                    };
                     tokio::select! {
                         _ = state_rest_ticker.shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                        _ = tokio::time::sleep(backoff_wait) => {}
                     }
                     let now_ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -260,11 +267,26 @@ pub fn run() {
                     let last_ws = state_rest_ticker
                         .last_ws_mini_ticker_ms
                         .load(Ordering::Relaxed);
-                    if last_ws == 0 || now_ms.saturating_sub(last_ws) >= 3_500 {
+                    if last_ws == 0 || now_ms.saturating_sub(last_ws) >= 5_000 {
                         let client = state_rest_ticker.futures_client().await;
-                        if let Ok(ticks) = client.fetch_24hr_tickers().await {
-                            let _ = state_rest_ticker.ticker_tx.send(ticks);
+                        match client.fetch_24hr_tickers().await {
+                            Ok(ticks) => {
+                                consecutive_errs = 0;
+                                let _ = state_rest_ticker.ticker_tx.send(ticks);
+                            }
+                            Err(err) => {
+                                consecutive_errs = consecutive_errs.saturating_add(1);
+                                let rl_backoff = anomaly_worker::rate_limit_backoff_duration(&err);
+                                if !rl_backoff.is_zero() {
+                                    tokio::select! {
+                                        _ = state_rest_ticker.shutdown.cancelled() => break,
+                                        _ = tokio::time::sleep(rl_backoff) => {}
+                                    }
+                                }
+                            }
                         }
+                    } else {
+                        consecutive_errs = 0;
                     }
                 }
             });

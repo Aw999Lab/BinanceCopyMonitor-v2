@@ -3,8 +3,23 @@ use crate::strategies::StrategySignal;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use std::time::Duration;
 use ts_rs::TS;
+
+fn shared_ai_http_client() -> Result<&'static Client, String> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .pool_max_idle_per_host(4)
+                .build()
+                .map_err(|e| format!("AI HTTP 客户端初始化失败: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -75,16 +90,13 @@ pub async fn evaluate_with_ai_context(
         }
     };
 
-    let client = match Client::builder()
-        .timeout(Duration::from_secs(cfg.timeout_secs.clamp(2, 15)))
-        .build()
-    {
+    let client = match shared_ai_http_client() {
         Ok(c) => c,
-        Err(e) => {
+        Err(reason) => {
             return AiVerdict {
                 decision: AiDecision::Allow,
                 confidence: 0.0,
-                reason: format!("AI HTTP 客户端初始化失败，降级放行: {e}"),
+                reason: format!("{reason}，降级放行"),
                 used_fallback: true,
             }
         }
@@ -125,6 +137,7 @@ pub async fn evaluate_with_ai_context(
 
     let resp = match client
         .post(&endpoint_url)
+        .timeout(Duration::from_secs(cfg.timeout_secs.clamp(2, 15)))
         .bearer_auth(key)
         .json(&payload)
         .send()

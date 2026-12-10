@@ -100,7 +100,25 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
     }
 
     let futures_client = state.futures_client().await;
-    let ai_key = match state.storage.get_secret("ai_filter_api_key") {
+    let storage_for_secrets = state.storage.clone();
+    let (ai_key_res, tn_key_res, tn_sec_res) = tokio::task::spawn_blocking(move || {
+        (
+            storage_for_secrets
+                .get_secret("ai_filter_api_key")
+                .map_err(|e| e.to_string()),
+            storage_for_secrets
+                .get_secret("binance_testnet_api_key")
+                .map_err(|e| e.to_string()),
+            storage_for_secrets
+                .get_secret("binance_testnet_api_secret")
+                .map_err(|e| e.to_string()),
+        )
+    })
+    .await
+    .map_err(|e| format!("读取策略密钥任务异常: {e}"))
+    .unwrap_or_else(|e| (Err(e.clone()), Err(e.clone()), Err(e)));
+    let mut changed = false;
+    let ai_key = match ai_key_res {
         Ok(v) => v,
         Err(err) => {
             eprintln!("[bcm-app] strategy_worker failed to decrypt ai_filter_api_key: {err}");
@@ -112,19 +130,17 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                         format!("AI 过滤密钥无法解密，已降级跳过 AI 过滤（请重新保存）: {err}"),
                     )
                     .await;
+                changed = true;
             }
             None
         }
     };
-    let tn_key_res = state.storage.get_secret("binance_testnet_api_key");
-    let tn_sec_res = state.storage.get_secret("binance_testnet_api_secret");
 
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
 
-    let mut changed = false;
     let mut untracked_tn_syms = HashSet::new();
     let tn_creds: Option<(zeroize::Zeroizing<String>, zeroize::Zeroizing<String>)> =
         if cfg.mode == ExecutionMode::BinanceTestnet && !state.is_sandbox() {
@@ -200,14 +216,19 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
             None
         };
 
-    let open_syms: Vec<String> = {
+    let (open_syms, last_bar_map) = {
         let paper = state.paper_portfolio.read().await;
-        paper
-            .open_positions
-            .iter()
-            .map(|p| p.symbol.to_ascii_uppercase())
-            .collect()
+        (
+            paper
+                .open_positions
+                .iter()
+                .map(|p| p.symbol.to_ascii_uppercase())
+                .collect::<Vec<_>>(),
+            paper.last_bar_open_time_ms.clone(),
+        )
     };
+    let open_syms_set: HashSet<String> = open_syms.iter().cloned().collect();
+    let iv_ms = interval_duration_ms(&cfg.interval);
     let monitor_plan = build_monitor_plan(&cfg.symbols, &open_syms, &untracked_tn_syms);
     for (sym, allow_new_entries, untracked_warn) in &monitor_plan {
         if state.strategy_epoch.load(Ordering::SeqCst) != start_epoch {
@@ -228,8 +249,51 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                         "检测到 Testnet 存在未托管持仓，暂停该标的新开仓以免仓位冲突".into(),
                     )
                     .await;
+                changed = true;
             }
         }
+
+        let sym_upper = sym.to_ascii_uppercase();
+        let has_open_pos = open_syms_set.contains(&sym_upper);
+        let bar_still_forming = last_bar_map.get(&sym_upper).is_some_and(|&last_closed_open_ms| {
+            now_ms < last_closed_open_ms.saturating_add(iv_ms.saturating_mul(2)).saturating_sub(1_500)
+        });
+        if bar_still_forming && !has_open_pos {
+            continue;
+        }
+        if bar_still_forming && has_open_pos {
+            let live_price = match fresh_ws_symbol_price(state, &sym_upper, now_ms).await {
+                Some(p) => Some(p),
+                None => futures_client
+                    .fetch_klines(sym, &cfg.interval, 2)
+                    .await
+                    .ok()
+                    .and_then(|b| b.last().map(|k| k.close))
+                    .filter(|&p| p.is_finite() && p > 0.0),
+            };
+            if let Some(price) = live_price {
+                let sym_changed = process_realtime_risk_price_only(
+                    state,
+                    &futures_client,
+                    sym,
+                    price,
+                    &cfg,
+                    tn_creds.as_ref().map(|(k, s)| (k.as_str(), s.as_str())),
+                    None,
+                    now_ms,
+                    Some(start_epoch),
+                )
+                .await;
+                if sym_changed {
+                    changed = true;
+                    if state.paper_portfolio.read().await.kill_switch_triggered {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+
         // Fetch 501 candles so closed-bar slice has 500 closed bars, matching default backtest window
         let bars = match futures_client.fetch_klines(sym, &cfg.interval, 501).await {
             Ok(b) => b,
@@ -249,6 +313,7 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                             format!("K线获取失败，跳过本轮策略评估: {err}"),
                         )
                         .await;
+                    changed = true;
                 }
                 continue;
             }
@@ -293,8 +358,117 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                 )
                 .await;
         }
+        emit_strategy_state_if_present(app, state).await;
     }
-    emit_strategy_state_if_present(app, state).await;
+}
+
+fn interval_duration_ms(interval: &str) -> i64 {
+    match interval.trim() {
+        "1m" => 60_000,
+        "5m" => 300_000,
+        "15m" => 900_000,
+        "1h" => 3_600_000,
+        "4h" => 14_400_000,
+        "1d" => 86_400_000,
+        _ => 900_000,
+    }
+}
+
+async fn fresh_ws_symbol_price(
+    state: &AppCoreState,
+    sym_upper: &str,
+    now_ms: i64,
+) -> Option<f64> {
+    {
+        let mp = state.latest_mark_prices.read().await;
+        if let Some(&(price, ts)) = mp.get(sym_upper) {
+            if price.is_finite() && price > 0.0 && now_ms.saturating_sub(ts) <= 15_000 {
+                return Some(price);
+            }
+        }
+    }
+    let ticks = state.latest_ticks.read().await;
+    ticks
+        .get(sym_upper)
+        .filter(|t| {
+            t.last_price.is_finite()
+                && t.last_price > 0.0
+                && now_ms.saturating_sub(t.event_time_ms) <= 15_000
+        })
+        .map(|t| t.last_price)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_realtime_risk_price_only(
+    state: &Arc<AppCoreState>,
+    futures_client: &FuturesMarketClient,
+    sym: &str,
+    live_price: f64,
+    cfg: &StrategyConfig,
+    tn_creds: Option<(&str, &str)>,
+    testnet_base_url: Option<&str>,
+    now_ms: i64,
+    expected_epoch: Option<u64>,
+) -> bool {
+    let spec = futures_client.get_or_fetch_spec(sym).await;
+    if epoch_stale(state, expected_epoch) {
+        return false;
+    }
+    let last_bar_ts = {
+        let paper = state.paper_portfolio.read().await;
+        paper
+            .last_bar_open_time_ms
+            .get(&sym.to_ascii_uppercase())
+            .copied()
+            .unwrap_or(0)
+    };
+    let bar_failed_testnet = cfg.mode == ExecutionMode::BinanceTestnet
+        && !state.is_sandbox()
+        && should_skip_failed_testnet_bar(state, sym, last_bar_ts).await;
+    let (existing_pos, prev_available_margin, prev_day_bucket, rt_msg) = {
+        let mut paper = state.paper_portfolio.write().await;
+        if epoch_stale(state, expected_epoch) {
+            return false;
+        }
+        let pos = paper
+            .open_positions
+            .iter()
+            .find(|p| p.symbol.eq_ignore_ascii_case(sym))
+            .cloned();
+        let avail = paper.available_margin_usdt;
+        let day_before = paper.last_day_bucket;
+        let msg = paper.check_realtime_risk_with_spec_opts(
+            sym,
+            live_price,
+            cfg,
+            Some(&spec),
+            !bar_failed_testnet,
+            now_ms,
+        );
+        (pos, avail, day_before, msg)
+    };
+    if let Some(msg) = rt_msg {
+        if epoch_stale(state, expected_epoch) {
+            return false;
+        }
+        state.append_strategy_log("INFO", sym, msg).await;
+        maybe_sync_testnet(
+            state,
+            futures_client,
+            cfg,
+            tn_creds,
+            testnet_base_url,
+            sym,
+            existing_pos.as_ref(),
+            prev_available_margin,
+            last_bar_ts,
+            now_ms,
+            expected_epoch,
+        )
+        .await;
+        return true;
+    }
+    state.paper_portfolio.read().await.last_day_bucket != prev_day_bucket
 }
 
 fn epoch_stale(state: &Arc<AppCoreState>, expected_epoch: Option<u64>) -> bool {

@@ -181,7 +181,8 @@ impl AnomalyRuntimeCoordinator {
             }
         };
         let (out, triggered_updates) =
-            self.process_ticks_with_cfg(storage, &cfg, &mut rules, voice_enabled, batch);
+            self.compute_ticks_with_cfg(&cfg, &mut rules, voice_enabled, batch);
+        persist_anomaly_outcomes(storage, &out);
 
         // UPDATE-only writeback so concurrently deleted rules are never resurrected
         for (rid, disable, ts) in triggered_updates {
@@ -207,7 +208,8 @@ impl AnomalyRuntimeCoordinator {
             .map(|s| s.voice_phone_enabled)
             .unwrap_or(false);
         let (out, triggered_updates) =
-            self.process_ticks_with_cfg(&state.storage, &cfg, &mut rules, voice_enabled, batch);
+            self.compute_ticks_with_cfg(&cfg, &mut rules, voice_enabled, batch);
+        persist_anomaly_outcomes(&state.storage, &out);
 
         if !triggered_updates.is_empty() {
             if let Err(err) = state.mark_price_alert_rules_triggered_sync(&triggered_updates) {
@@ -220,9 +222,8 @@ impl AnomalyRuntimeCoordinator {
         out
     }
 
-    fn process_ticks_with_cfg(
+    fn compute_ticks_with_cfg(
         &mut self,
-        storage: &Storage,
         cfg: &AnomalyRuleConfig,
         rules: &mut [PriceAlertRule],
         voice_enabled: bool,
@@ -238,9 +239,6 @@ impl AnomalyRuntimeCoordinator {
             let emissions = self.engine.ingest_ticker(tick, cfg, rules);
             for mut em in emissions {
                 sanitize_phone_flag(voice_enabled, &mut em);
-                if let Err(err) = storage.append_elf_anomaly(&em.item) {
-                    eprintln!("[bcm-app] failed to append elf_anomaly: {err}");
-                }
                 if let Some(ref rid) = em.triggered_rule_id {
                     let is_oneshot = rules
                         .iter()
@@ -275,7 +273,11 @@ impl AnomalyRuntimeCoordinator {
                 false
             }
         };
-        self.process_ws_event_with_cfg(storage, &cfg, voice_enabled, ev)
+        let out = self.compute_ws_event_with_cfg(&cfg, voice_enabled, ev);
+        if let Some(ref em) = out {
+            persist_anomaly_outcomes(storage, std::slice::from_ref(em));
+        }
+        out
     }
 
     pub fn process_ws_event_with_state(
@@ -288,12 +290,15 @@ impl AnomalyRuntimeCoordinator {
             .get_settings_sync()
             .map(|s| s.voice_phone_enabled)
             .unwrap_or(false);
-        self.process_ws_event_with_cfg(&state.storage, &cfg, voice_enabled, ev)
+        let out = self.compute_ws_event_with_cfg(&cfg, voice_enabled, ev);
+        if let Some(ref em) = out {
+            persist_anomaly_outcomes(&state.storage, std::slice::from_ref(em));
+        }
+        out
     }
 
-    fn process_ws_event_with_cfg(
+    fn compute_ws_event_with_cfg(
         &mut self,
-        storage: &Storage,
         cfg: &AnomalyRuleConfig,
         voice_enabled: bool,
         ev: &AnomalyWsEvent,
@@ -303,9 +308,6 @@ impl AnomalyRuntimeCoordinator {
             AnomalyWsEvent::WhaleAggTrade(tr) => self.engine.ingest_agg_trade(tr, cfg),
         }?;
         sanitize_phone_flag(voice_enabled, &mut em);
-        if let Err(err) = storage.append_elf_anomaly(&em.item) {
-            eprintln!("[bcm-app] failed to append elf_anomaly: {err}");
-        }
         Some(em)
     }
 
@@ -363,6 +365,34 @@ impl AnomalyRuntimeCoordinator {
         current_oi_usdt: f64,
         now_ms: i64,
     ) -> Vec<AnomalyEmission> {
+        let emissions = self.compute_funding_and_oi_with_cfg(
+            cfg,
+            voice_enabled,
+            symbol,
+            mark_price,
+            funding_pct,
+            funding_interval_hours,
+            oi_change_5m_pct,
+            current_oi_usdt,
+            now_ms,
+        );
+        persist_anomaly_outcomes(storage, &emissions);
+        emissions
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_funding_and_oi_with_cfg(
+        &mut self,
+        cfg: &AnomalyRuleConfig,
+        voice_enabled: bool,
+        symbol: &str,
+        mark_price: f64,
+        funding_pct: f64,
+        funding_interval_hours: u32,
+        oi_change_5m_pct: f64,
+        current_oi_usdt: f64,
+        now_ms: i64,
+    ) -> Vec<AnomalyEmission> {
         let mut emissions = self.engine.ingest_funding_and_oi(
             symbol,
             mark_price,
@@ -375,12 +405,41 @@ impl AnomalyRuntimeCoordinator {
         );
         for em in &mut emissions {
             sanitize_phone_flag(voice_enabled, em);
-            if let Err(err) = storage.append_elf_anomaly(&em.item) {
-                eprintln!("[bcm-app] failed to append elf_anomaly: {err}");
-            }
         }
         emissions
     }
+}
+
+fn persist_anomaly_outcomes(storage: &Storage, emissions: &[AnomalyEmission]) {
+    for em in emissions {
+        if let Err(err) = storage.append_elf_anomaly(&em.item) {
+            eprintln!("[bcm-app] failed to append elf_anomaly: {err}");
+        }
+    }
+}
+
+async fn persist_anomaly_batch_blocking(
+    state: &Arc<AppCoreState>,
+    emissions: Vec<AnomalyEmission>,
+    triggered_updates: Vec<(String, bool, i64)>,
+) -> Vec<AnomalyEmission> {
+    if emissions.is_empty() && triggered_updates.is_empty() {
+        return emissions;
+    }
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || {
+        persist_anomaly_outcomes(&st.storage, &emissions);
+        if !triggered_updates.is_empty() {
+            if let Err(err) = st.mark_price_alert_rules_triggered_sync(&triggered_updates) {
+                eprintln!(
+                    "[bcm-app] anomaly_worker failed to persist triggered price alert rules: {err}"
+                );
+            }
+        }
+        emissions
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn should_route_to_host_alert(item: &ElfAnomalyItem) -> bool {
@@ -472,8 +531,15 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                 }
             };
             {
+                let fetched_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
                 let mut guard = state_poll.funding_cache.write().await;
                 *guard = rates.clone();
+                state_poll
+                    .funding_cache_updated_at_ms
+                    .store(fetched_ms, std::sync::atomic::Ordering::Relaxed);
             }
 
             let mut overviews = Vec::with_capacity(3);
@@ -537,10 +603,23 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        coord.seed_from_storage(&state.storage, startup_ms);
+        let storage_for_seed = state.storage.clone();
+        let seeded_liqs = tokio::task::spawn_blocking(move || {
+            let mut seed_coord = AnomalyRuntimeCoordinator::new();
+            seed_coord.seed_from_storage(&storage_for_seed, startup_ms);
+            seed_coord
+        })
+        .await
+        .ok();
+        if let Some(seeded) = seeded_liqs {
+            coord = seeded;
+        }
         let initial_status = ws_status_rx.borrow_and_update().clone();
         let mut last_emitted_status: Option<AnomalyWsStatus> = None;
         let mut last_status_emit_at = Instant::now() - Duration::from_secs(10);
+        let liq_emit_interval = Duration::from_millis(150);
+        let mut last_liq_emit_at: Option<Instant> = None;
+        let mut pending_liq_tick: Option<LiquidationOrderTick> = None;
         if initial_status != AnomalyWsStatus::default() {
             last_emitted_status = Some(initial_status.clone());
             last_status_emit_at = Instant::now();
@@ -548,8 +627,25 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
         }
 
         loop {
+            let liq_flush_sleep = async {
+                match (pending_liq_tick.as_ref(), last_liq_emit_at) {
+                    (Some(_), Some(prev)) => {
+                        if let Some(deadline) = prev.checked_add(liq_emit_interval) {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
+                                .await;
+                        }
+                    }
+                    _ => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 _ = state.shutdown.cancelled() => break,
+                _ = liq_flush_sleep => {
+                    if let Some(tick) = pending_liq_tick.take() {
+                        last_liq_emit_at = Some(Instant::now());
+                        let _ = app.emit("liquidation-tick", &tick);
+                    }
+                }
                 Ok(()) = ws_status_rx.changed() => {
                     let current = ws_status_rx.borrow_and_update().clone();
                     if should_emit_ws_status(last_emitted_status.as_ref(), &current, last_status_emit_at.elapsed()) {
@@ -561,9 +657,24 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                 tick_msg = tick_rx.recv() => {
                     match tick_msg {
                         Ok(batch) => {
-                            let emissions = coord.process_ticks_with_state(&state, &batch);
-                            if !emissions.is_empty() {
-                                emit_and_dispatch_nonblocking(&app, &state, emissions);
+                            let cfg = state.get_anomaly_config_cached();
+                            let mut rules = state.list_price_alert_rules_cached();
+                            let voice_enabled = state
+                                .get_settings_sync()
+                                .map(|s| s.voice_phone_enabled)
+                                .unwrap_or(false);
+                            let (emissions, triggered_updates) =
+                                coord.compute_ticks_with_cfg(&cfg, &mut rules, voice_enabled, &batch);
+                            if !emissions.is_empty() || !triggered_updates.is_empty() {
+                                let persisted = persist_anomaly_batch_blocking(
+                                    &state,
+                                    emissions,
+                                    triggered_updates,
+                                )
+                                .await;
+                                if !persisted.is_empty() {
+                                    emit_and_dispatch_nonblocking(&app, &state, persisted);
+                                }
                             }
                         }
                         Err(RecvError::Lagged(_)) => continue,
@@ -584,11 +695,30 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                             normalize_ws_event_and_record(None, ws_ev, now_ms)
                         }
                     };
+                    let cfg = state.get_anomaly_config_cached();
                     if let Some(normalized_liq) = maybe_liq {
-                        let _ = app.emit("liquidation-tick", &normalized_liq);
+                        let now_inst = Instant::now();
+                        let is_large = normalized_liq.notional_usdt >= cfg.single_liq_usdt;
+                        let can_emit = is_large
+                            || last_liq_emit_at
+                                .is_none_or(|prev| now_inst.saturating_duration_since(prev) >= liq_emit_interval);
+                        if can_emit {
+                            last_liq_emit_at = Some(now_inst);
+                            pending_liq_tick = None;
+                            let _ = app.emit("liquidation-tick", &normalized_liq);
+                        } else {
+                            pending_liq_tick = Some(normalized_liq);
+                        }
                     }
-                    if let Some(em) = coord.process_ws_event_with_state(&state, &effective_ev) {
-                        emit_and_dispatch_nonblocking(&app, &state, vec![em]);
+                    let voice_enabled = state
+                        .get_settings_sync()
+                        .map(|s| s.voice_phone_enabled)
+                        .unwrap_or(false);
+                    if let Some(em) = coord.compute_ws_event_with_cfg(&cfg, voice_enabled, &effective_ev) {
+                        let persisted = persist_anomaly_batch_blocking(&state, vec![em], Vec::new()).await;
+                        if !persisted.is_empty() {
+                            emit_and_dispatch_nonblocking(&app, &state, persisted);
+                        }
                     }
                 }
                 Some(batch) = deriv_rx.recv() => {
@@ -600,8 +730,7 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                         .unwrap_or(false);
                     let mut all_emissions = Vec::new();
                     for r in &batch.rates {
-                        let ems = coord.process_funding_and_oi_with_cfg(
-                            &state.storage,
+                        let ems = coord.compute_funding_and_oi_with_cfg(
                             &cfg,
                             voice_enabled,
                             &r.symbol,
@@ -615,8 +744,7 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                         all_emissions.extend(ems);
                     }
                     for ov in batch.overviews {
-                        let ems = coord.process_funding_and_oi_with_cfg(
-                            &state.storage,
+                        let ems = coord.compute_funding_and_oi_with_cfg(
                             &cfg,
                             voice_enabled,
                             &ov.symbol,
@@ -631,7 +759,10 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                         let _ = app.emit("derivatives-overview-updated", &ov);
                     }
                     if !all_emissions.is_empty() {
-                        emit_and_dispatch_nonblocking(&app, &state, all_emissions);
+                        let persisted = persist_anomaly_batch_blocking(&state, all_emissions, Vec::new()).await;
+                        if !persisted.is_empty() {
+                            emit_and_dispatch_nonblocking(&app, &state, persisted);
+                        }
                     }
                 }
             }

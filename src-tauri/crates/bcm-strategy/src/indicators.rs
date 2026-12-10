@@ -183,6 +183,62 @@ pub fn adx_at(bars: &[KlineBar], end_idx: usize, period: usize) -> Option<f64> {
     Some(adx)
 }
 
+/// Computes Wilder ADX series across `bars` in O(N) time, matching `adx_at(&bars[..=i], i, period)` for every index `i`.
+pub fn adx_series(bars: &[KlineBar], period: usize) -> Vec<Option<f64>> {
+    let mut out = vec![None; bars.len()];
+    if period < 2 || bars.len() <= period * 2 {
+        return out;
+    }
+    let len = bars.len();
+    let mut tr = Vec::with_capacity(len);
+    let mut pdm = Vec::with_capacity(len);
+    let mut mdm = Vec::with_capacity(len);
+    tr.push(0.0);
+    pdm.push(0.0);
+    mdm.push(0.0);
+    for i in 1..len {
+        let up_move = bars[i].high - bars[i - 1].high;
+        let down_move = bars[i - 1].low - bars[i].low;
+        pdm.push(if up_move > down_move && up_move > 0.0 {
+            up_move
+        } else {
+            0.0
+        });
+        mdm.push(if down_move > up_move && down_move > 0.0 {
+            down_move
+        } else {
+            0.0
+        });
+        let true_range = (bars[i].high - bars[i].low)
+            .max((bars[i].high - bars[i - 1].close).abs())
+            .max((bars[i].low - bars[i - 1].close).abs());
+        tr.push(true_range);
+    }
+
+    let mut sm_tr: f64 = tr[1..=period].iter().sum();
+    let mut sm_p: f64 = pdm[1..=period].iter().sum();
+    let mut sm_m: f64 = mdm[1..=period].iter().sum();
+
+    let mut dxs = Vec::with_capacity(len - period);
+    dxs.push(dx_value(sm_tr, sm_p, sm_m));
+    for i in (period + 1)..len {
+        sm_tr = sm_tr - (sm_tr / period as f64) + tr[i];
+        sm_p = sm_p - (sm_p / period as f64) + pdm[i];
+        sm_m = sm_m - (sm_m / period as f64) + mdm[i];
+        dxs.push(dx_value(sm_tr, sm_p, sm_m));
+    }
+    if dxs.len() <= period {
+        return out;
+    }
+    let mut adx: f64 = dxs[..period].iter().sum::<f64>() / period as f64;
+    for (offset, &dx) in dxs.iter().enumerate().skip(period) {
+        adx = (adx * (period as f64 - 1.0) + dx) / period as f64;
+        let bar_idx = offset + period;
+        out[bar_idx] = Some(adx);
+    }
+    out
+}
+
 fn dx_value(sm_tr: f64, sm_p: f64, sm_m: f64) -> f64 {
     if sm_tr <= 1e-12 {
         return 0.0;

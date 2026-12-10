@@ -480,6 +480,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     let unlistenAlerts: (() => void) | undefined;
     let unlistenSilentAlerts: (() => void) | undefined;
     let unlistenSnapshots: (() => void) | undefined;
+    let unlistenPositionDeltas: (() => void) | undefined;
     let unlistenElf: (() => void) | undefined;
     let unlistenLiq: (() => void) | undefined;
     let unlistenAnomalyWsStatus: (() => void) | undefined;
@@ -724,6 +725,34 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       );
 
     void bridge
+      .onTraderPositionsDelta?.((delta) => {
+        if (!mounted) return;
+        setTraderSnapshots((prev) => {
+          const existing = prev[delta.portfolio_id];
+          if (!existing || delta.fetched_at_ms < existing.fetched_at_ms) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [delta.portfolio_id]: {
+              ...existing,
+              fetched_at_ms: delta.fetched_at_ms,
+              margin_balance_usdt: delta.margin_balance_usdt,
+              leverage_summary: delta.leverage_summary,
+              positions: delta.positions,
+            },
+          };
+        });
+      })
+      .then(
+        (fn) => {
+          if (!mounted) fn?.();
+          else unlistenPositionDeltas = fn;
+        },
+        () => {},
+      );
+
+    void bridge
       .onElfAnomalyEvent((item) => {
         if (!mounted) return;
         setElfAnomalies((prev) => mergeElfAnomaly(prev, item, 120));
@@ -862,6 +891,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       unlistenAlerts?.();
       unlistenSilentAlerts?.();
       unlistenSnapshots?.();
+      unlistenPositionDeltas?.();
       unlistenElf?.();
       unlistenLiq?.();
       unlistenAnomalyWsStatus?.();

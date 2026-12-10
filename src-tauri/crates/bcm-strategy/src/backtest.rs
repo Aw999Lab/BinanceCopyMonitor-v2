@@ -1,5 +1,7 @@
 use crate::risk::{EventCatalystConfig, RiskGuard, StrategyPreset, StrategyRiskConfig};
-use crate::strategies::{evaluate_signal_at_with_event, SignalAction};
+use crate::strategies::{
+    evaluate_signal_with_indicators, PrecomputedIndicators, SignalAction,
+};
 use bcm_core::{default_symbol_trade_spec, quantize_to_step, KlineBar, PositionSideLabel, SymbolTradeSpec};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -200,7 +202,12 @@ fn compute_pyramid_fill_totals(
     if !total_qty.is_finite() || total_qty <= 0.0 {
         return None;
     }
-    let next_entry = (prev_entry * prev_qty + add_price * add_qty) / total_qty;
+    let actual_add_qty = if prev_qty > 0.0 && total_qty > prev_qty {
+        total_qty - prev_qty
+    } else {
+        add_qty
+    };
+    let next_entry = (prev_entry * prev_qty + add_price * actual_add_qty) / total_qty;
     if !next_entry.is_finite() || next_entry <= 0.0 {
         return None;
     }
@@ -236,7 +243,11 @@ fn settle_backtest_trade(
         let s = compute_trade_settlement(side, entry_price, exit_price, qty, entry_fee_usdt);
         (s.net_pnl_usdt, s.cash_delta_pnl_usdt, s.total_fee_usdt)
     };
-    *cash = (*cash + margin_released + cash_delta_pnl).max(0.0);
+    let raw_cash = *cash + margin_released + cash_delta_pnl;
+    let next_cash = raw_cash.max(0.0);
+    let clamped_relief = next_cash - raw_cash;
+    let actual_net_pnl = net_pnl + clamped_relief;
+    *cash = next_cash;
     *trade_seq += 1;
     trades.push(SimulatedTrade {
         id: format!("bt-{}", *trade_seq),
@@ -246,8 +257,8 @@ fn settle_backtest_trade(
         exit_price,
         qty,
         leverage,
-        pnl_usdt: net_pnl,
-        pnl_pct: (net_pnl / margin_released.max(1e-6)) * 100.0,
+        pnl_usdt: actual_net_pnl,
+        pnl_pct: (actual_net_pnl / margin_released.max(1e-6)) * 100.0,
         fee_usdt: total_fee,
         close_reason: close_reason.into(),
         opened_at_ms,
@@ -322,6 +333,8 @@ pub fn run_backtest_with_spec_and_event(
     let mut trade_seq = 0_usize;
     let mut bar_returns: Vec<f64> = Vec::with_capacity(bars.len());
     let mut prev_equity = initial;
+    let mut equity_before_last_bar = initial;
+    let precomputed = PrecomputedIndicators::new(bars);
 
     for i in 0..bars.len() {
         let bar = &bars[i];
@@ -491,10 +504,11 @@ pub fn run_backtest_with_spec_and_event(
                 })
                 .unwrap_or(0.0);
 
-            let sig = evaluate_signal_at_with_event(
+            let sig = evaluate_signal_with_indicators(
                 preset,
                 bars,
                 i,
+                &precomputed,
                 open_pos.as_ref().map(|p| p.side),
                 unrealized_r,
                 open_pos.as_ref().map(|p| p.pyramid_count).unwrap_or(0),
@@ -532,7 +546,7 @@ pub fn run_backtest_with_spec_and_event(
                                 bar.close,
                                 pos.side == PositionSideLabel::Long,
                             );
-                            if let Ok((add_qty, add_margin)) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
+                            if let Ok((add_qty, _add_margin)) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
                                 equity_usdt: equity,
                                 available_margin_usdt: cash,
                                 entry_price: entry_px,
@@ -542,36 +556,41 @@ pub fn run_backtest_with_spec_and_event(
                                 spec: &spec,
                                 risk_multiplier: 0.5,
                             }) {
-                                let open_fee = entry_px * add_qty * TAKER_FEE_RATE;
-                                if cash >= add_margin + open_fee {
-                                    if let Some((total_qty, next_entry)) = compute_pyramid_fill_totals(
-                                        pos.entry_price,
-                                        pos.qty,
-                                        entry_px,
-                                        add_qty,
-                                        spec.step_size,
-                                        spec.quantity_precision,
-                                    ) {
-                                        pos.entry_price = next_entry;
-                                        pos.qty = total_qty;
-                                        pos.margin_used += add_margin;
-                                        pos.entry_fee_usdt += open_fee;
-                                        pos.stop_price = match pos.side {
-                                            PositionSideLabel::Long => pos.stop_price.max(new_stop),
-                                            PositionSideLabel::Short => pos.stop_price.min(new_stop),
-                                        };
-                                        // Clear/update fixed take-profit cap on pyramid add-on so compounded trend runs via trailing stop / MA exit
-                                        pos.take_profit = sig.take_profit_price;
-                                        pos.liq_price = RiskGuard::estimate_liq_price(
-                                            &sym,
-                                            pos.side,
-                                            pos.qty,
-                                            pos.entry_price,
-                                            risk.max_leverage,
-                                        )
-                                        .unwrap_or(pos.liq_price);
-                                        pos.pyramid_count += 1;
-                                        cash -= add_margin + open_fee;
+                                if let Some((total_qty, next_entry)) = compute_pyramid_fill_totals(
+                                    pos.entry_price,
+                                    pos.qty,
+                                    entry_px,
+                                    add_qty,
+                                    spec.step_size,
+                                    spec.quantity_precision,
+                                ) {
+                                    let actual_add_qty = total_qty - pos.qty;
+                                    if actual_add_qty.is_finite() && actual_add_qty > 0.0 {
+                                        let open_fee = entry_px * actual_add_qty * TAKER_FEE_RATE;
+                                        let actual_add_margin =
+                                            (actual_add_qty * entry_px) / (risk.max_leverage.max(1) as f64);
+                                        if cash >= actual_add_margin + open_fee {
+                                            pos.entry_price = next_entry;
+                                            pos.qty = total_qty;
+                                            pos.margin_used += actual_add_margin;
+                                            pos.entry_fee_usdt += open_fee;
+                                            pos.stop_price = match pos.side {
+                                                PositionSideLabel::Long => pos.stop_price.max(new_stop),
+                                                PositionSideLabel::Short => pos.stop_price.min(new_stop),
+                                            };
+                                            // Clear/update fixed take-profit cap on pyramid add-on so compounded trend runs via trailing stop / MA exit
+                                            pos.take_profit = sig.take_profit_price;
+                                            pos.liq_price = RiskGuard::estimate_liq_price(
+                                                &sym,
+                                                pos.side,
+                                                pos.qty,
+                                                pos.entry_price,
+                                                risk.max_leverage,
+                                            )
+                                            .unwrap_or(pos.liq_price);
+                                            pos.pyramid_count += 1;
+                                            cash -= actual_add_margin + open_fee;
+                                        }
                                     }
                                 }
                             }
@@ -656,6 +675,7 @@ pub fn run_backtest_with_spec_and_event(
         if prev_equity > 0.0 {
             bar_returns.push((end_equity - prev_equity) / prev_equity);
         }
+        equity_before_last_bar = prev_equity;
         prev_equity = end_equity;
 
         equity_curve.push(EquityPoint {
@@ -666,6 +686,11 @@ pub fn run_backtest_with_spec_and_event(
     }
 
     // Close leftover position cleanly at last close for report summary
+    let mut unrounded_final_equity = if bars.is_empty() {
+        cash.max(0.0)
+    } else {
+        prev_equity.max(0.0)
+    };
     if let (Some(pos), Some(last_bar)) = (open_pos.take(), bars.last()) {
         let exit_px = apply_fill_slippage(last_bar.close, pos.side == PositionSideLabel::Short);
         settle_backtest_trade(
@@ -686,6 +711,12 @@ pub fn run_backtest_with_spec_and_event(
             false,
         );
         let settled_equity = cash.max(0.0);
+        unrounded_final_equity = settled_equity;
+        if equity_before_last_bar > 0.0 {
+            if let Some(last_ret) = bar_returns.last_mut() {
+                *last_ret = (settled_equity - equity_before_last_bar) / equity_before_last_bar;
+            }
+        }
         let settled_dd = if peak_equity > 0.0 {
             ((peak_equity - settled_equity) / peak_equity).max(0.0) * 100.0
         } else {
@@ -700,11 +731,7 @@ pub fn run_backtest_with_spec_and_event(
         }
     }
 
-    let final_equity = equity_curve
-        .last()
-        .map(|p| p.equity_usdt)
-        .unwrap_or(cash)
-        .max(0.0);
+    let final_equity = unrounded_final_equity;
     let total_return_pct = ((final_equity - initial) / initial.max(1e-9)) * 100.0;
     let total_trades = trades.len();
     let wins = trades.iter().filter(|t| t.pnl_usdt > 0.0).count();
@@ -1261,5 +1288,95 @@ mod tests {
             assert!(t.exit_price.is_finite(), "trade exit_price must stay finite: {t:?}");
             assert!(t.pnl_usdt.is_finite(), "trade pnl_usdt must stay finite: {t:?}");
         }
+    }
+
+    #[test]
+    fn test_forced_end_close_updates_sharpe_and_unrounded_return_and_cash_clamp_invariant() {
+        // 1. Small initial capital (10.0 USDT) with an open position settled at end of backtest:
+        //    total_return_pct must reflect unrounded settled_equity, and bar_returns.last() must reflect exit friction.
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        // Bar 55 breaks out and opens long (close 121.0); bar 56 closes flat at 121.0 and is settled at end
+        bars.push(make_bar(55 * 900_000, 114.5, 121.5, 114.2, 121.0));
+        bars.push(make_bar(56 * 900_000, 121.0, 121.5, 120.5, 121.0));
+
+        let spec = SymbolTradeSpec {
+            symbol: "SOLUSDT".into(),
+            base_asset: "SOL".into(),
+            quote_asset: "USDT".into(),
+            price_precision: 2,
+            quantity_precision: 2,
+            tick_size: 0.01,
+            step_size: 0.01,
+            min_qty: 0.01,
+            min_notional: 5.0,
+        };
+        let risk = StrategyRiskConfig {
+            initial_capital_usdt: 10.0,
+            risk_per_trade_pct: 5.0,
+            max_leverage: 10,
+            daily_max_drawdown_pct: 25.0,
+            ..Default::default()
+        };
+        let report = run_backtest_with_spec(
+            "SOLUSDT",
+            "15m",
+            StrategyPreset::TrendBreakout,
+            &bars,
+            &risk,
+            Some(&spec),
+        );
+        assert!(!report.trades.is_empty(), "should have forced-closed trade");
+        let settled_sum: f64 = report.trades.iter().map(|t| t.pnl_usdt).sum();
+        let expected_unrounded_return_pct = (settled_sum / 10.0) * 100.0;
+        let expected_rounded_ret = (expected_unrounded_return_pct * 100.0).round() / 100.0;
+        assert!(
+            (report.total_return_pct - expected_rounded_ret).abs() < 1e-6,
+            "total_return_pct ({}) must be computed from unrounded settled_equity (expected {expected_rounded_ret})",
+            report.total_return_pct
+        );
+
+        // With only 2 active bars (bar 55 return and bar 56 return), if bar 56 did NOT update bar_returns.last(),
+        // bar 56 return would be ~0.0 (only 121.0 -> 121.0 unrealized) instead of negative exit friction.
+        // Verify sharpe matches settled last bar return rather than pre-close mark-to-market return.
+        assert!(
+            report.sharpe_ratio < 0.0,
+            "flat trade losing entry+exit fees/slippage must produce negative sharpe_ratio, got {}",
+            report.sharpe_ratio
+        );
+
+        // 2. settle_backtest_trade cash clamp invariant
+        let mut trades = Vec::new();
+        let mut seq = 0;
+        let initial = 50.0;
+        let mut cash = 9.95; // 40 margin + 0.05 entry fee deducted
+        settle_backtest_trade(
+            &mut trades,
+            &mut seq,
+            &mut cash,
+            "BTCUSDT",
+            10,
+            PositionSideLabel::Long,
+            100.0,
+            1.0,
+            1.0,
+            40.0,
+            0.05,
+            1_000,
+            2_000,
+            "穿仓",
+            false,
+        );
+        assert_eq!(cash, 0.0);
+        assert!(
+            ((cash - initial) - trades[0].pnl_usdt).abs() < 1e-6,
+            "cash delta ({}) must equal recorded pnl_usdt ({})",
+            cash - initial,
+            trades[0].pnl_usdt
+        );
     }
 }

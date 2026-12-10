@@ -861,17 +861,31 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
               </button>
             ))}
             {topAnomalies.length === 0 && (
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span>
-                  <b>{activeSymbolNorm}</b> 实时异动扫描
-                </span>
-                <span
-                  style={{
-                    color: refPrice > 0 ? 'var(--color-Buy)' : 'var(--color-TertiaryText)',
-                  }}
-                >
-                  {refPrice > 0 ? '监控活跃' : '等待行情流...'}
-                </span>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '4px 0' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <span>
+                    <b>{activeSymbolNorm}</b> 实时异动扫描
+                  </span>
+                  <span
+                    style={{
+                      color: refPrice > 0 ? 'var(--color-Buy)' : 'var(--color-TertiaryText)',
+                    }}
+                  >
+                    {refPrice > 0 ? '监控活跃' : '等待行情流...'}
+                  </span>
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: 1.4 }}>
+                  默认触发条件：1m 急涨跌 / 鲸鱼大单 / 强平异动触发后自动上榜。
+                </div>
+                <div>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={() => onNavigateData(activeSymbolNorm)}
+                  >
+                    配置异动阈值 / 设点位闹钟
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -1390,6 +1404,7 @@ interface FuturesBottomPanelProps {
   comparisonReport: PositionComparisonReport | null;
   compareError: string | null;
   comparingPersonal: boolean;
+  hasTargetComparePid: boolean;
   activeBenchNickname: string | null;
   copyRatio: number;
   onRunPersonalComparison: () => void;
@@ -1411,6 +1426,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
   comparisonReport,
   compareError,
   comparingPersonal,
+  hasTargetComparePid,
   activeBenchNickname,
   copyRatio,
   onRunPersonalComparison,
@@ -1905,6 +1921,17 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                         </tr>
                       );
                     })}
+                    {!comparisonReport && !compareError && (
+                      <tr>
+                        <td colSpan={8} style={{ color: 'var(--color-SecondaryText)', padding: '16px 12px' }}>
+                          {comparingPersonal
+                            ? '正在拉取个人只读持仓并与对标带单员计算仓位偏差...'
+                            : !hasTargetComparePid
+                              ? '尚未选定对标带单员：请先在「跟单交易」将带单员加入监控，或在右侧计算器选择对标带单员。'
+                              : '就绪：点击上方「刷新个人持仓对照」立即核对仓位方向与占比偏差。'}
+                        </td>
+                      </tr>
+                    )}
                     {comparisonReport && comparisonReport.rows.length === 0 && (
                       <tr>
                         <td colSpan={8} style={{ color: 'var(--color-TertiaryText)' }}>
@@ -4876,6 +4903,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           comparisonReport={comparisonReport}
           compareError={compareError}
           comparingPersonal={comparingPersonal}
+          hasTargetComparePid={Boolean(targetComparePid)}
           activeBenchNickname={activeBenchSnap?.nickname ?? null}
           copyRatio={copyRatio}
           onRunPersonalComparison={stableRunPersonalComparison}

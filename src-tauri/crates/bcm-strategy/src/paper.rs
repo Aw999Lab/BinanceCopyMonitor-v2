@@ -231,7 +231,7 @@ impl PaperPortfolio {
         &mut self,
         margin_released: f64,
         cash_delta: f64,
-    ) {
+    ) -> f64 {
         let delta = (if margin_released.is_finite() {
             margin_released
         } else {
@@ -243,8 +243,10 @@ impl PaperPortfolio {
         });
         if !self.testnet_cross_unpnl_tracked {
             self.testnet_unpnl_in_avail = 0.0;
-            self.available_margin_usdt = (self.available_margin_usdt + delta).max(0.0);
-            return;
+            let raw_avail = self.available_margin_usdt + delta;
+            let next_avail = raw_avail.max(0.0);
+            self.available_margin_usdt = next_avail;
+            return next_avail - raw_avail;
         }
         let prev_baked = if self.testnet_unpnl_in_avail.is_finite() {
             self.testnet_unpnl_in_avail
@@ -266,8 +268,11 @@ impl PaperPortfolio {
         } else {
             rem_unr.max(-new_free_wallet)
         };
+        let raw_avail = new_free_wallet + new_baked;
+        let next_avail = raw_avail.max(0.0);
         self.testnet_unpnl_in_avail = new_baked;
-        self.available_margin_usdt = (new_free_wallet + new_baked).max(0.0);
+        self.available_margin_usdt = next_avail;
+        next_avail - raw_avail
     }
 
     pub fn update_mark_price(&mut self, symbol: &str, mark_price: f64) {
@@ -363,7 +368,8 @@ impl PaperPortfolio {
             };
             pos.stop_price
         };
-        self.apply_settled_margin_and_unpnl(half_margin, safe_cash_delta);
+        let clamped_relief = self.apply_settled_margin_and_unpnl(half_margin, safe_cash_delta);
+        let actual_net_pnl = safe_net_pnl + clamped_relief;
 
         let trade_id = self.alloc_trade_id(now_ms);
         let trade = SimulatedTrade {
@@ -374,8 +380,8 @@ impl PaperPortfolio {
             exit_price: exit_px,
             qty: half_qty,
             leverage: pos_snapshot.leverage,
-            pnl_usdt: safe_net_pnl,
-            pnl_pct: (safe_net_pnl / half_margin.max(1e-6)) * 100.0,
+            pnl_usdt: actual_net_pnl,
+            pnl_pct: (actual_net_pnl / half_margin.max(1e-6)) * 100.0,
             fee_usdt: safe_fee,
             close_reason: reason.into(),
             opened_at_ms: pos_snapshot.opened_at_ms,
@@ -838,6 +844,10 @@ impl PaperPortfolio {
                                 cfg.risk.max_leverage,
                             )
                             .unwrap_or(0.0);
+                            let init_unr = match side {
+                                PositionSideLabel::Long => (last_bar.close - entry_px) * qty,
+                                PositionSideLabel::Short => (entry_px - last_bar.close) * qty,
+                            };
                             self.open_positions.push(AutoPosition {
                                 symbol: symbol.into(),
                                 side,
@@ -850,7 +860,7 @@ impl PaperPortfolio {
                                 liquidation_price: liq_price,
                                 leverage: cfg.risk.max_leverage,
                                 margin_used_usdt: margin_used,
-                                unrealized_pnl_usdt: 0.0,
+                                unrealized_pnl_usdt: init_unr,
                                 pyramid_count: 0,
                                 partial_taken: false,
                                 opened_at_ms: now_ms,
@@ -877,7 +887,7 @@ impl PaperPortfolio {
                     let pos = existing.unwrap();
                     let entry_px =
                         apply_fill_slippage(last_bar.close, pos.side == PositionSideLabel::Long);
-                    if let Ok((add_qty, add_margin)) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
+                    if let Ok((add_qty, _add_margin)) = RiskGuard::compute_order_qty(&crate::risk::OrderSizingInput {
                         equity_usdt: self.equity_usdt,
                         available_margin_usdt: self.available_margin_usdt,
                         entry_price: entry_px,
@@ -887,7 +897,6 @@ impl PaperPortfolio {
                         spec: &spec,
                         risk_multiplier: risk_multiplier * 0.5,
                     }) {
-                        let open_fee = entry_px * add_qty * TAKER_FEE_RATE;
                         let target_lev = cfg.risk.max_leverage.max(1);
                         let tot = quantize_to_step(
                             pos.qty + add_qty,
@@ -895,48 +904,56 @@ impl PaperPortfolio {
                             spec.quantity_precision,
                         );
                         let new_qty = if tot > 0.0 { tot } else { pos.qty + add_qty };
-                        let new_entry = if new_qty > 0.0 {
-                            (pos.entry_price * pos.qty + entry_px * add_qty) / new_qty
-                        } else {
-                            entry_px
-                        };
-                        let new_total_margin = (new_qty * new_entry) / (target_lev as f64);
-                        let required_cash = (new_total_margin - pos.margin_used_usdt) + open_fee;
-                        if required_cash.is_finite()
-                            && self.available_margin_usdt + 1e-9 >= add_margin + open_fee
-                            && self.available_margin_usdt + 1e-9 >= required_cash
-                        {
-                            self.available_margin_usdt =
-                                (self.available_margin_usdt - required_cash).max(0.0);
-                            if let Some(p) = self
-                                .open_positions
-                                .iter_mut()
-                                .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
-                            {
-                                p.entry_price = new_entry;
-                                p.qty = new_qty;
-                                p.leverage = target_lev;
-                                p.margin_used_usdt = new_total_margin;
-                                p.entry_fee_usdt += open_fee;
-                                p.stop_price = match p.side {
-                                    PositionSideLabel::Long => p.stop_price.max(stop_px),
-                                    PositionSideLabel::Short => p.stop_price.min(stop_px),
-                                };
-                                p.take_profit_price = sig.take_profit_price;
-                                p.liquidation_price = RiskGuard::estimate_liq_price(
-                                    symbol,
-                                    p.side,
-                                    p.qty,
-                                    p.entry_price,
-                                    p.leverage,
-                                )
-                                .unwrap_or(p.liquidation_price);
-                                p.pyramid_count += 1;
-                            }
-                            self.refresh_equity();
-                            Some(format!("{symbol} 浮盈滚仓加码 +{add_qty} @ {entry_px:.2}"))
-                        } else {
+                        let actual_add_qty = new_qty - pos.qty;
+                        if !actual_add_qty.is_finite() || actual_add_qty <= 0.0 {
                             None
+                        } else {
+                            let open_fee = entry_px * actual_add_qty * TAKER_FEE_RATE;
+                            let actual_add_margin = (actual_add_qty * entry_px) / (target_lev as f64);
+                            let new_entry = (pos.entry_price * pos.qty + entry_px * actual_add_qty) / new_qty;
+                            let new_total_margin = (new_qty * new_entry) / (target_lev as f64);
+                            let required_cash = (new_total_margin - pos.margin_used_usdt) + open_fee;
+                            if required_cash.is_finite()
+                                && self.available_margin_usdt + 1e-9 >= actual_add_margin + open_fee
+                                && self.available_margin_usdt + 1e-9 >= required_cash
+                            {
+                                self.available_margin_usdt =
+                                    (self.available_margin_usdt - required_cash).max(0.0);
+                                if let Some(p) = self
+                                    .open_positions
+                                    .iter_mut()
+                                    .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
+                                {
+                                    p.entry_price = new_entry;
+                                    p.qty = new_qty;
+                                    p.mark_price = last_bar.close;
+                                    p.leverage = target_lev;
+                                    p.margin_used_usdt = new_total_margin;
+                                    p.entry_fee_usdt += open_fee;
+                                    p.unrealized_pnl_usdt = match p.side {
+                                        PositionSideLabel::Long => (p.mark_price - p.entry_price) * p.qty,
+                                        PositionSideLabel::Short => (p.entry_price - p.mark_price) * p.qty,
+                                    };
+                                    p.stop_price = match p.side {
+                                        PositionSideLabel::Long => p.stop_price.max(stop_px),
+                                        PositionSideLabel::Short => p.stop_price.min(stop_px),
+                                    };
+                                    p.take_profit_price = sig.take_profit_price;
+                                    p.liquidation_price = RiskGuard::estimate_liq_price(
+                                        symbol,
+                                        p.side,
+                                        p.qty,
+                                        p.entry_price,
+                                        p.leverage,
+                                    )
+                                    .unwrap_or(p.liquidation_price);
+                                    p.pyramid_count += 1;
+                                }
+                                self.refresh_equity();
+                                Some(format!("{symbol} 浮盈滚仓加码 +{actual_add_qty} @ {entry_px:.2}"))
+                            } else {
+                                None
+                            }
                         }
                     } else {
                         None
@@ -1074,7 +1091,8 @@ impl PaperPortfolio {
         } else {
             0.0
         };
-        self.apply_settled_margin_and_unpnl(margin_released, safe_cash_delta);
+        let clamped_relief = self.apply_settled_margin_and_unpnl(margin_released, safe_cash_delta);
+        let actual_net_pnl = safe_net_pnl + clamped_relief;
         let trade_id = self.alloc_trade_id(now_ms);
         let trade = SimulatedTrade {
             id: trade_id,
@@ -1084,8 +1102,8 @@ impl PaperPortfolio {
             exit_price: exit_px,
             qty: pos.qty,
             leverage: pos.leverage,
-            pnl_usdt: safe_net_pnl,
-            pnl_pct: (safe_net_pnl / pos.margin_used_usdt.max(1e-6)) * 100.0,
+            pnl_usdt: actual_net_pnl,
+            pnl_pct: (actual_net_pnl / pos.margin_used_usdt.max(1e-6)) * 100.0,
             fee_usdt: safe_fee,
             close_reason: reason.into(),
             opened_at_ms: pos.opened_at_ms,
@@ -2492,5 +2510,104 @@ mod tests {
             });
         }
         assert!(!oversized.is_sane(), "closed_trades > 200 must fail is_sane");
+    }
+
+    #[test]
+    fn test_open_and_add_pyramid_recompute_unrealized_pnl_immediately() {
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        bars.push(make_bar(55 * 900_000, 114.5, 121.5, 114.2, 121.0));
+
+        let cfg = StrategyConfig {
+            preset: StrategyPreset::CompoundRollingExp,
+            symbols: vec!["SOLUSDT".into()],
+            interval: "15m".into(),
+            risk: StrategyRiskConfig {
+                initial_capital_usdt: 1_000.0,
+                risk_per_trade_pct: 1.0,
+                max_leverage: 10,
+                daily_max_drawdown_pct: 25.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut paper = PaperPortfolio::new(1_000.0, 0);
+        let msg = paper.step_bar("SOLUSDT", &bars, &cfg, 1.0, 55 * 900_000);
+        assert!(msg.is_some(), "bar 55 should open long");
+        let p0 = &paper.open_positions[0];
+        let expected_unr0 = (121.0 - p0.entry_price) * p0.qty;
+        assert!(
+            expected_unr0 < -1e-4,
+            "entry slippage must yield negative mark-to-market unrealized_pnl"
+        );
+        assert!(
+            (p0.unrealized_pnl_usdt - expected_unr0).abs() < 1e-6,
+            "OpenLong must compute unrealized_pnl_usdt immediately ({expected_unr0}), got {}",
+            p0.unrealized_pnl_usdt
+        );
+        assert!(
+            (paper.equity_usdt - (1_000.0 - p0.entry_fee_usdt + expected_unr0)).abs() < 1e-6,
+            "equity_usdt immediately after open must deduct slippage, got {}",
+            paper.equity_usdt
+        );
+
+        // Bar 56 triggers AddPyramid (+1.5R without hitting 2R)
+        bars.push(make_bar(56 * 900_000, 121.0, 127.8, 120.8, 127.6));
+        let msg2 = paper.step_bar("SOLUSDT", &bars, &cfg, 1.0, 56 * 900_000);
+        assert!(
+            msg2.as_deref().is_some_and(|m| m.contains("滚仓加码")),
+            "bar 56 should AddPyramid, got {msg2:?}"
+        );
+        let p1 = &paper.open_positions[0];
+        let expected_unr1 = (127.6 - p1.entry_price) * p1.qty;
+        assert!(
+            (p1.unrealized_pnl_usdt - expected_unr1).abs() < 1e-6,
+            "AddPyramid must recompute unrealized_pnl_usdt ({expected_unr1}), got {}",
+            p1.unrealized_pnl_usdt
+        );
+        let expected_eq1 = paper.available_margin_usdt + p1.margin_used_usdt + expected_unr1;
+        assert!(
+            (paper.equity_usdt - expected_eq1).abs() < 1e-6,
+            "equity_usdt after AddPyramid must match available + margin + unrealized_pnl"
+        );
+    }
+
+    #[test]
+    fn test_close_beyond_cash_reconciles_equity_delta_with_trade_pnl_sum() {
+        let initial = 50.0;
+        let mut paper = PaperPortfolio::new(initial, 1_000);
+        paper.available_margin_usdt = 9.95; // 40 margin + 0.05 fee already deducted
+        paper.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 1.0,
+            entry_price: 100.0,
+            mark_price: 100.0,
+            initial_stop: 90.0,
+            stop_price: 90.0,
+            take_profit_price: None,
+            liquidation_price: 0.0,
+            leverage: 10,
+            margin_used_usdt: 40.0,
+            unrealized_pnl_usdt: 0.0,
+            pyramid_count: 0,
+            partial_taken: false,
+            opened_at_ms: 1_000,
+            entry_fee_usdt: 0.05,
+            opened_bar_open_time_ms: Some(1_000),
+        });
+        paper.refresh_equity();
+        // Extreme gap to $1.0 loses $99 > $49.95 cash+margin, clamping available_margin to 0.0
+        paper.close_symbol_position("BTCUSDT", 1.0, "极端跳空穿仓", 2_000);
+        let sum_pnl: f64 = paper.closed_trades.iter().map(|t| t.pnl_usdt).sum();
+        let equity_delta = paper.equity_usdt - initial;
+        assert!(
+            (equity_delta - sum_pnl).abs() < 1e-6,
+            "equity_delta ({equity_delta}) must equal sum(closed_trades.pnl_usdt) ({sum_pnl})"
+        );
     }
 }

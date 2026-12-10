@@ -23,7 +23,8 @@ pub use risk::{
     ExecutionMode, OrderSizingInput, RiskGuard, StrategyConfig, StrategyPreset, StrategyRiskConfig,
 };
 pub use strategies::{
-    evaluate_signal_at, evaluate_signal_at_with_event, MarketRegime, SignalAction, StrategySignal,
+    evaluate_signal_at, evaluate_signal_at_with_event, evaluate_signal_with_indicators,
+    MarketRegime, PrecomputedIndicators, SignalAction, StrategySignal,
 };
 pub use testnet::{
     TestnetBalanceInfo, TestnetExecutor, TestnetOrderError, TestnetOrderReceipt,
