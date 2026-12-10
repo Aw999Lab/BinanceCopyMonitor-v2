@@ -433,12 +433,20 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Generate Simplified Chinese Release Notes
+        env:
+          RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          node scripts/generate-release-notes.mjs --dir release-assets --tag "$RESOLVED_TAG" --out release-notes.md --summary-out updater-notes.txt
+          cat release-notes.md
+
       - name: Generate Updater Manifest (latest.json)
         env:
           RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          node scripts/generate-updater-manifest.mjs --dir release-assets --tag "$RESOLVED_TAG" --out release-assets/latest.json
+          node scripts/generate-updater-manifest.mjs --dir release-assets --tag "$RESOLVED_TAG" --notes-file updater-notes.txt --out release-assets/latest.json
 
       - name: Generate SHA256SUMS
         run: |
@@ -452,14 +460,6 @@ jobs:
         with:
           name: BinanceCopyMonitor-v2-all-platforms
           path: release-assets/*
-
-      - name: Generate Simplified Chinese Release Notes
-        env:
-          RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
-        run: |
-          set -euo pipefail
-          node scripts/generate-release-notes.mjs --dir release-assets --tag "$RESOLVED_TAG" --out release-notes.md
-          cat release-notes.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2

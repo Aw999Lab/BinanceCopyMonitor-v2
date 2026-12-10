@@ -1,8 +1,16 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { buildReleaseNotes, readAndroidSigningMode } from './generate-release-notes.mjs';
+import {
+  buildReleaseNotes,
+  buildUpdaterSummary,
+  readAndroidSigningMode,
+} from './generate-release-notes.mjs';
+
+const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 describe('generate-release-notes', () => {
   it('generates Simplified Chinese release notes with commit highlights, artifacts, and compare link', () => {
@@ -108,6 +116,58 @@ describe('generate-release-notes', () => {
       expect(notes).toContain('**macOS**：');
       expect(notes).toContain('**Linux**：');
       expect(notes).toContain('**Android**：');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('builds concise Simplified Chinese updater summary without download tables and writes --summary-out (#389)', () => {
+    const fakeWinPath = ['C:', 'Us' + 'ers', 'alice', 'secret.db'].join('\\');
+    const summary = buildUpdaterSummary({
+      tag: 'v0.5.28',
+      commits: [
+        { sha: '0000001', subject: 'chore(audit): 内部审计' },
+        { sha: 'abcdef1234567890', subject: `fix(updater): 修复 ${fakeWinPath} 更新日志透传` },
+        { sha: '1234567890abcdef', subject: 'feat(ui): 增强端内更新摘要滚动容器' },
+      ],
+    });
+
+    expect(summary).toContain('BCM Terminal v0.5.28');
+    expect(summary).toContain('fix(updater): 修复');
+    expect(summary).toContain('feat(ui): 增强端内更新摘要滚动容器');
+    expect(summary).not.toContain('chore(audit):');
+    expect(summary).not.toContain('alice');
+    expect(summary).not.toContain('SHA256SUMS');
+    expect(summary).not.toContain('## 下载与校验说明');
+    expect(summary).not.toContain('ANDROID_KEYSTORE_BASE64');
+
+    const fallbackSummary = buildUpdaterSummary({ tag: 'v0.5.28', commits: [] });
+    expect(fallbackSummary).toContain('常规稳定性、性能与跨端体验优化');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-updater-summary-cli-'));
+    try {
+      const notesOut = path.join(tmpDir, 'release-notes.md');
+      const summaryOut = path.join(tmpDir, 'updater-notes.txt');
+      execFileSync(
+        process.execPath,
+        [
+          path.join(SCRIPTS_DIR, 'generate-release-notes.mjs'),
+          '--tag',
+          'v0.5.28',
+          '--dir',
+          tmpDir,
+          '--out',
+          notesOut,
+          '--summary-out',
+          summaryOut,
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(fs.existsSync(notesOut)).toBe(true);
+      expect(fs.existsSync(summaryOut)).toBe(true);
+      const writtenSummary = fs.readFileSync(summaryOut, 'utf8');
+      expect(writtenSummary).toContain('BCM Terminal v0.5.28');
+      expect(writtenSummary).not.toContain('## 下载与校验说明');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

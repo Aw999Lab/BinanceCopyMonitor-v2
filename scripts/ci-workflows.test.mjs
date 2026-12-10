@@ -77,6 +77,12 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(releaseYml).not.toContain('generate_release_notes: true');
     expect(releaseYml).toContain('scripts/generate-release-notes.mjs');
     expect(releaseYml).toContain('scripts/collect-release-issues.mjs');
+    expect(releaseYml).toContain('--summary-out');
+    expect(releaseYml).toContain('--notes-file');
+    const genNotesIdx = releaseYml.indexOf('scripts/generate-release-notes.mjs');
+    const genManifestIdx = releaseYml.indexOf('scripts/generate-updater-manifest.mjs');
+    expect(genNotesIdx).toBeGreaterThan(-1);
+    expect(genManifestIdx).toBeGreaterThan(genNotesIdx);
     expect(releaseYml).toContain('body_path: release-notes.md');
     expect(releaseYml).toContain('fetch-depth: 0');
     expect(releaseYml).toContain('tag_name:');

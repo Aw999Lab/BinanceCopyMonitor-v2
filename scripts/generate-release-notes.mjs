@@ -113,6 +113,7 @@ export function collectCommitsSince(prevTag, currentTag = '', limit = 100) {
 const INTERNAL_COMMIT_SUBJECT_RE =
   /^(?:(?:chore|ci|build|style|test|docs|refactor)(?:\s*\([^)]*\))?(?:\s*,\s*(?:chore|ci|build|style|test|docs|refactor|ui)(?:\s*\([^)]*\))?)*\s*:|perf\s*\((?:audit|scripts|ci|dogfood|sidecar|workflows?)\)\s*:)/i;
 const MAX_DISPLAY_COMMITS = 30;
+const MAX_UPDATER_COMMITS = 20;
 
 function isUserFacingCommit(commit) {
   const subject = String(commit?.subject || '').trim();
@@ -120,10 +121,39 @@ function isUserFacingCommit(commit) {
   return !INTERNAL_COMMIT_SUBJECT_RE.test(subject);
 }
 
-function formatCommitBullet({ sha, subject }) {
+function collectVisibleUserCommits(commits, maxDisplay = MAX_DISPLAY_COMMITS) {
+  const userCommits = (Array.isArray(commits) ? commits : []).filter(isUserFacingCommit);
+  const visibleCommits = userCommits.slice(0, maxDisplay);
+  const omittedCount = Math.max(0, userCommits.length - visibleCommits.length);
+  return { visibleCommits, omittedCount };
+}
+
+function formatCommitBullet({ sha, subject }, { backtickSha = true } = {}) {
   const cleanSubject = redactHomePaths(String(subject || '').trim());
   const shortSha = String(sha || '').trim().slice(0, 7);
-  return shortSha ? `- ${cleanSubject} (\`${shortSha}\`)` : `- ${cleanSubject}`;
+  if (!shortSha) return `- ${cleanSubject}`;
+  return backtickSha ? `- ${cleanSubject} (\`${shortSha}\`)` : `- ${cleanSubject} (${shortSha})`;
+}
+
+export function buildUpdaterSummary({
+  tag: rawTag,
+  commits = [],
+  maxDisplay = MAX_UPDATER_COMMITS,
+}) {
+  const { tag } = normalizeTagAndVersion(rawTag);
+  const { visibleCommits, omittedCount } = collectVisibleUserCommits(commits, maxDisplay);
+  const lines = [`BCM Terminal ${tag} 核心更新（升级后本地配置与数据库完整保留）：`];
+  if (visibleCommits.length > 0) {
+    for (const commit of visibleCommits) {
+      lines.push(formatCommitBullet(commit, { backtickSha: false }));
+    }
+    if (omittedCount > 0) {
+      lines.push(`- ……另有 ${omittedCount} 条提交未展开，完整列表请见 GitHub Releases。`);
+    }
+  } else {
+    lines.push('- 常规稳定性、性能与跨端体验优化。');
+  }
+  return `${lines.join('\n')}\n`;
 }
 
 function groupAssetsByPlatform(assets) {
@@ -154,9 +184,7 @@ export function buildReleaseNotes({
 }) {
   const { tag } = normalizeTagAndVersion(rawTag);
   const assets = collectReleaseAssets(dir);
-  const userCommits = (Array.isArray(commits) ? commits : []).filter(isUserFacingCommit);
-  const visibleCommits = userCommits.slice(0, MAX_DISPLAY_COMMITS);
-  const omittedCount = Math.max(0, userCommits.length - visibleCommits.length);
+  const { visibleCommits, omittedCount } = collectVisibleUserCommits(commits, MAX_DISPLAY_COMMITS);
 
   const lines = ['## 本版核心更新', ''];
   if (visibleCommits.length > 0) {
@@ -246,5 +274,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 
   const outPath = args.out || 'release-notes.md';
   writeFileAtomic(outPath, markdown, 'utf8');
+  if (args['summary-out']) {
+    const summary = buildUpdaterSummary({ tag, commits });
+    writeFileAtomic(args['summary-out'], summary, 'utf8');
+  }
   console.log(`Generated ${outPath} for ${tag} (prev=${prevTag || 'none'}, androidSigning=${androidSigningMode})`);
 }

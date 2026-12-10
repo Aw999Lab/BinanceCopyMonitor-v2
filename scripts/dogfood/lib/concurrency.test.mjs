@@ -293,6 +293,7 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
       fs.mkdirSync(aiDir, { recursive: true });
       fs.copyFileSync(path.join(DOGFOOD_DIR, 'run.ps1'), path.join(tmpRepo, 'scripts', 'dogfood', 'run.ps1'));
       fs.copyFileSync(path.join(LIB_DIR, 'concurrency.ps1'), path.join(tmpLib, 'concurrency.ps1'));
+      fs.copyFileSync(path.join(LIB_DIR, 'cleanup.ps1'), path.join(tmpLib, 'cleanup.ps1'));
 
       const freshIso = new Date().toISOString();
       fs.writeFileSync(
@@ -332,6 +333,7 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
         path.join(tmpRepo, 'scripts', 'dogfood', 'ensure-sandbox.ps1'),
       );
       fs.copyFileSync(path.join(LIB_DIR, 'concurrency.ps1'), path.join(tmpLib, 'concurrency.ps1'));
+      fs.copyFileSync(path.join(LIB_DIR, 'cleanup.ps1'), path.join(tmpLib, 'cleanup.ps1'));
 
       const marker = path.join(tmpRepo, 'smoke-count.txt');
       fs.writeFileSync(

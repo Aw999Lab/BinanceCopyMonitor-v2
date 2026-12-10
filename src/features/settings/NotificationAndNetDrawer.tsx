@@ -2012,11 +2012,18 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   )}
                   {updateInfo.release_notes && (
                     <div
+                      data-testid="update-release-notes"
                       style={{
                         color: 'var(--color-SecondaryText)',
                         fontSize: 12,
                         whiteSpace: 'pre-wrap',
-                        lineHeight: 1.5,
+                        lineHeight: 1.55,
+                        maxHeight: 200,
+                        overflowY: 'auto',
+                        padding: '8px 10px',
+                        borderRadius: 6,
+                        background: 'var(--color-BasicBg)',
+                        border: '1px solid var(--color-Line)',
                       }}
                     >
                       {updateInfo.release_notes}

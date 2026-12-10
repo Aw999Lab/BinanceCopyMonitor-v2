@@ -7038,6 +7038,32 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     );
   }, 15000);
 
+  it('renders long multi-line release_notes inside a bounded scrollable container (#389)', async () => {
+    const user = userEvent.setup();
+    const longNotes = Array.from({ length: 24 }, (_, idx) => `- 修复核心稳定性条目 #${idx + 1}`).join('\n');
+    const bridge = createMockBridge({
+      checkAppUpdate: vi.fn().mockResolvedValue({
+        supported: true,
+        update_available: true,
+        current_version: '0.5.27',
+        latest_version: '0.5.28',
+        release_notes: longNotes,
+        published_at: '2026-12-11T01:00:00Z',
+        release_url: 'https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.5.28',
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '更新 v0.5.28' }));
+
+    const notesBox = await screen.findByTestId('update-release-notes');
+    expect(notesBox).toHaveTextContent('修复核心稳定性条目 #1');
+    expect(notesBox).toHaveTextContent('修复核心稳定性条目 #24');
+    expect(notesBox.style.overflowY).toBe('auto');
+    expect(Number.parseInt(notesBox.style.maxHeight, 10)).toBeGreaterThan(0);
+    expect(Number.parseInt(notesBox.style.maxHeight, 10)).toBeLessThanOrEqual(240);
+  }, 15000);
+
   it('configures EventDrivenAoying catalyst & operates on-chain meme radar paper sniper (#315)', async () => {
     const user = userEvent.setup();
     const bridge = createMockBridge();

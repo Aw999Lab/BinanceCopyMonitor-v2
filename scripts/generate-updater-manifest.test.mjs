@@ -1,8 +1,12 @@
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { buildUpdaterManifest, normalizeTagAndVersion } from './generate-updater-manifest.mjs';
+
+const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 describe('generate-updater-manifest', () => {
   it('normalizes tag and semver cleanly', () => {
@@ -44,6 +48,68 @@ describe('generate-updater-manifest', () => {
         url: 'https://github.com/Aw999Lab/bcm-terminal/releases/download/v0.4.5/BinanceCopyMonitor-v2-darwin-arm64.app.tar.gz',
       });
       expect(manifest.platforms['windows-aarch64']).toBeUndefined();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('passes --notes and --notes-file through CLI and redacts leaked home paths (#389)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-updater-notes-cli-'));
+    try {
+      const assetDir = path.join(tmpDir, 'assets');
+      fs.mkdirSync(assetDir, { recursive: true });
+      fs.writeFileSync(path.join(assetDir, 'BinanceCopyMonitor-v2-windows-amd64-setup.exe'), 'exe-bin');
+      fs.writeFileSync(path.join(assetDir, 'BinanceCopyMonitor-v2-windows-amd64-setup.exe.sig'), 'sig-win-x64\n');
+
+      const cliScript = path.join(SCRIPTS_DIR, 'generate-updater-manifest.mjs');
+      const outInline = path.join(tmpDir, 'latest-inline.json');
+      const fakeWinPath = ['C:', 'Us' + 'ers', 'alice', 'secret.txt'].join('\\');
+      execFileSync(
+        process.execPath,
+        [
+          cliScript,
+          '--dir',
+          assetDir,
+          '--tag',
+          'v0.5.28',
+          '--notes',
+          `修复端内更新日志透传 (${fakeWinPath})`,
+          '--out',
+          outInline,
+        ],
+        { encoding: 'utf8' },
+      );
+      const inlineManifest = JSON.parse(fs.readFileSync(outInline, 'utf8'));
+      expect(inlineManifest.notes).toContain('修复端内更新日志透传');
+      expect(inlineManifest.notes).not.toContain('alice');
+
+      const notesFile = path.join(tmpDir, 'updater-notes.txt');
+      fs.writeFileSync(notesFile, 'BCM Terminal v0.5.28 核心更新：\n- 新增实时更新摘要\n', 'utf8');
+      const outFromFile = path.join(tmpDir, 'latest-file.json');
+      execFileSync(
+        process.execPath,
+        [cliScript, '--dir', assetDir, '--tag', 'v0.5.28', '--notes-file', notesFile, '--out', outFromFile],
+        { encoding: 'utf8' },
+      );
+      const fileManifest = JSON.parse(fs.readFileSync(outFromFile, 'utf8'));
+      expect(fileManifest.notes).toBe('BCM Terminal v0.5.28 核心更新：\n- 新增实时更新摘要');
+
+      const missingRes = spawnSync(
+        process.execPath,
+        [
+          cliScript,
+          '--dir',
+          assetDir,
+          '--tag',
+          'v0.5.28',
+          '--notes-file',
+          path.join(tmpDir, 'nonexistent-notes.txt'),
+          '--out',
+          path.join(tmpDir, 'latest-missing.json'),
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(missingRes.status).not.toBe(0);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
