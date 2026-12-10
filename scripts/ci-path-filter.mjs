@@ -5,7 +5,6 @@ import { pathToFileURL } from 'node:url';
 const RUST_OR_INFRA_PATTERNS = [
   /^src-tauri\//,
   /^\.github\/workflows\//,
-  /^Cargo\.(toml|lock)$/,
   /^package(-lock)?\.json$/,
   /^scripts\/(?:check|release|smoke-launch)\.ps1$/,
   /^scripts\/lib\/.*\.ps1$/,
@@ -23,6 +22,7 @@ const FRONTEND_OR_SCRIPT_PATTERNS = [
   /^public\//,
   /^taste\//,
   /^docs\/screenshots\//,
+  /^docs\/subsystems\/README\.md$/,
   /^README\.md$/i,
   /^index\.html$/,
   /^tsconfig.*\.json$/,

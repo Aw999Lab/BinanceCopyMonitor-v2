@@ -1,0 +1,223 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import type { BcmBridge, MemeRadarDashboardState } from '../../bridge/types';
+import { MemeRadarTab } from './MemeRadarTab';
+
+function makeMemeState(overrides: Partial<MemeRadarDashboardState> = {}): MemeRadarDashboardState {
+  return {
+    config: {
+      chain: 'All',
+      auto_scan_enabled: false,
+      auto_paper_snipe: false,
+      initial_capital_usdt: 500,
+      budget_per_snipe_usdt: 50,
+      min_liquidity_usd: 15000,
+      min_fdv_usd: 30000,
+      max_fdv_usd: 5000000,
+      min_score: 65,
+      stop_loss_pct: 35,
+      double_take_half: true,
+      max_open_dogs: 5,
+    },
+    candidates: [
+      {
+        chain: 'solana',
+        token_address: 'So1GoldenDogSample1111111111111111111111111',
+        pair_address: 'PairSolGolden111',
+        symbol: 'GOLDDOG',
+        name: 'Golden Dog Sandbox',
+        price_usd: 0.0042,
+        liquidity_usd: 82000,
+        fdv_usd: 420000,
+        vol_h1_usd: 195000,
+        vol_h24_usd: 680000,
+        price_change_m5_pct: 14.5,
+        price_change_h1_pct: 64.0,
+        buys_m5: 24,
+        sells_m5: 11,
+        buys_h1: 142,
+        sells_h1: 78,
+        pair_age_hours: 3.5,
+        score: 88,
+        grade: 'S',
+        reasons: ['流动性健康', '买盘活跃'],
+        audit: {
+          provider: 'RugCheck',
+          is_honeypot: false,
+          mintable: false,
+          freezable: false,
+          buy_tax_pct: 0,
+          sell_tax_pct: 0,
+          risk_flags: [],
+          passed: true,
+        },
+        dex_url: 'https://dexscreener.com/solana/PairSolGolden111',
+        scanned_at_ms: 1700000000000,
+      },
+      {
+        chain: 'bsc',
+        token_address: '0xRugPullSample333333333333333333333333333',
+        pair_address: 'PairBscRug333',
+        symbol: 'HONEYTRAP',
+        name: 'Honey Trap Token',
+        price_usd: 0.0001,
+        liquidity_usd: 18000,
+        fdv_usd: 260000,
+        vol_h1_usd: 45000,
+        vol_h24_usd: 120000,
+        price_change_m5_pct: 12.0,
+        price_change_h1_pct: 185.0,
+        buys_m5: 32,
+        sells_m5: 0,
+        buys_h1: 110,
+        sells_h1: 0,
+        pair_age_hours: 1.0,
+        score: 12,
+        grade: 'D',
+        reasons: ['高危貔貅'],
+        audit: {
+          provider: 'GoPlus',
+          is_honeypot: true,
+          mintable: true,
+          freezable: false,
+          buy_tax_pct: 5,
+          sell_tax_pct: 99,
+          risk_flags: ['GoPlus 检测高卖出税 99%'],
+          passed: false,
+        },
+        dex_url: 'https://dexscreener.com/bsc/PairBscRug333',
+        scanned_at_ms: 1700000000000,
+      },
+    ],
+    portfolio: {
+      initial_capital_usdt: 500,
+      cash_usdt: 500,
+      equity_usdt: 500,
+      realized_pnl_usdt: 0,
+      open_positions: [],
+      closed_trades: [],
+    },
+    last_scan_ms: 1700000000000,
+    last_error: null,
+    ...overrides,
+  };
+}
+
+function makeFakeBridge(initialState: MemeRadarDashboardState): BcmBridge {
+  let state = structuredClone(initialState);
+  return {
+    getMemeRadarState: vi.fn(async () => state),
+    onMemeRadarUpdated: vi.fn(async () => () => {}),
+    scanGoldenDogsNow: vi.fn(async () => state),
+    saveMemeSniperConfig: vi.fn(async (cfg) => {
+      state = { ...state, config: cfg };
+      return state;
+    }),
+    paperSnipeGoldenDog: vi.fn(async (addr) => {
+      state = {
+        ...state,
+        portfolio: {
+          ...state.portfolio,
+          cash_usdt: 450,
+          open_positions: [
+            {
+              id: 'pos-1',
+              chain: 'solana',
+              token_address: addr,
+              symbol: 'GOLDDOG',
+              name: 'Golden Dog Sandbox',
+              entry_price_usd: 0.0042,
+              current_price_usd: 0.0045,
+              qty: 11904,
+              cost_usdt: 50,
+              realized_usdt: 0,
+              stop_loss_price_usd: 0.00273,
+              doubled_principal_out: false,
+              unrealized_pnl_usdt: 3.57,
+              unrealized_pnl_pct: 7.14,
+              dex_url: 'https://dexscreener.com/solana/PairSolGolden111',
+              opened_at_ms: 1700000001000,
+            },
+          ],
+        },
+      };
+      return state;
+    }),
+    closePaperMemePosition: vi.fn(async () => {
+      state = {
+        ...state,
+        portfolio: {
+          ...state.portfolio,
+          cash_usdt: 503.57,
+          equity_usdt: 503.57,
+          realized_pnl_usdt: 3.57,
+          open_positions: [],
+        },
+      };
+      return state;
+    }),
+    resetPaperMemePortfolio: vi.fn(async (cap) => {
+      state = {
+        ...state,
+        config: { ...state.config, initial_capital_usdt: cap },
+        portfolio: {
+          initial_capital_usdt: cap,
+          cash_usdt: cap,
+          equity_usdt: cap,
+          realized_pnl_usdt: 0,
+          open_positions: [],
+          closed_trades: [],
+        },
+      };
+      return state;
+    }),
+  } as unknown as BcmBridge;
+}
+
+describe('MemeRadarTab', () => {
+  it('sets role="alert" only on error banners and keeps honeypot candidate disabled (#376)', async () => {
+    const bridge = makeFakeBridge(makeMemeState({ last_error: 'DexScreener 限流 429' }));
+    render(<MemeRadarTab bridge={bridge} />);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('DexScreener 限流 429');
+
+    const blockedBtn = await screen.findByRole('button', { name: '高危禁止冲' });
+    expect(blockedBtn).toBeDisabled();
+  });
+
+  it('supports scan, paper snipe, close position, config save, and reset flows without role=alert on success (#376)', async () => {
+    const user = userEvent.setup();
+    const bridge = makeFakeBridge(makeMemeState());
+    render(<MemeRadarTab bridge={bridge} />);
+
+    await screen.findByText('GOLDDOG');
+
+    await user.click(screen.getByRole('button', { name: '立即扫链' }));
+    await waitFor(() => {
+      expect(screen.getByText(/扫链完成：共发现 2 个候选代币/)).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '模拟冲狗' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '立即模拟卖出' })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: '立即模拟卖出' }));
+    await waitFor(() => {
+      expect(screen.getByText(/已模拟卖出 GOLDDOG/)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: '保存扫链配置' }));
+    await waitFor(() => {
+      expect(screen.getByText(/扫链与风控配置已保存/)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: '重置模拟盘' }));
+    await waitFor(() => {
+      expect(screen.getByText(/链上金狗模拟盘已重置为/)).toBeInTheDocument();
+    });
+  }, 15000);
+});

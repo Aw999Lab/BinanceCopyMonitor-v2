@@ -840,7 +840,9 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       .then((status) => {
         if (active && status) setLocalWsStatus(status);
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.warn('[bcm] getAnomalyWsStatus failed:', err);
+      });
     void bridge
       .onAnomalyWsStatus?.((status) => {
         if (active) setLocalWsStatus(status);
@@ -850,9 +852,10 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           if (!active) fn();
           else unlisten = fn;
         },
-        () => {},
-      )
-      ?.catch(() => {});
+        (err) => {
+          console.warn('[bcm] onAnomalyWsStatus subscribe failed:', err);
+        },
+      );
     return () => {
       active = false;
       unlisten?.();

@@ -45,10 +45,22 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(releaseYml).toContain('ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}');
     expect(releaseYml).toContain('scripts/sign-android-apk.sh');
     expect(releaseYml).not.toMatch(/^\s*keytool -genkeypair/m);
+    expect(releaseYml).toContain("startsWith(github.ref, 'refs/tags/v')");
+    expect(releaseYml).toContain('~/.gradle/caches');
+    expect(releaseYml).toContain('~/.gradle/wrapper');
 
     expect(releaseYml).toContain(
       './scripts/smoke-launch.ps1 -Exe "dist-release/BinanceCopyMonitor-v2-windows-amd64.exe" -Seconds 15 -CheckSecondInstance\n          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
     );
+    expect(releaseYml).not.toContain('-CdpBestEffort');
+    expect(releaseYml).toContain('$null -eq $setup');
+    expect(releaseYml).not.toMatch(/codesign[^\n]*\|\|\s*true/);
+    const codesignIdx = releaseYml.indexOf('codesign --force --deep --sign -');
+    const hdiutilIdx = releaseYml.indexOf('hdiutil create');
+    const signerIdx = releaseYml.indexOf('tauri signer sign');
+    expect(codesignIdx).toBeGreaterThan(-1);
+    expect(hdiutilIdx).toBeGreaterThan(codesignIdx);
+    expect(signerIdx).toBeGreaterThan(codesignIdx);
 
     expect(releaseYml).toContain('publish-release:');
     expect(releaseYml).toContain('needs: [build-windows, build-macos, build-linux, build-android]');
@@ -56,6 +68,7 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(releaseYml).toContain('scripts/generate-release-notes.mjs');
     expect(releaseYml).toContain('body_path: release-notes.md');
     expect(releaseYml).toContain('fetch-depth: 0');
+    expect(releaseYml).toContain('tag_name:');
   });
 
   it('skips redundant Rust builds on docs-only commits while gating Android aarch64 clippy in ci.yml', () => {
@@ -73,6 +86,8 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(ciYml).toContain('node scripts/check-invariants.mjs');
     const verifyFeBlock = ciYml.match(/verify-frontend:[\s\S]*?(?=\n\s{2}verify-windows)/)?.[0] || '';
     expect(verifyFeBlock).toContain('node scripts/check-invariants.mjs');
+    expect(verifyFeBlock).toContain('node scripts/dogfood/lib/redact.test.mjs');
+    expect(verifyFeBlock).toContain('frontend-dist');
     expect(ciYml).toContain('verify-windows-scripts:');
     expect(ciYml).toContain("needs.detect-changes.outputs.run_windows_scripts == 'true'");
     expect(ciYml).toContain("needs.detect-changes.outputs.run_rust == 'true'");
@@ -81,9 +96,10 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(ciYml).toContain(
       'cargo clippy --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --workspace --lib -- -D warnings',
     );
+    expect(ciYml).toContain('tauri android init');
   });
 
-  it('keeps package/Cargo/tauri metadata versions, BCM Terminal branding, and compatibility docs in sync (Issue #263)', () => {
+  it('keeps package/Cargo/tauri metadata versions, BCM Terminal branding, and compatibility docs in sync (Issue #263)', async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
     const cargoToml = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'Cargo.toml'), 'utf8');
     const tauriConf = JSON.parse(
@@ -101,8 +117,29 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     const cargoVersion = workspaceVersionMatch[1];
 
     expect(pkg.version).not.toBe('0.1.0');
+    expect(pkg.version).not.toBe('0.5.16');
     expect(pkg.version).toBe(cargoVersion);
     expect(tauriConf.version).toBe(cargoVersion);
+
+    const cargoLock = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'Cargo.lock'), 'utf8');
+    const bcmAppLockMatch = cargoLock.match(/\[\[package\]\]\s+name = "bcm-app"\s+version = "([^"]+)"/);
+    expect(bcmAppLockMatch?.[1]).toBe(cargoVersion);
+
+    const signScript = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'sign-android-apk.sh'), 'utf8');
+    expect(signScript).toContain('REQUIRE_ANDROID_KEYSTORE');
+    expect(signScript).toContain('CN=BCM Terminal');
+    expect(signScript).not.toContain('CN=BinanceCopyMonitor');
+
+    const { PLATFORM_TARGETS } = await import('./generate-updater-manifest.mjs');
+    const releaseYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
+    for (const target of PLATFORM_TARGETS) {
+      const normalized = target.asset
+        .replace('windows-amd64', 'windows-$($env:TARGET_ARCH)')
+        .replace('windows-arm64', 'windows-$($env:TARGET_ARCH)')
+        .replace('darwin-arm64', 'darwin-$TARGET_ARCH')
+        .replace('darwin-amd64', 'darwin-$TARGET_ARCH');
+      expect(releaseYml).toContain(normalized);
+    }
 
     expect(tauriConf.productName).toBe('BCM Terminal');
     expect(tauriConf.app?.windows?.[0]?.title).toBe('BCM Terminal');

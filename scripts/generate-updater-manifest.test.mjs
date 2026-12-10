@@ -32,6 +32,8 @@ describe('generate-updater-manifest', () => {
       });
 
       expect(manifest.version).toBe('0.4.5');
+      expect(manifest.notes).toContain('BCM Terminal v0.4.5');
+      expect(manifest.notes).not.toContain('BinanceCopyMonitor-v2');
       expect(manifest.pub_date).toBe('2026-12-06T16:45:00.000Z');
       expect(manifest.platforms['windows-x86_64']).toEqual({
         signature: 'sig-win-x64',

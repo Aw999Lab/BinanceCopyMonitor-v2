@@ -229,6 +229,13 @@ if (-not $failedReason -and -not $cdpVerified) {
 if ($StopAfterSmoke -or $failedReason) {
     Stop-SmokeTargetAndWebView -AppProc $proc -TargetPort $Port
 }
+if ($StopAfterSmoke) {
+    $ownedPid = if ($proc) { [int]$proc.Id } else { 0 }
+    Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port -TargetPid $ownedPid
+    if ($Port -ne 9333 -and (Test-Path -LiteralPath $dogfoodWebViewDir)) {
+        Remove-Item -LiteralPath $dogfoodWebViewDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 
 if ($failedReason) {
     $stderrText = if (Test-Path $stderrFile) { (Get-Content $stderrFile -Raw -ErrorAction SilentlyContinue) } else { "" }

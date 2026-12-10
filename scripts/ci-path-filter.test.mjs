@@ -5,7 +5,6 @@ describe('ci-path-filter', () => {
   it('marks pure non-screenshot docs and markdown changes as docsOnly without triggering Rust or frontend builds', () => {
     const res = classifyChangedFiles([
       'docs/code-standards.md',
-      'docs\\subsystems\\README.md',
       '.github/ISSUE_TEMPLATE/bug_report.yml',
       '.github/pull_request_template.md',
     ]);
@@ -17,6 +16,35 @@ describe('ci-path-filter', () => {
       runAndroid: false,
       runWindowsScripts: false,
       reason: 'docs-only',
+    });
+  });
+
+  it('triggers frontend checks (for check-invariants.mjs) when docs/subsystems/README.md changes (#373)', () => {
+    for (const file of ['docs/subsystems/README.md', 'docs\\subsystems\\README.md']) {
+      const res = classifyChangedFiles([file]);
+      expect(res, file).toEqual({
+        docsOnly: false,
+        runFrontend: true,
+        runRust: false,
+        runAndroid: false,
+        runWindowsScripts: false,
+        reason: 'frontend-only',
+      });
+    }
+  });
+
+  it('runs frontend checks without 4-platform Rust builds for scripts/dogfood/*.ps1 changes (#345)', () => {
+    const dogfoodPs = classifyChangedFiles([
+      'scripts/dogfood/run.ps1',
+      'scripts/dogfood/lib/concurrency.ps1',
+    ]);
+    expect(dogfoodPs).toEqual({
+      docsOnly: false,
+      runFrontend: true,
+      runRust: false,
+      runAndroid: false,
+      runWindowsScripts: true,
+      reason: 'frontend-only',
     });
   });
 

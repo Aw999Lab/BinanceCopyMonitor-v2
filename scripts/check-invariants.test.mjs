@@ -62,4 +62,46 @@ describe('scripts/check-invariants.mjs', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('catches expanded invariant coverage: critical-ipc-empty-catch, setup helper spawn, App/windows number inputs, and feature tests (#373)', () => {
+    const root = makeTmpRepo({
+      'src-tauri/crates/bcm-app/src/lib.rs':
+        'fn spawn_helper() { tokio::spawn(async {}); }\nfn run() { tauri::Builder::default().setup(|_app| { /* } */ let _s = "}"; spawn_helper(); Ok(()) }); }',
+      'src/App.tsx': '<input type="number" value={5} />',
+      'src/windows/alert-overlay/AlertOverlayApp.tsx':
+        'void bridge.getSettings().then((s) => {\n  const x = "a".repeat(130);\n  return s ?? x;\n}).catch(() => {});',
+      'src/features/settings/Drawer.tsx':
+        'try { await refreshSecrets(); } catch { /* silent */ }',
+      'src/features/strategy/Sample.test.tsx':
+        "it('multi step feature flow', async () => {\n  await userEvent.click(a);\n  await userEvent.type(b, '1');\n  await userEvent.click(c);\n});\n",
+      'docs/subsystems/README.md': 'bcm-app\n',
+    });
+    try {
+      const violations = collectInvariantViolations(root);
+      const rules = violations.map((v) => v.rule).sort();
+      expect(rules).toContain('no-bare-tokio-spawn-in-setup');
+      expect(rules).toContain('labelled-number-inputs');
+      expect(rules).toContain('multistep-test-explicit-timeout');
+      expect(rules.filter((r) => r === 'critical-ipc-empty-catch').length).toBe(2);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves Rust lifetimes (`\'_`, `\'static`) and ignores raw strings in setup helper checks', () => {
+    const root = makeTmpRepo({
+      'src-tauri/crates/bcm-app/src/lib.rs':
+        'fn run() {\n  let _s: &\'static str = r#"tokio::spawn(async {}); "#;\n  let _c = \'}\';\n  tauri::Builder::default().setup(|_app| { spawn_after_lifetime(); Ok(()) });\n}\n',
+      'src-tauri/crates/bcm-app/src/commands.rs':
+        'pub fn cmd_one(_st: &\'_ str) {}\npub fn spawn_after_lifetime() {\n  let _dummy: &\'static str = "ok";\n  tokio::spawn(async {});\n}\n',
+      'docs/subsystems/README.md': 'bcm-app\n',
+    });
+    try {
+      const violations = collectInvariantViolations(root);
+      expect(violations.map((v) => v.rule)).toEqual(['no-bare-tokio-spawn-in-setup']);
+      expect(violations[0].file).toContain('commands.rs');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

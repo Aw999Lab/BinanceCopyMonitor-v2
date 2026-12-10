@@ -2410,7 +2410,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     const hasExistingMarket = Boolean(
       cached || (marketSnapState?.symbol === symNorm && marketSnapState?.interval === tf),
     );
-    void bridge.subscribeFuturesMarket(symNorm, tf).catch(() => undefined);
+    void bridge.subscribeFuturesMarket(symNorm, tf).catch((err) => {
+      console.warn('[bcm] subscribeFuturesMarket failed:', err);
+    });
 
     if (cached) {
       setMarketSnapState({ symbol: symNorm, interval: tf, snap: cached.snap });

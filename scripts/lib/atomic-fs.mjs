@@ -1,0 +1,35 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+/**
+ * Atomically writes UTF-8 text via a temporary file in the same directory and `renameSync`.
+ */
+export function writeFileAtomic(filePath, content, encoding = 'utf8') {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    fs.writeFileSync(tmpPath, content, encoding);
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
+/**
+ * Safely parses a JSON file, returning `fallback` when missing or corrupted.
+ */
+export function readJsonSafe(filePath, fallback = null) {
+  if (!fs.existsSync(filePath)) return fallback;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (err) {
+    console.warn(`[atomic-fs] Failed to parse JSON from ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
+    return fallback;
+  }
+}

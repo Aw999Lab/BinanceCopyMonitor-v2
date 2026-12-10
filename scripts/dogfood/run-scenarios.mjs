@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { connectMainPage, prepareScenarioPage } from './lib/cdp.mjs';
+import { writeFileAtomic } from '../lib/atomic-fs.mjs';
 
 function parseArgs(argv) {
   const args = { port: 9333, outDir: '', version: 'unknown' };
@@ -141,8 +142,12 @@ export async function executeScenarios({
     } catch (err) {
       const durationMs = Date.now() - t0;
       const failShot = path.join(screenshotsDir, `${scenarioName}-FAIL.png`);
-      await page.bringToFront().catch(() => {});
-      await page.screenshot({ path: failShot, fullPage: false, timeout: 8000 }).catch(() => {});
+      await page.bringToFront().catch((bringErr) => {
+        console.warn(`[run-scenarios] bringToFront failed for ${scenarioName}: ${bringErr instanceof Error ? bringErr.message : String(bringErr)}`);
+      });
+      await page.screenshot({ path: failShot, fullPage: false, timeout: 8000 }).catch((shotErr) => {
+        console.warn(`[run-scenarios] Failure screenshot failed for ${scenarioName}: ${shotErr instanceof Error ? shotErr.message : String(shotErr)}`);
+      });
       report.status = 'failed';
       report.scenarios.push({
         name: scenarioName,
@@ -262,7 +267,7 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
 
   const reportPath = path.join(args.outDir, 'report.json');
-  fs.writeFileSync(reportPath, JSON.stringify(report, null, 2), 'utf8');
+  writeFileAtomic(reportPath, JSON.stringify(report, null, 2), 'utf8');
 
   const lines = [
     `# Dogfood Run \`${report.runId}\``,
@@ -285,7 +290,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     lines.push(`| ${s.name} | ${s.status} | ${s.durationMs}ms | ${info.replace(/\|/g, '\\|')} |`);
   }
 
-  fs.writeFileSync(path.join(args.outDir, 'summary.md'), lines.join('\n') + '\n', 'utf8');
+  writeFileAtomic(path.join(args.outDir, 'summary.md'), lines.join('\n') + '\n', 'utf8');
   console.log(JSON.stringify({ status: report.status, reportPath, scenarioCount: report.scenarios.length }));
   if (report.status !== 'passed') {
     process.exitCode = 1;

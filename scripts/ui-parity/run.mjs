@@ -5,6 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
+import { writeFileAtomic } from '../lib/atomic-fs.mjs';
 import {
   bandDiff,
   columnDiff,
@@ -29,18 +30,19 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--pages' && argv[i + 1]) {
       opts.pages = argv[i + 1].split(',').map((s) => s.trim()).filter(Boolean);
-    }
-    if (argv[i] === '--viewport' && argv[i + 1]) {
+      i += 1;
+    } else if (argv[i] === '--viewport' && argv[i + 1]) {
       opts.viewport = argv[i + 1].trim();
-    }
-    if (argv[i] === '--out' && argv[i + 1]) {
+      i += 1;
+    } else if (argv[i] === '--out' && argv[i + 1]) {
       opts.outDir = argv[i + 1].trim();
-    }
-    if (argv[i] === '--port' && argv[i + 1]) {
+      i += 1;
+    } else if (argv[i] === '--port' && argv[i + 1]) {
       const p = Number(argv[i + 1].trim());
       if (Number.isInteger(p) && p > 0 && p <= 65535) {
         opts.port = p;
       }
+      i += 1;
     }
   }
   if (!opts.outDir) {
@@ -142,12 +144,17 @@ function startPreviewServer(port) {
   if (distStale) {
     execSync('npm run build', { cwd: REPO_ROOT, stdio: 'inherit' });
   }
-  const cmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-  const child = spawn(cmd, ['vite', 'preview', '--port', String(port), '--strictPort', '--host', '127.0.0.1'], {
-    cwd: REPO_ROOT,
-    stdio: 'ignore',
-    shell: process.platform === 'win32',
-  });
+  const viteBin = path.join(REPO_ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
+  const child = fs.existsSync(viteBin)
+    ? spawn(process.execPath, [viteBin, 'preview', '--port', String(port), '--strictPort', '--host', '127.0.0.1'], {
+        cwd: REPO_ROOT,
+        stdio: 'ignore',
+      })
+    : spawn('npx', ['vite', 'preview', '--port', String(port), '--strictPort', '--host', '127.0.0.1'], {
+        cwd: REPO_ROOT,
+        stdio: 'ignore',
+        shell: process.platform === 'win32',
+      });
   return child;
 }
 
@@ -338,6 +345,21 @@ function toDataUrlPng(filePath) {
   return `data:image/png;base64,${b64}`;
 }
 
+async function launchCrossPlatformChromium() {
+  const candidates = process.platform === 'win32'
+    ? [{ channel: 'msedge', headless: true }, { channel: 'chrome', headless: true }, { headless: true }]
+    : [{ headless: true }, { channel: 'chrome', headless: true }, { channel: 'chromium', headless: true }];
+  let lastErr;
+  for (const opts of candidates) {
+    try {
+      return await chromium.launch(opts);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
 async function renderCompareGrid(browser, outPath, title, vp, files) {
   const quadW = vp.width >= 1000 ? 720 : 390;
   const quadH = Math.round((quadW / vp.width) * vp.height);
@@ -391,7 +413,7 @@ async function run() {
   let browser;
   try {
     await waitForHttp200(previewBaseUrl);
-    browser = await chromium.launch({ channel: 'msedge', headless: true });
+    browser = await launchCrossPlatformChromium();
 
     const results = [];
     let oursRenderedCount = 0;
@@ -420,7 +442,9 @@ async function run() {
         try {
           const offPage = await offCtx.newPage();
           await offPage.goto(pg.officialUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
-          await offPage.waitForSelector('canvas, [class*="orderbook"], [class*="card"], article', { timeout: 10000 }).catch(() => {});
+          await offPage.waitForSelector('canvas, [class*="orderbook"], [class*="card"], article', { timeout: 10000 }).catch((err) => {
+            console.warn(`[ui-parity] Official selector wait timed out for ${pg.id} (${vp.name}): ${err instanceof Error ? err.message : String(err)}`);
+          });
           await offPage.waitForTimeout(5000);
           for (const btnText of ['接受', 'Accept', '同意']) {
             const btn = offPage.getByRole('button', { name: btnText, exact: true }).first();
@@ -563,7 +587,7 @@ async function run() {
       allOfficialBlocked,
       results,
     };
-    fs.writeFileSync(path.join(opts.outDir, 'report.json'), JSON.stringify(report, null, 2), 'utf8');
+    writeFileAtomic(path.join(opts.outDir, 'report.json'), JSON.stringify(report, null, 2), 'utf8');
 
     const md = ['# UI Overall Layout Parity Report', '', `Generated: ${report.generatedAt}`, ''];
     for (const r of results) {
@@ -598,7 +622,7 @@ async function run() {
       }
       md.push('');
     }
-    fs.writeFileSync(path.join(opts.outDir, 'report.md'), md.join('\n'), 'utf8');
+    writeFileAtomic(path.join(opts.outDir, 'report.md'), md.join('\n'), 'utf8');
     if (allOfficialBlocked) {
       console.warn('WARN: All official Binance pages were BLOCKED; 0 layout comparisons completed.');
     }

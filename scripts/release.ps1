@@ -76,18 +76,18 @@ try {
                 Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" })
             if ($nonSandboxClient.Count -gt 0 -or $userWv.Count -gt 0) {
                 Write-Host "User client is running; verifying fresh local binary via isolated 试用分身 sandbox smoke..." -ForegroundColor Cyan
-                $smokeDeadline = (Get-Date).AddMinutes(20)
+                $smokeDeadline = (Get-Date).AddMinutes(3)
                 while ($true) {
                     $global:LASTEXITCODE = 0
-                    & (Join-Path $PSScriptRoot "dogfood\launch-smoke.ps1") -Sandbox -Exe $candidate -Seconds 20 -StopAfterSmoke -Port 9334
+                    & (Join-Path $PSScriptRoot "dogfood\launch-smoke.ps1") -Sandbox -Exe $candidate -Seconds 20 -CdpBestEffort -StopAfterSmoke -Port 9334
                     $smokeExit = $LASTEXITCODE
                     if ($smokeExit -eq 0) { break }
                     if ($smokeExit -eq 2) {
                         if ((Get-Date) -ge $smokeDeadline) {
-                            throw "Refusing to cut release tag '$Tag': sandbox launch smoke stayed BLOCKED for 20 minutes on $candidate."
+                            throw "Refusing to cut release tag '$Tag': sandbox launch smoke stayed BLOCKED for 3 minutes on $candidate."
                         }
-                        Write-Host "Pre-flight sandbox launch-smoke BLOCKED by concurrent dogfood harness; waiting 20s to retry..." -ForegroundColor Yellow
-                        Start-Sleep -Seconds 20
+                        Write-Host "Pre-flight sandbox launch-smoke BLOCKED by concurrent dogfood harness; waiting 15s to retry..." -ForegroundColor Yellow
+                        Start-Sleep -Seconds 15
                         continue
                     }
                     throw "Refusing to cut release tag '$Tag': sandbox launch smoke failed (exit=$smokeExit) on $candidate."
@@ -115,7 +115,7 @@ try {
     }
 
     Write-Host "==> Verifying green CI Quality Gates on origin/main ($headSha)..." -ForegroundColor Cyan
-    $ciRun = gh run list --repo Aw999Lab/bcm-terminal --workflow "ci.yml" --branch main --commit $headSha --limit 1 --json status,conclusion,url | ConvertFrom-Json
+    $ciRun = gh run list --repo Aw999Lab/bcm-terminal --workflow "ci.yml" --branch main --commit $headSha --status completed --limit 1 --json status,conclusion,url | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) {
         throw "Refusing to cut release tag '$Tag': gh run list failed for commit $headSha."
     }

@@ -249,7 +249,9 @@ export const CopyTradingView = memo(function CopyTradingView({
           onCacheLobbyRef.current?.(page, false);
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.warn('[bcm] getCachedCopyLobby failed:', err);
+      });
     return () => {
       active = false;
     };

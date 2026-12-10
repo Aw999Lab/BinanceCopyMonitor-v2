@@ -528,7 +528,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         if (!active || rows.length === 0) return;
         setCachedSquarePosts((prev) => mergeSquarePosts(rows, prev, 60));
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.warn('[bcm] listCachedSquarePosts failed:', err);
+      });
     return () => {
       active = false;
     };
@@ -567,7 +569,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 lastPersistedSettingsRef.current = merged;
               }
             })
-            .catch(() => {});
+            .catch((err) => {
+              console.warn('[bcm] deferred theme saveSettings failed:', err);
+            });
           return;
         }
         if (!settingsDirtyRef.current) {
@@ -585,6 +589,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         }
       })
       .catch((err) => {
+        console.warn('[bcm] startup getSettings failed:', err);
         if (!isMountedRef.current) return;
         setSettingsLoadError(formatUserErrorZh(err));
       });
@@ -747,7 +752,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               setEndpoints(fresh);
             }
           })
-          .catch(() => {});
+          .catch((err) => {
+            console.warn('[bcm] delayed getEndpointHealth failed:', err);
+          });
       }, 3500);
     });
 
@@ -768,7 +775,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           setBtcDerivativesUpdatedAtMs(now);
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.warn('[bcm] initial getDerivativesOverview failed:', err);
+      });
 
     void bridge
       .onTickerBatch((batch) => {
@@ -780,9 +789,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           if (!mounted) fn();
           else unlistenTicks = fn;
         },
-        () => {},
-      )
-      .catch(() => {});
+        (err) => {
+          console.warn('[bcm] onTickerBatch subscribe failed:', err);
+        },
+      );
 
     void bridge
       .onAlertEvent((ev) => {
@@ -802,16 +812,19 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           .then((rows) => {
             if (mounted && alertsSeq === alertsSeqRef.current) setAlertHistory(rows);
           })
-          .catch(() => {});
+          .catch((err) => {
+            console.warn('[bcm] listAlerts after alert event failed:', err);
+          });
       })
       .then(
         (fn) => {
           if (!mounted) fn();
           else unlistenAlerts = fn;
         },
-        () => {},
-      )
-      .catch(() => {});
+        (err) => {
+          console.warn('[bcm] onAlertEvent subscribe failed:', err);
+        },
+      );
 
     void bridge
       .onAlertToastSilentUpdate((ev) => {
@@ -831,16 +844,19 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           .then((rows) => {
             if (mounted && alertsSeq === alertsSeqRef.current) setAlertHistory(rows);
           })
-          .catch(() => {});
+          .catch((err) => {
+            console.warn('[bcm] listAlerts after silent alert update failed:', err);
+          });
       })
       .then(
         (fn) => {
           if (!mounted) fn();
           else unlistenSilentAlerts = fn;
         },
-        () => {},
-      )
-      .catch(() => {});
+        (err) => {
+          console.warn('[bcm] onAlertToastSilentUpdate subscribe failed:', err);
+        },
+      );
 
     void bridge
       .onTraderSnapshotUpdated((snap) => {
@@ -858,9 +874,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           if (!mounted) fn();
           else unlistenSnapshots = fn;
         },
-        () => {},
-      )
-      .catch(() => {});
+        (err) => {
+          console.warn('[bcm] onTraderSnapshotUpdated subscribe failed:', err);
+        },
+      );
 
     void bridge
       .onTraderPositionsDelta?.((delta) => {
@@ -887,9 +904,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           if (!mounted) fn?.();
           else unlistenPositionDeltas = fn;
         },
-        () => {},
-      )
-      ?.catch(() => {});
+        (err) => {
+          console.warn('[bcm] onTraderPositionsDelta subscribe failed:', err);
+        },
+      );
 
     void bridge
       .onElfAnomalyEvent((item) => {
@@ -902,7 +920,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             .then((nextRules) => {
               if (mounted && rulesSeq === priceRulesSeqRef.current) setPriceRules(nextRules);
             })
-            .catch(() => {});
+            .catch((err) => {
+              console.warn('[bcm] listPriceAlertRules after PriceTargetHit failed:', err);
+            });
         }
       })
       .then(
@@ -910,16 +930,19 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           if (!mounted) fn();
           else unlistenElf = fn;
         },
-        () => {},
-      )
-      .catch(() => {});
+        (err) => {
+          console.warn('[bcm] onElfAnomalyEvent subscribe failed:', err);
+        },
+      );
 
     void bridge
       .getAnomalyWsStatus?.()
       .then((status) => {
         if (mounted && status) anomalyStore.setWsStatus(status);
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.warn('[bcm] startup getAnomalyWsStatus failed:', err);
+      });
 
     void bridge
       .onLiquidationTick((liq) => {
@@ -931,9 +954,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           if (!mounted) fn();
           else unlistenLiq = fn;
         },
-        () => {},
-      )
-      .catch(() => {});
+        (err) => {
+          console.warn('[bcm] onLiquidationTick subscribe failed:', err);
+        },
+      );
 
     void bridge
       .onAnomalyWsStatus?.((status) => {
@@ -945,9 +969,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           if (!mounted) fn();
           else unlistenAnomalyWsStatus = fn;
         },
-        () => {},
-      )
-      ?.catch(() => {});
+        (err) => {
+          console.warn('[bcm] onAnomalyWsStatus subscribe failed:', err);
+        },
+      );
 
     void bridge
       .onDerivativesOverviewUpdated((ov) => {
@@ -971,9 +996,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           if (!mounted) fn();
           else unlistenDeriv = fn;
         },
-        () => {},
-      )
-      .catch(() => {});
+        (err) => {
+          console.warn('[bcm] onDerivativesOverviewUpdated subscribe failed:', err);
+        },
+      );
 
     void bridge
       .onSquareNewPost((post) => {
@@ -985,9 +1011,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           if (!mounted) fn();
           else unlistenSquarePost = fn;
         },
-        () => {},
-      )
-      .catch(() => {});
+        (err) => {
+          console.warn('[bcm] onSquareNewPost subscribe failed:', err);
+        },
+      );
 
     void bridge
       .onAppUpdateProgress((progress) => {
@@ -999,9 +1026,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           if (!mounted) fn();
           else unlistenUpdateProgress = fn;
         },
-        () => {},
-      )
-      .catch(() => {});
+        (err) => {
+          console.warn('[bcm] onAppUpdateProgress subscribe failed:', err);
+        },
+      );
 
     endpointPeriodicTimer = window.setInterval(() => {
       if (!mounted || proxySwitchingRef.current) return;
@@ -1029,8 +1057,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               if (!mounted || seq !== updateCheckSeqRef.current) return;
               setUpdateInfo(info);
             })
-            .catch(() => {
-              // Silent background update checks never disrupt trading startup.
+            .catch((err) => {
+              console.warn('[bcm] background checkAppUpdate failed:', err);
             });
         }
       })
@@ -1043,8 +1071,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             if (!mounted || seq !== updateCheckSeqRef.current) return;
             setUpdateInfo(info);
           })
-          .catch(() => {
-            // Silent background update checks never disrupt trading startup.
+          .catch((err) => {
+            console.warn('[bcm] background checkAppUpdate fallback failed:', err);
           });
       });
 
@@ -1278,8 +1306,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             setSettings(fallback);
             applyThemeAttribute(nextTheme);
           }
-        } catch {
+        } catch (fallbackErr) {
           // Keep immediate visual theme switch responsive even if backend persistence fails transiently.
+          console.warn('[bcm] handleToggleTheme fallback saveSettings failed:', fallbackErr);
         }
       }
     }
@@ -1313,8 +1342,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             : { event: demoEvent, explicitDemo: true },
         );
       }
-    } catch {
+    } catch (err) {
       // Keep top-bar demo trigger resilient even if local storage or IPC fails transiently.
+      console.warn('[bcm] handleTriggerDemo failed:', err);
     }
   };
 

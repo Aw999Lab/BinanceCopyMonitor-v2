@@ -1,4 +1,4 @@
-function ConvertTo-NormalizedDirPath {
+﻿function ConvertTo-NormalizedDirPath {
     param([string]$PathValue)
 
     if ([string]::IsNullOrWhiteSpace($PathValue)) {
@@ -147,4 +147,59 @@ function Resolve-SccacheBaseDirs {
         return ($resolvedWorktree + [System.IO.Path]::PathSeparator + $commonParent)
     }
     return $commonParent
+}
+
+function Resolve-RustAffectedCrates {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RepoRoot,
+        [Parameter(Mandatory = $true)]
+        [string[]]$ChangedCrates
+    )
+
+    $cratesRoot = Join-Path (Join-Path $RepoRoot "src-tauri") "crates"
+    $reverseDeps = @{}
+    $allCrates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    if (Test-Path -LiteralPath $cratesRoot -PathType Container) {
+        foreach ($dir in @(Get-ChildItem -LiteralPath $cratesRoot -Directory -ErrorAction SilentlyContinue)) {
+            $crateName = $dir.Name
+            [void]$allCrates.Add($crateName)
+            $tomlPath = Join-Path $dir.FullName "Cargo.toml"
+            if (-not (Test-Path -LiteralPath $tomlPath -PathType Leaf)) { continue }
+            $raw = Get-Content -LiteralPath $tomlPath -Raw -ErrorAction SilentlyContinue
+            if (-not $raw) { continue }
+            foreach ($m in [regex]::Matches($raw, '(?m)^\s*(bcm-[a-z0-9-]+)\b')) {
+                $depName = $m.Groups[1].Value
+                if ($depName -eq $crateName) { continue }
+                if (-not $reverseDeps.ContainsKey($depName)) {
+                    $reverseDeps[$depName] = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                }
+                [void]$reverseDeps[$depName].Add($crateName)
+            }
+        }
+    }
+
+    $affected = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $queue = [System.Collections.Generic.Queue[string]]::new()
+    foreach ($cr in $ChangedCrates) {
+        if ([string]::IsNullOrWhiteSpace($cr)) { continue }
+        $trimmed = $cr.Trim()
+        if ($affected.Add($trimmed)) {
+            $queue.Enqueue($trimmed)
+        }
+    }
+
+    while ($queue.Count -gt 0) {
+        $cur = $queue.Dequeue()
+        if ($reverseDeps.ContainsKey($cur)) {
+            foreach ($parent in $reverseDeps[$cur]) {
+                if ($affected.Add($parent)) {
+                    $queue.Enqueue($parent)
+                }
+            }
+        }
+    }
+
+    return @($affected | Sort-Object)
 }

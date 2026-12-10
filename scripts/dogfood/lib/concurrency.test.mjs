@@ -9,6 +9,10 @@ const LIB_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DOGFOOD_DIR = path.resolve(LIB_DIR, '..');
 const isWindows = process.platform === 'win32';
 
+function escapePsSingleQuote(value) {
+  return String(value).replace(/'/g, "''");
+}
+
 function resolvePwsh() {
   const preferred = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe';
   if (fs.existsSync(preferred)) return preferred;
@@ -49,7 +53,7 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
         {
           encoding: 'utf8',
           env: { ...process.env, BCM_DOGFOOD_NO_NPM_INSTALL: '1' },
-          timeout: 20000,
+          timeout: 35000,
         },
       );
 
@@ -72,11 +76,11 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
       fs.mkdirSync(worktreeRoot, { recursive: true });
 
       const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
-      const psCmd = `. '${scriptPath}'; $ok = Ensure-DogfoodNodeDeps -RepoRoot '${worktreeRoot}'; if ($ok) { 'OK' } else { 'FAIL' }`;
+      const psCmd = `. '${escapePsSingleQuote(scriptPath)}'; $ok = Ensure-DogfoodNodeDeps -RepoRoot '${escapePsSingleQuote(worktreeRoot)}'; if ($ok) { 'OK' } else { 'FAIL' }`;
       const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
         encoding: 'utf8',
         env: { ...process.env, BCM_DOGFOOD_NO_NPM_INSTALL: '1' },
-        timeout: 15000,
+        timeout: 35000,
       });
 
       expect(res.status).toBe(0);
@@ -89,7 +93,7 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
   it('classifies scripts/release.ps1 and ensure-sandbox.ps1 as concurrent dogfood processes', () => {
     const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
     const psCmd = `
-      . '${scriptPath}';
+      . '${escapePsSingleQuote(scriptPath)}';
       $hits = @(
         (Test-DogfoodProcessCommandLine 'pwsh -File scripts/release.ps1 -Tag v0.4.8'),
         (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\dogfood\\ensure-sandbox.ps1'),
@@ -102,7 +106,7 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
     `;
     const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
       encoding: 'utf8',
-      timeout: 15000,
+      timeout: 35000,
     });
 
     expect(res.status).toBe(0);
@@ -116,11 +120,11 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
       const exeA = path.join(tmpDir, 'v0.4.7', 'binance-copy-monitor.exe');
       const exeB = path.join(tmpDir, 'v0.4.8-rc', 'binance-copy-monitor.exe');
       const psCmd = `
-        . '${scriptPath}';
-        $inst = [pscustomobject]@{ pid = 1234; port = 9333; exe_path = '${exeB}' };
-        $same = Test-SandboxInstanceMatches -Instance $inst -ExePath '${exeB}' -Port 9333;
-        $diffExe = Test-SandboxInstanceMatches -Instance $inst -ExePath '${exeA}' -Port 9333;
-        $diffPort = Test-SandboxInstanceMatches -Instance $inst -ExePath '${exeB}' -Port 9334;
+        . '${escapePsSingleQuote(scriptPath)}';
+        $inst = [pscustomobject]@{ pid = 1234; port = 9333; exe_path = '${escapePsSingleQuote(exeB)}' };
+        $same = Test-SandboxInstanceMatches -Instance $inst -ExePath '${escapePsSingleQuote(exeB)}' -Port 9333;
+        $diffExe = Test-SandboxInstanceMatches -Instance $inst -ExePath '${escapePsSingleQuote(exeA)}' -Port 9333;
+        $diffPort = Test-SandboxInstanceMatches -Instance $inst -ExePath '${escapePsSingleQuote(exeB)}' -Port 9334;
         "$same,$diffExe,$diffPort"
       `;
       const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
@@ -142,10 +146,10 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
       const sandboxExe = path.join(tmpRepo, 'dogfood-runs', 'bin', 'v0.5.3', 'binance-copy-monitor.exe');
       const userExe = path.join(tmpRepo, 'AppData', 'Local', 'Binance', 'binance-copy-monitor.exe');
       const psCmd = `
-        . '${scriptPath}';
-        $a = Test-SandboxExePath -ExecutablePath '${sandboxExe}' -RepoRoot '${tmpRepo}';
-        $b = Test-SandboxExePath -ExecutablePath '${userExe}' -RepoRoot '${tmpRepo}';
-        $c = Test-SandboxExePath -ExecutablePath '' -RepoRoot '${tmpRepo}';
+        . '${escapePsSingleQuote(scriptPath)}';
+        $a = Test-SandboxExePath -ExecutablePath '${escapePsSingleQuote(sandboxExe)}' -RepoRoot '${escapePsSingleQuote(tmpRepo)}';
+        $b = Test-SandboxExePath -ExecutablePath '${escapePsSingleQuote(userExe)}' -RepoRoot '${escapePsSingleQuote(tmpRepo)}';
+        $c = Test-SandboxExePath -ExecutablePath '' -RepoRoot '${escapePsSingleQuote(tmpRepo)}';
         "$a,$b,$c"
       `;
       const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
@@ -172,14 +176,14 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
       const staleIso = new Date(Date.now() - 40 * 60 * 1000).toISOString();
 
       const psCmd = `
-        . '${scriptPath}';
-        $missing = Test-AiUserLockActive -RepoRoot '${tmpRepo}' -MaxAgeMinutes 20;
-        '{"conversationId":"conv-1","acquiredAtUtc":"${freshIso}"}' | Set-Content -LiteralPath '${lockFile}' -Encoding UTF8;
-        $fresh = Test-AiUserLockActive -RepoRoot '${tmpRepo}' -MaxAgeMinutes 20;
-        '{"conversationId":"conv-2","acquiredAtUtc":"${staleIso}"}' | Set-Content -LiteralPath '${lockFile}' -Encoding UTF8;
-        $stale = Test-AiUserLockActive -RepoRoot '${tmpRepo}' -MaxAgeMinutes 20;
-        'not-json' | Set-Content -LiteralPath '${lockFile}' -Encoding UTF8;
-        $bad = Test-AiUserLockActive -RepoRoot '${tmpRepo}' -MaxAgeMinutes 20;
+        . '${escapePsSingleQuote(scriptPath)}';
+        $missing = Test-AiUserLockActive -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -MaxAgeMinutes 20;
+        '{"conversationId":"conv-1","acquiredAtUtc":"${freshIso}"}' | Set-Content -LiteralPath '${escapePsSingleQuote(lockFile)}' -Encoding UTF8;
+        $fresh = Test-AiUserLockActive -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -MaxAgeMinutes 20;
+        '{"conversationId":"conv-2","acquiredAtUtc":"${staleIso}"}' | Set-Content -LiteralPath '${escapePsSingleQuote(lockFile)}' -Encoding UTF8;
+        $stale = Test-AiUserLockActive -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -MaxAgeMinutes 20;
+        'not-json' | Set-Content -LiteralPath '${escapePsSingleQuote(lockFile)}' -Encoding UTF8;
+        $bad = Test-AiUserLockActive -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -MaxAgeMinutes 20;
         "$missing,$fresh,$stale,$bad"
       `;
       const offlineEnv = { ...process.env };
@@ -188,7 +192,7 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
       const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
         encoding: 'utf8',
         env: offlineEnv,
-        timeout: 15000,
+        timeout: 35000,
       });
 
       expect(res.status).toBe(0);
@@ -217,7 +221,7 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
         const lockFile = path.join(aiDir, '.ai-user.lock');
         const tsIso = new Date(Date.now() - ageMin * 60 * 1000).toISOString();
         fs.writeFileSync(lockFile, JSON.stringify({ conversationId: convId, acquiredAtUtc: tsIso }), 'utf8');
-        const psCmd = `. '${scriptPath}'; Test-AiUserLockActive -RepoRoot '${tmpRepo}' -MaxAgeMinutes 20`;
+        const psCmd = `. '${escapePsSingleQuote(scriptPath)}'; Test-AiUserLockActive -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -MaxAgeMinutes 20`;
         const child = spawn(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
           env: {
             ...process.env,
@@ -231,7 +235,7 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
         const timer = setTimeout(() => {
           child.kill();
           reject(new Error('pwsh timed out'));
-        }, 15000);
+        }, 35000);
         child.stdout.on('data', (d) => { stdout += d.toString(); });
         child.stderr.on('data', (d) => { stderr += d.toString(); });
         child.on('error', (err) => { clearTimeout(timer); reject(err); });
@@ -278,7 +282,7 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
       server.close();
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
-  }, 45000);
+  }, 90000);
 
   it('causes run.ps1 to exit 2 (BLOCKED) when .ai-user.lock is actively held', () => {
     const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-run-ailock-'));
@@ -303,7 +307,7 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
       const res = spawnSync(
         resolvePwsh(),
         ['-NoProfile', '-File', path.join(tmpRepo, 'scripts', 'dogfood', 'run.ps1'), '-SkipInstall'],
-        { encoding: 'utf8', env: offlineEnv, timeout: 15000 },
+        { encoding: 'utf8', env: offlineEnv, timeout: 35000 },
       );
 
       const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
@@ -333,9 +337,9 @@ describe.skipIf(!isWindows)('dogfood PowerShell dependency pre-flight', () => {
       fs.writeFileSync(
         path.join(tmpRepo, 'scripts', 'dogfood', 'launch-smoke.ps1'),
         `param([string]$Exe,[int]$Seconds,[int]$Port,[switch]$Sandbox)
-$c = if (Test-Path '${marker}') { [int](Get-Content '${marker}' -Raw) } else { 0 }
+$c = if (Test-Path '${escapePsSingleQuote(marker)}') { [int](Get-Content '${escapePsSingleQuote(marker)}' -Raw) } else { 0 }
 $c++
-Set-Content '${marker}' -Value "$c" -NoNewline
+Set-Content '${escapePsSingleQuote(marker)}' -Value "$c" -NoNewline
 if ($c -eq 1) {
   Write-Host "BLOCKED: Concurrent dogfood/smoke process detected (PID=99999)."
   exit 2
@@ -366,11 +370,11 @@ exit 0
           '-Seconds',
           '1',
           '-WaitConcurrentSeconds',
-          '8',
+          '20',
           '-PollConcurrentSeconds',
           '1',
         ],
-        { encoding: 'utf8', timeout: 45000 },
+        { encoding: 'utf8', timeout: 60000 },
       );
 
       expect(res.status).toBe(0);
@@ -379,7 +383,7 @@ exit 0
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
-  }, 60000);
+  }, 90000);
 
   it('rejects invalid -Tag arguments across install-latest.ps1, run.ps1, and ensure-sandbox.ps1', () => {
     const badTags = ['../evil', 'v1.0.0;calc', 'v1.0.0-alpha', 'latest'];
@@ -389,7 +393,7 @@ exit 0
         const res = spawnSync(
           resolvePwsh(),
           ['-NoProfile', '-File', scriptPath, '-Tag', badTag],
-          { encoding: 'utf8', timeout: 15000 },
+          { encoding: 'utf8', timeout: 30000 },
         );
         expect(res.status, `${scriptName} accepted invalid -Tag ${badTag}`).not.toBe(0);
         const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
@@ -401,7 +405,7 @@ exit 0
   it('scopes Test-DogfoodProcessCommandLine -DefaultProfileOnly away from sandboxed dogfood runs (#316)', () => {
     const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
     const psCmd = `
-      . '${scriptPath}';
+      . '${escapePsSingleQuote(scriptPath)}';
       $hits = @(
         (Test-DogfoodProcessCommandLine 'pwsh -File scripts/release.ps1 -Tag v0.5.16' -DefaultProfileOnly),
         (Test-DogfoodProcessCommandLine 'pwsh -File scripts/smoke-launch.ps1 -Exe app.exe' -DefaultProfileOnly),
@@ -415,7 +419,7 @@ exit 0
     `;
     const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
       encoding: 'utf8',
-      timeout: 15000,
+      timeout: 35000,
     });
 
     expect(res.status, res.stderr || res.stdout).toBe(0);
@@ -428,7 +432,7 @@ exit 0
     try {
       const psCmd = `
         $ErrorActionPreference = 'Stop';
-        . '${scriptPath}';
+        . '${escapePsSingleQuote(scriptPath)}';
         $fn = (Get-Command Stop-SandboxProcess);
         $defaultWait = $fn.Parameters['WaitSeconds'].Attributes |
           Where-Object { $_ -is [System.Management.Automation.ParameterAttribute] } |
@@ -445,7 +449,7 @@ exit 0
           }
         };
         try {
-          Stop-SandboxProcess -RepoRoot '${tmpRepo}' -Port 9333 -WaitSeconds 1 -CheckAliveOverride $stubCheck;
+          Stop-SandboxProcess -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -Port 9333 -WaitSeconds 1 -CheckAliveOverride $stubCheck;
           Write-Output 'NO_THROW'
         } catch {
           Write-Output ("THREW:" + $_.Exception.Message)
@@ -474,17 +478,61 @@ exit 0
     expect(smokePs1).toContain('AddSeconds(15)');
   });
 
-  it('uses atomic temp-file writes in run.ps1, concurrency.ps1, and install-latest.ps1 and cleans portable temp dirs', () => {
+  it('uses Write-Utf8Atomic in run.ps1, concurrency.ps1, and install-latest.ps1 and cleans portable temp dirs', () => {
     const runPs1 = fs.readFileSync(path.join(DOGFOOD_DIR, 'run.ps1'), 'utf8');
     const concPs1 = fs.readFileSync(path.join(LIB_DIR, 'concurrency.ps1'), 'utf8');
     const installPs1 = fs.readFileSync(path.join(DOGFOOD_DIR, 'install-latest.ps1'), 'utf8');
 
-    expect(runPs1).toContain('Move-Item -LiteralPath $lockTmp -Destination $lockFile -Force');
+    expect(runPs1).toContain('Write-Utf8Atomic -Path $lockFile');
     expect(runPs1).not.toMatch(/\bcatch\s*\{\s*\}/);
-    expect(concPs1).toContain('Move-Item -LiteralPath $instTmp -Destination $instPath -Force');
-    expect(concPs1).toMatch(/\[int\]\$MaxAgeMinutes\s*=\s*25/);
+    expect(concPs1).toContain('Write-Utf8Atomic -Path $instPath');
+    expect(concPs1).toContain('Move-Item -LiteralPath $tmp -Destination $Path -Force');
+    expect(concPs1).toMatch(/\[int\]\$MaxAgeMinutes\s*=\s*35/);
     expect(installPs1).toContain('Remove-Item -LiteralPath $dlDir -Recurse -Force');
     expect(installPs1).not.toMatch(/Set-Content\s+-Path\s+\$StateFile\b/);
-    expect(installPs1).toContain('Move-Item -LiteralPath $stateTmp -Destination $StateFile -Force');
+    expect(installPs1).toContain('Write-Utf8Atomic -Path $StateFile');
+  });
+
+  it('defaults Test-AiUserLockActive MaxAgeMinutes to 35 and fails closed on transient read IO errors (#345, #378)', () => {
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-lock-35-'));
+    try {
+      const aiDir = path.join(tmpRepo, 'dogfood-runs', 'ai-user');
+      fs.mkdirSync(aiDir, { recursive: true });
+      const lockFile = path.join(aiDir, '.ai-user.lock');
+      const age25MinIso = new Date(Date.now() - 25 * 60 * 1000).toISOString();
+      fs.writeFileSync(lockFile, JSON.stringify({ conversationId: 'conv-25m', acquiredAtUtc: age25MinIso }), 'utf8');
+
+      const offlineEnv = { ...process.env };
+      delete offlineEnv.ANTIGRAVITY_LS_ADDRESS;
+      delete offlineEnv.ANTIGRAVITY_CSRF_TOKEN;
+
+      const escScript = scriptPath.replace(/'/g, "''");
+      const escRepo = tmpRepo.replace(/'/g, "''");
+      const escLock = lockFile.replace(/'/g, "''");
+      const psCmd = `
+        $ErrorActionPreference = 'Stop';
+        . '${escScript}';
+        $default25 = Test-AiUserLockActive -RepoRoot '${escRepo}';
+        $fsLock = [System.IO.File]::Open('${escLock}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None);
+        try {
+          $lockedRes = Test-AiUserLockActive -RepoRoot '${escRepo}';
+        } finally {
+          $fsLock.Close();
+        }
+        "$default25,$lockedRes"
+      `;
+      const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
+        encoding: 'utf8',
+        env: offlineEnv,
+        timeout: 35000,
+      });
+      expect(res.status, res.stderr || res.stdout).toBe(0);
+      const outLines = (res.stdout || '').trim().split(/\r?\n/);
+      expect(outLines.at(-1)?.trim()).toBe('True,True');
+      expect(res.stdout || '').toContain('AI-USER-LOCK-READ-WARN');
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
   });
 });

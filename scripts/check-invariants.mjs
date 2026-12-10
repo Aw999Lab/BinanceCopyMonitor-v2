@@ -28,7 +28,143 @@ function findLineNumber(text, index) {
 }
 
 /**
- * Runs 6 zero-token static invariants across a repo root.
+ * Replaces Rust comments, string/raw-string literals, and char literals with spaces (preserving
+ * newlines and exact character offsets) while leaving lifetimes like `'_` and `'static` intact.
+ */
+function stripCommentsAndStringsPreservingLines(src) {
+  let out = '';
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < n && src[i] !== '\n') {
+        out += ' ';
+        i++;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        if (src[i] === '/' && src[i + 1] === '*') {
+          depth++;
+          out += '  ';
+          i += 2;
+        } else if (src[i] === '*' && src[i + 1] === '/') {
+          depth--;
+          out += '  ';
+          i += 2;
+        } else {
+          out += src[i] === '\n' ? '\n' : ' ';
+          i++;
+        }
+      }
+      continue;
+    }
+    // Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+    const prev = i > 0 ? src[i - 1] : '';
+    const isIdentBoundary = !/[A-Za-z0-9_]/.test(prev);
+    let rawPrefixLen = 0;
+    if (isIdentBoundary && ch === 'r') {
+      rawPrefixLen = 1;
+    } else if (isIdentBoundary && (ch === 'b' || ch === 'c') && next === 'r') {
+      rawPrefixLen = 2;
+    }
+    if (rawPrefixLen > 0) {
+      let hashes = 0;
+      let j = i + rawPrefixLen;
+      while (j < n && src[j] === '#') {
+        hashes++;
+        j++;
+      }
+      if (j < n && src[j] === '"') {
+        out += ' '.repeat(rawPrefixLen + hashes + 1);
+        i = j + 1;
+        while (i < n) {
+          if (src[i] === '"') {
+            let matchHashes = 0;
+            while (matchHashes < hashes && src[i + 1 + matchHashes] === '#') {
+              matchHashes++;
+            }
+            if (matchHashes === hashes) {
+              out += ' '.repeat(1 + hashes);
+              i += 1 + hashes;
+              break;
+            }
+          }
+          out += src[i] === '\n' ? '\n' : ' ';
+          i++;
+        }
+        continue;
+      }
+    }
+    if (ch === '"') {
+      out += ' ';
+      i++;
+      while (i < n && src[i] !== '"') {
+        if (src[i] === '\\' && i + 1 < n) {
+          out += src[i + 1] === '\n' ? '\n' : '  ';
+          i += 2;
+          continue;
+        }
+        out += src[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (i < n) {
+        out += ' ';
+        i++;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      // Only treat single quotes as char literals (never lifetimes like `'_`, `'a`, `'static`).
+      if (next === '\\') {
+        const rest = src.slice(i, i + 16);
+        const escMatch = /^'\\(?:[nrt0\\'"]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\})'/.exec(rest);
+        if (escMatch) {
+          out += ' '.repeat(escMatch[0].length);
+          i += escMatch[0].length;
+          continue;
+        }
+      } else if (i + 2 < n && next !== "'" && next !== '\\' && next !== '\r' && next !== '\n' && src[i + 2] === "'") {
+        out += '   ';
+        i += 3;
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function extractBalancedBraceBlock(text, startIdx) {
+  let depth = 0;
+  let started = false;
+  for (let i = startIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '{') {
+      depth++;
+      started = true;
+    } else if (ch === '}') {
+      depth--;
+      if (started && depth === 0) {
+        return { start: startIdx, end: i + 1, slice: text.slice(startIdx, i + 1) };
+      }
+    }
+  }
+  return { start: startIdx, end: text.length, slice: text.slice(startIdx) };
+}
+
+/**
+ * Runs 7 zero-token static invariants across a repo root.
  * Returns an array of `{ rule, file, line, message }` violations.
  */
 export function collectInvariantViolations(repoRoot) {
@@ -56,38 +192,64 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
-  // 2. No bare `tokio::spawn` inside Tauri `.setup(...)` in bcm-app/src/lib.rs
-  const appLibRs = path.join(cratesDir, 'bcm-app', 'src', 'lib.rs');
+  // 2. No bare `tokio::spawn` inside Tauri `.setup(...)` or direct sync helpers called by `.setup(...)`
+  const appSrcDir = path.join(cratesDir, 'bcm-app', 'src');
+  const appLibRs = path.join(appSrcDir, 'lib.rs');
   if (fs.existsSync(appLibRs)) {
-    const text = fs.readFileSync(appLibRs, 'utf8');
-    const setupIdx = text.indexOf('.setup(');
+    const rawLib = fs.readFileSync(appLibRs, 'utf8');
+    const cleanLib = stripCommentsAndStringsPreservingLines(rawLib);
+    const setupIdx = cleanLib.indexOf('.setup(');
     if (setupIdx >= 0) {
-      let depth = 0;
-      let started = false;
-      let setupEnd = text.length;
-      for (let i = setupIdx; i < text.length; i++) {
-        const ch = text[i];
-        if (ch === '{') {
-          depth++;
-          started = true;
-        } else if (ch === '}') {
-          depth--;
-          if (started && depth === 0) {
-            setupEnd = i + 1;
-            break;
-          }
-        }
-      }
-      const setupSlice = text.slice(setupIdx, setupEnd);
+      const setupBlock = extractBalancedBraceBlock(cleanLib, setupIdx);
       const spawnRe = /\btokio::spawn\s*\(/g;
       let m;
-      while ((m = spawnRe.exec(setupSlice)) !== null) {
+      while ((m = spawnRe.exec(setupBlock.slice)) !== null) {
         violations.push({
           rule: 'no-bare-tokio-spawn-in-setup',
           file: rel(repoRoot, appLibRs),
-          line: findLineNumber(text, setupIdx + m.index),
+          line: findLineNumber(rawLib, setupIdx + m.index),
           message: 'Bare `tokio::spawn(` inside `.setup(...)` panics without a reactor; use `tauri::async_runtime::spawn`.',
         });
+      }
+
+      // Also check direct helper calls inside `.setup(...)` (e.g. `foo(...)` or `state.foo(...)`) defined in bcm-app/src/
+      const calledHelpers = new Set();
+      const callRe = /(?:\.|\b)([a-z_][a-z0-9_]*)\s*\(/g;
+      let cm;
+      while ((cm = callRe.exec(setupBlock.slice)) !== null) {
+        const fnName = cm[1];
+        if (!['setup', 'unwrap', 'unwrap_or_else', 'expect', 'clone', 'map', 'unwrap_or', 'join', 'is_some', 'is_none', 'path', 'app_data_dir', 'manage', 'handle', 'get_webview_window', 'set_title', 'set_skip_taskbar', 'set_always_on_bottom', 'open_at', 'new_in_memory', 'set_runtime_profile', 'get_settings_sync', 'set_futures_app_handle', 'spawn', 'subscribe', 'elapsed', 'interval', 'set_missed_tick_behavior', 'tick', 'cancelled', 'wal_checkpoint_truncate', 'read', 'write', 'lock', 'push', 'contains', 'cloned', 'iter', 'filter_map', 'collect', 'emit', 'Ok'].includes(fnName)) {
+          calledHelpers.add(fnName);
+        }
+      }
+      if (calledHelpers.size > 0) {
+        for (const rsFile of listFilesRec(appSrcDir, (_f, n) => n.endsWith('.rs'))) {
+          const rawRs = fs.readFileSync(rsFile, 'utf8');
+          const cleanRs = stripCommentsAndStringsPreservingLines(rawRs);
+          for (const fnName of calledHelpers) {
+            const fnDefRe = new RegExp(`\\bfn\\s+${fnName}\\s*(?:<[^>]*>)?\\s*\\(`, 'g');
+            let fm;
+            while ((fm = fnDefRe.exec(cleanRs)) !== null) {
+              const sigSlice = cleanRs.slice(fm.index, fm.index + 300);
+              const headerSlice = cleanRs.slice(Math.max(0, fm.index - 40), fm.index + 10);
+              if (/\basync\s+fn\b/.test(headerSlice)) continue;
+              const braceOffset = sigSlice.indexOf('{');
+              if (braceOffset < 0) continue;
+              const fnBlock = extractBalancedBraceBlock(cleanRs, fm.index + braceOffset);
+              if (/\bhandle\(\)\.inner\(\)\.enter\(\)/.test(fnBlock.slice)) continue;
+              const fnSpawnRe = /\btokio::spawn\s*\(/g;
+              let sm;
+              while ((sm = fnSpawnRe.exec(fnBlock.slice)) !== null) {
+                violations.push({
+                  rule: 'no-bare-tokio-spawn-in-setup',
+                  file: rel(repoRoot, rsFile),
+                  line: findLineNumber(rawRs, fm.index + braceOffset + sm.index),
+                  message: `Sync helper \`${fnName}\` called from \`.setup(...)\` invokes bare \`tokio::spawn(\` without entering Tauri's async runtime.`,
+                });
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -111,9 +273,9 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
-  // 4. All `<input type="number"` in src/features/**/*.tsx must have aria-label or id
-  const featuresDir = path.join(repoRoot, 'src', 'features');
-  for (const file of listFilesRec(featuresDir, (_f, n) => n.endsWith('.tsx'))) {
+  // 4. All `<input type="number"` in src/**/*.tsx (excluding tests) must have aria-label or id
+  const srcDir = path.join(repoRoot, 'src');
+  for (const file of listFilesRec(srcDir, (_f, n) => n.endsWith('.tsx') && !/\.(test|spec)\.tsx$/.test(n))) {
     const text = fs.readFileSync(file, 'utf8');
     const tagRe = /<input\b[^>]*?>/gs;
     let m;
@@ -126,17 +288,16 @@ export function collectInvariantViolations(repoRoot) {
             rule: 'labelled-number-inputs',
             file: rel(repoRoot, file),
             line: findLineNumber(text, m.index),
-            message: '<input type="number"> in src/features/** must define aria-label or id.',
+            message: '<input type="number"> in src/**/*.tsx must define aria-label or id.',
           });
         }
       }
     }
   }
 
-  // 5. Multi-step userEvent tests (>= 3 userEvent. calls) in src/App.test.tsx need explicit timeout
-  const appTestTsx = path.join(repoRoot, 'src', 'App.test.tsx');
-  if (fs.existsSync(appTestTsx)) {
-    const lines = fs.readFileSync(appTestTsx, 'utf8').split(/\r?\n/);
+  // 5. Multi-step userEvent tests (>= 3 userEvent. calls or >= 12 user.* calls) in src/**/*.test.tsx need explicit timeout
+  for (const testFile of listFilesRec(srcDir, (_f, n) => n.endsWith('.test.tsx'))) {
+    const lines = fs.readFileSync(testFile, 'utf8').split(/\r?\n/);
     const testStarts = [];
     for (let i = 0; i < lines.length; i++) {
       if (/^\s*(it|test)\s*\(/.test(lines[i])) {
@@ -159,7 +320,7 @@ export function collectInvariantViolations(repoRoot) {
         if (!hasTimeout) {
           violations.push({
             rule: 'multistep-test-explicit-timeout',
-            file: rel(repoRoot, appTestTsx),
+            file: rel(repoRoot, testFile),
             line: start + 1,
             message: `Test with ${Math.max(userEventCount, userInstanceCount)} user interaction calls must specify explicit timeout (e.g. 15000) before closing ');'.`,
           });
@@ -185,6 +346,27 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
+  // 7. Critical IPC calls in src/**/*.{ts,tsx} must not silently swallow errors (#373)
+  const emptyCatchRe = /catch\s*(?:\([^)]*\))?\s*\{\s*(?:(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/)\s*)*\}|\.catch\s*\(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*(?:(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/)\s*)*\}|undefined|null|false|\[\])\s*\)|\.then\s*\([\s\S]{0,400}?,\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*(?:(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/)\s*)*\}|undefined|null)\s*\)/gm;
+  const criticalIpcPattern = /\b(?:bridge\.\w+|refreshSecrets|subscribeFuturesMarket|getSettings|saveSettings|getSecretStatus|listAlerts|listPriceAlertRules|getAnomalyWsStatus|getCachedCopyLobby|onSettingsUpdated|triggerDemoAlert|dismissOverlay)\b/;
+  for (const file of listFilesRec(srcDir, (_f, n) => /\.[jt]sx?$/.test(n) && !/\.(test|spec)\.[jt]sx?$/.test(n))) {
+    const raw = fs.readFileSync(file, 'utf8');
+    emptyCatchRe.lastIndex = 0;
+    let m;
+    while ((m = emptyCatchRe.exec(raw)) !== null) {
+      if (/bcm-ignore-empty-catch:/i.test(m[0])) continue;
+      const ctxBefore = raw.slice(Math.max(0, m.index - 450), m.index);
+      if (criticalIpcPattern.test(ctxBefore)) {
+        violations.push({
+          rule: 'critical-ipc-empty-catch',
+          file: rel(repoRoot, file),
+          line: findLineNumber(raw, m.index),
+          message: 'Critical IPC/bridge call silently swallows errors; log console.warn or surface failure state.',
+        });
+      }
+    }
+  }
+
   return violations;
 }
 
@@ -197,7 +379,7 @@ export function runInvariantsCli(repoRoot = process.cwd()) {
     }
     return 1;
   }
-  console.log('check-invariants.mjs: all 6 static invariants passed');
+  console.log('check-invariants.mjs: all 7 static invariants passed');
   return 0;
 }
 

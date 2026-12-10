@@ -12,6 +12,41 @@ $ErrorActionPreference = "Stop"
 
 $usePortable = -not $Installer
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+. (Join-Path $PSScriptRoot "lib\concurrency.ps1")
+
+function Assert-ReleaseAssetSha256 {
+    param(
+        [Parameter(Mandatory = $true)][string]$Repo,
+        [Parameter(Mandatory = $true)][string]$Tag,
+        [Parameter(Mandatory = $true)][string]$DownloadDir,
+        [Parameter(Mandatory = $true)][string]$AssetPath,
+        [Parameter(Mandatory = $true)][string]$AssetName
+    )
+    $sumsFile = Join-Path $DownloadDir "SHA256SUMS"
+    & gh release download $Tag --repo $Repo --pattern "SHA256SUMS" --dir $DownloadDir 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $sumsFile)) {
+        Write-Warning "SHA256SUMS not found in release $Tag; skipping checksum verification for $AssetName."
+        return
+    }
+    $lines = Get-Content -LiteralPath $sumsFile -ErrorAction Stop
+    $expectedHash = $null
+    foreach ($line in $lines) {
+        if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
+            if ($matches[2].Trim() -eq $AssetName) {
+                $expectedHash = $matches[1].ToLowerInvariant()
+                break
+            }
+        }
+    }
+    if (-not $expectedHash) {
+        throw "SHA256SUMS for $Tag does not contain an entry for '$AssetName'"
+    }
+    $actualHash = (Get-FileHash -LiteralPath $AssetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $expectedHash) {
+        throw "SHA256 mismatch for ${AssetName}: expected $expectedHash, got $actualHash"
+    }
+    Write-Host "==> Verified SHA256 for $AssetName ($actualHash)" -ForegroundColor Green
+}
 $RunsDir = Join-Path $RepoRoot "dogfood-runs"
 $TmpDir = Join-Path $RunsDir "tmp"
 $BinDir = Join-Path $RunsDir "bin"
@@ -67,6 +102,7 @@ if ($usePortable) {
     if (-not $dlExe) {
         throw "No BinanceCopyMonitor-v2-windows-amd64.exe found in $dlDir"
     }
+    Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $dlExe.FullName -AssetName $dlExe.Name
 
     Copy-Item -LiteralPath $dlExe.FullName -Destination $targetExe -Force
     Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -77,9 +113,7 @@ if ($usePortable) {
         mode = "portable"
         downloaded_at = (Get-Date).ToUniversalTime().ToString("o")
     }
-    $stateTmp = "$StateFile.tmp.$PID"
-    $state | ConvertTo-Json | Set-Content -LiteralPath $stateTmp -Encoding UTF8
-    Move-Item -LiteralPath $stateTmp -Destination $StateFile -Force
+    Write-Utf8Atomic -Path $StateFile -Content ($state | ConvertTo-Json)
 
     $out = [ordered]@{
         tag = $targetTag
@@ -156,6 +190,7 @@ $setup = Get-ChildItem $dlDir -Filter "*windows-amd64-setup.exe" | Select-Object
 if (-not $setup) {
     throw "No *windows-amd64-setup.exe found in $dlDir"
 }
+Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $setup.FullName -AssetName $setup.Name
 
 Write-Host "==> Installing $($setup.Name) silently (/S)..." -ForegroundColor Cyan
 $proc = Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait -PassThru
@@ -176,9 +211,7 @@ $state = [ordered]@{
     mode = "installer"
     installed_at = (Get-Date).ToUniversalTime().ToString("o")
 }
-$stateTmp = "$StateFile.tmp.$PID"
-$state | ConvertTo-Json | Set-Content -LiteralPath $stateTmp -Encoding UTF8
-Move-Item -LiteralPath $stateTmp -Destination $StateFile -Force
+Write-Utf8Atomic -Path $StateFile -Content ($state | ConvertTo-Json)
 
 $out = [ordered]@{
     tag = $targetTag

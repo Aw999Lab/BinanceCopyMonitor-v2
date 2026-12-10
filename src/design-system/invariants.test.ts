@@ -2,12 +2,11 @@ import { describe, expect, it } from 'vitest';
 import baseTokensCss from './base-tokens.css?raw';
 import tokensCss from './tokens.css?raw';
 const combinedTokensCss = `${baseTokensCss}\n${tokensCss}`;
-import appTsx from '../App.tsx?raw';
-import drawerTsx from '../features/settings/NotificationAndNetDrawer.tsx?raw';
-import copyLobbyTsx from '../features/copy-trading/CopyTradingView.tsx?raw';
-import copyDetailTsx from '../features/copy-trading/LeadTraderDetailView.tsx?raw';
-import academyTsx from '../features/academy/AcademyView.tsx?raw';
-import futuresTsx from '../features/futures/FuturesWorkspaceView.tsx?raw';
+const allTsxRaw = import.meta.glob('../**/*.tsx', {
+  query: '?raw',
+  eager: true,
+  import: 'default',
+}) as Record<string, string>;
 
 function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.trim().replace(/^#/, '');
@@ -88,15 +87,11 @@ describe('Correct-by-Construction UI Invariants', () => {
     expect(combinedTokensCss).toMatch(/html::-webkit-scrollbar-thumb:hover,\s*body::-webkit-scrollbar-thumb:hover\s*\{[^}]*background:\s*var\(--color-ScrollThumbHover\);/s);
   });
 
-  it('forbids leaking raw untranslated placeholder/system tokens in UI components', () => {
-    const uiFiles: Array<[string, string]> = [
-      ['src/App.tsx', appTsx],
-      ['src/features/settings/NotificationAndNetDrawer.tsx', drawerTsx],
-      ['src/features/copy-trading/CopyTradingView.tsx', copyLobbyTsx],
-      ['src/features/copy-trading/LeadTraderDetailView.tsx', copyDetailTsx],
-      ['src/features/academy/AcademyView.tsx', academyTsx],
-      ['src/features/futures/FuturesWorkspaceView.tsx', futuresTsx],
-    ];
+  it('forbids leaking raw untranslated placeholder/system tokens across all UI components (#373)', () => {
+    const uiFiles = Object.entries(allTsxRaw).filter(
+      ([filePath]) => !/\.(test|spec)\.tsx$/.test(filePath),
+    );
+    expect(uiFiles.length).toBeGreaterThan(10);
     for (const [name, content] of uiFiles) {
       expect(content, `${name} must not expose raw "<empty>" placeholder`).not.toContain('<empty>');
       expect(content, `${name} must not expose English "Claimed by"`).not.toContain('Claimed by');

@@ -265,7 +265,7 @@ for (const sc of report.scenarios || []) {
 
 if (failures.length === 0) {
   console.log(JSON.stringify({ ok: true, filed: 0, commented: 0 }));
-  process.exit(0);
+  return;
 }
 
 const actions = [];

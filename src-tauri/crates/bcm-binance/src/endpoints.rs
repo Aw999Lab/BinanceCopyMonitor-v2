@@ -20,6 +20,26 @@ pub const DEFAULT_BAPI_ENDPOINTS: &[&str] = &[
     "https://www.binance.info",
 ];
 
+pub const CLIENT_USER_AGENT: &str = if cfg!(target_os = "windows") {
+    concat!("BCM-Terminal/", env!("CARGO_PKG_VERSION"), " (Windows)")
+} else if cfg!(target_os = "macos") {
+    concat!("BCM-Terminal/", env!("CARGO_PKG_VERSION"), " (macOS)")
+} else if cfg!(target_os = "android") {
+    concat!("BCM-Terminal/", env!("CARGO_PKG_VERSION"), " (Android)")
+} else {
+    concat!("BCM-Terminal/", env!("CARGO_PKG_VERSION"), " (Linux)")
+};
+
+pub const HTTP_BROWSER_USER_AGENT: &str = if cfg!(target_os = "windows") {
+    concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) BCM-Terminal/", env!("CARGO_PKG_VERSION"))
+} else if cfg!(target_os = "macos") {
+    concat!("Mozilla/5.0 (Macintosh; Intel Mac OS X) BCM-Terminal/", env!("CARGO_PKG_VERSION"))
+} else if cfg!(target_os = "android") {
+    concat!("Mozilla/5.0 (Linux; Android) BCM-Terminal/", env!("CARGO_PKG_VERSION"))
+} else {
+    concat!("Mozilla/5.0 (X11; Linux x86_64) BCM-Terminal/", env!("CARGO_PKG_VERSION"))
+};
+
 enum ClientPassFailure {
     NonRetriable(BinanceNetError),
     Endpoints {
@@ -712,7 +732,7 @@ fn build_client(
         .pool_idle_timeout(Duration::from_secs(45))
         .http2_adaptive_window(true)
         .default_headers(default_headers())
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) BinanceCopyMonitor/2.0");
+        .user_agent(HTTP_BROWSER_USER_AGENT);
 
     if force_no_proxy {
         builder = builder.no_proxy();
@@ -2040,5 +2060,21 @@ mod proxy_client_tests {
             )
             .expect("rebuild c");
         assert_ne!(a.proxy_mode(), c.proxy_mode());
+    }
+}
+
+#[cfg(test)]
+mod ua_tests {
+    use super::{CLIENT_USER_AGENT, HTTP_BROWSER_USER_AGENT};
+
+    #[test]
+    fn user_agents_use_dynamic_package_version_and_bcm_terminal_brand() {
+        let ver = env!("CARGO_PKG_VERSION");
+        assert!(CLIENT_USER_AGENT.starts_with(&format!("BCM-Terminal/{ver} (")));
+        assert!(HTTP_BROWSER_USER_AGENT.contains(&format!("BCM-Terminal/{ver}")));
+        assert!(!HTTP_BROWSER_USER_AGENT.contains("BinanceCopyMonitor"));
+        if cfg!(not(target_os = "windows")) {
+            assert!(!HTTP_BROWSER_USER_AGENT.contains("Windows NT"));
+        }
     }
 }
