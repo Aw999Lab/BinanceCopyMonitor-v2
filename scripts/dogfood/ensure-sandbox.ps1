@@ -18,6 +18,7 @@ $TmpDir = Join-Path $RunsRoot "tmp"
 New-Item -ItemType Directory -Force -Path $RunsRoot, $TmpDir | Out-Null
 
 . (Join-Path $PSScriptRoot "lib\concurrency.ps1")
+. (Join-Path $PSScriptRoot "lib\cleanup.ps1")
 $pwshPath = Resolve-SystemPwsh
 $nodePath = Resolve-SystemNode
 if (-not (Ensure-DogfoodNodeDeps -RepoRoot $RepoRoot -NodePath $nodePath)) {
@@ -55,32 +56,38 @@ $smokeArgs = @(
     "-Sandbox"
 )
 $waitDeadline = (Get-Date).AddSeconds([Math]::Max(0, $WaitConcurrentSeconds))
-while ($true) {
-    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-    $smokeOut = Join-Path $TmpDir "ensure-$stamp.stdout.log"
-    $smokeErr = Join-Path $TmpDir "ensure-$stamp.stderr.log"
+try {
+    while ($true) {
+        $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+        $smokeOut = Join-Path $TmpDir "ensure-$stamp.stdout.log"
+        $smokeErr = Join-Path $TmpDir "ensure-$stamp.stderr.log"
 
-    $sp = Start-Process -FilePath $pwshPath -ArgumentList $smokeArgs `
-        -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr -NoNewWindow -PassThru
-    $sp.WaitForExit()
-    if ($sp.ExitCode -eq 0) {
-        break
-    }
-    $outText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -ErrorAction SilentlyContinue } else { "" }
-    $errText = if (Test-Path $smokeErr) { Get-Content $smokeErr -Raw -ErrorAction SilentlyContinue } else { "" }
-    if ($sp.ExitCode -eq 2) {
-        $isConcurrentBlock = $outText -match 'Concurrent dogfood/smoke process detected'
-        $remainingSec = ($waitDeadline - (Get-Date)).TotalSeconds
-        if ($isConcurrentBlock -and $remainingSec -gt 0) {
-            $sleepSec = [Math]::Max(1, [Math]::Min($PollConcurrentSeconds, [int][Math]::Ceiling($remainingSec)))
-            Write-Host "WAIT: Concurrent dogfood/smoke in progress; retrying ensure-sandbox in ${sleepSec}s..." -ForegroundColor Yellow
-            Start-Sleep -Seconds $sleepSec
-            continue
+        $sp = Start-Process -FilePath $pwshPath -ArgumentList $smokeArgs `
+            -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr -NoNewWindow -PassThru
+        $sp.WaitForExit()
+        $outText = if (Test-Path $smokeOut) { Get-Content $smokeOut -Raw -ErrorAction SilentlyContinue } else { "" }
+        $errText = if (Test-Path $smokeErr) { Get-Content $smokeErr -Raw -ErrorAction SilentlyContinue } else { "" }
+        if ($sp.ExitCode -eq 0) {
+            Remove-Item -LiteralPath $smokeOut, $smokeErr -Force -ErrorAction SilentlyContinue
+            break
         }
-        if ($outText) { Write-Host $outText.Trim() -ForegroundColor Yellow }
-        exit 2
+        if ($sp.ExitCode -eq 2) {
+            Remove-Item -LiteralPath $smokeOut, $smokeErr -Force -ErrorAction SilentlyContinue
+            $isConcurrentBlock = $outText -match 'Concurrent dogfood/smoke process detected'
+            $remainingSec = ($waitDeadline - (Get-Date)).TotalSeconds
+            if ($isConcurrentBlock -and $remainingSec -gt 0) {
+                $sleepSec = [Math]::Max(1, [Math]::Min($PollConcurrentSeconds, [int][Math]::Ceiling($remainingSec)))
+                Write-Host "WAIT: Concurrent dogfood/smoke in progress; retrying ensure-sandbox in ${sleepSec}s..." -ForegroundColor Yellow
+                Start-Sleep -Seconds $sleepSec
+                continue
+            }
+            if ($outText) { Write-Host $outText.Trim() -ForegroundColor Yellow }
+            exit 2
+        }
+        throw "launch-smoke failed (exit=$($sp.ExitCode)): $outText`n$errText"
     }
-    throw "launch-smoke failed (exit=$($sp.ExitCode)): $outText`n$errText"
+} finally {
+    Clear-DogfoodStaleArtifacts -RunsRoot $RunsRoot
 }
 
 & $nodePath (Join-Path $PSScriptRoot "lib\check-cdp.mjs") --port $Port --timeout 10000 --require-sandbox | Out-Null

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { redactHomePaths } from './dogfood/lib/redact.mjs';
 import { writeFileAtomic } from './lib/atomic-fs.mjs';
 
 export const DEFAULT_REPO = 'Aw999Lab/bcm-terminal';
@@ -58,9 +59,11 @@ export function buildUpdaterManifest({
     throw new Error(`No .sig updater artifacts found in ${dir}`);
   }
 
+  const sanitizedNotes = typeof notes === 'string' ? redactHomePaths(notes).trim() : '';
+
   return {
     version,
-    notes: notes || `BCM Terminal ${tag} 线上更新发布（升级后本地配置与数据库完整保留）`,
+    notes: sanitizedNotes || `BCM Terminal ${tag} 线上更新发布（升级后本地配置与数据库完整保留）`,
     pub_date: pubDate,
     platforms,
   };
@@ -83,10 +86,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const dir = args.dir || 'release-assets';
   const rawTag = args.tag || process.env.GITHUB_REF_NAME || process.env.RELEASE_TAG;
   const outPath = args.out || path.join(dir, 'latest.json');
+  let notes = args.notes;
+  if (!notes && args['notes-file']) {
+    notes = fs.readFileSync(args['notes-file'], 'utf8');
+  }
   const manifest = buildUpdaterManifest({
     dir,
     rawTag,
     repo: args.repo || process.env.GITHUB_REPOSITORY || DEFAULT_REPO,
+    notes,
   });
   writeFileAtomic(outPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   console.log(`Generated ${outPath} for ${manifest.version} (${Object.keys(manifest.platforms).join(', ')})`);

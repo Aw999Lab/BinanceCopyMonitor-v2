@@ -13,6 +13,7 @@ $ErrorActionPreference = "Stop"
 $usePortable = -not $Installer
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $PSScriptRoot "lib\concurrency.ps1")
+. (Join-Path $PSScriptRoot "lib\cleanup.ps1")
 
 function Assert-ReleaseAssetSha256 {
     param(
@@ -92,24 +93,55 @@ if ($usePortable) {
     if (Test-Path $dlDir) { Remove-Item -Recurse -Force $dlDir }
     New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
 
-    Write-Host "==> Downloading $targetTag portable Windows amd64 binary..." -ForegroundColor Cyan
-    gh release download $targetTag --repo $Repo --pattern "BinanceCopyMonitor-v2-windows-amd64.exe" --dir $dlDir
-    if ($LASTEXITCODE -ne 0) {
-        throw "gh release download failed for $targetTag portable binary"
+    $assetFileName = "BinanceCopyMonitor-v2-windows-amd64.exe"
+    try {
+        Write-Host "==> Downloading $targetTag portable Windows amd64 binary..." -ForegroundColor Cyan
+        gh release download $targetTag --repo $Repo --pattern $assetFileName --dir $dlDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "gh release download failed for $targetTag portable binary"
+        }
+
+        $dlExe = Get-ChildItem $dlDir -Filter $assetFileName | Select-Object -First 1
+        if (-not $dlExe) {
+            throw "No $assetFileName found in $dlDir"
+        }
+        Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $dlExe.FullName -AssetName $dlExe.Name
+
+        Move-Item -LiteralPath $dlExe.FullName -Destination $targetExe -Force
+    } finally {
+        if (Test-Path -LiteralPath $dlDir) {
+            Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
-    $dlExe = Get-ChildItem $dlDir -Filter "BinanceCopyMonitor-v2-windows-amd64.exe" | Select-Object -First 1
-    if (-not $dlExe) {
-        throw "No BinanceCopyMonitor-v2-windows-amd64.exe found in $dlDir"
+    $preserveTags = [System.Collections.Generic.List[string]]::new()
+    $preserveTags.Add($targetTag)
+    $runningProc = Get-SandboxProcess -RepoRoot $RepoRoot
+    if ($runningProc) {
+        $runningInst = Get-SandboxInstance -RepoRoot $RepoRoot
+        if ($runningInst -and $runningInst.exe_path) {
+            $runningTagDir = Split-Path -Leaf (Split-Path -Parent ([string]$runningInst.exe_path))
+            if ($runningTagDir) { $preserveTags.Add($runningTagDir) }
+        }
     }
-    Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $dlExe.FullName -AssetName $dlExe.Name
+    if ((($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows) -and (Get-Command Get-SandboxExeProcesses -ErrorAction SilentlyContinue)) {
+        try {
+            foreach ($sp in (Get-SandboxExeProcesses -RepoRoot $RepoRoot)) {
+                if ($sp.ExecutablePath) {
+                    $spTagDir = Split-Path -Leaf (Split-Path -Parent ([string]$sp.ExecutablePath))
+                    if ($spTagDir) { $preserveTags.Add($spTagDir) }
+                }
+            }
+        } catch {
+            # Ignore process enumeration failure during cleanup
+        }
+    }
+    Clear-DogfoodStaleArtifacts -RunsRoot $RunsDir -PreserveBinTags $preserveTags.ToArray() -PruneUnusedBins
 
-    Copy-Item -LiteralPath $dlExe.FullName -Destination $targetExe -Force
-    Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
     $state = [ordered]@{
         tag = $targetTag
         exe_path = $targetExe
-        asset = $dlExe.Name
+        asset = $assetFileName
         mode = "portable"
         downloaded_at = (Get-Date).ToUniversalTime().ToString("o")
     }
@@ -176,30 +208,38 @@ if (-not $Force -and (Test-Path $StateFile)) {
     }
 }
 
-$dlDir = Join-Path $TmpDir $targetTag
+$dlDir = Join-Path $TmpDir "installer-$targetTag"
 if (Test-Path $dlDir) { Remove-Item -Recurse -Force $dlDir }
 New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
 
-Write-Host "==> Downloading $targetTag Windows amd64 NSIS setup..." -ForegroundColor Cyan
-gh release download $targetTag --repo $Repo --pattern "*windows-amd64-setup.exe" --dir $dlDir
-if ($LASTEXITCODE -ne 0) {
-    throw "gh release download failed for $targetTag"
-}
+$setupName = ""
+try {
+    Write-Host "==> Downloading $targetTag Windows amd64 NSIS setup..." -ForegroundColor Cyan
+    gh release download $targetTag --repo $Repo --pattern "*windows-amd64-setup.exe" --dir $dlDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "gh release download failed for $targetTag"
+    }
 
-$setup = Get-ChildItem $dlDir -Filter "*windows-amd64-setup.exe" | Select-Object -First 1
-if (-not $setup) {
-    throw "No *windows-amd64-setup.exe found in $dlDir"
-}
-Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $setup.FullName -AssetName $setup.Name
+    $setup = Get-ChildItem $dlDir -Filter "*windows-amd64-setup.exe" | Select-Object -First 1
+    if (-not $setup) {
+        throw "No *windows-amd64-setup.exe found in $dlDir"
+    }
+    $setupName = $setup.Name
+    Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $setup.FullName -AssetName $setup.Name
 
-Write-Host "==> Installing $($setup.Name) silently (/S)..." -ForegroundColor Cyan
-$proc = Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait -PassThru
-if ($proc.ExitCode -ne 0) {
-    throw "NSIS silent install failed with exit code $($proc.ExitCode)"
+    Write-Host "==> Installing $($setup.Name) silently (/S)..." -ForegroundColor Cyan
+    $proc = Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait -PassThru
+    if ($proc.ExitCode -ne 0) {
+        throw "NSIS silent install failed with exit code $($proc.ExitCode)"
+    }
+} finally {
+    if (Test-Path -LiteralPath $dlDir) {
+        Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $exePath = Resolve-InstalledExe -Product $productName
-Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
+Clear-DogfoodStaleArtifacts -RunsRoot $RunsDir
 if (-not $exePath) {
     throw "Installed binary binance-copy-monitor.exe not found under LOCALAPPDATA or ProgramFiles for product '$productName'"
 }
@@ -207,7 +247,7 @@ if (-not $exePath) {
 $state = [ordered]@{
     tag = $targetTag
     exe_path = $exePath
-    setup_file = $setup.Name
+    setup_file = $setupName
     mode = "installer"
     installed_at = (Get-Date).ToUniversalTime().ToString("o")
 }

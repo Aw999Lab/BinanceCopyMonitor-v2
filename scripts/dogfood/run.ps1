@@ -24,6 +24,7 @@ $RunsRoot = Join-Path $RepoRoot "dogfood-runs"
 New-Item -ItemType Directory -Force -Path $RunsRoot | Out-Null
 
 . (Join-Path $PSScriptRoot "lib\concurrency.ps1")
+. (Join-Path $PSScriptRoot "lib\cleanup.ps1")
 if ($useSandbox -and (Test-AiUserLockActive -RepoRoot $RepoRoot)) {
     Write-Host "BLOCKED: Active AI User session lock detected (.ai-user.lock). Skipping overlapping run." -ForegroundColor Yellow
     exit 2
@@ -272,6 +273,7 @@ try {
         Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port
     }
     try {
+        Clear-DogfoodStaleArtifacts -RunsRoot $RunsRoot -ExcludeRunDirs @($RunDir)
         $timestampDirs = Get-ChildItem -LiteralPath $RunsRoot -Directory -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -match '^\d{8}-\d{6}$' } |
             Sort-Object Name -Descending
