@@ -362,4 +362,41 @@ describe('AcademyView context persistence and reader scroll restoration (#352)',
     expect(screen.getByRole('tab', { name: '全部 12 课' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.queryByText(/回答正确：|解析提示：/)).not.toBeInTheDocument();
   });
+
+  it('auto-focuses first matching lesson and scopes prev/next navigation during search, and persists quizSelection across remount (#480)', async () => {
+    window.localStorage?.removeItem('bcm_academy_completed_v1');
+    const user = userEvent.setup();
+    const { unmount } = render(<AcademyView onNavigateTarget={vi.fn()} />);
+
+    // Initially on 第 01 课; search "强平" (Lesson 01 does not match) -> must auto-switch highlight & reader to first match (第 03 课)
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('等比跟单精度陷阱');
+    const searchInput = screen.getByLabelText('离线搜索交易学院课程');
+    await user.type(searchInput, '强平');
+
+    const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
+    const firstMatchTab = within(syllabus).getByRole('tab', { name: /第 03 课/ });
+    expect(firstMatchTab).toHaveAttribute('aria-selected', 'true');
+    expect(firstMatchTab).toHaveClass('active');
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('识别操作时间线');
+
+    // Clicking 下一课 jumps to next search hit (第 05 课), NOT 第 04 课
+    await user.click(screen.getByRole('button', { name: '下一课' }));
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('杠杆第一口径');
+
+    // Switch to 第 10 课, answer quiz, and remount -> quizSelection & feedback must persist
+    await user.click(within(syllabus).getByRole('tab', { name: /第 10 课/ }));
+    await user.click(screen.getByRole('button', { name: /B\. 要么设在磁吸带外侧并缩小仓位/ }));
+    expect(screen.getByText(/回答正确：/)).toBeInTheDocument();
+    unmount();
+
+    render(
+      <AcademyView
+        onNavigateTarget={vi.fn()}
+        initialContext={{ selectedId: 'lesson-10' }}
+      />,
+    );
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('CoinGlass 8 档强平磁吸带');
+    expect(screen.getByText(/回答正确：/)).toBeInTheDocument();
+    window.localStorage?.removeItem('bcm_academy_completed_v1');
+  });
 });

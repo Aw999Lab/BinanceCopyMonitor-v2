@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { defaultBridge } from '../../bridge/client';
 import { DEMO_SQUARE_POSTS } from '../../bridge/demoFixtures';
-import type { BcmBridge, SquarePost } from '../../bridge/types';
+import type { BcmBridge, SquarePost, WatchedSquareCreatorRecord } from '../../bridge/types';
 import { createTickerStore } from '../../stores/tickerStore';
 import { SquareView } from './SquareView';
 
@@ -436,5 +436,117 @@ describe('SquareView security, detail images, cross-tab coin filter, live ticker
     expect(callsDuringSearch).toBeLessThanOrEqual(4);
 
     formatSpy.mockRestore();
+  }, 15000);
+
+  it('clears stale creator filter when removing watched creator, refreshes watched without wiping multi-page Discover feed, and shows lightbox fallback on broken image (#480)', async () => {
+    const user = userEvent.setup();
+    let watched: WatchedSquareCreatorRecord[] = [
+      {
+        author_id: 'uid-btc-1',
+        username: 'btc_alpha',
+        author_name: 'BTC观测站',
+        avatar_url: null,
+        alerts_enabled: true,
+        phone_call_enabled: false,
+        last_seen_post_id: null,
+        last_seen_post_ts: null,
+        added_at_ms: 1,
+      },
+      {
+        author_id: 'uid-btc-2',
+        username: 'btc_beta',
+        author_name: '趋势猎手',
+        avatar_url: null,
+        alerts_enabled: true,
+        phone_call_enabled: false,
+        last_seen_post_id: null,
+        last_seen_post_ts: null,
+        added_at_ms: 2,
+      },
+    ];
+    const page2Post: SquarePost = {
+      ...BTC_POST_2,
+      id: 'sq-discover-p2',
+      body: '发现流第二页独有帖子内容',
+    };
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockImplementation(async (q) => {
+        if (q.page_index === 2) {
+          return { posts: [page2Post], has_more: false, fetched_at_ms: 2 };
+        }
+        return { posts: [BTC_POST_1, BTC_POST_2], has_more: true, fetched_at_ms: 1 };
+      }),
+      listCachedSquarePosts: vi.fn().mockResolvedValue([BTC_POST_1, BTC_POST_2]),
+      removeWatchedSquareCreator: vi.fn().mockImplementation(async (authorId: string) => {
+        watched = watched.filter((c) => c.author_id !== authorId);
+        return watched;
+      }),
+    };
+
+    const React = await import('react');
+    const contextHistory: Array<{ pageIndex: number; feedFetchedAtMs?: number }> = [];
+    const onContextSpy = vi.fn((ctx) => {
+      contextHistory.push({ pageIndex: ctx.pageIndex, feedFetchedAtMs: ctx.feedFetchedAtMs });
+    });
+    const WrapperWithCtx = () => {
+      const [creators, setCreators] = React.useState(watched);
+      return (
+        <SquareView
+          bridge={bridge}
+          watchedCreators={creators}
+          bookmarks={[]}
+          cachedPosts={[BTC_POST_1, BTC_POST_2]}
+          liveNewPosts={[]}
+          onContextChange={onContextSpy}
+          onRefreshWatchedCreators={setCreators}
+          onRefreshBookmarks={vi.fn()}
+          onJumpToFuturesChart={vi.fn()}
+          proxyMode={{ kind: 'direct_first_auto' }}
+        />
+      );
+    };
+    render(<WrapperWithCtx />);
+
+    // 1) Load page 2 in Discover
+    await screen.findByText(/日线级别放量突破/);
+    await user.click(screen.getByRole('button', { name: '加载更多动态' }));
+    expect(await screen.findByText(/发现流第二页独有帖子内容/)).toBeInTheDocument();
+
+    // 2) Switch to Watched tab and refresh -> Discover's page-2 post must NOT be wiped
+    const leftNav = screen.getByRole('complementary', { name: '广场导航栏' });
+    await user.click(within(leftNav).getByRole('tab', { name: /监控/ }));
+    await user.click(screen.getByRole('button', { name: '刷新动态' }));
+    await waitFor(() => expect(bridge.listCachedSquarePosts).toHaveBeenCalled());
+
+    // 2b) When live querySquareFeed fails on Watched refresh while SQLite cache succeeds, surface error AND keep cached posts
+    (bridge.querySquareFeed as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('network timeout'));
+    await user.click(screen.getByRole('button', { name: '刷新动态' }));
+    expect(await screen.findByText(/拉取广场动态失败：/)).toBeInTheDocument();
+    expect(screen.getByText(/回踩支撑位观察/)).toBeInTheDocument();
+
+    // 3) Select creator chip 'BTC观测站', then remove 'BTC观测站' from sidebar -> filter clears and '趋势猎手' post stays visible (no fake blank)
+    await user.click(screen.getByRole('button', { name: 'BTC观测站' }));
+    expect(screen.queryByText(/回踩支撑位观察/)).not.toBeInTheDocument();
+    const removeBtns = screen.getAllByRole('button', { name: '移除' });
+    await user.click(removeBtns[0]);
+    expect(await screen.findByText(/回踩支撑位观察/)).toBeInTheDocument();
+
+    // 4) Switch back to Discover -> page 2 post AND non-zero feedFetchedAtMs are still preserved
+    await user.click(within(leftNav).getByRole('tab', { name: '发现' }));
+    expect(await screen.findByText(/发现流第二页独有帖子内容/)).toBeInTheDocument();
+    await waitFor(() => {
+      const last = contextHistory[contextHistory.length - 1];
+      expect(last?.pageIndex).toBe(2);
+      expect(last?.feedFetchedAtMs ?? 0).toBeGreaterThan(0);
+    });
+
+    // 5) Open lightbox and trigger img onError -> graceful fallback renders instead of broken img
+    await user.click(screen.getByRole('button', { name: '查看大图 1' }));
+    const bigImg = await screen.findByAltText('大图 1');
+    fireEvent.error(bigImg);
+    expect(screen.queryByAltText('大图 1')).not.toBeInTheDocument();
+    expect(await screen.findByText(/图片加载失败/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '关闭' }));
   }, 15000);
 });

@@ -2459,19 +2459,25 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const baseCanvasDrawnTailRef = useRef<KlineBar | null>(null);
   const touchDragRef = useRef<{
     active: boolean;
-    mode: 'pan' | 'pinch';
+    mode: 'pan' | 'pinch' | 'crosshair';
     startX: number;
+    startY: number;
     startOffset: number;
     startDist: number;
     startVisibleCount: number;
+    moved: boolean;
   }>({
     active: false,
     mode: 'pan',
     startX: 0,
+    startY: 0,
     startOffset: 0,
     startDist: 0,
     startVisibleCount: 80,
+    moved: false,
   });
+  const touchLongPressTimerRef = useRef<number | null>(null);
+  const [fontReadySeq, setFontReadySeq] = useState(0);
   const [ohlcHudHeight, setOhlcHudHeight] = useState<number>(0);
   const [devicePixelRatio, setDevicePixelRatio] = useState<number>(() =>
     getClampedDevicePixelRatio(),
@@ -4004,6 +4010,27 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  useEffect(() => {
+    if (typeof document === 'undefined' || !document.fonts) return;
+    let cancelled = false;
+    const fontSet = document.fonts;
+    const onFontsLoaded = () => {
+      if (!cancelled) {
+        setFontReadySeq((n) => n + 1);
+      }
+    };
+    void fontSet.ready?.then(onFontsLoaded).catch(() => {});
+    fontSet.addEventListener?.('loadingdone', onFontsLoaded);
+    return () => {
+      cancelled = true;
+      fontSet.removeEventListener?.('loadingdone', onFontsLoaded);
+      if (touchLongPressTimerRef.current !== null) {
+        window.clearTimeout(touchLongPressTimerRef.current);
+        touchLongPressTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // Base K-line canvas: redraws only on historical/closed bar, overlay-line, theme, or size changes — never on 12.5 Hz trade ticks or crosshair
   useEffect(() => {
     const cvs = canvasRef.current;
@@ -4413,6 +4440,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     chartViewportSize,
     ohlcHudHeight,
     devicePixelRatio,
+    fontReadySeq,
   ]);
 
   // Incremental live tail-bar patch on base canvas: redraws ONLY the clipped rightmost slot on 12.5 Hz trade ticks
@@ -4985,6 +5013,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     crosshairEnabled,
     chartViewportSize,
     devicePixelRatio,
+    fontReadySeq,
   ]);
 
   // Benchmark trader & symbol-aware proportional copy sizing (aggregates Hedge Long+Short legs)
@@ -5813,16 +5842,24 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 }
               }}
               onTouchStart={(e) => {
+                if (touchLongPressTimerRef.current !== null) {
+                  window.clearTimeout(touchLongPressTimerRef.current);
+                  touchLongPressTimerRef.current = null;
+                }
                 if (e.touches.length === 2) {
                   const dx = e.touches[0].clientX - e.touches[1].clientX;
                   const dy = e.touches[0].clientY - e.touches[1].clientY;
+                  setHoverIdx(null);
+                  setHoverY(null);
                   touchDragRef.current = {
                     active: true,
                     mode: 'pinch',
                     startX: 0,
+                    startY: 0,
                     startOffset: panOffset,
                     startDist: Math.max(10, Math.hypot(dx, dy)),
                     startVisibleCount: visibleCountRef.current,
+                    moved: false,
                   };
                   return;
                 }
@@ -5830,18 +5867,43 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   touchDragRef.current.active = false;
                   return;
                 }
+                const touch = e.touches[0];
+                const rect = (canvasRef.current ?? e.currentTarget).getBoundingClientRect();
+                const plotW = Math.max(120, rect.width - 72);
+                const { candlePlotW } = computeChartPlotGeometry(plotW);
+                const relX = touch.clientX - rect.left;
+                const relY = Number.isFinite(touch.clientY) ? touch.clientY - rect.top : rect.height * 0.5;
+                if (crosshairEnabled && relX >= 0 && relX <= candlePlotW && visibleBars.length > 0) {
+                  const idx = Math.min(
+                    visibleBars.length - 1,
+                    Math.max(0, Math.floor((relX / candlePlotW) * visibleBars.length)),
+                  );
+                  setHoverIdx(idx);
+                  setHoverY(relY);
+                }
                 touchDragRef.current = {
                   active: true,
                   mode: 'pan',
-                  startX: e.touches[0].clientX,
+                  startX: touch.clientX,
+                  startY: Number.isFinite(touch.clientY) ? touch.clientY : 0,
                   startOffset: panOffset,
                   startDist: 0,
                   startVisibleCount: visibleCountRef.current,
+                  moved: false,
                 };
+                if (typeof window !== 'undefined') {
+                  touchLongPressTimerRef.current = window.setTimeout(() => {
+                    touchLongPressTimerRef.current = null;
+                    if (touchDragRef.current.active && !touchDragRef.current.moved) {
+                      touchDragRef.current.mode = 'crosshair';
+                    }
+                  }, 250);
+                }
               }}
               onTouchMove={(e) => {
                 if (!touchDragRef.current.active) return;
-                if (touchDragRef.current.mode === 'pinch' && e.touches.length === 2) {
+                if (touchDragRef.current.mode === 'pinch') {
+                  if (e.touches.length !== 2) return;
                   const dx = e.touches[0].clientX - e.touches[1].clientX;
                   const dy = e.touches[0].clientY - e.touches[1].clientY;
                   const dist = Math.max(10, Math.hypot(dx, dy));
@@ -5852,10 +5914,32 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   return;
                 }
                 if (e.touches.length !== 1 || visibleBars.length === 0) return;
+                const touch = e.touches[0];
                 const rect = (canvasRef.current ?? e.currentTarget).getBoundingClientRect();
                 const plotW = Math.max(120, rect.width - 72);
                 const { candlePlotW } = computeChartPlotGeometry(plotW);
-                const dx = e.touches[0].clientX - touchDragRef.current.startX;
+                const relX = touch.clientX - rect.left;
+                const relY = Number.isFinite(touch.clientY) ? touch.clientY - rect.top : rect.height * 0.5;
+                if (crosshairEnabled && relX >= 0 && relX <= candlePlotW) {
+                  const idx = Math.min(
+                    visibleBars.length - 1,
+                    Math.max(0, Math.floor((relX / candlePlotW) * visibleBars.length)),
+                  );
+                  setHoverIdx(idx);
+                  setHoverY(relY);
+                }
+                const dx = touch.clientX - touchDragRef.current.startX;
+                const dy = (Number.isFinite(touch.clientY) ? touch.clientY : 0) - touchDragRef.current.startY;
+                if (!touchDragRef.current.moved && Math.hypot(dx, dy) > 6) {
+                  touchDragRef.current.moved = true;
+                  if (touchLongPressTimerRef.current !== null) {
+                    window.clearTimeout(touchLongPressTimerRef.current);
+                    touchLongPressTimerRef.current = null;
+                  }
+                }
+                if (touchDragRef.current.mode === 'crosshair') {
+                  return;
+                }
                 const barShift = Math.round((dx / candlePlotW) * visibleBars.length);
                 const maxOff = Math.max(0, klines.length - visibleCount);
                 setPanOffset(
@@ -5863,12 +5947,27 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 );
               }}
               onTouchEnd={(e) => {
+                if (touchLongPressTimerRef.current !== null) {
+                  window.clearTimeout(touchLongPressTimerRef.current);
+                  touchLongPressTimerRef.current = null;
+                }
+                if (touchDragRef.current.mode === 'pinch' && e.touches.length < 2) {
+                  touchDragRef.current.active = false;
+                }
                 if (e.touches.length === 0) {
                   touchDragRef.current.active = false;
+                  setHoverIdx(null);
+                  setHoverY(null);
                 }
               }}
               onTouchCancel={() => {
+                if (touchLongPressTimerRef.current !== null) {
+                  window.clearTimeout(touchLongPressTimerRef.current);
+                  touchLongPressTimerRef.current = null;
+                }
                 touchDragRef.current.active = false;
+                setHoverIdx(null);
+                setHoverY(null);
               }}
             >
               <canvas

@@ -72,6 +72,7 @@ function sanitizeScrollTop(raw: unknown): number {
 interface AcademyStorageEnvelope {
   version: number;
   completedIds: string[];
+  quizSelection?: Record<string, number>;
 }
 
 function sanitizeCompletedIds(rawList: unknown[]): string[] {
@@ -105,49 +106,69 @@ function filterAcademyLessons(
   });
 }
 
-export function parseCompletedIdsRaw(raw: string | null): {
+export function parseAcademyStorageRaw(raw: string | null): {
   ids: string[];
+  quizSelection: Record<string, number>;
   parseFailed: boolean;
 } {
-  if (!raw) return { ids: [], parseFailed: false };
+  if (!raw) return { ids: [], quizSelection: {}, parseFailed: false };
   try {
     const parsed: unknown = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      return { ids: sanitizeCompletedIds(parsed), parseFailed: false };
+      return { ids: sanitizeCompletedIds(parsed), quizSelection: {}, parseFailed: false };
     }
     if (
       parsed &&
       typeof parsed === 'object' &&
       Array.isArray((parsed as Partial<AcademyStorageEnvelope>).completedIds)
     ) {
+      const env = parsed as Partial<AcademyStorageEnvelope>;
       return {
-        ids: sanitizeCompletedIds((parsed as AcademyStorageEnvelope).completedIds),
+        ids: sanitizeCompletedIds(env.completedIds ?? []),
+        quizSelection: sanitizeQuizSelection(env.quizSelection),
         parseFailed: false,
       };
     }
-    return { ids: [], parseFailed: true };
+    return { ids: [], quizSelection: {}, parseFailed: true };
   } catch {
-    return { ids: [], parseFailed: true };
+    return { ids: [], quizSelection: {}, parseFailed: true };
   }
 }
 
-function loadCompletedIdsState(profile?: string | null): { ids: string[]; parseFailed: boolean } {
+export function parseCompletedIdsRaw(raw: string | null): {
+  ids: string[];
+  parseFailed: boolean;
+} {
+  const parsed = parseAcademyStorageRaw(raw);
+  return { ids: parsed.ids, parseFailed: parsed.parseFailed };
+}
+
+function loadAcademyStorageState(profile?: string | null): {
+  ids: string[];
+  quizSelection: Record<string, number>;
+  parseFailed: boolean;
+} {
   if (typeof window === 'undefined' || !window.localStorage) {
-    return { ids: [], parseFailed: false };
+    return { ids: [], quizSelection: {}, parseFailed: false };
   }
   try {
-    return parseCompletedIdsRaw(window.localStorage.getItem(getAcademyStorageKey(profile)));
+    return parseAcademyStorageRaw(window.localStorage.getItem(getAcademyStorageKey(profile)));
   } catch {
-    return { ids: [], parseFailed: true };
+    return { ids: [], quizSelection: {}, parseFailed: true };
   }
 }
 
-function saveCompletedIds(ids: string[], profile?: string | null): boolean {
+function saveAcademyStorageState(
+  ids: string[],
+  quizSelection: Record<string, number>,
+  profile?: string | null,
+): boolean {
   if (typeof window === 'undefined' || !window.localStorage) return false;
   try {
     const payload: AcademyStorageEnvelope = {
       version: ACADEMY_STORAGE_VERSION,
       completedIds: sanitizeCompletedIds(ids),
+      quizSelection: sanitizeQuizSelection(quizSelection),
     };
     window.localStorage.setItem(getAcademyStorageKey(profile), JSON.stringify(payload));
     return true;
@@ -172,11 +193,15 @@ export const AcademyView = memo(function AcademyView({
   const [selectedId, setSelectedId] = useState<string>(() =>
     sanitizeSelectedId(initialContext?.selectedId),
   );
-  const initialStorageRef = useRef<{ ids: string[]; parseFailed: boolean } | null>(null);
+  const initialStorageRef = useRef<{
+    ids: string[];
+    quizSelection: Record<string, number>;
+    parseFailed: boolean;
+  } | null>(null);
   if (initialStorageRef.current === null) {
     initialStorageRef.current = storageProfileReady
-      ? loadCompletedIdsState(storageProfile)
-      : { ids: [], parseFailed: false };
+      ? loadAcademyStorageState(storageProfile)
+      : { ids: [], quizSelection: {}, parseFailed: false };
   }
   const [completedIds, setCompletedIds] = useState<string[]>(() => initialStorageRef.current!.ids);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
@@ -187,9 +212,11 @@ export const AcademyView = memo(function AcademyView({
     added: new Set(),
     removed: new Set(),
   });
-  const [quizSelection, setQuizSelection] = useState<Record<string, number>>(() =>
-    sanitizeQuizSelection(initialContext?.quizSelection),
-  );
+  const pendingQuizDeltaRef = useRef<Record<string, number>>({});
+  const [quizSelection, setQuizSelection] = useState<Record<string, number>>(() => ({
+    ...initialStorageRef.current!.quizSelection,
+    ...sanitizeQuizSelection(initialContext?.quizSelection),
+  }));
   const syllabusRef = useRef<HTMLElement | null>(null);
   const readerRef = useRef<HTMLElement | null>(null);
   const readerScrollTopRef = useRef<number>(sanitizeScrollTop(initialContext?.readerScrollTop));
@@ -240,43 +267,55 @@ export const AcademyView = memo(function AcademyView({
     const targetKey = getAcademyStorageKey(storageProfile);
     if (hydratedAcademyKeyRef.current === targetKey) return;
     hydratedAcademyKeyRef.current = targetKey;
-    const baseIds = loadCompletedIdsState(storageProfile).ids;
+    const baseState = loadAcademyStorageState(storageProfile);
     const { added, removed } = pendingToggleDeltaRef.current;
-    if (added.size === 0 && removed.size === 0) {
+    const pendingQuiz = pendingQuizDeltaRef.current;
+    const hasPendingQuiz = Object.keys(pendingQuiz).length > 0;
+    if (added.size === 0 && removed.size === 0 && !hasPendingQuiz) {
       if (!userMutatedRef.current) {
-        setCompletedIds(baseIds);
+        setCompletedIds(baseState.ids);
+        setQuizSelection((prev) => ({ ...baseState.quizSelection, ...prev }));
       }
       return;
     }
     const merged = sanitizeCompletedIds([
-      ...baseIds.filter((id) => !removed.has(id)),
+      ...baseState.ids.filter((id) => !removed.has(id)),
       ...added,
     ]);
+    const mergedQuiz = sanitizeQuizSelection({
+      ...baseState.quizSelection,
+      ...pendingQuiz,
+    });
     pendingToggleDeltaRef.current = { added: new Set(), removed: new Set() };
+    pendingQuizDeltaRef.current = {};
     userMutatedRef.current = true;
     setCompletedIds(merged);
+    setQuizSelection(mergedQuiz);
   }, [storageProfile, storageProfileReady]);
 
   useEffect(() => {
     if (!userMutatedRef.current || !storageProfileReady) {
       return;
     }
-    const ok = saveCompletedIds(completedIds, storageProfile);
+    const ok = saveAcademyStorageState(completedIds, quizSelection, storageProfile);
     setStorageWarning(
       ok
         ? null
         : '本地学习进度保存失败（存储空间受限或已禁用），本次已完成课程仅在当前会话保留',
     );
-  }, [completedIds, storageProfile, storageProfileReady]);
+  }, [completedIds, quizSelection, storageProfile, storageProfileReady]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const targetKey = getAcademyStorageKey(storageProfile);
     const onStorage = (ev: StorageEvent) => {
       if (ev.key !== targetKey) return;
-      const incoming = parseCompletedIdsRaw(ev.newValue);
+      const incoming = parseAcademyStorageRaw(ev.newValue);
       if (incoming.parseFailed) return;
       setCompletedIds((prev) => sanitizeCompletedIds([...prev, ...incoming.ids]));
+      if (Object.keys(incoming.quizSelection).length > 0) {
+        setQuizSelection((prev) => ({ ...incoming.quizSelection, ...prev }));
+      }
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
@@ -290,15 +329,33 @@ export const AcademyView = memo(function AcademyView({
   const activeLesson = useMemo(() => {
     return (
       filteredLessons.find((l) => l.id === selectedId) ??
+      filteredLessons[0] ??
       ACADEMY_LESSONS.find((l) => l.id === selectedId) ??
       ACADEMY_LESSONS[0]
     );
   }, [filteredLessons, selectedId]);
 
+  const prevActiveLessonIdRef = useRef<string>(activeLesson.id);
   useEffect(() => {
     if (!didMountRef.current) {
       didMountRef.current = true;
+      prevActiveLessonIdRef.current = activeLesson.id;
       return;
+    }
+    if (prevActiveLessonIdRef.current !== activeLesson.id) {
+      prevActiveLessonIdRef.current = activeLesson.id;
+      readerScrollTopRef.current = 0;
+      contextSnapshotRef.current = {
+        ...contextSnapshotRef.current,
+        readerScrollTop: 0,
+      };
+      onContextChangeRef.current?.(contextSnapshotRef.current);
+      if (readerRef.current) {
+        if (typeof readerRef.current.scrollTo === 'function') {
+          readerRef.current.scrollTo(0, 0);
+        }
+        readerRef.current.scrollTop = 0;
+      }
     }
     scrollItemIntoContainerView(
       syllabusRef.current,
@@ -699,9 +756,16 @@ export const AcademyView = memo(function AcademyView({
                   <button
                     key={opt}
                     type="button"
-                    onClick={() =>
-                      setQuizSelection((prev) => ({ ...prev, [activeLesson.id]: idx }))
-                    }
+                    onClick={() => {
+                      userMutatedRef.current = true;
+                      if (
+                        !storageProfileReady ||
+                        hydratedAcademyKeyRef.current !== getAcademyStorageKey(storageProfile)
+                      ) {
+                        pendingQuizDeltaRef.current[activeLesson.id] = idx;
+                      }
+                      setQuizSelection((prev) => ({ ...prev, [activeLesson.id]: idx }));
+                    }}
                     style={{
                       textAlign: 'left',
                       padding: '10px 12px',
