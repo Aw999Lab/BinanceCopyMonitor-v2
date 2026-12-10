@@ -53,26 +53,6 @@ function Test-CdpListening {
     }
 }
 
-function Get-RecentCrashEvents {
-    param([string]$TargetExeName, [datetime]$Since)
-    $events = @()
-    try {
-        $raw = Get-WinEvent -FilterHashtable @{
-            LogName = 'Application'
-            StartTime = $Since
-        } -ErrorAction SilentlyContinue | Where-Object {
-            ($_.ProviderName -in @('Application Error', 'Windows Error Reporting', '.NET Runtime')) -and
-            ($_.Message -match [regex]::Escape($TargetExeName) -or $_.Message -match 'binance-copy-monitor')
-        } | Select-Object -First 5
-        foreach ($ev in $raw) {
-            $events += "[$($ev.TimeCreated.ToString('o'))] $($ev.ProviderName) (Id=$($ev.Id)): $($ev.Message -replace '\s+', ' ')"
-        }
-    } catch {
-        # Ignore event log permission restrictions
-    }
-    return $events
-}
-
 if ($Sandbox -and -not $ForceRestart -and -not $StopAfterSmoke) {
     $existingInst = Get-SandboxInstance -RepoRoot $RepoRoot
     $existing = Get-SandboxProcess -RepoRoot $RepoRoot
@@ -84,13 +64,13 @@ if ($Sandbox -and -not $ForceRestart -and -not $StopAfterSmoke) {
             exit 0
         }
         Write-Warning "Existing sandbox instance CDP check failed: $checkOut"
-    } elseif ($existing) {
-        Write-Host "==> Stopping mismatched/stale sandbox instance (PID=$($existing.Id)) before launching $ExePath on port $Port..." -ForegroundColor Yellow
-        Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port
     }
+    # Always clear orphaned msedgewebview2.exe / stale sandbox processes holding webview2-$Port before launching fresh (#410, #435)
+    Write-Host "==> Stopping any stale/orphaned sandbox or WebView2 processes on port $Port before launching $ExePath..." -ForegroundColor Yellow
+    Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port
 }
 
-if ($ForceRestart -and $Sandbox) {
+if ($Sandbox -and ($ForceRestart -or $StopAfterSmoke)) {
     Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port
 }
 
@@ -188,7 +168,7 @@ function Stop-SmokeTargetAndWebView {
     if ($AppProc -and (-not $AppProc.HasExited)) {
         Stop-Process -Id $AppProc.Id -Force -ErrorAction SilentlyContinue
     }
-    $wvPattern = "dogfood-runs[\\/]webview2-{0}" -f $TargetPort
+    $wvPattern = "dogfood-runs[\\/]webview2-{0}(?:[\\/\s`"']|$)" -f $TargetPort
     $wvProcs = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match $wvPattern })
     foreach ($wv in $wvProcs) {
@@ -233,7 +213,7 @@ try {
             -RedirectStandardError $stderrFile `
             -PassThru
         if ($Sandbox -and -not $StopAfterSmoke -and $proc) {
-            Write-SandboxInstance -RepoRoot $RepoRoot -ProcessId $proc.Id -Port $Port -ExePath $ExePath
+            Write-SandboxInstance -RepoRoot $RepoRoot -ProcessId $proc.Id -Port $Port -ExePath $ExePath -StdoutLog $stdoutFile -StderrLog $stderrFile
         }
     } finally {
         if ($null -eq $prevWebViewArgs) {

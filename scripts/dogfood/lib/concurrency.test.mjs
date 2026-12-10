@@ -715,3 +715,68 @@ describe.skipIf(!PWSH_BIN)('cross-platform dogfood lock TTL (30m), fail-closed r
     }
   }, 45000);
 });
+
+describe('dogfood sandbox exit diagnostics & orphan cleanup (#410, #435)', () => {
+  it.skipIf(!PWSH_BIN)('persists stdout/stderr log paths in sandbox-instance.json and extracts panic diagnostics via Get-SandboxExitDiagnostics', () => {
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-exit-diag-'));
+    try {
+      const tmpLogDir = path.join(tmpRepo, 'dogfood-runs', 'tmp');
+      fs.mkdirSync(tmpLogDir, { recursive: true });
+      const stdoutLog = path.join(tmpLogDir, 'smoke-test.stdout.log');
+      const stderrLog = path.join(tmpLogDir, 'smoke-test.stderr.log');
+      fs.writeFileSync(stdoutLog, 'boot ok\nlistening on 9333\n', 'utf8');
+      const backtraceLines = Array.from({ length: 25 }, (_, i) => `   ${i}: frame_${i}`).join('\n');
+      fs.writeFileSync(
+        stderrLog,
+        `thread 'main' panicked at crates/bcm-app/src/lib.rs:123: oops\nstack backtrace:\n${backtraceLines}\n`,
+        'utf8',
+      );
+      const exePath = path.join(tmpRepo, 'dogfood-runs', 'bin', 'v0.5.26', 'binance-copy-monitor.exe');
+
+      const psCmd = `
+        $ErrorActionPreference = 'Stop';
+        . '${escapePsSingleQuote(scriptPath)}';
+        Write-SandboxInstance -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -ProcessId 4242 -Port 9333 -ExePath '${escapePsSingleQuote(exePath)}' -StdoutLog '${escapePsSingleQuote(stdoutLog)}' -StderrLog '${escapePsSingleQuote(stderrLog)}';
+        $diag = Get-SandboxExitDiagnostics -RepoRoot '${escapePsSingleQuote(tmpRepo)}' -Port 9333;
+        $diag | ConvertTo-Json -Compress
+      `;
+      const res = spawnSync(PWSH_BIN, ['-NoProfile', '-Command', psCmd], {
+        encoding: 'utf8',
+        timeout: 35000,
+      });
+
+      expect(res.status, res.stderr || res.stdout).toBe(0);
+      const parsed = JSON.parse((res.stdout || '').trim());
+      expect(parsed.HasPanic).toBe(true);
+      expect(parsed.HasCrash).toBe(false);
+      expect(parsed.LastPid).toBe(4242);
+      expect(parsed.Summary).toMatch(/panicked at/);
+      expect(parsed.Summary).toMatch(/listening on 9333/);
+      // Never leak raw PID into Summary (which is posted to GitHub Issues)
+      expect(parsed.Summary).not.toMatch(/4242|lastPid/i);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('cleans up orphaned webview2/sandbox processes on relaunch even when main PID exited and guards run.ps1 interference/diagnostics', () => {
+    const launchPs1 = fs.readFileSync(path.join(DOGFOOD_DIR, 'launch-smoke.ps1'), 'utf8');
+    const runPs1 = fs.readFileSync(path.join(DOGFOOD_DIR, 'run.ps1'), 'utf8');
+    const concPs1 = fs.readFileSync(path.join(LIB_DIR, 'concurrency.ps1'), 'utf8');
+
+    // launch-smoke must stop orphaned webview2/sandbox processes whenever reuse did not succeed, not only `elseif ($existing)`
+    expect(launchPs1).not.toMatch(/\}\s*elseif\s*\(\$existing\)\s*\{[\s\S]{0,200}Stop-SandboxProcess/);
+    expect(launchPs1).toContain('Write-SandboxInstance -RepoRoot $RepoRoot -ProcessId $proc.Id -Port $Port -ExePath $ExePath -StdoutLog $stdoutFile -StderrLog $stderrFile');
+
+    // concurrency.ps1 must guard Get-WinEvent / Win32_Process calls and provide Get-SandboxExitDiagnostics
+    expect(concPs1).toContain('function Get-SandboxExitDiagnostics');
+    expect(concPs1).toContain('function Get-RecentCrashEvents');
+    expect(launchPs1).toContain('Get-RecentCrashEvents');
+
+    // run.ps1 must check mid-run concurrent interference (BLOCKED exit 2 only when no panic/crash) and attach exit diagnostics
+    expect(runPs1).toContain('Get-SandboxExitDiagnostics');
+    expect(runPs1).toContain('HasCrash');
+    expect(runPs1).toMatch(/Test-AiUserLockActive[\s\S]{0,400}exit 2/);
+  });
+});

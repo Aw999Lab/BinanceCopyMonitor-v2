@@ -30,6 +30,8 @@ const SECRET_QUERY_RE = /((?:\b[A-Za-z0-9_]*[_-])?(?:signature|api[_-]?key|secre
 const API_HEADER_RE = /(\b(?:X-MBX-APIKEY|CG-API-KEY)["']?\s*[:=]\s*["']?)[^\s"'<>]+/gi;
 const BEARER_TOKEN_RE = /(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi;
 const FEISHU_WEBHOOK_RE = /(https:\/\/open\.(?:feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/)[^\s"'<>]+/gi;
+const PID_KV_RE = /(\b(?:last)?pid\s*[:=]\s*)\d+\b/gi;
+const PROCESS_ID_RE = /(\bProcess\s+ID\s*:\s*)(?:0x[0-9a-f]+|\d+)\b/gi;
 
 export function redactHomePaths(text, opts = {}) {
   if (text == null) {
@@ -97,5 +99,7 @@ export function redact(text, opts = {}) {
     .replace(FEISHU_WEBHOOK_RE, '$1<redacted>')
     .replace(BEARER_TOKEN_RE, '$1<redacted>')
     .replace(API_HEADER_RE, '$1<redacted>')
-    .replace(SECRET_QUERY_RE, '$1<redacted>');
+    .replace(SECRET_QUERY_RE, '$1<redacted>')
+    .replace(PID_KV_RE, '$1<n>')
+    .replace(PROCESS_ID_RE, '$1<n>');
 }

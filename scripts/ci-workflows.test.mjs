@@ -128,6 +128,14 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(verifyMacosBlock).not.toContain('ci-linux');
     expect(verifyMacosBlock).not.toContain('matrix.arch');
 
+    const releaseYml = fs
+      .readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8')
+      .replace(/\r\n/g, '\n');
+    const releaseMacosBlock = releaseYml.match(/build-macos:[\s\S]*?(?=\n\s{2}build-linux:)/)?.[0] || '';
+    expect(releaseMacosBlock).toContain('runs-on: ${{ matrix.os }}');
+    expect(releaseMacosBlock).toMatch(/arch:\s*arm64[\s\S]*?target:\s*aarch64-apple-darwin[\s\S]*?os:\s*macos-latest/);
+    expect(releaseMacosBlock).toMatch(/arch:\s*amd64[\s\S]*?target:\s*x86_64-apple-darwin[\s\S]*?os:\s*macos-15-intel/);
+
     expect(ciYml).toContain('verify-android:');
     expect(ciYml).toContain('aarch64-linux-android');
     expect(ciYml).toContain(

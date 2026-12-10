@@ -17,8 +17,11 @@ function parseArgs(argv) {
   return args;
 }
 
-export function isBrowserConnectionLost(err, browser) {
+export function isBrowserConnectionLost(err, browser, page = null) {
   if (browser && typeof browser.isConnected === 'function' && !browser.isConnected()) {
+    return true;
+  }
+  if (page && typeof page.isClosed === 'function' && page.isClosed()) {
     return true;
   }
   const msg = err instanceof Error ? err.message : String(err || '');
@@ -85,7 +88,7 @@ export async function executeScenarios({
   let checkedPageCursor = 0;
 
   for (const entry of scenarioEntries) {
-    if (browser && typeof browser.isConnected === 'function' && !browser.isConnected()) {
+    if (isBrowserConnectionLost(null, browser, page)) {
       break;
     }
     const mod = entry.run ? entry : await import(pathToFileURL(entry.path).href);
@@ -141,13 +144,16 @@ export async function executeScenarios({
       });
     } catch (err) {
       const durationMs = Date.now() - t0;
+      const connectionLost = isBrowserConnectionLost(err, browser, page);
       const failShot = path.join(screenshotsDir, `${scenarioName}-FAIL.png`);
-      await page.bringToFront().catch((bringErr) => {
-        console.warn(`[run-scenarios] bringToFront failed for ${scenarioName}: ${bringErr instanceof Error ? bringErr.message : String(bringErr)}`);
-      });
-      await page.screenshot({ path: failShot, fullPage: false, timeout: 8000 }).catch((shotErr) => {
-        console.warn(`[run-scenarios] Failure screenshot failed for ${scenarioName}: ${shotErr instanceof Error ? shotErr.message : String(shotErr)}`);
-      });
+      if (!connectionLost) {
+        await page.bringToFront().catch((bringErr) => {
+          console.warn(`[run-scenarios] bringToFront failed for ${scenarioName}: ${bringErr instanceof Error ? bringErr.message : String(bringErr)}`);
+        });
+        await page.screenshot({ path: failShot, fullPage: false, timeout: 8000 }).catch((shotErr) => {
+          console.warn(`[run-scenarios] Failure screenshot failed for ${scenarioName}: ${shotErr instanceof Error ? shotErr.message : String(shotErr)}`);
+        });
+      }
       report.status = 'failed';
       report.scenarios.push({
         name: scenarioName,
@@ -155,10 +161,10 @@ export async function executeScenarios({
         status: 'failed',
         durationMs,
         error: err instanceof Error ? err.message : String(err),
-        screenshot: fs.existsSync(failShot) ? failShot : null,
+        screenshot: !connectionLost && fs.existsSync(failShot) ? failShot : null,
         consoleErrors: currentConsoleErrors.slice(cErrStart),
       });
-      if (isBrowserConnectionLost(err, browser)) {
+      if (connectionLost) {
         checkedConsoleCursor = currentConsoleErrors.length;
         checkedPageCursor = currentPageErrors.length;
         break;
