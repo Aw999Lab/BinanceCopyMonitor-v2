@@ -2378,6 +2378,12 @@ impl AppCoreState {
                 .map_err(|e| e.to_string())?;
             let trimmed = portfolio_id.trim();
             cache.retain(|w| w.portfolio_id != trimmed);
+            if let Ok(mut w) = self.latest_trader_snapshots.try_write() {
+                w.remove(trimmed);
+            }
+            if let Ok(mut w) = self.trader_snapshot_cache.try_write() {
+                w.retain(|(pid, _), _| pid != trimmed);
+            }
             cache.clone()
         };
         self.watched_traders_notify.notify_one();
@@ -3368,10 +3374,19 @@ pub async fn remove_watched_trader(
     portfolio_id: String,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedTraderRecord>, String> {
+    let trimmed = portfolio_id.trim().to_string();
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.remove_watched_trader_sync(&portfolio_id))
+    let pid_for_sync = trimmed.clone();
+    let res = tokio::task::spawn_blocking(move || st.remove_watched_trader_sync(&pid_for_sync))
         .await
-        .map_err(|e| format!("移除监控带单员任务异常: {e}"))?
+        .map_err(|e| format!("移除监控带单员任务异常: {e}"))??;
+    state.latest_trader_snapshots.write().await.remove(&trimmed);
+    state
+        .trader_snapshot_cache
+        .write()
+        .await
+        .retain(|(pid, _), _| pid != &trimmed);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -4218,6 +4233,8 @@ impl AppCoreState {
                         paper.refresh_equity();
                     }
                 }
+            } else {
+                paper.prune_last_bar_symbols(&clean.symbols);
             }
             self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
         }
@@ -7900,6 +7917,29 @@ mod tests {
         assert_eq!(
             sanitized[0].quote_post.as_ref().and_then(|q| q.author_avatar.as_deref()),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_save_strategy_config_prunes_removed_symbols_from_last_bar_open_time_ms() {
+        let state = AppCoreState::new_in_memory().expect("in-memory");
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.mark_bar_processed("BTCUSDT", 1_000_000);
+            paper.mark_bar_processed("DOGEUSDT", 1_000_000);
+        }
+        let mut cfg = state.strategy_config.read().await.clone();
+        cfg.symbols = vec!["BTCUSDT".into()];
+        state
+            .save_strategy_config_sync(cfg)
+            .await
+            .expect("save strategy config");
+
+        let paper = state.paper_portfolio.read().await;
+        assert!(paper.last_bar_open_time_ms.contains_key("BTCUSDT"));
+        assert!(
+            !paper.last_bar_open_time_ms.contains_key("DOGEUSDT"),
+            "removed symbol DOGEUSDT without open position must be pruned from last_bar_open_time_ms"
         );
     }
 }

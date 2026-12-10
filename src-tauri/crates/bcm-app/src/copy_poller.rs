@@ -35,6 +35,8 @@ pub(crate) enum SnapshotIpcKind {
     Full,
 }
 
+const MAX_FRAGMENT_COALESCER_ENTRIES: usize = 512;
+
 pub struct FragmentCoalescer {
     window_ms: i64,
     seen: Mutex<HashMap<String, i64>>,
@@ -57,6 +59,17 @@ impl FragmentCoalescer {
         }
         if guard.len() >= 64 {
             guard.retain(|_, &mut prev_ms| now_ms.saturating_sub(prev_ms) < self.window_ms);
+        }
+        while guard.len() >= MAX_FRAGMENT_COALESCER_ENTRIES && !guard.contains_key(key) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, &ts)| ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            } else {
+                break;
+            }
         }
         guard.insert(key.to_string(), now_ms);
         true
@@ -506,6 +519,13 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 };
                 if curr_snap.nickname == trader.portfolio_id && !trader.nickname.trim().is_empty() {
                     curr_snap.nickname = trader.nickname.clone();
+                }
+                if !state
+                    .list_watched_traders_cached()
+                    .iter()
+                    .any(|w| w.portfolio_id == trader.portfolio_id)
+                {
+                    continue;
                 }
 
                 let prev_persist_ms = last_db_persisted.get(&trader.portfolio_id).copied();
@@ -1064,6 +1084,21 @@ mod tests {
             alerts.len(),
             1,
             "seeded baseline must allow detecting subsequent position increases"
+        );
+    }
+
+    #[test]
+    fn test_fragment_coalescer_bounds_seen_under_burst_of_distinct_keys() {
+        let coalescer = FragmentCoalescer::new(15_000);
+        for i in 0..700 {
+            let key = format!("burst-key-{i}");
+            assert!(coalescer.should_dispatch_external(&key, 100_000 + i));
+        }
+        let guard = coalescer.seen.lock().unwrap();
+        assert!(
+            guard.len() <= 512,
+            "FragmentCoalescer::seen must stay capped under burst, got {}",
+            guard.len()
         );
     }
 }

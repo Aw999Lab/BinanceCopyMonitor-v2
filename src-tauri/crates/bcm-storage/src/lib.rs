@@ -258,6 +258,7 @@ impl Storage {
             "
             PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
+            PRAGMA journal_size_limit = 67108864;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
 
@@ -298,6 +299,9 @@ impl Storage {
                 updated_at_ms INTEGER NOT NULL
             );
 
+            CREATE INDEX IF NOT EXISTS idx_trader_snapshots_updated_desc
+                ON trader_snapshots (updated_at_ms DESC);
+
             CREATE TABLE IF NOT EXISTS kv_anomaly_config (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 json TEXT NOT NULL
@@ -308,6 +312,9 @@ impl Storage {
                 created_at_ms INTEGER NOT NULL,
                 rule_json TEXT NOT NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_price_alert_rules_created_desc
+                ON price_alert_rules (created_at_ms DESC);
 
             CREATE TABLE IF NOT EXISTS elf_anomalies (
                 id TEXT PRIMARY KEY,
@@ -734,20 +741,26 @@ impl Storage {
             serde_json::to_string(event).map_err(|e| StorageError::Json(e.to_string()))?;
         let channels_json = serde_json::to_string(delivered_channels)
             .map_err(|e| StorageError::Json(e.to_string()))?;
-        let conn = self.lock_conn()?;
-        conn.execute(
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.execute(
             "INSERT OR REPLACE INTO alert_logs (id, timestamp_ms, event_json, channels_json)
              VALUES (?1, ?2, ?3, ?4)",
             params![event.id, event.timestamp_ms, event_json, channels_json],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        let _ = conn.execute(
+        tx.execute(
             "DELETE FROM alert_logs
              WHERE id NOT IN (
                 SELECT id FROM alert_logs ORDER BY timestamp_ms DESC, rowid DESC LIMIT ?1
              )",
             params![MAX_ALERT_LOGS as i64],
-        );
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
     }
 
@@ -824,12 +837,17 @@ impl Storage {
 
     pub fn remove_watched_trader(&self, portfolio_id: &str) -> Result<(), StorageError> {
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM watched_traders WHERE portfolio_id = ?1",
-            params![portfolio_id.trim()],
-        )
-        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let pid = portfolio_id.trim();
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.execute("DELETE FROM watched_traders WHERE portfolio_id = ?1", params![pid])
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.execute("DELETE FROM trader_snapshots WHERE portfolio_id = ?1", params![pid])
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
     }
 
@@ -886,13 +904,19 @@ impl Storage {
         portfolio_id: &str,
         snapshot_json: &str,
     ) -> Result<(), StorageError> {
+        const MAX_UNWATCHED_TRADER_SNAPSHOTS: i64 = 20;
+        const MAX_UNWATCHED_SNAPSHOT_AGE_MS: i64 = 7 * 86_400_000;
         self.db_write_ops.fetch_add(1, Ordering::Relaxed);
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let conn = self.lock_conn()?;
-        conn.execute(
+        let cutoff_ms = now_ms.saturating_sub(MAX_UNWATCHED_SNAPSHOT_AGE_MS);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.execute(
             "INSERT INTO trader_snapshots (portfolio_id, snapshot_json, updated_at_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(portfolio_id) DO UPDATE SET
@@ -901,6 +925,30 @@ impl Storage {
             params![portfolio_id.trim(), snapshot_json, now_ms],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.execute(
+            "DELETE FROM trader_snapshots
+             WHERE portfolio_id NOT IN (SELECT portfolio_id FROM watched_traders)
+               AND (
+                   updated_at_ms < ?1
+                   OR portfolio_id NOT IN (
+                       SELECT portfolio_id FROM trader_snapshots
+                       WHERE portfolio_id NOT IN (SELECT portfolio_id FROM watched_traders)
+                       ORDER BY updated_at_ms DESC, rowid DESC
+                       LIMIT ?2
+                   )
+               )",
+            params![cutoff_ms, MAX_UNWATCHED_TRADER_SNAPSHOTS],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn wal_checkpoint_truncate(&self) -> Result<(), StorageError> {
+        let conn = self.lock_conn()?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
     }
 
@@ -1031,20 +1079,26 @@ impl Storage {
 
     pub fn append_elf_anomaly(&self, item: &ElfAnomalyItem) -> Result<(), StorageError> {
         let raw = serde_json::to_string(item).map_err(|e| StorageError::Json(e.to_string()))?;
-        let conn = self.lock_conn()?;
-        conn.execute(
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.execute(
             "INSERT OR REPLACE INTO elf_anomalies (id, timestamp_ms, item_json)
              VALUES (?1, ?2, ?3)",
             params![item.id, item.timestamp_ms, raw],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        let _ = conn.execute(
+        tx.execute(
             "DELETE FROM elf_anomalies
              WHERE id NOT IN (
                 SELECT id FROM elf_anomalies ORDER BY timestamp_ms DESC, rowid DESC LIMIT 500
              )",
             [],
-        );
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
     }
 
@@ -2326,5 +2380,97 @@ mod tests {
                 url: proxy_url.to_string(),
             }
         );
+    }
+
+    #[test]
+    fn test_trader_snapshots_prune_on_unwatch_and_cap_unwatched_entries() {
+        use bcm_core::WatchTier;
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("snapshots_prune.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher).expect("open");
+
+        store
+            .upsert_watched_trader(&WatchedTraderRecord {
+                portfolio_id: "watched-1".into(),
+                nickname: "监控甲".into(),
+                avatar_url: None,
+                tier: WatchTier::VipSubSecond,
+                alerts_enabled: true,
+                phone_call_enabled: false,
+                added_at_ms: 1_000,
+            })
+            .expect("upsert watched-1");
+        store
+            .save_trader_snapshot_json("watched-1", r#"{"portfolio_id":"watched-1"}"#)
+            .expect("save watched-1 snap");
+
+        store
+            .upsert_watched_trader(&WatchedTraderRecord {
+                portfolio_id: "watched-2".into(),
+                nickname: "监控乙".into(),
+                avatar_url: None,
+                tier: WatchTier::StandardSilent,
+                alerts_enabled: false,
+                phone_call_enabled: false,
+                added_at_ms: 2_000,
+            })
+            .expect("upsert watched-2");
+        store
+            .save_trader_snapshot_json("watched-2", r#"{"portfolio_id":"watched-2"}"#)
+            .expect("save watched-2 snap");
+
+        // Unwatching watched-2 must remove its snapshot row too
+        store
+            .remove_watched_trader("watched-2")
+            .expect("remove watched-2");
+        assert_eq!(
+            store
+                .load_trader_snapshot_json("watched-2")
+                .expect("load watched-2"),
+            None,
+            "unwatching a trader must remove its trader_snapshots row"
+        );
+
+        // Saving 28 unwatched snapshots must cap unwatched rows while preserving watched-1
+        for i in 0..28 {
+            let pid = format!("unwatched-{i}");
+            store
+                .save_trader_snapshot_json(&pid, &format!(r#"{{"portfolio_id":"{pid}"}}"#))
+                .expect("save unwatched snap");
+        }
+        assert!(
+            store
+                .load_trader_snapshot_json("watched-1")
+                .expect("load watched-1")
+                .is_some(),
+            "watched trader snapshot must never be evicted by unwatched LRU cap"
+        );
+        let raw_conn = Connection::open(&db_path).expect("raw sqlite");
+        let total_rows: i64 = raw_conn
+            .query_row("SELECT COUNT(*) FROM trader_snapshots", [], |r| r.get(0))
+            .expect("count snapshots");
+        assert!(
+            total_rows <= 21,
+            "unwatched trader_snapshots must be bounded (1 watched + <=20 unwatched), got {total_rows}"
+        );
+        let idx_count: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_price_alert_rules_created_desc'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check index");
+        assert_eq!(idx_count, 1, "idx_price_alert_rules_created_desc must exist");
+        let wal_limit: i64 = store
+            .lock_conn()
+            .expect("lock")
+            .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+            .expect("query journal_size_limit");
+        assert_eq!(wal_limit, 67_108_864);
+        store
+            .wal_checkpoint_truncate()
+            .expect("wal_checkpoint_truncate must succeed");
     }
 }

@@ -297,6 +297,25 @@ pub fn run() {
             strategy_worker::spawn_strategy_worker(app.handle().clone(), state.clone());
             strategy_worker::spawn_meme_radar_worker(app.handle().clone(), state.clone());
 
+            let state_maint = state.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(600));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = state_maint.shutdown.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let storage = state_maint.storage.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = storage.wal_checkpoint_truncate();
+                            })
+                            .await;
+                        }
+                    }
+                }
+            });
+
             let mut rx = state.ticker_tx.subscribe();
             let app_handle = app.handle().clone();
             let state_ticks = state.clone();
@@ -410,6 +429,7 @@ pub fn run() {
         if matches!(event, RunEvent::Exit) {
             if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
                 state.shutdown.cancel();
+                let _ = state.storage.wal_checkpoint_truncate();
             }
         }
     });

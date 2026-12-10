@@ -31,7 +31,9 @@ import { MemeRadarTab } from './MemeRadarTab';
 
 export interface StrategyViewCache {
   state: StrategyDashboardState | null;
+  stateUpdatedAtMs?: number;
   secretStatus: SecretStatus | null;
+  secretStatusUpdatedAtMs?: number;
   reports: BacktestReport[];
   lastBacktestRisk?: StrategyConfig['risk'] | null;
   selectedReportPreset: StrategyPreset;
@@ -39,6 +41,10 @@ export interface StrategyViewCache {
   btInterval: string;
   btLimit?: number;
 }
+
+const STRATEGY_STATE_CACHE_TTL_MS = 30_000;
+const SECRET_STATUS_CACHE_TTL_MS = 60_000;
+const MAX_VISIBLE_STRATEGY_LOGS = 120;
 
 interface AutoStrategyViewProps {
   bridge: BcmBridge;
@@ -304,13 +310,17 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   const testnetTestSeqRef = useRef(0);
   const testnetTestPendingRef = useRef(false);
   const mountedRef = useRef(true);
+  const stateUpdatedAtMsRef = useRef<number>(initialCache?.stateUpdatedAtMs ?? 0);
+  const secretStatusUpdatedAtMsRef = useRef<number>(initialCache?.secretStatusUpdatedAtMs ?? 0);
   const onBacktestStartRef = useRef(onBacktestStart);
   onBacktestStartRef.current = onBacktestStart;
   const onBacktestPatchRef = useRef(onBacktestPatch);
   onBacktestPatchRef.current = onBacktestPatch;
   const cacheSnapshotRef = useRef<StrategyViewCache>({
     state,
+    stateUpdatedAtMs: stateUpdatedAtMsRef.current,
     secretStatus,
+    secretStatusUpdatedAtMs: secretStatusUpdatedAtMsRef.current,
     reports,
     lastBacktestRisk,
     selectedReportPreset,
@@ -324,7 +334,9 @@ export const AutoStrategyView = memo(function AutoStrategyView({
 
   cacheSnapshotRef.current = {
     state,
+    stateUpdatedAtMs: stateUpdatedAtMsRef.current,
     secretStatus,
+    secretStatusUpdatedAtMs: secretStatusUpdatedAtMsRef.current,
     reports,
     lastBacktestRisk,
     selectedReportPreset,
@@ -368,38 +380,57 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   useEffect(() => {
     mountedRef.current = true;
     let mounted = true;
-    const seq = ++strategyReqSeq.current;
-    const secSeq = ++secretStatusSeqRef.current;
-    void bridge
-      .getStrategyState()
-      .then((st) => {
-        if (!mounted || seq !== strategyReqSeq.current) return;
-        setState(st);
-        if (!dirtyDraftRef.current) {
-          syncConfigDrafts(st.config);
-        }
-        if (!dirtyResetCapitalRef.current) {
-          setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
-        }
-      })
-      .catch((err) => {
-        if (!mounted || seq !== strategyReqSeq.current) return;
-        setErrorMessage(
-          `加载策略与风控状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
-        );
-      });
-    void bridge
-      .getSecretStatus()
-      .then((sec) => {
-        if (!mounted || secSeq !== secretStatusSeqRef.current) return;
-        setSecretStatus(sec);
-      })
-      .catch((err) => {
-        if (!mounted || secSeq !== secretStatusSeqRef.current) return;
-        setErrorMessage((prev) =>
-          prev ?? `加载密钥配置状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
-        );
-      });
+    const now = Date.now();
+    const hasFreshState = Boolean(
+      initialCache?.state &&
+        stateUpdatedAtMsRef.current > 0 &&
+        now - stateUpdatedAtMsRef.current < STRATEGY_STATE_CACHE_TTL_MS,
+    );
+    const hasFreshSecrets = Boolean(
+      initialCache?.secretStatus &&
+        secretStatusUpdatedAtMsRef.current > 0 &&
+        now - secretStatusUpdatedAtMsRef.current < SECRET_STATUS_CACHE_TTL_MS,
+    );
+
+    if (!hasFreshState) {
+      const seq = ++strategyReqSeq.current;
+      void bridge
+        .getStrategyState()
+        .then((st) => {
+          if (!mounted || seq !== strategyReqSeq.current) return;
+          stateUpdatedAtMsRef.current = Date.now();
+          setState(st);
+          if (!dirtyDraftRef.current) {
+            syncConfigDrafts(st.config);
+          }
+          if (!dirtyResetCapitalRef.current) {
+            setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
+          }
+        })
+        .catch((err) => {
+          if (!mounted || seq !== strategyReqSeq.current) return;
+          setErrorMessage(
+            `加载策略与风控状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
+          );
+        });
+    }
+
+    if (!hasFreshSecrets) {
+      const secSeq = ++secretStatusSeqRef.current;
+      void bridge
+        .getSecretStatus()
+        .then((sec) => {
+          if (!mounted || secSeq !== secretStatusSeqRef.current) return;
+          secretStatusUpdatedAtMsRef.current = Date.now();
+          setSecretStatus(sec);
+        })
+        .catch((err) => {
+          if (!mounted || secSeq !== secretStatusSeqRef.current) return;
+          setErrorMessage((prev) =>
+            prev ?? `加载密钥配置状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
+          );
+        });
+    }
 
     let unlisten: (() => void) | undefined;
     void bridge
@@ -408,6 +439,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         // Ignore background worker pushes while an explicit save/kill/reset mutation is in flight.
         if (strategyMutationCountRef.current > 0) return;
         strategyReqSeq.current += 1;
+        stateUpdatedAtMsRef.current = Date.now();
         setState(st);
         if (!dirtyDraftRef.current) {
           syncConfigDrafts(st.config);
@@ -671,6 +703,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         auto_enabled: autoEnabled,
       });
       if (!mountedRef.current || seq !== strategyReqSeq.current) return;
+      stateUpdatedAtMsRef.current = Date.now();
       setState(next);
       syncConfigDrafts(next.config);
       setStatusMessage(
@@ -697,6 +730,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     try {
       const next = await bridge.triggerStrategyKillSwitch();
       if (!mountedRef.current || seq !== strategyReqSeq.current) return;
+      stateUpdatedAtMsRef.current = Date.now();
       setState(next);
       syncConfigDrafts(next.config);
       setStatusMessage('已触发紧急一键全平 (Kill Switch)，所有模拟/Testnet 仓位已清仓并停止托管');
@@ -730,6 +764,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       const next = await bridge.resetPaperPortfolio(parsed.value);
       if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       dirtyResetCapitalRef.current = false;
+      stateUpdatedAtMsRef.current = Date.now();
       setState(next);
       syncConfigDrafts(next.config);
       setResetCapitalInput(String(next.config.risk.initial_capital_usdt));
@@ -774,6 +809,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       }
       const refreshed = await bridge.getSecretStatus();
       if (!mountedRef.current || secSeq !== secretStatusSeqRef.current) return;
+      secretStatusUpdatedAtMsRef.current = Date.now();
       setSecretStatus(refreshed);
       setStatusMessage('密钥已加密保存至本地密钥库');
     } catch (err) {
@@ -1820,11 +1856,18 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         </div>
 
         <div style={{ background: 'var(--color-CardBg)', border: '1px solid var(--color-Line)', borderRadius: 8, padding: 14, maxHeight: 260, overflowY: 'auto', minWidth: 0 }}>
-          <h3 style={{ fontSize: 14, fontWeight: 700, margin: '0 0 10px' }}>4. 策略与风控执行日志</h3>
+          <h3 style={{ fontSize: 14, fontWeight: 700, margin: '0 0 10px' }}>
+            4. 策略与风控执行日志
+            {state && state.logs.length > MAX_VISIBLE_STRATEGY_LOGS && (
+              <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--color-TertiaryText)', marginLeft: 8 }}>
+                (仅展示最近 {MAX_VISIBLE_STRATEGY_LOGS} 条，共 {state.logs.length} 条)
+              </span>
+            )}
+          </h3>
           {!state || state.logs.length === 0 ? (
             <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)' }}>暂无执行日志</div>
           ) : (
-            state.logs.map((entry, idx) => (
+            state.logs.slice(0, MAX_VISIBLE_STRATEGY_LOGS).map((entry, idx) => (
               <div key={`${entry.timestamp_ms}-${idx}`} className="num" style={{ fontSize: 11, padding: '4px 0', borderBottom: '1px solid var(--color-Line)', overflowWrap: 'anywhere' }}>
                 <span style={{ color: 'var(--color-TertiaryText)', marginRight: 6 }}>
                   {formatTimeZh(entry.timestamp_ms)}

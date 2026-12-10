@@ -1,6 +1,7 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { defaultBridge } from './bridge/client';
 import { formatUserErrorZh } from './bridge/formatZh';
+import { createCoalescedBridge } from './bridge/requestCoalescer';
 import type {
   AlertEvent,
   AnomalyRuleConfig,
@@ -46,6 +47,7 @@ import { createAnomalyStore } from './stores/anomalyStore';
 import { createTickerStore, type TickerStore, useTicker } from './stores/tickerStore';
 import { formatFixed, formatSymbolPrice, isDisplayNonNegative } from './utils/priceFormat';
 import { resetWindowScrollTop } from './utils/scroll';
+import { getLruMapEntry, setLruMapEntry } from './utils/lruCache';
 import { mapSymbolToUsdmChart, parseFuturesSymbolInput, resolveFuturesSymbolInput } from './utils/symbolInput';
 
 const CopyTradingView = lazy(() =>
@@ -152,6 +154,45 @@ function speakAlertIfAvailable(ev: AlertEvent) {
   } catch {
     // Ignore environments without speech engine
   }
+}
+
+const MAX_FUTURES_MARKET_CACHE_ENTRIES = 16;
+const MAX_FUTURES_DERIV_CACHE_ENTRIES = 20;
+const MAX_UNWATCHED_TRADER_SNAPSHOTS = 8;
+
+function isSameProxyMode(a: AppSettings['proxy_mode'], b: AppSettings['proxy_mode']): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === 'custom_proxy' && b.kind === 'custom_proxy') {
+    return a.url.trim() === b.url.trim();
+  }
+  return true;
+}
+
+function pruneTraderSnapshots(
+  map: Record<string, TraderFullSnapshot>,
+  watchedList: WatchedTraderRecord[],
+  benchmarkId: string | null,
+  evictIds?: Set<string>,
+): Record<string, TraderFullSnapshot> {
+  const watchedIds = new Set(watchedList.map((w) => w.portfolio_id));
+  const kept: Record<string, TraderFullSnapshot> = {};
+  const unwatched: Array<[string, TraderFullSnapshot]> = [];
+
+  for (const [pid, snap] of Object.entries(map)) {
+    if (watchedIds.has(pid) || pid === benchmarkId) {
+      kept[pid] = snap;
+    } else if (!evictIds?.has(pid)) {
+      unwatched.push([pid, snap]);
+    }
+  }
+
+  if (unwatched.length > MAX_UNWATCHED_TRADER_SNAPSHOTS) {
+    unwatched.sort((a, b) => b[1].fetched_at_ms - a[1].fetched_at_ms);
+  }
+  for (let i = 0; i < Math.min(unwatched.length, MAX_UNWATCHED_TRADER_SNAPSHOTS); i += 1) {
+    kept[unwatched[i][0]] = unwatched[i][1];
+  }
+  return kept;
 }
 
 function mergeIncomingTraderSnapshot(
@@ -305,7 +346,8 @@ export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
   return <MainTerminalApp bridge={bridge} />;
 }
 
-function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
+function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
+  const bridge = useMemo(() => createCoalescedBridge(rawBridge), [rawBridge]);
   const [tickerStore] = useState(() => createTickerStore());
   const [anomalyStore] = useState(() => createAnomalyStore());
   const [settings, setSettings] = useState<AppSettings>(INITIAL_SETTINGS);
@@ -355,14 +397,20 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const [proxySwitching, setProxySwitching] = useState(false);
   const proxySwitchingRef = useRef(false);
   const [watchedTraders, setWatchedTraders] = useState<WatchedTraderRecord[]>([]);
+  const watchedTradersRef = useRef<WatchedTraderRecord[]>([]);
   const [traderSnapshots, setTraderSnapshots] = useState<Record<string, TraderFullSnapshot>>({});
-  const [cachedCopyLobby, setCachedCopyLobby] = useState<LobbyPage | null>(null);
+  const [cachedCopyLobbyEntry, setCachedCopyLobbyEntry] = useState<{
+    page: LobbyPage;
+    updatedAtMs: number;
+  } | null>(null);
   const traderSnapshotsRef = useRef<Record<string, TraderFullSnapshot>>({});
   const [benchmarkTraderId, setBenchmarkTraderId] = useState<string | null>(null);
+  const benchmarkTraderIdRef = useRef<string | null>(null);
   const [elfAnomalies, setElfAnomalies] = useState<ElfAnomalyItem[]>([]);
   const [priceRules, setPriceRules] = useState<PriceAlertRule[]>([]);
   const [anomalyConfig, setAnomalyConfig] = useState<AnomalyRuleConfig>(DEFAULT_ANOMALY_CONFIG);
   const [btcDerivatives, setBtcDerivatives] = useState<DerivativesOverview | null>(null);
+  const [btcDerivativesUpdatedAtMs, setBtcDerivativesUpdatedAtMs] = useState<number>(0);
   const [bottomTab, setBottomTab] = useState<'alerts' | 'watched_positions' | 'personal_compare'>(
     'watched_positions',
   );
@@ -372,12 +420,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const activeSymbolRef = useRef<string>('BTCUSDT');
   const [dataSymbol, setDataSymbol] = useState<string>('BTCUSDT');
   const [futuresInterval, setFuturesInterval] = useState<FuturesInterval>('15m');
-  const futuresMarketCacheRef = useRef<Record<string, FuturesMarketCacheEntry>>({});
-  const futuresDerivCacheRef = useRef<Record<string, FuturesDerivativesCacheEntry>>({});
+  const futuresMarketCacheRef = useRef<Map<string, FuturesMarketCacheEntry>>(new Map());
+  const futuresDerivCacheRef = useRef<Map<string, FuturesDerivativesCacheEntry>>(new Map());
   const futuresViewPrefsRef = useRef<Partial<FuturesViewPrefs>>({});
   const [strategyBacktestSyncSeq, setStrategyBacktestSyncSeq] = useState(0);
   const strategyBacktestTicketRef = useRef(0);
   const btcDerivEpochRef = useRef(0);
+  const [proxyCacheEpoch, setProxyCacheEpoch] = useState(0);
   const strategyCacheRef = useRef<StrategyViewCache>({
     state: null,
     secretStatus: null,
@@ -390,6 +439,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
   const [watchedSquareCreators, setWatchedSquareCreators] = useState<WatchedSquareCreatorRecord[]>([]);
   const [squareBookmarks, setSquareBookmarks] = useState<SquarePost[]>([]);
   const [cachedSquarePosts, setCachedSquarePosts] = useState<SquarePost[]>([]);
+  const cachedSquarePostsRef = useRef<SquarePost[]>([]);
   const [liveSquarePosts, setLiveSquarePosts] = useState<SquarePost[]>([]);
   const squareContextRef = useRef<SquareViewContext>({
     leftTab: 'discover',
@@ -413,6 +463,9 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
 
   traderSnapshotsRef.current = traderSnapshots;
   activeSymbolRef.current = activeSymbol;
+  watchedTradersRef.current = watchedTraders;
+  benchmarkTraderIdRef.current = benchmarkTraderId;
+  cachedSquarePostsRef.current = cachedSquarePosts;
 
   useEffect(() => {
     if (typeof document !== 'undefined') {
@@ -445,6 +498,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
 
   useEffect(() => {
     if (section !== 'square') return;
+    if (cachedSquarePostsRef.current.length > 0) return;
     let active = true;
     void bridge
       .listCachedSquarePosts(60)
@@ -611,7 +665,8 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
         setCachedSquarePosts((prev) => mergeSquarePosts(prev, sqCachedRes.value, 60));
       }
       if (cachedLobbyRes.status === 'fulfilled' && cachedLobbyRes.value) {
-        setCachedCopyLobby(cachedLobbyRes.value);
+        const warmPage = cachedLobbyRes.value;
+        setCachedCopyLobbyEntry((prev) => prev ?? { page: warmPage, updatedAtMs: 0 });
       }
     });
 
@@ -621,7 +676,15 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       .getDerivativesOverview('BTCUSDT', '5m')
       .then((btcOv) => {
         if (mounted && btcOv && btcDerivEpochRef.current === initialBtcDerivEpoch) {
+          const now = Date.now();
+          setLruMapEntry(
+            futuresDerivCacheRef.current,
+            'BTCUSDT',
+            { overview: btcOv, updatedAtMs: now },
+            MAX_FUTURES_DERIV_CACHE_ENTRIES,
+          );
           setBtcDerivatives(btcOv);
+          setBtcDerivativesUpdatedAtMs(now);
         }
       })
       .catch(() => {});
@@ -698,7 +761,13 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     void bridge
       .onTraderSnapshotUpdated((snap) => {
         if (!mounted) return;
-        setTraderSnapshots((prev) => mergeIncomingTraderSnapshot(prev, snap, true));
+        setTraderSnapshots((prev) =>
+          pruneTraderSnapshots(
+            mergeIncomingTraderSnapshot(prev, snap, true),
+            watchedTradersRef.current,
+            benchmarkTraderIdRef.current,
+          ),
+        );
       })
       .then(
         (fn) => {
@@ -795,10 +864,17 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       .onDerivativesOverviewUpdated((ov) => {
         if (!mounted || ov.period !== '5m') return;
         const sym = ov.symbol.toUpperCase();
-        futuresDerivCacheRef.current[sym] = { overview: ov, updatedAtMs: Date.now() };
+        const now = Date.now();
+        setLruMapEntry(
+          futuresDerivCacheRef.current,
+          sym,
+          { overview: ov, updatedAtMs: now },
+          MAX_FUTURES_DERIV_CACHE_ENTRIES,
+        );
         if (sym === 'BTCUSDT') {
           btcDerivEpochRef.current += 1;
           setBtcDerivatives(ov);
+          setBtcDerivativesUpdatedAtMs(now);
         }
       })
       .then(
@@ -917,12 +993,26 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
       settingsDirtyRef.current = true;
       pendingThemeOverrideRef.current = null;
       try {
+        const prevProxyMode = lastPersistedSettingsRef.current.proxy_mode;
         settingsSaveInFlightRef.current += 1;
         await bridge.saveSettings(next);
         hasPersistedUserSaveRef.current = true;
         if (seq > lastPersistedSeqRef.current) {
           lastPersistedSeqRef.current = seq;
           lastPersistedSettingsRef.current = next;
+        }
+        if (!isSameProxyMode(prevProxyMode, next.proxy_mode)) {
+          setProxyCacheEpoch((n) => n + 1);
+          futuresMarketCacheRef.current.clear();
+          futuresDerivCacheRef.current.clear();
+          setBtcDerivativesUpdatedAtMs(0);
+          setCachedCopyLobbyEntry((prev) => (prev ? { page: prev.page, updatedAtMs: 0 } : null));
+          squareContextRef.current = {
+            ...squareContextRef.current,
+            feedFetchedAtMs: 0,
+            pageIndex: 1,
+            hasMoreFeed: false,
+          };
         }
       } catch (err) {
         if (seq === settingsSaveSeqRef.current) {
@@ -1112,13 +1202,47 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     setSection('futures');
   }, []);
 
-  const getCachedMarket = useCallback((key: string) => futuresMarketCacheRef.current[key], []);
+  const getCachedMarket = useCallback(
+    (key: string) => getLruMapEntry(futuresMarketCacheRef.current, key),
+    [],
+  );
   const handleCacheMarket = useCallback((key: string, entry: FuturesMarketCacheEntry) => {
-    futuresMarketCacheRef.current[key] = entry;
+    setLruMapEntry(
+      futuresMarketCacheRef.current,
+      key,
+      entry,
+      MAX_FUTURES_MARKET_CACHE_ENTRIES,
+    );
   }, []);
-  const getCachedDerivatives = useCallback((sym: string) => futuresDerivCacheRef.current[sym], []);
+  const getCachedDerivatives = useCallback(
+    (sym: string) => getLruMapEntry(futuresDerivCacheRef.current, sym),
+    [],
+  );
   const handleCacheDerivatives = useCallback((sym: string, entry: FuturesDerivativesCacheEntry) => {
-    futuresDerivCacheRef.current[sym] = entry;
+    setLruMapEntry(
+      futuresDerivCacheRef.current,
+      sym,
+      entry,
+      MAX_FUTURES_DERIV_CACHE_ENTRIES,
+    );
+  }, []);
+  const handleBtcDerivativesLoaded = useCallback((ov: DerivativesOverview) => {
+    const now = Date.now();
+    setLruMapEntry(
+      futuresDerivCacheRef.current,
+      ov.symbol.toUpperCase(),
+      { overview: ov, updatedAtMs: now },
+      MAX_FUTURES_DERIV_CACHE_ENTRIES,
+    );
+    if (ov.symbol.toUpperCase() === 'BTCUSDT' && ov.period === '5m') {
+      setBtcDerivatives(ov);
+      setBtcDerivativesUpdatedAtMs(now);
+    }
+  }, []);
+  const handleCacheLobby = useCallback((page: LobbyPage, isLive = true) => {
+    setCachedCopyLobbyEntry((prev) =>
+      isLive ? { page, updatedAtMs: Date.now() } : (prev ?? { page, updatedAtMs: 0 }),
+    );
   }, []);
   const handleChangeViewPrefs = useCallback((prefs: FuturesViewPrefs) => {
     futuresViewPrefsRef.current = prefs;
@@ -1135,16 +1259,29 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
     [openDrawer],
   );
   const handleRefreshWatched = useCallback((next: WatchedTraderRecord[]) => {
+    const prevWatched = watchedTradersRef.current;
+    const nextIds = new Set(next.map((w) => w.portfolio_id));
+    const removedIds = new Set(
+      prevWatched
+        .map((w) => w.portfolio_id)
+        .filter((pid) => !nextIds.has(pid)),
+    );
+    const curBench = benchmarkTraderIdRef.current;
+    const nextBench = curBench && nextIds.has(curBench) ? curBench : (next[0]?.portfolio_id ?? null);
     setWatchedTraders(next);
-    setBenchmarkTraderId((prev) => {
-      if (prev && next.some((w) => w.portfolio_id === prev)) {
-        return prev;
-      }
-      return next[0]?.portfolio_id ?? null;
-    });
+    setBenchmarkTraderId(nextBench);
+    if (removedIds.size > 0) {
+      setTraderSnapshots((prev) => pruneTraderSnapshots(prev, next, nextBench, removedIds));
+    }
   }, []);
   const handleCacheSnapshot = useCallback((snap: TraderFullSnapshot) => {
-    setTraderSnapshots((prev) => mergeIncomingTraderSnapshot(prev, snap, false));
+    setTraderSnapshots((prev) =>
+      pruneTraderSnapshots(
+        mergeIncomingTraderSnapshot(prev, snap, false),
+        watchedTradersRef.current,
+        benchmarkTraderIdRef.current,
+      ),
+    );
   }, []);
   const handleSelectTraderForFutures = useCallback((pid: string, sym?: string) => {
     setBenchmarkTraderId(pid);
@@ -1393,7 +1530,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
             onChangeBenchmarkTrader={setBenchmarkTraderId}
             elfAnomalies={elfAnomalies}
             btcDerivatives={btcDerivatives}
-            onBtcDerivativesLoaded={setBtcDerivatives}
+            onBtcDerivativesLoaded={handleBtcDerivativesLoaded}
             bottomTab={bottomTab}
             onChangeBottomTab={setBottomTab}
             scrollToBottomSeq={futuresBottomJumpSeq}
@@ -1416,8 +1553,9 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
               bridge={bridge}
               watched={watchedTraders}
               cachedSnapshots={traderSnapshots}
-              cachedLobby={cachedCopyLobby}
-              onCacheLobby={setCachedCopyLobby}
+              cachedLobby={cachedCopyLobbyEntry?.page ?? null}
+              cachedLobbyUpdatedAtMs={cachedCopyLobbyEntry?.updatedAtMs ?? 0}
+              onCacheLobby={handleCacheLobby}
               onRefreshWatched={handleRefreshWatched}
               onCacheSnapshot={handleCacheSnapshot}
               onSelectTraderForFutures={handleSelectTraderForFutures}
@@ -1449,8 +1587,11 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
               onOpenSettingsDrawer={handleOpenSettingsDrawer}
               onRefreshRules={handleRefreshPriceRules}
               onRefreshConfig={setAnomalyConfig}
-              onOverviewLoaded={setBtcDerivatives}
+              onOverviewLoaded={handleBtcDerivativesLoaded}
               initialBtcOverview={btcDerivatives}
+              initialBtcOverviewUpdatedAtMs={btcDerivativesUpdatedAtMs}
+              getCachedDerivatives={getCachedDerivatives}
+              onCacheDerivatives={handleCacheDerivatives}
               proxyMode={settings.proxy_mode}
             />
           </Suspense>
@@ -1480,6 +1621,7 @@ function MainTerminalApp({ bridge }: { bridge: BcmBridge }) {
               onJumpToFuturesChart={handleJumpToFuturesChart}
               proxyMode={settings.proxy_mode}
               resetToFeedSeq={squareResetSeq}
+              cacheEpoch={proxyCacheEpoch}
             />
           </Suspense>
         </ErrorBoundary>

@@ -2359,7 +2359,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const bridge = createMockBridge({
       getDerivativesOverview: vi.fn().mockImplementation(() => {
         callCount += 1;
-        if (callCount <= 2) {
+        if (callCount === 1) {
           return Promise.resolve(seededOverview);
         }
         return new Promise<DerivativesOverview>((resolve) => {
@@ -2370,19 +2370,22 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     render(<App bridge={bridge} />);
     await waitFor(() => {
-      expect(callCount).toBeGreaterThanOrEqual(2);
+      expect(callCount).toBe(1);
     });
 
     await user.click(screen.getByRole('button', { name: '数据与异动' }));
 
-    // Even before the tab's own refresh resolves, BTC OI KPI must already show $5.12B (not '--')
+    // Fresh startup btcDerivatives seeds BTC OI KPI immediately ($5.12B, not '--') without redundant mount fetch
     const firstKpi = document.querySelector('.ar-kpi-card b');
     expect(firstKpi?.textContent?.trim()).toBe('$5.12B');
     expect(document.querySelector('aside.ar-card.ar-elf-aside .ar-elf-list')).not.toBeNull();
 
+    // Triggering manual refresh keeps cached BTC OI visible while background refresh is pending
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    expect(document.querySelector('.ar-kpi-card b')?.textContent?.trim()).toBe('$5.12B');
     pendingRefresh.resolve?.(seededOverview);
     await waitFor(() => {
-      expect(callCount).toBeGreaterThanOrEqual(3);
+      expect(callCount).toBe(2);
     });
   });
 
@@ -2719,10 +2722,12 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       );
     });
 
-    // Switching away and back to Square keeps cached posts visible even if refresh rejects (error must still show!)
+    // Switching away and back to Square keeps cached posts visible, and forced refresh error surfaces without hiding cache!
     await user.click(screen.getByRole('button', { name: '合约' }));
-    vi.mocked(bridge.querySquareFeed).mockRejectedValueOnce(new Error('All endpoints failed'));
     await user.click(screen.getByRole('button', { name: '广场' }));
+    expect(screen.getByText(/最新广场快讯 \$ETH/)).toBeInTheDocument();
+    vi.mocked(bridge.querySquareFeed).mockRejectedValueOnce(new Error('All endpoints failed'));
+    await user.click(screen.getByRole('button', { name: '刷新动态' }));
     expect(await screen.findByText(/拉取广场动态失败：.*全部币安节点均不可用/)).toBeInTheDocument();
     expect(screen.getByText(/最新广场快讯 \$ETH/)).toBeInTheDocument();
 
@@ -2832,10 +2837,12 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
     expect(await screen.findByText('鎏渊')).toBeInTheDocument();
 
-    // Switching away and back to Copy-Trading keeps cached default lobby visible while live refresh rejects
+    // Switching away and back to Copy-Trading keeps cached default lobby visible, and manual refresh error surfaces without hiding cache
     await user.click(screen.getByRole('button', { name: '合约' }));
-    vi.mocked(bridge.queryCopyLobby).mockRejectedValueOnce(new Error('Lobby offline'));
     await user.click(screen.getByRole('button', { name: '跟单交易' }));
+    expect(screen.getByText('鎏渊')).toBeInTheDocument();
+    vi.mocked(bridge.queryCopyLobby).mockRejectedValueOnce(new Error('Lobby offline'));
+    await user.click(screen.getByRole('button', { name: '刷新榜单' }));
     expect(await screen.findByText(/大厅加载异常：.*Lobby offline/)).toBeInTheDocument();
     expect(screen.getByText('鎏渊')).toBeInTheDocument();
 
@@ -4346,11 +4353,12 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     };
     const p2 = { ...p1, id: 'sq-p2', body: '$BTC 第二页动态', author_name: '作者2' };
     const bridge = createMockBridge({
-      querySquareFeed: vi
-        .fn()
-        .mockResolvedValueOnce({ posts: [p1], has_more: true, fetched_at_ms: 1 })
-        .mockResolvedValueOnce({ posts: [p1], has_more: true, fetched_at_ms: 2 })
-        .mockResolvedValueOnce({ posts: [p2], has_more: false, fetched_at_ms: 3 }),
+      querySquareFeed: vi.fn().mockImplementation(async (q) => {
+        if (q.page_index === 2) {
+          return { posts: [p2], has_more: false, fetched_at_ms: 3 };
+        }
+        return { posts: [p1], has_more: true, fetched_at_ms: 1 };
+      }),
     });
 
     render(
@@ -4562,8 +4570,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       const derivListeners: Array<(ov: typeof baseOv) => void> = [];
       const getDerivativesOverview = vi
         .fn()
-        .mockResolvedValueOnce(baseOv) // App startup prefetch
-        .mockResolvedValueOnce(baseOv) // FuturesWorkspaceView initial load
+        .mockResolvedValueOnce(baseOv) // Coalesced App startup + FuturesWorkspaceView initial load
         .mockResolvedValueOnce(refreshedOv); // Periodic refresh while staying on BTCUSDT
 
       const bridge = createMockBridge({
@@ -4584,7 +4591,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       });
 
       await waitFor(() => {
-        expect(getDerivativesOverview).toHaveBeenCalledTimes(3);
+        expect(getDerivativesOverview).toHaveBeenCalledTimes(2);
       });
       expect((await screen.findAllByText('97,250.5')).length).toBeGreaterThan(0);
       expect(screen.getByText('+0.0312%')).toBeInTheDocument();

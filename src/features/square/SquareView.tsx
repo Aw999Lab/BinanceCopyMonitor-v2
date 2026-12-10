@@ -40,6 +40,7 @@ export interface SquareViewContext {
   feedPosts: SquarePost[];
   pageIndex: number;
   hasMoreFeed: boolean;
+  feedFetchedAtMs?: number;
   detailPost: SquarePost | null;
   comments: SquareComment[];
   commentPage: number;
@@ -47,6 +48,9 @@ export interface SquareViewContext {
   feedScrollY?: number;
 }
 
+const SQUARE_FEED_CACHE_TTL_MS = 30_000;
+const MAX_SQUARE_FEED_POSTS = 160;
+const MAX_SQUARE_COMMENTS = 200;
 const COIN_FILTER_CHIPS = ['全部', 'BTC', 'ETH', 'SOL', 'BNB', 'DOGE', 'XRP'] as const;
 
 interface SquareViewProps {
@@ -64,6 +68,7 @@ interface SquareViewProps {
   onJumpToFuturesChart: (symbol: string) => void;
   proxyMode?: ProxyMode;
   resetToFeedSeq?: number;
+  cacheEpoch?: number;
 }
 
 const MemoSquareRichText = memo(function MemoSquareRichText({
@@ -229,6 +234,7 @@ export const SquareView = memo(function SquareView({
   onJumpToFuturesChart,
   proxyMode,
   resetToFeedSeq,
+  cacheEpoch = 0,
 }: SquareViewProps) {
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
@@ -297,6 +303,7 @@ export const SquareView = memo(function SquareView({
 
   const feedSeqRef = useRef<number>(0);
   const commentSeqRef = useRef<number>(0);
+  const feedFetchedAtMsRef = useRef<number>(initialContext?.feedFetchedAtMs ?? 0);
   const initialFeedScrollY = initialContext?.feedScrollY ?? 0;
   const feedScrollYRef = useRef<number>(initialFeedScrollY);
   const pendingRestoreScrollYRef = useRef<number | null>(
@@ -318,6 +325,7 @@ export const SquareView = memo(function SquareView({
     feedPosts,
     pageIndex,
     hasMoreFeed,
+    feedFetchedAtMs: feedFetchedAtMsRef.current,
     detailPost,
     comments,
     commentPage,
@@ -332,6 +340,7 @@ export const SquareView = memo(function SquareView({
     feedPosts,
     pageIndex,
     hasMoreFeed,
+    feedFetchedAtMs: feedFetchedAtMsRef.current,
     detailPost,
     comments,
     commentPage,
@@ -341,14 +350,24 @@ export const SquareView = memo(function SquareView({
   const prevFeedKeyRef = useRef<string>(
     `${leftTab}:${leftTab === 'discover' || leftTab === 'news' ? selectedCoin : ''}`,
   );
-  const restoredSkipKeyRef = useRef<string | null>(
+  const initialContextFeedKey = `${initialContext?.leftTab ?? 'discover'}:${(initialContext?.leftTab ?? 'discover') === 'discover' || initialContext?.leftTab === 'news' ? (initialContext?.selectedCoin ?? '全部') : ''}`;
+  const hasFreshPage1Context = Boolean(
+    initialContext?.feedPosts &&
+      initialContext.feedPosts.length > 0 &&
+      initialContext.feedFetchedAtMs &&
+      Date.now() - initialContext.feedFetchedAtMs < SQUARE_FEED_CACHE_TTL_MS,
+  );
+  const hasPaginatedContext = Boolean(
     initialContext?.pageIndex &&
       initialContext.pageIndex > 1 &&
       initialContext.feedPosts &&
-      initialContext.feedPosts.length > 0
-      ? `${initialContext.leftTab ?? 'discover'}:${(initialContext.leftTab ?? 'discover') === 'discover' || initialContext.leftTab === 'news' ? (initialContext.selectedCoin ?? '全部') : ''}`
-      : null,
+      initialContext.feedPosts.length > 0 &&
+      initialContext.feedFetchedAtMs,
   );
+  const restoredSkipKeyRef = useRef<string | null>(
+    hasPaginatedContext || hasFreshPage1Context ? initialContextFeedKey : null,
+  );
+  const prevCacheEpochRef = useRef<number>(cacheEpoch);
 
   useEffect(() => {
     onContextChangeRef.current?.(contextSnapshotRef.current);
@@ -452,16 +471,20 @@ export const SquareView = memo(function SquareView({
           ? await bridge.querySquareFeed(query, true)
           : await bridge.querySquareFeed(query);
         if (reqId !== feedSeqRef.current) return;
+        feedFetchedAtMsRef.current = Date.now();
         setPageIndex(page);
-        setHasMoreFeed(res.has_more);
         if (!append && tab === 'Discover' && coin === '全部' && res.posts.length > 0) {
           onCachePostsRef.current?.(res.posts);
         }
         setFeedPosts((prev) => {
-          if (!append) return res.posts;
+          if (!append) return res.posts.slice(0, MAX_SQUARE_FEED_POSTS);
           const seen = new Set(prev.map((p) => p.id));
-          return [...prev, ...res.posts.filter((p) => !seen.has(p.id))];
+          return [...prev, ...res.posts.filter((p) => !seen.has(p.id))].slice(
+            0,
+            MAX_SQUARE_FEED_POSTS,
+          );
         });
+        setHasMoreFeed(res.has_more);
       } catch (err) {
         if (reqId !== feedSeqRef.current) return;
         setFeedError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
@@ -491,6 +514,7 @@ export const SquareView = memo(function SquareView({
     prevFeedKeyRef.current = nextKey;
     if (tabOrCoinChanged) {
       restoredSkipKeyRef.current = null;
+      feedFetchedAtMsRef.current = 0;
     } else if (restoredSkipKeyRef.current === nextKey) {
       return;
     }
@@ -516,6 +540,24 @@ export const SquareView = memo(function SquareView({
     }
   }, [leftTab, selectedCoin, loadFeed]);
 
+  useEffect(() => {
+    if (prevCacheEpochRef.current === cacheEpoch) return;
+    prevCacheEpochRef.current = cacheEpoch;
+    feedFetchedAtMsRef.current = 0;
+    restoredSkipKeyRef.current = null;
+    contextSnapshotRef.current = {
+      ...contextSnapshotRef.current,
+      feedFetchedAtMs: 0,
+      pageIndex: 1,
+      hasMoreFeed: false,
+    };
+    setPageIndex(1);
+    setHasMoreFeed(false);
+    if (leftTab === 'discover' || leftTab === 'news') {
+      void loadFeed(leftTab === 'news' ? 'News' : 'Discover', 1, selectedCoin, false, true);
+    }
+  }, [cacheEpoch, leftTab, selectedCoin, loadFeed]);
+
   const loadComments = useCallback(
     async (postId: string, page: number, append: boolean) => {
       const reqId = ++commentSeqRef.current;
@@ -525,12 +567,15 @@ export const SquareView = memo(function SquareView({
         const res = await bridge.getSquareComments(postId, page, 20);
         if (reqId !== commentSeqRef.current) return;
         setCommentPage(res.page_index);
-        setHasMoreComments(res.has_more);
         setComments((prev) => {
-          if (!append) return res.comments;
+          if (!append) return res.comments.slice(0, MAX_SQUARE_COMMENTS);
           const seen = new Set(prev.map((c) => c.comment_id));
-          return [...prev, ...res.comments.filter((c) => !seen.has(c.comment_id))];
+          return [...prev, ...res.comments.filter((c) => !seen.has(c.comment_id))].slice(
+            0,
+            MAX_SQUARE_COMMENTS,
+          );
         });
+        setHasMoreComments(res.has_more);
       } catch (err) {
         if (reqId !== commentSeqRef.current) return;
         setCommentsError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
@@ -1458,7 +1503,7 @@ export const SquareView = memo(function SquareView({
                   </div>
                 ))}
 
-                {hasMoreComments && (
+                {hasMoreComments && comments.length < MAX_SQUARE_COMMENTS && (
                   <div style={{ padding: 16, textAlign: 'center' }}>
                     <button
                       type="button"
@@ -1682,7 +1727,9 @@ export const SquareView = memo(function SquareView({
                 );
               })}
 
-              {hasMoreFeed && (leftTab === 'discover' || leftTab === 'news') && (
+              {hasMoreFeed &&
+                feedPosts.length < MAX_SQUARE_FEED_POSTS &&
+                (leftTab === 'discover' || leftTab === 'news') && (
                 <div style={{ padding: 18, textAlign: 'center' }}>
                   <button
                     type="button"
