@@ -1,27 +1,14 @@
 use crate::risk::{AiFilterConfig, EventCatalystBias, EventCatalystConfig, StrategyPreset};
 use crate::strategies::StrategySignal;
-use reqwest::Client;
+use bcm_binance::SharedProxyHttpClient;
+use bcm_core::ProxyMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::OnceLock;
 use std::time::Duration;
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-fn shared_ai_http_client() -> Result<&'static Client, String> {
-    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            bcm_binance::ensure_rustls_provider();
-            Client::builder()
-                .connect_timeout(Duration::from_secs(5))
-                .pool_max_idle_per_host(4)
-                .build()
-                .map_err(|e| format!("AI HTTP 客户端初始化失败: {e}"))
-        })
-        .as_ref()
-        .map_err(Clone::clone)
-}
+static AI_HTTP_POOL: SharedProxyHttpClient = SharedProxyHttpClient::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
@@ -64,6 +51,31 @@ pub async fn evaluate_with_ai_context(
     last_close: f64,
     event_cfg: Option<&EventCatalystConfig>,
 ) -> AiVerdict {
+    evaluate_with_ai_context_with_proxy(
+        cfg,
+        api_key,
+        symbol,
+        preset,
+        signal,
+        last_close,
+        event_cfg,
+        &ProxyMode::DirectFirstAuto,
+    )
+    .await
+}
+
+/// Optional AI signal filter respecting the active `ProxyMode` and reusing the shared connection pool.
+#[allow(clippy::too_many_arguments)]
+pub async fn evaluate_with_ai_context_with_proxy(
+    cfg: &AiFilterConfig,
+    api_key: Option<&str>,
+    symbol: &str,
+    preset: StrategyPreset,
+    signal: &StrategySignal,
+    last_close: f64,
+    event_cfg: Option<&EventCatalystConfig>,
+    proxy_mode: &ProxyMode,
+) -> AiVerdict {
     if !cfg.enabled {
         return AiVerdict {
             decision: AiDecision::Allow,
@@ -94,7 +106,11 @@ pub async fn evaluate_with_ai_context(
         }
     };
 
-    let client = match shared_ai_http_client() {
+    let clients = match AI_HTTP_POOL.get_or_build(
+        proxy_mode,
+        Duration::from_secs(cfg.timeout_secs.clamp(2, 15)),
+        None,
+    ) {
         Ok(c) => c,
         Err(reason) => {
             return AiVerdict {
@@ -139,12 +155,10 @@ pub async fn evaluate_with_ai_context(
         ]
     });
 
-    let resp = match client
-        .post(&endpoint_url)
-        .timeout(Duration::from_secs(cfg.timeout_secs.clamp(2, 15)))
-        .bearer_auth(key)
-        .json(&payload)
-        .send()
+    let resp = match clients
+        .send_request_with_fallback(&endpoint_url, |c| {
+            c.post(&endpoint_url).bearer_auth(key).json(&payload)
+        })
         .await
     {
         Ok(r) => r,
@@ -346,5 +360,48 @@ mod tests {
             "AI filter error must strip URL & query params, got: {}",
             failed.reason
         );
+
+        // 3. CustomProxy routes AI filter HTTP call through configured proxy
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut s, _)) = proxy_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"choices":[{"message":{"content":"{\"decision\":\"Reject\",\"confidence\":0.92,\"reason\":\"代理链路验证拦截\"}"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+
+        let proxied_cfg = AiFilterConfig {
+            enabled: true,
+            endpoint_url: format!("http://{dead_addr}/v1/chat/completions"),
+            model: "gpt-4o-mini".into(),
+            timeout_secs: 3,
+        };
+        let verdict = evaluate_with_ai_context_with_proxy(
+            &proxied_cfg,
+            Some("sk-test"),
+            "BTCUSDT",
+            StrategyPreset::RegimeAdaptive,
+            &sig,
+            100.0,
+            None,
+            &ProxyMode::CustomProxy {
+                url: format!("http://{proxy_addr}"),
+            },
+        )
+        .await;
+        assert_eq!(verdict.decision, AiDecision::Reject);
+        assert!(!verdict.used_fallback);
+        assert_eq!(verdict.reason, "代理链路验证拦截");
     }
 }

@@ -317,7 +317,7 @@ describe('Performance coalescing, tab TTL reuse, background pause, and memory bo
     await user.click(screen.getByRole('button', { name: /通知与语音电话配置/ }));
     await user.click(await screen.findByRole('tab', { name: '免梯网络' }));
     const drawer2 = screen.getByRole('dialog', { name: '通知与网络配置抽屉' });
-    await user.click(within(drawer2).getByLabelText(/免梯子官方多域名并发测速直连优先/));
+    await user.click(within(drawer2).getByLabelText(/免梯直连优先/));
     await waitFor(() => {
       expect(within(drawer2).queryByText('切换重测中...')).not.toBeInTheDocument();
     });

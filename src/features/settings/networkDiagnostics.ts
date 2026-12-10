@@ -215,13 +215,29 @@ export function analyzeNetworkHealth(
   if (unhealthyCount > 0) {
     let guidance: string;
     let quickActions: NetworkQuickAction[] = [];
+    const fellBackToSystemProxy =
+      proxyMode.kind === 'direct_first_auto' && healthyEndpoints.some((e) => e.via_proxy);
     if (proxyMode.kind === 'direct_first_auto') {
-      guidance = hasRegionRestriction
-        ? '部分节点直连受出口地区限制，系统已自动切换至可用备用域名；如需全节点直连或更低延迟，可开启代理（建议新加坡/日本/香港节点）。'
-        : '部分节点直连波动，系统已自动切换至可用备用域名；若持续异常，可尝试切换代理模式。';
+      if (fellBackToSystemProxy) {
+        guidance = hasRegionRestriction
+          ? '直连受限，当前已自动借用本机系统代理连通可用域名；但部分节点经当前系统代理出口仍受地区限制（HTTP 451/403），请更换新加坡/日本/香港等非受限地区节点，或配置固定自定义代理。'
+          : '直连波动，当前已自动借用本机系统代理连通可用域名；若部分节点仍异常，请更换本机代理节点或配置固定自定义代理。';
+        quickActions = [{ kind: 'open_custom', label: '配置自定义代理' }];
+      } else {
+        guidance = hasRegionRestriction
+          ? '部分节点直连受出口地区限制，系统已自动切换至可用备用域名；如需全节点连通或更低延迟，可开启代理（建议新加坡/日本/香港节点）。'
+          : '部分节点直连波动，系统已自动切换至可用备用域名；若持续异常，可尝试切换代理模式。';
+        quickActions = [
+          { kind: 'switch_system', label: '切换跟随系统代理' },
+          { kind: 'open_custom', label: '配置自定义代理' },
+        ];
+      }
+    } else if (proxyMode.kind === 'system_proxy' && systemProxyMissing) {
+      guidance =
+        '当前选择「跟随本机系统代理」，但未检测到已开启的系统代理（非 Windows 需设置 HTTP_PROXY/HTTPS_PROXY 环境变量），当前已按直连模式探测且部分节点受限；请开启代理软件后重测，或配置「固定自定义代理地址」。';
       quickActions = [
-        { kind: 'switch_system', label: '切换跟随系统代理' },
         { kind: 'open_custom', label: '配置自定义代理' },
+        { kind: 'switch_direct', label: '切回免梯直连优先' },
       ];
     } else {
       guidance = hasRegionRestriction

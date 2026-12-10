@@ -328,6 +328,7 @@ dependencies = [
 name = "bcm-notify"
 version = "0.5.16"
 dependencies = [
+ "bcm-binance",
  "bcm-core",
  "bcm-notify",
  "reqwest",

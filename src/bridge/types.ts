@@ -44,6 +44,7 @@ import type { StrategyRiskConfig } from '../../src-tauri/crates/bcm-strategy/bin
 import type { AnomalyWsStatus } from '../../src-tauri/crates/bcm-binance/bindings/AnomalyWsStatus';
 import type { CoinPreferenceItem } from '../../src-tauri/crates/bcm-binance/bindings/CoinPreferenceItem';
 import type { FuturesMarketSnapshot } from '../../src-tauri/crates/bcm-binance/bindings/FuturesMarketSnapshot';
+import type { FuturesWsStatus } from '../../src-tauri/crates/bcm-binance/bindings/FuturesWsStatus';
 import type { LobbyPage } from '../../src-tauri/crates/bcm-binance/bindings/LobbyPage';
 import type { LobbyQuery } from '../../src-tauri/crates/bcm-binance/bindings/LobbyQuery';
 import type { LobbyTraderCard } from '../../src-tauri/crates/bcm-binance/bindings/LobbyTraderCard';
@@ -125,6 +126,7 @@ export type {
   FuturesKlineUpdate,
   FuturesMarketSnapshot,
   FuturesMarkPriceUpdate,
+  FuturesWsStatus,
   GoldenDogCandidate,
   KlineBar,
   LiquidationClusterBand,
@@ -246,11 +248,14 @@ export interface BcmBridge {
   onDerivativesOverviewUpdated(cb: (ov: DerivativesOverview) => void): Promise<() => void>;
 
   getFuturesMarketSnapshot(symbol: string, interval: string): Promise<FuturesMarketSnapshot>;
+  getFuturesWsStatus?(): Promise<FuturesWsStatus>;
   subscribeFuturesMarket(symbol: string, interval: string): Promise<void>;
   onFuturesKlineUpdate(cb: (upd: FuturesKlineUpdate) => void): Promise<() => void>;
   onFuturesDepthUpdate(cb: (ob: OrderBookSnapshot) => void): Promise<() => void>;
   onFuturesTradeTick(cb: (tr: PublicTradeTick) => void): Promise<() => void>;
   onFuturesMarkPriceUpdate(cb: (upd: FuturesMarkPriceUpdate) => void): Promise<() => void>;
+  onFuturesWsStatus?(cb: (status: FuturesWsStatus) => void): Promise<() => void>;
+  onFuturesMarketBackfill?(cb: (snap: FuturesMarketSnapshot) => void): Promise<() => void>;
 
   querySquareFeed(query: SquareFeedQuery, force?: boolean): Promise<SquareFeedPage>;
   getSquareComments(postId: string, pageIndex: number, pageSize: number): Promise<SquareCommentsPage>;

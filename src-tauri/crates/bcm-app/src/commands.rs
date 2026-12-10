@@ -6,14 +6,13 @@ use bcm_binance::{
     build_futures_market_ws_urls, build_futures_public_ws_urls, normalize_coin_filter,
     normalize_kline_interval, sanitize_square_post_media, sanitize_trusted_media_url,
     sanitize_trusted_media_url_opt, spawn_anomaly_ws_stream_with_status,
-    spawn_futures_market_ws_stream, spawn_mini_ticker_stream_with_proxy, validate_futures_symbol,
-    AnomalyWsEvent, AnomalyWsStatus, BinanceNetError, CopyTradeClient, DerivativesClient,
-    DerivativesHttpPool, EgressCooldownRegistry, EndpointPool, FuturesMarketClient,
-    FuturesMarketSnapshot, FuturesWsEvent, LobbyPage, LobbyQuery, PersonalAccountClient,
-    SquareClient, SquareCommentsPage, SquareFeedPage, SquareFeedQuery, SquareFeedTab, SquarePost,
-    TraderFullSnapshot,
-    DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
-    DEFAULT_FSTREAM_WS_URLS,
+    spawn_futures_market_ws_stream_with_status, spawn_mini_ticker_stream_with_proxy,
+    validate_futures_symbol, AnomalyWsEvent, AnomalyWsStatus, BinanceNetError, CopyTradeClient,
+    DerivativesClient, DerivativesHttpPool, EgressCooldownRegistry, EndpointPool,
+    FuturesMarketClient, FuturesMarketSnapshot, FuturesWsEvent, FuturesWsStatus, LobbyPage,
+    LobbyQuery, PersonalAccountClient, SquareClient, SquareCommentsPage, SquareFeedPage,
+    SquareFeedQuery, SquareFeedTab, SquarePost, TraderFullSnapshot, DEFAULT_ANOMALY_WS_URLS,
+    DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS, DEFAULT_FSTREAM_WS_URLS,
 };
 use bcm_core::{
     compare_personal_vs_trader, redact_secret, AlertCategory, AlertEvent, AlertSeverity,
@@ -27,10 +26,10 @@ use bcm_storage::{
     StoredAlertRecord, WatchedSquareCreatorRecord, WatchedTraderRecord,
 };
 use bcm_strategy::{
-    fetch_token_prices_usd, run_backtest_with_spec_and_event, sample_sandbox_candidates,
-    scan_golden_dogs, BacktestReport, ExecutionMode, GoldenDogCandidate, MemeSniperConfig,
-    MemeSniperPortfolio, PaperPortfolio, RiskGuard, StrategyConfig, StrategyPreset,
-    StrategyRiskConfig, TestnetExecutor,
+    fetch_token_prices_usd_with_proxy, run_backtest_with_spec_and_event, sample_sandbox_candidates,
+    scan_golden_dogs_with_proxy, BacktestReport, ExecutionMode, GoldenDogCandidate,
+    MemeSniperConfig, MemeSniperPortfolio, PaperPortfolio, RiskGuard, StrategyConfig,
+    StrategyPreset, StrategyRiskConfig, TestnetExecutor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -554,7 +553,7 @@ fn insert_latest_trader_snapshot_bounded(
 pub struct AppCoreState {
     pub(crate) storage_slot: StdRwLock<Arc<Storage>>,
     pub egress_cooldowns: Arc<EgressCooldownRegistry>,
-    pub endpoint_pool: RwLock<Arc<EndpointPool>>,
+    pub endpoint_pool: Arc<RwLock<Arc<EndpointPool>>>,
     pub bapi_pool: RwLock<Arc<EndpointPool>>,
     pub notify_bus: Arc<NotificationBus>,
     pub latest_ticks: Arc<RwLock<HashMap<String, TickerTick>>>,
@@ -579,10 +578,14 @@ pub struct AppCoreState {
     pub futures_app_handle: Mutex<Option<AppHandle>>,
     pub active_futures_sub: Mutex<(String, String)>,
     pub futures_sub_seq: AtomicU64,
+    pub futures_stream_gen: Arc<AtomicU64>,
+    pub futures_ws_status_tx: watch::Sender<FuturesWsStatus>,
     pub futures_stream_lock: Mutex<()>,
     pub last_ws_mini_ticker_ms: Arc<AtomicI64>,
     pub ws_worker_cancel: Mutex<Option<CancellationToken>>,
+    pub anomaly_ws_cancel: Mutex<Option<CancellationToken>>,
     pub ws_stream_lock: Mutex<()>,
+    pub network_epoch: AtomicU64,
     pub proxy_probe_cancel: Mutex<Option<CancellationToken>>,
     pub overlay_gen: Arc<OverlayGeneration>,
     pub last_popup_at_ms: Mutex<i64>,
@@ -910,18 +913,10 @@ impl AppCoreState {
             let mut cg_guard = self.derivatives_http_pool.write().await;
             apply_cg(&mut cg_guard, &next_proxy);
         }
-        {
-            let mut dcache = self.derivatives_cache.write().await;
-            dcache.clear();
-        }
-        {
-            let mut scache = self.square_feed_cache.write().await;
-            scache.clear();
-        }
-        {
-            let mut lcache = self.copy_lobby_cache.write().await;
-            lcache.clear();
-        }
+        self.notify_bus
+            .sync_proxy(&next_proxy, bcm_binance::current_system_proxy_signature());
+        bcm_binance::reset_ws_prefer_fallback_proxy();
+        self.bump_network_epoch_and_clear_caches().await;
         self.restart_ws_stream(next_proxy);
     }
 
@@ -1038,9 +1033,10 @@ impl AppCoreState {
             Ok(p) => p,
             Err(_) => Self::build_bapi_pool(ProxyMode::DirectFirstAuto, egress_cooldowns.clone())?,
         };
-        let (ticker_tx, _) = broadcast::channel(32);
+        let (ticker_tx, _) = broadcast::channel(256);
         let (anomaly_ws_tx, anomaly_ws_rx) = mpsc::channel(256);
         let (anomaly_ws_status_tx, _) = watch::channel(AnomalyWsStatus::default());
+        let (futures_ws_status_tx, _) = watch::channel(FuturesWsStatus::default());
 
         let (hydrated_cfg, hydrated_portfolio, strat_locked, strat_warn) =
             Self::hydrate_strategy_state(&storage, now_ms);
@@ -1066,9 +1062,10 @@ impl AppCoreState {
         Ok(Self {
             storage_slot: StdRwLock::new(storage),
             egress_cooldowns,
-            endpoint_pool: RwLock::new(Arc::new(pool)),
+            endpoint_pool: Arc::new(RwLock::new(Arc::new(pool))),
             bapi_pool: RwLock::new(Arc::new(bapi)),
-            notify_bus: Arc::new(NotificationBus::new_default_with_proxy_sig(
+            notify_bus: Arc::new(NotificationBus::new_with_proxy(
+                settings.proxy_mode.clone(),
                 initial_sys_sig.clone(),
             )),
             latest_ticks: Arc::new(RwLock::new(HashMap::new())),
@@ -1093,10 +1090,14 @@ impl AppCoreState {
             futures_app_handle: Mutex::new(None),
             active_futures_sub: Mutex::new(("BTCUSDT".to_string(), "15m".to_string())),
             futures_sub_seq: AtomicU64::new(0),
+            futures_stream_gen: Arc::new(AtomicU64::new(0)),
+            futures_ws_status_tx,
             futures_stream_lock: Mutex::new(()),
             last_ws_mini_ticker_ms: Arc::new(AtomicI64::new(0)),
             ws_worker_cancel: Mutex::new(None),
+            anomaly_ws_cancel: Mutex::new(None),
             ws_stream_lock: Mutex::new(()),
+            network_epoch: AtomicU64::new(0),
             proxy_probe_cancel: Mutex::new(None),
             overlay_gen: Arc::new(OverlayGeneration::default()),
             last_popup_at_ms: Mutex::new(0),
@@ -1422,8 +1423,19 @@ impl AppCoreState {
     }
 
     pub const DERIVATIVES_CACHE_TTL_MS: i64 = 12_000;
+    pub const FUNDING_CACHE_TTL_MS: i64 = 60_000;
     pub const SQUARE_FEED_CACHE_TTL_MS: i64 = 45_000;
     pub const COPY_LOBBY_CACHE_TTL_MS: i64 = 25_000;
+
+    pub async fn bump_network_epoch_and_clear_caches(&self) {
+        self.network_epoch.fetch_add(1, Ordering::SeqCst);
+        self.derivatives_cache.write().await.clear();
+        self.funding_cache.write().await.clear();
+        self.funding_cache_updated_at_ms.store(0, Ordering::Relaxed);
+        self.square_feed_cache.write().await.clear();
+        self.copy_lobby_cache.write().await.clear();
+        self.trader_snapshot_cache.write().await.clear();
+    }
 
     fn normalize_copy_lobby_key(query: &LobbyQuery) -> CopyLobbyCacheKey {
         let time_range = if query.time_range.trim().is_empty() {
@@ -1501,25 +1513,26 @@ impl AppCoreState {
             }
         }
 
+        let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let page = client.query_lobby(query).await?;
         let done_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(now_ms);
-        if Self::is_default_copy_lobby_key(&key) && !page.items.is_empty() {
-            if let Ok(raw) = serde_json::to_string(&page) {
-                let storage = self.active_storage();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = storage.save_copy_lobby_cache_json(
-                        DEFAULT_COPY_LOBBY_CACHE_KEY,
-                        &raw,
-                        done_ms,
-                    );
-                })
-                .await;
+        if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
+            if Self::is_default_copy_lobby_key(&key) && !page.items.is_empty() {
+                if let Ok(raw) = serde_json::to_string(&page) {
+                    let storage = self.active_storage();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = storage.save_copy_lobby_cache_json(
+                            DEFAULT_COPY_LOBBY_CACHE_KEY,
+                            &raw,
+                            done_ms,
+                        );
+                    })
+                    .await;
+                }
             }
-        }
-        {
             let mut w = self.copy_lobby_cache.write().await;
             if w.len() >= 24 {
                 let cutoff = done_ms.saturating_sub(Self::COPY_LOBBY_CACHE_TTL_MS);
@@ -1613,6 +1626,7 @@ impl AppCoreState {
             }
         }
 
+        let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let page = client.fetch_feed(query).await?;
         let to_cache: Vec<(String, String, i64, String)> = page
             .posts
@@ -1632,7 +1646,7 @@ impl AppCoreState {
             })
             .await;
         }
-        {
+        if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
             let mut w = self.square_feed_cache.write().await;
             if w.len() >= 32 {
                 let cutoff = now_ms.saturating_sub(Self::SQUARE_FEED_CACHE_TTL_MS);
@@ -1695,17 +1709,26 @@ impl AppCoreState {
             }
         }
 
+        let req_epoch = self.network_epoch.load(Ordering::SeqCst);
+        let cached_ts = self.funding_cache_updated_at_ms.load(Ordering::Relaxed);
         let mut rates = self.funding_cache.read().await.clone();
-        if rates.is_empty() {
+        let now_funding_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if rates.is_empty() || now_funding_ms.saturating_sub(cached_ts) > Self::FUNDING_CACHE_TTL_MS
+        {
             if let Ok(fresh) = client.fetch_perpetual_funding_rates().await {
                 let fresh_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                let mut w = self.funding_cache.write().await;
-                *w = fresh.clone();
-                self.funding_cache_updated_at_ms
-                    .store(fresh_ms, Ordering::Relaxed);
+                if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
+                    let mut w = self.funding_cache.write().await;
+                    *w = fresh.clone();
+                    self.funding_cache_updated_at_ms
+                        .store(fresh_ms, Ordering::Relaxed);
+                }
                 rates = fresh;
             }
         }
@@ -1753,7 +1776,7 @@ impl AppCoreState {
         if ov.coinglass_error.is_none() {
             ov.coinglass_error = cg_key_err;
         }
-        {
+        if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
             let mut w = self.derivatives_cache.write().await;
             if w.len() >= MAX_DERIVATIVES_CACHE_ENTRIES && !w.contains_key(&key) {
                 let cutoff = ov
@@ -1950,6 +1973,7 @@ impl AppCoreState {
             Self::fresh_positions_base_from_map(&guard, &key.0, now_after)
         };
 
+        let req_epoch = self.network_epoch.load(Ordering::SeqCst);
         let (snap, positions_ts) = if let Some((base_pos_ts, mut base)) = base_for_range_switch {
             let stats = client.fetch_trader_range_stats(&key.0, &key.1).await?;
             base.time_range = stats.time_range;
@@ -1971,8 +1995,10 @@ impl AppCoreState {
             (fetched, pos_ts)
         };
 
-        self.record_fresh_trader_snapshot(&snap, positions_ts).await;
-        self.save_trader_snapshot_if_not_stale(&snap).await;
+        if self.network_epoch.load(Ordering::SeqCst) == req_epoch {
+            self.record_fresh_trader_snapshot(&snap, positions_ts).await;
+            self.save_trader_snapshot_if_not_stale(&snap).await;
+        }
         Ok(snap)
     }
 
@@ -2112,24 +2138,109 @@ impl AppCoreState {
             *guard = Some(child_cancel.clone());
         }
 
+        let stream_gen = self.futures_stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let stream_gen_arc = self.futures_stream_gen.clone();
+        let initial_ws_status = FuturesWsStatus {
+            symbol: symbol.clone(),
+            interval: interval.clone(),
+            connected: false,
+            reconnecting: true,
+            ..Default::default()
+        };
+        self.futures_ws_status_tx
+            .send_replace(initial_ws_status.clone());
+        let (local_status_tx, mut local_status_rx) = watch::channel(initial_ws_status);
+
         let ws_urls = build_futures_market_ws_urls(&symbol, &interval);
         let public_urls = build_futures_public_ws_urls(&symbol);
         let (tx, mut rx) = mpsc::channel::<FuturesWsEvent>(256);
-        std::mem::drop(spawn_futures_market_ws_stream(
+        std::mem::drop(spawn_futures_market_ws_stream_with_status(
             ws_urls,
             proxy_mode.clone(),
             tx.clone(),
+            Some(local_status_tx),
             child_cancel.clone(),
         ));
-        std::mem::drop(spawn_futures_market_ws_stream(
+        std::mem::drop(spawn_futures_market_ws_stream_with_status(
             public_urls,
             proxy_mode,
             tx,
+            None,
             child_cancel.clone(),
         ));
 
         let ticker_tx = self.ticker_tx.clone();
         let mark_prices_store = self.latest_mark_prices.clone();
+        let global_status_tx = self.futures_ws_status_tx.clone();
+        let sub_symbol = symbol.clone();
+        let sub_interval = interval.clone();
+        let backfill_pool = Arc::clone(&self.endpoint_pool);
+        let backfill_specs = self.futures_specs_cache.clone();
+
+        let status_app = app.clone();
+        let status_cancel = child_cancel.clone();
+        let status_gen_arc = stream_gen_arc.clone();
+        let status_sym = sub_symbol.clone();
+        let status_int = sub_interval.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut last_reconnect_count = 0u64;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = status_cancel.cancelled() => break,
+                    res = local_status_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        if status_gen_arc.load(Ordering::SeqCst) != stream_gen {
+                            break;
+                        }
+                        let mut st = local_status_rx.borrow_and_update().clone();
+                        st.symbol = status_sym.clone();
+                        st.interval = status_int.clone();
+                        global_status_tx.send_replace(st.clone());
+                        let _ = status_app.emit("futures-ws-status", &st);
+                        if st.connected && st.reconnect_count > last_reconnect_count {
+                            last_reconnect_count = st.reconnect_count;
+                            let pool = backfill_pool.read().await.clone();
+                            let specs = backfill_specs.clone();
+                            let app_bf = status_app.clone();
+                            let cancel_bf = status_cancel.clone();
+                            let gen_bf = status_gen_arc.clone();
+                            let sym_bf = status_sym.clone();
+                            let int_bf = status_int.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let client = FuturesMarketClient::with_shared_cache(pool, specs);
+                                if let Ok(snap) = tokio::select! {
+                                    biased;
+                                    _ = cancel_bf.cancelled() => return,
+                                    res = client.fetch_market_snapshot(&sym_bf, &int_bf) => res,
+                                } {
+                                    if cancel_bf.is_cancelled() || gen_bf.load(Ordering::SeqCst) != stream_gen {
+                                        return;
+                                    }
+                                    if let Some(last_bar) = snap.klines.last() {
+                                        let _ = app_bf.emit(
+                                            "futures-kline-update",
+                                            FuturesKlineUpdate {
+                                                symbol: sym_bf.clone(),
+                                                interval: int_bf.clone(),
+                                                bar: last_bar.clone(),
+                                            },
+                                        );
+                                    }
+                                    if !snap.depth.bids.is_empty() || !snap.depth.asks.is_empty() {
+                                        let _ = app_bf.emit("futures-depth-update", &snap.depth);
+                                    }
+                                    let _ = app_bf.emit("futures-market-backfill", &snap);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
         tauri::async_runtime::spawn(async move {
             let mut last_tick_forward = Instant::now() - Duration::from_secs(1);
             let mut clock_offset_ms: Option<i64> = None;
@@ -2147,45 +2258,64 @@ impl AppCoreState {
                     }
                 };
                 tokio::select! {
+                    biased;
                     _ = child_cancel.cancelled() => break,
                     _ = flush_sleep => {
+                        if stream_gen_arc.load(Ordering::SeqCst) != stream_gen {
+                            break;
+                        }
                         let now = Instant::now();
                         let (tr_opt, ob_opt) = throttle.flush_due(now);
                         if let Some(tr) = tr_opt {
-                            let _ = app.emit("futures-trade-tick", &tr);
+                            if tr.symbol.eq_ignore_ascii_case(&sub_symbol) {
+                                let _ = app.emit("futures-trade-tick", &tr);
+                            }
                         }
                         if let Some(ob) = ob_opt {
-                            let _ = app.emit("futures-depth-update", ob);
+                            if ob.symbol.eq_ignore_ascii_case(&sub_symbol) {
+                                let _ = app.emit("futures-depth-update", ob);
+                            }
                         }
                         if let Some(kl) = throttle.flush_due_kline(now) {
                             let _ = app.emit("futures-kline-update", kl);
                         }
                     }
                     ev_opt = rx.recv() => {
+                        if stream_gen_arc.load(Ordering::SeqCst) != stream_gen {
+                            break;
+                        }
                         let Some(ev) = ev_opt else {
                             break;
                         };
                         match ev {
                             FuturesWsEvent::Kline { symbol, interval, bar } => {
-                                let now_ms = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as i64)
-                                    .unwrap_or(0);
-                                let aligned_ms = now_ms.saturating_add(clock_offset_ms.unwrap_or(0));
-                                if last_tick_forward.elapsed() >= Duration::from_millis(200)
-                                    && bar.close.is_finite()
-                                    && bar.close > 0.0
-                                {
-                                    last_tick_forward = Instant::now();
-                                    let _ = ticker_tx.send(vec![TickerTick {
-                                        symbol: symbol.clone(),
-                                        last_price: bar.close,
-                                        open_price: 0.0,
-                                        high_price: 0.0,
-                                        low_price: 0.0,
-                                        quote_volume: 0.0,
-                                        event_time_ms: aligned_ms,
-                                    }]);
+                                if !symbol.eq_ignore_ascii_case(&sub_symbol) || interval != sub_interval {
+                                    continue;
+                                }
+                                // Only synthesize aligned event_time_ms once server clock offset is calibrated
+                                // so a fast local OS clock never drops authentic !miniTicker@arr frames.
+                                if let Some(offset_ms) = clock_offset_ms {
+                                    let now_ms = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as i64)
+                                        .unwrap_or(0);
+                                    let aligned_ms = now_ms.saturating_add(offset_ms);
+                                    if aligned_ms > 0
+                                        && last_tick_forward.elapsed() >= Duration::from_millis(200)
+                                        && bar.close.is_finite()
+                                        && bar.close > 0.0
+                                    {
+                                        last_tick_forward = Instant::now();
+                                        let _ = ticker_tx.send(vec![TickerTick {
+                                            symbol: symbol.clone(),
+                                            last_price: bar.close,
+                                            open_price: 0.0,
+                                            high_price: 0.0,
+                                            low_price: 0.0,
+                                            quote_volume: 0.0,
+                                            event_time_ms: aligned_ms,
+                                        }]);
+                                    }
                                 }
                                 if let Some(emit_kl) = throttle.on_kline(
                                     Instant::now(),
@@ -2195,11 +2325,17 @@ impl AppCoreState {
                                 }
                             }
                             FuturesWsEvent::Depth(ob) => {
+                                if !ob.symbol.eq_ignore_ascii_case(&sub_symbol) {
+                                    continue;
+                                }
                                 if let Some(emit_ob) = throttle.on_depth(Instant::now(), ob) {
                                     let _ = app.emit("futures-depth-update", emit_ob);
                                 }
                             }
                             FuturesWsEvent::Trade(tr) => {
+                                if !tr.symbol.eq_ignore_ascii_case(&sub_symbol) {
+                                    continue;
+                                }
                                 let now_ms = SystemTime::now()
                                     .duration_since(UNIX_EPOCH)
                                     .map(|d| d.as_millis() as i64)
@@ -2207,7 +2343,9 @@ impl AppCoreState {
                                 if tr.timestamp_ms > 0 {
                                     clock_offset_ms = Some(tr.timestamp_ms - now_ms);
                                 }
-                                if last_tick_forward.elapsed() >= Duration::from_millis(200) {
+                                if tr.timestamp_ms > 0
+                                    && last_tick_forward.elapsed() >= Duration::from_millis(200)
+                                {
                                     if let Some(tick) = trade_tick_to_ticker_update(&tr, now_ms) {
                                         last_tick_forward = Instant::now();
                                         let _ = ticker_tx.send(vec![tick]);
@@ -2218,6 +2356,15 @@ impl AppCoreState {
                                 }
                             }
                             FuturesWsEvent::MarkPrice(mp) => {
+                                if mp.event_time_ms > 0 {
+                                    let now_ms = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as i64)
+                                        .unwrap_or(mp.event_time_ms);
+                                    if clock_offset_ms.is_none() {
+                                        clock_offset_ms = Some(mp.event_time_ms - now_ms);
+                                    }
+                                }
                                 if mp.mark_price.is_finite() && mp.mark_price > 0.0 {
                                     let now_ms = SystemTime::now()
                                         .duration_since(UNIX_EPOCH)
@@ -2231,7 +2378,9 @@ impl AppCoreState {
                                             .insert(sym_up, (mp.mark_price, now_ms));
                                     }
                                 }
-                                let _ = app.emit("futures-mark-price-update", &mp);
+                                if mp.symbol.eq_ignore_ascii_case(&sub_symbol) {
+                                    let _ = app.emit("futures-mark-price-update", &mp);
+                                }
                             }
                         }
                     }
@@ -2293,11 +2442,58 @@ impl AppCoreState {
         out
     }
 
+    pub fn restart_anomaly_ws_stream(&self, proxy_mode: ProxyMode) {
+        let _stream_guard = self
+            .ws_stream_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.restart_anomaly_ws_stream_locked(proxy_mode);
+    }
+
+    fn restart_anomaly_ws_stream_locked(&self, proxy_mode: ProxyMode) {
+        let rt = tauri::async_runtime::handle();
+        let _rt_guard = rt.inner().enter();
+        let child_cancel = self.shutdown.child_token();
+        {
+            let mut guard = self
+                .anomaly_ws_cancel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(prev) = guard.take() {
+                prev.cancel();
+            }
+            *guard = Some(child_cancel.clone());
+        }
+        let anomaly_urls: Vec<String> = DEFAULT_ANOMALY_WS_URLS
+            .iter()
+            .map(|u| (*u).to_string())
+            .collect();
+        let min_whale_usdt = {
+            let cfg = self.get_anomaly_config_cached();
+            (cfg.whale_trade_usdt * 0.5).clamp(1_000.0, 250_000.0)
+        };
+        self.anomaly_ws_status_tx.send_modify(|st| {
+            st.connected = false;
+            st.using_proxy = false;
+            st.connected_at_ms = None;
+            st.last_error = None;
+        });
+        std::mem::drop(spawn_anomaly_ws_stream_with_status(
+            anomaly_urls,
+            proxy_mode,
+            min_whale_usdt,
+            self.anomaly_ws_tx.clone(),
+            self.anomaly_ws_status_tx.clone(),
+            child_cancel,
+        ));
+    }
+
     pub fn restart_ws_stream(&self, proxy_mode: ProxyMode) {
         let _stream_guard = self
             .ws_stream_lock
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        bcm_binance::reset_ws_prefer_fallback_proxy();
         let rt = tauri::async_runtime::handle();
         let _rt_guard = rt.inner().enter();
         let child_cancel = self.shutdown.child_token();
@@ -2315,7 +2511,7 @@ impl AppCoreState {
             .iter()
             .map(|u| (*u).to_string())
             .collect();
-        let (ws_only_tx, mut ws_only_rx) = broadcast::channel::<Vec<TickerTick>>(32);
+        let (ws_only_tx, mut ws_only_rx) = broadcast::channel::<Vec<TickerTick>>(256);
         std::mem::drop(spawn_mini_ticker_stream_with_proxy(
             ws_urls,
             proxy_mode.clone(),
@@ -2324,10 +2520,11 @@ impl AppCoreState {
         ));
         let ticker_tx_fwd = self.ticker_tx.clone();
         let last_ws_ms = self.last_ws_mini_ticker_ms.clone();
-        let fwd_cancel = child_cancel.clone();
+        let fwd_cancel = child_cancel;
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::select! {
+                    biased;
                     _ = fwd_cancel.cancelled() => break,
                     res = ws_only_rx.recv() => match res {
                         Ok(batch) if !batch.is_empty() => {
@@ -2339,35 +2536,17 @@ impl AppCoreState {
                             let _ = ticker_tx_fwd.send(batch);
                         }
                         Ok(_) => {}
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            eprintln!("[bcm-app] ws_only_rx lagged by {skipped} batches");
+                            continue;
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
             }
         });
 
-        let anomaly_urls: Vec<String> = DEFAULT_ANOMALY_WS_URLS
-            .iter()
-            .map(|u| (*u).to_string())
-            .collect();
-        let min_whale_usdt = {
-            let cfg = self.get_anomaly_config_cached();
-            (cfg.whale_trade_usdt * 0.5).clamp(1_000.0, 250_000.0)
-        };
-        self.anomaly_ws_status_tx.send_modify(|st| {
-            st.connected = false;
-            st.using_proxy = false;
-            st.connected_at_ms = None;
-            st.last_error = None;
-        });
-        std::mem::drop(spawn_anomaly_ws_stream_with_status(
-            anomaly_urls,
-            proxy_mode.clone(),
-            min_whale_usdt,
-            self.anomaly_ws_tx.clone(),
-            self.anomaly_ws_status_tx.clone(),
-            child_cancel,
-        ));
+        self.restart_anomaly_ws_stream_locked(proxy_mode.clone());
         self.restart_futures_ws_stream(proxy_mode);
     }
 
@@ -3137,12 +3316,43 @@ impl AppCoreState {
         } else {
             false
         };
-        let notify_refreshed = self.notify_bus.sync_system_proxy(latest_sig);
+        let notify_refreshed = self.notify_bus.sync_proxy(&proxy_mode, latest_sig);
         if state_sig_changed || fapi_refreshed || bapi_refreshed || cg_refreshed || notify_refreshed {
-            self.derivatives_cache.write().await.clear();
-            self.square_feed_cache.write().await.clear();
-            self.copy_lobby_cache.write().await.clear();
+            bcm_binance::reset_ws_prefer_fallback_proxy();
+            self.bump_network_epoch_and_clear_caches().await;
             self.restart_ws_stream(proxy_mode);
+        }
+    }
+
+    pub async fn sync_system_proxy_if_changed(&self) {
+        let initial_mode = self
+            .get_settings_sync()
+            .map(|s| s.proxy_mode)
+            .unwrap_or_default();
+        if matches!(initial_mode, ProxyMode::CustomProxy { .. }) {
+            return;
+        }
+        let latest_sig = tokio::task::spawn_blocking(bcm_binance::current_system_proxy_signature)
+            .await
+            .ok()
+            .flatten();
+        let changed = {
+            let guard = self
+                .last_system_proxy_sig
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            *guard != latest_sig
+        };
+        if changed {
+            let _save_guard = self.save_settings_lock.lock().await;
+            let current_mode = self
+                .get_settings_sync()
+                .map(|s| s.proxy_mode)
+                .unwrap_or_default();
+            if matches!(current_mode, ProxyMode::CustomProxy { .. }) {
+                return;
+            }
+            self.refresh_runtime_system_proxy_pools(current_mode).await;
         }
     }
 
@@ -3192,9 +3402,11 @@ impl AppCoreState {
         let outcome = if self.is_sandbox() {
             DispatchOutcome::default()
         } else {
-            self.notify_bus
-                .sync_system_proxy(bcm_binance::current_system_proxy_signature());
             let settings = self.get_settings_sync()?;
+            self.notify_bus.sync_proxy(
+                &settings.proxy_mode,
+                bcm_binance::current_system_proxy_signature(),
+            );
             let (secrets, decrypt_errors) = self.load_channel_secrets_with_errors()?;
             let mut res = self.notify_bus.dispatch(event, &settings, &secrets).await;
             for (failed_key, err) in decrypt_errors {
@@ -3281,8 +3493,12 @@ impl AppCoreState {
                 message: "试用分身已屏蔽外发通道".into(),
             });
         }
+        let proxy_mode = self
+            .get_settings_sync()
+            .map(|s| s.proxy_mode)
+            .unwrap_or_default();
         self.notify_bus
-            .sync_system_proxy(bcm_binance::current_system_proxy_signature());
+            .sync_proxy(&proxy_mode, bcm_binance::current_system_proxy_signature());
         let (secrets, decrypt_errors) = self.load_channel_secrets_with_errors()?;
         let label = kind.label_zh();
         let required_keys: &[&str] = match kind {
@@ -3603,8 +3819,8 @@ pub fn merge_ticker_into_map(map: &mut HashMap<String, TickerTick>, tick: Ticker
     let sym = tick.symbol.trim().to_ascii_uppercase();
     match map.get_mut(&sym) {
         Some(existing) => {
-            if tick.event_time_ms > 0
-                && existing.event_time_ms > tick.event_time_ms
+            if existing.event_time_ms > 0
+                && (tick.event_time_ms <= 0 || existing.event_time_ms > tick.event_time_ms)
                 && existing.last_price > 0.0
             {
                 // Older REST snapshot arrived after a newer WS trade tick: backfill 24h metadata only.
@@ -3871,7 +4087,7 @@ pub async fn save_anomaly_rule_config(
             .get_settings_sync()
             .map(|s| s.proxy_mode)
             .unwrap_or_default();
-        state.restart_ws_stream(proxy);
+        state.restart_anomaly_ws_stream(proxy);
     }
     Ok(config)
 }
@@ -3903,6 +4119,13 @@ pub async fn delete_price_alert_rule(
     tokio::task::spawn_blocking(move || st.delete_price_alert_rule_sync(&id))
         .await
         .map_err(|e| format!("删除点位预警规则任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_futures_ws_status(
+    state: State<'_, Arc<AppCoreState>>,
+) -> Result<FuturesWsStatus, String> {
+    Ok(state.futures_ws_status_tx.borrow().clone())
 }
 
 #[tauri::command]
@@ -4732,7 +4955,11 @@ impl AppCoreState {
                     let specs = self.get_futures_specs_snapshot().await;
                     let mut cancel_syms = cfg.symbols.clone();
                     cancel_syms.extend(open_syms);
-                    match TestnetExecutor::new(None) {
+                    let proxy_mode = self
+                        .get_settings_sync()
+                        .map(|s| s.proxy_mode)
+                        .unwrap_or_default();
+                    match TestnetExecutor::new_with_proxy(None, &proxy_mode) {
                         Ok(exec) => {
                             match exec
                                 .emergency_close_all(&key, &sec, &cancel_syms, &specs)
@@ -5054,13 +5281,17 @@ impl AppCoreState {
         let (scan_res, price_map) = if self.is_sandbox() {
             (Ok(sample_sandbox_candidates(now_ms)), HashMap::new())
         } else {
+            let proxy_mode = self
+                .get_settings_sync()
+                .map(|s| s.proxy_mode)
+                .unwrap_or_default();
             let price_pairs = self.meme_open_price_pairs().await;
             let pm = if price_pairs.is_empty() {
                 HashMap::new()
             } else {
-                fetch_token_prices_usd(&price_pairs).await
+                fetch_token_prices_usd_with_proxy(&price_pairs, &proxy_mode).await
             };
-            let res = scan_golden_dogs(cfg.chain, &cfg, now_ms).await;
+            let res = scan_golden_dogs_with_proxy(cfg.chain, &cfg, now_ms, &proxy_mode).await;
             (res, pm)
         };
         let apply_res = self
@@ -5294,7 +5525,11 @@ pub async fn test_testnet_connection(
     })
     .await
     .map_err(|e| format!("读取 Testnet 密钥任务异常: {e}"))??;
-    let exec = TestnetExecutor::new(None)?;
+    let proxy_mode = state
+        .get_settings_sync()
+        .map(|s| s.proxy_mode)
+        .unwrap_or_default();
+    let exec = TestnetExecutor::new_with_proxy(None, &proxy_mode)?;
     match exec.fetch_usdt_balance(&key, &sec).await {
         Ok(bal) => Ok(TestChannelResult {
             ok: true,
@@ -8423,5 +8658,80 @@ mod tests {
         state
             .save_settings_sync(AppSettings::default())
             .expect("writes must unlock after recovery");
+    }
+
+    #[test]
+    fn test_merge_ticker_blocks_zero_timestamp_overwrite_when_newer_exists() {
+        let mut map = HashMap::new();
+        merge_ticker_into_map(
+            &mut map,
+            TickerTick {
+                symbol: "ETHUSDT".into(),
+                last_price: 3200.0,
+                open_price: 3100.0,
+                high_price: 3250.0,
+                low_price: 3050.0,
+                quote_volume: 100_000.0,
+                event_time_ms: 1_796_554_000_000,
+            },
+        );
+        merge_ticker_into_map(
+            &mut map,
+            TickerTick {
+                symbol: "ETHUSDT".into(),
+                last_price: 2999.0,
+                open_price: 0.0,
+                high_price: 0.0,
+                low_price: 0.0,
+                quote_volume: 0.0,
+                event_time_ms: 0,
+            },
+        );
+        assert!(
+            (map.get("ETHUSDT").unwrap().last_price - 3200.0).abs() < 1e-6,
+            "event_time_ms == 0 tick must not overwrite newer priced tick"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_save_anomaly_rule_config_restarts_only_anomaly_ws_and_epoch_clears_caches() {
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        let ws_tok = CancellationToken::new();
+        let fut_tok = CancellationToken::new();
+        let anom_tok = CancellationToken::new();
+        *state.ws_worker_cancel.lock().unwrap() = Some(ws_tok.clone());
+        *state.futures_ws_cancel.lock().unwrap() = Some(fut_tok.clone());
+        *state.anomaly_ws_cancel.lock().unwrap() = Some(anom_tok.clone());
+
+        state.restart_anomaly_ws_stream(ProxyMode::DirectFirstAuto);
+        assert!(anom_tok.is_cancelled(), "anomaly WS token must restart");
+        assert!(
+            !ws_tok.is_cancelled() && !fut_tok.is_cancelled(),
+            "restarting anomaly WS must NOT tear down miniTicker or futures chart WS"
+        );
+
+        {
+            let mut fc = state.funding_cache.write().await;
+            *fc = vec![FundingRateRankItem {
+                symbol: "BTCUSDT".into(),
+                mark_price: 96000.0,
+                index_price: 95990.0,
+                funding_rate_pct: 0.01,
+                annualized_pct: 10.95,
+                funding_interval_hours: 8,
+                next_funding_time_ms: 1_700_003_600_000,
+            }];
+            state
+                .funding_cache_updated_at_ms
+                .store(12345, Ordering::Relaxed);
+        }
+        let prev_epoch = state.network_epoch.load(Ordering::SeqCst);
+        state.bump_network_epoch_and_clear_caches().await;
+        assert_eq!(state.network_epoch.load(Ordering::SeqCst), prev_epoch + 1);
+        assert!(state.funding_cache.read().await.is_empty());
+        assert_eq!(
+            state.funding_cache_updated_at_ms.load(Ordering::Relaxed),
+            0
+        );
     }
 }

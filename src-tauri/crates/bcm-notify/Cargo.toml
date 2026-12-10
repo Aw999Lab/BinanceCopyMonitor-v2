@@ -8,6 +8,7 @@ license.workspace = true
 ts-export = ["dep:ts-rs", "bcm-core/ts-export"]
 
 [dependencies]
+bcm-binance.workspace = true
 bcm-core.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

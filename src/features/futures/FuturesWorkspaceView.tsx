@@ -544,6 +544,9 @@ interface OrderBookColumnProps {
   elfAnomalies: ElfAnomalyItem[];
   onNavigateData: (symbol?: string) => void;
   onChangeSymbol: (symbol: string) => void;
+  streamStale?: boolean;
+  wsReconnecting?: boolean;
+  onRefreshMarket?: () => void;
 }
 
 const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
@@ -562,6 +565,9 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
   elfAnomalies,
   onNavigateData,
   onChangeSymbol,
+  streamStale = false,
+  wsReconnecting = false,
+  onRefreshMarket,
 }: OrderBookColumnProps) {
   const aggTickStep = symbolSpec.tick_size * tickMult;
   const askRows = useMemo(
@@ -831,6 +837,32 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
 
         {midTab === 'anomaly' ? (
           <div className="num" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {(streamStale || wsReconnecting) && (
+              <div
+                role="status"
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '4px 6px',
+                  borderRadius: 4,
+                  background: 'rgba(252, 213, 53, 0.08)',
+                  border: '1px solid rgba(252, 213, 53, 0.35)',
+                }}
+              >
+                <span style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)' }}>
+                  行情已暂停/重连中
+                </span>
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => onRefreshMarket?.()}
+                >
+                  重拉行情
+                </button>
+              </div>
+            )}
             {topAnomalies.map(({ item, bullish, timeText, targetSym }, idx) => (
               <button
                 key={item.id}
@@ -867,7 +899,7 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
                 </div>
               </button>
             ))}
-            {topAnomalies.length === 0 && (
+            {topAnomalies.length === 0 && !(streamStale || wsReconnecting) && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '4px 0' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span>
@@ -2139,6 +2171,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     timeRange: string;
     message: string;
   } | null>(null);
+  const [wsReconnecting, setWsReconnecting] = useState(false);
+  const [streamStale, setStreamStale] = useState(false);
+  const lastMarketFrameAtRef = useRef<number>(0);
 
   // Scope every symbol/timeframe-bound dataset to activeSymbolNorm so stale state never flashes or bleeds across switches.
   const marketSnap =
@@ -2386,6 +2421,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const snap = await bridge.getFuturesMarketSnapshot(symNorm, tf);
       if (seq !== marketReqSeq.current) return;
       const now = Date.now();
+      lastMarketFrameAtRef.current = now;
+      setStreamStale((prev) => (prev ? false : prev));
       setLruMapEntry(
         fetchedAtMsByKeyRef.current,
         cacheKey,
@@ -2546,6 +2583,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         if (!active || seq !== derivReqSeq.current) return;
         if (mp.symbol.toUpperCase() !== effectSym) return;
         if (!Number.isFinite(mp.mark_price) || mp.mark_price <= 0) return;
+        lastMarketFrameAtRef.current = Date.now();
+        setStreamStale((prev) => (prev ? false : prev));
         setLiveMarkState({
           symbol: effectSym,
           data: mp,
@@ -2662,6 +2701,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     let unlistenKline: (() => void) | undefined;
     let unlistenDepth: (() => void) | undefined;
     let unlistenTrade: (() => void) | undefined;
+    let unlistenWsStatus: (() => void) | undefined;
+    let unlistenBackfill: (() => void) | undefined;
+
+    lastMarketFrameAtRef.current = Date.now();
+    setStreamStale(false);
+    setWsReconnecting(false);
+    const staleTimerId = window.setInterval(() => {
+      if (!mounted) return;
+      const last = lastMarketFrameAtRef.current;
+      const nextStale = last > 0 && Date.now() - last > 15_000;
+      setStreamStale((prev) => (prev === nextStale ? prev : nextStale));
+    }, 3_000);
 
     const flushPendingTrades = () => {
       tradeFlushTimerRef.current = null;
@@ -2737,6 +2788,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           ...upd.bar,
           volume: Number.isFinite(upd.bar.volume) && upd.bar.volume >= 0 ? upd.bar.volume : 0,
         };
+        lastMarketFrameAtRef.current = Date.now();
+        setStreamStale((prev) => (prev ? false : prev));
         setKlineState((prev) => {
           if (prev.symbol !== activeSymbolNorm || prev.interval !== interval || !prev.tailBar) {
             return { symbol: activeSymbolNorm, interval, closedBars: [], tailBar: safeBar };
@@ -2776,6 +2829,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     void bridge
       .onFuturesDepthUpdate((ob) => {
         if (!mounted || ob.symbol.toUpperCase() !== activeSymbolNorm) return;
+        lastMarketFrameAtRef.current = Date.now();
+        setStreamStale((prev) => (prev ? false : prev));
         setDepthState({ symbol: activeSymbolNorm, depth: ob });
       })
       .then(
@@ -2793,6 +2848,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     void bridge
       .onFuturesTradeTick((tr) => {
         if (!mounted || tr.symbol.toUpperCase() !== activeSymbolNorm) return;
+        lastMarketFrameAtRef.current = Date.now();
+        setStreamStale((prev) => (prev ? false : prev));
         pendingTradesRef.current.push(tr);
         const elapsed = Date.now() - lastTradeFlushAtRef.current;
         if (elapsed >= TRADE_TICK_COALESCE_MS) {
@@ -2820,8 +2877,82 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       )
       .catch(() => {});
 
+    void bridge
+      .getFuturesWsStatus?.()
+      .then((st) => {
+        if (mounted && st && st.symbol.toUpperCase() === activeSymbolNorm) {
+          const nextReconnecting = Boolean(st.reconnecting);
+          setWsReconnecting((prev) => (prev === nextReconnecting ? prev : nextReconnecting));
+        }
+      })
+      .catch(() => {});
+
+    void bridge
+      .onFuturesWsStatus?.((st) => {
+        if (!mounted || st.symbol.toUpperCase() !== activeSymbolNorm) return;
+        const nextReconnecting = Boolean(st.reconnecting);
+        setWsReconnecting((prev) => (prev === nextReconnecting ? prev : nextReconnecting));
+        if (st.connected && st.last_frame_at_ms) {
+          lastMarketFrameAtRef.current = Date.now();
+          setStreamStale((prev) => (prev ? false : prev));
+        }
+      })
+      ?.then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenWsStatus = fn;
+        },
+        () => {},
+      );
+
+    void bridge
+      .onFuturesMarketBackfill?.((snap) => {
+        if (
+          !mounted ||
+          snap.symbol.toUpperCase() !== activeSymbolNorm ||
+          snap.interval !== interval
+        ) {
+          return;
+        }
+        marketReqSeq.current += 1;
+        const now = Date.now();
+        const cacheKey = `${activeSymbolNorm}:${interval}`;
+        lastMarketFrameAtRef.current = now;
+        setLruMapEntry(
+          fetchedAtMsByKeyRef.current,
+          cacheKey,
+          now,
+          MAX_FUTURES_MARKET_CACHE_ENTRIES,
+        );
+        latestMarketRef.current.fetchedAtMs = now;
+        setLoadingChart(false);
+        setChartErrorState(null);
+        setStreamStale((prev) => (prev ? false : prev));
+        setMarketSnapState({ symbol: activeSymbolNorm, interval, snap });
+        setKlineState({
+          symbol: activeSymbolNorm,
+          interval,
+          ...splitBarsToClosedAndTail(sanitizeKlineBars(snap.klines)),
+        });
+        setDepthState({ symbol: activeSymbolNorm, depth: snap.depth });
+        setTradesState({ symbol: activeSymbolNorm, trades: snap.recent_trades });
+        setSpecState({ symbol: activeSymbolNorm, spec: snap.spec });
+        onCacheMarket?.(cacheKey, {
+          snap,
+          updatedAtMs: now,
+        });
+      })
+      ?.then(
+        (fn) => {
+          if (!mounted) fn();
+          else unlistenBackfill = fn;
+        },
+        () => {},
+      );
+
     return () => {
       mounted = false;
+      window.clearInterval(staleTimerId);
       pendingTradesRef.current = [];
       if (tradeFlushTimerRef.current !== null) {
         window.clearTimeout(tradeFlushTimerRef.current);
@@ -2830,6 +2961,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       unlistenKline?.();
       unlistenDepth?.();
       unlistenTrade?.();
+      unlistenWsStatus?.();
+      unlistenBackfill?.();
     };
   }, [bridge, activeSymbolNorm, interval]);
 
@@ -4264,6 +4397,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const stableRunPersonalComparison = useCallback(() => {
     void runPersonalComparisonRef.current(true);
   }, []);
+  const refreshMarketRef = useRef<() => void>(() => {});
+  refreshMarketRef.current = () => {
+    void loadMarketData(activeSymbolNorm, interval, true);
+  };
+  const stableRefreshMarket = useCallback(() => {
+    refreshMarketRef.current();
+  }, []);
 
   useEffect(() => {
     if (!scrollToBottomSeq) return;
@@ -5086,6 +5226,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         elfAnomalies={elfAnomalies}
         onNavigateData={onNavigateData}
         onChangeSymbol={onChangeSymbol}
+        streamStale={streamStale}
+        wsReconnecting={wsReconnecting}
+        onRefreshMarket={stableRefreshMarket}
       />
 
       {/* Right 300px Column: Symbol-Aware Proportional Copy Sizer (Calc Only) */}

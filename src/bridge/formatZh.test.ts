@@ -152,5 +152,19 @@ describe('formatZh localization helpers (#145)', () => {
     expect(
       formatUserErrorZh('请先配置只读 Binance API Key 与 Secret'),
     ).toBe('请先配置只读 Binance API Key 与 Secret');
+
+    // #328: avoid contradictory "可在「免梯网络」开启系统/自定义代理" in network drawer or when already via proxy fallback
+    const strippedDrawer = formatUserErrorZh(
+      '当前节点受地区或防火墙限制（HTTP 451），系统将自动切换备用域名，或可在「免梯网络」开启系统/自定义代理',
+      { proxyMode: { kind: 'direct_first_auto' }, inNetworkDrawer: true },
+    );
+    expect(strippedDrawer).not.toContain('可在「免梯网络」开启');
+
+    const proxyFallback451 = formatUserErrorZh(
+      '当前节点受地区或防火墙限制（HTTP 451），系统将自动切换备用域名，或可在「免梯网络」开启系统/自定义代理',
+      { proxyMode: { kind: 'direct_first_auto' }, viaProxyFallback: true },
+    );
+    expect(proxyFallback451).toContain('当前借用的系统代理出口同样受币安合约限制');
+    expect(proxyFallback451).not.toContain('可在「免梯网络」开启');
   });
 });

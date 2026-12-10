@@ -936,7 +936,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             </span>
           </div>
           <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)' }}>
-            硬安全隔离：仅支持本地模拟盘与 <code className="num">testnet.binancefuture.com</code> 测试网，禁止触碰真实实盘资金；所有开仓强制附带硬止损并受 Rust <code className="num">RiskGuard</code> 约束。
+            硬安全隔离：仅支持本地模拟盘与 <code className="num">testnet.binancefuture.com</code> 测试网，禁止触碰真实实盘资金；所有开仓强制附带硬止损并受本地硬风控引擎约束。
           </div>
         </div>
 
@@ -1310,7 +1310,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           }}
         >
           <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-            <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>2. 自动托管与硬风控底线 (RiskGuard)</h2>
+            <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>2. 自动托管与硬风控底线</h2>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
               <button
                 type="button"
@@ -1382,7 +1382,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             </label>
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ color: 'var(--color-SecondaryText)' }}>单笔最大止损风险 (0.25%–5%)</span>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>单笔最大止损风险 · 占账户总权益比例 (0.25%–5%)</span>
               <input
                 type="text"
                 inputMode="decimal"
@@ -1660,7 +1660,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 </label>
                 <input
                   type="text"
-                  placeholder="Endpoint URL"
+                  placeholder="接口地址，例如 https://api.openai.com/v1/chat/completions"
                   value={draftConfig.ai_filter.endpoint_url}
                   onChange={(e) => {
                     dirtyDraftRef.current = true;
@@ -1674,7 +1674,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <input
                     type="text"
-                    placeholder="Model (如 gpt-4o-mini)"
+                    placeholder="模型名称，例如 gpt-4o-mini"
                     value={draftConfig.ai_filter.model}
                     onChange={(e) => {
                       dirtyDraftRef.current = true;

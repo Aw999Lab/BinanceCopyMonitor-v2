@@ -702,6 +702,7 @@ pub fn run() {
                         _ = state_rest_ticker.shutdown.cancelled() => break,
                         _ = tokio::time::sleep(backoff_wait) => {}
                     }
+                    state_rest_ticker.sync_system_proxy_if_changed().await;
                     let now_ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis() as i64)
@@ -767,13 +768,16 @@ pub fn run() {
                     tokio::select! {
                         _ = state_ticks.shutdown.cancelled() => break,
                         res = rx.recv() => {
-                            let batch = match res {
-                                Ok(b) => b,
-                                Err(RecvError::Lagged(_)) => continue,
+                            let (batch, was_lagged) = match res {
+                                Ok(b) => (b, false),
+                                Err(RecvError::Lagged(skipped)) => {
+                                    eprintln!("[bcm-app] main ticker_tx lagged by {skipped} batches, syncing latest snapshot");
+                                    (Vec::new(), true)
+                                }
                                 Err(RecvError::Closed) => break,
                             };
-                            let is_multi_symbol = batch.len() > 1;
-                            {
+                            let is_multi_symbol = was_lagged || batch.len() > 1;
+                            if !batch.is_empty() {
                                 let mut map = state_ticks.latest_ticks.write().await;
                                 for tick in batch {
                                     merge_ticker_into_map(&mut map, tick);
@@ -836,6 +840,7 @@ pub fn run() {
             commands::upsert_price_alert_rule,
             commands::delete_price_alert_rule,
             commands::get_futures_market_snapshot,
+            commands::get_futures_ws_status,
             commands::subscribe_futures_market,
             commands::query_square_feed,
             commands::get_square_comments,
