@@ -21,7 +21,12 @@ import type {
 } from '../../bridge/types';
 import { Avatar } from '../../design-system/Avatar';
 import { HelpTip } from '../../design-system/HelpTip';
-import { handleTablistKeyDown, interactiveCardProps } from '../../design-system/a11y';
+import {
+  handleTablistKeyDown,
+  hasModifierKey,
+  interactiveCardProps,
+  isImeComposing,
+} from '../../design-system/a11y';
 import { LeadTraderDetailView } from './LeadTraderDetailView';
 import {
   formatLeverageSummaryDisplay,
@@ -884,6 +889,7 @@ export const CopyTradingView = memo(function CopyTradingView({
               <div
                 style={{ display: 'flex', gap: 4 }}
                 onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
                   if (e.key === 'Escape') {
                     e.stopPropagation();
                     restoreUnwatchFocusPidRef.current = card.portfolio_id;
@@ -1074,6 +1080,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value.slice(0, 256))}
                   onKeyDown={(e) => {
+                    if (isImeComposing(e) || hasModifierKey(e)) return;
                     if (e.key === 'Enter' && directPortfolioId) {
                       void openTraderDetail(directPortfolioId);
                     }

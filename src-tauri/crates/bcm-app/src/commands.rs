@@ -618,6 +618,7 @@ pub struct AppCoreState {
     pub price_alert_rules_cache: StdRwLock<Vec<PriceAlertRule>>,
     pub watched_traders_cache: StdRwLock<Vec<WatchedTraderRecord>>,
     pub watched_traders_notify: Arc<Notify>,
+    pub watched_traders_epoch: AtomicU64,
     pub watched_square_creators_lock: Mutex<()>,
     pub latest_trader_snapshots: RwLock<HashMap<String, Option<TraderFullSnapshot>>>,
     pub derivatives_http_pool: RwLock<DerivativesHttpPool>,
@@ -1215,6 +1216,7 @@ impl AppCoreState {
             price_alert_rules_cache: StdRwLock::new(initial_price_rules),
             watched_traders_cache: StdRwLock::new(initial_watched_traders),
             watched_traders_notify: Arc::new(Notify::new()),
+            watched_traders_epoch: AtomicU64::new(0),
             watched_square_creators_lock: Mutex::new(()),
             latest_trader_snapshots: RwLock::new(HashMap::new()),
             derivatives_http_pool: RwLock::new(initial_deriv_pool),
@@ -1468,8 +1470,13 @@ impl AppCoreState {
         } else {
             self.refresh_runtime_system_proxy_pools(next_proxy).await;
         }
-        self.watched_traders_notify.notify_one();
+        self.signal_watched_traders_changed();
         Ok(self.get_runtime_profile_info_with_version(app_version))
+    }
+
+    pub fn signal_watched_traders_changed(&self) {
+        self.watched_traders_epoch.fetch_add(1, Ordering::AcqRel);
+        self.watched_traders_notify.notify_waiters();
     }
 
     pub fn should_wake_popup(&self, ev: &AlertEvent, now_ms: i64) -> bool {
@@ -2955,7 +2962,7 @@ impl AppCoreState {
             *cache = list.clone();
             list
         };
-        self.watched_traders_notify.notify_one();
+        self.signal_watched_traders_changed();
         Ok(next)
     }
 
@@ -3056,7 +3063,7 @@ impl AppCoreState {
             }
             cache.clone()
         };
-        self.watched_traders_notify.notify_one();
+        self.signal_watched_traders_changed();
         Ok(next)
     }
 
@@ -3660,7 +3667,7 @@ impl AppCoreState {
 #[cfg(any(desktop, test))]
 pub(crate) const ALERT_OVERLAY_LOGICAL_WIDTH: f64 = 380.0;
 #[cfg(any(desktop, test))]
-pub(crate) const ALERT_OVERLAY_LOGICAL_HEIGHT: f64 = 116.0;
+pub(crate) const ALERT_OVERLAY_LOGICAL_HEIGHT: f64 = 148.0;
 #[cfg(any(desktop, test))]
 const ALERT_OVERLAY_MARGIN_X_LOGICAL: f64 = 20.0;
 #[cfg(any(desktop, test))]
@@ -8106,7 +8113,7 @@ mod tests {
 
     #[test]
     fn test_compute_alert_overlay_position_handles_high_dpi_and_negative_monitors() {
-        // 1.0x: 1920x1032 work area at (0, 0) -> 380x116 overlay with (20, 16) margin
+        // 1.0x: 1920x1032 work area at (0, 0) -> 380x148 overlay with (20, 16) margin
         let l_1x = compute_alert_overlay_position(
             0,
             0,
@@ -8117,14 +8124,14 @@ mod tests {
             ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
         );
         assert_eq!(l_1x.x, 1920 - 380 - 20);
-        assert_eq!(l_1x.y, 1032 - 116 - 16);
-        assert_eq!((l_1x.width, l_1x.height), (380, 116));
+        assert_eq!(l_1x.y, 1032 - 148 - 16);
+        assert_eq!((l_1x.width, l_1x.height), (380, 148));
 
         // 1.25x, 1.333x, 1.75x fractional DPI scales
         for (scale, exp_w, exp_h, exp_mx, exp_my) in [
-            (1.25, 475, 145, 25, 20),
-            (1.333, 507, 155, 27, 21),
-            (1.75, 665, 203, 35, 28),
+            (1.25, 475, 185, 25, 20),
+            (1.333, 507, 197, 27, 21),
+            (1.75, 665, 259, 35, 28),
         ] {
             let layout = compute_alert_overlay_position(
                 0,
@@ -8140,7 +8147,7 @@ mod tests {
             assert_eq!(layout.y + exp_h as i32, 1380 - exp_my);
         }
 
-        // 1.5x Windows scaling: 2880x1548 work area at (0, 0) -> 570x174 overlay with (30, 24) margin
+        // 1.5x Windows scaling: 2880x1548 work area at (0, 0) -> 570x222 overlay with (30, 24) margin
         let l_15x = compute_alert_overlay_position(
             0,
             0,
@@ -8151,10 +8158,10 @@ mod tests {
             ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
         );
         assert_eq!(l_15x.x + 570, 2880 - 30);
-        assert_eq!(l_15x.y + 174, 1548 - 24);
-        assert_eq!((l_15x.width, l_15x.height), (570, 174));
+        assert_eq!(l_15x.y + 222, 1548 - 24);
+        assert_eq!((l_15x.width, l_15x.height), (570, 222));
 
-        // 2.0x macOS Retina / 4K scaling: 3840x2064 work area at (0, 0) -> 760x232 overlay with (40, 32) margin
+        // 2.0x macOS Retina / 4K scaling: 3840x2064 work area at (0, 0) -> 760x296 overlay with (40, 32) margin
         let l_2x = compute_alert_overlay_position(
             0,
             0,
@@ -8165,8 +8172,8 @@ mod tests {
             ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
         );
         assert_eq!(l_2x.x + 760, 3840 - 40);
-        assert_eq!(l_2x.y + 232, 2064 - 32);
-        assert_eq!((l_2x.width, l_2x.height), (760, 232));
+        assert_eq!(l_2x.y + 296, 2064 - 32);
+        assert_eq!((l_2x.width, l_2x.height), (760, 296));
 
         // 150% DPI on 1920x1080 physical display: 1920x1020 work area -> must NOT clip off right/bottom
         let l_1080_15x = compute_alert_overlay_position(
@@ -8179,7 +8186,7 @@ mod tests {
             ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
         );
         assert_eq!(l_1080_15x.x + 570, 1920 - 30);
-        assert_eq!(l_1080_15x.y + 174, 1020 - 24);
+        assert_eq!(l_1080_15x.y + 222, 1020 - 24);
 
         // Secondary monitor to the left/above primary with negative physical origin
         let l_neg = compute_alert_overlay_position(
@@ -8192,9 +8199,9 @@ mod tests {
             ALERT_OVERLAY_WORK_AREA_MARGIN_Y_LOGICAL,
         );
         assert_eq!(l_neg.x, -2560 + 2560 - 570 - 30);
-        assert_eq!(l_neg.y, -300 + 1368 - 174 - 24);
+        assert_eq!(l_neg.y, -300 + 1368 - 222 - 24);
         assert!(l_neg.x >= -2560 && l_neg.x + 570 <= 0);
-        assert!(l_neg.y >= -300 && l_neg.y + 174 <= -300 + 1368);
+        assert!(l_neg.y >= -300 && l_neg.y + 222 <= -300 + 1368);
 
         // Very small monitor & zero work area -> clamp cleanly to monitor origin
         let l_tiny = compute_alert_overlay_position(
@@ -8241,8 +8248,8 @@ mod tests {
             ALERT_OVERLAY_MARGIN_X_LOGICAL,
             ALERT_OVERLAY_FALLBACK_MARGIN_Y_LOGICAL,
         );
-        assert_eq!((l_fb.x, l_fb.y), (1920 - 380 - 20, 1080 - 116 - 64));
-        assert_eq!((l_fb.width, l_fb.height), (380, 116));
+        assert_eq!((l_fb.x, l_fb.y), (1920 - 380 - 20, 1080 - 148 - 64));
+        assert_eq!((l_fb.width, l_fb.height), (380, 148));
     }
 
     #[tokio::test]

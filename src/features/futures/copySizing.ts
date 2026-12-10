@@ -35,8 +35,52 @@ export function isKnownSymbolTradeSpec(symbol: string): boolean {
   return KNOWN_SYMBOL_SPEC_SYMBOLS.has(symbol.trim().toUpperCase());
 }
 
+export function coinMContractSizeUsd(symbol: string): number | null {
+  const upper = symbol.trim().toUpperCase();
+  const sep = upper.indexOf('_');
+  if (sep <= 0) return null;
+  const pair = upper.slice(0, sep);
+  const suffix = upper.slice(sep + 1);
+  const validSuffix = suffix === 'PERP' || /^\d{6}$/.test(suffix);
+  if (!validSuffix) return null;
+  if (
+    !pair.endsWith('USD') ||
+    pair.length <= 3 ||
+    pair === 'BUSD' ||
+    pair === 'TUSD' ||
+    pair === 'FDUSD' ||
+    pair === 'USDT' ||
+    pair === 'USDC' ||
+    pair === 'USDS'
+  ) {
+    return null;
+  }
+  return pair === 'BTCUSD' ? 100 : 10;
+}
+
+export function computeFuturesNotionalUsdt(symbol: string, price: number, qty: number): number {
+  const face = coinMContractSizeUsd(symbol);
+  return face !== null ? qty * face : price * qty;
+}
+
 export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
   const sym = symbol.trim().toUpperCase();
+  const coinMFace = coinMContractSizeUsd(sym);
+  if (coinMFace !== null) {
+    const pair = sym.split('_')[0] ?? sym;
+    const coinBase = pair.replace(/USD$/, '') || pair;
+    return {
+      symbol: sym,
+      base_asset: coinBase,
+      quote_asset: 'USD',
+      tick_size: coinBase === 'BTC' ? 0.1 : 0.01,
+      step_size: 1,
+      min_qty: 1,
+      min_notional: coinMFace,
+      price_precision: coinBase === 'BTC' ? 1 : 2,
+      quantity_precision: 0,
+    };
+  }
   const quoteAsset = sym.endsWith('USDC') ? 'USDC' : 'USDT';
   const baseAsset = sym.replace(/(USDT|USDC)$/, '') || sym;
   if (sym === 'BTCUSDT' || sym === 'BTCUSDC') {
@@ -298,14 +342,15 @@ export function calculateCopySizing(
     return invalidResult('有效杠杆超出计算上限，请检查对标带单员净值或输入参数');
   }
 
+  const coinMFace = coinMContractSizeUsd(spec.symbol);
   const rawNotional = input.user_capital_usdt * input.copy_ratio * targetLeverage;
-  const rawQty = rawNotional / input.ref_price;
+  const rawQty = coinMFace !== null ? rawNotional / coinMFace : rawNotional / input.ref_price;
   if (!Number.isFinite(rawNotional) || !Number.isFinite(rawQty)) {
     return invalidResult('有效杠杆或建议开仓数量超出计算上限，请检查对标带单员净值或输入参数');
   }
 
   const suggestedQty = quantizeToStep(rawQty, spec.step_size, spec.quantity_precision);
-  const suggestedNotional = suggestedQty * input.ref_price;
+  const suggestedNotional = computeFuturesNotionalUsdt(spec.symbol, input.ref_price, suggestedQty);
 
   const slPct =
     Number.isFinite(input.stop_loss_pct) && input.stop_loss_pct > 0
@@ -327,8 +372,9 @@ export function calculateCopySizing(
 
   const belowMinNotional =
     suggestedQty < spec.min_qty || suggestedNotional < spec.min_notional;
+  const qtyUnit = coinMFace !== null ? '张' : spec.base_asset;
   const warning = belowMinNotional
-    ? `低于 ${spec.symbol} 最小下单要求 (最小数量 ${spec.min_qty} ${spec.base_asset} / 最小名义价值 ${spec.min_notional} USDT)，请调高本金或跟单比例`
+    ? `低于 ${spec.symbol} 最小下单要求 (最小数量 ${spec.min_qty} ${qtyUnit} / 最小名义价值 ${spec.min_notional} USDT)，请调高本金或跟单比例`
     : null;
 
   return {

@@ -276,6 +276,8 @@ pub fn reconstruct_hidden_positions(
 
     let mut legs: HashMap<(String, PositionSideLabel), RunningLeg> = HashMap::new();
     let mut earliest_open_ms: HashMap<(String, PositionSideLabel), i64> = HashMap::new();
+    let mut earliest_open_order_ms: HashMap<(String, PositionSideLabel), i64> = HashMap::new();
+    let mut window_open_qty: HashMap<(String, PositionSideLabel), f64> = HashMap::new();
 
     for fill in &sorted {
         let sym = fill.symbol.trim().to_ascii_uppercase();
@@ -315,6 +317,14 @@ pub fn reconstruct_hidden_positions(
                 .entry((sym.clone(), leg_side))
                 .and_modify(|e| *e = (*e).min(fill.order_update_time_ms))
                 .or_insert(fill.order_update_time_ms);
+            if fill.order_time_ms > 0 {
+                let open_order_ts = fill.order_time_ms.min(fill.order_update_time_ms);
+                earliest_open_order_ms
+                    .entry((sym.clone(), leg_side))
+                    .and_modify(|e| *e = (*e).min(open_order_ts))
+                    .or_insert(open_order_ts);
+            }
+            *window_open_qty.entry((sym.clone(), leg_side)).or_insert(0.0) += fill.executed_qty;
             let leg = legs.entry((sym, leg_side)).or_insert(RunningLeg {
                 qty: 0.0,
                 avg_cost: 0.0,
@@ -345,6 +355,14 @@ pub fn reconstruct_hidden_positions(
                     .entry((sym.clone(), opp))
                     .and_modify(|e| *e = (*e).min(fill.order_update_time_ms))
                     .or_insert(fill.order_update_time_ms);
+                if fill.order_time_ms > 0 {
+                    let open_order_ts = fill.order_time_ms.min(fill.order_update_time_ms);
+                    earliest_open_order_ms
+                        .entry((sym.clone(), opp))
+                        .and_modify(|e| *e = (*e).min(open_order_ts))
+                        .or_insert(open_order_ts);
+                }
+                *window_open_qty.entry((sym.clone(), opp)).or_insert(0.0) += remainder;
                 legs.insert(
                     (sym, opp),
                     RunningLeg {
@@ -376,9 +394,20 @@ pub fn reconstruct_hidden_positions(
         if ph.update_time_ms <= closed_anchor {
             continue;
         }
-        let has_pre_anchor_open = earliest_open_ms
+        let first_ts = earliest_open_ms.get(&(sym.clone(), *side)).copied();
+        let first_order_ts = earliest_open_order_ms.get(&(sym.clone(), *side)).copied();
+        let window_qty = window_open_qty
             .get(&(sym.clone(), *side))
-            .is_some_and(|&first_ts| first_ts <= ph.update_time_ms);
+            .copied()
+            .unwrap_or(0.0);
+        let has_full_window_replay =
+            ph.max_open_interest > 0.0 && window_qty + 1e-6 >= ph.max_open_interest;
+        let has_pre_anchor_open = if ph.opened_ms > 0 {
+            first_ts.is_some_and(|t| t <= ph.opened_ms)
+                || (has_full_window_replay && first_order_ts.is_some_and(|t| t <= ph.opened_ms))
+        } else {
+            first_ts.is_some_and(|t| t < ph.update_time_ms) || has_full_window_replay
+        };
         if has_pre_anchor_open {
             continue;
         }
@@ -655,7 +684,12 @@ fn push_or_merge_timeline_node(
 pub fn build_operation_timeline(orders: &[RawOrderFill], merge_window_ms: i64) -> Vec<TimelineNode> {
     let mut sorted: Vec<&RawOrderFill> = orders
         .iter()
-        .filter(|o| o.executed_qty > 0.0 && o.avg_price > 0.0)
+        .filter(|o| {
+            o.executed_qty.is_finite()
+                && o.executed_qty > 0.0
+                && o.avg_price.is_finite()
+                && o.avg_price > 0.0
+        })
         .collect();
     sorted.sort_by_key(|o| (o.order_update_time_ms, o.order_time_ms));
 
@@ -663,7 +697,15 @@ pub fn build_operation_timeline(orders: &[RawOrderFill], merge_window_ms: i64) -
     let mut nodes: Vec<TimelineNode> = Vec::new();
 
     for (idx, fill) in sorted.into_iter().enumerate() {
-        let sym = fill.symbol.trim().to_string();
+        let sym = fill.symbol.trim().to_ascii_uppercase();
+        if sym.is_empty() {
+            continue;
+        }
+        let step_pnl = if fill.total_pnl.is_finite() {
+            fill.total_pnl
+        } else {
+            0.0
+        };
         let is_both = fill.position_side.trim().eq_ignore_ascii_case("BOTH");
         let l_qty = legs
             .get(&(sym.clone(), PositionSideLabel::Long))
@@ -710,7 +752,7 @@ pub fn build_operation_timeline(orders: &[RawOrderFill], merge_window_ms: i64) -
                 ts,
                 fill.executed_qty,
                 fill.avg_price,
-                fill.total_pnl,
+                step_pnl,
                 qty_before,
                 qty_after,
                 avg_cost_after,
@@ -740,7 +782,7 @@ pub fn build_operation_timeline(orders: &[RawOrderFill], merge_window_ms: i64) -
                     ts,
                     qty_before,
                     fill.avg_price,
-                    fill.total_pnl,
+                    step_pnl,
                     qty_before,
                     0.0,
                     0.0,
@@ -1511,5 +1553,127 @@ mod tests {
         let partial_lev: ThreeTierLeverage = serde_json::from_str("{}")
             .expect("empty ThreeTierLeverage JSON must deserialize with defaults");
         assert_eq!(partial_lev.static_wallet_usdt, 0.0);
+    }
+
+    #[test]
+    fn test_aged_out_rescue_preserves_base_when_single_add_refreshes_update_time_and_timeline_normalizes() {
+        // #356: Base position opened at opened_ms=500 (outside window); single window add +2.0 at
+        // ts=2_000 refreshes ph.update_time_ms=2_000 so first_ts == ph.update_time_ms.
+        // Rescue must NOT skip the 10.0 base position!
+        let orders = vec![
+            RawOrderFill {
+                symbol: " ethusdt ".into(),
+                side: "BUY".into(),
+                position_side: "LONG".into(),
+                executed_qty: 2.0,
+                avg_price: 3_100.0,
+                total_pnl: 0.0,
+                order_time_ms: 2_000,
+                order_update_time_ms: 2_000,
+            },
+            RawOrderFill {
+                symbol: "ETHUSDT".into(),
+                side: "BUY".into(),
+                position_side: "LONG".into(),
+                executed_qty: f64::NAN,
+                avg_price: 3_100.0,
+                total_pnl: 0.0,
+                order_time_ms: 2_500,
+                order_update_time_ms: 2_500,
+            },
+        ];
+        let pos_hist = vec![RawPositionHistory {
+            symbol: "ETHUSDT".into(),
+            side: "Long".into(),
+            status: "Partially Closed".into(),
+            opened_ms: 500,
+            closed_ms: None,
+            avg_cost: 2_900.0,
+            avg_close_price: 0.0,
+            closing_pnl: 0.0,
+            max_open_interest: 12.0,
+            closed_volume: 0.0,
+            leverage: Some(10),
+            update_time_ms: 2_000,
+        }];
+        let mut marks = HashMap::new();
+        marks.insert("ETHUSDT".into(), 3_200.0);
+
+        let open = reconstruct_hidden_positions(&orders, &pos_hist, &marks);
+        assert_eq!(open.len(), 1);
+        assert!(
+            (open[0].qty - 12.0).abs() < 1e-6,
+            "single add refreshing update_time_ms must preserve 10.0 pre-window base (total 12.0), got {}",
+            open[0].qty
+        );
+
+        let tl = build_operation_timeline(&orders, 300_000);
+        assert_eq!(tl.len(), 1, "NaN fill must be filtered out of timeline");
+        assert_eq!(tl[0].symbol, "ETHUSDT", "timeline symbol must be trimmed and uppercased");
+        assert!((tl[0].total_qty - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_in_window_multifill_open_preserves_moving_entry_against_lifetime_avg_cost() {
+        // Opening order placed at order_time_ms=995 (<= opened_ms=1000) finishes filling at
+        // order_update_time_ms=1050 (> opened_ms), then partially closes & re-adds.
+        // Moving entry price must stay (6*50_000 + 2*54_000)/8 = 51_000, NOT lifetime avg_cost=50_666.67.
+        let orders = vec![
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "BUY".into(),
+                position_side: "LONG".into(),
+                executed_qty: 10.0,
+                avg_price: 50_000.0,
+                total_pnl: 0.0,
+                order_time_ms: 995,
+                order_update_time_ms: 1_050,
+            },
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                position_side: "LONG".into(),
+                executed_qty: 4.0,
+                avg_price: 52_000.0,
+                total_pnl: 8_000.0,
+                order_time_ms: 2_000,
+                order_update_time_ms: 2_000,
+            },
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "BUY".into(),
+                position_side: "LONG".into(),
+                executed_qty: 2.0,
+                avg_price: 54_000.0,
+                total_pnl: 0.0,
+                order_time_ms: 3_000,
+                order_update_time_ms: 3_000,
+            },
+        ];
+        let pos_hist = vec![RawPositionHistory {
+            symbol: "BTCUSDT".into(),
+            side: "Long".into(),
+            status: "Partially Closed".into(),
+            opened_ms: 1_000,
+            closed_ms: None,
+            avg_cost: 50_666.67,
+            avg_close_price: 52_000.0,
+            closing_pnl: 8_000.0,
+            max_open_interest: 12.0,
+            closed_volume: 4.0,
+            leverage: Some(20),
+            update_time_ms: 3_000,
+        }];
+        let mut marks = HashMap::new();
+        marks.insert("BTCUSDT".into(), 53_000.0);
+
+        let open = reconstruct_hidden_positions(&orders, &pos_hist, &marks);
+        assert_eq!(open.len(), 1);
+        assert!((open[0].qty - 8.0).abs() < 1e-6);
+        assert!(
+            (open[0].entry_price - 51_000.0).abs() < 1e-2,
+            "moving entry price must stay 51000.0, not lifetime ph.avg_cost 50666.67, got {}",
+            open[0].entry_price
+        );
     }
 }

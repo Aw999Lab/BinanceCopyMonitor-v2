@@ -86,12 +86,30 @@ function formatTimelinePositionQty(
 }
 
 function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [chartWidth, setChartWidth] = useState(720);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const measure = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w >= 200) {
+        setChartWidth((prev) => (Math.abs(prev - w) >= 2 ? w : prev));
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const finitePoints = points.filter((p) => Number.isFinite(p.value));
   if (finitePoints.length < 2) {
     return (
       <div
         style={{
-          height: 220,
+          height: 216,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
@@ -110,57 +128,86 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
     if (pt.value > maxVal) maxVal = pt.value;
   }
   const span = Math.max(1e-4, maxVal - minVal);
-  const x0 = 58;
-  const x1 = 700;
+  const chartHeight = 216;
   const yTop = 24;
   const yBot = 192;
+  const maxLabel = `${maxVal.toFixed(1)}%`;
+  const minLabel = `${minVal.toFixed(1)}%`;
 
-  const toX = (i: number) => x0 + (i / (finitePoints.length - 1)) * (x1 - x0);
   const toY = (v: number) => yBot - ((v - minVal) / span) * (yBot - yTop);
   const zeroY = toY(0);
   const showZeroLabel =
     minVal < 0 && maxVal > 0 && Math.abs(zeroY - yTop) >= 14 && Math.abs(zeroY - yBot) >= 14;
+  const maxChars = Math.max(maxLabel.length, minLabel.length, showZeroLabel ? 2 : 0);
+  const x0 = Math.max(58, Math.ceil(maxChars * 7.2) + 14);
+  const x1 = Math.max(x0 + 60, chartWidth - 16);
+
+  const toX = (i: number) => x0 + (i / (finitePoints.length - 1)) * (x1 - x0);
 
   return (
-    <svg viewBox="0 0 720 216" style={{ width: '100%', height: 216, marginTop: 10 }}>
-      <line x1={x0} y1={yTop} x2={x1} y2={yTop} stroke="var(--color-LineSubtle)" strokeWidth="1" />
-      <line
-        x1={x0}
-        y1={zeroY}
-        x2={x1}
-        y2={zeroY}
-        stroke="var(--color-InputLine)"
-        strokeDasharray="3,3"
-        strokeWidth="1"
-      />
-      <line x1={x0} y1={yBot} x2={x1} y2={yBot} stroke="var(--color-LineSubtle)" strokeWidth="1" />
-      <text x={x0 - 6} y={yTop + 4} textAnchor="end" fill="var(--color-TertiaryText)" fontSize="11">
-        {maxVal.toFixed(1)}%
-      </text>
-      {showZeroLabel && (
-        <text x={x0 - 6} y={zeroY + 4} textAnchor="end" fill="var(--color-TertiaryText)" fontSize="11">
-          0%
+    <div ref={wrapRef} style={{ width: '100%', marginTop: 10 }}>
+      <svg
+        viewBox={`0 0 ${chartWidth} ${chartHeight}`}
+        style={{ width: '100%', height: chartHeight, display: 'block' }}
+      >
+        <line
+          x1={x0}
+          y1={yTop}
+          x2={x1}
+          y2={yTop}
+          stroke="var(--color-LineSubtle)"
+          strokeWidth="1"
+          vectorEffect="non-scaling-stroke"
+        />
+        <line
+          x1={x0}
+          y1={zeroY}
+          x2={x1}
+          y2={zeroY}
+          stroke="var(--color-InputLine)"
+          strokeDasharray="3,3"
+          strokeWidth="1"
+          vectorEffect="non-scaling-stroke"
+        />
+        <line
+          x1={x0}
+          y1={yBot}
+          x2={x1}
+          y2={yBot}
+          stroke="var(--color-LineSubtle)"
+          strokeWidth="1"
+          vectorEffect="non-scaling-stroke"
+        />
+        <text x={x0 - 6} y={yTop + 4} textAnchor="end" fill="var(--color-TertiaryText)" fontSize="11">
+          {maxLabel}
         </text>
-      )}
-      <text x={x0 - 6} y={yBot + 4} textAnchor="end" fill="var(--color-TertiaryText)" fontSize="11">
-        {minVal.toFixed(1)}%
-      </text>
-      {finitePoints.slice(0, -1).map((pt, idx) => {
-        const next = finitePoints[idx + 1];
-        const color = (pt.value + next.value) / 2 >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)';
-        return (
-          <line
-            key={pt.timestamp_ms + '-' + idx}
-            x1={toX(idx)}
-            y1={toY(pt.value)}
-            x2={toX(idx + 1)}
-            y2={toY(next.value)}
-            stroke={color}
-            strokeWidth="2.2"
-          />
-        );
-      })}
-    </svg>
+        {showZeroLabel && (
+          <text x={x0 - 6} y={zeroY + 4} textAnchor="end" fill="var(--color-TertiaryText)" fontSize="11">
+            0%
+          </text>
+        )}
+        <text x={x0 - 6} y={yBot + 4} textAnchor="end" fill="var(--color-TertiaryText)" fontSize="11">
+          {minLabel}
+        </text>
+        {finitePoints.slice(0, -1).map((pt, idx) => {
+          const next = finitePoints[idx + 1];
+          const color = (pt.value + next.value) / 2 >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)';
+          return (
+            <line
+              key={pt.timestamp_ms + '-' + idx}
+              x1={toX(idx)}
+              y1={toY(pt.value)}
+              x2={toX(idx + 1)}
+              y2={toY(next.value)}
+              stroke={color}
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              vectorEffect="non-scaling-stroke"
+            />
+          );
+        })}
+      </svg>
+    </div>
   );
 }
 

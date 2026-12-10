@@ -11,7 +11,13 @@ import type {
 } from '../../bridge/types';
 import { Avatar } from '../../design-system/Avatar';
 import { SquareActionSvg, SquareVerifiedBadgeSvg } from '../../design-system/icons';
-import { handleTablistKeyDown, interactiveCardProps, trapFocusKeyDown } from '../../design-system/a11y';
+import {
+  handleTablistKeyDown,
+  hasModifierKey,
+  interactiveCardProps,
+  isImeComposing,
+  trapFocusKeyDown,
+} from '../../design-system/a11y';
 import { type TickerStore, useTicker } from '../../stores/tickerStore';
 import { formatSignedPct, isDisplayNonNegative, isFiniteNumber } from '../../utils/priceFormat';
 import { getWindowScrollTop, resetWindowScrollTop, setWindowScrollTop } from '../../utils/scroll';
@@ -467,15 +473,16 @@ export const SquareView = memo(function SquareView({
         trapFocusKeyDown(ev, lightboxDialogRef.current);
         return;
       }
+      if (isImeComposing(ev)) return;
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
         ev.stopImmediatePropagation?.();
         setLightboxImages(null);
-      } else if (ev.key === 'ArrowLeft' && lightboxCount > 1) {
+      } else if (!hasModifierKey(ev) && ev.key === 'ArrowLeft' && lightboxCount > 1) {
         ev.preventDefault();
         setLightboxIdx((i) => (i - 1 + lightboxCount) % lightboxCount);
-      } else if (ev.key === 'ArrowRight' && lightboxCount > 1) {
+      } else if (!hasModifierKey(ev) && ev.key === 'ArrowRight' && lightboxCount > 1) {
         ev.preventDefault();
         setLightboxIdx((i) => (i + 1) % lightboxCount);
       }
@@ -508,7 +515,7 @@ export const SquareView = memo(function SquareView({
           : await bridge.querySquareFeed(query);
         if (reqId !== feedSeqRef.current) return;
         feedFetchedAtMsRef.current = Date.now();
-        setPageIndex(page);
+        setPageIndex(res.resolved_page_index ?? page);
         if (!append && tab === 'Discover' && coin === '全部' && res.posts.length > 0) {
           onCachePostsRef.current?.(res.posts);
         }
@@ -1189,8 +1196,10 @@ export const SquareView = memo(function SquareView({
             aria-controls="sq-mobile-filters"
             onClick={() => setMobileFiltersOpen((v) => !v)}
             onKeyDown={(ev) => {
+              if (isImeComposing(ev)) return;
               if (ev.key === 'Escape' && mobileFiltersOpen) {
                 ev.preventDefault();
+                ev.stopPropagation();
                 setMobileFiltersOpen(false);
               }
             }}
@@ -1221,8 +1230,10 @@ export const SquareView = memo(function SquareView({
         id="sq-mobile-filters"
         className={`sq-mobile-filters ${mobileFiltersOpen ? 'open' : ''}`}
         onKeyDown={(ev) => {
+          if (isImeComposing(ev)) return;
           if (ev.key === 'Escape' && mobileFiltersOpen) {
             ev.preventDefault();
+            ev.stopPropagation();
             setMobileFiltersOpen(false);
             mobileFilterBtnRef.current?.focus();
           }

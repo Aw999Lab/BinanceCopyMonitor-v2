@@ -2,7 +2,7 @@ use bcm_binance::{ProxyHttpClients, SharedProxyHttpClient};
 use bcm_core::ProxyMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
@@ -883,7 +883,8 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
         clients.send_request_with_fallback(&profiles_url, |c| c.get(&profiles_url))
     );
 
-    let mut by_chain: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut by_chain: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen_chain_addrs: HashSet<(String, String)> = HashSet::new();
     let mut any_feed_ok = false;
 
     for resp in [boost_res, prof_res].into_iter().flatten() {
@@ -905,7 +906,9 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
                         .to_string();
                     if chain.matches_chain_id(&ch) && is_valid_token_address_for_chain(&ch, &addr) {
                         let norm = normalize_chain_address(&ch, &addr);
-                        by_chain.entry(ch).or_default().insert(norm);
+                        if seen_chain_addrs.insert((ch.clone(), norm.clone())) {
+                            by_chain.entry(ch).or_default().push(norm);
+                        }
                     }
                 }
             }
@@ -967,7 +970,7 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
     }
 
     // Pre-filter strictly against configured liquidity/FDV thresholds and distribute quotas across chains
-    let mut by_chain_pairs: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut by_chain_pairs: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for ((ch, _), p) in best_pairs {
         let price = value_f64(&p, &["priceUsd"]);
         let liq = value_f64(&p, &["liquidity", "usd"]);
@@ -995,6 +998,11 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
             value_f64(b, &["volume", "h1"])
                 .partial_cmp(&value_f64(a, &["volume", "h1"]))
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    let a_addr = a.get("baseToken").and_then(|v| v.get("address")).and_then(|v| v.as_str()).unwrap_or("");
+                    let b_addr = b.get("baseToken").and_then(|v| v.get("address")).and_then(|v| v.as_str()).unwrap_or("");
+                    a_addr.cmp(b_addr)
+                })
         });
         for p in list.into_iter().take(per_chain_cap(&ch)) {
             pre_pairs.push((ch.clone(), p));
@@ -1121,6 +1129,8 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
                     .partial_cmp(&a.vol_h1_usd)
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
+            .then_with(|| a.chain.cmp(&b.chain))
+            .then_with(|| a.token_address.cmp(&b.token_address))
     });
     Ok(candidates)
 }
@@ -1146,27 +1156,35 @@ async fn fetch_rugcheck_audit(
     let Ok(json) = resp.json::<Value>().await else {
         return unavailable_audit("RugCheck (解析异常)", "RugCheck 响应解析失败，按高危拦截");
     };
+    let Some(risks) = json.get("risks").and_then(|v| v.as_array()) else {
+        return unavailable_audit("RugCheck (字段缺失)", "RugCheck 缺少 risks 风险清单，Fail-Closed 按高危拦截");
+    };
     let mut flags = Vec::new();
     let mut mintable = false;
     let mut freezable = false;
-    let mut honeypot = false;
-    if let Some(risks) = json.get("risks").and_then(|v| v.as_array()) {
-        for r in risks {
-            let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let level = r.get("level").and_then(|v| v.as_str()).unwrap_or("");
-            let lower = name.to_ascii_lowercase();
-            if lower.contains("mint") {
-                mintable = true;
-            }
-            if lower.contains("freeze") {
-                freezable = true;
-            }
-            if level.eq_ignore_ascii_case("danger") && lower.contains("honeypot") {
+    let mut honeypot = json.get("rugged").and_then(|v| v.as_bool()) == Some(true);
+    let mut has_danger = honeypot;
+    if honeypot {
+        flags.push("RugCheck 标记已跑路 (rugged)".into());
+    }
+    for r in risks {
+        let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let level = r.get("level").and_then(|v| v.as_str()).unwrap_or("");
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("mint") {
+            mintable = true;
+        }
+        if lower.contains("freeze") {
+            freezable = true;
+        }
+        if level.eq_ignore_ascii_case("danger") {
+            has_danger = true;
+            if lower.contains("honeypot") || lower.contains("rug") {
                 honeypot = true;
             }
-            if !name.is_empty() && flags.len() < 4 {
-                flags.push(name.to_string());
-            }
+        }
+        if !name.is_empty() && flags.len() < 4 {
+            flags.push(name.to_string());
         }
     }
     MemeSecurityAudit {
@@ -1177,7 +1195,7 @@ async fn fetch_rugcheck_audit(
         buy_tax_pct: 0.0,
         sell_tax_pct: 0.0,
         risk_flags: flags,
-        passed: !honeypot,
+        passed: !honeypot && !has_danger && !mintable && !freezable,
     }
 }
 
@@ -1222,24 +1240,52 @@ async fn fetch_goplus_audit(
             .trim()
             == "1"
     };
-    let pct_field = |k: &str| {
-        entry
-            .get(k)
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|n| n.is_finite())
-            .map(|n| n * 100.0)
-            .unwrap_or(0.0)
+    let opt_pct_field = |k: &str| {
+        entry.get(k).and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .or_else(|| v.as_f64())
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| n * 100.0)
+        })
     };
-    let is_honeypot = flag_one("is_honeypot") || flag_one("cannot_sell_all");
+    let is_open_source = flag_one("is_open_source");
+    let cannot_buy = flag_one("cannot_buy");
+    let owner_change_balance = flag_one("owner_change_balance");
+    let transfer_pausable = flag_one("transfer_pausable");
+    let is_honeypot = flag_one("is_honeypot") || flag_one("cannot_sell_all") || cannot_buy;
     let mintable = flag_one("is_mintable");
     let freezable = flag_one("is_blacklisted");
-    let buy_tax_pct = pct_field("buy_tax");
-    let sell_tax_pct = pct_field("sell_tax");
+    let buy_tax_opt = opt_pct_field("buy_tax");
+    let sell_tax_opt = opt_pct_field("sell_tax");
+    let tax_missing = buy_tax_opt.is_none() || sell_tax_opt.is_none();
+    let buy_tax_pct = buy_tax_opt.unwrap_or(0.0);
+    let sell_tax_pct = sell_tax_opt.unwrap_or(0.0);
     let mut flags = Vec::new();
     if is_honeypot {
-        flags.push("GoPlus 检测疑似貔貅/禁卖".into());
+        flags.push("GoPlus 检测疑似貔貅/禁买卖".into());
     }
+    if !is_open_source {
+        flags.push("GoPlus 检测合约未开源".into());
+    }
+    if owner_change_balance {
+        flags.push("GoPlus 检测管理员可改余额".into());
+    }
+    if transfer_pausable {
+        flags.push("GoPlus 检测可暂停转账".into());
+    }
+    if tax_missing {
+        flags.push("GoPlus 买卖税率字段缺失，Fail-Closed 拦截".into());
+    }
+    let passed = !is_honeypot
+        && is_open_source
+        && !owner_change_balance
+        && !transfer_pausable
+        && !mintable
+        && !freezable
+        && !tax_missing
+        && buy_tax_pct <= 10.0
+        && sell_tax_pct <= 10.0;
     MemeSecurityAudit {
         provider: "GoPlus".into(),
         is_honeypot,
@@ -1248,7 +1294,7 @@ async fn fetch_goplus_audit(
         buy_tax_pct,
         sell_tax_pct,
         risk_flags: flags,
-        passed: !is_honeypot && buy_tax_pct <= 10.0 && sell_tax_pct <= 10.0,
+        passed,
     }
 }
 
@@ -1924,5 +1970,69 @@ mod tests {
         assert!((closed.pnl_usdt - (expected_proceeds - pos_bsc.cost_usdt)).abs() < 1e-6);
         // Base position remains untouched
         assert_eq!(port.open_positions[0].id, pos_base.id);
+    }
+
+    #[tokio::test]
+    async fn test_rugcheck_and_goplus_fail_closed_on_high_risk_flags_and_missing_fields() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let sol_mintable = "Mintab1e11111111111111111111111111111111111";
+        let sol_freezable = "Freezab1e1111111111111111111111111111111111";
+        let bsc_closed_src = "0x1111111111111111111111111111111111111111";
+        let bsc_missing_tax = "0x2222222222222222222222222222222222222222";
+        let bsc_pausable = "0x3333333333333333333333333333333333333333";
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains(sol_mintable) {
+                    r#"{"score":500,"risks":[{"name":"Mutable / Mint authority enabled","level":"warn"}]}"#.to_string()
+                } else if first_line.contains(sol_freezable) {
+                    r#"{"score":500,"risks":[{"name":"Freeze authority still active","level":"danger"}]}"#.to_string()
+                } else if first_line.contains(bsc_closed_src) {
+                    format!(
+                        r#"{{"result":{{"{bsc_closed_src}":{{"is_open_source":"0","is_honeypot":"0","buy_tax":"0.01","sell_tax":"0.01"}}}}}}"#
+                    )
+                } else if first_line.contains(bsc_missing_tax) {
+                    format!(
+                        r#"{{"result":{{"{bsc_missing_tax}":{{"is_open_source":"1","is_honeypot":"0"}}}}}}"#
+                    )
+                } else if first_line.contains(bsc_pausable) {
+                    format!(
+                        r#"{{"result":{{"{bsc_pausable}":{{"is_open_source":"1","is_honeypot":"0","transfer_pausable":"1","buy_tax":"0.01","sell_tax":"0.01"}}}}}}"#
+                    )
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let clients = ONCHAIN_SCAN_HTTP_POOL
+            .get_or_build(&ProxyMode::DirectFirstAuto, Duration::from_secs(2), None)
+            .expect("clients");
+
+        let rug_mint = fetch_rugcheck_audit(&clients, &base, sol_mintable).await;
+        assert!(!rug_mint.passed, "mintable Solana token must NOT pass RugCheck");
+
+        let rug_freeze = fetch_rugcheck_audit(&clients, &base, sol_freezable).await;
+        assert!(!rug_freeze.passed, "freezable/danger Solana token must NOT pass RugCheck");
+
+        let gp_closed = fetch_goplus_audit(&clients, &base, "56", bsc_closed_src).await;
+        assert!(!gp_closed.passed, "unverified closed-source contract must fail GoPlus");
+
+        let gp_notax = fetch_goplus_audit(&clients, &base, "56", bsc_missing_tax).await;
+        assert!(!gp_notax.passed, "missing buy_tax/sell_tax must fail-closed in GoPlus");
+
+        let gp_pause = fetch_goplus_audit(&clients, &base, "56", bsc_pausable).await;
+        assert!(!gp_pause.passed, "transfer_pausable=1 must fail GoPlus");
     }
 }

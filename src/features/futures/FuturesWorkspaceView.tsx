@@ -22,7 +22,12 @@ import type {
 import { HelpTip, dismissHelpTips } from '../../design-system/HelpTip';
 import { canvasFont } from '../../design-system/fonts';
 import { getLruMapEntry, setLruMapEntry } from '../../utils/lruCache';
-import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
+import {
+  handleTablistKeyDown,
+  hasModifierKey,
+  interactiveRowProps,
+  isImeComposing,
+} from '../../design-system/a11y';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { prefersReducedMotion } from '../../utils/scroll';
 import {
@@ -37,6 +42,8 @@ import {
   MAX_COPY_CAPITAL_USDT,
   MAX_STOP_LOSS_PCT,
   calculateCopySizing,
+  coinMContractSizeUsd,
+  computeFuturesNotionalUsdt,
   computeSymbolEffectiveLeverage,
   COPY_SIZER_STORAGE_KEY,
   defaultSymbolTradeSpec,
@@ -1103,6 +1110,10 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
     }
   }, []);
 
+  const isCoinM = coinMContractSizeUsd(activeSymbolNorm) !== null;
+  const qtyUnitLabel = isCoinM ? '张' : symbolSpec.base_asset;
+  const minNotionalUnitLabel = isCoinM ? 'USD' : symbolSpec.quote_asset;
+
   const suggestedQtyNumStr =
     refPrice > 0 && isFiniteNumber(sizingResult.suggested_qty)
       ? formatFixed(sizingResult.suggested_qty, clampPrecision(symbolSpec.quantity_precision, 3, 20))
@@ -1210,14 +1221,34 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
             {Math.round(copyRatio * 100)}%
           </span>
         </div>
-        <div className="diamond-slider">
-          {[0.25, 0.5, 0.75, 1.0, 1.25].map((r) => (
+        <div className="diamond-slider" role="group" aria-label="跟单比例档位">
+          {[0.25, 0.5, 0.75, 1.0, 1.25].map((r, idx, stops) => (
             <button
               key={r}
               type="button"
               aria-label={`跟单比例 ${r}`}
+              aria-pressed={Math.abs(copyRatio - r) < 1e-6}
               className={`d-stop ${copyRatio >= r ? 'active' : ''}`}
               onClick={() => onChangeCopyRatio(r)}
+              onKeyDown={(e) => {
+                if (isImeComposing(e) || hasModifierKey(e)) return;
+                let nextIdx: number | null = null;
+                if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+                  nextIdx = Math.max(0, idx - 1);
+                } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+                  nextIdx = Math.min(stops.length - 1, idx + 1);
+                } else if (e.key === 'Home') {
+                  nextIdx = 0;
+                } else if (e.key === 'End') {
+                  nextIdx = stops.length - 1;
+                }
+                if (nextIdx === null) return;
+                e.preventDefault();
+                e.stopPropagation();
+                onChangeCopyRatio(stops[nextIdx]);
+                const buttons = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('.d-stop');
+                buttons?.[nextIdx]?.focus();
+              }}
             />
           ))}
         </div>
@@ -1374,7 +1405,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
           <span className="f-sizer-label">建议开仓数量</span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginLeft: 'auto' }}>
             <b style={{ color: 'var(--color-PrimaryYellow)', fontSize: 13, textAlign: 'right' }}>
-              {suggestedQtyNumStr ? `${suggestedQtyNumStr} ${symbolSpec.base_asset}` : '--'}
+              {suggestedQtyNumStr ? `${suggestedQtyNumStr} ${qtyUnitLabel}` : '--'}
             </b>
             {suggestedQtyNumStr && (
               <button
@@ -1450,7 +1481,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
           </div>
         )}
         <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
-          合约精度: 步长 {symbolSpec.step_size} {symbolSpec.base_asset} · 最小额 {symbolSpec.min_notional} USDT
+          合约精度: 步长 {symbolSpec.step_size} {qtyUnitLabel} · 最小额 {symbolSpec.min_notional} {minNotionalUnitLabel}
         </div>
       </div>
 
@@ -3627,23 +3658,30 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const isEditableElement = (el: Element | null): boolean => {
+    const isInteractiveKeyTarget = (el: Element | null): boolean => {
       if (!el) return false;
       const tagName = el.tagName?.toUpperCase();
-      return (
+      if (
         tagName === 'INPUT' ||
         tagName === 'TEXTAREA' ||
         tagName === 'SELECT' ||
         (el as HTMLElement).isContentEditable === true
-      );
+      ) {
+        return true;
+      }
+      return typeof el.closest === 'function'
+        ? Boolean(el.closest('.diamond-slider, [role="slider"], [role="tablist"]'))
+        : false;
     };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
-      if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      if (ev.defaultPrevented || isImeComposing(ev) || hasModifierKey(ev)) return;
       if (document.documentElement.classList.contains('bn-drawer-open')) return;
       if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
 
-      if (isEditableElement(ev.target as Element | null) || isEditableElement(document.activeElement)) {
+      if (
+        isInteractiveKeyTarget(ev.target as Element | null) ||
+        isInteractiveKeyTarget(document.activeElement)
+      ) {
         return;
       }
 
@@ -4594,7 +4632,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     ? 0
     : Math.min(MAX_STOP_LOSS_PCT, Math.max(0, rawStopLossParsed || 0));
   const traderPosNotional =
-    activeBenchSymPos && refPrice > 0 ? activeBenchSymPos.qty * refPrice : null;
+    activeBenchSymPos && refPrice > 0
+      ? computeFuturesNotionalUsdt(activeSymbolNorm, refPrice, activeBenchSymPos.qty)
+      : null;
   const symbolEffLev = computeSymbolEffectiveLeverage(
     traderPosNotional,
     activeBenchSnap?.margin_balance_usdt ?? 0,
@@ -4869,8 +4909,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     if (symbolInputError) setSymbolInputError(null);
                   }}
                   onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
                     if (e.key === 'Escape') {
                       e.preventDefault();
+                      e.stopPropagation();
                       e.currentTarget.blur();
                     }
                   }}
@@ -5117,7 +5159,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             </div>
             <div style={{ display: 'flex', gap: 10, fontSize: 11 }}>
               <span style={{ color: 'var(--color-TertiaryText)' }}>
-                精度 {symbolSpec.tick_size} / {symbolSpec.step_size} {symbolSpec.base_asset}
+                精度 {symbolSpec.tick_size} / {symbolSpec.step_size}{' '}
+                {coinMContractSizeUsd(activeSymbolNorm) !== null ? '张' : symbolSpec.base_asset}
               </span>
               {marketSnap && (
                 <span style={{ color: 'var(--color-Buy)' }}>
