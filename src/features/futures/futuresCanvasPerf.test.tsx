@@ -1,8 +1,18 @@
-import { act, fireEvent, render, waitFor } from '@testing-library/react';
+import { Profiler } from 'react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../../App';
 import { defaultBridge } from '../../bridge/client';
-import type { BcmBridge, FuturesKlineUpdate, TickerTick } from '../../bridge/types';
+import type {
+  BcmBridge,
+  FuturesKlineUpdate,
+  FuturesMarkPriceUpdate,
+  OrderBookSnapshot,
+  TickerTick,
+  TraderFullSnapshot,
+} from '../../bridge/types';
+import * as copySizing from './copySizing';
+import { FuturesWorkspaceView } from './FuturesWorkspaceView';
 
 function createCanvasSpyHarness() {
   const fillRectCalls: { x: number; y: number; w: number; h: number; fillStyle: string }[] = [];
@@ -247,6 +257,221 @@ describe('Futures K-line canvas allocation & hover/tick redraw isolation (#124)'
       Object.defineProperty(HTMLCanvasElement.prototype, 'height', origHeightDesc);
       rectSpy?.mockRestore();
       getContextSpy?.mockRestore();
+    }
+  }, 15000);
+
+  it('isolates 10Hz depth frames from FuturesWorkspaceView root/sizer and avoids K-line canvas redraws on unrelated trader/markPrice ticks (#420)', async () => {
+    const harness = createCanvasSpyHarness();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (harness.ctx as unknown as CanvasRenderingContext2D) : null,
+      );
+    const evalSpy = vi.spyOn(copySizing, 'evaluateEntryPriceDiff');
+    const rootRenderSpy = vi.spyOn(copySizing, 'computeSymbolEffectiveLeverage');
+
+    try {
+      const [settings, initialTicks, derivatives, baseTraderSnap, watchedList] = await Promise.all([
+        defaultBridge.getSettings(),
+        defaultBridge.getInitialTicks(),
+        defaultBridge.getDerivativesOverview('BTCUSDT', '5m'),
+        defaultBridge.getTraderSnapshot('5108371059752839168', '30D'),
+        defaultBridge.listWatchedTraders(),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+      const baseWatched = watchedList[0];
+
+      let depthCb: ((ob: OrderBookSnapshot) => void) | null = null;
+      let markCb: ((mp: FuturesMarkPriceUpdate) => void) | null = null;
+      const bridge: BcmBridge = {
+        ...defaultBridge,
+        onFuturesDepthUpdate: vi.fn().mockImplementation((cb) => {
+          depthCb = cb;
+          return Promise.resolve(() => {});
+        }),
+        onFuturesMarkPriceUpdate: vi.fn().mockImplementation((cb) => {
+          markCb = cb;
+          return Promise.resolve(() => {});
+        }),
+      };
+
+      const btcTraderSnap: TraderFullSnapshot = {
+        ...baseTraderSnap,
+        portfolio_id: 'p-btc',
+        nickname: '主标测试',
+        margin_balance_usdt: 50_000,
+        leverage_summary: {
+          ...baseTraderSnap.leverage_summary,
+          effective_leverage: 2,
+        },
+        positions: [
+          {
+            symbol: 'BTCUSDT',
+            side: 'Long',
+            qty: 1,
+            entry_price: 95_000,
+            mark_price: 96_400,
+            unrealized_pnl: 1_400,
+            roe_pct: 14,
+            leverage: 10,
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+          },
+        ],
+      };
+
+      const ethTraderSnap: TraderFullSnapshot = {
+        ...btcTraderSnap,
+        portfolio_id: 'p-eth',
+        nickname: '异标带单员',
+        positions: [
+          {
+            symbol: 'ETHUSDT',
+            side: 'Short',
+            qty: 10,
+            entry_price: 3_600,
+            mark_price: 3_550,
+            unrealized_pnl: 500,
+            roe_pct: 10,
+            leverage: 10,
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+          },
+        ],
+      };
+
+      const commits: string[] = [];
+      const baseProps = {
+        bridge,
+        settings,
+        activeSymbol: 'BTCUSDT',
+        onChangeSymbol: vi.fn(),
+        tickMap,
+        alertHistory: [],
+        watchedTraders: [
+          {
+            ...baseWatched,
+            portfolio_id: 'p-btc',
+            nickname: '主标测试',
+          },
+          {
+            ...baseWatched,
+            portfolio_id: 'p-eth',
+            nickname: '异标带单员',
+          },
+        ],
+        traderSnapshots: { 'p-btc': btcTraderSnap, 'p-eth': ethTraderSnap },
+        benchmarkTraderId: 'p-btc',
+        onChangeBenchmarkTrader: vi.fn(),
+        elfAnomalies: [],
+        btcDerivatives: derivatives,
+        onBtcDerivativesLoaded: vi.fn(),
+        bottomTab: 'alerts' as const,
+        onChangeBottomTab: vi.fn(),
+        onNavigateCopy: vi.fn(),
+        onNavigateData: vi.fn(),
+        onOpenDrawer: vi.fn(),
+        getCachedDerivatives: () => ({ overview: derivatives, updatedAtMs: Date.now() }),
+      };
+
+      const { container, rerender } = render(
+        <Profiler id="futures-root" onRender={(_id, phase) => commits.push(phase)}>
+          <FuturesWorkspaceView {...baseProps} />
+        </Profiler>,
+      );
+
+      const countCandleRects = () =>
+        harness.fillRectCalls.filter(
+          (r) =>
+            (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D') &&
+            r.w >= 2 &&
+            r.w <= 14 &&
+            r.x < 688,
+        ).length;
+
+      await waitFor(() => {
+        expect(countCandleRects()).toBeGreaterThan(5);
+      }, { timeout: 5000 });
+
+      // Enable trader overlay so we also test traderOverlayLines stabilization
+      const traderCb = screen.getByLabelText('带单员均价与强平线') as HTMLInputElement;
+      if (!traderCb.checked) fireEvent.click(traderCb);
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 60));
+      });
+
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 80));
+      });
+
+      const evalsBeforeDepth = evalSpy.mock.calls.length;
+      const rendersBeforeDepth = rootRenderSpy.mock.calls.length;
+
+      // 1) 10Hz orderbook depth updates must update the orderbook DOM WITHOUT rendering FuturesWorkspaceView root or MemoCopySizerColumn
+      for (let i = 1; i <= 5; i += 1) {
+        await act(async () => {
+          depthCb?.({
+            symbol: 'BTCUSDT',
+            bids: [{ price: 96111.1 + i, qty: 2.5, total: 2.5 }],
+            asks: [{ price: 96222.2 + i, qty: 1.5, total: 1.5 }],
+            updated_at_ms: Date.now() + i * 100,
+          });
+        });
+      }
+
+      expect(screen.getByText('96,116.1')).toBeInTheDocument();
+      expect(rootRenderSpy.mock.calls.length).toBe(rendersBeforeDepth);
+      expect(evalSpy.mock.calls.length).toBe(evalsBeforeDepth);
+
+      // 2) Crosshair mouse move must not re-evaluate entryDiffList
+      const canvas = container.querySelector('canvas');
+      expect(canvas).toBeTruthy();
+      const evalsBeforeHover = evalSpy.mock.calls.length;
+      await act(async () => {
+        fireEvent.mouseMove(canvas!, { clientX: 200, clientY: 160 });
+      });
+      expect(evalSpy.mock.calls.length).toBe(evalsBeforeHover);
+
+      // 3) Unrelated trader (p-eth on ETHUSDT) snapshot update & 1s markPrice tick must NOT trigger full candlestick redraw
+      harness.fillRectCalls.length = 0;
+      await act(async () => {
+        rerender(
+          <Profiler id="futures-root" onRender={(_id, phase) => commits.push(phase)}>
+            <FuturesWorkspaceView
+              {...baseProps}
+              traderSnapshots={{
+                'p-btc': btcTraderSnap,
+                'p-eth': {
+                  ...ethTraderSnap,
+                  fetched_at_ms: Date.now() + 1000,
+                  positions: [
+                    {
+                      ...ethTraderSnap.positions[0],
+                      entry_price: 3_620,
+                      unrealized_pnl: 800,
+                    },
+                  ],
+                },
+              }}
+            />
+          </Profiler>,
+        );
+        markCb?.({
+          symbol: 'BTCUSDT',
+          mark_price: 96450,
+          index_price: 96440,
+          funding_rate_pct: 0.01,
+          next_funding_time_ms: Date.now() + 3600_000,
+          event_time_ms: Date.now(),
+        });
+        await new Promise((r) => setTimeout(r, 60));
+      });
+
+      expect(countCandleRects()).toBe(0);
+    } finally {
+      rootRenderSpy.mockRestore();
+      evalSpy.mockRestore();
+      getContextSpy.mockRestore();
     }
   }, 15000);
 });

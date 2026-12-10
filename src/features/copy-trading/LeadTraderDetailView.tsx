@@ -13,6 +13,7 @@ import { HelpTip } from '../../design-system/HelpTip';
 import { handleTablistKeyDown } from '../../design-system/a11y';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import {
+  formatDateTimeZh,
   formatFixed,
   formatLocaleNumber,
   formatPct,
@@ -987,9 +988,7 @@ export function LeadTraderDetailView({
           <div className="num" style={{ padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: 12 }}>
             {snapshot.timeline.map((node) => {
               const badge = actionLabelAndColor(node.action, node.side);
-              const timeStr = isFiniteNumber(node.end_time_ms) && node.end_time_ms > 0
-                ? new Date(node.end_time_ms).toLocaleString('zh-CN', { hour12: false })
-                : '--';
+              const timeStr = formatDateTimeZh(node.end_time_ms);
               return (
                 <div
                   key={node.id}
@@ -1135,11 +1134,7 @@ export function LeadTraderDetailView({
               <tbody>
                 {snapshot.recent_orders.map((ord, idx) => (
                   <tr key={ord.symbol + '-' + ord.order_update_time_ms + '-' + idx}>
-                    <td>
-                      {isFiniteNumber(ord.order_update_time_ms) && ord.order_update_time_ms > 0
-                        ? new Date(ord.order_update_time_ms).toLocaleString('zh-CN', { hour12: false })
-                        : '--'}
-                    </td>
+                    <td>{formatDateTimeZh(ord.order_update_time_ms)}</td>
                     <td>
                       <button
                         type="button"

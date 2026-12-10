@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   clampPrecision,
   formatByPrecision,
   formatCompactDollar,
   formatCompactUsd,
+  formatDateTimeZh,
   formatFixed,
   formatLocaleNumber,
   formatPct,
@@ -11,6 +12,7 @@ import {
   formatSmartPrice,
   formatSmartQty,
   formatSymbolPrice,
+  formatTimeZh,
   isDisplayNegative,
   isFiniteNumber,
   smartPriceDecimals,
@@ -113,5 +115,61 @@ describe('priceFormat', () => {
     expect(formatCompactUsd(999_999_999)).toBe('1.00B');
     expect(formatCompactUsd(999.6)).toBe('1.0K');
     expect(formatCompactDollar(-999_999)).toBe('-$1.00M');
+  });
+
+  it('caches Intl.NumberFormat and Intl.DateTimeFormat instances across repeated hot-path calls (#420)', () => {
+    const sampleMs = new Date(2026, 10, 15, 0, 5, 9).getTime();
+    const expectedTime = new Date(sampleMs).toLocaleTimeString('zh-CN', { hour12: false });
+    const expectedDateTime = new Date(sampleMs).toLocaleString('zh-CN', { hour12: false });
+
+    const numToLocaleSpy = vi.spyOn(Number.prototype, 'toLocaleString');
+    const dateToTimeSpy = vi.spyOn(Date.prototype, 'toLocaleTimeString');
+    const dateToLocaleSpy = vi.spyOn(Date.prototype, 'toLocaleString');
+    const OrigNumberFormat = Intl.NumberFormat;
+    const OrigDateTimeFormat = Intl.DateTimeFormat;
+    let nfConstructs = 0;
+    let dtfConstructs = 0;
+
+    const nfSpy = vi
+      .spyOn(Intl, 'NumberFormat')
+      .mockImplementation(function (this: unknown, ...args: ConstructorParameters<typeof Intl.NumberFormat>) {
+        nfConstructs += 1;
+        return new OrigNumberFormat(...args);
+      } as unknown as typeof Intl.NumberFormat);
+    const dtfSpy = vi
+      .spyOn(Intl, 'DateTimeFormat')
+      .mockImplementation(function (this: unknown, ...args: ConstructorParameters<typeof Intl.DateTimeFormat>) {
+        dtfConstructs += 1;
+        return new OrigDateTimeFormat(...args);
+      } as unknown as typeof Intl.DateTimeFormat);
+
+    try {
+      // Warmup once per distinct signature (use unique digits 9 so prior tests did not pre-warm)
+      expect(formatByPrecision(96420.123456789, 9)).toBe('96,420.123456789');
+      expect(formatTimeZh(sampleMs)).toBe(expectedTime);
+      expect(formatDateTimeZh(sampleMs)).toBe(expectedDateTime);
+
+      const nfAfterWarmup = nfConstructs;
+      const dtfAfterWarmup = dtfConstructs;
+
+      for (let i = 0; i < 40; i += 1) {
+        formatByPrecision(96420.123456789 + i * 0.1, 9);
+        formatSmartQty(1.23456789 + i * 0.01, undefined, 9);
+        formatTimeZh(sampleMs + i * 1000);
+        formatDateTimeZh(sampleMs + i * 1000);
+      }
+
+      expect(numToLocaleSpy).not.toHaveBeenCalled();
+      expect(dateToTimeSpy).not.toHaveBeenCalled();
+      expect(dateToLocaleSpy).not.toHaveBeenCalled();
+      expect(nfConstructs).toBe(nfAfterWarmup);
+      expect(dtfConstructs).toBe(dtfAfterWarmup);
+    } finally {
+      nfSpy.mockRestore();
+      dtfSpy.mockRestore();
+      numToLocaleSpy.mockRestore();
+      dateToTimeSpy.mockRestore();
+      dateToLocaleSpy.mockRestore();
+    }
   });
 });

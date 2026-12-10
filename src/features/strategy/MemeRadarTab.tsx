@@ -6,6 +6,7 @@ import {
   formatPct,
   formatSignedPct,
   formatSmartPrice,
+  formatTimeZh,
   getSignedDisplayTone,
   isFiniteNumber,
   stripThousandCommas,
@@ -935,7 +936,7 @@ export function MemeRadarTab({
               </button>
               {radarState && radarState.last_scan_ms > 0 && (
                 <span className="num" style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
-                  最近扫描：{new Date(radarState.last_scan_ms).toLocaleTimeString('zh-CN', { hour12: false })}
+                  最近扫描：{formatTimeZh(radarState.last_scan_ms)}
                 </span>
               )}
             </div>

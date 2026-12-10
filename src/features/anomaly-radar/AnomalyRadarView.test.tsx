@@ -1,8 +1,10 @@
+import { Profiler } from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { defaultBridge } from '../../bridge/client';
 import type { AnomalyRuleConfig, BcmBridge, DerivativesOverview } from '../../bridge/types';
+import { createAnomalyStore } from '../../stores/anomalyStore';
 import { AnomalyRadarView } from './AnomalyRadarView';
 
 const DEFAULT_RULE_CONFIG: AnomalyRuleConfig = {
@@ -1027,4 +1029,76 @@ describe('AnomalyRadarView symbol-prefixed 1H liq KPIs, dust <$1 tape, single-ro
     expect(customPill).toHaveAttribute('aria-pressed', 'true');
     expect(customPill).toHaveTextContent('XRPUSDT');
   }, 15000);
+
+  it('commits only once per liquidation tick and pauses 5s badge timer without re-rendering AnomalyRadarView (#420)', async () => {
+    const overview = makeOverview({ symbol: 'BTCUSDT', liq_long_1h_usdt: 100_000 });
+    const store = createAnomalyStore();
+    store.setWsStatus({
+      connected: true,
+      using_proxy: false,
+      active_endpoint: 'fstream.binance.com',
+      last_error: null,
+      last_frame_at_ms: Date.now(),
+      connected_at_ms: Date.now(),
+      last_liq_at_ms: null,
+      total_frames: 5,
+      total_liq_events: 1,
+    });
+
+    const commits: string[] = [];
+    render(
+      <Profiler
+        id="anomaly-radar"
+        onRender={(_id, phase) => {
+          commits.push(phase);
+        }}
+      >
+        <AnomalyRadarView
+          bridge={makeBridge(overview)}
+          activeSymbol="BTCUSDT"
+          elfItems={[]}
+          anomalyStore={store}
+          rules={[]}
+          ruleConfig={DEFAULT_RULE_CONFIG}
+          voicePhoneEnabled={false}
+          onOpenSettingsDrawer={vi.fn()}
+          onRefreshRules={vi.fn()}
+          onRefreshConfig={vi.fn()}
+          initialBtcOverview={overview}
+        />
+      </Profiler>,
+    );
+
+    await screen.findByText('BTCUSDT 合约持仓量 (OI)');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    const commitsBeforeLiq = commits.length;
+    act(() => {
+      store.pushLiquidation({
+        symbol: 'BTCUSDT',
+        side: 'SELL',
+        price: 96_000,
+        qty: 1,
+        notional_usdt: 96_000,
+        timestamp_ms: Date.now(),
+      });
+    });
+
+    // Must render at most 1 commit per liquidation push (no secondary setLiqTrackingState effect re-render)
+    expect(commits.length - commitsBeforeLiq).toBe(1);
+
+    // Localized 5s badge interval must never trigger AnomalyRadarView root commits
+    vi.useFakeTimers();
+    try {
+      const commitsBeforeTimers = commits.length;
+      act(() => {
+        vi.advanceTimersByTime(16_000);
+      });
+      expect(commits.length).toBe(commitsBeforeTimers);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

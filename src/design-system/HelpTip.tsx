@@ -32,20 +32,25 @@ export function dismissHelpTips(): void {
   updateSharedTipState({ pinnedId: null, hoverId: null });
 }
 
+function getLocalTipMode(state: TipState, id: string): 0 | 1 | 2 {
+  if (state.pinnedId === id) return 2;
+  if (state.pinnedId === null && state.hoverId === id) return 1;
+  return 0;
+}
+
 /** Compact inline `?` button that reveals a concise Binance-styled plain-language explanation. */
 export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
   const id = useId();
   const tooltipId = `${id}-tip`;
-  const [tipState, setTipState] = useState<TipState>(sharedTipState);
+  const [tipMode, setTipMode] = useState<0 | 1 | 2>(() => getLocalTipMode(sharedTipState, id));
   const [coords, setCoords] = useState<{ top?: number; bottom?: number; left: number }>({
     top: 0,
     left: 0,
   });
   const btnRef = useRef<HTMLButtonElement | null>(null);
 
-  const pinned = tipState.pinnedId === id;
-  const hovered = tipState.pinnedId === null && tipState.hoverId === id;
-  const open = pinned || hovered;
+  const pinned = tipMode === 2;
+  const open = tipMode !== 0;
 
   const updatePosition = () => {
     const el = btnRef.current;
@@ -71,11 +76,14 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
   };
 
   useEffect(() => {
-    const listener: TipListener = (next) => setTipState(next);
-    tipListeners.add(listener);
-    setTipState(sharedTipState);
+    const syncMode = (next: TipState) => {
+      const nextMode = getLocalTipMode(next, id);
+      setTipMode((prev) => (prev === nextMode ? prev : nextMode));
+    };
+    tipListeners.add(syncMode);
+    syncMode(sharedTipState);
     return () => {
-      tipListeners.delete(listener);
+      tipListeners.delete(syncMode);
       if (sharedTipState.pinnedId === id || sharedTipState.hoverId === id) {
         updateSharedTipState({
           pinnedId: sharedTipState.pinnedId === id ? null : sharedTipState.pinnedId,

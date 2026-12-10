@@ -420,6 +420,55 @@ function getLiqStreamBadgeMeta(
   return { text: `已连通 (${route}) · 实时收包中`, color: 'var(--color-Buy)' };
 }
 
+function isLiqStreamStalled(status: AnomalyWsStatus | null, nowMs = Date.now()): boolean {
+  return Boolean(
+    status?.connected &&
+      status.total_frames > 0 &&
+      status.last_frame_at_ms != null &&
+      status.last_frame_at_ms > 0 &&
+      nowMs - status.last_frame_at_ms > 15_000,
+  );
+}
+
+const LiqStreamBadge = memo(function LiqStreamBadge({ status }: { status: AnomalyWsStatus | null }) {
+  const [stalled, setStalled] = useState(() => isLiqStreamStalled(status));
+
+  useEffect(() => {
+    const sync = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const next = isLiqStreamStalled(status);
+      setStalled((prev) => (prev === next ? prev : next));
+    };
+    sync();
+    if (!status?.connected) return undefined;
+    const id = window.setInterval(sync, 5_000);
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        sync();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    return () => {
+      window.clearInterval(id);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+  }, [status]);
+
+  const meta = getLiqStreamBadgeMeta(
+    status,
+    stalled && status?.last_frame_at_ms ? status.last_frame_at_ms + 16_000 : Date.now(),
+  );
+  return (
+    <span className="bn-badge-tag" style={{ color: meta.color }}>
+      {meta.text}
+    </span>
+  );
+});
+
 function getLiqTapeEmptyMessage(status: AnomalyWsStatus | null, proxyMode?: ProxyMode): string {
   if (!status) {
     return '正在检测全市场强平实时流连接状态...';
@@ -892,45 +941,23 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
         ? initialBtcOverview
         : null;
 
-  const eventSeqRef = useRef(0);
-  const hasMountedRef = useRef(false);
-  const prevOverviewRef = useRef<DerivativesOverview | null>(null);
-  const [liqTrackingState, setLiqTrackingState] = useState<{
+  const liqTrackerRef = useRef<{
+    eventSeq: number;
+    hasMounted: boolean;
+    prevOverview: DerivativesOverview | null;
     overviewSeq: number;
-    seqMap: ReadonlyMap<string, number>;
-  }>({ overviewSeq: 0, seqMap: new Map() });
+    seqMap: Map<string, number>;
+  }>({
+    eventSeq: 0,
+    hasMounted: false,
+    prevOverview: null,
+    overviewSeq: 0,
+    seqMap: new Map(),
+  });
 
   useEffect(() => {
-    let nextOverviewSeq = liqTrackingState.overviewSeq;
-    let changed = false;
-    if (prevOverviewRef.current !== overview) {
-      prevOverviewRef.current = overview;
-      nextOverviewSeq = ++eventSeqRef.current;
-      changed = true;
-    }
-
-    const nextMap = new Map(liqTrackingState.seqMap);
-    const activeLiveKeys = new Set<string>();
-    for (const l of effectiveLiveLiqs) {
-      const k = liqDedupKey(l);
-      activeLiveKeys.add(k);
-      if (!nextMap.has(k)) {
-        nextMap.set(k, hasMountedRef.current ? ++eventSeqRef.current : 0);
-        changed = true;
-      }
-    }
-    for (const k of Array.from(nextMap.keys())) {
-      if (!activeLiveKeys.has(k)) {
-        nextMap.delete(k);
-        changed = true;
-      }
-    }
-    hasMountedRef.current = true;
-    if (changed) {
-      setLiqTrackingState({ overviewSeq: nextOverviewSeq, seqMap: nextMap });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [overview, effectiveLiveLiqs]);
+    liqTrackerRef.current.hasMounted = true;
+  }, []);
 
   // Price rule creator form
   const [ruleSym, setRuleSym] = useState<string>(() => propSymbolNorm ?? 'BTCUSDT');
@@ -1118,6 +1145,25 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   }, [effectiveLiveLiqs, overview]);
 
   const { liqLong1hUsdt, liqShort1hUsdt } = useMemo(() => {
+    const tracker = liqTrackerRef.current;
+    if (tracker.prevOverview !== overview) {
+      tracker.prevOverview = overview;
+      tracker.overviewSeq = ++tracker.eventSeq;
+    }
+    const activeLiveKeys = new Set<string>();
+    for (const l of effectiveLiveLiqs) {
+      const k = liqDedupKey(l);
+      activeLiveKeys.add(k);
+      if (!tracker.seqMap.has(k)) {
+        tracker.seqMap.set(k, tracker.hasMounted ? ++tracker.eventSeq : 0);
+      }
+    }
+    for (const k of Array.from(tracker.seqMap.keys())) {
+      if (!activeLiveKeys.has(k)) {
+        tracker.seqMap.delete(k);
+      }
+    }
+
     let longSum = overview?.liq_long_1h_usdt ?? 0;
     let shortSum = overview?.liq_short_1h_usdt ?? 0;
     if (overview && !overview.coinglass_api_enhanced) {
@@ -1125,14 +1171,14 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       const baseKeys = new Set(
         (overview.recent_liquidations ?? []).map(liqDedupKey),
       );
-      const ovSeq = liqTrackingState.overviewSeq;
+      const ovSeq = tracker.overviewSeq;
       for (const l of effectiveLiveLiqs) {
         if (l.symbol.toUpperCase() !== symbol || l.timestamp_ms < cutoffMs) {
           continue;
         }
         const k = liqDedupKey(l);
         if (baseKeys.has(k)) continue;
-        const seenSeq = liqTrackingState.seqMap.get(k) ?? 0;
+        const seenSeq = tracker.seqMap.get(k) ?? 0;
         const isIncremental =
           seenSeq > 0 ? seenSeq > ovSeq : l.timestamp_ms > overview.fetched_at_ms;
         if (!isIncremental) continue;
@@ -1145,22 +1191,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       }
     }
     return { liqLong1hUsdt: longSum, liqShort1hUsdt: shortSum };
-  }, [overview, effectiveLiveLiqs, symbol, liqTrackingState]);
+  }, [overview, effectiveLiveLiqs, symbol]);
 
-  const [liqBadgeNowMs, setLiqBadgeNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    if (!effectiveWsStatus?.connected) return;
-    setLiqBadgeNowMs(Date.now());
-    const id = window.setInterval(() => {
-      setLiqBadgeNowMs(Date.now());
-    }, 5_000);
-    return () => window.clearInterval(id);
-  }, [effectiveWsStatus?.connected]);
-
-  const liqStreamBadge = useMemo(
-    () => getLiqStreamBadgeMeta(effectiveWsStatus, liqBadgeNowMs),
-    [effectiveWsStatus, liqBadgeNowMs],
-  );
   const liqDisconnected = Boolean(effectiveWsStatus && !effectiveWsStatus.connected);
   const enabledRuleCount = useMemo(() => rules.filter((r) => r.enabled).length, [rules]);
   const ruleTabCountLabel =
@@ -2034,9 +2066,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                       text={`全市场强平单到达即实时记录并滚动展示（强平流水本身无最低金额过滤）；右侧短线精灵仅推送单笔 >= ${formatThresholdUsdCompact(ruleConfig.single_liq_usdt)} 或 60s 连环 >= ${formatThresholdUsdCompact(ruleConfig.cascade_liq_60s_usdt)} 的大额爆仓异动。`}
                     />
                   </div>
-                  <span className="bn-badge-tag" style={{ color: liqStreamBadge.color }}>
-                    {liqStreamBadge.text}
-                  </span>
+                  <LiqStreamBadge status={effectiveWsStatus} />
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginBottom: 8 }}>
                   全量强平实时入流（无金额过滤门槛）· 精灵大额提醒阈值：单笔 &gt;= {formatThresholdUsdCompact(ruleConfig.single_liq_usdt)} / 60s 连环 &gt;= {formatThresholdUsdCompact(ruleConfig.cascade_liq_60s_usdt)}

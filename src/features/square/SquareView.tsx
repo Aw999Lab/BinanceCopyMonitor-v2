@@ -20,7 +20,12 @@ import {
   trapFocusKeyDown,
 } from '../../design-system/a11y';
 import { type TickerStore, useTicker } from '../../stores/tickerStore';
-import { formatSignedPct, isDisplayNonNegative, isFiniteNumber } from '../../utils/priceFormat';
+import {
+  formatLocaleNumber,
+  formatSignedPct,
+  isDisplayNonNegative,
+  isFiniteNumber,
+} from '../../utils/priceFormat';
 import { getWindowScrollTop, resetWindowScrollTop, setWindowScrollTop } from '../../utils/scroll';
 import { normalizeSquareImageUrl } from '../../utils/url';
 import {
@@ -175,7 +180,7 @@ function formatCompactCount(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0';
   if (n >= 100_000) return `${(n / 10_000).toFixed(1)}万`;
   if (n >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
-  return n.toLocaleString('en-US');
+  return formatLocaleNumber(n, { maximumFractionDigits: 0 });
 }
 
 function matchesCreatorRecord(post: SquarePost, creator: WatchedSquareCreatorRecord): boolean {

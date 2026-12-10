@@ -103,6 +103,78 @@ export function formatSignedPct(val: unknown, digits = 2, fallback = '--'): stri
   return `${prefix}${body}%`;
 }
 
+const MAX_INTL_CACHE_SIZE = 128;
+const enNumberFormatCache = new Map<string, Intl.NumberFormat>();
+const zhDateTimeFormatCache = new Map<string, Intl.DateTimeFormat>();
+
+function getCachedEnNumberFormat(options: Intl.NumberFormatOptions): Intl.NumberFormat {
+  const keys = Object.keys(options);
+  let cacheKey: string;
+  if (keys.length === 0) {
+    cacheKey = '';
+  } else if (
+    (keys.length === 1 &&
+      (options.minimumFractionDigits !== undefined || options.maximumFractionDigits !== undefined)) ||
+    (keys.length === 2 &&
+      options.minimumFractionDigits !== undefined &&
+      options.maximumFractionDigits !== undefined)
+  ) {
+    cacheKey = `${options.minimumFractionDigits ?? ''}|${options.maximumFractionDigits ?? ''}`;
+  } else {
+    cacheKey = keys
+      .slice()
+      .sort()
+      .map((k) => `${k}:${String((options as Record<string, unknown>)[k])}`)
+      .join(';');
+  }
+  const existing = enNumberFormatCache.get(cacheKey);
+  if (existing) return existing;
+  const formatter = new Intl.NumberFormat('en-US', options);
+  if (enNumberFormatCache.size >= MAX_INTL_CACHE_SIZE) {
+    const oldest = enNumberFormatCache.keys().next().value;
+    if (oldest !== undefined) enNumberFormatCache.delete(oldest);
+  }
+  enNumberFormatCache.set(cacheKey, formatter);
+  return formatter;
+}
+
+function getCachedZhDateTimeFormat(options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const hasExplicitParts =
+    options.year !== undefined ||
+    options.month !== undefined ||
+    options.day !== undefined ||
+    options.weekday !== undefined ||
+    options.hour !== undefined ||
+    options.minute !== undefined ||
+    options.second !== undefined ||
+    options.dateStyle !== undefined ||
+    options.timeStyle !== undefined;
+  const resolvedOptions: Intl.DateTimeFormatOptions = hasExplicitParts
+    ? options
+    : {
+        year: 'numeric',
+        month: 'numeric',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        ...options,
+      };
+  const cacheKey = Object.keys(resolvedOptions)
+    .sort()
+    .map((k) => `${k}:${String((resolvedOptions as Record<string, unknown>)[k])}`)
+    .join(';');
+  const existing = zhDateTimeFormatCache.get(cacheKey);
+  if (existing) return existing;
+  const formatter = new Intl.DateTimeFormat('zh-CN', resolvedOptions);
+  if (zhDateTimeFormatCache.size >= MAX_INTL_CACHE_SIZE) {
+    const oldest = zhDateTimeFormatCache.keys().next().value;
+    if (oldest !== undefined) zhDateTimeFormatCache.delete(oldest);
+  }
+  zhDateTimeFormatCache.set(cacheKey, formatter);
+  return formatter;
+}
+
 /** Format a number with `en-US` locale grouping while guarding non-finite inputs, digit bounds, and `-0`. */
 export function formatLocaleNumber(
   val: unknown,
@@ -123,7 +195,7 @@ export function formatLocaleNumber(
   }
   const maxD = safeOptions.maximumFractionDigits ?? 3;
   const normalizedVal = isDisplayZero(val, maxD) ? 0 : val;
-  return normalizedVal.toLocaleString('en-US', safeOptions);
+  return getCachedEnNumberFormat(safeOptions).format(normalizedVal);
 }
 
 export { formatTimeZh } from './timeFormat';
@@ -137,7 +209,7 @@ export function formatDateTimeZh(
   if (!isFiniteNumber(ms) || ms <= 0) return fallback;
   const d = new Date(ms);
   if (Number.isNaN(d.getTime())) return fallback;
-  return d.toLocaleString('zh-CN', options);
+  return getCachedZhDateTimeFormat(options).format(d);
 }
 
 /** Format USD notional compactly without currency prefix (e.g. `1.23B`, `4.56M`, `78.9K`), promoting across rounding boundaries and normalizing `-0` to `0`. */

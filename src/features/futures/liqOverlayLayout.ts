@@ -47,6 +47,7 @@ export interface LiquidationOverlayLayoutInput {
   priceToY: (price: number) => number;
   hoverY: number | null;
   avoidY?: number | null;
+  avoidYs?: number[];
   isLight: boolean;
   formatCompactUsd: (val: number) => string;
   measureTextWidth?: (text: string) => number;
@@ -85,6 +86,7 @@ export function layoutLiquidationBandOverlays({
   priceToY,
   hoverY,
   avoidY = null,
+  avoidYs = [],
   isLight,
   formatCompactUsd,
   measureTextWidth = (text) => text.length * 6,
@@ -234,18 +236,105 @@ export function layoutLiquidationBandOverlays({
     kept = sortedTopToBottom.filter((_, idx) => keepSet.has(idx));
   }
 
-  const hasAvoidY = avoidY !== null && Number.isFinite(avoidY);
+  const primaryAvoidY =
+    avoidY !== null && Number.isFinite(avoidY) ? avoidY : null;
+  const dedupeSortedAvoids = (vals: number[]): number[] => {
+    const sorted = vals.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+    const out: number[] = [];
+    for (const v of sorted) {
+      if (out.length === 0 || Math.abs(v - out[out.length - 1]) > 1) {
+        out.push(v);
+      }
+    }
+    return out;
+  };
+  const allAvoids = dedupeSortedAvoids([
+    ...(primaryAvoidY !== null ? [primaryAvoidY] : []),
+    ...avoidYs,
+  ]);
+
   const targets: number[] = [];
   const weights: number[] = [];
   const los: number[] = [];
   const his: number[] = [];
 
-  if (hasAvoidY) {
-    const upperMaxY = Math.min(maxY, Math.floor(avoidY! - 2 - pillH));
-    const lowerMinY = Math.max(minY, Math.ceil(avoidY! + 2));
+  const buildGapAssignment = (avoids: number[]) => {
+    if (avoids.length === 0) return null;
+    const gapIndices = kept.map((item) => {
+      let g = 0;
+      for (const a of avoids) {
+        if (
+          item.rect.rawCenterY > a ||
+          (item.rect.rawCenterY === a && !item.rect.band.is_short_liquidation)
+        ) {
+          g += 1;
+        } else {
+          break;
+        }
+      }
+      return g;
+    });
+    const gapCounts = new Array<number>(avoids.length + 1).fill(0);
+    for (const g of gapIndices) gapCounts[g] += 1;
+    const gapBounds = Array.from({ length: avoids.length + 1 }, (_v, g) => {
+      const lo = g === 0 ? minY : Math.max(minY, Math.ceil(avoids[g - 1] + 2));
+      const hi =
+        g === avoids.length
+          ? maxY
+          : Math.min(maxY, Math.floor(avoids[g] - 2 - pillH));
+      const cap = hi >= lo ? 1 + Math.floor((hi - lo) / step) : 0;
+      return { lo, hi, cap };
+    });
+    const fitsAll = gapBounds.every((b, g) => gapCounts[g] <= b.cap);
+    return { gapIndices, gapBounds, fitsAll };
+  };
+
+  let resolvedMulti = allAvoids.length > 1 ? buildGapAssignment(allAvoids) : null;
+  let fallbackSingleAvoidY: number | null =
+    primaryAvoidY !== null ? primaryAvoidY : allAvoids.length === 1 ? allAvoids[0] : null;
+  if (resolvedMulti && !resolvedMulti.fitsAll) {
+    // Drop secondary avoids first (preserve primary livePriceY) until gaps fit
+    const secondary = allAvoids.filter(
+      (a) => primaryAvoidY === null || Math.abs(a - primaryAvoidY) > 1,
+    );
+    let active = [...allAvoids];
+    for (const sec of secondary) {
+      active = active.filter((a) => a !== sec);
+      if (active.length <= 1) {
+        resolvedMulti = null;
+        if (fallbackSingleAvoidY === null && active.length === 1) {
+          fallbackSingleAvoidY = active[0];
+        }
+        break;
+      }
+      const attempt = buildGapAssignment(active);
+      if (attempt?.fitsAll) {
+        resolvedMulti = attempt;
+        break;
+      }
+    }
+  }
+
+  if (resolvedMulti && resolvedMulti.fitsAll) {
+    for (let i = 0; i < kept.length; i += 1) {
+      const item = kept[i];
+      const bound = resolvedMulti.gapBounds[resolvedMulti.gapIndices[i]];
+      const safeTier =
+        Number.isFinite(item.rect.band.leverage_tier) && item.rect.band.leverage_tier > 0
+          ? item.rect.band.leverage_tier
+          : 1;
+      weights.push(item.rect.isHovered ? 10000 : Math.max(1, safeTier));
+      los.push(bound.lo);
+      his.push(bound.hi);
+      targets.push(Math.min(bound.hi, Math.max(bound.lo, item.idealY)));
+    }
+  } else if (fallbackSingleAvoidY !== null) {
+    const singleAvoidY = fallbackSingleAvoidY;
+    const upperMaxY = Math.min(maxY, Math.floor(singleAvoidY - 2 - pillH));
+    const lowerMinY = Math.max(minY, Math.ceil(singleAvoidY + 2));
     const isUpperFlags = kept.map((item) =>
-      item.rect.rawCenterY !== avoidY!
-        ? item.rect.rawCenterY < avoidY!
+      item.rect.rawCenterY !== singleAvoidY
+        ? item.rect.rawCenterY < singleAvoidY
         : item.rect.band.is_short_liquidation,
     );
     const upperCount = isUpperFlags.filter(Boolean).length;

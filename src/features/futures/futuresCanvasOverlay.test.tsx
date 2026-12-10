@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { computeChartFrame,
   computeChartScale, FuturesWorkspaceView } from './FuturesWorkspaceView';
@@ -23,6 +23,7 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
   const { includeRoundRect = true } = options;
   const textCalls: RecordedTextCall[] = [];
   const fillRectCalls: RecordedRectCall[] = [];
+  const clearRectCalls: Array<{ x: number; y: number; w: number; h: number }> = [];
   const roundRectCalls: RecordedRectCall[] = [];
   const strokeStyles: string[] = [];
   const strokeCalls: Array<{ strokeStyle: string; lineWidth: number }> = [];
@@ -55,7 +56,8 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
     },
     font: '11px Arial',
     textBaseline: 'alphabetic',
-    clearRect() {
+    clearRect(x = 0, y = 0, w = 0, h = 0) {
+      clearRectCalls.push({ x, y, w, h });
       lastClearTextIdx = textCalls.length;
       lastClearFillIdx = fillRectCalls.length;
       lastClearRoundIdx = roundRectCalls.length;
@@ -93,6 +95,7 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
     ctx,
     textCalls,
     fillRectCalls,
+    clearRectCalls,
     roundRectCalls,
     getLatestFrameTextCalls: () => textCalls.slice(lastClearTextIdx),
     getLatestFrameFillRectCalls: () => fillRectCalls.slice(lastClearFillIdx),
@@ -1015,5 +1018,355 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
     const baseSpan = base.maxP - base.minP;
     expect(stretched.maxP - stretched.minP).toBeCloseTo(baseSpan / 2, 4);
     expect(compressed.maxP - compressed.minP).toBeCloseTo(baseSpan * 2, 4);
+  });
+
+  it('uses dark #0B0E11 text on bright right-axis live price badge in Light mode for WCAG AA >= 4.5:1 (#436)', async () => {
+    const recorder = createRecordingCanvas2dContext();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (recorder.ctx as unknown as CanvasRenderingContext2D) : null,
+      );
+
+    try {
+      const bridge = defaultBridge;
+      const [settings, initialTicks, derivatives] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('BTCUSDT', '5m'),
+      ]);
+      const lightSettings = { ...settings, theme: 'Light' as const };
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+
+      render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={lightSettings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{}}
+          benchmarkTraderId={null}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        const badgeBg = recorder.fillRectCalls.find(
+          (r) => (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D') && r.x >= 688 && r.h === 18,
+        );
+        expect(badgeBg).toBeDefined();
+      });
+
+      const badgeText = recorder.textCalls.find(
+        (t) => t.x >= 690 && t.text === '96,420.5',
+      );
+      expect(badgeText).toBeDefined();
+      expect(badgeText?.fillStyle).toBe('#0B0E11');
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  });
+
+  it('reserves computeChartScale clearance for out-of-viewport badges, gives 回到最新 explicit border & non-overlapping stack, and resets priceScaleFactor (#436)', async () => {
+    const recorder = createRecordingCanvas2dContext();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (recorder.ctx as unknown as CanvasRenderingContext2D) : null,
+      );
+
+    try {
+      const bridge = defaultBridge;
+      const [settings, initialTicks, derivatives, baseSnap] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('ETHUSDT', '5m'),
+        bridge.getTraderSnapshot('5108371059752839168', '30D'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+      const lowEntrySnap = {
+        ...baseSnap,
+        portfolio_id: 'out-below-436',
+        nickname: '鎏渊',
+        margin_balance_usdt: 10000,
+        leverage_summary: {
+          ...baseSnap.leverage_summary,
+          effective_leverage: 10,
+        },
+        positions: [
+          {
+            symbol: 'ETHUSDT',
+            side: 'Long' as const,
+            qty: 10,
+            entry_price: 2500,
+            mark_price: 3628.5,
+            unrealized_pnl: 11285,
+            roe_pct: 313,
+            leverage: 10,
+            leverage_inferred: true,
+            is_hidden_penetrated: false,
+          },
+        ],
+      };
+
+      const { container } = render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="ETHUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{ 'out-below-436': lowEntrySnap }}
+          benchmarkTraderId="out-below-436"
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      // Enable trader overlay -> below out-of-viewport badge appears
+      enableChartOverlays({ trader: true });
+      const fitBtn = await screen.findByRole('button', { name: '缩放适配带单价' });
+
+      // Trigger Y-axis zoom (Shift + wheel) -> 回到最新 button appears AND must not share exact overlapping bottom with below badge
+      const chartBox = container.querySelector('.chart-body canvas')!.parentElement!;
+      fireEvent(
+        chartBox,
+        new WheelEvent('wheel', { deltaY: -100, shiftKey: true, cancelable: true }),
+      );
+
+      const resetBtn = await screen.findByText('回到最新');
+      expect(resetBtn.style.border).toMatch(/1px solid/i);
+      // Must be stacked in distinct non-overlapping layout (not sibling overlapping position:absolute at same bottom)
+      expect(resetBtn.style.position).not.toBe('absolute');
+      expect(fitBtn).toBeInTheDocument();
+
+      // Clicking 回到最新 must also reset priceScaleFactor so 回到最新 disappears
+      fireEvent.click(resetBtn);
+      await waitFor(() => {
+        expect(screen.queryByText('回到最新')).not.toBeInTheDocument();
+      });
+
+      // computeChartScale reserves vertical clearance when out-of-viewport trader lines exist
+      const bars = [
+        { open_time_ms: 1000, close_time_ms: 1999, open: 3500, high: 3650, low: 3480, close: 3600, volume: 10, quote_volume: 36000, is_closed: true },
+      ];
+      const baseScale = computeChartScale({
+        width: 760,
+        height: 380,
+        visibleBars: bars,
+        showTraderOverlay: false,
+        fitTraderOverlay: false,
+        traderOverlayLines: [],
+        scaleAnchorPrice: 3600,
+        showLiqOverlay: false,
+        fitAllLiqBands: false,
+        liquidationBands: [],
+      });
+      const outBothScale = computeChartScale({
+        width: 760,
+        height: 380,
+        visibleBars: bars,
+        showTraderOverlay: true,
+        fitTraderOverlay: false,
+        traderOverlayLines: [
+          {
+            portfolioId: 'p1',
+            nickname: 'A',
+            isBenchmark: true,
+            isTemporaryBenchmark: false,
+            pos: { ...lowEntrySnap.positions[0], entry_price: 4900 },
+            liqPrice: 2200,
+            effectiveLev: 10,
+          },
+        ],
+        scaleAnchorPrice: 3600,
+        showLiqOverlay: false,
+        fitAllLiqBands: false,
+        liquidationBands: [],
+      });
+      expect(outBothScale.topPad).toBeGreaterThan(baseScale.topPad);
+      expect(outBothScale.plotBot).toBeLessThan(baseScale.plotBot);
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  });
+
+  it('includes high/low extreme labels in obstacles, renders liq bands behind candles, and clears back to prevCx on tail MA update (#436)', async () => {
+    const perCanvasContexts = new WeakMap<HTMLCanvasElement, ReturnType<typeof createRecordingCanvas2dContext>>();
+    const allRecorders: Array<{ canvas: HTMLCanvasElement; rec: ReturnType<typeof createRecordingCanvas2dContext> }> = [];
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (this: HTMLCanvasElement, contextId: string) {
+        if (contextId !== '2d') return null;
+        let rec = perCanvasContexts.get(this);
+        if (!rec) {
+          rec = createRecordingCanvas2dContext();
+          perCanvasContexts.set(this, rec);
+          allRecorders.push({ canvas: this, rec });
+        }
+        return rec.ctx as unknown as CanvasRenderingContext2D;
+      });
+
+    try {
+      let tradeCb: ((tr: { symbol: string; id: number; price: number; qty: number; timestamp_ms: number; is_buyer_maker: boolean }) => void) | null = null;
+      const baseSnap = await defaultBridge.getFuturesMarketSnapshot('BTCUSDT', '15m');
+      // Place a trader entry line right at the visible high price so the pill would collide with `← high` unless extreme label is in obstacles
+      const visibleHigh = Math.max(...baseSnap.klines.slice(-80).map((b) => b.high));
+      const bridge = {
+        ...defaultBridge,
+        getFuturesMarketSnapshot: vi.fn().mockResolvedValue(baseSnap),
+        onFuturesTradeTick: vi.fn().mockImplementation((cb) => {
+          tradeCb = cb;
+          return Promise.resolve(() => {});
+        }),
+      };
+      const [settings, initialTicks, derivatives, baseTraderSnap] = await Promise.all([
+        bridge.getSettings(),
+        bridge.getInitialTicks(),
+        bridge.getDerivativesOverview('BTCUSDT', '5m'),
+        bridge.getTraderSnapshot('5108371059752839168', '30D'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+
+      const snap = {
+        ...baseTraderSnap,
+        portfolio_id: 'p-ext',
+        nickname: '极值测试',
+        margin_balance_usdt: 50_000,
+        leverage_summary: {
+          ...baseTraderSnap.leverage_summary,
+          effective_leverage: 10,
+        },
+        positions: [
+          {
+            symbol: 'BTCUSDT',
+            side: 'Long' as const,
+            qty: 1,
+            entry_price: visibleHigh,
+            mark_price: visibleHigh,
+            unrealized_pnl: 0,
+            roe_pct: 0,
+            leverage: 10,
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+          },
+        ],
+      };
+
+      const { container } = render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{ 'p-ext': snap }}
+          benchmarkTraderId="p-ext"
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      enableChartOverlays({ trader: true, liq: true });
+      await waitFor(() => {
+        const hasTraderText = allRecorders.some((entry) =>
+          entry.rec.textCalls.some((t) => t.text.includes('[极值测试]')),
+        );
+        expect(hasTraderText).toBe(true);
+      });
+
+      // 1) Extreme label and trader pill must not overlap
+      const baseEntry = allRecorders.find((entry) =>
+        entry.rec.textCalls.some((t) => t.text.includes('[极值测试]')),
+      )!;
+      const extremeLabels = baseEntry.rec.textCalls.filter(
+        (t) => t.text.startsWith('← ') || t.text.endsWith(' →'),
+      );
+      const traderPillText = baseEntry.rec.textCalls.find((t) => t.text.includes('[极值测试]'))!;
+      const traderPillBox = baseEntry.rec.roundRectCalls.find(
+        (r) =>
+          traderPillText.x >= r.x &&
+          traderPillText.x <= r.x + r.w &&
+          traderPillText.y >= r.y &&
+          traderPillText.y <= r.y + r.h + 4,
+      )!;
+      expect(extremeLabels.length).toBeGreaterThanOrEqual(2);
+      expect(traderPillBox).toBeDefined();
+      for (const lbl of extremeLabels) {
+        const lblW = lbl.text.length * 6;
+        const overlapsX = traderPillBox.x < lbl.x + lblW && traderPillBox.x + traderPillBox.w > lbl.x;
+        const overlapsY = traderPillBox.y < lbl.y + 3 && traderPillBox.y + traderPillBox.h > lbl.y - 10;
+        expect(overlapsX && overlapsY).toBe(false);
+      }
+
+      // 2) Liquidation band fill rectangles must live on an underlay canvas (zIndex 0) behind candlestick canvas (zIndex 1)
+      const canvases = Array.from(container.querySelectorAll('.chart-body canvas')) as HTMLCanvasElement[];
+      expect(canvases.length).toBeGreaterThanOrEqual(3);
+      const underlayCanvas = canvases.find((c) => c.style.zIndex === '0')!;
+      const overlayCanvas = canvases.find((c) => c.style.zIndex === '2')!;
+      const underlayRec = perCanvasContexts.get(underlayCanvas)!;
+      const overlayRec = perCanvasContexts.get(overlayCanvas)!;
+      expect(
+        underlayRec.fillRectCalls.some((r) => r.w > 500 && r.h < 200 && r.fillStyle.startsWith('rgba(')),
+      ).toBe(true);
+      expect(
+        overlayRec.fillRectCalls.some((r) => r.w > 500 && r.fillStyle.startsWith('rgba(')),
+      ).toBe(false);
+
+      // 3) Live trade tick triggers incremental patch clearing back past prevCx (so MA segment [prevCx, cx] is never split by clip)
+      const clearBefore = baseEntry.rec.clearRectCalls.length;
+      const lastBar = baseSnap.klines[baseSnap.klines.length - 1];
+      const baseFillCountBefore = baseEntry.rec.fillRectCalls.length;
+      fireEvent.mouseMove(canvases[0], { clientX: 100, clientY: 100 });
+      await act(async () => {
+        tradeCb?.({
+          symbol: 'BTCUSDT',
+          id: 999999,
+          price: lastBar.close + 25,
+          qty: 2.5,
+          timestamp_ms: lastBar.open_time_ms + 1000,
+          is_buyer_maker: false,
+        });
+        await new Promise((r) => setTimeout(r, 80));
+      });
+      // Base canvas did incremental patch (drew 2 bars [prevIdx, idx]) and cleared a region spanning both slots
+      const addedCandleRects = baseEntry.rec.fillRectCalls
+        .slice(baseFillCountBefore)
+        .filter((r) => (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D') && r.w >= 2 && r.w <= 14);
+      expect(addedCandleRects.length).toBe(2);
+      const addedClears = baseEntry.rec.clearRectCalls.slice(clearBefore);
+      expect(addedClears.some((c) => c.w >= 10)).toBe(true);
+    } finally {
+      getContextSpy.mockRestore();
+    }
   });
 });

@@ -1,4 +1,4 @@
-import { memo, Suspense, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, Suspense, type RefObject, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { formatDeliveredChannelsZh, formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   AppSettings,
@@ -138,6 +138,8 @@ const SUGGESTED_FUTURES_SYMBOLS = [
 ] as const;
 
 const EMPTY_LIQ_BANDS: DerivativesOverview['liquidation_bands'] = [];
+const EMPTY_TRADES: PublicTradeTick[] = [];
+const EMPTY_TRADER_AVOID_YS: number[] = [];
 
 interface TraderOverlayLine {
   portfolioId: string;
@@ -147,6 +149,119 @@ interface TraderOverlayLine {
   pos: TraderPosition;
   liqPrice: number | null;
   effectiveLev: number | null;
+}
+
+const EMPTY_TRADER_OVERLAY_LINES: TraderOverlayLine[] = [];
+
+function areTraderOverlayLinesEqual(
+  a: TraderOverlayLine[],
+  b: TraderOverlayLine[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const la = a[i];
+    const lb = b[i];
+    if (
+      la.portfolioId !== lb.portfolioId ||
+      la.nickname !== lb.nickname ||
+      la.isBenchmark !== lb.isBenchmark ||
+      la.isTemporaryBenchmark !== lb.isTemporaryBenchmark ||
+      la.liqPrice !== lb.liqPrice ||
+      la.pos.symbol !== lb.pos.symbol ||
+      la.pos.side !== lb.pos.side ||
+      la.pos.entry_price !== lb.pos.entry_price ||
+      la.pos.leverage !== lb.pos.leverage ||
+      la.pos.leverage_inferred !== lb.pos.leverage_inferred
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+interface FuturesBookState {
+  depthState: { symbol: string; depth: OrderBookSnapshot } | null;
+  tradesState: { symbol: string; trades: PublicTradeTick[] };
+}
+
+interface FuturesBookStore {
+  getState: () => FuturesBookState;
+  getDepth: (symbol: string) => OrderBookSnapshot | null;
+  getRecentTrades: (symbol: string) => PublicTradeTick[];
+  setBook: (symbol: string, depth: OrderBookSnapshot | null, trades: PublicTradeTick[]) => void;
+  setDepth: (symbol: string, depth: OrderBookSnapshot) => void;
+  appendTrades: (symbol: string, batch: PublicTradeTick[]) => void;
+  clear: (symbol: string) => void;
+  subscribe: (listener: () => void) => () => void;
+}
+
+function createFuturesBookStore(
+  initialSymbol: string,
+  initialDepth: OrderBookSnapshot | null,
+  initialTrades: PublicTradeTick[],
+): FuturesBookStore {
+  let state: FuturesBookState = {
+    depthState: initialDepth ? { symbol: initialSymbol, depth: initialDepth } : null,
+    tradesState: { symbol: initialSymbol, trades: initialTrades },
+  };
+  const listeners = new Set<() => void>();
+  const emit = () => {
+    for (const listener of listeners) {
+      listener();
+    }
+  };
+  return {
+    getState: () => state,
+    getDepth: (symbol) => (state.depthState?.symbol === symbol ? state.depthState.depth : null),
+    getRecentTrades: (symbol) =>
+      state.tradesState.symbol === symbol ? state.tradesState.trades : EMPTY_TRADES,
+    setBook: (symbol, depth, trades) => {
+      state = {
+        depthState: depth ? { symbol, depth } : null,
+        tradesState: { symbol, trades },
+      };
+      emit();
+    },
+    setDepth: (symbol, depth) => {
+      state = {
+        ...state,
+        depthState: { symbol, depth },
+      };
+      emit();
+    },
+    appendTrades: (symbol, batch) => {
+      const baseTrades = state.tradesState.symbol === symbol ? state.tradesState.trades : EMPTY_TRADES;
+      const merged = [...batch.slice().reverse()];
+      const seen = new Set(merged.map((t) => `${t.id}-${t.timestamp_ms}`));
+      for (const item of baseTrades) {
+        const key = `${item.id}-${item.timestamp_ms}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          merged.push(item);
+        }
+        if (merged.length >= 30) break;
+      }
+      state = {
+        ...state,
+        tradesState: { symbol, trades: merged.slice(0, 30) },
+      };
+      emit();
+    },
+    clear: (symbol) => {
+      state = {
+        depthState: null,
+        tradesState: { symbol, trades: EMPTY_TRADES },
+      };
+      emit();
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
 }
 
 export interface FuturesMarketCacheEntry {
@@ -468,17 +583,21 @@ function formatAxisTimestamp(ms: number, interval: string): string {
   return `${hh}:${mm}`;
 }
 
-export function computeChartFrame(width: number, height: number, ohlcHudHeight = 0) {
+export function computeChartFrame(
+  width: number,
+  height: number,
+  ohlcHudHeight = 0,
+  extraTopPad = 0,
+  extraBottomPad = 0,
+) {
   const axisW = 72;
   const plotW = Math.max(120, width - axisW);
   const { candlePlotW, rightGutterW } = computeChartPlotGeometry(plotW);
-  // Reserve dynamic top clearance while ensuring topPad + plotH + volH + bottomPad never overflows height
+  // Reserve dynamic top clearance while ensuring topPad + plotH + bottomBadgePad + volH + bottomPad never overflows height
   const baseTopPad = ohlcHudHeight > 0 ? 42 : width <= 480 ? 52 : 42;
   const bottomPad = 18;
-  const desiredTopPad = Math.max(
-    baseTopPad,
-    ohlcHudHeight > 0 ? Math.ceil(ohlcHudHeight) + 10 : baseTopPad,
-  );
+  const hudFloor = ohlcHudHeight > 0 ? Math.ceil(ohlcHudHeight) + 10 : baseTopPad;
+  const desiredTopPad = Math.max(baseTopPad, hudFloor) + Math.max(0, extraTopPad);
   const maxTopPad = Math.max(24, height - bottomPad - 130);
   const topPad = Math.min(desiredTopPad, maxTopPad);
   const remainingH = Math.max(120, height - topPad - bottomPad);
@@ -488,9 +607,21 @@ export function computeChartFrame(width: number, height: number, ohlcHudHeight =
       : width <= 480
         ? 56
         : 68;
-  const plotH = Math.max(84, remainingH - volH);
+  const maxExtraBottom = Math.max(0, remainingH - volH - 84);
+  const bottomBadgePad = Math.min(Math.max(0, extraBottomPad), maxExtraBottom);
+  const plotH = Math.max(84, remainingH - volH - bottomBadgePad);
   const plotBot = topPad + plotH;
-  return { axisW, plotW, candlePlotW, rightGutterW, topPad, volH, plotH, plotBot };
+  return {
+    axisW,
+    plotW,
+    candlePlotW,
+    rightGutterW,
+    topPad,
+    volH,
+    plotH,
+    plotBot,
+    bottomBadgePad,
+  };
 }
 
 export function computeChartScale({
@@ -520,9 +651,6 @@ export function computeChartScale({
   liquidationBands: DerivativesOverview['liquidation_bands'];
   priceScaleFactor?: number;
 }) {
-  const { axisW, plotW, candlePlotW, rightGutterW, topPad, volH, plotH, plotBot } =
-    computeChartFrame(width, height, ohlcHudHeight);
-
   let minP = Number.POSITIVE_INFINITY;
   let maxP = Number.NEGATIVE_INFINITY;
   for (const bar of visibleBars) {
@@ -581,7 +709,44 @@ export function computeChartScale({
   const halfSpan = (span * 0.58) / clampedYScale;
   minP = Math.max(1e-8, midP - halfSpan);
   maxP = midP + halfSpan;
+
+  const baseFrame = computeChartFrame(width, height, ohlcHudHeight);
+  let hasAboveOut = false;
+  let hasBelowOut = false;
+  if (showTraderOverlay && traderOverlayLines.length > 0) {
+    const basePriceToY = (p: number) =>
+      baseFrame.topPad + ((maxP - p) / (maxP - minP)) * baseFrame.plotH;
+    for (const line of traderOverlayLines) {
+      const checkPrice = (p: number | null) => {
+        if (p === null || !Number.isFinite(p) || p <= 0) return;
+        const y = basePriceToY(p);
+        if (y < baseFrame.topPad - 6) hasAboveOut = true;
+        else if (y > baseFrame.plotBot + 6) hasBelowOut = true;
+      };
+      checkPrice(line.pos.entry_price);
+      checkPrice(line.liqPrice);
+    }
+  }
+
+  const badgeRowH = width <= 480 ? 38 : 28;
+  const extraTop = hasAboveOut ? badgeRowH : 0;
+  const extraBottom = hasBelowOut ? badgeRowH : 0;
+  const {
+    axisW,
+    plotW,
+    candlePlotW,
+    rightGutterW,
+    topPad,
+    volH,
+    plotH,
+    plotBot,
+    bottomBadgePad,
+  } =
+    extraTop > 0 || extraBottom > 0
+      ? computeChartFrame(width, height, ohlcHudHeight, extraTop, extraBottom)
+      : baseFrame;
   const priceToY = (p: number) => topPad + ((maxP - p) / (maxP - minP)) * plotH;
+  const aboveBadgeTop = Math.max(baseFrame.topPad, topPad - extraTop + 2);
 
   return {
     axisW,
@@ -592,6 +757,8 @@ export function computeChartScale({
     volH,
     plotH,
     plotBot,
+    bottomBadgePad,
+    aboveBadgeTop,
     minP,
     maxP,
     priceToY,
@@ -601,8 +768,7 @@ export function computeChartScale({
 interface OrderBookColumnProps {
   activeSymbolNorm: string;
   symbolSpec: SymbolTradeSpec;
-  depth: OrderBookSnapshot | null;
-  recentTrades: PublicTradeTick[];
+  bookStore: FuturesBookStore;
   depthMode: 'both' | 'bid' | 'ask';
   onChangeDepthMode: (mode: 'both' | 'bid' | 'ask') => void;
   tickMult: number;
@@ -622,8 +788,7 @@ interface OrderBookColumnProps {
 const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
   activeSymbolNorm,
   symbolSpec,
-  depth,
-  recentTrades,
+  bookStore,
   depthMode,
   onChangeDepthMode,
   tickMult,
@@ -639,6 +804,19 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
   wsReconnecting = false,
   onRefreshMarket,
 }: OrderBookColumnProps) {
+  const bookState = useSyncExternalStore(
+    bookStore.subscribe,
+    bookStore.getState,
+    bookStore.getState,
+  );
+  const depth =
+    bookState.depthState && bookState.depthState.symbol === activeSymbolNorm
+      ? bookState.depthState.depth
+      : null;
+  const recentTrades =
+    bookState.tradesState.symbol === activeSymbolNorm
+      ? bookState.tradesState.trades
+      : EMPTY_TRADES;
   const aggTickStep = symbolSpec.tick_size * tickMult;
   const aggPricePrecision =
     tickMult === 1
@@ -2087,19 +2265,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     interval,
     ...splitBarsToClosedAndTail(initialCleanKlines),
   }));
-  const [depthState, setDepthState] = useState<{
-    symbol: string;
-    depth: OrderBookSnapshot;
-  } | null>(() =>
-    initialMarket ? { symbol: activeSymbolNorm, depth: initialMarket.snap.depth } : null,
+  const [bookStore] = useState<FuturesBookStore>(() =>
+    createFuturesBookStore(
+      activeSymbolNorm,
+      initialMarket?.snap.depth ?? null,
+      Array.isArray(initialMarket?.snap.recent_trades)
+        ? initialMarket.snap.recent_trades
+        : EMPTY_TRADES,
+    ),
   );
-  const [tradesState, setTradesState] = useState<{
-    symbol: string;
-    trades: PublicTradeTick[];
-  }>(() => ({
-    symbol: activeSymbolNorm,
-    trades: initialMarket?.snap.recent_trades ?? [],
-  }));
   const [liveTradeTick, setLiveTradeTick] = useState<PublicTradeTick | null>(null);
   const [specState, setSpecState] = useState<{
     symbol: string;
@@ -2225,6 +2399,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   } | null>(null);
   const [wsReconnecting, setWsReconnecting] = useState(false);
   const [streamStale, setStreamStale] = useState(false);
+  const streamStaleRef = useRef(false);
+  streamStaleRef.current = streamStale;
   const lastMarketFrameAtRef = useRef<number>(0);
 
   // Scope every symbol/timeframe-bound dataset to activeSymbolNorm so stale state never flashes or bleeds across switches.
@@ -2249,8 +2425,6 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     () => (tailBar ? [...closedBars, tailBar] : closedBars),
     [closedBars, tailBar],
   );
-  const depth = depthState && depthState.symbol === activeSymbolNorm ? depthState.depth : null;
-  const recentTrades = tradesState.symbol === activeSymbolNorm ? tradesState.trades : [];
   const rawSymbolSpec =
     specState.symbol === activeSymbolNorm ? specState.spec : defaultSymbolTradeSpec(activeSymbolNorm);
   const rawSpecIsLive = specState.symbol === activeSymbolNorm && specState.isLiveSpec;
@@ -2269,6 +2443,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       ? staleMarketWarning.message
       : null;
 
+  const underlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const chartContainerRef = useRef<HTMLDivElement | null>(null);
@@ -2365,11 +2540,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           [
             `${initialMarket.snap.symbol}:${initialMarket.snap.interval}`,
             {
-              snap: { ...initialMarket.snap, klines: initialCleanKlines },
+              snap: initialMarket.snap ? { ...initialMarket.snap, klines: initialCleanKlines } : initialMarket.snap,
               klines: initialCleanKlines,
-              depth: initialMarket.snap.depth,
-              recentTrades: initialMarket.snap.recent_trades,
-              spec: initialMarket.snap.spec,
+              depth: initialMarket.snap.depth ?? null,
+              recentTrades: Array.isArray(initialMarket.snap.recent_trades)
+                ? initialMarket.snap.recent_trades
+                : EMPTY_TRADES,
+              spec: initialMarket.snap.spec ?? defaultSymbolTradeSpec(activeSymbolNorm),
               fetchedAtMs: initialMarket.updatedAtMs,
               epoch: activeCacheEpoch,
             },
@@ -2381,7 +2558,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     snap: initialMarket ? { ...initialMarket.snap, klines: initialCleanKlines } : null,
     klines: initialCleanKlines,
     depth: initialMarket?.snap.depth ?? null,
-    recentTrades: initialMarket?.snap.recent_trades ?? [],
+    recentTrades: Array.isArray(initialMarket?.snap.recent_trades)
+      ? initialMarket.snap.recent_trades
+      : EMPTY_TRADES,
     spec: initialMarket?.snap.spec ?? defaultSymbolTradeSpec(activeSymbol),
     fetchedAtMs: initialMarket?.updatedAtMs ?? 0,
     epoch: activeCacheEpoch,
@@ -2407,8 +2586,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   latestMarketRef.current = {
     snap: marketSnap,
     klines,
-    depth,
-    recentTrades,
+    depth: bookStore.getDepth(activeSymbolNorm),
+    recentTrades: bookStore.getRecentTrades(activeSymbolNorm),
     spec: rawSymbolSpec,
     fetchedAtMs: currentFetchedAtMs,
     epoch: activeCacheEpoch,
@@ -2426,8 +2605,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         {
           snap: marketSnap,
           klines,
-          depth,
-          recentTrades,
+          depth: bookStore.getDepth(marketSnap.symbol),
+          recentTrades: bookStore.getRecentTrades(marketSnap.symbol),
           spec: rawSymbolSpec,
           fetchedAtMs: currentFetchedAtMs,
           epoch: activeCacheEpoch,
@@ -2435,7 +2614,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         MAX_FUTURES_MARKET_CACHE_ENTRIES,
       );
     }
-  }, [marketSnap, klines, depth, recentTrades, rawSymbolSpec, interval, currentFetchedAtMs, activeCacheEpoch]);
+  }, [marketSnap, klines, rawSymbolSpec, interval, currentFetchedAtMs, activeCacheEpoch, bookStore]);
   viewPrefsRef.current = {
     visibleCount,
     showTraderOverlay,
@@ -2472,8 +2651,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       snap: {
         ...cur.snap,
         klines: cleanBars,
-        depth: cur.depth ?? cur.snap.depth,
-        recent_trades: cur.recentTrades,
+        depth: bookStore.getDepth(cur.snap.symbol) ?? cur.depth ?? cur.snap.depth,
+        recent_trades: bookStore.getRecentTrades(cur.snap.symbol),
         spec: cur.spec,
       },
       updatedAtMs: cur.fetchedAtMs > 0 ? cur.fetchedAtMs : Date.now(),
@@ -2500,9 +2679,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         interval: tf,
         ...splitBarsToClosedAndTail(sanitizeKlineBars(cached.snap.klines)),
       });
-      setDepthState({ symbol: symNorm, depth: cached.snap.depth });
-      setTradesState({ symbol: symNorm, trades: cached.snap.recent_trades });
-      setSpecState({ symbol: symNorm, spec: cached.snap.spec, isLiveSpec: true });
+      bookStore.setBook(
+        symNorm,
+        cached.snap.depth ?? null,
+        Array.isArray(cached.snap.recent_trades) ? cached.snap.recent_trades : EMPTY_TRADES,
+      );
+      setSpecState({
+        symbol: symNorm,
+        spec: cached.snap.spec ?? defaultSymbolTradeSpec(symNorm),
+        isLiveSpec: Boolean(cached.snap.spec),
+      });
       setLruMapEntry(
         fetchedAtMsByKeyRef.current,
         cacheKey,
@@ -2527,7 +2713,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const cleanSnap: FuturesMarketSnapshot = { ...snap, klines: cleanKlines };
       const now = Date.now();
       lastMarketFrameAtRef.current = now;
-      setStreamStale((prev) => (prev ? false : prev));
+      if (streamStaleRef.current) setStreamStale(false);
       setLruMapEntry(
         fetchedAtMsByKeyRef.current,
         cacheKey,
@@ -2542,9 +2728,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         interval: tf,
         ...splitBarsToClosedAndTail(cleanKlines),
       });
-      setDepthState({ symbol: symNorm, depth: cleanSnap.depth });
-      setTradesState({ symbol: symNorm, trades: cleanSnap.recent_trades });
-      setSpecState({ symbol: symNorm, spec: cleanSnap.spec, isLiveSpec: true });
+      bookStore.setBook(
+        symNorm,
+        cleanSnap.depth ?? null,
+        Array.isArray(cleanSnap.recent_trades) ? cleanSnap.recent_trades : EMPTY_TRADES,
+      );
+      setSpecState({
+        symbol: symNorm,
+        spec: cleanSnap.spec ?? defaultSymbolTradeSpec(symNorm),
+        isLiveSpec: Boolean(cleanSnap.spec),
+      });
       setStaleMarketWarning(null);
       setChartErrorState(null);
       onCacheMarket?.(cacheKey, { snap: cleanSnap, updatedAtMs: now });
@@ -2690,7 +2883,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         if (mp.symbol.toUpperCase() !== effectSym) return;
         if (!Number.isFinite(mp.mark_price) || mp.mark_price <= 0) return;
         lastMarketFrameAtRef.current = Date.now();
-        setStreamStale((prev) => (prev ? false : prev));
+        if (streamStaleRef.current) setStreamStale(false);
         setLiveMarkState({
           symbol: effectSym,
           data: mp,
@@ -2740,8 +2933,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     };
     setMarketSnapState(null);
     setKlineState({ symbol: activeSymbolNorm, interval, closedBars: [], tailBar: null });
-    setDepthState(null);
-    setTradesState({ symbol: activeSymbolNorm, trades: [] });
+    bookStore.clear(activeSymbolNorm);
     setSpecState({ symbol: activeSymbolNorm, spec: defaultSymbolTradeSpec(activeSymbolNorm), isLiveSpec: false });
     void loadMarketData(activeSymbolNorm, interval, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2755,8 +2947,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     if (!cached) {
       setMarketSnapState(null);
       setKlineState({ symbol: effectSym, interval: effectTf, closedBars: [], tailBar: null });
-      setDepthState(null);
-      setTradesState({ symbol: effectSym, trades: [] });
+      bookStore.clear(effectSym);
       setSpecState({ symbol: effectSym, spec: defaultSymbolTradeSpec(effectSym), isLiveSpec: false });
     }
     setPanOffset(0);
@@ -2894,21 +3085,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       lastTradeFlushAtRef.current = Date.now();
       const latest = batch[batch.length - 1];
 
-      setLiveTradeTick(latest);
-      setTradesState((prev) => {
-        const baseTrades = prev.symbol === activeSymbolNorm ? prev.trades : [];
-        const merged = [...batch.slice().reverse()];
-        const seen = new Set(merged.map((t) => `${t.id}-${t.timestamp_ms}`));
-        for (const item of baseTrades) {
-          const key = `${item.id}-${item.timestamp_ms}`;
-          if (!seen.has(key)) {
-            seen.add(key);
-            merged.push(item);
-          }
-          if (merged.length >= 30) break;
-        }
-        return { symbol: activeSymbolNorm, trades: merged.slice(0, 30) };
-      });
+      setLiveTradeTick((prev) =>
+        prev &&
+        prev.symbol === latest.symbol &&
+        prev.price === latest.price &&
+        prev.timestamp_ms === latest.timestamp_ms
+          ? prev
+          : latest,
+      );
+      bookStore.appendTrades(activeSymbolNorm, batch);
       setKlineState((prev) => {
         if (prev.symbol !== activeSymbolNorm || prev.interval !== interval || !prev.tailBar) {
           return prev;
@@ -2953,7 +3138,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           volume: Number.isFinite(upd.bar.volume) && upd.bar.volume >= 0 ? upd.bar.volume : 0,
         };
         lastMarketFrameAtRef.current = Date.now();
-        setStreamStale((prev) => (prev ? false : prev));
+        if (streamStaleRef.current) setStreamStale(false);
         setKlineState((prev) => {
           if (prev.symbol !== activeSymbolNorm || prev.interval !== interval || !prev.tailBar) {
             return { symbol: activeSymbolNorm, interval, closedBars: [], tailBar: safeBar };
@@ -2993,8 +3178,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       .onFuturesDepthUpdate((ob) => {
         if (!mounted || ob.symbol.toUpperCase() !== activeSymbolNorm) return;
         lastMarketFrameAtRef.current = Date.now();
-        setStreamStale((prev) => (prev ? false : prev));
-        setDepthState({ symbol: activeSymbolNorm, depth: ob });
+        if (streamStaleRef.current) setStreamStale(false);
+        bookStore.setDepth(activeSymbolNorm, ob);
       })
       .then((fn) => {
         if (!mounted) {
@@ -3011,7 +3196,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       .onFuturesTradeTick((tr) => {
         if (!mounted || tr.symbol.toUpperCase() !== activeSymbolNorm) return;
         lastMarketFrameAtRef.current = Date.now();
-        setStreamStale((prev) => (prev ? false : prev));
+        if (streamStaleRef.current) setStreamStale(false);
         pendingTradesRef.current.push(tr);
         const elapsed = Date.now() - lastTradeFlushAtRef.current;
         if (elapsed >= TRADE_TICK_COALESCE_MS) {
@@ -3092,16 +3277,23 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         const cleanSnap = cleanKlines === snap.klines ? snap : { ...snap, klines: cleanKlines };
         setLoadingChart(false);
         setChartErrorState(null);
-        setStreamStale((prev) => (prev ? false : prev));
+        if (streamStaleRef.current) setStreamStale(false);
         setMarketSnapState({ symbol: activeSymbolNorm, interval, snap: cleanSnap });
         setKlineState({
           symbol: activeSymbolNorm,
           interval,
           ...splitBarsToClosedAndTail(cleanKlines),
         });
-        setDepthState({ symbol: activeSymbolNorm, depth: cleanSnap.depth });
-        setTradesState({ symbol: activeSymbolNorm, trades: cleanSnap.recent_trades });
-        setSpecState({ symbol: activeSymbolNorm, spec: cleanSnap.spec, isLiveSpec: true });
+        bookStore.setBook(
+          activeSymbolNorm,
+          cleanSnap.depth ?? null,
+          Array.isArray(cleanSnap.recent_trades) ? cleanSnap.recent_trades : EMPTY_TRADES,
+        );
+        setSpecState({
+          symbol: activeSymbolNorm,
+          spec: cleanSnap.spec ?? defaultSymbolTradeSpec(activeSymbolNorm),
+          isLiveSpec: Boolean(cleanSnap.spec),
+        });
         onCacheMarket?.(cacheKey, {
           snap: cleanSnap,
           updatedAtMs: now,
@@ -3239,6 +3431,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     benchTraderCandidates.find((item) => item.isWatched)?.snap;
   const isBenchWatched = activeBenchSnap ? watchedIdSet.has(activeBenchSnap.portfolio_id) : false;
 
+  const prevTraderOverlayLinesRef = useRef<TraderOverlayLine[]>(EMPTY_TRADER_OVERLAY_LINES);
   const traderOverlayLines = useMemo<TraderOverlayLine[]>(() => {
     const out: TraderOverlayLine[] = [];
     const seen = new Set<string>();
@@ -3288,6 +3481,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       );
     }
 
+    if (areTraderOverlayLinesEqual(prevTraderOverlayLinesRef.current, out)) {
+      return prevTraderOverlayLinesRef.current;
+    }
+    prevTraderOverlayLinesRef.current = out;
     return out;
   }, [watchedTraders, traderSnapshots, activeSymbolNorm, benchmarkTraderId, activeBenchSnap]);
 
@@ -3307,6 +3504,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   );
 
   const liquidationBands = useMemo(() => {
+    if (!showLiqOverlay) return EMPTY_LIQ_BANDS;
     const baseBands = derivatives?.liquidation_bands ?? [];
     if (
       baseBands.length === 0 ||
@@ -3317,7 +3515,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       return baseBands;
     }
     return reanchorLiquidationBands(baseBands, derivatives.mark_price, activeMarkPrice);
-  }, [derivatives, activeMarkPrice]);
+  }, [showLiqOverlay, derivatives, activeMarkPrice]);
 
   const totalBarsCount = closedBars.length + (tailBar ? 1 : 0);
   const { startIdx, endIdx } = useMemo(() => {
@@ -3457,6 +3655,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const showEmptyChartLoading = visibleBarsCount === 0 && loadingChart;
   const effectiveChartHeight =
     chartViewportSize?.height || canvasRef.current?.clientHeight || getDefaultChartHeight();
+  const activeTraderOverlayLines = showTraderOverlay ? traderOverlayLines : EMPTY_TRADER_OVERLAY_LINES;
+  const scaleLiqBands = showLiqOverlay && fitAllLiqBands ? liquidationBands : EMPTY_LIQ_BANDS;
   const chartScale = useMemo(() => {
     if (baseScaleBars.length === 0) return null;
     return computeChartScale({
@@ -3466,11 +3666,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       visibleBars: baseScaleBars,
       showTraderOverlay,
       fitTraderOverlay,
-      traderOverlayLines,
+      traderOverlayLines: activeTraderOverlayLines,
       scaleAnchorPrice: baseScaleAnchorPrice,
       showLiqOverlay,
       fitAllLiqBands,
-      liquidationBands: fitAllLiqBands ? liquidationBands : EMPTY_LIQ_BANDS,
+      liquidationBands: scaleLiqBands,
       priceScaleFactor,
     });
   }, [
@@ -3480,17 +3680,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     baseScaleBars,
     showTraderOverlay,
     fitTraderOverlay,
-    traderOverlayLines,
+    activeTraderOverlayLines,
     baseScaleAnchorPrice,
     showLiqOverlay,
     fitAllLiqBands,
-    liquidationBands,
+    scaleLiqBands,
     priceScaleFactor,
   ]);
   const outOfViewportTraderBadges = useMemo(() => {
-    if (!showTraderOverlay || !chartScale || traderOverlayLines.length === 0) return [];
+    if (!showTraderOverlay || !chartScale || activeTraderOverlayLines.length === 0) return [];
     return summarizeOutOfViewportTraderOverlays({
-      items: traderOverlayLines.map((line) => ({
+      items: activeTraderOverlayLines.map((line) => ({
         id: `${line.portfolioId}-${line.pos.symbol}-${line.pos.side}`,
         nickname: line.nickname,
         isBenchmark: line.isBenchmark,
@@ -3509,7 +3709,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   }, [
     showTraderOverlay,
     chartScale,
-    traderOverlayLines,
+    activeTraderOverlayLines,
     symbolSpec.price_precision,
   ]);
 
@@ -3818,14 +4018,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       );
 
       const isLight = settings.theme === 'Light';
-      ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
-      ctx.fillRect(0, 0, width, height);
+      if (!showLiqOverlay) {
+        ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
+        ctx.fillRect(0, 0, width, height);
+      }
 
-      const { axisW, plotW, candlePlotW, topPad, volH, plotH, plotBot } = computeChartFrame(
-        width,
-        height,
-        ohlcHudHeight,
-      );
+      const { axisW, plotW, candlePlotW, topPad, volH, plotH, plotBot, bottomBadgePad } =
+        chartScale ?? computeChartFrame(width, height, ohlcHudHeight);
 
       // Grid lines (snapped to physical pixel centers)
       ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(193,204,219,0.07)';
@@ -3867,7 +4066,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const totalSlots = Math.max(1, drawBars.length);
       const slotW = candlePlotW / totalSlots;
       const bodyW = Math.max(2, Math.min(14, slotW * 0.68));
-      const volBaseY = snapToDevicePixel(plotBot + volH - 4, dpr);
+      const volBaseY = snapToDevicePixel(plotBot + bottomBadgePad + volH - 4, dpr);
 
       // Volume bars
       const maxVol = Math.max(1e-9, baseMaxVol);
@@ -3886,7 +4085,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       // Bottom time axis ticks
       const timeTickCount = Math.min(5, Math.max(2, Math.floor(candlePlotW / 110)));
-      const timeAxisY = plotBot + volH + 12;
+      const timeAxisY = plotBot + bottomBadgePad + volH + 12;
       ctx.save();
       ctx.fillStyle = isLight ? '#5E6673' : '#96A0AD';
       ctx.font = canvasFont(10);
@@ -3968,6 +4167,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           ctx.fillText(label, lx, ly);
           ctx.restore();
           baseExtremeLabelsRef.current.push({ text: label, x: lx, y: ly, tw, color: extremeColor });
+          obstacles.push({
+            x1: lx - 2,
+            x2: lx + tw + 2,
+            y1: ly - 10,
+            y2: ly + 3,
+          });
         };
         drawExtreme(hiIdx, drawBars[hiIdx].high, true);
         drawExtreme(loIdx, drawBars[loIdx].low, false);
@@ -4184,7 +4389,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     settings.theme,
     showTraderOverlay,
     fitTraderOverlay,
-    traderOverlayLines,
+    activeTraderOverlayLines,
     chartScale,
     baseMaxVol,
     symbolSpec.price_precision,
@@ -4214,21 +4419,24 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       const isLight = settings.theme === 'Light';
       const dpr = devicePixelRatio;
-      const { plotW, candlePlotW, topPad, volH, plotH, plotBot, priceToY } = chartScale;
+      const { plotW, candlePlotW, topPad, volH, plotH, plotBot, bottomBadgePad, priceToY } =
+        chartScale;
       const slotW = candlePlotW / visibleBarsCount;
       const bodyW = Math.max(2, Math.min(14, slotW * 0.68));
-      const volBaseY = snapToDevicePixel(plotBot + volH - 4, dpr);
+      const volBaseY = snapToDevicePixel(plotBot + bottomBadgePad + volH - 4, dpr);
       const idx = visibleBarsCount - 1;
       const cx = idx * slotW + slotW * 0.5;
-      // Align clip and fillRect bounds strictly to integer physical pixels to eliminate fractional-DPI seams
-      const slotLeft = Math.max(0, Math.floor((cx - bodyW / 2 - 1) * dpr) / dpr);
+      const prevIdx = idx > 0 ? idx - 1 : idx;
+      const prevCx = prevIdx * slotW + slotW * 0.5;
+      // Include previous bar slot when idx > 0 so [prevCx, cx] MA tail segments never clip mid-line
+      const slotLeft = Math.max(0, Math.floor((prevCx - bodyW / 2 - 1) * dpr) / dpr);
       const slotRight = Math.min(
         Math.floor(plotW * dpr) / dpr,
         Math.ceil((cx + bodyW / 2 + 1) * dpr) / dpr,
       );
       const slotClearW = Math.max(2 / dpr, slotRight - slotLeft);
       const clipTop = Math.floor(topPad * dpr) / dpr;
-      const clipBot = Math.ceil((plotBot + volH) * dpr) / dpr;
+      const clipBot = Math.ceil((plotBot + bottomBadgePad + volH) * dpr) / dpr;
       const clipH = Math.max(1 / dpr, clipBot - clipTop);
 
       ctx.save();
@@ -4237,10 +4445,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         ctx.rect(slotLeft, clipTop, slotClearW, clipH);
         ctx.clip();
       }
-      ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
-      ctx.fillRect(slotLeft, clipTop, slotClearW, clipH);
+      if (showLiqOverlay) {
+        ctx.clearRect(slotLeft, clipTop, slotClearW, clipH);
+      } else {
+        ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
+        ctx.fillRect(slotLeft, clipTop, slotClearW, clipH);
+      }
 
-      // Re-stroke horizontal grid lines across the clipped rightmost slot at exact base-canvas Y positions
+      // Re-stroke horizontal grid lines across the clipped slot at exact base-canvas Y positions
       ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(193,204,219,0.07)';
       ctx.lineWidth = 1;
       for (let i = 0; i <= 4; i += 1) {
@@ -4253,7 +4465,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       // Re-stroke trader dashed lines across the clipped slot
       if (showTraderOverlay) {
-        for (const line of traderOverlayLines) {
+        for (const line of activeTraderOverlayLines) {
           const entryY = priceToY(line.pos.entry_price);
           if (entryY >= topPad - 6 && entryY <= plotBot + 6) {
             const clampedEntryY = snapStrokeToDevicePixel(
@@ -4295,52 +4507,76 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         }
       }
 
-      // Tail volume bar + candle (physical pixel aligned)
-      const bull = tailBar.close >= tailBar.open;
-      const color = bull ? '#0ECB81' : '#F6465D';
-      const vh = (tailBar.volume / Math.max(1e-9, baseMaxVol)) * (volH - 8);
-      const bx = snapToDevicePixel(cx - bodyW / 2, dpr);
-      const bw = Math.min(14, Math.max(2, snapToDevicePixel(cx + bodyW / 2, dpr) - bx));
-      const vby = snapToDevicePixel(volBaseY - vh, dpr);
-      const vbh = Math.max(0, volBaseY - vby);
-      ctx.fillStyle = bull ? 'rgba(46,189,133,0.38)' : 'rgba(246,70,93,0.38)';
-      ctx.fillRect(bx, vby, bw, vbh);
+      // Volume bar + candle for every slot overlapping [slotLeft, slotRight] (guards narrow/zoomed-out slotW < bodyW + 1)
+      const safeMaxVol = Math.max(1e-9, baseMaxVol);
+      let startBarIdx = prevIdx;
+      while (
+        startBarIdx > 0 &&
+        (startBarIdx - 0.5) * slotW + bodyW / 2 >= slotLeft - 0.5
+      ) {
+        startBarIdx -= 1;
+      }
+      for (let bIdx = startBarIdx; bIdx <= idx; bIdx += 1) {
+        const bar = bIdx === idx ? tailBar : closedVisibleBars[bIdx];
+        if (!bar) continue;
+        const barCx = bIdx * slotW + slotW * 0.5;
+        const bull = bar.close >= bar.open;
+        const color = bull ? '#0ECB81' : '#F6465D';
+        const vh = (bar.volume / safeMaxVol) * (volH - 8);
+        const bx = snapToDevicePixel(barCx - bodyW / 2, dpr);
+        const bw = Math.min(14, Math.max(2, snapToDevicePixel(barCx + bodyW / 2, dpr) - bx));
+        const vby = snapToDevicePixel(volBaseY - vh, dpr);
+        const vbh = Math.max(0, volBaseY - vby);
+        ctx.fillStyle = bull ? 'rgba(46,189,133,0.38)' : 'rgba(246,70,93,0.38)';
+        ctx.fillRect(bx, vby, bw, vbh);
 
-      const cxStroke = snapStrokeToDevicePixel(cx, dpr, 1);
-      const yHigh = snapToDevicePixel(priceToY(tailBar.high), dpr);
-      const yLow = snapToDevicePixel(priceToY(tailBar.low), dpr);
-      const yOpen = priceToY(tailBar.open);
-      const yClose = priceToY(tailBar.close);
-      ctx.strokeStyle = color;
-      ctx.fillStyle = color;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(cxStroke, yHigh);
-      ctx.lineTo(cxStroke, yLow);
-      ctx.stroke();
-      const bodyTop = snapToDevicePixel(Math.min(yOpen, yClose), dpr);
-      const bodyBot = snapToDevicePixel(Math.max(yOpen, yClose), dpr);
-      ctx.fillRect(bx, bodyTop, bw, Math.max(1.5, bodyBot - bodyTop));
+        const barCxStroke = snapStrokeToDevicePixel(barCx, dpr, 1);
+        const yHigh = snapToDevicePixel(priceToY(bar.high), dpr);
+        const yLow = snapToDevicePixel(priceToY(bar.low), dpr);
+        const yOpen = priceToY(bar.open);
+        const yClose = priceToY(bar.close);
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(barCxStroke, yHigh);
+        ctx.lineTo(barCxStroke, yLow);
+        ctx.stroke();
+        const bodyTop = snapToDevicePixel(Math.min(yOpen, yClose), dpr);
+        const bodyBot = snapToDevicePixel(Math.max(yOpen, yClose), dpr);
+        ctx.fillRect(bx, bodyTop, bw, Math.max(1.5, bodyBot - bodyTop));
+      }
 
-      // Re-stroke rightmost MA(7/25/99) segment across the clipped slot
+      // Re-stroke rightmost MA(7/25/99) segments covering all cleared bars inside the clip
       if (showMaLines && idx > 0) {
-        const prevGlobalIdx = startIdx + idx - 1;
-        const prevCx = (idx - 1) * slotW + slotW * 0.5;
-        const drawTailMaSegment = (series: (number | null)[], curVal: number | null, stroke: string) => {
-          const prevVal = series[prevGlobalIdx];
-          if (prevVal === null || prevVal === undefined || curVal === null || curVal === undefined) return;
+        const drawTailMaSegments = (series: (number | null)[], curVal: number | null, stroke: string) => {
+          const segStart = Math.max(1, startBarIdx);
           ctx!.save();
           ctx!.strokeStyle = stroke;
           ctx!.lineWidth = isLight ? 1.6 : 1.25;
           ctx!.beginPath();
-          ctx!.moveTo(prevCx, priceToY(prevVal));
-          ctx!.lineTo(cx, priceToY(curVal));
-          ctx!.stroke();
+          let started = false;
+          for (let i = segStart - 1; i <= idx; i += 1) {
+            const val = i === idx ? curVal : series[startIdx + i];
+            if (val === null || val === undefined) {
+              started = false;
+              continue;
+            }
+            const segCx = i * slotW + slotW * 0.5;
+            const segCy = priceToY(val);
+            if (!started) {
+              ctx!.moveTo(segCx, segCy);
+              started = true;
+            } else {
+              ctx!.lineTo(segCx, segCy);
+            }
+          }
+          if (started) ctx!.stroke();
           ctx!.restore();
         };
-        drawTailMaSegment(prefixMa7, tailMa7, isLight ? '#F0B90B' : '#F0B90B');
-        drawTailMaSegment(prefixMa25, tailMa25, isLight ? '#B81D8A' : '#EB40B5');
-        drawTailMaSegment(prefixMa99, tailMa99, '#7358FF');
+        drawTailMaSegments(prefixMa7, tailMa7, isLight ? '#F0B90B' : '#F0B90B');
+        drawTailMaSegments(prefixMa25, tailMa25, isLight ? '#B81D8A' : '#EB40B5');
+        drawTailMaSegments(prefixMa99, tailMa99, '#7358FF');
       }
 
       // Restore any base-canvas extreme price labels or trader pills overlapping the cleared slot
@@ -4395,12 +4631,118 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     tailMa7,
     tailMa25,
     tailMa99,
+    closedVisibleBars,
     showTraderOverlay,
-    traderOverlayLines,
+    showLiqOverlay,
+    activeTraderOverlayLines,
     devicePixelRatio,
   ]);
 
-  // Lightweight overlay canvas: redraws liquidation bands/pills, live price reference line, axis ticks, and crosshair
+  const traderAvoidYs = useMemo(() => {
+    if (!showTraderOverlay || !chartScale || activeTraderOverlayLines.length === 0) {
+      return EMPTY_TRADER_AVOID_YS;
+    }
+    const { topPad, plotBot, priceToY } = chartScale;
+    const ys: number[] = [];
+    for (const line of activeTraderOverlayLines) {
+      const entryY = priceToY(line.pos.entry_price);
+      if (Number.isFinite(entryY) && entryY >= topPad - 6 && entryY <= plotBot + 6) {
+        ys.push(Math.min(plotBot, Math.max(topPad, entryY)));
+      }
+      if (line.liqPrice !== null) {
+        const liqY = priceToY(line.liqPrice);
+        if (Number.isFinite(liqY) && liqY >= topPad - 6 && liqY <= plotBot + 6) {
+          ys.push(Math.min(plotBot, Math.max(topPad, liqY)));
+        }
+      }
+    }
+    return ys;
+  }, [showTraderOverlay, chartScale, activeTraderOverlayLines]);
+
+  const activeLiqHoverY = showLiqOverlay ? hoverY : null;
+
+  // Underlay canvas: draws CoinGlass liquidation band rectangles strictly BEHIND candlesticks & trader pills
+  useEffect(() => {
+    const cvs = underlayCanvasRef.current;
+    if (!cvs || typeof cvs.getContext !== 'function') return;
+    const rafId = window.requestAnimationFrame(() => {
+      let ctx: CanvasRenderingContext2D | null = null;
+      try {
+        ctx = cvs.getContext('2d');
+      } catch {
+        return;
+      }
+      if (!ctx) return;
+
+      const baseCvs = canvasRef.current;
+      const width = chartViewportSize?.width || baseCvs?.clientWidth || cvs.clientWidth || 760;
+      const height =
+        chartViewportSize?.height ||
+        baseCvs?.clientHeight ||
+        cvs.clientHeight ||
+        getDefaultChartHeight();
+      const dpr = devicePixelRatio;
+      const useMeasuredPixels = chartViewportSize?.pixelDpr === dpr;
+      prepareHiDpiCanvas(
+        cvs,
+        ctx,
+        width,
+        height,
+        dpr,
+        useMeasuredPixels ? chartViewportSize?.pixelWidth : undefined,
+        useMeasuredPixels ? chartViewportSize?.pixelHeight : undefined,
+      );
+      if (visibleBarsCount === 0 || !chartScale || !showLiqOverlay || liquidationBands.length === 0) {
+        return;
+      }
+
+      const isLight = settings.theme === 'Light';
+      ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
+      ctx.fillRect(0, 0, width, height);
+      const { plotW, candlePlotW, topPad, plotBot, priceToY } = chartScale;
+      ctx.font = canvasFont(10);
+      const underlayLiq = layoutLiquidationBandOverlays({
+        bands: liquidationBands,
+        candlePlotW,
+        plotW,
+        topPad,
+        plotBot,
+        priceToY,
+        hoverY: activeLiqHoverY,
+        avoidY: null,
+        isLight,
+        formatCompactUsd,
+        measureTextWidth: (text) => ctx.measureText(text).width,
+      });
+
+      for (const rect of underlayLiq.bandRects) {
+        ctx.fillStyle = rect.fillStyle;
+        ctx.fillRect(0, rect.clampedTop, plotW, rect.bandH);
+
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = rect.guideColor;
+        ctx.lineWidth = rect.isHovered ? 1.25 : 1;
+        ctx.beginPath();
+        ctx.moveTo(rect.isHovered ? 0 : candlePlotW, rect.centerY);
+        ctx.lineTo(plotW, rect.centerY);
+        ctx.stroke();
+        ctx.restore();
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    visibleBarsCount,
+    chartScale,
+    settings.theme,
+    showLiqOverlay,
+    liquidationBands,
+    activeLiqHoverY,
+    chartViewportSize,
+    devicePixelRatio,
+  ]);
+
+  // Lightweight overlay canvas: redraws liquidation right-gutter pills, live price line/badge, axis ticks, and crosshair
   useEffect(() => {
     const cvs = overlayCanvasRef.current;
     if (!cvs || typeof cvs.getContext !== 'function') return;
@@ -4434,8 +4776,19 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       if (visibleBarsCount === 0 || !chartScale) return;
 
       const isLight = settings.theme === 'Light';
-      const { axisW, plotW, candlePlotW, topPad, volH, plotH, plotBot, minP, maxP, priceToY } =
-        chartScale;
+      const {
+        axisW,
+        plotW,
+        candlePlotW,
+        topPad,
+        volH,
+        plotH,
+        plotBot,
+        bottomBadgePad,
+        minP,
+        maxP,
+        priceToY,
+      } = chartScale;
 
       const livePriceY =
         refPrice > 0 ? Math.min(plotBot, Math.max(topPad, priceToY(refPrice))) : null;
@@ -4467,25 +4820,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           priceToY,
           hoverY,
           avoidY: livePriceY,
+          avoidYs: traderAvoidYs,
           isLight,
           formatCompactUsd,
           measureTextWidth: (text) => ctx.measureText(text).width,
         });
-        for (const rect of overlayLiq.bandRects) {
-          ctx.fillStyle = rect.fillStyle;
-          ctx.fillRect(0, rect.clampedTop, plotW, rect.bandH);
-
-          ctx.save();
-          ctx.setLineDash([3, 3]);
-          ctx.strokeStyle = rect.guideColor;
-          ctx.lineWidth = rect.isHovered ? 1.25 : 1;
-          ctx.beginPath();
-          ctx.moveTo(rect.isHovered ? 0 : candlePlotW, rect.centerY);
-          ctx.lineTo(plotW, rect.centerY);
-          ctx.stroke();
-          ctx.restore();
-        }
-        // Draw all right-gutter pills here so hover priority re-slots cleanly without duplicating base pills
+        // Draw right-gutter pills on overlay layer (band rectangles live on underlayCanvasRef behind candles)
         for (const pill of overlayLiq.pills) {
           ctx.save();
           ctx.strokeStyle = pill.borderColor;
@@ -4545,7 +4885,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       if (livePriceY !== null) {
         ctx.fillStyle = livePriceColor;
         ctx.fillRect(plotW + 2, livePriceY - 9, axisW - 4, 18);
-        ctx.fillStyle = isLight ? '#FFFFFF' : '#0B0E11';
+        ctx.fillStyle = '#0B0E11';
         drawFittedAxisText(
           ctx,
           formatByPrecision(refPrice, symbolSpec.price_precision),
@@ -4603,7 +4943,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           ctx.font = canvasFont(10);
           const tw = Math.ceil(ctx.measureText(timeText).width) + 10;
           const tx = Math.min(Math.max(2, cx - tw / 2), Math.max(2, candlePlotW - tw - 2));
-          const ty = plotBot + volH + 1;
+          const ty = plotBot + bottomBadgePad + volH + 1;
           ctx.fillStyle = isLight ? '#474D57' : '#363C47';
           ctx.fillRect(tx, ty, tw, 15);
           ctx.fillStyle = '#FFFFFF';
@@ -4619,6 +4959,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     chartScale,
     settings.theme,
     showTraderOverlay,
+    traderAvoidYs,
     showLiqOverlay,
     liquidationBands,
     refPrice,
@@ -4633,10 +4974,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   ]);
 
   // Benchmark trader & symbol-aware proportional copy sizing (aggregates Hedge Long+Short legs)
-  const activeBenchSymSummary = summarizeBenchmarkSymbolPositions(
-    activeBenchSnap?.positions,
-    activeSymbolNorm,
-    refPrice,
+  const activeBenchSymSummary = useMemo(
+    () =>
+      summarizeBenchmarkSymbolPositions(
+        activeBenchSnap?.positions,
+        activeSymbolNorm,
+        refPrice,
+      ),
+    [activeBenchSnap?.positions, activeSymbolNorm, refPrice],
   );
   const activeBenchSymPos = activeBenchSymSummary.primaryPos;
   const rawBenchEffLev = activeBenchSnap?.leverage_summary.effective_leverage;
@@ -4654,7 +4999,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     (!Number.isFinite(rawCapitalParsed) ||
       rawCapitalParsed <= 0 ||
       rawCapitalParsed > MAX_COPY_CAPITAL_USDT)
-      ? `参考本金需在 0 至 ${MAX_COPY_CAPITAL_USDT.toLocaleString('en-US')} USDT 之间`
+      ? `参考本金需在 0 至 ${formatLocaleNumber(MAX_COPY_CAPITAL_USDT)} USDT 之间`
       : null;
   const capitalNum = capitalValidationError ? 0 : Math.max(0, rawCapitalParsed || 0);
 
@@ -4705,12 +5050,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     ],
   );
 
-  const entryDiffList = activeBenchSymSummary.legs
-    .map((pos) => {
-      const evalRes = evaluateEntryPriceDiff(refPrice, pos.entry_price, pos.side);
-      return evalRes ? { pos, eval: evalRes } : null;
-    })
-    .filter((item): item is { pos: TraderPosition; eval: EntryPriceDiffEvaluation } => item !== null);
+  const entryDiffList = useMemo(
+    () =>
+      activeBenchSymSummary.legs
+        .map((pos) => {
+          const evalRes = evaluateEntryPriceDiff(refPrice, pos.entry_price, pos.side);
+          return evalRes ? { pos, eval: evalRes } : null;
+        })
+        .filter((item): item is { pos: TraderPosition; eval: EntryPriceDiffEvaluation } => item !== null),
+    [activeBenchSymSummary.legs, refPrice],
+  );
 
   useEffect(() => {
     dismissHelpTips();
@@ -5226,7 +5575,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 精度 {symbolSpec.tick_size} / {symbolSpec.step_size}{' '}
                 {coinMContractSizeUsd(activeSymbolNorm) !== null ? '张' : symbolSpec.base_asset}
               </span>
-              {marketSnap && (
+              {marketSnap && Array.isArray(marketSnap.klines) && (
                 <span style={{ color: 'var(--color-Buy)' }}>
                   {marketSnap.klines.length}根实盘K线
                 </span>
@@ -5354,6 +5703,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 width: '100%',
                 height: '100%',
                 overflow: 'hidden',
+                background: settings.theme === 'Light' ? '#FFFFFF' : '#181A20',
                 cursor: hoveringPriceAxis ? 'ns-resize' : crosshairEnabled ? 'crosshair' : 'grab',
                 touchAction: 'pan-y',
                 userSelect: 'none',
@@ -5509,7 +5859,25 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             >
               <canvas
                 ref={canvasRef}
-                style={{ width: '100%', height: '100%', display: 'block' }}
+                style={{
+                  position: 'relative',
+                  width: '100%',
+                  height: '100%',
+                  display: 'block',
+                  zIndex: 1,
+                }}
+              />
+              <canvas
+                ref={underlayCanvasRef}
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  width: '100%',
+                  height: '100%',
+                  display: 'block',
+                  pointerEvents: 'none',
+                  zIndex: 0,
+                }}
               />
               <canvas
                 ref={overlayCanvasRef}
@@ -5520,40 +5888,115 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   height: '100%',
                   display: 'block',
                   pointerEvents: 'none',
+                  zIndex: 2,
                 }}
               />
 
-              {(panOffset > 0 || visibleCount !== 80 || Math.abs(priceScaleFactor - 1) > 0.01) && (() => {
+              {(() => {
+                const showResetBtn =
+                  panOffset > 0 || visibleCount !== 80 || Math.abs(priceScaleFactor - 1) > 0.01;
+                const belowBadges = outOfViewportTraderBadges.filter((b) => b.direction === 'below');
+                if (!showResetBtn && belowBadges.length === 0) return null;
                 const chartWidthPx = chartViewportSize?.width || canvasRef.current?.clientWidth || 760;
-                const resetBtnRight = chartScale
-                  ? Math.max(84, chartWidthPx - chartScale.candlePlotW + 8)
+                const rightOffset = chartScale
+                  ? Math.max(80, chartWidthPx - chartScale.candlePlotW + 8)
+                  : 80;
+                const bottomOffset = chartScale
+                  ? Math.max(
+                      78,
+                      effectiveChartHeight - (chartScale.plotBot + chartScale.bottomBadgePad) + 4,
+                    )
                   : 84;
-                const resetBtnBottom = Math.max(
-                  84,
-                  effectiveChartHeight - (chartScale?.plotBot ?? effectiveChartHeight - 86) + 8,
-                );
                 return (
-                <button
-                  type="button"
-                  className="bn-tiny-btn"
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onTouchStart={(e) => e.stopPropagation()}
-                  onClick={() => {
-                    setPanOffset(0);
-                    setVisibleCount(80);
-                  }}
-                  style={{
-                    position: 'absolute',
-                    right: resetBtnRight,
-                    bottom: resetBtnBottom,
-                    zIndex: 3,
-                    background: 'var(--color-BasicBg)',
-                    borderColor: 'var(--color-PrimaryYellow)',
-                    color: 'var(--color-PrimaryYellow)',
-                  }}
-                >
-                  回到最新
-                </button>
+                  <div
+                    style={{
+                      position: 'absolute',
+                      left: 10,
+                      right: rightOffset,
+                      bottom: bottomOffset,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                      pointerEvents: 'none',
+                      zIndex: 3,
+                    }}
+                  >
+                    {showResetBtn && (
+                      <button
+                        type="button"
+                        className="bn-tiny-btn"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onTouchStart={(e) => e.stopPropagation()}
+                        onClick={() => {
+                          setPanOffset(0);
+                          setVisibleCount(80);
+                          setPriceScaleFactor(1);
+                        }}
+                        style={{
+                          alignSelf: 'flex-end',
+                          pointerEvents: 'auto',
+                          background: 'var(--color-BasicBg)',
+                          border: '1px solid var(--color-PrimaryYellow)',
+                          color: 'var(--color-PrimaryYellow)',
+                        }}
+                      >
+                        回到最新
+                      </button>
+                    )}
+                    {belowBadges.map((badge) => (
+                      <div
+                        key={badge.direction}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          pointerEvents: 'none',
+                        }}
+                      >
+                        <div
+                          className="num"
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onTouchStart={(e) => e.stopPropagation()}
+                          style={{
+                            pointerEvents: 'auto',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            flexWrap: 'wrap',
+                            gap: 8,
+                            maxWidth: '100%',
+                            padding: '3px 8px',
+                            borderRadius: 4,
+                            background: 'var(--color-BasicBg)',
+                            border: '1px solid var(--color-PrimaryYellow)',
+                            color: 'var(--color-PrimaryText)',
+                            fontSize: 11,
+                            lineHeight: '16px',
+                          }}
+                        >
+                          <span style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
+                            {badge.text}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setFitTraderOverlay(true)}
+                            style={{
+                              background: 'var(--color-BtnBg)',
+                              color: 'var(--color-TextOnYellow)',
+                              border: 'none',
+                              borderRadius: 3,
+                              padding: '1px 7px',
+                              fontSize: 11,
+                              fontWeight: 600,
+                              lineHeight: '16px',
+                              cursor: 'pointer',
+                              flexShrink: 0,
+                            }}
+                          >
+                            缩放适配带单价
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 );
               })()}
 
@@ -5651,77 +6094,74 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 );
               })()}
 
-              {/* Out-of-viewport trader price directional indicators + one-click zoom fit */}
-              {outOfViewportTraderBadges.map((badge) => {
-                const isAbove = badge.direction === 'above';
-                const topOffset = (chartScale?.topPad ?? 42) + 2;
-                const bottomOffset = Math.max(
-                  88,
-                  effectiveChartHeight - (chartScale?.plotBot ?? effectiveChartHeight - 86) + 4,
-                );
-                const chartWidthPx = chartViewportSize?.width || canvasRef.current?.clientWidth || 760;
-                const badgeRightPx = chartScale
-                  ? Math.max(78, chartWidthPx - chartScale.candlePlotW + 6)
-                  : 78;
-                return (
-                  <div
-                    key={badge.direction}
-                    style={{
-                      position: 'absolute',
-                      left: 10,
-                      right: badgeRightPx,
-                      ...(isAbove ? { top: topOffset } : { bottom: bottomOffset }),
-                      display: 'flex',
-                      alignItems: 'center',
-                      pointerEvents: 'none',
-                      zIndex: 2,
-                    }}
-                  >
+              {/* Out-of-viewport above trader price directional indicator + one-click zoom fit */}
+              {outOfViewportTraderBadges
+                .filter((badge) => badge.direction === 'above')
+                .map((badge) => {
+                  const topOffset = chartScale?.aboveBadgeTop ?? (chartScale?.topPad ?? 42) + 2;
+                  const chartWidthPx = chartViewportSize?.width || canvasRef.current?.clientWidth || 760;
+                  const badgeRightPx = chartScale
+                    ? Math.max(78, chartWidthPx - chartScale.candlePlotW + 6)
+                    : 78;
+                  return (
                     <div
-                      className="num"
-                      onMouseDown={(e) => e.stopPropagation()}
-                      onTouchStart={(e) => e.stopPropagation()}
+                      key={badge.direction}
                       style={{
-                        pointerEvents: 'auto',
-                        display: 'inline-flex',
+                        position: 'absolute',
+                        left: 10,
+                        right: badgeRightPx,
+                        top: topOffset,
+                        display: 'flex',
                         alignItems: 'center',
-                        flexWrap: 'wrap',
-                        gap: 8,
-                        maxWidth: '100%',
-                        padding: '3px 8px',
-                        borderRadius: 4,
-                        background: 'var(--color-BasicBg)',
-                        border: '1px solid var(--color-PrimaryYellow)',
-                        color: 'var(--color-PrimaryText)',
-                        fontSize: 11,
-                        lineHeight: '16px',
+                        pointerEvents: 'none',
+                        zIndex: 2,
                       }}
                     >
-                      <span style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
-                        {badge.text}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setFitTraderOverlay(true)}
+                      <div
+                        className="num"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onTouchStart={(e) => e.stopPropagation()}
                         style={{
-                          background: 'var(--color-BtnBg)',
-                          color: 'var(--color-TextOnYellow)',
-                          border: 'none',
-                          borderRadius: 3,
-                          padding: '1px 7px',
+                          pointerEvents: 'auto',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 8,
+                          maxWidth: '100%',
+                          padding: '3px 8px',
+                          borderRadius: 4,
+                          background: 'var(--color-BasicBg)',
+                          border: '1px solid var(--color-PrimaryYellow)',
+                          color: 'var(--color-PrimaryText)',
                           fontSize: 11,
-                          fontWeight: 600,
                           lineHeight: '16px',
-                          cursor: 'pointer',
-                          flexShrink: 0,
                         }}
                       >
-                        缩放适配带单价
-                      </button>
+                        <span style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
+                          {badge.text}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setFitTraderOverlay(true)}
+                          style={{
+                            background: 'var(--color-BtnBg)',
+                            color: 'var(--color-TextOnYellow)',
+                            border: 'none',
+                            borderRadius: 3,
+                            padding: '1px 7px',
+                            fontSize: 11,
+                            fontWeight: 600,
+                            lineHeight: '16px',
+                            cursor: 'pointer',
+                            flexShrink: 0,
+                          }}
+                        >
+                          缩放适配带单价
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
             </div>
           </div>
 
@@ -5832,8 +6272,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       <MemoOrderBookColumn
         activeSymbolNorm={activeSymbolNorm}
         symbolSpec={symbolSpec}
-        depth={depth}
-        recentTrades={recentTrades}
+        bookStore={bookStore}
         depthMode={depthMode}
         onChangeDepthMode={setDepthMode}
         tickMult={tickMult}

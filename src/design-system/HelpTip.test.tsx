@@ -1,3 +1,4 @@
+import { Profiler } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
@@ -130,4 +131,48 @@ describe('HelpTip (#195)', () => {
       Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
     }
   });
+
+  it('only re-renders HelpTip instances whose own open/pinned state changes on hover or click (#420)', async () => {
+    const user = userEvent.setup();
+    const commits: Record<string, number> = { a: 0, b: 0, c: 0 };
+    const onRender = (id: string) => {
+      commits[id] = (commits[id] ?? 0) + 1;
+    };
+
+    render(
+      <div>
+        <Profiler id="a" onRender={onRender}>
+          <HelpTip label="提示A" text="说明A" />
+        </Profiler>
+        <Profiler id="b" onRender={onRender}>
+          <HelpTip label="提示B" text="说明B" />
+        </Profiler>
+        <Profiler id="c" onRender={onRender}>
+          <HelpTip label="提示C" text="说明C" />
+        </Profiler>
+      </div>,
+    );
+
+    commits.a = 0;
+    commits.b = 0;
+    commits.c = 0;
+
+    const btnA = screen.getByRole('button', { name: '解释：提示A' });
+    const btnB = screen.getByRole('button', { name: '解释：提示B' });
+
+    await user.hover(btnA);
+    expect(commits.a).toBeGreaterThan(0);
+    expect(commits.b).toBe(0);
+    expect(commits.c).toBe(0);
+
+    await user.click(btnA);
+    expect(commits.b).toBe(0);
+    expect(commits.c).toBe(0);
+
+    const aBeforeSwitch = commits.a;
+    await user.click(btnB);
+    expect(commits.a).toBeGreaterThan(aBeforeSwitch);
+    expect(commits.b).toBeGreaterThan(0);
+    expect(commits.c).toBe(0);
+  }, 15000);
 });

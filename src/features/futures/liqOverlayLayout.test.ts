@@ -397,4 +397,64 @@ describe('liqOverlayLayout', () => {
       expect(p.text).not.toContain('NaN');
     }
   });
+
+  it('avoids multiple horizontal avoidYs (live price plus trader entry/liq lines) (#436)', () => {
+    const plotW = 688;
+    const { candlePlotW } = computeChartPlotGeometry(plotW);
+    const priceToY = (p: number) => 42 + ((49000 - p) / 4000) * 300;
+    const livePriceY = priceToY(47300);
+    const traderEntryY = priceToY(47900);
+    const traderLiqY = priceToY(46600);
+
+    const bands = [
+      makeBand(100, true, 47880, 47940, 88_000_000),
+      makeBand(50, true, 47280, 47330, 120_000_000),
+      makeBand(25, false, 46580, 46630, 150_000_000),
+    ];
+
+    const { pills } = layoutLiquidationBandOverlays({
+      bands,
+      candlePlotW,
+      plotW,
+      topPad: 42,
+      plotBot: 342,
+      priceToY,
+      hoverY: null,
+      avoidY: livePriceY,
+      avoidYs: [traderEntryY, traderLiqY],
+      isLight: false,
+      formatCompactUsd: formatUsd,
+    });
+
+    expect(pills).toHaveLength(3);
+    for (const lineY of [livePriceY, traderEntryY, traderLiqY]) {
+      for (const pill of pills) {
+        const clearsLine = pill.y + pill.h <= lineY - 1 || pill.y >= lineY + 1;
+        expect(clearsLine).toBe(true);
+      }
+    }
+
+    // Fallback when avoidY is null and avoidYs overflow a tight gap: keeps single-line avoidance on remaining avoidY
+    const tightRes = layoutLiquidationBandOverlays({
+      bands: [
+        makeBand(100, true, 47800, 47850, 80_000_000),
+        makeBand(50, true, 47700, 47750, 70_000_000),
+        makeBand(25, false, 47600, 47650, 60_000_000),
+      ],
+      candlePlotW,
+      plotW,
+      topPad: 42,
+      plotBot: 120,
+      priceToY: (p: number) => 42 + ((48000 - p) / 500) * 78,
+      hoverY: null,
+      avoidY: null,
+      avoidYs: [60, 72],
+      isLight: false,
+      formatCompactUsd: formatUsd,
+    });
+    expect(tightRes.pills).toHaveLength(3);
+    for (const pill of tightRes.pills) {
+      expect(pill.y + pill.h <= 71 || pill.y >= 73).toBe(true);
+    }
+  });
 });
