@@ -1,5 +1,6 @@
 use crate::backtest::{
-    apply_fill_slippage, compute_2r_target, compute_partial_2r_split, compute_trade_settlement,
+    apply_fill_slippage, compute_2r_target, compute_partial_2r_split,
+    compute_trade_settlement_with_funding, did_breakeven_ratchet_stop_trigger_same_bar,
     ratchet_breakeven_stop, SimulatedTrade, FUNDING_INTERVAL_MS, FUNDING_RATE_8H,
 };
 use crate::risk::{RiskGuard, StrategyConfig, StrategyPreset, StrategyRiskConfig};
@@ -232,7 +233,6 @@ impl PaperPortfolio {
                 && p.entry_fee_usdt.is_finite()
                 && p.entry_fee_usdt >= 0.0
                 && p.funding_fee_usdt.is_finite()
-                && p.funding_fee_usdt >= 0.0
         });
         let closed_trades_ok = self.closed_trades.len() <= MAX_CLOSED_TRADES
             && self.closed_trades.iter().all(|t| {
@@ -413,16 +413,25 @@ impl PaperPortfolio {
         };
         let raw_funding = px * self.open_positions[idx].qty * FUNDING_RATE_8H * (periods as f64);
         if raw_funding.is_finite() && raw_funding > 0.0 {
-            let mut paid_cash = 0.0;
-            if !self.testnet_cross_unpnl_tracked {
-                paid_cash = raw_funding.min(self.available_margin_usdt.max(0.0));
-                self.available_margin_usdt = (self.available_margin_usdt - paid_cash).max(0.0);
+            match self.open_positions[idx].side {
+                PositionSideLabel::Long => {
+                    let mut paid_cash = 0.0;
+                    if !self.testnet_cross_unpnl_tracked {
+                        paid_cash = raw_funding.min(self.available_margin_usdt.max(0.0));
+                        self.available_margin_usdt =
+                            (self.available_margin_usdt - paid_cash).max(0.0);
+                    }
+                    let rem = (raw_funding - paid_cash).max(0.0);
+                    let paid_margin = rem.min(self.open_positions[idx].margin_used_usdt.max(0.0));
+                    self.open_positions[idx].margin_used_usdt =
+                        (self.open_positions[idx].margin_used_usdt - paid_margin).max(0.0);
+                    self.open_positions[idx].funding_fee_usdt += paid_cash + paid_margin;
+                }
+                PositionSideLabel::Short => {
+                    self.apply_settled_margin_and_unpnl(0.0, raw_funding);
+                    self.open_positions[idx].funding_fee_usdt -= raw_funding;
+                }
             }
-            let rem = (raw_funding - paid_cash).max(0.0);
-            let paid_margin = rem.min(self.open_positions[idx].margin_used_usdt.max(0.0));
-            self.open_positions[idx].margin_used_usdt =
-                (self.open_positions[idx].margin_used_usdt - paid_margin).max(0.0);
-            self.open_positions[idx].funding_fee_usdt += paid_cash + paid_margin;
         }
         self.open_positions[idx].last_funding_bucket = Some(cur_bucket);
         self.refresh_equity();
@@ -479,18 +488,19 @@ impl PaperPortfolio {
         } else {
             0.0
         };
-        let half_funding_fee = if pos_snapshot.funding_fee_usdt.is_finite() && pos_snapshot.funding_fee_usdt >= 0.0 {
+        let half_funding_fee = if pos_snapshot.funding_fee_usdt.is_finite() {
             pos_snapshot.funding_fee_usdt * half_frac
         } else {
             0.0
         };
         let exit_px = apply_fill_slippage(safe_raw_exit, pos_snapshot.side == PositionSideLabel::Short);
-        let settlement = compute_trade_settlement(
+        let settlement = compute_trade_settlement_with_funding(
             pos_snapshot.side,
             pos_snapshot.entry_price,
             exit_px,
             half_qty,
-            half_entry_fee + half_funding_fee,
+            half_entry_fee,
+            half_funding_fee,
         );
         let safe_net_pnl = if settlement.net_pnl_usdt.is_finite() {
             settlement.net_pnl_usdt
@@ -512,7 +522,7 @@ impl PaperPortfolio {
             pos.qty = remaining_qty;
             pos.margin_used_usdt = (pos.margin_used_usdt - half_margin).max(0.0);
             pos.entry_fee_usdt = (pos.entry_fee_usdt - half_entry_fee).max(0.0);
-            pos.funding_fee_usdt = (pos.funding_fee_usdt - half_funding_fee).max(0.0);
+            pos.funding_fee_usdt -= half_funding_fee;
             pos.partial_taken = true;
             pos.stop_price = ratchet_breakeven_stop(pos.side, pos.stop_price, pos.entry_price);
             pos.unrealized_pnl_usdt = match pos.side {
@@ -550,6 +560,7 @@ impl PaperPortfolio {
         &mut self,
         symbol: &str,
         open_price: Option<f64>,
+        close_price: Option<f64>,
         low_price: f64,
         high_price: f64,
         fill_at_trigger: bool,
@@ -607,6 +618,7 @@ impl PaperPortfolio {
         }
 
         let mut partial_msg: Option<String> = None;
+        let mut active_pos = pos.clone();
         let target_2r =
             compute_2r_target(pos.side, pos.entry_price, pos.effective_initial_stop());
         let hit_2r = allow_partial_2r
@@ -637,27 +649,53 @@ impl PaperPortfolio {
                     "2R 减半保本",
                     now_ms,
                 ) {
-                    partial_msg = Some(format!(
+                    let pmsg = format!(
                         "{symbol} 2R 减半保本: 平仓 {half_qty} @ {exit_px:.2}, 止损移至 {new_stop:.2}"
-                    ));
+                    );
+                    let Some(fresh_pos) = self
+                        .open_positions
+                        .iter()
+                        .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
+                        .cloned()
+                    else {
+                        return PriceTriggerOutcome::Closed(pmsg);
+                    };
+                    if did_breakeven_ratchet_stop_trigger_same_bar(
+                        fresh_pos.side,
+                        new_stop,
+                        target_2r,
+                        open_price,
+                        low_price,
+                        high_price,
+                        close_price,
+                    ) {
+                        let actual_px = self
+                            .close_symbol_position_internal(symbol, new_stop, sl_reason, now_ms)
+                            .unwrap_or(new_stop);
+                        return PriceTriggerOutcome::Closed(format!(
+                            "{pmsg}; {symbol} {sl_reason} @ {actual_px:.2}"
+                        ));
+                    }
+                    active_pos = fresh_pos;
+                    partial_msg = Some(pmsg);
                 }
             }
         }
 
-        if let Some(tp) = pos.take_profit_price {
-            let hit_tp = match pos.side {
+        if let Some(tp) = active_pos.take_profit_price {
+            let hit_tp = match active_pos.side {
                 PositionSideLabel::Long => high_price >= tp,
                 PositionSideLabel::Short => low_price <= tp,
             };
             if hit_tp {
                 let tp_fill = if fill_at_trigger {
-                    match (pos.side, valid_open) {
+                    match (active_pos.side, valid_open) {
                         (PositionSideLabel::Long, Some(op)) => tp.max(op),
                         (PositionSideLabel::Short, Some(op)) => tp.min(op),
                         _ => tp,
                     }
                 } else {
-                    match pos.side {
+                    match active_pos.side {
                         PositionSideLabel::Long => high_price,
                         PositionSideLabel::Short => low_price,
                     }
@@ -795,6 +833,7 @@ impl PaperPortfolio {
             .unwrap_or_else(|| default_symbol_trade_spec(symbol));
         let partial_msg = match self.check_position_price_triggers(
             symbol,
+            None,
             None,
             live_price,
             live_price,
@@ -951,6 +990,7 @@ impl PaperPortfolio {
             match self.check_position_price_triggers(
                 symbol,
                 Some(last_bar.open),
+                Some(last_bar.close),
                 last_bar.low,
                 last_bar.high,
                 true,
@@ -1173,10 +1213,17 @@ impl PaperPortfolio {
                             let open_fee = entry_px * actual_add_qty * TAKER_FEE_RATE;
                             let actual_add_margin = (actual_add_qty * entry_px) / (target_lev as f64);
                             let new_entry = (pos.entry_price * pos.qty + entry_px * actual_add_qty) / new_qty;
-                            let new_total_margin = (new_qty * new_entry) / (target_lev as f64);
-                            let required_cash = (new_total_margin - pos.margin_used_usdt) + open_fee;
+                            let prev_lev = pos.leverage.max(1);
+                            let existing_extra_margin = if target_lev < prev_lev {
+                                ((pos.qty * pos.entry_price) / (target_lev as f64)
+                                    - (pos.qty * pos.entry_price) / (prev_lev as f64))
+                                    .max(0.0)
+                            } else {
+                                0.0
+                            };
+                            let total_margin_add = actual_add_margin + existing_extra_margin;
+                            let required_cash = total_margin_add + open_fee;
                             if required_cash.is_finite()
-                                && self.available_margin_usdt + 1e-9 >= actual_add_margin + open_fee
                                 && self.available_margin_usdt + 1e-9 >= required_cash
                             {
                                 self.available_margin_usdt =
@@ -1190,7 +1237,7 @@ impl PaperPortfolio {
                                     p.qty = new_qty;
                                     p.mark_price = last_bar.close;
                                     p.leverage = target_lev;
-                                    p.margin_used_usdt = new_total_margin;
+                                    p.margin_used_usdt += total_margin_add;
                                     p.entry_fee_usdt += open_fee;
                                     p.unrealized_pnl_usdt = match p.side {
                                         PositionSideLabel::Long => (p.mark_price - p.entry_price) * p.qty,
@@ -1266,7 +1313,7 @@ impl PaperPortfolio {
         } else {
             0.0
         };
-        let safe_funding_fee = if pos.funding_fee_usdt.is_finite() && pos.funding_fee_usdt >= 0.0 {
+        let safe_funding_fee = if pos.funding_fee_usdt.is_finite() {
             pos.funding_fee_usdt
         } else {
             0.0
@@ -1296,7 +1343,7 @@ impl PaperPortfolio {
             leverage: pos.leverage,
             pnl_usdt: net_pnl,
             pnl_pct: (net_pnl / safe_margin.max(1e-6)) * 100.0,
-            fee_usdt: safe_entry_fee + safe_funding_fee,
+            fee_usdt: safe_entry_fee + safe_funding_fee.max(0.0),
             close_reason: reason.into(),
             opened_at_ms: pos.opened_at_ms,
             closed_at_ms: now_ms,
@@ -1335,17 +1382,18 @@ impl PaperPortfolio {
             pos.entry_price
         };
         let exit_px = apply_fill_slippage(safe_raw_exit, pos.side == PositionSideLabel::Short);
-        let safe_funding = if pos.funding_fee_usdt.is_finite() && pos.funding_fee_usdt >= 0.0 {
+        let safe_funding = if pos.funding_fee_usdt.is_finite() {
             pos.funding_fee_usdt
         } else {
             0.0
         };
-        let settlement = compute_trade_settlement(
+        let settlement = compute_trade_settlement_with_funding(
             pos.side,
             pos.entry_price,
             exit_px,
             pos.qty,
-            pos.entry_fee_usdt + safe_funding,
+            pos.entry_fee_usdt,
+            safe_funding,
         );
         let safe_net_pnl = if settlement.net_pnl_usdt.is_finite() {
             settlement.net_pnl_usdt
@@ -1808,18 +1856,18 @@ impl PaperPortfolio {
             } else {
                 0.0
             };
-        let funding_fee_share =
-            if prev_pos.funding_fee_usdt.is_finite() && prev_pos.funding_fee_usdt >= 0.0 {
-                prev_pos.funding_fee_usdt * frac
-            } else {
-                0.0
-            };
-        let settlement = compute_trade_settlement(
+        let funding_fee_share = if prev_pos.funding_fee_usdt.is_finite() {
+            prev_pos.funding_fee_usdt * frac
+        } else {
+            0.0
+        };
+        let settlement = compute_trade_settlement_with_funding(
             prev_pos.side,
             prev_pos.entry_price,
             fill_px,
             actual_reduce_qty,
-            entry_fee_share + funding_fee_share,
+            entry_fee_share,
+            funding_fee_share,
         );
         let qty_prec = effective_precision(spec.step_size, spec.quantity_precision);
         let raw_rem = (prev_pos.qty - actual_reduce_qty).max(0.0);
@@ -1831,7 +1879,7 @@ impl PaperPortfolio {
             updated.qty = remaining_qty;
             updated.margin_used_usdt = (prev_pos.margin_used_usdt - released_margin).max(0.0);
             updated.entry_fee_usdt = (prev_pos.entry_fee_usdt - entry_fee_share).max(0.0);
-            updated.funding_fee_usdt = (prev_pos.funding_fee_usdt - funding_fee_share).max(0.0);
+            updated.funding_fee_usdt = prev_pos.funding_fee_usdt - funding_fee_share;
             updated.partial_taken = true;
             updated.stop_price = current_stop;
             updated.unrealized_pnl_usdt = match updated.side {
@@ -3305,6 +3353,7 @@ mod tests {
         let outcome = paper.check_position_price_triggers(
             "BTCUSDT",
             Some(48_000.0),
+            None,
             47_500.0,
             48_500.0,
             true,
@@ -3542,6 +3591,223 @@ mod tests {
         assert!(
             btc_liq_after > btc_liq_before,
             "BTC cross liq_price must update upward when ETH suffers heavy loss: before={btc_liq_before}, after={btc_liq_after}"
+        );
+    }
+
+    #[test]
+    fn test_paper_2r_same_bar_recheck_pyramid_margin_and_short_funding_credit() {
+        // 1) Same-bar 2R partial close + breakeven stop recheck via step_bar
+        let mut bars_2r = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars_2r.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        bars_2r.push(make_bar(55 * 900_000, 114.5, 121.5, 114.2, 121.0));
+        let mut cfg_2r = StrategyConfig {
+            auto_enabled: true,
+            preset: StrategyPreset::TrendBreakout,
+            ..Default::default()
+        };
+        cfg_2r.symbols = vec!["BTCUSDT".into()];
+        let mut p_2r = PaperPortfolio::new(1_000.0, 55 * 900_000);
+        assert!(p_2r
+            .step_bar("BTCUSDT", &bars_2r, &cfg_2r, 1.0, 55 * 900_000 + 1_000)
+            .is_some());
+        // Bar 56: opens slightly below entry (120.5), spikes high to 150.0 (hits 2R & TP),
+        // stays above initial_stop (~117-118), and closes at 120.2 (below breakeven stop!)
+        bars_2r.push(make_bar(56 * 900_000, 120.5, 150.0, 120.0, 120.2));
+        let msg_2r = p_2r
+            .step_bar("BTCUSDT", &bars_2r, &cfg_2r, 1.0, 56 * 900_000 + 1_000)
+            .expect("2r + breakeven sl");
+        assert!(msg_2r.contains("2R 减半保本"), "expected 2R msg in {msg_2r}");
+        assert!(
+            msg_2r.contains("触发硬止损"),
+            "expected breakeven SL instead of TP in {msg_2r}"
+        );
+        assert!(p_2r.open_positions.is_empty());
+        assert_eq!(p_2r.closed_trades.len(), 2);
+        // Second trade (closed_trades[0]) must be the breakeven stop exit, NOT bar.open=120.5 or TP
+        assert!(
+            p_2r.closed_trades[0].pnl_usdt >= -0.05,
+            "breakeven stop must fill at ratcheted stop >= entry, got {:?}",
+            p_2r.closed_trades[0]
+        );
+
+        // 1b) Bullish breakout bar starting below breakeven (open 120.5, low 120.0, high 131 >= 2R, close 130.5)
+        //     must NOT false-stop remaining half on pre-2R lower wick
+        let mut p_2r_keep = PaperPortfolio::new(1_000.0, 55 * 900_000);
+        assert!(p_2r_keep
+            .step_bar("BTCUSDT", &bars_2r[..56], &cfg_2r, 1.0, 55 * 900_000 + 1_000)
+            .is_some());
+        let mut bars_2r_keep = bars_2r[..56].to_vec();
+        bars_2r_keep.push(make_bar(56 * 900_000, 120.5, 131.0, 120.0, 130.5));
+        let msg_keep = p_2r_keep
+            .step_bar("BTCUSDT", &bars_2r_keep, &cfg_2r, 1.0, 56 * 900_000 + 1_000)
+            .expect("2r partial only");
+        assert!(msg_keep.contains("2R 减半保本") && !msg_keep.contains("硬止损"), "got {msg_keep}");
+        assert_eq!(p_2r_keep.open_positions.len(), 1);
+        assert!(p_2r_keep.open_positions[0].partial_taken);
+
+        // 2) AddPyramid incremental margin deduction when leverage changed or funding reduced margin_used_usdt
+        let mut bars_pyr = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars_pyr.push(make_bar(i * 900_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        bars_pyr.push(make_bar(55 * 900_000, 114.5, 121.5, 114.2, 121.0));
+        let mut cfg_pyr = StrategyConfig {
+            auto_enabled: true,
+            preset: StrategyPreset::CompoundRollingExp,
+            ..Default::default()
+        };
+        cfg_pyr.symbols = vec!["SOLUSDT".into()];
+        cfg_pyr.risk.max_leverage = 5;
+        let mut p_pyr = PaperPortfolio::new(1_000.0, 55 * 900_000);
+        assert!(p_pyr.step_bar("SOLUSDT", &bars_pyr, &cfg_pyr, 1.0, 55 * 900_000 + 1_000).is_some());
+        // Simulate prior funding deduction on margin_used_usdt AND raising max_leverage 5 -> 20
+        p_pyr.open_positions[0].margin_used_usdt =
+            (p_pyr.open_positions[0].margin_used_usdt - 5.0).max(0.0);
+        p_pyr.refresh_equity();
+        cfg_pyr.risk.max_leverage = 20;
+        let avail_before = p_pyr.available_margin_usdt;
+        let margin_before = p_pyr.open_positions[0].margin_used_usdt;
+        bars_pyr.push(make_bar(56 * 900_000, 121.0, 127.8, 120.8, 127.6));
+        let msg_pyr = p_pyr
+            .step_bar("SOLUSDT", &bars_pyr, &cfg_pyr, 1.0, 56 * 900_000 + 1_000)
+            .expect("pyramid add");
+        assert!(msg_pyr.contains("滚仓加码"), "got {msg_pyr}");
+        assert!(
+            p_pyr.available_margin_usdt < avail_before,
+            "AddPyramid must deduct incremental margin+fee even when leverage increased (before={avail_before}, after={})",
+            p_pyr.available_margin_usdt
+        );
+        assert!(
+            p_pyr.open_positions[0].margin_used_usdt > margin_before,
+            "margin_used_usdt must increase by incremental add margin (before={margin_before}, after={})",
+            p_pyr.open_positions[0].margin_used_usdt
+        );
+        let cash_spent = avail_before - p_pyr.available_margin_usdt;
+        let margin_added = p_pyr.open_positions[0].margin_used_usdt - margin_before;
+        // Cash spent must equal margin_added + open_fee (< 5 USDT fee), never re-locking the 5 USDT prior funding deduction
+        assert!(
+            cash_spent - margin_added < 1.0 && cash_spent > margin_added,
+            "cash_spent ({cash_spent}) must equal margin_added ({margin_added}) + small open_fee"
+        );
+
+        // 3) Short position earns 8h funding credit, stays sane even when funding > trading fees, and reconciles equity
+        let mut p_short = PaperPortfolio::new(1_000.0, 1_000);
+        p_short.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Short,
+            qty: 0.1,
+            entry_price: 50_000.0,
+            mark_price: 50_000.0,
+            initial_stop: 51_000.0,
+            stop_price: 51_000.0,
+            take_profit_price: None,
+            liquidation_price: 60_000.0,
+            leverage: 10,
+            margin_used_usdt: 500.0,
+            unrealized_pnl_usdt: 0.0,
+            pyramid_count: 0,
+            partial_taken: false,
+            opened_at_ms: 1_000,
+            entry_fee_usdt: 2.5,
+            opened_bar_open_time_ms: Some(0),
+            entry_mode: None,
+            last_funding_bucket: Some(0),
+            funding_fee_usdt: 0.0,
+        });
+        p_short.available_margin_usdt = 497.5;
+        p_short.refresh_equity();
+        // 15 days = 45 periods -> 45 * 5000 * 0.0001 = +22.5 USDT funding income (> entry+close fee 5.0!)
+        p_short.apply_funding_if_due("BTCUSDT", 45 * 28_800_000 + 1_000, 50_000.0);
+        assert!(
+            (p_short.available_margin_usdt - (497.5 + 22.5)).abs() < 1e-6,
+            "Short must receive funding into available_margin_usdt, got {}",
+            p_short.available_margin_usdt
+        );
+        assert!(
+            p_short.is_sane(),
+            "PaperPortfolio with negative funding_fee_usdt (Short credit) must remain sane"
+        );
+        p_short.close_symbol_position("BTCUSDT", 50_000.0, "平仓", 45 * 28_800_000 + 2_000);
+        let st = &p_short.closed_trades[0];
+        assert!(st.pnl_usdt > 15.0, "net pnl must reflect +22.5 funding credit minus fees, got {}", st.pnl_usdt);
+        assert!(p_short.is_sane());
+        assert!(
+            ((p_short.equity_usdt - p_short.initial_capital_usdt) - st.pnl_usdt).abs() < 1e-6,
+            "equity delta ({}) must equal Short trade pnl_usdt ({})",
+            p_short.equity_usdt - p_short.initial_capital_usdt,
+            st.pnl_usdt
+        );
+
+        // 4) Short 2R partial close splits negative funding_fee_usdt cleanly and reconciles equity
+        let mut p_s2r = PaperPortfolio::new(1_000.0, 1_000);
+        p_s2r.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Short,
+            qty: 0.2,
+            entry_price: 50_000.0,
+            mark_price: 50_000.0,
+            initial_stop: 51_000.0,
+            stop_price: 51_000.0,
+            take_profit_price: None,
+            liquidation_price: 60_000.0,
+            leverage: 10,
+            margin_used_usdt: 1_000.0,
+            unrealized_pnl_usdt: 0.0,
+            pyramid_count: 0,
+            partial_taken: false,
+            opened_at_ms: 1_000,
+            entry_fee_usdt: 5.0,
+            opened_bar_open_time_ms: Some(0),
+            entry_mode: None,
+            last_funding_bucket: Some(0),
+            funding_fee_usdt: 0.0,
+        });
+        p_s2r.available_margin_usdt = 500.0;
+        p_s2r.initial_capital_usdt = 1_505.0;
+        p_s2r.refresh_equity();
+        p_s2r.apply_funding_if_due("BTCUSDT", 20 * 28_800_000 + 1_000, 50_000.0); // +20.0 funding income
+        assert!((p_s2r.open_positions[0].funding_fee_usdt - (-20.0)).abs() < 1e-6);
+        let _ = p_s2r.partial_close_symbol_for_2r("BTCUSDT", 48_000.0, 0.1, 0.1, "2R 减半保本", 20 * 28_800_000 + 2_000);
+        assert!(
+            (p_s2r.open_positions[0].funding_fee_usdt - (-10.0)).abs() < 1e-6,
+            "remaining half must preserve negative funding credit (-10.0), got {}",
+            p_s2r.open_positions[0].funding_fee_usdt
+        );
+        p_s2r.close_symbol_position("BTCUSDT", 48_000.0, "平仓", 20 * 28_800_000 + 3_000);
+        let sum_s2r_pnl: f64 = p_s2r.closed_trades.iter().map(|t| t.pnl_usdt).sum();
+        assert!(
+            ((p_s2r.equity_usdt - p_s2r.initial_capital_usdt) - sum_s2r_pnl).abs() < 1e-6,
+            "Short 2R + close equity delta ({}) must match sum(pnl) ({sum_s2r_pnl})",
+            p_s2r.equity_usdt - p_s2r.initial_capital_usdt
+        );
+
+        // 5) AddPyramid when leverage decreases (10 -> 2) with sufficient cash charges existing_extra_margin and conserves equity
+        let mut p_dec = PaperPortfolio::new(5_000.0, 55 * 900_000);
+        let mut cfg_dec = StrategyConfig {
+            auto_enabled: true,
+            preset: StrategyPreset::CompoundRollingExp,
+            ..Default::default()
+        };
+        cfg_dec.symbols = vec!["SOLUSDT".into()];
+        cfg_dec.risk.max_leverage = 10;
+        assert!(p_dec.step_bar("SOLUSDT", &bars_pyr[..56], &cfg_dec, 1.0, 55 * 900_000 + 1_000).is_some());
+        cfg_dec.risk.max_leverage = 2;
+        let msg_dec = p_dec
+            .step_bar("SOLUSDT", &bars_pyr, &cfg_dec, 1.0, 56 * 900_000 + 1_000)
+            .expect("leverage reduction pyramid with ample cash");
+        assert!(msg_dec.contains("滚仓加码"), "got {msg_dec}");
+        let pos_dec = &p_dec.open_positions[0];
+        let expected_eq = p_dec.available_margin_usdt + pos_dec.margin_used_usdt + pos_dec.unrealized_pnl_usdt;
+        assert!(
+            (p_dec.equity_usdt - expected_eq).abs() < 1e-6,
+            "equity ({}) must conserve available + margin + unrealized ({expected_eq})",
+            p_dec.equity_usdt
         );
     }
 }
