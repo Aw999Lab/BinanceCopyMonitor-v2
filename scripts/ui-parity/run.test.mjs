@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
+import { PAGES, VIEWPORTS } from './pages.mjs';
 import * as uiParity from './run.mjs';
 import { allocateFreePort, classifyOfficialCaptureError, parseArgs } from './run.mjs';
 
@@ -94,5 +95,50 @@ describe('ui-parity runner isolation and error classification (#316)', () => {
     expect(execFileCalls).toEqual([
       { cmd: 'taskkill', args: ['/PID', '43210', '/T', '/F'], opts: { stdio: 'ignore' } },
     ]);
+  });
+
+  it('covers 1280x720, 1180x800, data/academy pages, fixed mobile AI 策略 selector, light theme args, and probe checks/tokens (#440)', () => {
+    expect(VIEWPORTS.map((v) => `${v.width}x${v.height}`)).toEqual(
+      expect.arrayContaining(['1440x900', '1280x720', '1180x800', '390x844']),
+    );
+
+    const byId = Object.fromEntries(PAGES.map((p) => [p.id, p]));
+    expect(byId.strategy.oursTabs.mobile).toBe('AI 策略');
+    expect(byId.data?.oursTabs.desktop).toBe('数据与异动');
+    expect(byId.data?.oursTabs.mobile).toBe('数据与异动');
+    expect(byId.academy?.oursTabs.desktop).toBe('学院');
+    expect(byId.academy?.oursTabs.mobile).toBe('学院');
+
+    const parsedTheme = parseArgs(['--pages', 'data,academy', '--viewport', 'laptop,mobile', '--theme', 'light']);
+    expect(parsedTheme.pages).toEqual(['data', 'academy']);
+    expect(parsedTheme.viewport).toBe('laptop,mobile');
+    expect(parsedTheme.theme).toBe('light');
+
+    const parsedDefaultTheme = parseArgs(['--pages', 'futures']);
+    expect(parsedDefaultTheme.theme).toBe('all');
+
+    expect(typeof uiParity.evaluateProbeChecks).toBe('function');
+    const badCheck = uiParity.evaluateProbeChecks({
+      vw: 390,
+      vh: 844,
+      scrollWidth: 420,
+      clientWidth: 390,
+      canvases: [{ visible: true, width: 0, height: 300, attrWidth: 0, attrHeight: 300 }],
+      outOfBoundsOverlays: [{ selector: '[role="dialog"]', right: 410, bottom: 200 }],
+    });
+    expect(badCheck.passed).toBe(false);
+    expect(badCheck.hasHorizontalOverflow).toBe(true);
+    expect(badCheck.zeroSizedCanvases).toHaveLength(1);
+    expect(badCheck.outOfBoundsOverlays).toHaveLength(1);
+
+    const goodCheck = uiParity.evaluateProbeChecks({
+      vw: 1280,
+      vh: 720,
+      scrollWidth: 1280,
+      clientWidth: 1280,
+      canvases: [{ visible: true, width: 800, height: 320, attrWidth: 800, attrHeight: 320 }],
+      outOfBoundsOverlays: [],
+    });
+    expect(goodCheck.passed).toBe(true);
   });
 });

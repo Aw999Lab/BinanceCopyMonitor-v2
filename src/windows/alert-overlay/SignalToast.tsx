@@ -21,20 +21,6 @@ export function SignalToast({
   onOpenSettings,
   onJumpToSymbol,
 }: SignalToastProps) {
-  useEffect(() => {
-    if (standalone || !onDismiss || typeof document === 'undefined') return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.defaultPrevented || isImeComposing(ev)) return;
-      if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
-        onDismiss();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [standalone, onDismiss]);
-
   const accentColor =
     event.severity === 'CriticalPhone'
       ? 'var(--color-Sell)'
@@ -47,7 +33,8 @@ export function SignalToast({
   useEffect(() => {
     if (!onDismiss) return;
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key !== 'Escape' || ev.defaultPrevented) return;
+      if (ev.defaultPrevented || isImeComposing(ev)) return;
+      if (ev.key !== 'Escape') return;
       if (!standalone && document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
       ev.preventDefault();
       onDismiss();

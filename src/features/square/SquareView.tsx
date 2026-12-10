@@ -335,18 +335,34 @@ export const SquareView = memo(function SquareView({
   const [selectedCreatorFilter, setSelectedCreatorFilter] = useState<string | null>(
     () => initialContext?.selectedCreatorFilter ?? null,
   );
+  useEffect(() => {
+    if (
+      selectedCreatorFilter &&
+      !watchedCreators.some((c) => c.author_id === selectedCreatorFilter)
+    ) {
+      setSelectedCreatorFilter(null);
+    }
+  }, [watchedCreators, selectedCreatorFilter]);
 
   const [feedPosts, setFeedPosts] = useState<SquarePost[]>(
     () => initialContext?.feedPosts ?? [],
   );
   const feedPostsRef = useRef<SquarePost[]>(feedPosts);
   feedPostsRef.current = feedPosts;
+  const [watchedRefreshedPosts, setWatchedRefreshedPosts] = useState<SquarePost[]>([]);
   const [pageIndex, setPageIndex] = useState<number>(
     () => initialContext?.pageIndex ?? 1,
   );
+  const pageIndexRef = useRef<number>(pageIndex);
+  pageIndexRef.current = pageIndex;
   const [hasMoreFeed, setHasMoreFeed] = useState<boolean>(
     () => initialContext?.hasMoreFeed ?? false,
   );
+  const hasMoreFeedRef = useRef<boolean>(hasMoreFeed);
+  hasMoreFeedRef.current = hasMoreFeed;
+  const tabFeedSnapshotRef = useRef<
+    Map<string, { posts: SquarePost[]; pageIndex: number; hasMoreFeed: boolean; feedFetchedAtMs: number }>
+  >(new Map());
   const [loadingFeed, setLoadingFeed] = useState<boolean>(false);
   const [feedError, setFeedError] = useState<string | null>(null);
 
@@ -639,42 +655,117 @@ export const SquareView = memo(function SquareView({
     [bridge],
   );
 
+  const refreshWatchedFeed = useCallback(async () => {
+    const reqId = ++feedSeqRef.current;
+    setLoadingFeed(true);
+    setFeedError(null);
+    try {
+      const [cachedRes, freshRes] = await Promise.allSettled([
+        bridge.listCachedSquarePosts ? bridge.listCachedSquarePosts(100) : Promise.resolve([]),
+        bridge.querySquareFeed(
+          { tab: 'Discover', page_index: 1, page_size: 20, coin: null },
+          true,
+        ),
+      ]);
+      if (reqId !== feedSeqRef.current) return;
+      const merged = new Map<string, SquarePost>();
+      if (freshRes.status === 'fulfilled') {
+        for (const p of freshRes.value.posts) {
+          if (!merged.has(p.id)) merged.set(p.id, p);
+        }
+      }
+      if (cachedRes.status === 'fulfilled') {
+        for (const p of cachedRes.value) {
+          if (!merged.has(p.id)) merged.set(p.id, p);
+        }
+      }
+      if (freshRes.status === 'rejected' && cachedRes.status === 'rejected') {
+        throw freshRes.reason;
+      }
+      if (freshRes.status === 'rejected' && merged.size === 0) {
+        throw freshRes.reason;
+      }
+      const nextPosts = Array.from(merged.values()).slice(0, MAX_SQUARE_FEED_POSTS);
+      if (nextPosts.length > 0) {
+        onCachePostsRef.current?.(nextPosts);
+        setWatchedRefreshedPosts(nextPosts);
+      }
+      if (freshRes.status === 'rejected') {
+        setFeedError(formatUserErrorZh(freshRes.reason, { proxyMode: proxyModeRef.current }));
+      }
+    } catch (err) {
+      if (reqId !== feedSeqRef.current) return;
+      setFeedError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+    } finally {
+      if (reqId === feedSeqRef.current) {
+        setLoadingFeed(false);
+      }
+    }
+  }, [bridge]);
+
   const refreshActiveFeed = useCallback(() => {
     restoredSkipKeyRef.current = null;
+    if (leftTab === 'watched') {
+      void refreshWatchedFeed();
+      return;
+    }
     void loadFeed(
       leftTab === 'news' ? 'News' : 'Discover',
       1,
-      leftTab === 'watched' ? '全部' : selectedCoin,
+      selectedCoin,
       false,
       true,
     );
-  }, [leftTab, selectedCoin, loadFeed]);
+  }, [leftTab, selectedCoin, loadFeed, refreshWatchedFeed]);
 
   useEffect(() => {
+    const prevKey = prevFeedKeyRef.current;
     const nextKey = `${leftTab}:${leftTab === 'discover' || leftTab === 'news' ? selectedCoin : ''}`;
-    const tabOrCoinChanged = prevFeedKeyRef.current !== nextKey;
+    const tabOrCoinChanged = prevKey !== nextKey;
     prevFeedKeyRef.current = nextKey;
     if (tabOrCoinChanged) {
+      if (
+        (prevKey.startsWith('discover:') || prevKey.startsWith('news:')) &&
+        feedPostsRef.current.length > 0
+      ) {
+        tabFeedSnapshotRef.current.set(prevKey, {
+          posts: feedPostsRef.current,
+          pageIndex: pageIndexRef.current,
+          hasMoreFeed: hasMoreFeedRef.current,
+          feedFetchedAtMs: feedFetchedAtMsRef.current,
+        });
+      }
       restoredSkipKeyRef.current = null;
       feedFetchedAtMsRef.current = 0;
     } else if (restoredSkipKeyRef.current === nextKey) {
       return;
     }
 
-    if (leftTab === 'discover') {
+    if (leftTab === 'discover' || leftTab === 'news') {
       if (tabOrCoinChanged) {
+        const saved = tabFeedSnapshotRef.current.get(nextKey);
+        if (saved && saved.pageIndex > 1 && saved.posts.length > 0) {
+          feedFetchedAtMsRef.current = saved.feedFetchedAtMs;
+          contextSnapshotRef.current = {
+            ...contextSnapshotRef.current,
+            feedFetchedAtMs: saved.feedFetchedAtMs,
+            feedPosts: saved.posts,
+            pageIndex: saved.pageIndex,
+            hasMoreFeed: saved.hasMoreFeed,
+          };
+          onContextChangeRef.current?.(contextSnapshotRef.current);
+          setFeedPosts(saved.posts);
+          setPageIndex(saved.pageIndex);
+          setHasMoreFeed(saved.hasMoreFeed);
+          setFeedError(null);
+          setLoadingFeed(false);
+          return;
+        }
         setFeedPosts([]);
         setPageIndex(1);
         setHasMoreFeed(false);
       }
-      void loadFeed('Discover', 1, selectedCoin, false);
-    } else if (leftTab === 'news') {
-      if (tabOrCoinChanged) {
-        setFeedPosts([]);
-        setPageIndex(1);
-        setHasMoreFeed(false);
-      }
-      void loadFeed('News', 1, selectedCoin, false);
+      void loadFeed(leftTab === 'news' ? 'News' : 'Discover', 1, selectedCoin, false);
     } else {
       feedSeqRef.current += 1;
       setFeedError(null);
@@ -685,6 +776,8 @@ export const SquareView = memo(function SquareView({
   useEffect(() => {
     if (prevCacheEpochRef.current === cacheEpoch) return;
     prevCacheEpochRef.current = cacheEpoch;
+    tabFeedSnapshotRef.current.clear();
+    setWatchedRefreshedPosts([]);
     feedFetchedAtMsRef.current = 0;
     restoredSkipKeyRef.current = null;
     contextSnapshotRef.current = {
@@ -989,7 +1082,7 @@ export const SquareView = memo(function SquareView({
       base = activeCoin ? bookmarks.filter((p) => postMatchesSquareCoin(p, activeCoin)) : bookmarks;
     } else if (leftTab === 'watched') {
       const merged = new Map<string, SquarePost>();
-      for (const p of [...liveNewPosts, ...feedPosts, ...cachedPosts]) {
+      for (const p of [...liveNewPosts, ...watchedRefreshedPosts, ...feedPosts, ...cachedPosts]) {
         if (!merged.has(p.id)) merged.set(p.id, p);
       }
       base = Array.from(merged.values())
@@ -997,7 +1090,7 @@ export const SquareView = memo(function SquareView({
           if (activeCoin && !postMatchesSquareCoin(p, activeCoin)) return false;
           if (selectedCreatorFilter) {
             const target = watchedCreators.find((c) => c.author_id === selectedCreatorFilter);
-            return target ? matchesCreatorRecord(p, target) : false;
+            if (target) return matchesCreatorRecord(p, target);
           }
           return watchedCreators.some((c) => matchesCreatorRecord(p, c));
         })
@@ -1021,6 +1114,7 @@ export const SquareView = memo(function SquareView({
     leftTab,
     bookmarks,
     liveNewPosts,
+    watchedRefreshedPosts,
     feedPosts,
     cachedPosts,
     selectedCoin,
@@ -2260,17 +2354,38 @@ export const SquareView = memo(function SquareView({
               gap: 12,
             }}
           >
-            <img
-              src={activeLightboxSrc}
-              alt={`大图 ${lightboxIdx + 1}`}
-              referrerPolicy="no-referrer"
-              style={{
-                maxWidth: '88vw',
-                maxHeight: '78vh',
-                borderRadius: 10,
-                objectFit: 'contain',
-              }}
-            />
+            {failedImgUrls[activeLightboxSrc] ? (
+              <div
+                style={{
+                  minWidth: 260,
+                  maxWidth: '88vw',
+                  padding: '32px 24px',
+                  borderRadius: 10,
+                  background: 'var(--color-CardBg)',
+                  border: '1px solid var(--color-Line)',
+                  color: 'var(--color-SecondaryText)',
+                  fontSize: 13,
+                  textAlign: 'center',
+                }}
+              >
+                图片加载失败（可能受网络或防盗链限制）
+              </div>
+            ) : (
+              <img
+                src={activeLightboxSrc}
+                alt={`大图 ${lightboxIdx + 1}`}
+                referrerPolicy="no-referrer"
+                onError={() =>
+                  setFailedImgUrls((prev) => ({ ...prev, [activeLightboxSrc]: true }))
+                }
+                style={{
+                  maxWidth: '88vw',
+                  maxHeight: '78vh',
+                  borderRadius: 10,
+                  objectFit: 'contain',
+                }}
+              />
+            )}
             <div style={{ display: 'flex', gap: 10, alignItems: 'center' }} className="num">
               {lightboxImages.length > 1 && (
                 <button

@@ -544,7 +544,7 @@ describe('Issues #367 & #368 regressions: responsive SVGs, IME/modifier guards, 
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 
-    // 3. Re-emit toast, then open drawer -> main shell is aria-hidden while toast remains Tab-reachable and Escape dismisses toast first, then drawer
+    // 3. Re-emit toast, then open drawer -> main shell is aria-hidden while toast remains Tab-reachable and jump closes drawer
     alertCb!({
       id: 'sig-368-2',
       category: 'TraderAction',

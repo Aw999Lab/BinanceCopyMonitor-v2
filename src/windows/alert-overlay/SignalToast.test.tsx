@@ -86,4 +86,49 @@ describe('SignalToast theme contrast (#156) & Esc/overflow (#357)', () => {
       document.documentElement.removeAttribute('data-theme');
     }
   });
+
+  it('yields Escape to open [role="dialog"] without stopPropagation hijacking, then dismisses toast on second Escape (#480)', () => {
+    const onDismissToast = vi.fn();
+    const onCloseDialog = vi.fn();
+    const onWinKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && !ev.defaultPrevented) {
+        onCloseDialog();
+      }
+    };
+    window.addEventListener('keydown', onWinKeyDown);
+    const dialogEl = document.createElement('div');
+    dialogEl.setAttribute('role', 'dialog');
+    document.body.appendChild(dialogEl);
+
+    try {
+      render(
+        <SignalToast
+          onDismiss={onDismissToast}
+          event={{
+            id: 'sig-480',
+            category: 'TraderAction',
+            severity: 'Important',
+            cooldown_key: 'test:BTCUSDT',
+            title: 'BTCUSDT 信号',
+            summary: '测试 Escape 与设置抽屉协同',
+            symbol: 'BTCUSDT',
+            timestamp_ms: 1796426900000,
+          }}
+        />,
+      );
+
+      // When a modal dialog is open, Escape must reach the dialog listener and NOT dismiss the toast first
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(onCloseDialog).toHaveBeenCalledTimes(1);
+      expect(onDismissToast).not.toHaveBeenCalled();
+
+      // Once the dialog closes, a second Escape dismisses the SignalToast
+      dialogEl.remove();
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(onDismissToast).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('keydown', onWinKeyDown);
+      dialogEl.remove();
+    }
+  });
 });

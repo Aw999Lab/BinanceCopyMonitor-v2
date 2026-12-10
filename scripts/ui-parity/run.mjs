@@ -16,7 +16,7 @@ import {
   matchBlocks,
   rgbToHex,
 } from './layout.mjs';
-import { BRAND_TOKENS, PAGES, VIEWPORTS } from './pages.mjs';
+import { BRAND_TOKENS, LIGHT_BRAND_TOKENS, PAGES, VIEWPORTS } from './pages.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -24,6 +24,7 @@ export function parseArgs(argv) {
   const opts = {
     pages: PAGES.map((p) => p.id),
     viewport: 'all',
+    theme: 'all',
     outDir: '',
     port: 0,
   };
@@ -33,6 +34,9 @@ export function parseArgs(argv) {
       i += 1;
     } else if (argv[i] === '--viewport' && argv[i + 1]) {
       opts.viewport = argv[i + 1].trim();
+      i += 1;
+    } else if (argv[i] === '--theme' && argv[i + 1]) {
+      opts.theme = argv[i + 1].trim();
       i += 1;
     } else if (argv[i] === '--out' && argv[i + 1]) {
       opts.outDir = argv[i + 1].trim();
@@ -285,9 +289,48 @@ async function extractPageProbe(page, tokens) {
       .slice(0, 5)
       .map(([size, count]) => ({ size, count }));
 
+    const scrollWidth = document.documentElement.scrollWidth || vw;
+    const clientWidth = document.documentElement.clientWidth || vw;
+    const canvases = Array.from(document.querySelectorAll('canvas')).map((c) => {
+      const cs = getComputedStyle(c);
+      const r = c.getBoundingClientRect();
+      return {
+        visible: cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) !== 0,
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+        attrWidth: c.width,
+        attrHeight: c.height,
+      };
+    });
+
+    const outOfBoundsOverlays = [];
+    for (const el of document.querySelectorAll('[role="dialog"], [role="alertdialog"], .bn-drawer, .bn-signal-toast')) {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) {
+        outOfBoundsOverlays.push({ selector: el.getAttribute('role') || el.className || el.tagName, width: r.width, height: r.height });
+        continue;
+      }
+      if (r.left < -2 || r.right > vw + 2 || r.top < -2 || r.bottom > vh + 2) {
+        outOfBoundsOverlays.push({
+          selector: el.getAttribute('role') || el.className || el.tagName,
+          left: Math.round(r.left),
+          top: Math.round(r.top),
+          right: Math.round(r.right),
+          bottom: Math.round(r.bottom),
+        });
+      }
+    }
+
     return {
       vw,
       vh,
+      scrollWidth,
+      clientWidth,
+      theme: document.documentElement.getAttribute('data-theme') || 'dark',
+      canvases,
+      outOfBoundsOverlays,
       blocks: kept.map((b) => ({
         x: Math.round(b.x * 1000) / 1000,
         y: Math.round(b.y * 1000) / 1000,
@@ -316,6 +359,24 @@ async function extractPageProbe(page, tokens) {
       fontFamily: raw.body.fontFamily,
       hasBinanceNova: /BinanceNova/i.test(raw.body.fontFamily || ''),
     },
+  };
+}
+
+export function evaluateProbeChecks(probe) {
+  const vw = Math.max(Number(probe?.clientWidth) || 0, Number(probe?.vw) || 0);
+  const scrollWidth = Number(probe?.scrollWidth) || 0;
+  const overflowPx = Math.max(0, scrollWidth - vw);
+  const hasHorizontalOverflow = vw > 0 && overflowPx > 1;
+  const zeroSizedCanvases = (probe?.canvases || []).filter(
+    (c) => c.visible && (c.width <= 0 || c.height <= 0 || c.attrWidth <= 0 || c.attrHeight <= 0),
+  );
+  const outOfBoundsOverlays = Array.isArray(probe?.outOfBoundsOverlays) ? probe.outOfBoundsOverlays : [];
+  return {
+    passed: !hasHorizontalOverflow && zeroSizedCanvases.length === 0 && outOfBoundsOverlays.length === 0,
+    hasHorizontalOverflow,
+    overflowPx,
+    zeroSizedCanvases,
+    outOfBoundsOverlays,
   };
 }
 
@@ -423,11 +484,15 @@ async function run() {
   fs.mkdirSync(opts.outDir, { recursive: true });
 
   const selectedPages = PAGES.filter((p) => opts.pages.includes(p.id));
+  const viewportFilter = opts.viewport === 'all' ? null : opts.viewport.split(',').map((s) => s.trim()).filter(Boolean);
   const selectedViewports = VIEWPORTS.filter(
-    (v) => opts.viewport === 'all' || v.name === opts.viewport,
+    (v) => !viewportFilter || viewportFilter.includes(v.name),
   );
-  if (selectedPages.length === 0 || selectedViewports.length === 0) {
-    throw new Error('No matching pages or viewports selected.');
+  const selectedThemes = opts.theme === 'all'
+    ? ['dark', 'light']
+    : opts.theme.split(',').map((s) => s.trim()).filter((t) => t === 'dark' || t === 'light');
+  if (selectedPages.length === 0 || selectedViewports.length === 0 || selectedThemes.length === 0) {
+    throw new Error('No matching pages, viewports, or themes selected.');
   }
 
   const previewPort = opts.port > 0 ? opts.port : await allocateFreePort();
@@ -503,12 +568,18 @@ async function run() {
           await offCtx.close();
         }
 
-        // 2. Ours vite-preview capture
+        // 2. Ours vite-preview capture (dark + light themes & drawer gate)
         const ourCtx = await browser.newContext({
           viewport: { width: vp.width, height: vp.height },
           locale: 'zh-CN',
         });
         let oursProbe = null;
+        let oursLightProbe = null;
+        let oursChecks = null;
+        let oursLightChecks = null;
+        let drawerCheck = null;
+        const oursLightShotName = `ours-${pg.id}-${vp.name}-light.png`;
+        const oursLightShotPath = path.join(opts.outDir, oursLightShotName);
         try {
           const ourPage = await ourCtx.newPage();
           await ourPage.goto(previewBaseUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
@@ -523,21 +594,60 @@ async function run() {
           const tabBtn = ourPage.getByRole('button', { name: tabLabel, exact: true }).first();
           await tabBtn.click({ timeout: 5000 });
           await ourPage.waitForTimeout(2000);
-          await ourPage.screenshot({ path: oursShotPath, fullPage: false });
-          oursProbe = await extractPageProbe(ourPage, BRAND_TOKENS);
-          oursRenderedCount += 1;
-          const wireCtx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
-          try {
-            const wp = await wireCtx.newPage();
-            await wp.setContent(buildWireframeHtml(oursProbe.blocks, vp.width, vp.height, `Ours ${pg.id} ${vp.name}`));
-            await wp.screenshot({ path: oursWirePath });
-          } finally {
-            await wireCtx.close();
+
+          if (selectedThemes.includes('dark')) {
+            await ourPage.screenshot({ path: oursShotPath, fullPage: false });
+            oursProbe = await extractPageProbe(ourPage, BRAND_TOKENS);
+            oursChecks = evaluateProbeChecks(oursProbe);
+            oursRenderedCount += 1;
+            const wireCtx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+            try {
+              const wp = await wireCtx.newPage();
+              await wp.setContent(buildWireframeHtml(oursProbe.blocks, vp.width, vp.height, `Ours ${pg.id} ${vp.name}`));
+              await wp.screenshot({ path: oursWirePath });
+            } finally {
+              await wireCtx.close();
+            }
+          }
+
+          if (selectedThemes.includes('light')) {
+            const themeBtn = ourPage.getByRole('button', { name: '切换主题', exact: true }).first();
+            await themeBtn.click({ timeout: 5000 });
+            await ourPage.waitForFunction(
+              () => document.documentElement.getAttribute('data-theme') === 'light',
+              { timeout: 5000 },
+            );
+            await ourPage.waitForTimeout(300);
+            await ourPage.screenshot({ path: oursLightShotPath, fullPage: false });
+            oursLightProbe = await extractPageProbe(ourPage, LIGHT_BRAND_TOKENS);
+            oursLightChecks = evaluateProbeChecks(oursLightProbe);
+            oursRenderedCount += 1;
+            if (!fs.existsSync(oursWirePath)) {
+              const wireCtx = await browser.newContext({ viewport: { width: vp.width, height: vp.height } });
+              try {
+                const wp = await wireCtx.newPage();
+                await wp.setContent(buildWireframeHtml(oursLightProbe.blocks, vp.width, vp.height, `Ours ${pg.id} ${vp.name} light`));
+                await wp.screenshot({ path: oursWirePath });
+              } finally {
+                await wireCtx.close();
+              }
+            }
+          }
+
+          if (pg.id === 'futures') {
+            const settingsBtn = ourPage.getByRole('button', { name: '通知与语音电话配置', exact: true }).first();
+            await settingsBtn.click({ timeout: 5000 });
+            await ourPage.waitForSelector('[role="dialog"]', { timeout: 5000 });
+            const drawerProbe = await extractPageProbe(ourPage, selectedThemes.includes('light') ? LIGHT_BRAND_TOKENS : BRAND_TOKENS);
+            drawerCheck = evaluateProbeChecks(drawerProbe);
+            await ourPage.keyboard.press('Escape');
+            await ourPage.waitForSelector('[role="dialog"]', { state: 'detached', timeout: 5000 }).catch(() => {});
           }
         } finally {
           await ourCtx.close();
         }
 
+        const primaryProbe = oursProbe ?? oursLightProbe;
         await renderCompareGrid(
           browser,
           comparePath,
@@ -545,21 +655,25 @@ async function run() {
           vp,
           {
             officialShot: officialStatus === 'OK' && fs.existsSync(officialShotPath) ? officialShotPath : null,
-            oursShot: fs.existsSync(oursShotPath) ? oursShotPath : null,
+            oursShot: fs.existsSync(oursShotPath)
+              ? oursShotPath
+              : fs.existsSync(oursLightShotPath)
+                ? oursLightShotPath
+                : null,
             officialWire: officialStatus === 'OK' && fs.existsSync(officialWirePath) ? officialWirePath : null,
             oursWire: fs.existsSync(oursWirePath) ? oursWirePath : null,
           },
         );
 
         let comparison = null;
-        if (officialStatus === 'OK' && officialProbe && oursProbe) {
-          const blockMatch = matchBlocks(officialProbe.blocks, oursProbe.blocks);
+        if (officialStatus === 'OK' && officialProbe && primaryProbe) {
+          const blockMatch = matchBlocks(officialProbe.blocks, primaryProbe.blocks);
           const offCols = deriveColumns(officialProbe.blocks, deriveMainBand(officialProbe.blocks), vp.width);
-          const ourCols = deriveColumns(oursProbe.blocks, deriveMainBand(oursProbe.blocks), vp.width);
+          const ourCols = deriveColumns(primaryProbe.blocks, deriveMainBand(primaryProbe.blocks), vp.width);
           const cols = columnDiff(offCols, ourCols, vp.width);
           const bands = bandDiff(
             deriveBands(officialProbe.blocks, vp.height),
-            deriveBands(oursProbe.blocks, vp.height),
+            deriveBands(primaryProbe.blocks, vp.height),
           );
           comparison = {
             layoutScore: blockMatch.layoutScore,
@@ -568,13 +682,21 @@ async function run() {
             missingInOurs: blockMatch.missingInOurs.slice(0, 8),
             extraInOurs: blockMatch.extraInOurs.slice(0, 8),
             tokens: {
-              bodyBg: { official: officialProbe.body.background, ours: oursProbe.body.background, match: officialProbe.body.background === oursProbe.body.background },
-              bodyColor: { official: officialProbe.body.color, ours: oursProbe.body.color, match: officialProbe.body.color === oursProbe.body.color },
-              binanceNova: { official: officialProbe.body.hasBinanceNova, ours: oursProbe.body.hasBinanceNova, match: officialProbe.body.hasBinanceNova === oursProbe.body.hasBinanceNova },
+              bodyBg: { official: officialProbe.body.background, ours: primaryProbe.body.background, match: officialProbe.body.background === primaryProbe.body.background },
+              bodyColor: { official: officialProbe.body.color, ours: primaryProbe.body.color, match: officialProbe.body.color === primaryProbe.body.color },
+              binanceNova: { official: officialProbe.body.hasBinanceNova, ours: primaryProbe.body.hasBinanceNova, match: officialProbe.body.hasBinanceNova === primaryProbe.body.hasBinanceNova },
               headerHeightPx: {
                 official: officialProbe.headerHeightPx,
-                ours: oursProbe.headerHeightPx,
-                deltaPx: officialProbe.headerHeightPx !== null && oursProbe.headerHeightPx !== null ? oursProbe.headerHeightPx - officialProbe.headerHeightPx : null,
+                ours: primaryProbe.headerHeightPx,
+                deltaPx: officialProbe.headerHeightPx !== null && primaryProbe.headerHeightPx !== null ? primaryProbe.headerHeightPx - officialProbe.headerHeightPx : null,
+              },
+              tokenCounts: {
+                official: officialProbe.tokenCounts,
+                ours: primaryProbe.tokenCounts,
+              },
+              topFontSizes: {
+                official: officialProbe.topFontSizes,
+                ours: primaryProbe.topFontSizes,
               },
             },
           };
@@ -589,9 +711,19 @@ async function run() {
           images: {
             compare: compareName,
             officialShot: officialStatus === 'OK' ? officialShotName : null,
-            oursShot: oursShotName,
+            oursShot: fs.existsSync(oursShotPath) ? oursShotName : null,
+            oursLightShot: fs.existsSync(oursLightShotPath) ? oursLightShotName : null,
             officialWire: officialStatus === 'OK' ? officialWireName : null,
-            oursWire: oursWireName,
+            oursWire: fs.existsSync(oursWirePath) ? oursWireName : null,
+          },
+          checks: {
+            dark: oursChecks,
+            light: oursLightChecks,
+            drawer: drawerCheck,
+          },
+          probes: {
+            dark: oursProbe ? { body: oursProbe.body, tokenCounts: oursProbe.tokenCounts, topFontSizes: oursProbe.topFontSizes, canvasCount: oursProbe.canvases.length } : null,
+            light: oursLightProbe ? { body: oursLightProbe.body, tokenCounts: oursLightProbe.tokenCounts, topFontSizes: oursLightProbe.topFontSizes, canvasCount: oursLightProbe.canvases.length } : null,
           },
           comparison,
         });
@@ -604,10 +736,17 @@ async function run() {
 
     const comparedCount = results.filter((r) => r.officialStatus === 'OK' && r.comparison).length;
     const allOfficialBlocked = comparedCount === 0;
+    const checksFailedCount = results.filter(
+      (r) =>
+        (r.checks.dark && !r.checks.dark.passed) ||
+        (r.checks.light && !r.checks.light.passed) ||
+        (r.checks.drawer && !r.checks.drawer.passed),
+    ).length;
     const report = {
       generatedAt: new Date().toISOString(),
       comparedCount,
       allOfficialBlocked,
+      checksFailedCount,
       results,
     };
     writeFileAtomic(path.join(opts.outDir, 'report.json'), JSON.stringify(report, null, 2), 'utf8');
@@ -616,6 +755,20 @@ async function run() {
     for (const r of results) {
       md.push(`## ${r.label} (\`${r.page}\` · \`${r.viewport}\` ${r.size})`);
       md.push(`- Compare Image: \`${r.images.compare}\``);
+      const checkBadges = [
+        r.checks.dark ? `dark=${r.checks.dark.passed ? 'PASS' : `FAIL(overflow=${r.checks.dark.overflowPx}px,zeroCanvas=${r.checks.dark.zeroSizedCanvases.length},outOverlays=${r.checks.dark.outOfBoundsOverlays.length})`}` : null,
+        r.checks.light ? `light=${r.checks.light.passed ? 'PASS' : `FAIL(overflow=${r.checks.light.overflowPx}px,zeroCanvas=${r.checks.light.zeroSizedCanvases.length},outOverlays=${r.checks.light.outOfBoundsOverlays.length})`}` : null,
+        r.checks.drawer ? `drawer=${r.checks.drawer.passed ? 'PASS' : 'FAIL'}` : null,
+      ].filter(Boolean);
+      if (checkBadges.length > 0) {
+        md.push(`- Runtime Checks: ${checkBadges.join(' · ')}`);
+      }
+      if (r.probes?.dark?.topFontSizes?.length) {
+        md.push(`- Dark Top Font Sizes: ${r.probes.dark.topFontSizes.map((f) => `${f.size}(${f.count})`).join(', ')}`);
+      }
+      if (r.probes?.light) {
+        md.push(`- Light Body BG: \`${r.probes.light.body.background}\`, Top Font Sizes: ${(r.probes.light.topFontSizes || []).map((f) => `${f.size}(${f.count})`).join(', ')}`);
+      }
       if (r.officialStatus !== 'OK' || !r.comparison) {
         md.push(`- Status: **${r.officialStatus}** (official page unavailable/challenge-gated without login)`);
         md.push('');
@@ -636,6 +789,26 @@ async function run() {
       md.push(`| Body BG | ${c.tokens.bodyBg.official} | ${c.tokens.bodyBg.ours} | ${c.tokens.bodyBg.match ? 'OK' : 'MISMATCH'} |`);
       md.push(`| Body Text | ${c.tokens.bodyColor.official} | ${c.tokens.bodyColor.ours} | ${c.tokens.bodyColor.match ? 'OK' : 'MISMATCH'} |`);
       md.push(`| Font BinanceNova | ${c.tokens.binanceNova.official} | ${c.tokens.binanceNova.ours} | ${c.tokens.binanceNova.match ? 'OK' : 'MISMATCH'} |`);
+      if (c.tokens.tokenCounts) {
+        const topOurTokens = Object.entries(c.tokens.tokenCounts.ours || {})
+          .filter(([, count]) => count > 0)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 6)
+          .map(([tok, count]) => `${tok}:${count}`)
+          .join(', ');
+        const topOffTokens = Object.entries(c.tokens.tokenCounts.official || {})
+          .filter(([, count]) => count > 0)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 6)
+          .map(([tok, count]) => `${tok}:${count}`)
+          .join(', ');
+        md.push(`| Brand Tokens (Top) | ${topOffTokens || 'none'} | ${topOurTokens || 'none'} | INFO |`);
+      }
+      if (c.tokens.topFontSizes) {
+        const offFs = (c.tokens.topFontSizes.official || []).map((f) => `${f.size}:${f.count}`).join(', ');
+        const ourFs = (c.tokens.topFontSizes.ours || []).map((f) => `${f.size}:${f.count}`).join(', ');
+        md.push(`| Top Font Sizes | ${offFs || 'none'} | ${ourFs || 'none'} | INFO |`);
+      }
       md.push('');
       if (c.missingInOurs.length > 0) {
         md.push(`- Missing in ours (${c.missingInOurs.length}): ${c.missingInOurs.map((m) => `${m.role}@(${m.x},${m.y})[${m.w}x${m.h}]`).join(', ')}`);
@@ -649,7 +822,10 @@ async function run() {
     if (allOfficialBlocked) {
       console.warn('WARN: All official Binance pages were BLOCKED; 0 layout comparisons completed.');
     }
-    console.log(JSON.stringify({ ok: !allOfficialBlocked, comparedCount, allOfficialBlocked, count: results.length, outDir: path.relative(REPO_ROOT, opts.outDir) }, null, 2));
+    if (checksFailedCount > 0) {
+      console.warn(`WARN: ${checksFailedCount} page/viewport checks failed overflow/canvas/overlay assertions.`);
+    }
+    console.log(JSON.stringify({ ok: !allOfficialBlocked && checksFailedCount === 0, comparedCount, allOfficialBlocked, checksFailedCount, count: results.length, outDir: path.relative(REPO_ROOT, opts.outDir) }, null, 2));
   } finally {
     if (browser) {
       await browser.close().catch(() => {});

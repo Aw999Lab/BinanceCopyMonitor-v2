@@ -23,6 +23,12 @@ describe('formatSquareTime', () => {
     const expected = `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
     expect(formatSquareTime(oldMs, nowMs)).toBe(expected);
   });
+
+  it('includes year for cross-year timestamps and returns 刚刚 for future timestamps (#480)', () => {
+    const prevYearMs = new Date(2025, 11, 5, 14, 30).getTime();
+    expect(formatSquareTime(prevYearMs, nowMs)).toBe('2025-12-05 14:30');
+    expect(formatSquareTime(nowMs + 15_000, nowMs)).toBe('刚刚');
+  });
 });
 
 describe('normalizeCommentTimeLabelZh', () => {
@@ -33,9 +39,15 @@ describe('normalizeCommentTimeLabelZh', () => {
     expect(normalizeCommentTimeLabelZh('1 min ago')).toBe('1分钟前');
     expect(normalizeCommentTimeLabelZh('12 secs ago')).toBe('12秒前');
     expect(normalizeCommentTimeLabelZh('2 days ago')).toBe('2天前');
+    expect(normalizeCommentTimeLabelZh('a minute ago')).toBe('1分钟前');
+    expect(normalizeCommentTimeLabelZh('an hour ago')).toBe('1小时前');
+    expect(normalizeCommentTimeLabelZh('a day ago')).toBe('1天前');
     expect(normalizeCommentTimeLabelZh('Just now')).toBe('刚刚');
     expect(normalizeCommentTimeLabelZh('Yesterday')).toBe('昨天');
     expect(normalizeCommentTimeLabelZh('Dec 5')).toBe('12-05');
+    expect(normalizeCommentTimeLabelZh('Dec 5, 2025')).toBe('2025-12-05');
+    expect(normalizeCommentTimeLabelZh('2025-12-05')).toBe('2025-12-05');
+    expect(normalizeCommentTimeLabelZh('2025/01/09')).toBe('2025-1-09');
   });
 
   it('preserves already-localized Chinese labels and empty placeholders', () => {

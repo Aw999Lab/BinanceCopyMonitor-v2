@@ -721,4 +721,136 @@ describe('Futures fractional DPI, input interactions & narrow mobile layout (#35
       }
     }
   }, 15000);
+
+  it('supports mobile touch crosshair readout, pinch zoom, and document.fonts.ready canvas redraw (#480)', async () => {
+    let fontReadyResolve: (() => void) | null = null;
+    const origFontsDesc = Object.getOwnPropertyDescriptor(document, 'fonts');
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: {
+        ready: new Promise<void>((resolve) => {
+          fontReadyResolve = resolve;
+        }),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    });
+    const touchCtxSpy = createSpy2dContext();
+    const touchGetCtx = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation((contextId: string) =>
+        contextId === '2d' ? (touchCtxSpy.ctx as unknown as CanvasRenderingContext2D) : null,
+      );
+    const touchRectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(() => ({
+        left: 0,
+        top: 0,
+        right: 360,
+        bottom: 360,
+        width: 360,
+        height: 360,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect));
+    try {
+      const [baseSnap, baseSettings] = await Promise.all([
+        defaultBridge.getFuturesMarketSnapshot('BTCUSDT', '15m'),
+        defaultBridge.getSettings(),
+      ]);
+      const mobileBridge: BcmBridge = {
+        ...defaultBridge,
+        getFuturesMarketSnapshot: vi.fn().mockResolvedValue({
+          ...baseSnap,
+          klines: makeBars(120),
+        }),
+      };
+      const mobileView = render(
+        <FuturesWorkspaceView
+          bridge={mobileBridge}
+          settings={baseSettings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          interval="15m"
+          onChangeInterval={vi.fn()}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{}}
+          benchmarkTraderId={null}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={null}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="watched_positions"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+      const touchBox = await waitFor(() => {
+        const cvs = mobileView.container.querySelector('canvas');
+        expect(cvs?.parentElement).toBeTruthy();
+        return cvs!.parentElement as HTMLElement;
+      });
+      await waitFor(() => expect(touchCtxSpy.fillRectCalls.length).toBeGreaterThan(10));
+
+      // On narrow <= 480px chart, detailed OHLC HUD (with 量) is hidden until touch/hover activates hoverIdx
+      expect(mobileView.container.querySelector('.ohlc-overlay')?.textContent ?? '').not.toContain('量 ');
+      fireEvent.touchStart(touchBox, { touches: [{ clientX: 120, clientY: 160 }] });
+      await waitFor(() => {
+        expect(mobileView.container.querySelector('.ohlc-overlay')?.textContent ?? '').toContain('量 ');
+      });
+      fireEvent.touchEnd(touchBox, { touches: [] });
+      await waitFor(() => {
+        expect(mobileView.container.querySelector('.ohlc-overlay')?.textContent ?? '').not.toContain('量 ');
+      });
+
+      // Two-finger pinch zoom adjusts visibleCount and shows 回到最新; lifting 1 finger mid-pinch must NOT trigger pan jump
+      fireEvent.touchStart(touchBox, {
+        touches: [
+          { clientX: 80, clientY: 160 },
+          { clientX: 200, clientY: 160 },
+        ],
+      });
+      fireEvent.touchMove(touchBox, {
+        touches: [
+          { clientX: 40, clientY: 160 },
+          { clientX: 260, clientY: 160 },
+        ],
+      });
+      fireEvent.touchEnd(touchBox, { touches: [{ clientX: 260, clientY: 160 }] });
+      fireEvent.touchMove(touchBox, { touches: [{ clientX: 280, clientY: 160 }] });
+      fireEvent.touchEnd(touchBox, { touches: [] });
+      expect(await mobileView.findByText('回到最新')).toBeInTheDocument();
+
+      // Reset zoom back to default -> panOffset must still be 0 (not jumped during pinch-to-1-finger transition)
+      fireEvent.keyDown(window, { key: '0' });
+      await waitFor(() => {
+        expect(mobileView.queryByText('回到最新')).not.toBeInTheDocument();
+      });
+
+      // Resolving document.fonts.ready triggers both base and overlay canvas redraws
+      const beforeFontFills = touchCtxSpy.fillRectCalls.length;
+      const beforeFontClears = touchCtxSpy.ctx.clearRect.mock.calls.length;
+      await act(async () => {
+        fontReadyResolve?.();
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(touchCtxSpy.fillRectCalls.length).toBeGreaterThan(beforeFontFills);
+        expect(touchCtxSpy.ctx.clearRect.mock.calls.length).toBeGreaterThan(beforeFontClears);
+      });
+      mobileView.unmount();
+    } finally {
+      touchRectSpy.mockRestore();
+      touchGetCtx.mockRestore();
+      if (origFontsDesc) {
+        Object.defineProperty(document, 'fonts', origFontsDesc);
+      } else {
+        delete (document as unknown as { fonts?: unknown }).fonts;
+      }
+    }
+  }, 15000);
 });
