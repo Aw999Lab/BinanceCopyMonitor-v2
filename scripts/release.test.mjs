@@ -66,6 +66,13 @@ function setupTempOriginAndMain(tmpBase) {
   return { bareOrigin, mainRepo, stubBin };
 }
 
+function normalizePsOutput(res) {
+  return `${res.stdout || ''}\n${res.stderr || ''}`
+    .replace(/\u001b\[[0-9;]*m/g, '')
+    .replace(/\r?\n\s*\|\s*/g, ' ')
+    .replace(/\s+/g, ' ');
+}
+
 function runReleaseScript(workDir, tag, stubBin, shellExe = resolvePwsh()) {
   const env = { ...process.env };
   const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'PATH';
@@ -104,9 +111,7 @@ describe.skipIf(!isWindows)('scripts/release.ps1 branch, detached HEAD, and work
 
       // Re-tagging the same HEAD must be refused
       const alreadyTaggedRes = runReleaseScript(detachedWt, 'v0.9.2', stubBin);
-      const alreadyTaggedOut = `${alreadyTaggedRes.stdout || ''}\n${alreadyTaggedRes.stderr || ''}`
-        .replace(/\r?\n\s*\|\s*/g, ' ')
-        .replace(/\s+/g, ' ');
+      const alreadyTaggedOut = normalizePsOutput(alreadyTaggedRes);
       expect(alreadyTaggedRes.status).not.toBe(0);
       expect(alreadyTaggedOut).toContain('is already tagged with');
 
@@ -115,9 +120,7 @@ describe.skipIf(!isWindows)('scripts/release.ps1 branch, detached HEAD, and work
       runGit(mainRepo, ['worktree', 'add', '--detach', detachedAncestorWt, firstSha]);
 
       const blockedByNewerTag = runReleaseScript(detachedAncestorWt, 'v0.9.0', stubBin);
-      const blockedOut = `${blockedByNewerTag.stdout || ''}\n${blockedByNewerTag.stderr || ''}`
-        .replace(/\r?\n\s*\|\s*/g, ' ')
-        .replace(/\s+/g, ' ');
+      const blockedOut = normalizePsOutput(blockedByNewerTag);
       expect(blockedByNewerTag.status).not.toBe(0);
       expect(blockedOut).toContain('newer release tag(s) already exist');
 
@@ -126,15 +129,13 @@ describe.skipIf(!isWindows)('scripts/release.ps1 branch, detached HEAD, and work
       runGit(mainRepo, ['tag', '-d', 'v0.9.1']);
 
       const resAtAncestor = runReleaseScript(detachedAncestorWt, 'v0.9.0', stubBin);
-      const outAncestor = `${resAtAncestor.stdout || ''}\n${resAtAncestor.stderr || ''}`;
+      const outAncestor = normalizePsOutput(resAtAncestor);
       expect(resAtAncestor.status, outAncestor).toBe(0);
       expect(runGit(bareOrigin, ['tag', '-l', 'v0.9.0'])).toBe('v0.9.0');
 
       // Trying to reuse an existing tag name v0.9.0 on the newer untagged origin/main HEAD must be refused
       const duplicateTagRes = runReleaseScript(detachedWt, 'v0.9.0', stubBin);
-      const duplicateTagOut = `${duplicateTagRes.stdout || ''}\n${duplicateTagRes.stderr || ''}`
-        .replace(/\r?\n\s*\|\s*/g, ' ')
-        .replace(/\s+/g, ' ');
+      const duplicateTagOut = normalizePsOutput(duplicateTagRes);
       expect(duplicateTagRes.status).not.toBe(0);
       expect(duplicateTagOut).toContain("tag 'v0.9.0' already exists");
     } finally {
@@ -151,7 +152,7 @@ describe.skipIf(!isWindows)('scripts/release.ps1 branch, detached HEAD, and work
       const featureWt = path.join(tmpBase, 'wt-feature');
       runGit(mainRepo, ['worktree', 'add', '-b', 'fix/issue-999', featureWt, 'origin/main']);
       const featureRes = runReleaseScript(featureWt, 'v0.9.2', stubBin);
-      const featureOut = `${featureRes.stdout || ''}\n${featureRes.stderr || ''}`;
+      const featureOut = normalizePsOutput(featureRes);
       expect(featureRes.status).not.toBe(0);
       expect(featureOut).toContain("current branch is 'fix/issue-999'");
 
@@ -160,7 +161,7 @@ describe.skipIf(!isWindows)('scripts/release.ps1 branch, detached HEAD, and work
       runGit(mainRepo, ['worktree', 'add', '--detach', dirtyWt, 'origin/main']);
       fs.writeFileSync(path.join(dirtyWt, 'untracked.txt'), 'dirty\n', 'utf8');
       const dirtyRes = runReleaseScript(dirtyWt, 'v0.9.3', stubBin);
-      const dirtyOut = `${dirtyRes.stdout || ''}\n${dirtyRes.stderr || ''}`;
+      const dirtyOut = normalizePsOutput(dirtyRes);
       expect(dirtyRes.status).not.toBe(0);
       expect(dirtyOut).toContain('working tree is not clean');
 
@@ -171,9 +172,7 @@ describe.skipIf(!isWindows)('scripts/release.ps1 branch, detached HEAD, and work
       runGit(unmergedWt, ['add', 'extra.txt']);
       runGit(unmergedWt, ['commit', '-m', 'unmerged commit']);
       const unmergedRes = runReleaseScript(unmergedWt, 'v0.9.4', stubBin);
-      const unmergedOut = `${unmergedRes.stdout || ''}\n${unmergedRes.stderr || ''}`
-        .replace(/\r?\n\s*\|\s*/g, ' ')
-        .replace(/\s+/g, ' ');
+      const unmergedOut = normalizePsOutput(unmergedRes);
       expect(unmergedRes.status).not.toBe(0);
       expect(unmergedOut).toContain('is not an ancestor of origin/main');
 
