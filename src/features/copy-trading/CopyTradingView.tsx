@@ -23,10 +23,16 @@ import type {
 import { Avatar } from '../../design-system/Avatar';
 import { HelpTip } from '../../design-system/HelpTip';
 import {
+  canTriggerGlobalSearchFromTarget,
+  handleSearchInputKeyDown,
   handleTablistKeyDown,
+  hasBlockingOverlayOpen,
   hasModifierKey,
   interactiveCardProps,
+  isEditableKeyboardTarget,
+  isGlobalSearchShortcut,
   isImeComposing,
+  tryFocusSearchInput,
 } from '../../design-system/a11y';
 import { lazyWithRetry } from '../../design-system/lazyWithRetry';
 const LazyLeadTraderDetailView = lazyWithRetry(() =>
@@ -213,6 +219,10 @@ export const CopyTradingView = memo(function CopyTradingView({
   const [pollerSyncError, setPollerSyncError] = useState<string | null>(null);
   const unwatchTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const confirmCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingFocusSearchRef = useRef(false);
+  const lobbyTabRef = useRef(lobbyTab);
+  lobbyTabRef.current = lobbyTab;
   const prevConfirmPidRef = useRef<string | null>(null);
   const restoreUnwatchFocusPidRef = useRef<string | null>(null);
 
@@ -541,6 +551,44 @@ export const CopyTradingView = memo(function CopyTradingView({
     setLoadingDetail(false);
     setDetailError(null);
   };
+  const handleBackToLobbyRef = useRef(handleBackToLobby);
+  handleBackToLobbyRef.current = handleBackToLobby;
+
+  useEffect(() => {
+    if (!pendingFocusSearchRef.current || lobbyTab !== 'all' || selectedId !== null) return;
+    pendingFocusSearchRef.current = false;
+    searchInputRef.current?.focus();
+    searchInputRef.current?.select();
+  }, [lobbyTab, selectedId]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.defaultPrevented || isImeComposing(ev) || hasBlockingOverlayOpen()) return;
+      if (selectedIdRef.current !== null) {
+        if (
+          ev.key === 'Escape' &&
+          !hasModifierKey(ev) &&
+          !isEditableKeyboardTarget(ev.target as Element | null)
+        ) {
+          ev.preventDefault();
+          handleBackToLobbyRef.current();
+        }
+        return;
+      }
+      if (lobbyTabRef.current === 'watched' && isGlobalSearchShortcut(ev)) {
+        if (canTriggerGlobalSearchFromTarget(ev.target as Element | null)) {
+          ev.preventDefault();
+          pendingFocusSearchRef.current = true;
+          setLobbyTab('all');
+        }
+        return;
+      }
+      tryFocusSearchInput(ev, searchInputRef.current);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const openTraderDetail = async (portfolioId: string, range = '30D') => {
     const seq = ++detailReqSeqRef.current;
@@ -1178,17 +1226,25 @@ export const CopyTradingView = memo(function CopyTradingView({
                 style={{ width: 320, height: 38, background: 'var(--color-BasicBg)', borderColor: 'var(--color-Line)' }}
               >
                 <input
+                  ref={searchInputRef}
                   aria-label="搜索交易员昵称或粘贴带单主页链接或 ID"
+                  aria-keyshortcuts="/ Control+k Meta+k"
+                  title="快捷键：Ctrl+K 或 / 聚焦搜索，Esc 清空并失焦"
                   placeholder="搜索交易员昵称或粘贴带单主页链接或 ID"
                   maxLength={256}
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value.slice(0, 256))}
-                  onKeyDown={(e) => {
-                    if (isImeComposing(e) || hasModifierKey(e)) return;
-                    if (e.key === 'Enter' && directPortfolioId) {
-                      void openTraderDetail(directPortfolioId);
-                    }
-                  }}
+                  onKeyDown={(e) =>
+                    handleSearchInputKeyDown(e, {
+                      hasValue: Boolean(searchInput),
+                      onClear: () => setSearchInput(''),
+                      onEnter: () => {
+                        if (directPortfolioId) {
+                          void openTraderDetail(directPortfolioId);
+                        }
+                      },
+                    })
+                  }
                 />
               </div>
               {directPortfolioId && (

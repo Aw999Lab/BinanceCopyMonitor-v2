@@ -117,7 +117,7 @@ export function DrawBarIcons({
       <button
         type="button"
         className={`draw-icon ${crosshairEnabled ? 'active' : ''}`}
-        title={crosshairEnabled ? '关闭十字准星' : '开启十字准星'}
+        title={crosshairEnabled ? '关闭十字准星 (C)' : '开启十字准星 (C)'}
         aria-label="切换十字准星"
         aria-pressed={crosshairEnabled}
         onClick={onToggleCrosshair}
@@ -132,7 +132,7 @@ export function DrawBarIcons({
       <button
         type="button"
         className={`draw-icon ${showMaLines ? 'active' : ''}`}
-        title={showMaLines ? '隐藏 MA(7/25/99) 均线' : '显示 MA(7/25/99) 均线'}
+        title={showMaLines ? '隐藏 MA(7/25/99) 均线 (M)' : '显示 MA(7/25/99) 均线 (M)'}
         aria-label="切换均线显示"
         aria-pressed={showMaLines}
         onClick={onToggleMaLines}
@@ -169,7 +169,7 @@ export function DrawBarIcons({
       <button
         type="button"
         className={`draw-icon ${canResetView ? 'active' : ''}`}
-        title="回到最新 K 线并重置缩放"
+        title="回到最新 K 线并重置缩放 (0)"
         aria-label="回到最新"
         onClick={onResetView}
       >

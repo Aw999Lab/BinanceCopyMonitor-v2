@@ -175,4 +175,35 @@ describe('HelpTip (#195)', () => {
     expect(commits.b).toBeGreaterThan(0);
     expect(commits.c).toBe(0);
   }, 15000);
+
+  it('switches tooltip to next HelpTip when pressing Tab from a pinned HelpTip (#491)', async () => {
+    const user = userEvent.setup();
+    render(
+      <div>
+        <HelpTip label="术语甲" text="甲的详细说明" />
+        <HelpTip label="术语乙" text="乙的详细说明" />
+        <button type="button">后续按钮</button>
+      </div>,
+    );
+
+    const btnA = screen.getByRole('button', { name: '解释：术语甲' });
+    const btnB = screen.getByRole('button', { name: '解释：术语乙' });
+    const nextBtn = screen.getByRole('button', { name: '后续按钮' });
+
+    btnA.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('tooltip')).toHaveTextContent('甲的详细说明');
+    expect(btnA).toHaveAttribute('aria-expanded', 'true');
+
+    await user.tab();
+    expect(btnB).toHaveFocus();
+    expect(screen.getByRole('tooltip')).toHaveTextContent('乙的详细说明');
+    expect(btnA).toHaveAttribute('aria-expanded', 'false');
+    expect(btnB).toHaveAttribute('aria-expanded', 'true');
+
+    // Tabbing away to a normal button closes the tooltip cleanly
+    await user.tab();
+    expect(nextBtn).toHaveFocus();
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+  }, 15000);
 });

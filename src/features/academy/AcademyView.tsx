@@ -1,6 +1,10 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import './academy.css';
-import { handleTablistKeyDown } from '../../design-system/a11y';
+import {
+  handleSearchInputKeyDown,
+  handleTablistKeyDown,
+  tryFocusSearchInput,
+} from '../../design-system/a11y';
 import { prefersReducedMotion, resetWindowScrollTop, scrollItemIntoContainerView } from '../../utils/scroll';
 import { getProfileScopedStorageKey } from '../../utils/storageNamespace';
 import {
@@ -219,6 +223,7 @@ export const AcademyView = memo(function AcademyView({
   }));
   const syllabusRef = useRef<HTMLElement | null>(null);
   const readerRef = useRef<HTMLElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const readerScrollTopRef = useRef<number>(sanitizeScrollTop(initialContext?.readerScrollTop));
   const lessonButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const didMountRef = useRef(false);
@@ -239,6 +244,15 @@ export const AcademyView = memo(function AcademyView({
     quizSelection,
     readerScrollTop: readerScrollTopRef.current,
   };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      tryFocusSearchInput(ev, searchInputRef.current);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     onContextChangeRef.current?.(contextSnapshotRef.current);
@@ -556,10 +570,19 @@ export const AcademyView = memo(function AcademyView({
         </div>
         <div className="bn-field ac-search-field" style={{ height: 34, gap: 6 }}>
           <input
+            ref={searchInputRef}
             aria-label="离线搜索交易学院课程"
+            aria-keyshortcuts="/ Control+k Meta+k"
+            title="快捷键：Ctrl+K 或 / 聚焦搜索，Esc 清空并失焦"
             placeholder="搜索课程关键词（如 强平 / 马丁 / OI）"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) =>
+              handleSearchInputKeyDown(e, {
+                hasValue: Boolean(searchQuery),
+                onClear: () => setSearchQuery(''),
+              })
+            }
           />
           {searchQuery.length > 0 && (
             <button

@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AcademyView } from './AcademyView';
@@ -399,4 +399,27 @@ describe('AcademyView context persistence and reader scroll restoration (#352)',
     expect(screen.getByText(/回答正确：/)).toBeInTheDocument();
     window.localStorage?.removeItem('bcm_academy_completed_v1');
   });
+
+  it('focuses course search on Ctrl+K / / and clears search query on Escape (#491)', async () => {
+    const user = userEvent.setup();
+    render(<AcademyView onNavigateTarget={vi.fn()} />);
+
+    const searchInput = screen.getByLabelText('离线搜索交易学院课程') as HTMLInputElement;
+    const allTab = screen.getByRole('tab', { name: '全部 12 课' });
+    allTab.focus();
+    expect(searchInput).not.toHaveFocus();
+
+    fireEvent.keyDown(allTab, { key: 'k', ctrlKey: true });
+    expect(searchInput).toHaveFocus();
+
+    await user.type(searchInput, '马丁');
+    expect(searchInput.value).toBe('马丁');
+
+    await user.keyboard('{Escape}');
+    expect(searchInput.value).toBe('');
+    expect(searchInput).not.toHaveFocus();
+
+    await user.keyboard('/');
+    expect(searchInput).toHaveFocus();
+  }, 15000);
 });

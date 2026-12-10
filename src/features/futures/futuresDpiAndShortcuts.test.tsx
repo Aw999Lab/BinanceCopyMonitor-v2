@@ -538,4 +538,285 @@ describe('FuturesWorkspaceView high-DPI Canvas & keyboard shortcuts (#242)', () 
       rectSpy.mockRestore();
     }
   }, 15000);
+
+  it('does not hijack End/Home/arrows/digits on table rows or buttons and renders 图表 as non-focusable span (#491)', async () => {
+    const baseCtx = createDpiSpyContext();
+    const overlayCtx = createDpiSpyContext();
+    let firstCanvas: HTMLCanvasElement | null = null;
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (this: HTMLCanvasElement, contextId: string) {
+        if (contextId !== '2d') return null;
+        if (!firstCanvas || firstCanvas === this) {
+          firstCanvas = this;
+          return baseCtx.ctx as unknown as CanvasRenderingContext2D;
+        }
+        return overlayCtx.ctx as unknown as CanvasRenderingContext2D;
+      });
+
+    try {
+      const bars = makeBars(120, 95000);
+      const baseSnap = await defaultBridge.getFuturesMarketSnapshot('BTCUSDT', '15m');
+      const [settings, initialTicks, derivatives] = await Promise.all([
+        defaultBridge.getSettings(),
+        defaultBridge.getInitialTicks(),
+        defaultBridge.getDerivativesOverview('BTCUSDT', '15m'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+      const bridge: BcmBridge = {
+        ...defaultBridge,
+        getFuturesMarketSnapshot: vi.fn().mockResolvedValue({
+          ...baseSnap,
+          klines: bars,
+        }),
+      };
+
+      const getCandleSignature = () => {
+        let lastClear = -1;
+        for (let i = baseCtx.fillRectCalls.length - 1; i >= 0; i -= 1) {
+          const r = baseCtx.fillRectCalls[i];
+          if (r.x === 0 && r.y === 0 && r.w >= 700 && r.h >= 400) {
+            lastClear = i;
+            break;
+          }
+        }
+        const frame = lastClear >= 0 ? baseCtx.fillRectCalls.slice(lastClear) : baseCtx.fillRectCalls;
+        return frame
+          .filter((r) => (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D') && r.w >= 2)
+          .map((r) => `${r.fillStyle}:${r.y.toFixed(2)}:${r.h.toFixed(2)}`);
+      };
+
+      render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[
+            {
+              event: {
+                id: 'alert-491',
+                category: 'TraderAction',
+                severity: 'Important',
+                cooldown_key: 'k-491',
+                title: '开仓 ETHUSDT',
+                summary: '测试行焦点',
+                symbol: 'ETHUSDT',
+                timestamp_ms: Date.now(),
+              },
+              delivered_channels: ['Toast'],
+            },
+          ]}
+          watchedTraders={[]}
+          traderSnapshots={{}}
+          benchmarkTraderId={null}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(getCandleSignature().length).toBe(80);
+      });
+
+      // Pseudo-button "图表" must be a plain <span>, not a <button>
+      expect(screen.queryByRole('button', { name: '图表' })).not.toBeInTheDocument();
+      const chartLabel = screen.getByText('图表');
+      expect(chartLabel.tagName).toBe('SPAN');
+
+      const initialSig = getCandleSignature();
+      // Pan left from blank area so panOffset > 0
+      fireEvent.keyDown(window, { key: 'ArrowLeft' });
+      await waitFor(() => {
+        expect(getCandleSignature()).not.toEqual(initialSig);
+      });
+      const pannedSig = getCandleSignature();
+
+      // Focusing an interactive table row (<tr tabIndex={0}>) must prevent End/Home/ArrowRight/+/'1' from hijacking chart
+      const row = screen.getByLabelText('切换至 ETHUSDT K线');
+      row.focus();
+      expect(row).toHaveFocus();
+      for (const key of ['End', 'Home', 'ArrowRight', '+', '1']) {
+        fireEvent.keyDown(row, { key });
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      expect(getCandleSignature()).toEqual(pannedSig);
+      expect(screen.getByRole('tab', { name: '15m' })).toHaveAttribute('aria-selected', 'true');
+
+      // Focusing a regular button must also prevent End/Home/1 from hijacking chart
+      const dataNavBtn = screen.getByRole('button', { name: '查看数据与异动' });
+      dataNavBtn.focus();
+      for (const key of ['End', 'ArrowRight', '1']) {
+        fireEvent.keyDown(dataNavBtn, { key });
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      expect(getCandleSignature()).toEqual(pannedSig);
+      expect(screen.getByRole('tab', { name: '15m' })).toHaveAttribute('aria-selected', 'true');
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  }, 15000);
+
+  it('supports focusable K-line container crosshair cursor stepping, Home/End, C/M toggles, [/] cycling, Ctrl+K, and Esc clear (#491)', async () => {
+    const user = userEvent.setup();
+    const baseCtx = createDpiSpyContext();
+    const overlayCtx = createDpiSpyContext();
+    let firstCanvas: HTMLCanvasElement | null = null;
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (this: HTMLCanvasElement, contextId: string) {
+        if (contextId !== '2d') return null;
+        if (!firstCanvas || firstCanvas === this) {
+          firstCanvas = this;
+          return baseCtx.ctx as unknown as CanvasRenderingContext2D;
+        }
+        return overlayCtx.ctx as unknown as CanvasRenderingContext2D;
+      });
+
+    try {
+      const bars = makeBars(120, 95000);
+      const baseSnap = await defaultBridge.getFuturesMarketSnapshot('BTCUSDT', '15m');
+      const [settings, initialTicks, derivatives] = await Promise.all([
+        defaultBridge.getSettings(),
+        defaultBridge.getInitialTicks(),
+        defaultBridge.getDerivativesOverview('BTCUSDT', '15m'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+      const bridge: BcmBridge = {
+        ...defaultBridge,
+        getFuturesMarketSnapshot: vi.fn().mockResolvedValue({
+          ...baseSnap,
+          klines: bars,
+        }),
+      };
+      const onChangeSymbol = vi.fn();
+
+      const getCandleSignature = () => {
+        let lastClear = -1;
+        for (let i = baseCtx.fillRectCalls.length - 1; i >= 0; i -= 1) {
+          const r = baseCtx.fillRectCalls[i];
+          if (r.x === 0 && r.y === 0 && r.w >= 700 && r.h >= 400) {
+            lastClear = i;
+            break;
+          }
+        }
+        const frame = lastClear >= 0 ? baseCtx.fillRectCalls.slice(lastClear) : baseCtx.fillRectCalls;
+        return frame
+          .filter((r) => (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D') && r.w >= 2)
+          .map((r) => `${r.fillStyle}:${r.y.toFixed(2)}:${r.h.toFixed(2)}`);
+      };
+
+      const { container } = render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={onChangeSymbol}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{}}
+          benchmarkTraderId={null}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(getCandleSignature().length).toBe(80);
+      });
+
+      const chartContainer = screen.getByRole('application', { name: /K 线图/ });
+      expect(chartContainer).toHaveAttribute('tabindex', '0');
+
+      const fmtOpen = (v: number) =>
+        v.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+      const latestOpenText = fmtOpen(bars[bars.length - 1].open);
+      const prevOpenText = fmtOpen(bars[bars.length - 2].open);
+      const oldestOpenText = fmtOpen(bars[0].open);
+      const hud = () => container.querySelector('.ohlc-overlay') as HTMLElement;
+      expect(hud().textContent).toContain(latestOpenText);
+
+      // Focus chart container and step crosshair cursor left twice -> updates OHLCV HUD and draws crosshair
+      chartContainer.focus();
+      expect(chartContainer).toHaveFocus();
+      const overlayRectsBefore = overlayCtx.fillRectCalls.length;
+      await user.keyboard('{ArrowLeft}');
+      expect(hud().textContent).toContain(latestOpenText);
+      await waitFor(() => {
+        expect(overlayCtx.fillRectCalls.length).toBeGreaterThan(overlayRectsBefore);
+      });
+      await user.keyboard('{ArrowLeft}');
+      expect(hud().textContent).toContain(prevOpenText);
+
+      // Step right back to latest bar, then Escape dismisses cursor
+      await user.keyboard('{ArrowRight}');
+      expect(hud().textContent).toContain(latestOpenText);
+      await user.keyboard('{Escape}');
+
+      // Home jumps to oldest bars; End returns to latest bars
+      const latestSig = getCandleSignature();
+      await user.keyboard('{Home}');
+      await waitFor(() => {
+        expect(getCandleSignature()).not.toEqual(latestSig);
+      });
+      await user.keyboard('{ArrowRight}');
+      expect(hud().textContent).toContain(oldestOpenText);
+      await user.keyboard('{End}');
+      await waitFor(() => {
+        expect(getCandleSignature()).toEqual(latestSig);
+      });
+
+      // 'c' toggles crosshair; 'm' toggles MA lines
+      const crosshairBtn = screen.getByRole('button', { name: '切换十字准星' });
+      const maBtn = screen.getByRole('button', { name: '切换均线显示' });
+      expect(crosshairBtn).toHaveAttribute('aria-pressed', 'true');
+      expect(maBtn).toHaveAttribute('aria-pressed', 'true');
+      await user.keyboard('c');
+      expect(crosshairBtn).toHaveAttribute('aria-pressed', 'false');
+      await user.keyboard('m');
+      expect(maBtn).toHaveAttribute('aria-pressed', 'false');
+      await user.keyboard('c');
+      await user.keyboard('m');
+      expect(crosshairBtn).toHaveAttribute('aria-pressed', 'true');
+      expect(maBtn).toHaveAttribute('aria-pressed', 'true');
+
+      // '[' and ']' cycle quick/monitored symbols
+      await user.keyboard(']');
+      expect(onChangeSymbol).toHaveBeenLastCalledWith('ETHUSDT');
+      await user.keyboard('[[');
+      expect(onChangeSymbol).toHaveBeenLastCalledWith('SUIUSDT');
+
+      // Ctrl+K focuses symbol search even when focus is on a button, and Escape clears invalid input + error + blurs
+      const dataNavBtn = screen.getByRole('button', { name: '查看数据与异动' });
+      dataNavBtn.focus();
+      const searchInput = screen.getByPlaceholderText('搜合约 SUIUSDT') as HTMLInputElement;
+      fireEvent.keyDown(dataNavBtn, { key: 'k', ctrlKey: true });
+      expect(searchInput).toHaveFocus();
+
+      await user.type(searchInput, 'INVALID!!{Enter}');
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+      await user.keyboard('{Escape}');
+      expect(searchInput.value).toBe('');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(searchInput).not.toHaveFocus();
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  }, 15000);
 });

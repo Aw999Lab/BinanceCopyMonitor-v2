@@ -13,11 +13,15 @@ import type {
 import { Avatar } from '../../design-system/Avatar';
 import { SquareActionSvg, SquareVerifiedBadgeSvg } from '../../design-system/icons';
 import {
+  handleSearchInputKeyDown,
   handleTablistKeyDown,
+  hasBlockingOverlayOpen,
   hasModifierKey,
   interactiveCardProps,
+  isEditableKeyboardTarget,
   isImeComposing,
   trapFocusKeyDown,
+  tryFocusSearchInput,
 } from '../../design-system/a11y';
 import { type TickerStore, useTicker } from '../../stores/tickerStore';
 import {
@@ -602,6 +606,45 @@ export const SquareView = memo(function SquareView({
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [lightboxOpen, lightboxCount]);
+
+  const keywordFilterInputRef = useRef<HTMLInputElement | null>(null);
+  const lightboxOpenRef = useRef(lightboxOpen);
+  lightboxOpenRef.current = lightboxOpen;
+  const mobileFiltersOpenRef = useRef(mobileFiltersOpen);
+  mobileFiltersOpenRef.current = mobileFiltersOpen;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (
+        ev.defaultPrevented ||
+        isImeComposing(ev) ||
+        lightboxOpenRef.current ||
+        hasBlockingOverlayOpen()
+      ) {
+        return;
+      }
+      if (ev.key === 'Escape' && !hasModifierKey(ev)) {
+        if (mobileFiltersOpenRef.current) {
+          ev.preventDefault();
+          setMobileFiltersOpen(false);
+          mobileFilterBtnRef.current?.focus();
+          return;
+        }
+        if (
+          detailPostRef.current !== null &&
+          !isEditableKeyboardTarget(ev.target as Element | null)
+        ) {
+          ev.preventDefault();
+          closePostDetail();
+          return;
+        }
+      }
+      tryFocusSearchInput(ev, keywordFilterInputRef.current);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const loadFeed = useCallback(
     async (
@@ -1563,6 +1606,7 @@ export const SquareView = memo(function SquareView({
           <div style={{ marginTop: 10 }}>
             <div className="bn-field" style={{ height: 34, padding: '0 10px' }}>
               <input
+                ref={keywordFilterInputRef}
                 type="text"
                 maxLength={SQUARE_KEYWORD_INPUT_MAX_LEN}
                 value={keywordFilter}
@@ -1571,8 +1615,16 @@ export const SquareView = memo(function SquareView({
                     stripControlChars(e.target.value).slice(0, SQUARE_KEYWORD_INPUT_MAX_LEN),
                   )
                 }
+                onKeyDown={(e) =>
+                  handleSearchInputKeyDown(e, {
+                    hasValue: Boolean(keywordFilter),
+                    onClear: () => setKeywordFilter(''),
+                  })
+                }
                 placeholder="筛选博主/关键词/币种"
                 aria-label="筛选广场动态"
+                aria-keyshortcuts="/ Control+k Meta+k"
+                title="快捷键：Ctrl+K 或 / 聚焦筛选，Esc 清空并失焦"
                 style={{ fontSize: 12 }}
               />
             </div>

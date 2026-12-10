@@ -101,7 +101,7 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
       updateSharedTipState({ pinnedId: null, hoverId: null });
     };
     const onDocFocusIn = (ev: FocusEvent) => {
-      if (!pinned) return;
+      if (sharedTipState.pinnedId !== id) return;
       const target = ev.target as Node | null;
       if (btnRef.current?.contains(target)) return;
       updateSharedTipState({ pinnedId: null, hoverId: null });
@@ -148,7 +148,7 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
           }
         }}
         onFocus={() => {
-          if (sharedTipState.pinnedId !== null) return;
+          if (sharedTipState.pinnedId === id) return;
           updatePosition();
           updateSharedTipState({ pinnedId: null, hoverId: id });
         }}

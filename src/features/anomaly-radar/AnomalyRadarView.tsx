@@ -3,11 +3,13 @@ import './anomalyRadar.css';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { HelpTip, dismissHelpTips } from '../../design-system/HelpTip';
 import {
+  handleSearchInputKeyDown,
   handleTablistKeyDown,
   hasModifierKey,
   interactiveCardProps,
   interactiveRowProps,
   isImeComposing,
+  tryFocusSearchInput,
 } from '../../design-system/a11y';
 import type {
   AnomalyKind,
@@ -892,6 +894,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const effectiveLiveLiqs = propLiveLiqs ?? anomalyStream?.liveLiqs ?? EMPTY_LIQS;
   const [localWsStatus, setLocalWsStatus] = useState<AnomalyWsStatus | null>(null);
   const reqSeqRef = useRef(0);
+  const customSymbolInputRef = useRef<HTMLInputElement | null>(null);
   const inFlightOverviewSeqRef = useRef<number | null>(null);
   const failedOverviewSeqRef = useRef<number | null>(null);
   const effectiveWsStatus =
@@ -1289,6 +1292,15 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     setCustomSymbol('');
   };
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      tryFocusSearchInput(ev, customSymbolInputRef.current);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const handleAddPriceRule = async () => {
     if (busyRuleId || addingRuleRef.current) return;
     const target = Number(rulePrice.replace(/,/g, '').trim());
@@ -1458,7 +1470,10 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           <div style={{ display: 'flex', gap: 4 }}>
             <div className="bn-field num" style={{ width: 148, height: 28, padding: '0 10px' }}>
               <input
+                ref={customSymbolInputRef}
                 aria-label="自定义合约代码"
+                aria-keyshortcuts="/ Control+k Meta+k"
+                title="快捷键：Ctrl+K 或 / 聚焦搜索，Esc 清空并失焦"
                 placeholder="合约如 XRPUSDT"
                 value={customSymbol}
                 onMouseDown={() => dismissHelpTips()}
@@ -1467,12 +1482,16 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   setCustomSymbol(e.target.value);
                   if (symbolInputError) setSymbolInputError(null);
                 }}
-                onKeyDown={(e) => {
-                  if (isImeComposing(e) || hasModifierKey(e)) return;
-                  if (e.key === 'Enter') {
-                    handleApplyCustomSymbol();
-                  }
-                }}
+                onKeyDown={(e) =>
+                  handleSearchInputKeyDown(e, {
+                    hasValue: Boolean(customSymbol || symbolInputError),
+                    onClear: () => {
+                      setCustomSymbol('');
+                      setSymbolInputError(null);
+                    },
+                    onEnter: handleApplyCustomSymbol,
+                  })
+                }
               />
             </div>
             {customSymbol.trim() && (

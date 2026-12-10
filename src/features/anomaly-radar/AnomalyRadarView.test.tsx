@@ -1179,4 +1179,26 @@ describe('AnomalyRadarView symbol-prefixed 1H liq KPIs, dust <$1 tape, single-ro
     await user.click(screen.getByRole('tab', { name: '15m' }));
     expect(await screen.findByText('ETHUSDT 合约持仓量 (OI)')).toBeInTheDocument();
   }, 15000);
+
+  it('focuses custom symbol input on Ctrl+K / / and clears input and validation error on Escape (#491)', async () => {
+    const user = userEvent.setup();
+    renderRadar(makeOverview());
+
+    const input = await screen.findByLabelText('自定义合约代码') as HTMLInputElement;
+    expect(input).not.toHaveFocus();
+
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(input).toHaveFocus();
+
+    await user.type(input, 'BAD!!{Enter}');
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(input.value).toBe('');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(input).not.toHaveFocus();
+
+    await user.keyboard('/');
+    expect(input).toHaveFocus();
+  }, 15000);
 });

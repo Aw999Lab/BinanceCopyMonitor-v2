@@ -27,6 +27,178 @@ export function hasModifierKey(ev: KeyboardLikeEvent): boolean {
   return Boolean(ev.ctrlKey || ev.metaKey || ev.altKey);
 }
 
+/** Returns true when keyboard focus/target is an editable text control. */
+export function isEditableKeyboardTarget(el: Element | null): boolean {
+  if (!el) return false;
+  const tagName = el.tagName?.toUpperCase();
+  if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
+    return true;
+  }
+  const htmlEl = el as HTMLElement;
+  if (htmlEl.isContentEditable === true) {
+    return true;
+  }
+  return typeof el.closest === 'function' ? Boolean(el.closest('[contenteditable="true"]')) : false;
+}
+
+const INTERACTIVE_KEY_TARGET_SELECTOR = [
+  'button',
+  'a[href]',
+  'summary',
+  '[role="button"]',
+  '[role="tab"]',
+  '[role="link"]',
+  '[role="menuitem"]',
+  '[role="checkbox"]',
+  '[role="switch"]',
+  '[role="radio"]',
+  '[role="slider"]',
+  '[role="tablist"]',
+  '.diamond-slider',
+].join(', ');
+
+/**
+ * Returns true when focus/event target is an interactive widget (inputs, buttons, links, tabs,
+ * sliders, or focusable table rows) so page-level single-key shortcuts do not hijack native keys.
+ */
+export function isInteractiveKeyTarget(
+  el: Element | null,
+  exemptContainer?: Element | null,
+): boolean {
+  if (!el) return false;
+  if (isEditableKeyboardTarget(el)) {
+    return true;
+  }
+  if (typeof el.closest !== 'function') {
+    return false;
+  }
+  if (el.closest(INTERACTIVE_KEY_TARGET_SELECTOR)) {
+    return true;
+  }
+  const focusableAncestor = el.closest('[tabindex]:not([tabindex="-1"])');
+  return Boolean(focusableAncestor && focusableAncestor !== exemptContainer);
+}
+
+/** Returns true when a drawer or modal dialog is open and owns keyboard focus. */
+export function hasBlockingOverlayOpen(): boolean {
+  if (typeof document === 'undefined') return false;
+  if (document.documentElement.classList.contains('bn-drawer-open')) {
+    return true;
+  }
+  return Boolean(document.querySelector('[role="dialog"], [role="alertdialog"]'));
+}
+
+/** Returns true for Ctrl+K / Cmd+K global search focus shortcut. */
+export function isGlobalSearchShortcut(
+  ev: KeyboardLikeEvent & { key: string; shiftKey?: boolean },
+): boolean {
+  return Boolean(
+    (ev.ctrlKey || ev.metaKey) &&
+      !ev.altKey &&
+      !ev.shiftKey &&
+      ev.key.toLowerCase() === 'k',
+  );
+}
+
+/** Returns true when a global search shortcut target is outside multiline/rich-text editors. */
+export function canTriggerGlobalSearchFromTarget(targetEl: Element | null): boolean {
+  if (!targetEl) return true;
+  const tag = targetEl.tagName?.toUpperCase();
+  if (tag === 'TEXTAREA') return false;
+  if ((targetEl as HTMLElement).isContentEditable === true) return false;
+  return typeof targetEl.closest === 'function'
+    ? !targetEl.closest('[contenteditable="true"]')
+    : true;
+}
+
+/** Returns true when an input element and all of its ancestors are visible and focusable. */
+function isElementVisibleForFocus(el: HTMLInputElement): boolean {
+  if (!el.isConnected || el.disabled) return false;
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') {
+      return false;
+    }
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const style = window.getComputedStyle(cur);
+      if (style.display === 'none' || style.visibility === 'hidden') {
+        return false;
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
+/**
+ * Focuses and selects a page search/filter input on Ctrl+K / Cmd+K or '/' (when not on an
+ * interactive element), returning true if the event was handled.
+ */
+export function tryFocusSearchInput(
+  ev: KeyboardEvent,
+  inputEl: HTMLInputElement | null,
+  options: { exemptContainer?: Element | null; allowSlash?: boolean } = {},
+): boolean {
+  if (ev.defaultPrevented || isImeComposing(ev) || hasBlockingOverlayOpen()) {
+    return false;
+  }
+  const targetEl = ev.target as Element | null;
+  if (isGlobalSearchShortcut(ev)) {
+    if (!canTriggerGlobalSearchFromTarget(targetEl)) {
+      return false;
+    }
+    if (inputEl && isElementVisibleForFocus(inputEl)) {
+      ev.preventDefault();
+      inputEl.focus();
+      inputEl.select();
+      return true;
+    }
+    return false;
+  }
+  if ((options.allowSlash ?? true) && ev.key === '/' && !hasModifierKey(ev)) {
+    if (
+      isInteractiveKeyTarget(targetEl, options.exemptContainer) ||
+      isInteractiveKeyTarget(document.activeElement, options.exemptContainer)
+    ) {
+      return false;
+    }
+    if (inputEl && isElementVisibleForFocus(inputEl)) {
+      ev.preventDefault();
+      inputEl.focus();
+      inputEl.select();
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Shared keydown handler for search/filter inputs: Escape clears active query/error and blurs,
+ * and optional Enter triggers submit action.
+ */
+export function handleSearchInputKeyDown(
+  ev: ReactKeyboardEvent<HTMLInputElement>,
+  options: {
+    hasValue: boolean;
+    onClear: () => void;
+    onEnter?: () => void;
+  },
+): void {
+  if (isImeComposing(ev)) return;
+  if (ev.key === 'Escape') {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (options.hasValue) {
+      options.onClear();
+    }
+    ev.currentTarget.blur();
+    return;
+  }
+  if (ev.key === 'Enter' && !hasModifierKey(ev) && options.onEnter) {
+    options.onEnter();
+  }
+}
+
 /**
  * Builds keyboard and accessibility props for clickable data-table rows so pure keyboard users
  * can focus the row (`Tab`) and activate it (`Enter` / `Space`) without altering table layout.

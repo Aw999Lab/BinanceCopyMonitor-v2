@@ -1,4 +1,4 @@
-import { memo, Suspense, type RefObject, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, Suspense, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { formatDeliveredChannelsZh, formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   AppSettings,
@@ -24,10 +24,14 @@ import { lazyWithRetry } from '../../design-system/lazyWithRetry';
 import { canvasFont } from '../../design-system/fonts';
 import { getLruMapEntry, setLruMapEntry } from '../../utils/lruCache';
 import {
+  handleSearchInputKeyDown,
   handleTablistKeyDown,
+  hasBlockingOverlayOpen,
   hasModifierKey,
   interactiveRowProps,
+  isInteractiveKeyTarget,
   isImeComposing,
+  tryFocusSearchInput,
 } from '../../design-system/a11y';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { prefersReducedMotion } from '../../utils/scroll';
@@ -280,6 +284,8 @@ export interface FuturesViewPrefs {
   fitTraderOverlay: boolean;
   showLiqOverlay: boolean;
   fitAllLiqBands: boolean;
+  crosshairEnabled?: boolean;
+  showMaLines?: boolean;
   midTab: 'anomaly' | 'trades';
   depthMode: 'both' | 'bid' | 'ask';
   tickMult: number;
@@ -2346,8 +2352,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [hoveringPriceAxis, setHoveringPriceAxis] = useState<boolean>(false);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [hoverY, setHoverY] = useState<number | null>(null);
-  const [crosshairEnabled, setCrosshairEnabled] = useState<boolean>(true);
-  const [showMaLines, setShowMaLines] = useState<boolean>(true);
+  const [crosshairEnabled, setCrosshairEnabled] = useState<boolean>(
+    initialViewPrefs?.crosshairEnabled ?? true,
+  );
+  const [showMaLines, setShowMaLines] = useState<boolean>(
+    initialViewPrefs?.showMaLines ?? true,
+  );
 
   const [initialCopySizerPrefs] = useState<CopySizerPrefs>(() =>
     storageProfileReady ? loadCopySizerPrefs(storageProfile) : { ...DEFAULT_COPY_SIZER_PREFS },
@@ -2491,10 +2501,19 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   } | null>(null);
   const visibleCountRef = useRef<number>(visibleCount);
   visibleCountRef.current = visibleCount;
+  const panOffsetRef = useRef<number>(panOffset);
+  panOffsetRef.current = panOffset;
+  const hoverIdxRef = useRef<number | null>(hoverIdx);
+  hoverIdxRef.current = hoverIdx;
+  const hoverSourceRef = useRef<'mouse' | 'keyboard'>('mouse');
   const priceScaleFactorRef = useRef<number>(priceScaleFactor);
   priceScaleFactorRef.current = priceScaleFactor;
   const klinesLengthRef = useRef<number>(klines.length);
   klinesLengthRef.current = klines.length;
+  const activeSymbolRef = useRef<string>(activeSymbolNorm);
+  activeSymbolRef.current = activeSymbolNorm;
+  const onChangeSymbolRef = useRef(onChangeSymbol);
+  onChangeSymbolRef.current = onChangeSymbol;
   const dragRef = useRef<{
     dragging: boolean;
     mode: 'pan' | 'y-zoom';
@@ -2577,6 +2596,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     fitTraderOverlay,
     showLiqOverlay,
     fitAllLiqBands,
+    crosshairEnabled,
+    showMaLines,
     midTab,
     depthMode,
     tickMult,
@@ -2627,6 +2648,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     fitTraderOverlay,
     showLiqOverlay,
     fitAllLiqBands,
+    crosshairEnabled,
+    showMaLines,
     midTab,
     depthMode,
     tickMult,
@@ -3566,6 +3589,33 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     [closedVisibleBars, hasLiveTailInView, tailBar],
   );
   const visibleBarsCount = visibleBars.length;
+  const symbolCycleList = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushSym = (raw: string | null | undefined) => {
+      if (!raw) return;
+      const mapped = mapSymbolToUsdmChart(raw) ?? raw.toUpperCase();
+      if (!mapped || seen.has(mapped)) return;
+      seen.add(mapped);
+      out.push(mapped);
+    };
+    for (const sym of QUICK_FUTURES_SYMBOLS) {
+      pushSym(sym);
+    }
+    for (const w of watchedTraders) {
+      const snap = traderSnapshots[w.portfolio_id];
+      if (!snap) continue;
+      for (const pos of snap.positions) {
+        pushSym(pos.symbol);
+      }
+    }
+    pushSym(activeSymbolNorm);
+    return out;
+  }, [watchedTraders, traderSnapshots, activeSymbolNorm]);
+  const symbolCycleListRef = useRef<string[]>(symbolCycleList);
+  symbolCycleListRef.current = symbolCycleList;
+  const visibleBarsRef = useRef<KlineBar[]>(visibleBars);
+  visibleBarsRef.current = visibleBars;
 
   const prefixMa7 = useMemo(() => computeSmaSeries(closedBars, 7), [closedBars]);
   const prefixMa25 = useMemo(() => computeSmaSeries(closedBars, 25), [closedBars]);
@@ -3675,6 +3725,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const showEmptyChartLoading = visibleBarsCount === 0 && loadingChart;
   const effectiveChartHeight =
     chartViewportSize?.height || canvasRef.current?.clientHeight || getDefaultChartHeight();
+  const effectiveChartHeightRef = useRef<number>(effectiveChartHeight);
+  effectiveChartHeightRef.current = effectiveChartHeight;
   const activeTraderOverlayLines = showTraderOverlay ? traderOverlayLines : EMPTY_TRADER_OVERLAY_LINES;
   const scaleLiqBands = showLiqOverlay && fitAllLiqBands ? liquidationBands : EMPTY_LIQ_BANDS;
   const chartScale = useMemo(() => {
@@ -3707,6 +3759,20 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     scaleLiqBands,
     priceScaleFactor,
   ]);
+  const chartScaleRef = useRef(chartScale);
+  chartScaleRef.current = chartScale;
+
+  useLayoutEffect(() => {
+    if (hoverSourceRef.current !== 'keyboard' || hoverIdx === null) return;
+    const bar = visibleBars[hoverIdx];
+    if (!bar) return;
+    const nextY = chartScale
+      ? Math.min(chartScale.plotBot, Math.max(chartScale.topPad, chartScale.priceToY(bar.close)))
+      : Math.round((effectiveChartHeight || getDefaultChartHeight()) * 0.45);
+    if (Number.isFinite(nextY) && (hoverY === null || Math.abs(hoverY - nextY) >= 0.5)) {
+      setHoverY(nextY);
+    }
+  }, [hoverIdx, visibleBars, chartScale, effectiveChartHeight, hoverY]);
   const outOfViewportTraderBadges = useMemo(() => {
     if (!showTraderOverlay || !chartScale || activeTraderOverlayLines.length === 0) return [];
     return summarizeOutOfViewportTraderOverlays({
@@ -3913,47 +3979,75 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const isInteractiveKeyTarget = (el: Element | null): boolean => {
-      if (!el) return false;
-      const tagName = el.tagName?.toUpperCase();
-      if (
-        tagName === 'INPUT' ||
-        tagName === 'TEXTAREA' ||
-        tagName === 'SELECT' ||
-        (el as HTMLElement).isContentEditable === true
-      ) {
-        return true;
+    const computeHoverYForBar = (bar: KlineBar | undefined): number | null => {
+      if (!bar) return null;
+      const scale = chartScaleRef.current;
+      if (scale) {
+        const rawY = scale.priceToY(bar.close);
+        if (Number.isFinite(rawY)) {
+          return Math.min(scale.plotBot, Math.max(scale.topPad, rawY));
+        }
       }
-      return typeof el.closest === 'function'
-        ? Boolean(el.closest('.diamond-slider, [role="slider"], [role="tablist"]'))
-        : false;
+      return Math.round((effectiveChartHeightRef.current || getDefaultChartHeight()) * 0.45);
     };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.defaultPrevented || isImeComposing(ev) || hasModifierKey(ev)) return;
-      if (document.documentElement.classList.contains('bn-drawer-open')) return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
-
       if (
-        isInteractiveKeyTarget(ev.target as Element | null) ||
-        isInteractiveKeyTarget(document.activeElement)
+        tryFocusSearchInput(ev, symSearchInputRef.current, {
+          exemptContainer: chartContainerRef.current,
+        })
+      ) {
+        return;
+      }
+      if (ev.defaultPrevented || isImeComposing(ev) || hasModifierKey(ev)) return;
+      if (hasBlockingOverlayOpen()) return;
+
+      const chartEl = chartContainerRef.current;
+      if (
+        isInteractiveKeyTarget(ev.target as Element | null, chartEl) ||
+        isInteractiveKeyTarget(document.activeElement, chartEl)
       ) {
         return;
       }
 
-      if (ev.key === '/') {
+      const isChartFocused =
+        chartEl !== null &&
+        (document.activeElement === chartEl || ev.target === chartEl);
+
+      if (ev.key === 'Escape' && isChartFocused && hoverIdxRef.current !== null) {
         ev.preventDefault();
-        symSearchInputRef.current?.focus();
-        symSearchInputRef.current?.select();
+        ev.stopPropagation();
+        hoverSourceRef.current = 'mouse';
+        setHoverIdx(null);
+        setHoverY(null);
         return;
       }
 
       if (ev.key === 'ArrowLeft') {
         ev.preventDefault();
+        const len = klinesLengthRef.current;
+        const count = Math.min(len, sanitizeVisibleCount(visibleCountRef.current));
+        const maxOff = Math.max(0, len - count);
+        if (isChartFocused) {
+          const bars = visibleBarsRef.current;
+          if (bars.length === 0) return;
+          hoverSourceRef.current = 'keyboard';
+          const cur = hoverIdxRef.current;
+          if (cur === null) {
+            const targetIdx = bars.length - 1;
+            setHoverIdx(targetIdx);
+            setHoverY(computeHoverYForBar(bars[targetIdx]));
+          } else if (cur > 0) {
+            const targetIdx = cur - 1;
+            setHoverIdx(targetIdx);
+            setHoverY(computeHoverYForBar(bars[targetIdx]));
+          } else if (panOffsetRef.current < maxOff) {
+            setPanOffset((prev) => Math.min(maxOff, prev + 1));
+            setHoverIdx(0);
+          }
+          return;
+        }
         setPanOffset((prev) => {
-          const len = klinesLengthRef.current;
-          const count = Math.min(len, Math.max(12, visibleCountRef.current));
-          const maxOff = Math.max(0, len - count);
-          const step = Math.max(2, Math.round(count / 10));
+          const step = Math.max(2, Math.round(Math.max(12, count) / 10));
           return Math.min(maxOff, prev + step);
         });
         return;
@@ -3961,11 +4055,29 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       if (ev.key === 'ArrowRight') {
         ev.preventDefault();
+        const len = klinesLengthRef.current;
+        const count = Math.min(len, sanitizeVisibleCount(visibleCountRef.current));
+        const maxOff = Math.max(0, len - count);
+        if (isChartFocused) {
+          const bars = visibleBarsRef.current;
+          if (bars.length === 0) return;
+          hoverSourceRef.current = 'keyboard';
+          const cur = hoverIdxRef.current;
+          if (cur === null) {
+            setHoverIdx(0);
+            setHoverY(computeHoverYForBar(bars[0]));
+          } else if (cur < bars.length - 1) {
+            const targetIdx = cur + 1;
+            setHoverIdx(targetIdx);
+            setHoverY(computeHoverYForBar(bars[targetIdx]));
+          } else if (panOffsetRef.current > 0) {
+            setPanOffset((prev) => Math.max(0, prev - 1));
+            setHoverIdx(bars.length - 1);
+          }
+          return;
+        }
         setPanOffset((prev) => {
-          const len = klinesLengthRef.current;
-          const count = Math.min(len, Math.max(12, visibleCountRef.current));
-          const maxOff = Math.max(0, len - count);
-          const step = Math.max(2, Math.round(count / 10));
+          const step = Math.max(2, Math.round(Math.max(12, count) / 10));
           return Math.max(0, Math.min(maxOff, prev) - step);
         });
         return;
@@ -3983,17 +4095,67 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         return;
       }
 
+      if (ev.key === 'Home') {
+        ev.preventDefault();
+        const len = klinesLengthRef.current;
+        const count = Math.min(len, sanitizeVisibleCount(visibleCountRef.current));
+        const maxOff = Math.max(0, len - count);
+        setPanOffset(maxOff);
+        if (isChartFocused && hoverIdxRef.current !== null && len > 0) {
+          hoverSourceRef.current = 'keyboard';
+          setHoverIdx(0);
+        }
+        return;
+      }
+
       if (ev.key === 'End') {
         ev.preventDefault();
         setPanOffset(0);
+        if (isChartFocused && hoverIdxRef.current !== null) {
+          hoverSourceRef.current = 'keyboard';
+          const bars = visibleBarsRef.current;
+          setHoverIdx(Math.max(0, bars.length - 1));
+        }
         return;
       }
 
       if (ev.key === '0') {
         ev.preventDefault();
+        hoverSourceRef.current = 'mouse';
         setPanOffset(0);
         setVisibleCount(80);
         setPriceScaleFactor(1);
+        setHoverIdx(null);
+        setHoverY(null);
+        return;
+      }
+
+      if (ev.key === 'c' || ev.key === 'C') {
+        ev.preventDefault();
+        setCrosshairEnabled((v) => !v);
+        return;
+      }
+
+      if (ev.key === 'm' || ev.key === 'M') {
+        ev.preventDefault();
+        setShowMaLines((v) => !v);
+        return;
+      }
+
+      if (ev.key === '[' || ev.key === ']') {
+        const list = symbolCycleListRef.current;
+        if (list.length > 1) {
+          ev.preventDefault();
+          const curIdx = list.indexOf(activeSymbolRef.current);
+          const delta = ev.key === ']' ? 1 : -1;
+          const nextIdx =
+            curIdx === -1 ? 0 : (curIdx + delta + list.length) % list.length;
+          const nextSym = list[nextIdx];
+          if (nextSym && nextSym !== activeSymbolRef.current) {
+            setSymbolInputError(null);
+            onChangeSymbolRef.current(nextSym);
+          }
+        }
         return;
       }
 
@@ -5346,8 +5508,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   ref={symSearchInputRef}
                   list="futures-symbol-suggestions"
                   aria-label="输入合约代码"
-                  aria-keyshortcuts="/"
-                  title="支持简称如 SUI / BTC；快捷键：/ 聚焦搜索，Esc 失焦；1-6 切周期，0/End 回最新，←/→ 平移 K 线，+/- 缩放"
+                  aria-keyshortcuts="/ Control+k Meta+k"
+                  title="支持简称如 SUI / BTC；快捷键：Ctrl+K 或 / 聚焦搜索，Esc 清空并失焦；1-6 切周期，Home/End 最旧/最新，0 重置，←/→ 平移或步进十字准星，+/- 缩放，C 准星，M 均线，[/] 轮换合约"
                   placeholder="搜合约 SUIUSDT"
                   className="sym-header-search-input"
                   value={customSymInput}
@@ -5355,14 +5517,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     setCustomSymInput(e.target.value);
                     if (symbolInputError) setSymbolInputError(null);
                   }}
-                  onKeyDown={(e) => {
-                    if (isImeComposing(e)) return;
-                    if (e.key === 'Escape') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      e.currentTarget.blur();
-                    }
-                  }}
+                  onKeyDown={(e) =>
+                    handleSearchInputKeyDown(e, {
+                      hasValue: Boolean(customSymInput || symbolInputError),
+                      onClear: () => {
+                        setCustomSymInput('');
+                        setSymbolInputError(null);
+                      },
+                    })
+                  }
                 />
                 <datalist id="futures-symbol-suggestions">
                   {SUGGESTED_FUTURES_SYMBOLS.map((sym) => (
@@ -5526,9 +5689,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             }}
           >
             <div style={{ display: 'flex', gap: 6 }}>
-              <button type="button" className="bn-pill-tab active">
+              <span className="bn-pill-tab active">
                 图表
-              </button>
+              </span>
               <button type="button" className="bn-pill-tab" onClick={() => onNavigateData(activeSymbolNorm)}>
                 查看数据与异动
               </button>
@@ -5741,6 +5904,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             </div>
             <div
               ref={chartContainerRef}
+              tabIndex={0}
+              role="application"
+              aria-roledescription="交互式 K 线图"
+              aria-label={`${activeSymbolNorm} ${interval} K 线图，支持方向键步进十字准星、Home/End 跳转、+/- 缩放、C 准星、M 均线`}
+              className="futures-chart-interactive"
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  setHoverIdx(null);
+                  setHoverY(null);
+                }
+              }}
               style={{
                 position: 'relative',
                 width: '100%',
@@ -5816,6 +5990,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 setHoveringPriceAxis(false);
               }}
               onMouseMove={(e) => {
+                hoverSourceRef.current = 'mouse';
                 const rect = (canvasRef.current ?? e.currentTarget).getBoundingClientRect();
                 const plotW = Math.max(120, rect.width - 72);
                 const { candlePlotW } = computeChartPlotGeometry(plotW);

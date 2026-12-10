@@ -18,6 +18,7 @@ import { FuturesWorkspaceView } from '../features/futures/FuturesWorkspaceView';
 import { NotificationAndNetDrawer } from '../features/settings/NotificationAndNetDrawer';
 import { SquareView } from '../features/square/SquareView';
 import { AutoStrategyView } from '../features/strategy/AutoStrategyView';
+import { tryFocusSearchInput } from './a11y';
 import { HelpTip } from './HelpTip';
 import './tokens.css';
 
@@ -510,4 +511,24 @@ describe('Accessibility & keyboard navigation (#255)', () => {
     expect(mobileTabs).toHaveLength(4);
     expect(mobileTabs[1]).toHaveAttribute('aria-selected', 'true');
   }, 15_000);
+
+  it('ignores hidden/display-none search inputs in tryFocusSearchInput so Ctrl+K and / are not swallowed (#491)', () => {
+    const wrapper = document.createElement('div');
+    wrapper.style.display = 'none';
+    const hiddenInput = document.createElement('input');
+    wrapper.appendChild(hiddenInput);
+    document.body.appendChild(wrapper);
+    try {
+      const evCtrlK = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true });
+      expect(tryFocusSearchInput(evCtrlK, hiddenInput)).toBe(false);
+      expect(evCtrlK.defaultPrevented).toBe(false);
+      expect(hiddenInput).not.toHaveFocus();
+
+      const evSlash = new KeyboardEvent('keydown', { key: '/', cancelable: true });
+      expect(tryFocusSearchInput(evSlash, hiddenInput)).toBe(false);
+      expect(evSlash.defaultPrevented).toBe(false);
+    } finally {
+      wrapper.remove();
+    }
+  });
 });

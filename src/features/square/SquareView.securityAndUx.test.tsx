@@ -549,4 +549,81 @@ describe('SquareView security, detail images, cross-tab coin filter, live ticker
     expect(await screen.findByText(/图片加载失败/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '关闭' }));
   }, 15000);
+
+  it('supports Ctrl+K / / filter focus, Escape filter clear, and Escape detail return without breaking lightbox Escape (#491)', async () => {
+    const user = userEvent.setup();
+    const postWithImage: SquarePost = {
+      ...DEMO_SQUARE_POSTS[0],
+      id: 'sq-491-detail',
+      title: '键盘回归测试帖',
+      body: '正文中包含以太坊策略说明。',
+      images: ['https://public.bnbstatic.com/test-491.png'],
+    };
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [postWithImage],
+        has_more: false,
+        fetched_at_ms: 1,
+      }),
+      getSquareComments: vi.fn().mockResolvedValue({
+        comments: [],
+        has_more: false,
+      }),
+    };
+
+    render(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+        proxyMode={{ kind: 'direct_first_auto' }}
+      />,
+    );
+
+    await screen.findByText('键盘回归测试帖');
+    const filterInput = screen.getByLabelText('筛选广场动态') as HTMLInputElement;
+
+    // Ctrl+K focuses filter, typing filters, Escape clears + blurs
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(filterInput).toHaveFocus();
+    await user.type(filterInput, '不存在的关键词');
+    await waitFor(() => {
+      expect(screen.queryByText('键盘回归测试帖')).not.toBeInTheDocument();
+    });
+
+    await user.keyboard('{Escape}');
+    expect(filterInput.value).toBe('');
+    expect(filterInput).not.toHaveFocus();
+    expect(await screen.findByText('键盘回归测试帖')).toBeInTheDocument();
+
+    // '/' focuses filter when not inside an input
+    await user.keyboard('/');
+    expect(filterInput).toHaveFocus();
+    await user.keyboard('{Escape}');
+
+    // Open post detail -> open lightbox -> first Escape closes lightbox ONLY -> second Escape returns to feed
+    await user.click(screen.getByText('键盘回归测试帖'));
+    const backBtn = await screen.findByRole('button', { name: '← 返回广场' });
+
+    const thumbBtn = await screen.findByRole('button', { name: '查看大图 1' });
+    await user.click(thumbBtn);
+    expect(await screen.findByRole('dialog', { name: '广场图片预览' })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '广场图片预览' })).not.toBeInTheDocument();
+    });
+    expect(backBtn).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '← 返回广场' })).not.toBeInTheDocument();
+    });
+  }, 15000);
 });

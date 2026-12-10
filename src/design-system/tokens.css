@@ -1482,7 +1482,8 @@ html.bn-drawer-open body {
 }
 
 .bn-tbl-row-interactive:focus-visible,
-.ar-oi-chart-interactive:focus-visible {
+.ar-oi-chart-interactive:focus-visible,
+.futures-chart-interactive:focus-visible {
   outline: 2px solid var(--color-PrimaryYellow);
   outline-offset: -2px;
 }
