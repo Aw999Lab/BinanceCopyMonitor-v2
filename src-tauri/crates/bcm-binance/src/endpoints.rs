@@ -2223,7 +2223,7 @@ mod proxy_client_tests {
     #[tokio::test]
     async fn test_http_clients_disable_redirects_to_prevent_header_and_ssrf_leaks() {
         use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2233,10 +2233,13 @@ mod proxy_client_tests {
         let target_hit_flag = target_hit.clone();
         let target_srv = tokio::spawn(async move {
             while let Ok((mut sock, _)) = target_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
                 target_hit_flag.store(true, AtomicOrdering::SeqCst);
                 let _ = sock
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
                     .await;
+                let _ = sock.shutdown().await;
             }
         });
 
@@ -2246,10 +2249,13 @@ mod proxy_client_tests {
         let redir_addr = redir_listener.local_addr().expect("redir addr");
         let redir_srv = tokio::spawn(async move {
             while let Ok((mut sock, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
                 let resp = format!(
                     "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
             }
         });
 
