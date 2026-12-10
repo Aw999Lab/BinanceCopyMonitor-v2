@@ -3758,7 +3758,12 @@ impl AppCoreState {
             let Ok(_exec_permit) = state_bg.alert_dispatch_sem.acquire().await else {
                 return;
             };
-            let _ = state_bg.dispatch_and_record_alert(&event).await;
+            if let Err(err) = state_bg.dispatch_and_record_alert(&event).await {
+                eprintln!(
+                    "[bcm-app] dispatch_and_record_alert failed (id={}, category={:?}): {err}",
+                    event.id, event.category
+                );
+            }
         });
     }
 
@@ -5126,7 +5131,9 @@ fn perform_windows_update_before_exit<R: tauri::Runtime>(
         let storage = state.active_storage();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            let _ = storage.wal_checkpoint_truncate();
+            if let Err(err) = storage.wal_checkpoint_truncate() {
+                eprintln!("[bcm-app] pre-update WAL checkpoint failed: {err}");
+            }
             let _ = tx.send(());
         });
         let _ = rx.recv_timeout(Duration::from_millis(800));

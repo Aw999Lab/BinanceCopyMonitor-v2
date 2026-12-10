@@ -2874,6 +2874,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       })
       .catch((err) => {
         console.warn('[bcm] futures onDerivativesOverviewUpdated subscribe failed:', err);
+        if (active) {
+          setDerivErrorState((prev) =>
+            prev ?? {
+              symbol: effectSym,
+              message: `衍生品推送订阅失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
+            },
+          );
+        }
       });
 
     let unlistenMarkPrice: (() => void) | undefined;
@@ -2899,6 +2907,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       })
       .catch((err) => {
         console.warn('[bcm] onFuturesMarkPriceUpdate subscribe failed:', err);
+        if (active) setStreamStale(true);
       });
 
     return () => {
@@ -3172,6 +3181,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       })
       .catch((err) => {
         console.warn('[bcm] onFuturesKlineUpdate subscribe failed:', err);
+        if (mounted) setStreamStale(true);
       });
 
     void bridge
@@ -3190,6 +3200,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       })
       .catch((err) => {
         console.warn('[bcm] onFuturesDepthUpdate subscribe failed:', err);
+        if (mounted) setStreamStale(true);
       });
 
     void bridge
@@ -3221,6 +3232,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       })
       .catch((err) => {
         console.warn('[bcm] onFuturesTradeTick subscribe failed:', err);
+        if (mounted) setStreamStale(true);
       });
 
     void bridge
@@ -3251,6 +3263,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       })
       ?.catch((err) => {
         console.warn('[bcm] onFuturesWsStatus subscribe failed:', err);
+        if (mounted) setStreamStale(true);
       });
 
     void bridge
@@ -3305,6 +3318,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       })
       ?.catch((err) => {
         console.warn('[bcm] onFuturesMarketBackfill subscribe failed:', err);
+        if (mounted) setStreamStale(true);
       });
 
     return () => {

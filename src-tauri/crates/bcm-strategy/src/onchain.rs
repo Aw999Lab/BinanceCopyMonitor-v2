@@ -1342,12 +1342,7 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
         });
     }
 
-    let mut candidates = Vec::new();
-    while let Some(res) = join_set.join_next().await {
-        if let Ok(cand) = res {
-            candidates.push(cand);
-        }
-    }
+    let mut candidates = collect_audit_join_set(&mut join_set).await?;
 
     candidates.sort_by(|a, b| {
         b.audit
@@ -1475,6 +1470,31 @@ fn parse_rugcheck_token2022_extensions(json: &Value) -> (f64, bool, bool, Vec<St
         flags.push(format!("Token-2022 转账税过高 ({transfer_fee_pct:.1}% > 10%)"));
     }
     (transfer_fee_pct, blocked, non_transferable, flags)
+}
+
+async fn collect_audit_join_set(
+    join_set: &mut tokio::task::JoinSet<GoldenDogCandidate>,
+) -> Result<Vec<GoldenDogCandidate>, String> {
+    let mut candidates = Vec::new();
+    let mut first_join_err: Option<String> = None;
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(cand) => candidates.push(cand),
+            Err(join_err) => {
+                let err_str = join_err.to_string();
+                eprintln!("[bcm-strategy] onchain token audit task failed/panicked: {err_str}");
+                if first_join_err.is_none() {
+                    first_join_err = Some(err_str);
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        if let Some(err) = first_join_err {
+            return Err(format!("链上代币安全审计子任务异常中断: {err}"));
+        }
+    }
+    Ok(candidates)
 }
 
 async fn fetch_rugcheck_audit(
@@ -2898,6 +2918,21 @@ mod tests {
         assert!(
             (port.open_positions[0].current_price_usd - pos.current_price_usd).abs() < 1e-9,
             "mark_to_market must ignore bare address keys without chain prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_collect_audit_join_set_propagates_all_task_panics_instead_of_empty() {
+        let mut js: tokio::task::JoinSet<GoldenDogCandidate> = tokio::task::JoinSet::new();
+        js.spawn(async move {
+            panic!("simulated audit panic");
+        });
+        let err = collect_audit_join_set(&mut js)
+            .await
+            .expect_err("all-panicked join_set must return Err instead of empty Vec");
+        assert!(
+            err.contains("审计子任务异常中断"),
+            "expected structured panic error message, got: {err}"
         );
     }
 }

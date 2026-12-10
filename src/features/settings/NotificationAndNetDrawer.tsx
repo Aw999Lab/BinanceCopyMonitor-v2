@@ -180,10 +180,16 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const [customProxyDraftSelected, setCustomProxyDraftSelected] = useState(false);
   const [cooldownText, setCooldownText] = useState(String(settings.phone_cooldown_secs));
   const [confirmingInstall, setConfirmingInstall] = useState(false);
+  const [openReleaseError, setOpenReleaseError] = useState<string | null>(null);
+  const openReleaseSeqRef = useRef(0);
 
   useEffect(() => {
     if (!open || activeTab !== 'update' || !updateInfo?.update_available || installingUpdate) {
       setConfirmingInstall(false);
+    }
+    if (!open || activeTab !== 'update') {
+      openReleaseSeqRef.current += 1;
+      setOpenReleaseError(null);
     }
   }, [open, activeTab, updateInfo?.update_available, installingUpdate]);
 
@@ -2506,12 +2512,39 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                         ? { flex: 1, minWidth: 160 }
                         : undefined
                     }
-                    onClick={() => void bridge.openExternalUrl(safeReleaseUrl)}
+                    onClick={() => {
+                      const openSeq = ++openReleaseSeqRef.current;
+                      setOpenReleaseError(null);
+                      void bridge.openExternalUrl(safeReleaseUrl).catch((err) => {
+                        console.warn('[bcm] openExternalUrl failed:', err);
+                        if (openSeq === openReleaseSeqRef.current) {
+                          setOpenReleaseError(
+                            `无法调用系统浏览器打开下载页：${formatUserErrorZh(err, { proxyMode: settings.proxy_mode })}`,
+                          );
+                        }
+                      });
+                    }}
                   >
                     前往 GitHub Releases 下载
                   </button>
                 )}
               </div>
+              {openReleaseError && (
+                <div
+                  role="alert"
+                  style={{
+                    background: 'rgba(246, 70, 93, 0.12)',
+                    border: '1px solid var(--color-Sell)',
+                    borderRadius: 8,
+                    padding: '8px 12px',
+                    color: 'var(--color-Sell)',
+                    fontSize: 12,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  {openReleaseError}
+                </div>
+              )}
             </div>
           </div>
         )}

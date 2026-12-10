@@ -139,4 +139,49 @@ describe('scripts/check-invariants.mjs', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('catches multiline/long-callback critical IPC empty catches, JSX closing tag safety, and expanded IPC names (#413)', () => {
+    const pad = 'const x = "'.concat('a'.repeat(520), '";');
+    const root = makeTmpRepo({
+      'src/features/futures/View.tsx': [
+        'void bridge',
+        '  .onFuturesKlineUpdate((upd) => {',
+        `    ${pad}`,
+        '    return upd;',
+        '  })',
+        '  .then(',
+        '    (fn) => {',
+        `      ${pad}`,
+        '      return fn;',
+        '    },',
+        '    () => {},',
+        '  )',
+        '  .catch(() => {});',
+        'void bridge.onFuturesWsStatus?.((st) => { return st; })?.then((fn) => fn, () => {});',
+        'void bridge',
+        '  .getFuturesWsStatus?.()',
+        '  .then((s) => s)',
+        '  .catch(() => {});',
+      ].join('\n'),
+      'src/features/strategy/Strat.tsx':
+        `void onStrategyStateUpdated((st) => { ${pad} return st; }).then((fn) => fn, () => {});`,
+      'src/App.tsx': [
+        'void bridge',
+        '  .getEndpointHealth()',
+        '  .then((h) => h)',
+        '  .catch(() => {});',
+        `try { ${pad} await checkAppUpdate(); } catch {}`,
+        'export const Btn = () => <div><span>x</span><button onClick={() => void bridge.getSettings().catch(() => {})}>y</button></div>;',
+      ].join('\n'),
+      'docs/subsystems/README.md': 'bcm-app\n',
+    });
+    try {
+      const violations = collectInvariantViolations(root).filter(
+        (v) => v.rule === 'critical-ipc-empty-catch',
+      );
+      expect(violations.length).toBe(8);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

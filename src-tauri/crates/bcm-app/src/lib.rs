@@ -801,11 +801,24 @@ pub fn run() {
                         _ = state_maint.shutdown.cancelled() => break,
                         _ = ticker.tick() => {
                             let storage = state_maint.active_storage();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = storage.reclaim_freelist_if_needed(64, 512);
-                                let _ = storage.wal_checkpoint_truncate();
+                            match tokio::task::spawn_blocking(move || {
+                                if let Err(err) = storage.reclaim_freelist_if_needed(64, 512) {
+                                    eprintln!("[bcm-app] periodic freelist reclaim failed: {err}");
+                                }
+                                storage.wal_checkpoint_truncate()
                             })
-                            .await;
+                            .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(err)) => {
+                                    eprintln!("[bcm-app] periodic WAL checkpoint failed: {err}");
+                                }
+                                Err(join_err) => {
+                                    eprintln!(
+                                        "[bcm-app] periodic WAL checkpoint task panicked: {join_err}"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -945,7 +958,9 @@ pub fn run() {
         if matches!(event, RunEvent::Exit) {
             if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
                 state.shutdown.cancel();
-                let _ = state.active_storage().wal_checkpoint_truncate();
+                if let Err(err) = state.active_storage().wal_checkpoint_truncate() {
+                    eprintln!("[bcm-app] exit WAL checkpoint failed: {err}");
+                }
             }
         }
     });

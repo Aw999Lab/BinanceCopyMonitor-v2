@@ -990,7 +990,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 );
               })
               .catch((err) => {
-                console.warn('[bcm] delta hydrate getTraderSnapshot failed:', err);
+                console.warn('[bcm] hydrate getTraderSnapshot from position delta failed:', err);
               })
               .finally(() => {
                 pendingDeltaHydrateRef.current.delete(delta.portfolio_id);
@@ -1190,7 +1190,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             });
         }
       })
-      .catch(() => {
+      .catch((err) => {
+        console.warn('[bcm] getRuntimeProfile failed:', err);
         if (!mounted) return;
         setActiveRuntimeStorageProfile(null);
         setRuntimeProfileLoaded(true);
@@ -1441,6 +1442,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               })
               .catch((err) => {
                 console.warn('[bcm] proxy-switch checkAppUpdate failed:', err);
+                if (checkSeq === updateCheckSeqRef.current) {
+                  setUpdateError(formatUserErrorZh(err, { proxyMode: next.proxy_mode }));
+                }
               })
               .finally(() => {
                 if (isMountedRef.current && checkSeq === updateCheckSeqRef.current) {
