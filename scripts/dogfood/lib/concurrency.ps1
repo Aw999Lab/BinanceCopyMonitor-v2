@@ -280,7 +280,9 @@ function Write-SandboxInstance {
         [string]$RepoRoot,
         [int]$ProcessId,
         [int]$Port,
-        [string]$ExePath
+        [string]$ExePath,
+        [string]$StdoutLog = "",
+        [string]$StderrLog = ""
     )
     $instPath = Get-SandboxInstancePath -RepoRoot $RepoRoot
     $payload = [ordered]@{
@@ -289,7 +291,129 @@ function Write-SandboxInstance {
         exe_path = $ExePath
         started_at = (Get-Date).ToUniversalTime().ToString("o")
     }
+    if (-not [string]::IsNullOrWhiteSpace($StdoutLog)) {
+        $payload["stdout_log"] = $StdoutLog
+    }
+    if (-not [string]::IsNullOrWhiteSpace($StderrLog)) {
+        $payload["stderr_log"] = $StderrLog
+    }
     Write-Utf8Atomic -Path $instPath -Content ($payload | ConvertTo-Json)
+}
+
+function Get-RecentCrashEvents {
+    param(
+        [string]$TargetExeName = "binance-copy-monitor.exe",
+        [datetime]$Since = (Get-Date).AddMinutes(-15)
+    )
+    if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) {
+        return @()
+    }
+    $events = @()
+    try {
+        $raw = Get-WinEvent -FilterHashtable @{
+            LogName = 'Application'
+            StartTime = $Since
+        } -ErrorAction SilentlyContinue | Where-Object {
+            ($_.ProviderName -in @('Application Error', 'Windows Error Reporting', '.NET Runtime')) -and
+            ($_.Message -match [regex]::Escape($TargetExeName) -or $_.Message -match 'binance-copy-monitor')
+        } | Select-Object -First 5
+        foreach ($ev in $raw) {
+            $events += "[$($ev.TimeCreated.ToString('o'))] $($ev.ProviderName) (Id=$($ev.Id)): $($ev.Message -replace '\s+', ' ')"
+        }
+    } catch {
+        Write-Warning ("Get-RecentCrashEvents failed: {0}" -f $_)
+    }
+    return $events
+}
+
+function Get-SandboxExitDiagnostics {
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [int]$Port = 9333
+    )
+    $inst = Get-SandboxInstance -RepoRoot $RepoRoot
+    $lastPid = if ($inst -and $inst.pid) { [int]$inst.pid } else { 0 }
+    $exePath = if ($inst -and $inst.exe_path) { [string]$inst.exe_path } else { "" }
+    $stderrPath = if ($inst -and ($inst.PSObject.Properties.Name -contains 'stderr_log')) { [string]$inst.stderr_log } else { "" }
+    $stdoutPath = if ($inst -and ($inst.PSObject.Properties.Name -contains 'stdout_log')) { [string]$inst.stdout_log } else { "" }
+
+    $panicPattern = "panicked at|there is no reactor running|fatal runtime error"
+    $stderrFull = ""
+    $stderrTail = ""
+    $panicSnippet = ""
+    if ($stderrPath -and (Test-Path -LiteralPath $stderrPath)) {
+        try {
+            $stderrFull = [string](Get-Content -LiteralPath $stderrPath -Raw -ErrorAction SilentlyContinue)
+            $errLines = @($stderrFull -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($errLines.Count -gt 0) {
+                $panicIdx = -1
+                for ($idx = $errLines.Count - 1; $idx -ge 0; $idx--) {
+                    if ($errLines[$idx] -match $panicPattern) {
+                        $panicIdx = $idx
+                        break
+                    }
+                }
+                if ($panicIdx -ge 0) {
+                    $panicSnippet = $errLines[$panicIdx].Trim()
+                }
+                $tailStart = [Math]::Max(0, $errLines.Count - 20)
+                $stderrTail = ($errLines[$tailStart..($errLines.Count - 1)] -join " | ").Trim()
+            }
+        } catch {
+            Write-Warning ("Failed to read sandbox stderr log: {0}" -f $_)
+        }
+    }
+    $stdoutTail = ""
+    if ($stdoutPath -and (Test-Path -LiteralPath $stdoutPath)) {
+        try {
+            $stdoutTail = ((Get-Content -LiteralPath $stdoutPath -Tail 12 -ErrorAction SilentlyContinue) -join " | ").Trim()
+        } catch {
+            Write-Warning ("Failed to read sandbox stdout log: {0}" -f $_)
+        }
+    }
+
+    $hasPanic = [bool]($stderrFull -match $panicPattern)
+    $since = (Get-Date).AddMinutes(-15)
+    if ($inst -and $inst.started_at) {
+        try {
+            $since = [DateTimeOffset]::Parse([string]$inst.started_at).LocalDateTime.AddSeconds(-5)
+        } catch {
+            Write-Warning ("Failed to parse sandbox started_at: {0}" -f $_)
+        }
+    }
+    $exeName = if ($exePath) { [System.IO.Path]::GetFileName($exePath) } else { "binance-copy-monitor.exe" }
+    $winEvents = @(Get-RecentCrashEvents -TargetExeName $exeName -Since $since)
+    $hasCrash = ($winEvents.Count -gt 0)
+
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $parts.Add(("Sandbox process exited during/after scenarios (port={0})" -f $Port))
+    if ($hasPanic) { $parts.Add("PanicDetected=true") }
+    if ($panicSnippet -and (-not $stderrTail.Contains($panicSnippet))) {
+        $clippedPanic = if ($panicSnippet.Length -gt 300) { $panicSnippet.Substring(0, 300) } else { $panicSnippet }
+        $parts.Add(("Panic: {0}" -f $clippedPanic))
+    }
+    if ($stderrTail) {
+        $clippedErr = if ($stderrTail.Length -gt 600) { $stderrTail.Substring($stderrTail.Length - 600) } else { $stderrTail }
+        $parts.Add(("Stderr: {0}" -f $clippedErr))
+    }
+    if ($stdoutTail) {
+        $clippedOut = if ($stdoutTail.Length -gt 350) { $stdoutTail.Substring($stdoutTail.Length - 350) } else { $stdoutTail }
+        $parts.Add(("Stdout: {0}" -f $clippedOut))
+    }
+    if ($winEvents.Count -gt 0) {
+        $parts.Add(("WindowsEventLogs: {0}" -f ($winEvents -join " ; ")))
+    }
+
+    return [pscustomobject]@{
+        LastPid = $lastPid
+        Port = $Port
+        HasPanic = $hasPanic
+        HasCrash = $hasCrash
+        StderrTail = $stderrTail
+        StdoutTail = $stdoutTail
+        WindowsEventLogs = $winEvents
+        Summary = ($parts -join " | ")
+    }
 }
 
 function Stop-SandboxProcess {
@@ -320,7 +444,7 @@ function Stop-SandboxProcess {
         }
     }
 
-    $wvPattern = "dogfood-runs[\\/]webview2-{0}" -f $Port
+    $wvPattern = "dogfood-runs[\\/]webview2-{0}(?:[\\/\s`"']|$)" -f $Port
     $wvProcs = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match $wvPattern })
     foreach ($wv in $wvProcs) {

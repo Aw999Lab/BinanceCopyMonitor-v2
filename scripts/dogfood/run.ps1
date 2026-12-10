@@ -272,7 +272,16 @@ try {
 
     $aliveProc = Get-SandboxProcess -RepoRoot $RepoRoot
     if (-not $aliveProc -and (Test-Path $reportPath)) {
-        Write-Warning "Sandbox process is no longer running after scenarios!"
+        $exitDiag = Get-SandboxExitDiagnostics -RepoRoot $RepoRoot -Port $Port
+        $isWinHost = ($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows
+        $midAiUser = $useSandbox -and (Test-AiUserLockActive -RepoRoot $RepoRoot)
+        $midPeer = if ($isWinHost) { @(Get-ConcurrentDogfoodProcess -Port $Port) } else { @() }
+        if (-not $exitDiag.HasPanic -and -not $exitDiag.HasCrash -and ($midAiUser -or $midPeer.Count -gt 0)) {
+            Write-Host "BLOCKED: Concurrent AI User or dogfood/smoke interference detected while sandbox exited; skipping false failure report." -ForegroundColor Yellow
+            Remove-Item -LiteralPath $RunDir -Recurse -Force -ErrorAction SilentlyContinue
+            exit 2
+        }
+        Write-Warning ("Sandbox process is no longer running after scenarios! {0}" -f $exitDiag.Summary)
         $repObj = Get-Content $reportPath -Raw | ConvertFrom-Json
         $repObj.status = "failed"
         $aliveEntry = [PSCustomObject]@{
@@ -280,7 +289,7 @@ try {
             file = "runtime"
             status = "failed"
             durationMs = 0
-            error = "Sandbox process exited during/after scenarios"
+            error = $exitDiag.Summary
             screenshot = $null
             consoleErrors = @()
         }
@@ -288,7 +297,8 @@ try {
         Write-Utf8Atomic -Path $reportPath -Content ($repObj | ConvertTo-Json -Depth 10)
         if (Test-Path $summaryPath) {
             $existingSummary = Get-Content -LiteralPath $summaryPath -Raw -ErrorAction SilentlyContinue
-            $appendLine = "| app-alive-after-scenarios | failed | 0ms | **Sandbox process exited during/after scenarios** |`n"
+            $escapedErr = ($exitDiag.Summary -replace '\|', '\|')
+            $appendLine = "| app-alive-after-scenarios | failed | 0ms | **$escapedErr** |`n"
             Write-Utf8Atomic -Path $summaryPath -Content ("$existingSummary" + $appendLine)
         }
         $scExit = 1

@@ -156,7 +156,7 @@ async function dismissDialogContainer(page, containerLoc) {
 }
 
 export async function prepareScenarioPage(page) {
-  if (!page) return;
+  if (!page || (typeof page.isClosed === 'function' && page.isClosed())) return;
   await page.bringToFront().catch(() => {});
   await restoreDesktopViewport(page);
 

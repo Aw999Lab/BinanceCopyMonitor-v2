@@ -156,4 +156,17 @@ describe('dogfood cdp scenario preparation', () => {
 
     await expect(cdp.prepareScenarioPage(page)).rejects.toThrow(/390/);
   });
+
+  it('returns early without touching a closed page (#410)', async () => {
+    const bringToFront = vi.fn();
+    const evaluate = vi.fn();
+    const page = {
+      isClosed: () => true,
+      bringToFront,
+      evaluate,
+    };
+    await expect(cdp.prepareScenarioPage(page)).resolves.toBeUndefined();
+    expect(bringToFront).not.toHaveBeenCalled();
+    expect(evaluate).not.toHaveBeenCalled();
+  });
 });

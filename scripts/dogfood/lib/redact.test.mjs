@@ -72,6 +72,11 @@ function runAssertions() {
     redact('Webhook failed: https://open.larksuite.com/open-apis/bot/v2/hook/abcd1234-ef56-7890'),
     'Webhook failed: https://open.larksuite.com/open-apis/bot/v2/hook/<redacted>',
   );
+
+  // PID and Windows Event Log Process ID redaction (#435)
+  assert.equal(redact('Process exited (PID=12345, lastPid=6789)'), 'Process exited (PID=<n>, lastPid=<n>)');
+  assert.equal(redact('Faulting Process ID: 0x1a2b in binance-copy-monitor.exe'), 'Faulting Process ID: <n> in binance-copy-monitor.exe');
+  assert.equal(redact('Process ID: 4567 exited'), 'Process ID: <n> exited');
 }
 
 if (typeof globalThis.test === 'function') {

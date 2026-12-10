@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 describe('dogfood scenario runner disconnect handling', () => {
   it('stops executing remaining scenarios once the CDP browser connection drops', async () => {
@@ -12,25 +12,29 @@ describe('dogfood scenario runner disconnect handling', () => {
 
       let connected = true;
       let neverRunCalled = false;
+      const bringToFront = vi.fn(async () => {});
+      const screenshot = vi.fn(async () => {
+        throw new Error('Target page, context or browser has been closed');
+      });
       const fakePage = {
         __drop: async () => {
           connected = false;
         },
+        isClosed: () => !connected,
         url: () => 'http://tauri.localhost/',
         locator: () => ({ isVisible: async () => false }),
         evaluate: async () => ({}),
-        bringToFront: async () => {},
-        screenshot: async () => {
-          throw new Error('Target page, context or browser has been closed');
-        },
+        bringToFront,
+        screenshot,
         keyboard: { press: async () => {} },
       };
       const fakeBrowser = {
         isConnected: () => connected,
       };
 
-      const { executeScenarios } = await import('./run-scenarios.mjs');
+      const { executeScenarios, isBrowserConnectionLost } = await import('./run-scenarios.mjs');
       expect(typeof executeScenarios).toBe('function');
+      expect(isBrowserConnectionLost(null, { isConnected: () => true }, { isClosed: () => true })).toBe(true);
 
       const report = await executeScenarios({
         browser: fakeBrowser,
@@ -62,6 +66,8 @@ describe('dogfood scenario runner disconnect handling', () => {
       expect(neverRunCalled).toBe(false);
       expect(report.status).toBe('failed');
       expect(report.scenarios.map((s) => s.name)).toEqual(['first', 'crash']);
+      // Must not attempt bringToFront/screenshot on an already-closed page after scenario failure (#410)
+      expect(screenshot).toHaveBeenCalledTimes(0);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
