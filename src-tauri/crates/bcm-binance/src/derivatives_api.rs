@@ -37,7 +37,7 @@ fn parse_i64(v: Option<&Value>) -> i64 {
     }
 }
 
-fn validate_symbol(raw: &str) -> Result<String, BinanceNetError> {
+pub fn validate_symbol(raw: &str) -> Result<String, BinanceNetError> {
     let s = raw.trim().to_ascii_uppercase();
     if s.is_empty() || s.len() > 24 || !s.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err(BinanceNetError::InvalidPayload(format!(

@@ -1151,7 +1151,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
   return (
     <div
       className="f-panel"
-      style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}
+      style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}
     >
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
         <span className="micro-badge" style={{ height: 22, padding: '0 8px' }}>
@@ -1207,7 +1207,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
           <select
             aria-label="对标带单员"
             className="ct-select num"
-            style={{ width: '100%', height: 34, fontSize: 12 }}
+            style={{ width: '100%', minWidth: 0, maxWidth: '100%', height: 34, fontSize: 12 }}
             value={activeBenchSnap?.portfolio_id ?? ''}
             onChange={(e) => onChangeBenchmarkTrader(e.target.value)}
           >
@@ -1427,7 +1427,11 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
             ）
           </div>
         )}
-        {activeBenchSnap && !activeBenchSymPos && (
+        {activeBenchSnap &&
+          !activeBenchSymPos &&
+          (isBenchInfiniteLev ||
+            benchmarkEffLev > 0 ||
+            !sizingResult.warning?.includes('空仓')) && (
           <div
             style={{
               fontSize: 11,

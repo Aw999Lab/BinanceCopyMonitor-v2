@@ -386,6 +386,7 @@ body[data-section]:not([data-section='futures']) {
 .f-panel {
   background: var(--color-BasicBg);
   border-radius: 2px;
+  min-width: 0;
 }
 
 .f-bottom-panel {
@@ -1087,7 +1088,7 @@ html.bn-drawer-open body {
     display: none;
   }
   .futures-workspace {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     padding-bottom: calc(74px + env(safe-area-inset-bottom));
   }
   .mid-ob-col {

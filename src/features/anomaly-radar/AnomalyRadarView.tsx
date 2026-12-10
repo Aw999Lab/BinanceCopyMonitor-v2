@@ -1413,7 +1413,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             role="tablist"
             aria-label="持仓指标周期"
             onKeyDown={handleTablistKeyDown}
-            style={{ display: 'flex', gap: 4 }}
+            style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}
           >
             {PERIODS.map((p) => (
               <button
@@ -1437,7 +1437,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             role="tablist"
             aria-label="数据与异动视图切换"
             onKeyDown={handleTablistKeyDown}
-            style={{ display: 'flex', gap: 8 }}
+            style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
           >
             <button
               type="button"

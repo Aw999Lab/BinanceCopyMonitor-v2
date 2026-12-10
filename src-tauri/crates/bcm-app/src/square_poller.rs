@@ -427,6 +427,29 @@ pub fn square_poller_throttle_backoff(ip_banned: bool, rate_limited: bool) -> Op
     }
 }
 
+pub(crate) fn build_square_poller_queries() -> [SquareFeedQuery; 3] {
+    [
+        SquareFeedQuery {
+            tab: SquareFeedTab::Discover,
+            page_index: 1,
+            page_size: 12,
+            coin: None,
+        },
+        SquareFeedQuery {
+            tab: SquareFeedTab::Discover,
+            page_index: 2,
+            page_size: 12,
+            coin: None,
+        },
+        SquareFeedQuery {
+            tab: SquareFeedTab::News,
+            page_index: 1,
+            page_size: 12,
+            coin: None,
+        },
+    ]
+}
+
 pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
     tauri::async_runtime::spawn(async move {
         let mut ticker = tokio::time::interval_at(
@@ -478,26 +501,11 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             apply_square_seen_fallback(&mut creators, &seen_fallback);
 
             let client = state.square_client().await;
-            let p1_query = SquareFeedQuery {
-                tab: SquareFeedTab::Discover,
-                page_index: 1,
-                page_size: 12,
-                coin: None,
-            };
+            let [p1_query, p2_query, news_query] = build_square_poller_queries();
             let (p1, p2, news) = tokio::join!(
-                state.get_or_fetch_square_feed(&p1_query, 15_000),
-                client.fetch_feed(&SquareFeedQuery {
-                    tab: SquareFeedTab::Discover,
-                    page_index: 2,
-                    page_size: 20,
-                    coin: None,
-                }),
-                client.fetch_feed(&SquareFeedQuery {
-                    tab: SquareFeedTab::News,
-                    page_index: 1,
-                    page_size: 20,
-                    coin: None,
-                }),
+                state.get_or_fetch_square_feed_with_client(&client, &p1_query, 15_000),
+                state.get_or_fetch_square_feed_with_client(&client, &p2_query, 15_000),
+                state.get_or_fetch_square_feed_with_client(&client, &news_query, 15_000),
             );
 
             let mut ip_banned = false;
@@ -605,10 +613,7 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             for (ev, post) in diff.new_post_alerts {
                 let _ = app.emit("square-new-post", &post);
                 present_alert_on_host(&app, &state, &ev, true);
-                let state_bg = state.clone();
-                tauri::async_runtime::spawn(async move {
-                    let _ = state_bg.dispatch_and_record_alert(&ev).await;
-                });
+                state.spawn_alert_dispatch(ev);
             }
 
             // Even if p1 hit TTL cache (non-empty dedup), honor 418/429 backoff when sibling queries were throttled.
@@ -805,5 +810,22 @@ mod tests {
             Some(Duration::from_secs(15))
         );
         assert_eq!(square_poller_throttle_backoff(false, false), None);
+    }
+
+    #[test]
+    fn test_square_poller_queries_use_consistent_page_size_for_discover_p1_and_p2() {
+        let [p1, p2, news] = build_square_poller_queries();
+        assert_eq!(p1.tab, SquareFeedTab::Discover);
+        assert_eq!(p1.page_index, 1);
+        assert_eq!(p2.tab, SquareFeedTab::Discover);
+        assert_eq!(p2.page_index, 2);
+        assert_eq!(
+            p1.page_size, p2.page_size,
+            "Discover p1 and p2 must share identical page_size so posts 13..20 are never skipped"
+        );
+        assert_eq!(p1.page_size, 12);
+        assert_eq!(news.tab, SquareFeedTab::News);
+        assert_eq!(news.page_index, 1);
+        assert_eq!(news.page_size, 12);
     }
 }

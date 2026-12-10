@@ -1256,7 +1256,11 @@ async fn maybe_sync_closed_other_symbols_to_testnet(
     if should_abort_testnet_sync(state, expected_epoch).await {
         return;
     }
-    match TestnetExecutor::new(testnet_base_url) {
+    let proxy_mode = state
+        .get_settings_sync()
+        .map(|s| s.proxy_mode)
+        .unwrap_or_default();
+    match TestnetExecutor::new_with_proxy(testnet_base_url, &proxy_mode) {
         Ok(exec) => match exec.close_symbols(k, s, other_syms, &specs).await {
             Ok(actions) => {
                 for act in actions {

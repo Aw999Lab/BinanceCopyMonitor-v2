@@ -391,6 +391,52 @@ impl MemeSniperPortfolio {
         }
     }
 
+    /// Returns false if persisted meme portfolio state contains corrupted/out-of-bounds floats.
+    pub fn is_sane(&self) -> bool {
+        let cap_limit = 100_000_000.0;
+        let scalars_ok = self.initial_capital_usdt.is_finite()
+            && self.initial_capital_usdt >= 20.0
+            && self.initial_capital_usdt <= 1_000_000.0
+            && self.cash_usdt.is_finite()
+            && self.cash_usdt >= 0.0
+            && self.cash_usdt <= cap_limit
+            && self.equity_usdt.is_finite()
+            && self.equity_usdt >= 0.0
+            && self.equity_usdt <= cap_limit
+            && self.realized_pnl_usdt.is_finite();
+        let positions_ok = self.open_positions.iter().all(|p| {
+            p.qty.is_finite()
+                && p.qty > 0.0
+                && p.entry_price_usd.is_finite()
+                && p.entry_price_usd > 0.0
+                && p.current_price_usd.is_finite()
+                && p.current_price_usd > 0.0
+                && p.cost_usdt.is_finite()
+                && p.cost_usdt >= 0.0
+                && p.realized_usdt.is_finite()
+                && p.realized_usdt >= 0.0
+                && p.stop_loss_price_usd.is_finite()
+                && p.stop_loss_price_usd >= 0.0
+                && p.buy_tax_pct.is_finite()
+                && p.buy_tax_pct >= 0.0
+                && p.sell_tax_pct.is_finite()
+                && p.sell_tax_pct >= 0.0
+                && p.unrealized_pnl_usdt.is_finite()
+                && p.unrealized_pnl_pct.is_finite()
+        });
+        let closed_ok = self.closed_trades.iter().all(|t| {
+            t.entry_price_usd.is_finite()
+                && t.entry_price_usd >= 0.0
+                && t.exit_price_usd.is_finite()
+                && t.exit_price_usd >= 0.0
+                && t.cost_usdt.is_finite()
+                && t.cost_usdt >= 0.0
+                && t.pnl_usdt.is_finite()
+                && t.pnl_pct.is_finite()
+        });
+        scalars_ok && positions_ok && closed_ok
+    }
+
     pub fn recompute_equity(&mut self) {
         let mut total_pos_val = 0.0;
         for p in &mut self.open_positions {
@@ -400,16 +446,45 @@ impl MemeSniperPortfolio {
                 0.0
             };
             let sell_factor = (1.0 - sell_tax / 100.0).max(0.0);
-            let val = (p.qty * p.current_price_usd * sell_factor).max(0.0);
-            p.unrealized_pnl_usdt = val + p.realized_usdt - p.cost_usdt;
-            p.unrealized_pnl_pct = if p.cost_usdt > 0.0 {
-                (p.unrealized_pnl_usdt / p.cost_usdt) * 100.0
+            let raw_val = if p.qty.is_finite() && p.current_price_usd.is_finite() {
+                p.qty * p.current_price_usd * sell_factor
             } else {
                 0.0
             };
-            total_pos_val += val;
+            let val = if raw_val.is_finite() {
+                raw_val.max(0.0)
+            } else {
+                0.0
+            };
+            let realized = if p.realized_usdt.is_finite() {
+                p.realized_usdt
+            } else {
+                0.0
+            };
+            let cost = if p.cost_usdt.is_finite() {
+                p.cost_usdt
+            } else {
+                0.0
+            };
+            let upnl = val + realized - cost;
+            p.unrealized_pnl_usdt = if upnl.is_finite() { upnl } else { 0.0 };
+            let upnl_pct = if cost > 0.0 {
+                (p.unrealized_pnl_usdt / cost) * 100.0
+            } else {
+                0.0
+            };
+            p.unrealized_pnl_pct = if upnl_pct.is_finite() { upnl_pct } else { 0.0 };
+            if total_pos_val + val < f64::MAX {
+                total_pos_val += val;
+            }
         }
-        self.equity_usdt = (self.cash_usdt + total_pos_val).max(0.0);
+        let cash = if self.cash_usdt.is_finite() {
+            self.cash_usdt.max(0.0)
+        } else {
+            0.0
+        };
+        let eq = cash + total_pos_val;
+        self.equity_usdt = if eq.is_finite() { eq.max(0.0) } else { cash };
     }
 
     pub fn snipe_buy(
@@ -550,21 +625,49 @@ impl MemeSniperPortfolio {
                 ));
             }
 
-            // 2. 硬止损触发：跌破止损价无条件清仓（扣减卖出税与滑点/Gas）
-            if px <= pos.stop_loss_price_usd {
-                let net_proceeds = (pos.qty * px * (1.0 - PAPER_SWAP_SLIPPAGE) * sell_factor
-                    - PAPER_SWAP_GAS_USDT)
-                    .max(0.0);
+            // 2. 硬止损触发：跌破止损价或出现非有限数值时无条件安全清仓（扣减卖出税与滑点/Gas）
+            let stop_unhealthy = !pos.stop_loss_price_usd.is_finite()
+                || !px.is_finite()
+                || px <= 0.0
+                || !pos.qty.is_finite()
+                || !pos.entry_price_usd.is_finite();
+            if stop_unhealthy || px <= pos.stop_loss_price_usd {
+                let safe_px = if px.is_finite() && px > 0.0 { px } else { 0.0 };
+                let safe_qty = if pos.qty.is_finite() && pos.qty > 0.0 {
+                    pos.qty
+                } else {
+                    0.0
+                };
+                let gross = safe_qty * safe_px * (1.0 - PAPER_SWAP_SLIPPAGE) * sell_factor;
+                let net_proceeds = if gross.is_finite() {
+                    (gross - PAPER_SWAP_GAS_USDT).max(0.0)
+                } else {
+                    0.0
+                };
                 self.cash_usdt += net_proceeds;
-                let total_out = pos.realized_usdt + net_proceeds;
-                let pnl = total_out - pos.cost_usdt;
-                let pnl_pct = if pos.cost_usdt > 0.0 {
-                    (pnl / pos.cost_usdt) * 100.0
+                let realized_prev = if pos.realized_usdt.is_finite() {
+                    pos.realized_usdt
+                } else {
+                    0.0
+                };
+                let cost = if pos.cost_usdt.is_finite() {
+                    pos.cost_usdt
+                } else {
+                    0.0
+                };
+                let total_out = realized_prev + net_proceeds;
+                let raw_pnl = total_out - cost;
+                let pnl = if raw_pnl.is_finite() { raw_pnl } else { 0.0 };
+                let raw_pnl_pct = if cost > 0.0 { (pnl / cost) * 100.0 } else { 0.0 };
+                let pnl_pct = if raw_pnl_pct.is_finite() {
+                    raw_pnl_pct
                 } else {
                     0.0
                 };
                 self.realized_pnl_usdt += pnl;
-                let reason = if pos.doubled_principal_out {
+                let reason = if stop_unhealthy {
+                    "异常数值保护性平仓"
+                } else if pos.doubled_principal_out {
                     "翻倍出本后移动保本离场"
                 } else {
                     "触发硬止损无条件出局"
@@ -573,9 +676,13 @@ impl MemeSniperPortfolio {
                     id: pos.id.clone(),
                     chain: pos.chain.clone(),
                     symbol: pos.symbol.clone(),
-                    entry_price_usd: pos.entry_price_usd,
-                    exit_price_usd: px,
-                    cost_usdt: pos.cost_usdt,
+                    entry_price_usd: if pos.entry_price_usd.is_finite() {
+                        pos.entry_price_usd
+                    } else {
+                        0.0
+                    },
+                    exit_price_usd: safe_px,
+                    cost_usdt: cost,
                     pnl_usdt: pnl,
                     pnl_pct,
                     close_reason: reason.into(),
@@ -600,20 +707,45 @@ impl MemeSniperPortfolio {
             return Err("未找到对应的模拟持仓".into());
         };
         let pos = self.open_positions.remove(idx);
-        let px = pos.current_price_usd.max(0.0);
+        let px = if pos.current_price_usd.is_finite() && pos.current_price_usd > 0.0 {
+            pos.current_price_usd
+        } else {
+            0.0
+        };
         let sell_tax = if pos.sell_tax_pct.is_finite() {
             pos.sell_tax_pct.clamp(0.0, 99.0)
         } else {
             0.0
         };
         let sell_factor = (1.0 - sell_tax / 100.0).max(0.0);
-        let net_proceeds =
-            (pos.qty * px * (1.0 - PAPER_SWAP_SLIPPAGE) * sell_factor - PAPER_SWAP_GAS_USDT).max(0.0);
+        let qty = if pos.qty.is_finite() && pos.qty > 0.0 {
+            pos.qty
+        } else {
+            0.0
+        };
+        let gross = qty * px * (1.0 - PAPER_SWAP_SLIPPAGE) * sell_factor;
+        let net_proceeds = if gross.is_finite() {
+            (gross - PAPER_SWAP_GAS_USDT).max(0.0)
+        } else {
+            0.0
+        };
         self.cash_usdt += net_proceeds;
-        let total_out = pos.realized_usdt + net_proceeds;
-        let pnl = total_out - pos.cost_usdt;
-        let pnl_pct = if pos.cost_usdt > 0.0 {
-            (pnl / pos.cost_usdt) * 100.0
+        let realized_prev = if pos.realized_usdt.is_finite() {
+            pos.realized_usdt
+        } else {
+            0.0
+        };
+        let cost = if pos.cost_usdt.is_finite() {
+            pos.cost_usdt
+        } else {
+            0.0
+        };
+        let total_out = realized_prev + net_proceeds;
+        let raw_pnl = total_out - cost;
+        let pnl = if raw_pnl.is_finite() { raw_pnl } else { 0.0 };
+        let raw_pnl_pct = if cost > 0.0 { (pnl / cost) * 100.0 } else { 0.0 };
+        let pnl_pct = if raw_pnl_pct.is_finite() {
+            raw_pnl_pct
         } else {
             0.0
         };
@@ -622,9 +754,13 @@ impl MemeSniperPortfolio {
             id: pos.id,
             chain: pos.chain,
             symbol: pos.symbol,
-            entry_price_usd: pos.entry_price_usd,
+            entry_price_usd: if pos.entry_price_usd.is_finite() {
+                pos.entry_price_usd
+            } else {
+                0.0
+            },
             exit_price_usd: px,
-            cost_usdt: pos.cost_usdt,
+            cost_usdt: cost,
             pnl_usdt: pnl,
             pnl_pct,
             close_reason: "手动卖出落袋".into(),
@@ -1055,7 +1191,7 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
             .get("pairCreatedAt")
             .and_then(|v| v.as_i64())
             .unwrap_or(now_ms);
-        let pair_age_hours = ((now_ms - created_ms).max(0) as f64) / 3_600_000.0;
+        let pair_age_hours = (now_ms.saturating_sub(created_ms).max(0) as f64) / 3_600_000.0;
         let dex_url = sanitize_https_url(pair.get("url").and_then(|v| v.as_str()).unwrap_or(""));
 
         let clients_c = clients.clone();
@@ -2034,5 +2170,39 @@ mod tests {
 
         let gp_pause = fetch_goplus_audit(&clients, &base, "56", bsc_pausable).await;
         assert!(!gp_pause.passed, "transfer_pausable=1 must fail GoPlus");
+    }
+
+    #[test]
+    fn test_meme_portfolio_recompute_and_mtm_handle_non_finite_values() {
+        let mut port = MemeSniperPortfolio::new(500.0);
+        port.open_positions.push(PaperMemePosition {
+            id: "nan-pos".into(),
+            chain: "solana".into(),
+            token_address: "So11111111111111111111111111111111111111112".into(),
+            symbol: "NAN".into(),
+            name: "NaN Test".into(),
+            entry_price_usd: 1.0,
+            current_price_usd: 1e308,
+            qty: 1e308,
+            cost_usdt: 20.0,
+            realized_usdt: 0.0,
+            doubled_principal_out: false,
+            stop_loss_price_usd: f64::NAN,
+            buy_tax_pct: 0.0,
+            sell_tax_pct: 0.0,
+            unrealized_pnl_usdt: 0.0,
+            unrealized_pnl_pct: 0.0,
+            dex_url: String::new(),
+            opened_at_ms: 1_000,
+        });
+        port.recompute_equity();
+        assert!(port.equity_usdt.is_finite(), "equity_usdt must remain finite");
+        assert!(
+            port.open_positions[0].unrealized_pnl_usdt.is_finite(),
+            "unrealized_pnl_usdt must remain finite"
+        );
+        let events = port.mark_to_market(&HashMap::new(), &MemeSniperConfig::default(), 2_000);
+        assert!(port.equity_usdt.is_finite(), "equity_usdt after MTM must remain finite");
+        assert!(!events.is_empty() || port.open_positions.is_empty(), "NaN stop_loss must fail-safe close position");
     }
 }
