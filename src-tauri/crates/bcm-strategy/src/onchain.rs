@@ -493,10 +493,7 @@ impl MemeSniperPortfolio {
         cfg: &MemeSniperConfig,
         now_ms: i64,
     ) -> Result<PaperMemePosition, String> {
-        let dex_base = dex_base.trim_end_matches('/');
-    let rugcheck_base = rugcheck_base.trim_end_matches('/');
-    let goplus_base = goplus_base.trim_end_matches('/');
-    let clean = cfg.clone().sanitize();
+        let clean = cfg.clone().sanitize();
         if !candidate.audit.passed {
             return Err(format!(
                 "{} 未通过链上安全审计，严禁模拟冲狗",
@@ -580,10 +577,7 @@ impl MemeSniperPortfolio {
         cfg: &MemeSniperConfig,
         now_ms: i64,
     ) -> Vec<String> {
-        let dex_base = dex_base.trim_end_matches('/');
-    let rugcheck_base = rugcheck_base.trim_end_matches('/');
-    let goplus_base = goplus_base.trim_end_matches('/');
-    let clean = cfg.clone().sanitize();
+        let clean = cfg.clone().sanitize();
         let mut events = Vec::new();
         let prev = std::mem::take(&mut self.open_positions);
         for mut pos in prev {
