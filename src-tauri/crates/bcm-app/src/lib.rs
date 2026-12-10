@@ -606,7 +606,9 @@ pub fn run() {
     #[cfg(desktop)]
     let is_sandbox = active_profile.is_some();
 
-    let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_bcm_android::init());
     #[cfg(desktop)]
     let builder = if !is_sandbox {
         builder
@@ -674,6 +676,23 @@ pub fn run() {
                 .unwrap_or_default();
             state.set_futures_app_handle(app.handle().clone());
             state.restart_ws_stream(initial_proxy);
+
+            #[cfg(target_os = "android")]
+            {
+                let bg_keepalive = state
+                    .get_settings_sync()
+                    .is_ok_and(|s| s.android_bg_keepalive_enabled.unwrap_or(false));
+                if bg_keepalive && !state.is_sandbox() {
+                    let app_for_android = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        use tauri_plugin_bcm_android::BcmAndroidExt;
+                        let _ = app_for_android
+                            .bcm_android()
+                            .set_foreground_service(true)
+                            .await;
+                    });
+                }
+            }
 
             let state_probe = state.clone();
             tauri::async_runtime::spawn(async move {
@@ -904,6 +923,11 @@ pub fn run() {
             commands::close_paper_meme_position,
             commands::reset_paper_meme_portfolio,
             commands::open_external_url,
+            commands::get_mobile_monitoring_status,
+            commands::request_mobile_notification_permission,
+            commands::set_mobile_background_service,
+            commands::open_mobile_battery_optimization_settings,
+            commands::open_mobile_notification_settings,
         ]))
         .build(tauri::generate_context!());
 

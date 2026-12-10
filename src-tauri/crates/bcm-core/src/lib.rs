@@ -157,6 +157,9 @@ pub struct AppSettings {
     #[serde(default)]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub alert_sound_mode: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub android_bg_keepalive_enabled: Option<bool>,
 }
 
 impl Default for AppSettings {
@@ -175,6 +178,7 @@ impl Default for AppSettings {
             personal_readonly_api_enabled: false,
             ntfy_enabled: Some(false),
             alert_sound_mode: Some("chime_and_voice".into()),
+            android_bg_keepalive_enabled: Some(false),
         }
     }
 }

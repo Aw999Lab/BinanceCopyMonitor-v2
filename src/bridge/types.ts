@@ -215,6 +215,14 @@ export interface PollerSyncStatus {
   timestamp_ms: number;
 }
 
+export interface MobileMonitoringStatus {
+  supported: boolean;
+  postNotificationsGranted: boolean;
+  foregroundServiceActive: boolean;
+  ignoringBatteryOptimizations: boolean;
+  sdkInt: number;
+}
+
 export interface BcmBridge {
   getSettings(): Promise<AppSettings>;
   getOverlayTheme?(): Promise<ThemeMode>;
@@ -318,4 +326,10 @@ export interface BcmBridge {
   resetPaperMemePortfolio(initialCapitalUsdt: number): Promise<MemeRadarDashboardState>;
   onMemeRadarUpdated(cb: (state: MemeRadarDashboardState) => void): Promise<() => void>;
   openExternalUrl(url: string): Promise<void>;
+
+  getMobileMonitoringStatus?(): Promise<MobileMonitoringStatus>;
+  requestMobileNotificationPermission?(): Promise<MobileMonitoringStatus>;
+  setMobileBackgroundService?(enabled: boolean): Promise<MobileMonitoringStatus>;
+  openMobileBatteryOptimizationSettings?(): Promise<MobileMonitoringStatus>;
+  openMobileNotificationSettings?(): Promise<MobileMonitoringStatus>;
 }

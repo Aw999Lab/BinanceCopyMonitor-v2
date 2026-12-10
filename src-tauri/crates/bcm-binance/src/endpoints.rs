@@ -379,6 +379,179 @@ pub(crate) fn read_windows_registry_proxy_server() -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct MacosScutilProxy {
+    pub https: Option<(String, u16)>,
+    pub http: Option<(String, u16)>,
+    pub socks: Option<(String, u16)>,
+    pub pac_url: Option<String>,
+}
+
+impl MacosScutilProxy {
+    pub(crate) fn signature(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some((ref h, p)) = self.https {
+            parts.push(format!("https={h}:{p}"));
+        }
+        if let Some((ref h, p)) = self.http {
+            parts.push(format!("http={h}:{p}"));
+        }
+        if let Some((ref h, p)) = self.socks {
+            parts.push(format!("socks={h}:{p}"));
+        }
+        if let Some(ref pac) = self.pac_url {
+            parts.push(format!("pac={pac}"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("|"))
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn valid_macos_proxy_host_port(
+    enabled: bool,
+    host: Option<&str>,
+    port: Option<u16>,
+) -> Option<(String, u16)> {
+    if !enabled {
+        return None;
+    }
+    let h = host?.trim();
+    let p = port?;
+    if h.is_empty()
+        || p == 0
+        || h.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return None;
+    }
+    Some((h.to_string(), p))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_macos_scutil_proxy_output(raw: &str) -> Option<MacosScutilProxy> {
+    let mut depth: i32 = 0;
+    let mut http_enable = false;
+    let mut http_host: Option<String> = None;
+    let mut http_port: Option<u16> = None;
+    let mut https_enable = false;
+    let mut https_host: Option<String> = None;
+    let mut https_port: Option<u16> = None;
+    let mut socks_enable = false;
+    let mut socks_host: Option<String> = None;
+    let mut socks_port: Option<u16> = None;
+    let mut pac_enable = false;
+    let mut pac_url: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if depth == 1 && !trimmed.ends_with('{') && trimmed != "}" {
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                match key {
+                    "HTTPEnable" => http_enable = val == "1" || val.eq_ignore_ascii_case("true"),
+                    "HTTPProxy" => http_host = Some(val.to_string()),
+                    "HTTPPort" => http_port = val.parse::<u16>().ok(),
+                    "HTTPSEnable" => https_enable = val == "1" || val.eq_ignore_ascii_case("true"),
+                    "HTTPSProxy" => https_host = Some(val.to_string()),
+                    "HTTPSPort" => https_port = val.parse::<u16>().ok(),
+                    "SOCKSEnable" => socks_enable = val == "1" || val.eq_ignore_ascii_case("true"),
+                    "SOCKSProxy" => socks_host = Some(val.to_string()),
+                    "SOCKSPort" => socks_port = val.parse::<u16>().ok(),
+                    "ProxyAutoConfigEnable" => {
+                        pac_enable = val == "1" || val.eq_ignore_ascii_case("true")
+                    }
+                    "ProxyAutoConfigURLString" => pac_url = Some(val.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        for ch in trimmed.chars() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth = (depth - 1).max(0);
+            }
+        }
+    }
+
+    let parsed = MacosScutilProxy {
+        https: valid_macos_proxy_host_port(https_enable, https_host.as_deref(), https_port),
+        http: valid_macos_proxy_host_port(http_enable, http_host.as_deref(), http_port),
+        socks: valid_macos_proxy_host_port(socks_enable, socks_host.as_deref(), socks_port),
+        pac_url: if pac_enable {
+            pac_url
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty() && !u.chars().any(char::is_control))
+        } else {
+            None
+        },
+    };
+    if parsed.https.is_some()
+        || parsed.http.is_some()
+        || parsed.socks.is_some()
+        || parsed.pac_url.is_some()
+    {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_macos_scutil_proxy() -> Option<MacosScutilProxy> {
+    use std::sync::{Mutex, OnceLock};
+
+    type MacosProxyCache = Mutex<Option<(Instant, Option<MacosScutilProxy>)>>;
+    const CACHE_TTL: Duration = Duration::from_millis(1_500);
+    static CACHE: OnceLock<MacosProxyCache> = OnceLock::new();
+
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((checked_at, ref cached)) = *guard {
+            if checked_at.elapsed() < CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let output = match std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+    {
+        Ok(out) => Some(out),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::process::Command::new("scutil")
+                .arg("--proxy")
+                .output()
+                .ok()
+        }
+        Err(_) => None,
+    };
+
+    let parsed = output
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| parse_macos_scutil_proxy_output(&text));
+
+    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    *guard = Some((Instant::now(), parsed.clone()));
+    parsed
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn read_macos_scutil_proxy() -> Option<MacosScutilProxy> {
+    None
+}
+
 /// Returns a canonical signature of the active OS/env system proxy, or `None` when no
 /// system proxy is enabled. Changes whenever the user turns Clash/v2rayN on/off or swaps ports.
 pub fn current_system_proxy_signature() -> Option<String> {
@@ -401,11 +574,22 @@ pub fn current_system_proxy_signature() -> Option<String> {
     if let Some(reg) = read_windows_registry_proxy_server() {
         parts.push(format!("winreg={reg}"));
     }
+    if let Some(mac_sig) = read_macos_scutil_proxy().and_then(|m| m.signature()) {
+        parts.push(format!("macos={mac_sig}"));
+    }
     if parts.is_empty() {
         None
     } else {
         Some(parts.join("|"))
     }
+}
+
+/// Non-blocking async wrapper around [`current_system_proxy_signature`] for Tokio worker threads.
+pub async fn current_system_proxy_signature_async() -> Option<String> {
+    tokio::task::spawn_blocking(current_system_proxy_signature)
+        .await
+        .ok()
+        .flatten()
 }
 
 fn extract_symbol_from_path(path_and_query: &str) -> Option<String> {
@@ -597,11 +781,15 @@ impl ProxyHttpClients {
     ) -> Result<Self, BinanceNetError> {
         let build_plain = |mode: &ProxyMode, no_proxy: bool| -> Result<reqwest::Client, BinanceNetError> {
             ensure_rustls_provider();
-            let connect_timeout = timeout.min(Duration::from_secs(3));
+            let connect_timeout = timeout.min(Duration::from_secs(2));
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(timeout)
-                .connect_timeout(connect_timeout);
+                .connect_timeout(connect_timeout)
+                .read_timeout(timeout)
+                .tcp_keepalive(Duration::from_secs(30))
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(45));
             if let Some(ua) = user_agent {
                 builder = builder.user_agent(ua);
             }
@@ -641,7 +829,9 @@ impl ProxyHttpClients {
                         false,
                     )?,
                     Some(_) => build_plain(proxy_mode, false)?,
-                    None => build_plain(&ProxyMode::DirectFirstAuto, true)?,
+                    // Never force `.no_proxy()` in OS `SystemProxy` mode; preserve reqwest native OS proxy lookup.
+                    None if explicit_proxy_url => build_plain(&ProxyMode::DirectFirstAuto, true)?,
+                    None => build_plain(proxy_mode, false)?,
                 };
                 (client, None)
             }
@@ -791,12 +981,66 @@ impl SharedProxyHttpClient {
         timeout: Duration,
         user_agent: Option<&str>,
     ) -> Result<ProxyHttpClients, BinanceNetError> {
-        let timeout_ms = timeout.as_millis() as u64;
         let current_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
             None
         } else {
             current_system_proxy_signature()
         };
+        self.get_or_build_with_sig(proxy_mode, current_sig, timeout, user_agent)
+    }
+
+    pub async fn get_or_build_async(
+        &self,
+        proxy_mode: &ProxyMode,
+        timeout: Duration,
+        user_agent: Option<&str>,
+    ) -> Result<ProxyHttpClients, BinanceNetError> {
+        let current_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            None
+        } else {
+            current_system_proxy_signature_async().await
+        };
+        let timeout_ms = timeout.as_millis() as u64;
+        {
+            let guard = self.slot.read().unwrap_or_else(|p| p.into_inner());
+            if let Some((cached_ms, ref clients)) = *guard {
+                if cached_ms == timeout_ms && clients.matches(proxy_mode, current_sig.as_deref()) {
+                    return Ok(clients.clone());
+                }
+            }
+        }
+        let mode_owned = proxy_mode.clone();
+        let sig_owned = current_sig.clone();
+        let ua_owned = user_agent.map(str::to_string);
+        let next = tokio::task::spawn_blocking(move || {
+            ProxyHttpClients::build_with_sys_sig(
+                &mode_owned,
+                sig_owned,
+                timeout,
+                ua_owned.as_deref(),
+                false,
+            )
+        })
+        .await
+        .map_err(|e| BinanceNetError::Transport(format!("初始化网络客户端任务异常: {e}")))??;
+        let mut guard = self.slot.write().unwrap_or_else(|p| p.into_inner());
+        if let Some((cached_ms, ref clients)) = *guard {
+            if cached_ms == timeout_ms && clients.matches(proxy_mode, current_sig.as_deref()) {
+                return Ok(clients.clone());
+            }
+        }
+        *guard = Some((timeout_ms, next.clone()));
+        Ok(next)
+    }
+
+    fn get_or_build_with_sig(
+        &self,
+        proxy_mode: &ProxyMode,
+        current_sig: Option<String>,
+        timeout: Duration,
+        user_agent: Option<&str>,
+    ) -> Result<ProxyHttpClients, BinanceNetError> {
+        let timeout_ms = timeout.as_millis() as u64;
         {
             let guard = self.slot.read().unwrap_or_else(|p| p.into_inner());
             if let Some((cached_ms, ref clients)) = *guard {
@@ -820,27 +1064,6 @@ impl SharedProxyHttpClient {
         }
         *guard = Some((timeout_ms, next.clone()));
         Ok(next)
-    }
-
-    pub async fn get_or_build_async(
-        &'static self,
-        proxy_mode: &ProxyMode,
-        timeout: Duration,
-        user_agent: Option<&'static str>,
-    ) -> Result<ProxyHttpClients, BinanceNetError> {
-        let timeout_ms = timeout.as_millis() as u64;
-        if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
-            let guard = self.slot.read().unwrap_or_else(|p| p.into_inner());
-            if let Some((cached_ms, ref clients)) = *guard {
-                if cached_ms == timeout_ms && clients.matches(proxy_mode, None) {
-                    return Ok(clients.clone());
-                }
-            }
-        }
-        let mode_owned = proxy_mode.clone();
-        tokio::task::spawn_blocking(move || self.get_or_build(&mode_owned, timeout, user_agent))
-            .await
-            .map_err(|e| BinanceNetError::Transport(format!("初始化网络客户端任务异常: {e}")))?
     }
 }
 
@@ -922,7 +1145,7 @@ fn build_system_proxy_client(
             None => build_client(timeout, &ProxyMode::DirectFirstAuto, true),
         };
     }
-    build_client(timeout, &ProxyMode::SystemProxy, sys_sig.is_none())
+    build_client(timeout, &ProxyMode::SystemProxy, false)
 }
 
 fn build_pool_clients(
@@ -1693,7 +1916,7 @@ impl EndpointPool {
                             None => {
                                 let err_msg = if non_win_missing_sys_proxy {
                                     format!(
-                                        "未检测到系统环境变量代理（HTTP_PROXY/HTTPS_PROXY），当前按直连运行：{}",
+                                        "未检测到系统代理（HTTP_PROXY/HTTPS_PROXY 或系统网络代理），当前按直连运行：{}",
                                         primary_err
                                     )
                                 } else {
@@ -2435,5 +2658,89 @@ mod cooldown_tests {
             "expired cooldown entries must be purged when inserting new entries"
         );
         assert!(guard.contains_key("proxy:custom:http://127.0.0.1:9002"));
+    }
+}
+
+#[cfg(test)]
+mod macos_proxy_tests {
+    use super::{parse_macos_scutil_proxy_output, MacosScutilProxy, ProxyHttpClients};
+    use bcm_core::ProxyMode;
+    use std::time::Duration;
+
+    #[test]
+    fn test_parse_macos_scutil_proxy_output_extracts_enabled_protocols_and_ignores_exceptions() {
+        let sample = r#"
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : localhost
+    2 : *.local
+  }
+  FTPPassive : 1
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7891
+  HTTPSProxy : 127.0.0.1
+  ProxyAutoConfigEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 7892
+  SOCKSProxy : 127.0.0.1
+}
+"#;
+        let parsed = parse_macos_scutil_proxy_output(sample).expect("enabled proxy should parse");
+        assert_eq!(
+            parsed,
+            MacosScutilProxy {
+                https: Some(("127.0.0.1".into(), 7891)),
+                http: Some(("127.0.0.1".into(), 7890)),
+                socks: Some(("127.0.0.1".into(), 7892)),
+                pac_url: None,
+            }
+        );
+        assert_eq!(
+            parsed.signature().as_deref(),
+            Some("https=127.0.0.1:7891|http=127.0.0.1:7890|socks=127.0.0.1:7892")
+        );
+
+        let disabled = r#"
+<dictionary> {
+  FTPPassive : 1
+  HTTPEnable : 0
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 0
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  ProxyAutoConfigEnable : 0
+  SOCKSEnable : 0
+}
+"#;
+        assert!(parse_macos_scutil_proxy_output(disabled).is_none());
+
+        let bad_host = r#"
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : http://127.0.0.1
+}
+"#;
+        assert!(parse_macos_scutil_proxy_output(bad_host).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_proxy_http_clients_system_proxy_without_sig_preserves_native_proxy_lookup() {
+        // When explicit_proxy_url=false and sys_sig=None (e.g. OS native SCDynamicStore path),
+        // ProxyHttpClients must NOT call `.no_proxy()`, so OS/env proxies are still honored.
+        let clients = ProxyHttpClients::build_with_sys_sig(
+            &ProxyMode::SystemProxy,
+            None,
+            Duration::from_secs(2),
+            None,
+            false,
+        )
+        .expect("SystemProxy clients");
+        assert!(clients.fallback.is_none());
     }
 }

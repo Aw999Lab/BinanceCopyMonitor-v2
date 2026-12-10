@@ -410,7 +410,18 @@ export const SquareView = memo(function SquareView({
   const [addingManualCreator, setAddingManualCreator] = useState<boolean>(false);
   const pendingBookmarkRef = useRef<Set<string>>(new Set());
   const pendingWatchRef = useRef<Set<string>>(new Set());
-  const addingManualCreatorRef = useRef<boolean>(false);
+  const watchedCreatorsSeqRef = useRef<number>(0);
+  const bookmarkSeqRef = useRef<number>(0);
+  const squareMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    squareMountedRef.current = true;
+    return () => {
+      squareMountedRef.current = false;
+      watchedCreatorsSeqRef.current += 1;
+      bookmarkSeqRef.current += 1;
+    };
+  }, []);
 
   const feedSeqRef = useRef<number>(0);
   const commentSeqRef = useRef<number>(0);
@@ -807,18 +818,23 @@ export const SquareView = memo(function SquareView({
     pendingBookmarkRef.current.add(post.id);
     setPendingBookmarkIds((prev) => ({ ...prev, [post.id]: true }));
     setActionErrorMsg(null);
+    const seq = ++bookmarkSeqRef.current;
     try {
       const next = await bridge.toggleSquareBookmark(post);
+      if (!squareMountedRef.current || seq !== bookmarkSeqRef.current) return;
       onRefreshBookmarks(next);
     } catch (err) {
+      if (!squareMountedRef.current) return;
       setActionErrorMsg(`书签操作失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     } finally {
       pendingBookmarkRef.current.delete(post.id);
-      setPendingBookmarkIds((prev) => {
-        const next = { ...prev };
-        delete next[post.id];
-        return next;
-      });
+      if (squareMountedRef.current) {
+        setPendingBookmarkIds((prev) => {
+          const next = { ...prev };
+          delete next[post.id];
+          return next;
+        });
+      }
     }
   };
 
@@ -836,9 +852,11 @@ export const SquareView = memo(function SquareView({
     pendingWatchRef.current.add(lockKey);
     setPendingWatchKeys((prev) => ({ ...prev, [lockKey]: true }));
     setActionErrorMsg(null);
+    const seq = ++watchedCreatorsSeqRef.current;
     try {
       if (existing) {
         const next = await bridge.removeWatchedSquareCreator(existing.author_id);
+        if (!squareMountedRef.current || seq !== watchedCreatorsSeqRef.current) return;
         onRefreshWatchedCreators(next);
         return;
       }
@@ -853,22 +871,25 @@ export const SquareView = memo(function SquareView({
         last_seen_post_ts: post.published_at_sec,
         added_at_ms: Date.now(),
       });
+      if (!squareMountedRef.current || seq !== watchedCreatorsSeqRef.current) return;
       onRefreshWatchedCreators(next);
     } catch (err) {
+      if (!squareMountedRef.current) return;
       setActionErrorMsg(`监控博主操作失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     } finally {
       pendingWatchRef.current.delete(lockKey);
-      setPendingWatchKeys((prev) => {
-        const next = { ...prev };
-        delete next[lockKey];
-        return next;
-      });
+      if (squareMountedRef.current) {
+        setPendingWatchKeys((prev) => {
+          const next = { ...prev };
+          delete next[lockKey];
+          return next;
+        });
+      }
     }
   };
 
   const handleAddManualCreator = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (addingManualCreatorRef.current) return;
     const rawId = stripControlChars(manualAuthorInput)
       .trim()
       .replace(/^@+/, '')
@@ -880,10 +901,14 @@ export const SquareView = memo(function SquareView({
       setCreatorStatusMsg('请输入广场作者 ID 或 @用户名');
       return;
     }
-    addingManualCreatorRef.current = true;
+    if (pendingWatchRef.current.has(rawId) || pendingWatchRef.current.has('__manual_add__')) return;
+    pendingWatchRef.current.add(rawId);
+    pendingWatchRef.current.add('__manual_add__');
+    setPendingWatchKeys((prev) => ({ ...prev, [rawId]: true }));
     setAddingManualCreator(true);
     setCreatorErrorMsg(null);
     setCreatorStatusMsg(null);
+    const seq = ++watchedCreatorsSeqRef.current;
     try {
       const next = await bridge.upsertWatchedSquareCreator({
         author_id: rawId,
@@ -896,15 +921,25 @@ export const SquareView = memo(function SquareView({
         last_seen_post_ts: null,
         added_at_ms: Date.now(),
       });
+      if (!squareMountedRef.current || seq !== watchedCreatorsSeqRef.current) return;
       onRefreshWatchedCreators(next);
       setManualAuthorInput('');
       setManualNameInput('');
       setCreatorStatusMsg(`已加入监控：${rawName}（新帖将自动弹窗提醒）`);
     } catch (err) {
+      if (!squareMountedRef.current) return;
       setCreatorErrorMsg(`添加监控博主失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     } finally {
-      addingManualCreatorRef.current = false;
-      setAddingManualCreator(false);
+      pendingWatchRef.current.delete(rawId);
+      pendingWatchRef.current.delete('__manual_add__');
+      if (squareMountedRef.current) {
+        setAddingManualCreator(false);
+        setPendingWatchKeys((prev) => {
+          const next = { ...prev };
+          delete next[rawId];
+          return next;
+        });
+      }
     }
   };
 
@@ -916,18 +951,23 @@ export const SquareView = memo(function SquareView({
     pendingWatchRef.current.add(authorId);
     setPendingWatchKeys((prev) => ({ ...prev, [authorId]: true }));
     setCreatorErrorMsg(null);
+    const seq = ++watchedCreatorsSeqRef.current;
     try {
       const next = await op();
+      if (!squareMountedRef.current || seq !== watchedCreatorsSeqRef.current) return;
       onRefreshWatchedCreators(next);
     } catch (err) {
+      if (!squareMountedRef.current) return;
       setCreatorErrorMsg(`更新监控设置失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     } finally {
       pendingWatchRef.current.delete(authorId);
-      setPendingWatchKeys((prev) => {
-        const next = { ...prev };
-        delete next[authorId];
-        return next;
-      });
+      if (squareMountedRef.current) {
+        setPendingWatchKeys((prev) => {
+          const next = { ...prev };
+          delete next[authorId];
+          return next;
+        });
+      }
     }
   };
 

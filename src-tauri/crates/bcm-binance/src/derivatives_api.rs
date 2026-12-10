@@ -1,4 +1,4 @@
-use crate::endpoints::SystemProxyDetector;
+use crate::endpoints::{ProxyHttpClients, SystemProxyDetector, CLIENT_USER_AGENT};
 use crate::{ensure_rustls_provider, BinanceNetError, EndpointPool};
 use bcm_anomaly::{
     compute_annualized_funding_pct, estimate_liquidation_bands, rank_funding_extremes,
@@ -62,79 +62,28 @@ pub fn new_cg_cache() -> CoinGlassCache {
     Arc::new(RwLock::new(None))
 }
 
-fn build_cg_http_client_with_sig(
+fn build_cg_http_clients_with_sig(
     proxy_mode: &ProxyMode,
     sys_sig: Option<&str>,
     detector: &SystemProxyDetector,
-) -> Result<reqwest::Client, String> {
+) -> Result<ProxyHttpClients, String> {
     ensure_rustls_provider();
-    let mut b = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(2_500))
-        .connect_timeout(Duration::from_millis(2_000))
-        .read_timeout(Duration::from_millis(2_500))
-        .tcp_keepalive(Duration::from_secs(30))
-        .pool_max_idle_per_host(4)
-        .pool_idle_timeout(Duration::from_secs(45));
-    match proxy_mode {
-        ProxyMode::DirectFirstAuto => {
-            if detector.uses_explicit_proxy_url() {
-                match sys_sig {
-                    Some(url) => {
-                        if let Ok(px) = reqwest::Proxy::all(url.trim()) {
-                            b = b.proxy(px);
-                        }
-                    }
-                    None => {
-                        b = b.no_proxy();
-                    }
-                }
-            } else if sys_sig.is_none() {
-                b = b.no_proxy();
-            }
+    ProxyHttpClients::build_with_sys_sig(
+        proxy_mode,
+        sys_sig.map(str::to_string),
+        Duration::from_millis(2_500),
+        Some(CLIENT_USER_AGENT),
+        detector.uses_explicit_proxy_url(),
+    )
+    .map_err(|e| match proxy_mode {
+        ProxyMode::CustomProxy { .. } => {
+            format!("自定义代理配置无效，已阻止 CoinGlass 直连外发：{e}")
         }
         ProxyMode::SystemProxy => {
-            if detector.uses_explicit_proxy_url() {
-                match sys_sig {
-                    Some(url) => {
-                        let px = reqwest::Proxy::all(url.trim()).map_err(|e| {
-                            let clean = bcm_core::redact_url_userinfo(&e.to_string());
-                            format!("系统代理配置无效，已阻止 CoinGlass 直连外发：{clean}")
-                        })?;
-                        b = b.proxy(px);
-                    }
-                    None => {
-                        b = b.no_proxy();
-                    }
-                }
-            } else if sys_sig.is_none() {
-                b = b.no_proxy();
-            }
+            format!("系统代理配置无效，已阻止 CoinGlass 直连外发：{e}")
         }
-        ProxyMode::CustomProxy { url } => {
-            let px = crate::endpoints::parse_custom_proxy(url)
-                .map_err(|e| format!("自定义代理配置无效，已阻止 CoinGlass 直连外发：{e}"))?;
-            b = b.proxy(px);
-        }
-    }
-    b.build().map_err(|e| {
-        let clean = bcm_core::redact_url_userinfo(&e.to_string());
-        match proxy_mode {
-            ProxyMode::CustomProxy { .. } => {
-                format!("自定义代理客户端初始化失败，已阻止 CoinGlass 直连外发：{clean}")
-            }
-            ProxyMode::SystemProxy => {
-                format!("系统代理客户端初始化失败，已阻止 CoinGlass 直连外发：{clean}")
-            }
-            ProxyMode::DirectFirstAuto => format!("初始化 CoinGlass 网络客户端失败：{clean}"),
-        }
+        ProxyMode::DirectFirstAuto => format!("初始化 CoinGlass 网络客户端失败：{e}"),
     })
-}
-
-pub fn build_cg_http_client(proxy_mode: &ProxyMode) -> Result<reqwest::Client, String> {
-    let detector = SystemProxyDetector::Os;
-    let sys_sig = detector.current_signature();
-    build_cg_http_client_with_sig(proxy_mode, sys_sig.as_deref(), &detector)
 }
 
 #[derive(Debug, Clone)]
@@ -142,7 +91,7 @@ pub struct DerivativesHttpPool {
     proxy_mode: ProxyMode,
     system_proxy_sig: Option<String>,
     detector: SystemProxyDetector,
-    cg_client: Result<reqwest::Client, String>,
+    cg_clients: Result<ProxyHttpClients, String>,
     cg_cache: CoinGlassCache,
     funding_info_cache: FundingInfoCache,
 }
@@ -158,12 +107,13 @@ impl DerivativesHttpPool {
         } else {
             detector.current_signature()
         };
-        let cg_client = build_cg_http_client_with_sig(proxy_mode, sys_sig.as_deref(), &detector);
+        let cg_clients =
+            build_cg_http_clients_with_sig(proxy_mode, sys_sig.as_deref(), &detector);
         Self {
             proxy_mode: proxy_mode.clone(),
             system_proxy_sig: sys_sig,
             detector,
-            cg_client,
+            cg_clients,
             cg_cache: new_cg_cache(),
             funding_info_cache: Arc::new(RwLock::new(None)),
         }
@@ -179,27 +129,27 @@ impl DerivativesHttpPool {
 
     pub fn build_cg_client_for(
         proxy_mode: &ProxyMode,
-    ) -> (Option<String>, Result<reqwest::Client, String>) {
+    ) -> (Option<String>, Result<ProxyHttpClients, String>) {
         let detector = SystemProxyDetector::Os;
         let next_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
             None
         } else {
             detector.current_signature()
         };
-        let client = build_cg_http_client_with_sig(proxy_mode, next_sig.as_deref(), &detector);
-        (next_sig, client)
+        let clients = build_cg_http_clients_with_sig(proxy_mode, next_sig.as_deref(), &detector);
+        (next_sig, clients)
     }
 
     pub fn apply_prepared_proxy(
         &mut self,
         proxy_mode: &ProxyMode,
         next_sig: Option<String>,
-        next_client: Result<reqwest::Client, String>,
+        next_clients: Result<ProxyHttpClients, String>,
     ) -> bool {
         if &self.proxy_mode != proxy_mode || self.system_proxy_sig != next_sig {
             self.proxy_mode = proxy_mode.clone();
             self.system_proxy_sig = next_sig;
-            self.cg_client = next_client;
+            self.cg_clients = next_clients;
             true
         } else {
             false
@@ -215,8 +165,8 @@ impl DerivativesHttpPool {
         if &self.proxy_mode != proxy_mode || self.system_proxy_sig != next_sig {
             self.proxy_mode = proxy_mode.clone();
             self.system_proxy_sig = next_sig.clone();
-            self.cg_client =
-                build_cg_http_client_with_sig(proxy_mode, next_sig.as_deref(), &self.detector);
+            self.cg_clients =
+                build_cg_http_clients_with_sig(proxy_mode, next_sig.as_deref(), &self.detector);
             true
         } else {
             false
@@ -231,7 +181,7 @@ impl DerivativesHttpPool {
         self.update_proxy(proxy_mode);
         DerivativesClient::with_shared(
             pool,
-            self.cg_client.clone(),
+            self.cg_clients.clone(),
             self.cg_cache.clone(),
             self.funding_info_cache.clone(),
         )
@@ -269,7 +219,7 @@ impl DerivativesHttpPool {
     pub fn build_client(&self, pool: Arc<EndpointPool>) -> DerivativesClient {
         DerivativesClient::with_shared(
             pool,
-            self.cg_client.clone(),
+            self.cg_clients.clone(),
             self.cg_cache.clone(),
             self.funding_info_cache.clone(),
         )
@@ -309,20 +259,17 @@ fn parse_oi_series_json(oi_root: &Value) -> Vec<OiSeriesPoint> {
 #[derive(Debug, Clone)]
 pub struct DerivativesClient {
     pool: Arc<EndpointPool>,
-    cg_client: Result<reqwest::Client, String>,
+    cg_clients: Result<ProxyHttpClients, String>,
     cg_cache: CoinGlassCache,
     funding_info_cache: FundingInfoCache,
 }
 
 impl DerivativesClient {
-    pub fn new(pool: Arc<EndpointPool>) -> Self {
-        Self::with_proxy(pool, &ProxyMode::DirectFirstAuto)
-    }
-
     pub fn with_proxy(pool: Arc<EndpointPool>, proxy_mode: &ProxyMode) -> Self {
+        let (_, cg_clients) = DerivativesHttpPool::build_cg_client_for(proxy_mode);
         Self::with_shared(
             pool,
-            build_cg_http_client(proxy_mode),
+            cg_clients,
             new_cg_cache(),
             Arc::new(RwLock::new(None)),
         )
@@ -330,13 +277,13 @@ impl DerivativesClient {
 
     pub fn with_shared(
         pool: Arc<EndpointPool>,
-        cg_client: Result<reqwest::Client, String>,
+        cg_clients: Result<ProxyHttpClients, String>,
         cg_cache: CoinGlassCache,
         funding_info_cache: FundingInfoCache,
     ) -> Self {
         Self {
             pool,
-            cg_client,
+            cg_clients,
             cg_cache,
             funding_info_cache,
         }
@@ -518,12 +465,10 @@ impl DerivativesClient {
             }
         }
 
-        let cg_client = self.cg_client.as_ref().map_err(Clone::clone)?;
         let url = format!("{}/api/futures/liquidation/v2/coin-list", base_url.trim_end_matches('/'));
-        let resp = cg_client
-            .get(&url)
-            .header("CG-API-KEY", api_key.trim())
-            .send()
+        let clients = self.cg_clients.as_ref().map_err(Clone::clone)?;
+        let resp = clients
+            .send_request_with_fallback(&url, |c| c.get(&url).header("CG-API-KEY", api_key.trim()))
             .await
             .map_err(|e| {
                 let clean = bcm_core::redact_url_userinfo(&e.without_url().to_string());
@@ -970,7 +915,7 @@ mod tests {
             EndpointPool::new(vec![u451, uok], ProxyMode::DirectFirstAuto, Duration::from_secs(2))
                 .unwrap(),
         );
-        let client = DerivativesClient::new(pool);
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
 
         let rates = client
             .fetch_perpetual_funding_rates()
@@ -1082,7 +1027,7 @@ mod tests {
             EndpointPool::new(vec![u451, uok], ProxyMode::DirectFirstAuto, Duration::from_secs(2))
                 .unwrap(),
         );
-        let client = DerivativesClient::new(pool);
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
         let ov = client
             .fetch_derivatives_overview("BTCUSDT", "5m", &[], &[], None)
             .await
@@ -1122,7 +1067,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let client = DerivativesClient::new(pool);
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
         let err = client
             .fetch_derivatives_overview("NOTACOIN", "5m", &[], &[], None)
             .await
@@ -1144,7 +1089,7 @@ mod tests {
         let pool = Arc::new(
             EndpointPool::new(urls, ProxyMode::DirectFirstAuto, Duration::from_secs(6)).unwrap(),
         );
-        let client = DerivativesClient::new(pool);
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
         let rates = client
             .fetch_perpetual_funding_rates()
             .await
@@ -1231,7 +1176,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let client = DerivativesClient::new(pool);
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
         let err = client
             .fetch_derivatives_overview("BTCUSDT", "5m", &[], &[], None)
             .await
@@ -1305,7 +1250,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let client = DerivativesClient::new(pool);
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
 
         // 1) CoinGlass helper returns Err instead of silently returning Ok(None)
         let cg_err = client
@@ -1379,7 +1324,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let client = DerivativesClient::new(pool);
+        let client = DerivativesClient::with_proxy(pool, &ProxyMode::DirectFirstAuto);
         let snapshot = vec![FundingRateRankItem {
             symbol: "BTCUSDT".into(),
             mark_price: 50_000.0,
@@ -1565,5 +1510,221 @@ mod tests {
             "invalid CustomProxy or SystemProxy must never hit CoinGlass directly"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_derivatives_http_pool_direct_first_auto_prefers_direct_and_falls_back_to_system_proxy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let ph = proxy_hits.clone();
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                let h = ph.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"code":"0","data":[{"symbol":"BTC","longVolUsd1h":123,"shortVolUsd1h":456}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind direct");
+        let direct_addr = direct_listener.local_addr().expect("direct addr");
+        let dh = direct_hits.clone();
+        let direct_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = direct_listener.accept().await {
+                let h = dh.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"code":"0","data":[{"symbol":"BTC","longVolUsd1h":777,"shortVolUsd1h":888}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let endpoint_pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{direct_addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let proxy_url = format!("http://{proxy_addr}");
+        let deriv_pool = DerivativesHttpPool::new_with_proxy_detector_for_test(
+            &ProxyMode::DirectFirstAuto,
+            Arc::new(move || Some(proxy_url.clone())),
+        );
+        let client = deriv_pool.build_client(endpoint_pool.clone());
+
+        // 1) DirectFirstAuto must attempt direct first even when system proxy is present
+        let res_direct = client
+            .try_fetch_coinglass_1h_liq_with_base(
+                &format!("http://{direct_addr}"),
+                "BTCUSDT",
+                "cg-secret",
+                1_000_000,
+            )
+            .await
+            .expect("direct request should succeed");
+        assert_eq!(res_direct, Some((777.0, 888.0)));
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "DirectFirstAuto must not hit system proxy when direct succeeds"
+        );
+
+        // 2) DirectFirstAuto must fall back to system proxy when direct transport fails (use past cache expiry)
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dead");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+        let res_fb = client
+            .try_fetch_coinglass_1h_liq_with_base(
+                &format!("http://{dead_addr}"),
+                "BTCUSDT",
+                "cg-secret",
+                2_000_000,
+            )
+            .await
+            .expect("DirectFirstAuto must fall back to system proxy on transport failure");
+        assert_eq!(res_fb, Some((123.0, 456.0)));
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        proxy_srv.abort();
+        direct_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_derivatives_http_pool_invalid_custom_proxy_fails_closed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let direct_hit = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let dh = direct_hit.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                dh.store(true, Ordering::SeqCst);
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let endpoint_pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let deriv_pool = DerivativesHttpPool::new(&ProxyMode::CustomProxy {
+            url: "socks://127.0.0.1:1080".into(),
+        });
+        let client = deriv_pool.build_client(endpoint_pool);
+        let err = client
+            .try_fetch_coinglass_1h_liq_with_base(
+                &format!("http://{addr}"),
+                "BTCUSDT",
+                "cg-secret",
+                1_000_000,
+            )
+            .await
+            .expect_err("invalid CustomProxy must fail closed");
+        assert!(
+            !direct_hit.load(Ordering::SeqCst),
+            "invalid CustomProxy must never fall back to direct request: {err}"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_derivatives_http_pool_system_proxy_mode_uses_proxy_without_bypass() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let ph = proxy_hits.clone();
+        let proxy_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = proxy_listener.accept().await {
+                let h = ph.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"code":"0","data":[{"symbol":"BTC","longVolUsd1h":111,"shortVolUsd1h":222}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind dead");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+
+        let endpoint_pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{dead_addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let proxy_url = format!("http://{proxy_addr}");
+        let deriv_pool = DerivativesHttpPool::new_with_proxy_detector_for_test(
+            &ProxyMode::SystemProxy,
+            Arc::new(move || Some(proxy_url.clone())),
+        );
+        let client = deriv_pool.build_client(endpoint_pool);
+        let res = client
+            .try_fetch_coinglass_1h_liq_with_base(
+                &format!("http://{dead_addr}"),
+                "BTCUSDT",
+                "cg-secret",
+                1_000_000,
+            )
+            .await
+            .expect("SystemProxy must route through system proxy");
+        assert_eq!(res, Some((111.0, 222.0)));
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+        proxy_srv.abort();
     }
 }

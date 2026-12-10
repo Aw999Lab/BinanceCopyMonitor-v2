@@ -941,6 +941,17 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   const [ruleOneShot, setRuleOneShot] = useState(true);
   const [ruleStatusMsg, setRuleStatusMsg] = useState<string | null>(null);
   const [busyRuleId, setBusyRuleId] = useState<string | null>(null);
+  const addingRuleRef = useRef(false);
+  const priceRulesSeqRef = useRef(0);
+  const viewMountedRef = useRef(true);
+
+  useEffect(() => {
+    viewMountedRef.current = true;
+    return () => {
+      viewMountedRef.current = false;
+      priceRulesSeqRef.current += 1;
+    };
+  }, []);
 
   // Editable AnomalyRuleConfig draft
   const [cfgDraft, setCfgDraft] = useState<AnomalyRuleConfig>(ruleConfig);
@@ -1239,6 +1250,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   };
 
   const handleAddPriceRule = async () => {
+    if (busyRuleId || addingRuleRef.current) return;
     const target = Number(rulePrice.replace(/,/g, '').trim());
     if (!Number.isFinite(target) || target <= 0 || target > 10_000_000) {
       setRuleStatusMsg('请输入 0 至 10,000,000 之间的有效预警目标价格');
@@ -1249,6 +1261,9 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       setRuleStatusMsg(FUTURES_SYMBOL_FORMAT_ERROR);
       return;
     }
+    addingRuleRef.current = true;
+    setBusyRuleId('__adding__');
+    const seq = ++priceRulesSeqRef.current;
     try {
       const next = await bridge.upsertPriceAlertRule({
         id: `prule-${cleanSym}-${Date.now()}`,
@@ -1262,6 +1277,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
         triggered_at_ms: null,
         created_at_ms: Date.now(),
       });
+      if (!viewMountedRef.current || seq !== priceRulesSeqRef.current) return;
       onRefreshRules(next);
       setRulePrice('');
       setRuleNote('');
@@ -1271,13 +1287,20 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           : `已添加 ${cleanSym} 点位预警（满足条件即刻弹窗${rulePhone ? '并拨打语音电话' : ''}）`,
       );
     } catch (err) {
+      if (!viewMountedRef.current || seq !== priceRulesSeqRef.current) return;
       setRuleStatusMsg(`保存失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
+    } finally {
+      addingRuleRef.current = false;
+      if (viewMountedRef.current) {
+        setBusyRuleId((curr) => (curr === '__adding__' ? null : curr));
+      }
     }
   };
 
   const handleTogglePriceRule = async (rule: PriceAlertRule) => {
-    if (busyRuleId) return;
+    if (busyRuleId || addingRuleRef.current) return;
     setBusyRuleId(rule.id);
+    const seq = ++priceRulesSeqRef.current;
     try {
       const nextEnabled = !rule.enabled;
       const next = await bridge.upsertPriceAlertRule({
@@ -1286,6 +1309,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
         triggered_at_ms: nextEnabled ? null : rule.triggered_at_ms,
         created_at_ms: nextEnabled ? Date.now() : rule.created_at_ms,
       });
+      if (!viewMountedRef.current || seq !== priceRulesSeqRef.current) return;
       onRefreshRules(next);
       setRuleStatusMsg(
         nextEnabled
@@ -1293,23 +1317,31 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           : `已暂停 ${rule.symbol} 点位预警（规则已保留，可随时恢复）`,
       );
     } catch (err) {
+      if (!viewMountedRef.current || seq !== priceRulesSeqRef.current) return;
       setRuleStatusMsg(`更新失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     } finally {
-      setBusyRuleId((curr) => (curr === rule.id ? null : curr));
+      if (viewMountedRef.current) {
+        setBusyRuleId((curr) => (curr === rule.id ? null : curr));
+      }
     }
   };
 
   const handleDeletePriceRule = async (rule: PriceAlertRule) => {
-    if (busyRuleId) return;
+    if (busyRuleId || addingRuleRef.current) return;
     setBusyRuleId(rule.id);
+    const seq = ++priceRulesSeqRef.current;
     try {
       const next = await bridge.deletePriceAlertRule(rule.id);
+      if (!viewMountedRef.current || seq !== priceRulesSeqRef.current) return;
       onRefreshRules(next);
       setRuleStatusMsg(`已删除 ${rule.symbol} 点位预警`);
     } catch (err) {
+      if (!viewMountedRef.current || seq !== priceRulesSeqRef.current) return;
       setRuleStatusMsg(`删除失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     } finally {
-      setBusyRuleId((curr) => (curr === rule.id ? null : curr));
+      if (viewMountedRef.current) {
+        setBusyRuleId((curr) => (curr === rule.id ? null : curr));
+      }
     }
   };
 
@@ -2416,10 +2448,15 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             <button
               type="button"
               className="bn-btn-yellow"
-              style={{ height: 38 }}
+              disabled={busyRuleId !== null}
+              style={{
+                height: 38,
+                opacity: busyRuleId !== null ? 0.65 : 1,
+                cursor: busyRuleId !== null ? 'not-allowed' : 'pointer',
+              }}
               onClick={() => void handleAddPriceRule()}
             >
-              添加点位电话预警
+              {busyRuleId === '__adding__' ? '添加中...' : '添加点位电话预警'}
             </button>
 
             <div className="bn-table-scroll" style={{ marginTop: 6 }}>

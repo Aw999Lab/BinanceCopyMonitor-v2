@@ -1,0 +1,220 @@
+use serde::{Deserialize, Serialize};
+use tauri::{plugin::TauriPlugin, Manager, Runtime};
+
+#[cfg(target_os = "android")]
+use tauri::plugin::PluginHandle;
+
+#[cfg(target_os = "android")]
+const PLUGIN_IDENTIFIER: &str = "com.bcm.terminal.android";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileMonitoringStatus {
+    pub supported: bool,
+    pub post_notifications_granted: bool,
+    pub foreground_service_active: bool,
+    pub ignoring_battery_optimizations: bool,
+    pub sdk_int: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidAlertPayload {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub severity: Option<String>,
+    pub symbol: Option<String>,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Deserialize)]
+struct PostAlertResult {
+    posted: bool,
+}
+
+pub struct BcmAndroid<R: Runtime> {
+    #[cfg(not(target_os = "android"))]
+    _marker: std::marker::PhantomData<fn() -> R>,
+    #[cfg(target_os = "android")]
+    mobile_handle: PluginHandle<R>,
+}
+
+impl<R: Runtime> BcmAndroid<R> {
+    #[cfg(target_os = "android")]
+    pub async fn get_status(&self) -> Result<MobileMonitoringStatus, String> {
+        self.mobile_handle
+            .run_mobile_plugin_async("getStatus", serde_json::json!({}))
+            .await
+            .map_err(|e| format!("读取移动端监控状态失败: {e}"))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn get_status(&self) -> Result<MobileMonitoringStatus, String> {
+        Ok(MobileMonitoringStatus {
+            supported: false,
+            post_notifications_granted: true,
+            foreground_service_active: false,
+            ignoring_battery_optimizations: true,
+            sdk_int: 0,
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn request_notification_permission(&self) -> Result<MobileMonitoringStatus, String> {
+        self.mobile_handle
+            .run_mobile_plugin_async("requestNotificationPermission", serde_json::json!({}))
+            .await
+            .map_err(|e| format!("申请系统通知权限失败: {e}"))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn request_notification_permission(&self) -> Result<MobileMonitoringStatus, String> {
+        self.get_status().await
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn set_foreground_service(
+        &self,
+        enabled: bool,
+    ) -> Result<MobileMonitoringStatus, String> {
+        let cmd = if enabled {
+            "startForegroundService"
+        } else {
+            "stopForegroundService"
+        };
+        self.mobile_handle
+            .run_mobile_plugin_async(cmd, serde_json::json!({}))
+            .await
+            .map_err(|e| format!("切换后台保活服务失败: {e}"))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn set_foreground_service(
+        &self,
+        _enabled: bool,
+    ) -> Result<MobileMonitoringStatus, String> {
+        self.get_status().await
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn open_battery_optimization_settings(
+        &self,
+    ) -> Result<MobileMonitoringStatus, String> {
+        self.mobile_handle
+            .run_mobile_plugin_async("openBatteryOptimizationSettings", serde_json::json!({}))
+            .await
+            .map_err(|e| format!("打开电池优化设置失败: {e}"))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn open_battery_optimization_settings(
+        &self,
+    ) -> Result<MobileMonitoringStatus, String> {
+        self.get_status().await
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn open_notification_settings(&self) -> Result<MobileMonitoringStatus, String> {
+        self.mobile_handle
+            .run_mobile_plugin_async("openNotificationSettings", serde_json::json!({}))
+            .await
+            .map_err(|e| format!("打开通知设置失败: {e}"))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn open_notification_settings(&self) -> Result<MobileMonitoringStatus, String> {
+        self.get_status().await
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn post_alert_notification(&self, payload: AndroidAlertPayload) -> Result<bool, String> {
+        let res: PostAlertResult = self
+            .mobile_handle
+            .run_mobile_plugin_async("postAlertNotification", payload)
+            .await
+            .map_err(|e| format!("投递系统通知失败: {e}"))?;
+        Ok(res.posted)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn post_alert_notification(
+        &self,
+        _payload: AndroidAlertPayload,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+}
+
+pub trait BcmAndroidExt<R: Runtime> {
+    fn bcm_android(&self) -> &BcmAndroid<R>;
+}
+
+impl<R: Runtime, T: Manager<R>> BcmAndroidExt<R> for T {
+    fn bcm_android(&self) -> &BcmAndroid<R> {
+        self.state::<BcmAndroid<R>>().inner()
+    }
+}
+
+pub fn init<R: Runtime>() -> TauriPlugin<R> {
+    tauri::plugin::Builder::<R>::new("bcm-android")
+        .setup(|app, api| {
+            #[cfg(target_os = "android")]
+            let mobile_handle =
+                api.register_android_plugin(PLUGIN_IDENTIFIER, "BcmAndroidPlugin")?;
+            #[cfg(not(target_os = "android"))]
+            let _ = api;
+
+            app.manage(BcmAndroid {
+                #[cfg(not(target_os = "android"))]
+                _marker: std::marker::PhantomData::<fn() -> R>,
+                #[cfg(target_os = "android")]
+                mobile_handle,
+            });
+            Ok(())
+        })
+        .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MobileMonitoringStatus;
+
+    #[test]
+    fn test_android_manifest_declares_required_permissions_and_datasync_service() {
+        let manifest = include_str!("../android/src/main/AndroidManifest.xml");
+        assert!(manifest.contains("android.permission.POST_NOTIFICATIONS"));
+        assert!(manifest.contains("android.permission.FOREGROUND_SERVICE"));
+        assert!(manifest.contains("android.permission.FOREGROUND_SERVICE_DATA_SYNC"));
+        assert!(manifest.contains("android.permission.WAKE_LOCK"));
+        assert!(manifest.contains(r#"android:foregroundServiceType="dataSync""#));
+        assert!(manifest.contains("BcmMonitorForegroundService"));
+
+        let kt_plugin = include_str!("../android/src/main/java/BcmAndroidPlugin.kt");
+        assert!(kt_plugin.contains("postAlertNotification"));
+        assert!(kt_plugin.contains("requestNotificationPermission"));
+        assert!(kt_plugin.contains("startForegroundService"));
+        assert!(kt_plugin.contains("openBatteryOptimizationSettings"));
+
+        let kt_service = include_str!("../android/src/main/java/BcmMonitorForegroundService.kt");
+        assert!(kt_service.contains("FOREGROUND_SERVICE_TYPE_DATA_SYNC"));
+        assert!(kt_service.contains("PARTIAL_WAKE_LOCK"));
+        assert!(kt_service.contains("BCM Terminal 正在后台监控行情与跟单"));
+    }
+
+    #[test]
+    fn test_mobile_monitoring_status_camel_case_json() {
+        let st = MobileMonitoringStatus {
+            supported: true,
+            post_notifications_granted: false,
+            foreground_service_active: true,
+            ignoring_battery_optimizations: false,
+            sdk_int: 34,
+        };
+        let json = serde_json::to_string(&st).expect("serialize");
+        assert!(json.contains(r#""postNotificationsGranted":false"#));
+        assert!(json.contains(r#""foregroundServiceActive":true"#));
+        assert!(json.contains(r#""ignoringBatteryOptimizations":false"#));
+        assert!(json.contains(r#""sdkInt":34"#));
+    }
+}
