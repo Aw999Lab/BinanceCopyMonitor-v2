@@ -1,0 +1,325 @@
+/* ==================== M6: Offline 12-Lesson Trading Academy ==================== */
+.ac-container {
+  max-width: 1260px;
+  margin: 0 auto;
+  padding: 20px 16px 64px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ac-hero {
+  background: var(--color-BasicBg);
+  border: 1px solid var(--color-Line);
+  border-radius: 14px;
+  padding: 18px 20px;
+  display: grid;
+  grid-template-columns: 1fr 290px;
+  gap: 16px;
+  align-items: center;
+}
+
+.ac-progress-card {
+  background: var(--color-CardBg);
+  border: 1px solid var(--color-LineSubtle);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
+.ac-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  position: sticky;
+  top: 64px;
+  z-index: 30;
+  background: var(--color-BasicBg);
+  padding: 8px 0;
+  border-bottom: 1px solid var(--color-LineSubtle);
+}
+
+.ac-done-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(46, 189, 133, 0.35);
+  background: var(--color-DepthBuyBg);
+  color: var(--color-Buy);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ac-search-field {
+  width: 286px;
+  max-width: 100%;
+}
+
+.ac-search-clear-btn {
+  position: relative;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-TertiaryText);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 0;
+}
+
+.ac-search-clear-btn::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
+
+.ac-search-clear-btn:hover {
+  color: var(--color-PrimaryText);
+  background: var(--color-CardBg);
+}
+
+.ac-empty-state {
+  padding: 16px;
+  color: var(--color-SecondaryText);
+  font-size: 12px;
+  line-height: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ac-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ac-reader-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+}
+
+.ac-complete-btn {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid var(--color-PrimaryYellow);
+  background: transparent;
+  color: var(--color-PrimaryYellow);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.ac-complete-btn:hover {
+  background: var(--color-Input);
+}
+
+.ac-complete-btn.done {
+  border-color: rgba(46, 189, 133, 0.35);
+  background: var(--color-DepthBuyBg);
+  color: var(--color-Buy);
+}
+
+.ac-grid {
+  display: grid;
+  grid-template-columns: 330px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.ac-syllabus {
+  background: var(--color-BasicBg);
+  border: 1px solid var(--color-Line);
+  border-radius: 16px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  position: sticky;
+  top: 128px;
+  max-height: clamp(320px, calc(100vh - 152px), 760px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.ac-syllabus::-webkit-scrollbar {
+  width: 6px;
+}
+
+.ac-syllabus::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ac-syllabus::-webkit-scrollbar-thumb {
+  background: var(--color-ScrollThumb);
+  border-radius: 3px;
+}
+
+.ac-syllabus::-webkit-scrollbar-thumb:hover {
+  background: var(--color-ScrollThumbHover);
+}
+
+.ac-reader::-webkit-scrollbar {
+  width: 6px;
+}
+
+.ac-reader::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ac-reader::-webkit-scrollbar-thumb {
+  background: var(--color-ScrollThumb);
+  border-radius: 3px;
+}
+
+.ac-reader::-webkit-scrollbar-thumb:hover {
+  background: var(--color-ScrollThumbHover);
+}
+
+.ac-lesson-item {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 10px 12px;
+  text-align: left;
+  color: var(--color-PrimaryText);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ac-lesson-item:hover {
+  background: var(--color-CardBg);
+}
+
+.ac-lesson-item.active {
+  background: var(--color-CardBg);
+  border-color: var(--color-PrimaryYellow);
+}
+
+.ac-reader {
+  background: var(--color-BasicBg);
+  border: 1px solid var(--color-Line);
+  border-radius: 16px;
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ac-formula-box {
+  background: var(--color-CardBg);
+  border-left: 3px solid var(--color-PrimaryYellow);
+  border-radius: 6px;
+  padding: 12px 14px;
+}
+
+.ac-section-card {
+  background: var(--color-CardBg);
+  border-radius: 8px;
+  padding: 14px;
+}
+
+.ac-pitfall-box {
+  background: var(--color-DepthSellBg);
+  border: 1px solid rgba(246, 70, 93, 0.35);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+
+.ac-quiz-box {
+  background: var(--color-CardBg);
+  border: 1px solid var(--color-Line);
+  border-radius: 10px;
+  padding: 14px;
+}
+
+@media (min-width: 961px) and (min-height: 781px) {
+  .ac-container {
+    height: calc(100vh - 64px);
+    padding-bottom: 20px;
+    overflow: hidden;
+  }
+  .ac-hero,
+  .ac-toolbar {
+    flex-shrink: 0;
+  }
+  .ac-grid {
+    flex: 1;
+    min-height: 0;
+    grid-template-rows: minmax(0, 1fr);
+    align-items: stretch;
+  }
+  .ac-syllabus,
+  .ac-reader {
+    height: 100%;
+    max-height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+@media (max-width: 960px) {
+  .ac-hero,
+  .ac-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ac-toolbar {
+    position: static;
+  }
+  .ac-syllabus {
+    position: static;
+    max-height: 280px;
+  }
+}
+
+@media (max-height: 780px) {
+  .ac-toolbar {
+    position: static;
+  }
+  .ac-syllabus {
+    top: 76px;
+    max-height: calc(100vh - 96px);
+  }
+}
+
+@media (max-width: 767px) {
+  .ac-container {
+    padding: 12px 12px calc(76px + env(safe-area-inset-bottom));
+  }
+  .ac-toolbar {
+    position: static;
+  }
+  .ac-search-field {
+    width: 100%;
+  }
+  .ac-reader {
+    padding: 16px 14px;
+  }
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .ac-syllabus,
+  .ac-reader {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-ScrollThumb) transparent;
+  }
+}

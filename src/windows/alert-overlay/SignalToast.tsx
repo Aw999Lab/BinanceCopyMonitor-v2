@@ -1,8 +1,8 @@
 import { useEffect } from 'react';
 import type { AlertEvent } from '../../bridge/types';
 import { isImeComposing } from '../../design-system/a11y';
-import { PhoneWaveIcon } from '../../design-system/icons';
-import { formatTimeZh } from '../../utils/priceFormat';
+import { PhoneWaveIcon } from '../../design-system/PhoneWaveIcon';
+import { formatTimeZh } from '../../utils/timeFormat';
 
 interface SignalToastProps {
   event: AlertEvent;

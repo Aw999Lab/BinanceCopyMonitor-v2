@@ -783,6 +783,7 @@ pub fn run() {
                         _ = ticker.tick() => {
                             let storage = state_maint.active_storage();
                             let _ = tokio::task::spawn_blocking(move || {
+                                let _ = storage.reclaim_freelist_if_needed(64, 512);
                                 let _ = storage.wal_checkpoint_truncate();
                             })
                             .await;

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import './copyTrading.css';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   SparklinePoint,

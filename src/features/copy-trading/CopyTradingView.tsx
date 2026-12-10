@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import './copyTrading.css';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import {
   formatFixed,
@@ -27,7 +28,10 @@ import {
   interactiveCardProps,
   isImeComposing,
 } from '../../design-system/a11y';
-import { LeadTraderDetailView } from './LeadTraderDetailView';
+import { lazyWithRetry } from '../../design-system/lazyWithRetry';
+const LazyLeadTraderDetailView = lazyWithRetry(() =>
+  import('./LeadTraderDetailView').then((m) => ({ default: m.LeadTraderDetailView })),
+);
 import {
   formatLeverageSummaryDisplay,
   formatLobbyAum,
@@ -650,42 +654,50 @@ export const CopyTradingView = memo(function CopyTradingView({
               切换周期刷新失败：{detailError}
             </div>
           )}
-          <LeadTraderDetailView
-            snapshot={activeSnap}
-            timeRange={detailRange}
-            loadingTimeRange={loadingDetail && Boolean(activeSnap.time_range && activeSnap.time_range !== detailRange)}
-            onChangeTimeRange={(nextRange) => {
-              void openTraderDetail(selectedId, nextRange);
-            }}
-            watchedRecord={watchedRec}
-            proxyMode={proxyMode}
-            onUpsertWatch={async (tier: WatchTier, phoneEnabled: boolean) => {
-              try {
-                const nextList = await bridge.upsertWatchedTrader({
-                  portfolio_id: activeSnap.portfolio_id,
-                  nickname: activeSnap.nickname,
-                  avatar_url: activeSnap.avatar_url,
-                  tier,
-                  alerts_enabled: true,
-                  phone_call_enabled: phoneEnabled,
-                  added_at_ms: watchedRec?.added_at_ms ?? Date.now(),
-                });
-                onRefreshWatched(nextList);
-              } catch (err) {
-                throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
-              }
-            }}
-            onRemoveWatch={async () => {
-              try {
-                const nextList = await bridge.removeWatchedTrader(activeSnap.portfolio_id);
-                onRefreshWatched(nextList);
-              } catch (err) {
-                throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
-              }
-            }}
-            onBack={handleBackToLobby}
-            onJumpToFuturesChart={(sym) => onSelectTraderForFutures(activeSnap.portfolio_id, sym)}
-          />
+          <Suspense
+            fallback={
+              <div className="ct-container" style={{ color: 'var(--color-SecondaryText)', fontSize: 13 }}>
+                正在加载带单员详情面板...
+              </div>
+            }
+          >
+            <LazyLeadTraderDetailView
+              snapshot={activeSnap}
+              timeRange={detailRange}
+              loadingTimeRange={loadingDetail && Boolean(activeSnap.time_range && activeSnap.time_range !== detailRange)}
+              onChangeTimeRange={(nextRange) => {
+                void openTraderDetail(selectedId, nextRange);
+              }}
+              watchedRecord={watchedRec}
+              proxyMode={proxyMode}
+              onUpsertWatch={async (tier: WatchTier, phoneEnabled: boolean) => {
+                try {
+                  const nextList = await bridge.upsertWatchedTrader({
+                    portfolio_id: activeSnap.portfolio_id,
+                    nickname: activeSnap.nickname,
+                    avatar_url: activeSnap.avatar_url,
+                    tier,
+                    alerts_enabled: true,
+                    phone_call_enabled: phoneEnabled,
+                    added_at_ms: watchedRec?.added_at_ms ?? Date.now(),
+                  });
+                  onRefreshWatched(nextList);
+                } catch (err) {
+                  throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+                }
+              }}
+              onRemoveWatch={async () => {
+                try {
+                  const nextList = await bridge.removeWatchedTrader(activeSnap.portfolio_id);
+                  onRefreshWatched(nextList);
+                } catch (err) {
+                  throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+                }
+              }}
+              onBack={handleBackToLobby}
+              onJumpToFuturesChart={(sym) => onSelectTraderForFutures(activeSnap.portfolio_id, sym)}
+            />
+          </Suspense>
         </>
       );
     }
@@ -1006,7 +1018,11 @@ export const CopyTradingView = memo(function CopyTradingView({
             ) : (
               <button
                 ref={(el) => {
-                  unwatchTriggerRefs.current[card.portfolio_id] = el;
+                  if (el) {
+                    unwatchTriggerRefs.current[card.portfolio_id] = el;
+                  } else {
+                    delete unwatchTriggerRefs.current[card.portfolio_id];
+                  }
                 }}
                 type="button"
                 className="bn-btn-gray"

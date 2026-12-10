@@ -15,11 +15,14 @@ version = "0.5.23"
 edition = "2021"
 license = "MIT"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
-strip = "debuginfo"
+strip = "symbols"
 
 [workspace.dependencies]
 bcm-anomaly = { path = "crates/bcm-anomaly" }
@@ -29,7 +32,7 @@ bcm-notify = { path = "crates/bcm-notify" }
 bcm-storage = { path = "crates/bcm-storage" }
 bcm-strategy = { path = "crates/bcm-strategy" }
 futures-util = "0.3"
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2", "system-proxy", "socks", "charset", "gzip", "form"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2", "system-proxy", "socks", "gzip", "form"] }
 ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -38,9 +41,9 @@ serde_json = "1.0"
 tempfile = "3.14"
 thiserror = "2.0"
 tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
-tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["__rustls-tls"] }
 tokio-util = "0.7"
 ts-rs = "10.1"
 url = "2"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 zeroize = "1.8"

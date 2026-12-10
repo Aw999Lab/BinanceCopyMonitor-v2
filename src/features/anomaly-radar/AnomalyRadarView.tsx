@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import './anomalyRadar.css';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { HelpTip, dismissHelpTips } from '../../design-system/HelpTip';
 import {
@@ -86,6 +87,10 @@ interface AnomalyRadarProps {
 }
 
 const ANOMALY_DERIV_CACHE_TTL_MS = 15_000;
+
+function anomalyDerivCacheKey(sym: string, per: string): string {
+  return per === '5m' ? sym : `${sym}:${per}`;
+}
 
 type ElfFilter = 'ALL' | 'MOVE' | 'WHALE_VOL' | 'DERIV' | 'TARGET';
 
@@ -973,9 +978,10 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       const now = Date.now();
       setOverviewState({ symbol: symNorm, period: per, data: ov });
       setFundingLeaderboards((prev) => mergeFundingLeaderboards(prev, ov));
-      if (per === '5m') {
-        onCacheDerivatives?.(symNorm, { overview: ov, updatedAtMs: now });
-      }
+      onCacheDerivatives?.(anomalyDerivCacheKey(symNorm, per), {
+        overview: ov,
+        updatedAtMs: now,
+      });
       if (symNorm === 'BTCUSDT' && per === '5m') {
         onOverviewLoaded?.(ov);
       }
@@ -1013,29 +1019,31 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   }, [overviewState, loadError, initialBtcOverview, symbol, period]);
 
   useEffect(() => {
-    if (period === '5m') {
-      const cached = getCachedDerivatives?.(symbol);
-      const fallbackBtc =
-        !cached && symbol === 'BTCUSDT' && initialBtcOverview && initialBtcOverview.period === '5m'
-          ? { overview: initialBtcOverview, updatedAtMs: initialBtcOverviewUpdatedAtMs }
-          : undefined;
-      const entry = cached ?? fallbackBtc;
-      if (
-        entry &&
-        entry.updatedAtMs > 0 &&
-        Date.now() - entry.updatedAtMs < ANOMALY_DERIV_CACHE_TTL_MS
-      ) {
+    const cached = getCachedDerivatives?.(anomalyDerivCacheKey(symbol, period));
+    const fallbackBtc =
+      !cached &&
+      period === '5m' &&
+      symbol === 'BTCUSDT' &&
+      initialBtcOverview &&
+      initialBtcOverview.period === '5m'
+        ? { overview: initialBtcOverview, updatedAtMs: initialBtcOverviewUpdatedAtMs }
+        : undefined;
+    const entry = cached ?? fallbackBtc;
+    if (
+      entry &&
+      entry.updatedAtMs > 0 &&
+      Date.now() - entry.updatedAtMs < ANOMALY_DERIV_CACHE_TTL_MS
+    ) {
+      inFlightOverviewSeqRef.current = null;
+      failedOverviewSeqRef.current = null;
+      setLoading(false);
+      setLoadError(null);
+      setOverviewState({ symbol, period, data: entry.overview });
+      setFundingLeaderboards((prev) => mergeFundingLeaderboards(prev, entry.overview));
+      return () => {
+        reqSeqRef.current += 1;
         inFlightOverviewSeqRef.current = null;
-        failedOverviewSeqRef.current = null;
-        setLoading(false);
-        setLoadError(null);
-        setOverviewState({ symbol, period, data: entry.overview });
-        setFundingLeaderboards((prev) => mergeFundingLeaderboards(prev, entry.overview));
-        return () => {
-          reqSeqRef.current += 1;
-          inFlightOverviewSeqRef.current = null;
-        };
-      }
+      };
     }
     void fetchOverview(symbol, period);
     return () => {

@@ -816,6 +816,27 @@ impl SharedProxyHttpClient {
         *guard = Some((timeout_ms, next.clone()));
         Ok(next)
     }
+
+    pub async fn get_or_build_async(
+        &'static self,
+        proxy_mode: &ProxyMode,
+        timeout: Duration,
+        user_agent: Option<&'static str>,
+    ) -> Result<ProxyHttpClients, BinanceNetError> {
+        let timeout_ms = timeout.as_millis() as u64;
+        if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            let guard = self.slot.read().unwrap_or_else(|p| p.into_inner());
+            if let Some((cached_ms, ref clients)) = *guard {
+                if cached_ms == timeout_ms && clients.matches(proxy_mode, None) {
+                    return Ok(clients.clone());
+                }
+            }
+        }
+        let mode_owned = proxy_mode.clone();
+        tokio::task::spawn_blocking(move || self.get_or_build(&mode_owned, timeout, user_agent))
+            .await
+            .map_err(|e| BinanceNetError::Transport(format!("初始化网络客户端任务异常: {e}")))?
+    }
 }
 
 fn build_client_with_proxy(

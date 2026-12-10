@@ -391,7 +391,7 @@ describe('Rust release optimization & single-stack reqwest/ts-rs gating (#280)',
     const cargoLock = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'Cargo.lock'), 'utf8');
 
     expect(workspaceToml).toMatch(/\[profile\.release\]/);
-    expect(workspaceToml).toMatch(/lto\s*=\s*"thin"/);
+    expect(workspaceToml).toMatch(/lto\s*=\s*"(?:thin|fat)"|lto\s*=\s*true/);
     expect(workspaceToml).toMatch(/codegen-units\s*=\s*1\b/);
     expect(workspaceToml).toMatch(/opt-level\s*=\s*3\b/);
     expect(workspaceToml).toMatch(/strip\s*=\s*"(?:debuginfo|symbols)"/);

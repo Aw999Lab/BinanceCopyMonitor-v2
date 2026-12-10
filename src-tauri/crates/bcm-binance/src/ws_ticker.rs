@@ -15,7 +15,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use std::sync::OnceLock;
+use tokio_tungstenite::{tungstenite::Message, Connector, MaybeTlsStream, WebSocketStream};
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_FSTREAM_WS_URLS: &[&str] = &[
@@ -334,7 +335,11 @@ pub fn parse_futures_market_ws_frame(raw: &str) -> Option<FuturesWsEvent> {
     }
 }
 
-async fn send_ws_pong<S, E>(ws_stream: &mut S, payload: Vec<u8>, write_timeout: Duration) -> bool
+async fn send_ws_pong<S, E>(
+    ws_stream: &mut S,
+    payload: tokio_tungstenite::tungstenite::Bytes,
+    write_timeout: Duration,
+) -> bool
 where
     S: futures_util::Sink<Message, Error = E> + Unpin,
 {
@@ -349,7 +354,11 @@ where
     S: futures_util::Sink<Message, Error = E> + Unpin,
 {
     matches!(
-        tokio::time::timeout(write_timeout, ws_stream.send(Message::Ping(Vec::new()))).await,
+        tokio::time::timeout(
+            write_timeout,
+            ws_stream.send(Message::Ping(Default::default()))
+        )
+        .await,
         Ok(Ok(()))
     )
 }
@@ -872,7 +881,7 @@ pub fn spawn_anomaly_ws_stream_with_idle_timeout_and_status(
                                     _ = cancel.cancelled() => return,
                                     res = tokio::time::timeout(
                                         ping_write_timeout,
-                                        ws_stream.send(Message::Ping(Vec::new())),
+                                        ws_stream.send(Message::Ping(Default::default())),
                                     ) => res,
                                 };
                                 if !matches!(ping_res, Ok(Ok(()))) {
@@ -1232,6 +1241,22 @@ fn is_http_connect_200(head: &str) -> bool {
         && code == "200"
 }
 
+fn shared_ws_tls_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            ensure_rustls_provider();
+            let mut root_store = rustls::RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth(),
+            )
+        })
+        .clone()
+}
+
 async fn connect_ws_via_http_or_https_proxy(
     target_url: &str,
     proxy: &ProxySpec,
@@ -1244,13 +1269,7 @@ async fn connect_ws_via_http_or_https_proxy(
     configure_ws_tcp_stream(&tcp);
 
     let mut stream = if proxy.scheme == ProxyScheme::Https {
-        ensure_rustls_provider();
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let connector = tokio_rustls::TlsConnector::from(shared_ws_tls_config());
         let server_name = rustls_pki_types::ServerName::try_from(proxy.host.clone())
             .map_err(|e| format!("invalid https proxy host: {e}"))?;
         let tls = connector
@@ -1293,9 +1312,14 @@ async fn connect_ws_via_http_or_https_proxy(
         return Err(format!("proxy CONNECT rejected: {head}"));
     }
 
-    let (ws, _) = tokio_tungstenite::client_async_tls(target_url, stream)
-        .await
-        .map_err(|e| format!("ws handshake over proxy failed: {e}"))?;
+    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
+        target_url,
+        stream,
+        None,
+        Some(Connector::Rustls(shared_ws_tls_config())),
+    )
+    .await
+    .map_err(|e| format!("ws handshake over proxy failed: {e}"))?;
     Ok(ws)
 }
 
@@ -1429,9 +1453,14 @@ async fn connect_ws_via_socks5_proxy(
         other => return Err(format!("socks5 unknown reply atyp: {other:#x}")),
     }
 
-    let (ws, _) = tokio_tungstenite::client_async_tls(target_url, WsUnderlyingStream::Tcp(tcp))
-        .await
-        .map_err(|e| format!("ws handshake over socks5 proxy failed: {e}"))?;
+    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
+        target_url,
+        WsUnderlyingStream::Tcp(tcp),
+        None,
+        Some(Connector::Rustls(shared_ws_tls_config())),
+    )
+    .await
+    .map_err(|e| format!("ws handshake over socks5 proxy failed: {e}"))?;
     Ok(ws)
 }
 
@@ -1456,9 +1485,14 @@ async fn connect_ws_direct(
         .await
         .map_err(|e| format!("ws direct tcp connect failed: {e}"))?;
     configure_ws_tcp_stream(&tcp);
-    let (ws, _) = tokio_tungstenite::client_async_tls(target_url, WsUnderlyingStream::Tcp(tcp))
-        .await
-        .map_err(|e| format!("ws direct handshake failed: {e}"))?;
+    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(
+        target_url,
+        WsUnderlyingStream::Tcp(tcp),
+        None,
+        Some(Connector::Rustls(shared_ws_tls_config())),
+    )
+    .await
+    .map_err(|e| format!("ws direct handshake failed: {e}"))?;
     Ok(ws)
 }
 
@@ -1558,7 +1592,11 @@ async fn connect_ws_with_optional_proxy(
             Ok((ws, true))
         }
         ProxyMode::SystemProxy => {
-            if let Some(proxy) = system_proxy_spec() {
+            let proxy_opt = tokio::task::spawn_blocking(system_proxy_spec)
+                .await
+                .ok()
+                .flatten();
+            if let Some(proxy) = proxy_opt {
                 let ws = tokio::time::timeout(
                     timeout_dur,
                     connect_ws_via_proxy(target_url, &proxy),
@@ -1573,8 +1611,14 @@ async fn connect_ws_with_optional_proxy(
             Ok((ws, false))
         }
         ProxyMode::DirectFirstAuto => {
-            let cur_sig = crate::endpoints::current_system_proxy_signature();
-            let cur_proxy = system_proxy_spec();
+            let (cur_sig, cur_proxy) = tokio::task::spawn_blocking(|| {
+                (
+                    crate::endpoints::current_system_proxy_signature(),
+                    system_proxy_spec(),
+                )
+            })
+            .await
+            .unwrap_or((None, None));
             if cur_proxy.is_none() {
                 reset_ws_prefer_fallback_proxy();
             } else if WS_PREFER_FALLBACK_PROXY.load(Ordering::Relaxed) {

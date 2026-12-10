@@ -126,13 +126,7 @@ export function formatLocaleNumber(
   return normalizedVal.toLocaleString('en-US', safeOptions);
 }
 
-/** Format a compact USD string... */
-export function formatTimeZh(ms: unknown, fallback = '--'): string {
-  if (!isFiniteNumber(ms) || ms <= 0) return fallback;
-  const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return fallback;
-  return d.toLocaleTimeString('zh-CN', { hour12: false });
-}
+export { formatTimeZh } from './timeFormat';
 
 /** Format a localized date+time string for valid positive epoch ms, else `fallback`. */
 export function formatDateTimeZh(

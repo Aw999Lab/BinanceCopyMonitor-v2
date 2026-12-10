@@ -222,6 +222,20 @@ impl DerivativesHttpPool {
         )
     }
 
+    pub fn matches_proxy_mode_and_sig(
+        &self,
+        proxy_mode: &ProxyMode,
+        sys_sig: Option<&str>,
+    ) -> bool {
+        if &self.proxy_mode != proxy_mode {
+            return false;
+        }
+        if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
+            return true;
+        }
+        self.system_proxy_sig.as_deref() == sys_sig
+    }
+
     pub fn matches_proxy(&self, proxy_mode: &ProxyMode) -> bool {
         if &self.proxy_mode != proxy_mode {
             return false;

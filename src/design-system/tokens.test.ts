@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import './tokens.css';
+import '../features/copy-trading/copyTrading.css';
+import '../features/anomaly-radar/anomalyRadar.css';
+import '../features/square/square.css';
+import '../features/academy/academy.css';
+import '../features/strategy/strategy.css';
 
 describe('Binance design-system layout tokens', () => {
   it('aligns desktop futures right sizing panel to 300px, bottom padding to 32px, and footer height to 28px (#45)', () => {

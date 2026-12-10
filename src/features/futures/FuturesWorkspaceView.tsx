@@ -1,4 +1,4 @@
-import { memo, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, Suspense, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { formatDeliveredChannelsZh, formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   AppSettings,
@@ -20,6 +20,7 @@ import type {
   WatchedTraderRecord,
 } from '../../bridge/types';
 import { HelpTip, dismissHelpTips } from '../../design-system/HelpTip';
+import { lazyWithRetry } from '../../design-system/lazyWithRetry';
 import { canvasFont } from '../../design-system/fonts';
 import { getLruMapEntry, setLruMapEntry } from '../../utils/lruCache';
 import {
@@ -89,7 +90,6 @@ import {
   formatDateTimeZh,
   formatFixed,
   formatLocaleNumber,
-  formatPct,
   formatSignedPct,
   formatSmartPrice,
   formatSmartQty,
@@ -108,6 +108,10 @@ import {
 
 export const FUTURES_INTERVALS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
 export type FuturesInterval = (typeof FUTURES_INTERVALS)[number];
+
+const LazyPersonalComparePanel = lazyWithRetry(() =>
+  import('./PersonalComparePanel').then((m) => ({ default: m.PersonalComparePanel })),
+);
 
 const QUICK_FUTURES_SYMBOLS = [
   'BTCUSDT',
@@ -207,6 +211,7 @@ interface FuturesWorkspaceProps {
   resumeResyncSeq?: number;
   storageProfile?: string | null;
   storageProfileReady?: boolean;
+  onlineResyncSeq?: number;
   onNavigateCopy: () => void;
   onNavigateData: (symbol?: string) => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
@@ -1966,247 +1971,26 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
       )}
 
       {bottomTab === 'personal_compare' && (
-        <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {!personalReadonlyApiEnabled ? (
-            <div
-              style={{
-                background: 'var(--color-CardBg)',
-                border: '1px solid var(--color-Line)',
-                borderRadius: 8,
-                padding: 14,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <b style={{ fontSize: 13 }}>个人只读 API 仓位对照默认关闭</b>
-                <span style={{ color: 'var(--color-SecondaryText)', fontSize: 12 }}>
-                  仅在主动开启并配置只读 API Key 后，才会在本机加密沙盒内拉取您的个人持仓并与带单员做等比偏差核对。
-                </span>
-              </div>
-              <button
-                type="button"
-                className="bn-btn-yellow"
-                onClick={() => onOpenDrawer('api')}
-              >
-                配置只读个人 API
-              </button>
+        <Suspense
+          fallback={
+            <div style={{ padding: 12, color: 'var(--color-SecondaryText)', fontSize: 12 }}>
+              正在加载个人仓位对照面板...
             </div>
-          ) : (
-            <>
-              <div
-                className="num"
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 10,
-                  flexWrap: 'wrap',
-                }}
-              >
-                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
-                  <span>
-                    对标带单员：<b>{comparisonReport?.trader_nickname ?? activeBenchNickname ?? '--'}</b>
-                  </span>
-                  <span>
-                    目标比例：<b>{Math.round(copyRatio * 100)}%</b>
-                  </span>
-                  {comparisonReport && (
-                    <>
-                      <span>
-                        个人权益 / 杠杆：
-                        <b>
-                          {formatCompactDollar(comparisonReport.personal_margin_balance_usdt)} ·{' '}
-                          {isFiniteNumber(comparisonReport.personal_effective_leverage)
-                            ? `${formatFixed(comparisonReport.personal_effective_leverage, 2)}x`
-                            : '--'}
-                        </b>
-                      </span>
-                      <span>
-                        带单权益 / 杠杆：
-                        <b>
-                          {formatCompactDollar(comparisonReport.trader_margin_balance_usdt)} ·{' '}
-                          {isFiniteNumber(comparisonReport.trader_effective_leverage)
-                            ? `${formatFixed(comparisonReport.trader_effective_leverage, 2)}x`
-                            : '--'}
-                        </b>
-                      </span>
-                      <span style={{ color: comparisonReport.warning_count > 0 ? 'var(--color-Sell)' : 'var(--color-Buy)', fontWeight: 700 }}>
-                        已对齐 {comparisonReport.matched_count} · 偏差警报 {comparisonReport.warning_count}
-                      </span>
-                    </>
-                  )}
-                </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button
-                    type="button"
-                    className="bn-btn-yellow"
-                    disabled={comparingPersonal}
-                    onClick={onRunPersonalComparison}
-                  >
-                    {comparingPersonal ? '对照中...' : '刷新个人持仓对照'}
-                  </button>
-                  <button
-                    type="button"
-                    className="bn-btn-gray"
-                    onClick={() => onOpenDrawer('api')}
-                  >
-                    API 设置
-                  </button>
-                </div>
-              </div>
-
-              {compareError && (
-                <div
-                  role="alert"
-                  style={{
-                    padding: '8px 10px',
-                    borderRadius: 6,
-                    background: 'var(--color-DepthSellBg)',
-                    border: '1px solid var(--color-Sell)',
-                    color: 'var(--color-Sell)',
-                    fontSize: 12,
-                  }}
-                >
-                  {compareError}
-                </div>
-              )}
-
-              <div className="bn-table-scroll">
-                <table className="bn-tbl num">
-                  <thead>
-                    <tr>
-                      <th>合约</th>
-                      <th>方向</th>
-                      <th>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          <span>状态</span>
-                          <HelpTip
-                            label="持仓偏差状态"
-                            text="已对齐：仓位比例一致；漏跟缺口：带单已开而您未跟；防漏平：带单员已平仓但您仍持有，需防忘记平仓；超配重仓/欠配少跟：实际仓位高于或低于目标比例。"
-                          />
-                        </span>
-                      </th>
-                      <th className="num-col">带单仓位 (占比)</th>
-                      <th className="num-col">个人仓位 (占比)</th>
-                      <th className="num-col">
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          <span>占比偏差</span>
-                          <HelpTip
-                            label="占比偏差"
-                            text="对比您的个人持仓占比与带单员目标跟单比例之间的差异：超出为超配重仓，不足为欠配少跟。"
-                          />
-                        </span>
-                      </th>
-                      <th className="num-col">均价滑点</th>
-                      <th>诊断建议</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(comparisonReport?.rows ?? []).map((row) => {
-                      const targetSym = mapSymbolToUsdmChart(row.symbol) ?? row.symbol.toUpperCase();
-                      const statusBadge =
-                        row.status === 'Matched'
-                          ? { text: '已对齐', color: 'var(--color-Buy)', bg: 'var(--color-DepthBuyBg)' }
-                          : row.status === 'DirectionConflict'
-                            ? { text: '方向相反', color: 'var(--color-Sell)', bg: 'var(--color-DepthSellBg)' }
-                            : row.status === 'MissingCopy'
-                              ? { text: '漏跟缺口', color: 'var(--color-PrimaryYellow)', bg: 'var(--color-Input)' }
-                              : row.status === 'ExtraPersonal'
-                                ? { text: '防漏平', color: 'var(--color-Sell)', bg: 'var(--color-DepthSellBg)' }
-                                : row.status === 'OverAllocated'
-                                  ? { text: '超配重仓', color: 'var(--color-Sell)', bg: 'var(--color-DepthSellBg)' }
-                                  : { text: '欠配少跟', color: 'var(--color-PrimaryYellow)', bg: 'var(--color-Input)' };
-                      return (
-                        <tr
-                          key={`${row.symbol}-${row.side}`}
-                          {...interactiveRowProps(`切换至 ${targetSym} 合约图`, () =>
-                            onChangeSymbol(targetSym),
-                          )}
-                        >
-                          <td>
-                            <b>{row.symbol}</b>
-                          </td>
-                          <td
-                            style={{
-                              color: row.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                              fontWeight: 600,
-                            }}
-                          >
-                            {row.side === 'Long' ? '做多' : '做空'}
-                          </td>
-                          <td>
-                            <span
-                              style={{
-                                padding: '2px 7px',
-                                borderRadius: 4,
-                                fontSize: 11,
-                                fontWeight: 700,
-                                color: statusBadge.color,
-                                background: statusBadge.bg,
-                              }}
-                            >
-                              {statusBadge.text}
-                            </span>
-                          </td>
-                          <td className="num-col">
-                            {isFiniteNumber(row.trader_qty) && row.trader_qty > 0
-                              ? `${formatSmartQty(row.trader_qty, row.symbol)} (${formatPct(row.trader_weight_pct, 1)})`
-                              : '--'}
-                          </td>
-                          <td className="num-col">
-                            {isFiniteNumber(row.personal_qty) && row.personal_qty > 0
-                              ? `${formatSmartQty(row.personal_qty, row.symbol)} (${formatPct(row.personal_weight_pct, 1)})`
-                              : '--'}
-                          </td>
-                          <td
-                            className="num-col"
-                            style={{
-                              color:
-                                isFiniteNumber(row.weight_diff_pct) && Math.abs(row.weight_diff_pct) <= 3
-                                  ? 'var(--color-Buy)'
-                                  : 'var(--color-Sell)',
-                              fontWeight: 600,
-                            }}
-                          >
-                            {formatSignedPct(row.weight_diff_pct, 1)}
-                          </td>
-                          <td className="num-col">
-                            {formatSignedPct(row.entry_slippage_pct, 2)}
-                          </td>
-                          <td style={{ color: 'var(--color-SecondaryText)', maxWidth: 260 }}>
-                            {row.summary}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                    {!comparisonReport && !compareError && (
-                      <tr>
-                        <td colSpan={8} style={{ color: 'var(--color-SecondaryText)', padding: '16px 12px' }}>
-                          {comparingPersonal
-                            ? '正在拉取个人只读持仓并与对标带单员计算仓位偏差...'
-                            : !hasTargetComparePid
-                              ? '尚未选定对标带单员：请先在「跟单交易」将带单员加入监控，或在右侧计算器选择对标带单员。'
-                              : '就绪：点击上方「刷新个人持仓对照」立即核对仓位方向与占比偏差。'}
-                        </td>
-                      </tr>
-                    )}
-                    {comparisonReport && comparisonReport.rows.length === 0 && (
-                      <tr>
-                        <td colSpan={8} style={{ color: 'var(--color-TertiaryText)' }}>
-                          双方当前均无活跃合约持仓。
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </>
-          )}
-        </div>
+          }
+        >
+          <LazyPersonalComparePanel
+            personalReadonlyApiEnabled={personalReadonlyApiEnabled}
+            comparisonReport={comparisonReport}
+            compareError={compareError}
+            comparingPersonal={comparingPersonal}
+            hasTargetComparePid={hasTargetComparePid}
+            activeBenchNickname={activeBenchNickname}
+            copyRatio={copyRatio}
+            onRunPersonalComparison={onRunPersonalComparison}
+            onChangeSymbol={onChangeSymbol}
+            onOpenDrawer={onOpenDrawer}
+          />
+        </Suspense>
       )}
     </div>
   );
@@ -2241,6 +2025,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   resumeResyncSeq = 0,
   storageProfile = null,
   storageProfileReady = true,
+  onlineResyncSeq = 0,
   onNavigateCopy,
   onNavigateData,
   onOpenDrawer,
@@ -2605,26 +2390,28 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     spec: rawSymbolSpec,
     fetchedAtMs: currentFetchedAtMs,
   };
-  if (
-    marketSnap &&
-    klines.length > 0 &&
-    marketSnap.symbol === rawSymbolSpec.symbol &&
-    marketSnap.interval === interval
-  ) {
-    setLruMapEntry(
-      marketByKeyRef.current,
-      `${marketSnap.symbol}:${marketSnap.interval}`,
-      {
-        snap: marketSnap,
-        klines,
-        depth,
-        recentTrades,
-        spec: rawSymbolSpec,
-        fetchedAtMs: currentFetchedAtMs,
-      },
-      MAX_FUTURES_MARKET_CACHE_ENTRIES,
-    );
-  }
+  useEffect(() => {
+    if (
+      marketSnap &&
+      klines.length > 0 &&
+      marketSnap.symbol === rawSymbolSpec.symbol &&
+      marketSnap.interval === interval
+    ) {
+      setLruMapEntry(
+        marketByKeyRef.current,
+        `${marketSnap.symbol}:${marketSnap.interval}`,
+        {
+          snap: marketSnap,
+          klines,
+          depth,
+          recentTrades,
+          spec: rawSymbolSpec,
+          fetchedAtMs: currentFetchedAtMs,
+        },
+        MAX_FUTURES_MARKET_CACHE_ENTRIES,
+      );
+    }
+  }, [marketSnap, klines, depth, recentTrades, rawSymbolSpec, interval, currentFetchedAtMs]);
   viewPrefsRef.current = {
     visibleCount,
     showTraderOverlay,
@@ -2929,9 +2716,24 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   useEffect(() => {
     if (resumeResyncSeq <= 0 || resumeResyncSeq === lastHandledResumeSeqRef.current) return;
     lastHandledResumeSeqRef.current = resumeResyncSeq;
+    const wsAgeMs =
+      lastMarketFrameAtRef.current > 0
+        ? Date.now() - lastMarketFrameAtRef.current
+        : Number.POSITIVE_INFINITY;
+    if (!streamStale && klines.length > 0 && wsAgeMs <= LIVE_MARK_STALE_MS) {
+      return;
+    }
     void loadMarketData(activeSymbolNorm, interval, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resumeResyncSeq]);
+
+  const lastHandledOnlineSeqRef = useRef(onlineResyncSeq);
+  useEffect(() => {
+    if (onlineResyncSeq <= 0 || onlineResyncSeq === lastHandledOnlineSeqRef.current) return;
+    lastHandledOnlineSeqRef.current = onlineResyncSeq;
+    void loadMarketData(activeSymbolNorm, interval, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onlineResyncSeq]);
 
   useEffect(() => {
     if (!storageProfileReady) return;
