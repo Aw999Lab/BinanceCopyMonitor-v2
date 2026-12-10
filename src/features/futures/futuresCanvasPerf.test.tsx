@@ -129,13 +129,18 @@ describe('Futures K-line canvas allocation & hover/tick redraw isolation (#124)'
             r.x < 688,
         ).length;
 
-      // Wait for initial candlesticks to paint
+      // Wait for initial candlesticks AND startup trader-overlay / derivatives hydrations + rAF flush to settle
       await waitFor(
         () => {
           expect(countCandleRects()).toBeGreaterThan(5);
+          expect(container.textContent).toContain('[鎏渊]');
+          expect(container.textContent).toContain('100x 空头强平磁吸区');
         },
         { timeout: 5000 },
       );
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      });
 
       const canvas = container.querySelector('canvas');
       expect(canvas).toBeTruthy();
