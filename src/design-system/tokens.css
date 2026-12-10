@@ -66,12 +66,12 @@
   --color-IconNormal: #5e6673;
   --color-BtnBg: #fcd535;
   --color-TextOnYellow: #1e2329;
-  --color-PrimaryYellow: #8a6100;
-  --color-Buy: #09794d;
+  --color-PrimaryYellow: #c99400;
+  --color-Buy: #2ebd85;
   --color-DepthBuyBg: #e6f9f1;
-  --color-Sell: #c92a42;
+  --color-Sell: #f6465d;
   --color-DepthSellBg: #feecef;
-  --color-EmphasizeText: #b83f18;
+  --color-EmphasizeText: #e05224;
   --color-ScrollThumb: #d0d5dd;
   --color-ScrollThumbHover: #b7bdc6;
 }

@@ -388,7 +388,7 @@ describe('Binance design-system layout tokens', () => {
     expect(tabletCss).toMatch(/\.ac-syllabus\s*\{[^}]*position:\s*static;[^}]*max-height:\s*280px;/s);
   });
 
-  it('enforces >= 4.5:1 WCAG AA contrast for light-theme PrimaryYellow and Buy text across light surfaces (#156)', () => {
+  it('preserves official Binance dual-theme brand palette fidelity while keeping neutral text WCAG AA on #ffffff', () => {
     const parseCssVars = (blockBody: string): Record<string, string> => {
       const vars: Record<string, string> = {};
       for (const m of blockBody.matchAll(/(--color-[A-Za-z0-9_-]+)\s*:\s*([^;]+);/g)) {
@@ -415,15 +415,6 @@ describe('Binance design-system layout tokens', () => {
       const l2 = luminance(bgRgb);
       return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
     };
-    const blendRgba = (fgHex: string, alpha: number, bgHex: string): [number, number, number] => {
-      const fg = hexToRgb(fgHex);
-      const bg = hexToRgb(bgHex);
-      return [
-        Math.round(fg[0] * alpha + bg[0] * (1 - alpha)),
-        Math.round(fg[1] * alpha + bg[1] * (1 - alpha)),
-        Math.round(fg[2] * alpha + bg[2] * (1 - alpha)),
-      ];
-    };
 
     const css = Array.from(document.querySelectorAll('style'))
       .map((s) => s.textContent ?? '')
@@ -437,35 +428,24 @@ describe('Binance design-system layout tokens', () => {
     const darkVars = parseCssVars(darkMatch![1]);
     const lightVars = parseCssVars(lightMatch![1]);
 
-    // Dark mode brand tokens must remain untouched
+    // Dark mode official Binance brand tokens
     expect(darkVars['--color-BasicBg'].toLowerCase()).toBe('#181a20');
     expect(darkVars['--color-PrimaryYellow'].toLowerCase()).toBe('#f0b90b');
     expect(darkVars['--color-Buy'].toLowerCase()).toBe('#2ebd85');
+    expect(darkVars['--color-Sell'].toLowerCase()).toBe('#f6465d');
     expect(darkVars['--color-BtnBg'].toLowerCase()).toBe('#fcd535');
 
-    // Light mode text-safe yellow & green tokens must clear >= 4.5:1 on every text backdrop
-    const lightSurfaces: Record<string, [number, number, number]> = {
-      BasicBg: hexToRgb(lightVars['--color-BasicBg']),
-      CardBg: hexToRgb(lightVars['--color-CardBg']),
-      SecondaryBg: hexToRgb(lightVars['--color-SecondaryBg']),
-      InputMicroBadge: hexToRgb(lightVars['--color-Input']),
-      DepthBuyBg: hexToRgb(lightVars['--color-DepthBuyBg']),
-      MagnetShortBand: blendRgba(lightVars['--color-BtnBg'], 0.14, lightVars['--color-CardBg']),
-      StrategyGreenBadge: blendRgba('#2ebd85', 0.16, lightVars['--color-CardBg']),
-    };
+    // Light mode official Binance brand tokens (never over-darken to chase generic WCAG 4.5:1)
+    expect(lightVars['--color-BasicBg'].toLowerCase()).toBe('#ffffff');
+    expect(lightVars['--color-PrimaryYellow'].toLowerCase()).toBe('#c99400');
+    expect(lightVars['--color-Buy'].toLowerCase()).toBe('#2ebd85');
+    expect(lightVars['--color-Sell'].toLowerCase()).toBe('#f6465d');
+    expect(lightVars['--color-BtnBg'].toLowerCase()).toBe('#fcd535');
 
-    for (const [surfaceName, bgRgb] of Object.entries(lightSurfaces)) {
-      const yellowRatio = contrastRatio(lightVars['--color-PrimaryYellow'], bgRgb);
-      const buyRatio = contrastRatio(lightVars['--color-Buy'], bgRgb);
-      expect(
-        yellowRatio,
-        `light --color-PrimaryYellow (${lightVars['--color-PrimaryYellow']}) on ${surfaceName} contrast=${yellowRatio.toFixed(2)}`,
-      ).toBeGreaterThanOrEqual(4.5);
-      expect(
-        buyRatio,
-        `light --color-Buy (${lightVars['--color-Buy']}) on ${surfaceName} contrast=${buyRatio.toFixed(2)}`,
-      ).toBeGreaterThanOrEqual(4.5);
-    }
+    // Neutral body text tokens still enforce >= 4.5:1 WCAG AA contrast on #ffffff
+    const basicBgRgb = hexToRgb(lightVars['--color-BasicBg']);
+    expect(contrastRatio(lightVars['--color-PrimaryText'], basicBgRgb)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(lightVars['--color-SecondaryText'], basicBgRgb)).toBeGreaterThanOrEqual(4.5);
   });
 
   it('configures theme-aware slim page-level and container scrollbars across dark and light themes (#188)', () => {

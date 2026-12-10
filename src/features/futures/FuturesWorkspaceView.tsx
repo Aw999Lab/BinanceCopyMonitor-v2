@@ -1630,7 +1630,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                             <span className="bn-badge-tag">隐藏已穿透</span>
                             <HelpTip
                               label="隐藏已穿透"
-                              text="带单员关闭了公开持仓展示；本终端通过回放近 60 天历史成交与平仓流水反推还原其当前疑似在途持仓。"
+                              text="带单员关闭了公开持仓展示；本终端通过回放近 60 天历史成交反推当前移动开仓均价（不含已平仓历史均价污染；若为超过 60 天未全平的老仓，均价与数量仅反映近 60 天窗口内重放结果）。"
                             />
                           </span>
                         )}
@@ -3436,7 +3436,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           if (started) ctx.stroke();
           ctx.restore();
         };
-        drawMa(prefixMa7, curTailMa7, isLight ? '#8A6100' : '#F0B90B');
+        drawMa(prefixMa7, curTailMa7, isLight ? '#C99400' : '#F0B90B');
         drawMa(prefixMa25, curTailMa25, isLight ? '#B81D8A' : '#EB40B5');
         drawMa(prefixMa99, curTailMa99, '#7358FF');
       }
@@ -3453,14 +3453,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             const clampedEntryY = Math.min(plotBot, Math.max(topPad, entryY));
             const entryLineColor = line.isBenchmark
               ? isLight
-                ? '#8A6100'
+                ? '#C99400'
                 : '#FCD535'
               : isLight
                 ? '#1565D8'
                 : '#4DA1FF';
             const entryBorderColor = line.isBenchmark
               ? isLight
-                ? 'rgba(138, 97, 0, 0.72)'
+                ? 'rgba(201, 148, 0, 0.72)'
                 : 'rgba(252, 213, 53, 0.72)'
               : isLight
                 ? 'rgba(21, 101, 216, 0.72)'
@@ -3654,7 +3654,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             ctx.save();
             ctx.setLineDash([6, 4]);
             ctx.strokeStyle = line.isBenchmark
-              ? (isLight ? '#8A6100' : '#FCD535')
+              ? (isLight ? '#C99400' : '#FCD535')
               : (isLight ? '#1565D8' : '#4DA1FF');
             ctx.lineWidth = 1.5;
             ctx.beginPath();
@@ -3716,7 +3716,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           ctx!.stroke();
           ctx!.restore();
         };
-        drawTailMaSegment(prefixMa7, tailMa7, isLight ? '#8A6100' : '#F0B90B');
+        drawTailMaSegment(prefixMa7, tailMa7, isLight ? '#C99400' : '#F0B90B');
         drawTailMaSegment(prefixMa25, tailMa25, isLight ? '#B81D8A' : '#EB40B5');
         drawTailMaSegment(prefixMa99, tailMa99, '#7358FF');
       }
@@ -3774,13 +3774,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const livePriceY =
         refPrice > 0 ? Math.min(plotBot, Math.max(topPad, priceToY(refPrice))) : null;
       const isLiveBullish = Boolean(latestBar && latestBar.close >= latestBar.open);
-      const livePriceColor = isLight
-        ? isLiveBullish
-          ? '#09794D'
-          : '#CF304A'
-        : isLiveBullish
-          ? '#2EBD85'
-          : '#F6465D';
+      const livePriceColor = isLiveBullish ? '#2EBD85' : '#F6465D';
 
       // Draw last price reference dashed line before right-gutter pills so pills cleanly mask it
       if (livePriceY !== null) {

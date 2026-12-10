@@ -37,22 +37,15 @@ function extractCssVar(block: string, varName: string): string {
 }
 
 describe('Correct-by-Construction UI Invariants', () => {
-  it('enforces WCAG AA (>= 4.5:1) contrast for light-theme semantic text tokens on #ffffff (#156)', () => {
+  it('enforces WCAG AA (>= 4.5:1) contrast for light-theme neutral body text tokens on #ffffff', () => {
     const lightBlockMatch = tokensCss.match(/\[data-theme='light'\]\s*\{([\s\S]*?)\}/);
     expect(lightBlockMatch).not.toBeNull();
     const lightBlock = lightBlockMatch![1];
     const bg = extractCssVar(lightBlock, '--color-BasicBg');
 
-    const semanticTextVars = [
-      '--color-PrimaryText',
-      '--color-SecondaryText',
-      '--color-PrimaryYellow',
-      '--color-Buy',
-      '--color-Sell',
-      '--color-EmphasizeText',
-    ];
+    const neutralTextVars = ['--color-PrimaryText', '--color-SecondaryText'];
 
-    for (const v of semanticTextVars) {
+    for (const v of neutralTextVars) {
       const color = extractCssVar(lightBlock, v);
       const ratio = contrastRatio(color, bg);
       expect(
@@ -60,6 +53,30 @@ describe('Correct-by-Construction UI Invariants', () => {
         `Light-theme token ${v} (${color}) on ${bg} has contrast ${ratio.toFixed(2)}:1 (< 4.5:1)`,
       ).toBeGreaterThanOrEqual(4.5);
     }
+  });
+
+  it('locks official Binance dark & light brand colors against WCAG over-darkening (Anti-Overcorrection Gate)', () => {
+    // Never darken Binance official Buy (#2EBD85), Sell (#F6465D), or Gold (#C99400 / #F0B90B)
+    // to chase generic 4.5:1 contrast on #ffffff; L1 Binance brand fidelity outranks generic WCAG heuristics.
+    const darkBlockMatch = tokensCss.match(/\[data-theme='dark'\]\s*\{([\s\S]*?)\}/);
+    const lightBlockMatch = tokensCss.match(/\[data-theme='light'\]\s*\{([\s\S]*?)\}/);
+    expect(darkBlockMatch).not.toBeNull();
+    expect(lightBlockMatch).not.toBeNull();
+
+    const darkBlock = darkBlockMatch![1];
+    const lightBlock = lightBlockMatch![1];
+
+    expect(extractCssVar(darkBlock, '--color-BasicBg').toLowerCase()).toBe('#181a20');
+    expect(extractCssVar(darkBlock, '--color-Buy').toLowerCase()).toBe('#2ebd85');
+    expect(extractCssVar(darkBlock, '--color-Sell').toLowerCase()).toBe('#f6465d');
+    expect(extractCssVar(darkBlock, '--color-PrimaryYellow').toLowerCase()).toBe('#f0b90b');
+    expect(extractCssVar(darkBlock, '--color-BtnBg').toLowerCase()).toBe('#fcd535');
+
+    expect(extractCssVar(lightBlock, '--color-BasicBg').toLowerCase()).toBe('#ffffff');
+    expect(extractCssVar(lightBlock, '--color-Buy').toLowerCase()).toBe('#2ebd85');
+    expect(extractCssVar(lightBlock, '--color-Sell').toLowerCase()).toBe('#f6465d');
+    expect(extractCssVar(lightBlock, '--color-PrimaryYellow').toLowerCase()).toBe('#c99400');
+    expect(extractCssVar(lightBlock, '--color-BtnBg').toLowerCase()).toBe('#fcd535');
   });
 
   it('enforces global slim themed scrollbars for both light and dark modes (#188)', () => {

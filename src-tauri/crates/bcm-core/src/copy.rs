@@ -259,7 +259,6 @@ pub fn reconstruct_hidden_positions(
 
     let mut legs: HashMap<(String, PositionSideLabel), RunningLeg> = HashMap::new();
     let mut earliest_open_ms: HashMap<(String, PositionSideLabel), i64> = HashMap::new();
-    let mut latest_open_ms: HashMap<(String, PositionSideLabel), i64> = HashMap::new();
 
     for fill in &sorted {
         let sym = fill.symbol.trim().to_ascii_uppercase();
@@ -299,10 +298,6 @@ pub fn reconstruct_hidden_positions(
                 .entry((sym.clone(), leg_side))
                 .and_modify(|e| *e = (*e).min(fill.order_update_time_ms))
                 .or_insert(fill.order_update_time_ms);
-            latest_open_ms
-                .entry((sym.clone(), leg_side))
-                .and_modify(|e| *e = (*e).max(fill.order_update_time_ms))
-                .or_insert(fill.order_update_time_ms);
             let leg = legs.entry((sym, leg_side)).or_insert(RunningLeg {
                 qty: 0.0,
                 avg_cost: 0.0,
@@ -333,10 +328,6 @@ pub fn reconstruct_hidden_positions(
                     .entry((sym.clone(), opp))
                     .and_modify(|e| *e = (*e).min(fill.order_update_time_ms))
                     .or_insert(fill.order_update_time_ms);
-                latest_open_ms
-                    .entry((sym.clone(), opp))
-                    .and_modify(|e| *e = (*e).max(fill.order_update_time_ms))
-                    .or_insert(fill.order_update_time_ms);
                 legs.insert(
                     (sym, opp),
                     RunningLeg {
@@ -360,8 +351,6 @@ pub fn reconstruct_hidden_positions(
 
     // Rescue aged-out open positions (>60d / >page limit) calibrated by active "Partially Closed" history,
     // including post-anchor BOTH-mode breakeven closes and additions.
-    let mut rescued_post_anchor_open: std::collections::HashSet<(String, PositionSideLabel)> =
-        std::collections::HashSet::new();
     for ((sym, side), ph) in &active_partial {
         let closed_anchor = last_all_closed
             .get(&(sym.clone(), *side))
@@ -414,7 +403,6 @@ pub fn reconstruct_hidden_positions(
                         avg_cost: fill.avg_price,
                     };
                     has_flipped = true;
-                    rescued_post_anchor_open.insert((sym.clone(), cur_side));
                 }
                 continue;
             }
@@ -426,7 +414,6 @@ pub fn reconstruct_hidden_positions(
                     fill.avg_price
                 };
                 rescued.qty = new_qty;
-                rescued_post_anchor_open.insert((sym.clone(), cur_side));
             } else if is_both && rescued.qty > 1e-8 && fill.executed_qty > rescued.qty + 1e-8 {
                 let remainder = fill.executed_qty - rescued.qty;
                 cur_side = opposite_side(cur_side);
@@ -435,7 +422,6 @@ pub fn reconstruct_hidden_positions(
                     avg_cost: fill.avg_price,
                 };
                 has_flipped = true;
-                rescued_post_anchor_open.insert((sym.clone(), cur_side));
             } else {
                 rescued.qty = (rescued.qty - fill.executed_qty).max(0.0);
                 if rescued.qty <= 1e-8 {
@@ -462,21 +448,9 @@ pub fn reconstruct_hidden_positions(
         .into_iter()
         .filter(|(_, leg)| leg.qty > 1e-8 && leg.avg_cost.is_finite() && leg.avg_cost > 0.0)
         .map(|((symbol, side), leg)| {
-            let has_post_anchor_open = rescued_post_anchor_open.contains(&(symbol.clone(), side))
-                || active_partial.get(&(symbol.clone(), side)).is_some_and(|ph| {
-                    latest_open_ms
-                        .get(&(symbol.clone(), side))
-                        .is_some_and(|&last_open| last_open > ph.update_time_ms)
-                });
-            let entry_price = if has_post_anchor_open {
-                leg.avg_cost
-            } else {
-                active_partial
-                    .get(&(symbol.clone(), side))
-                    .map(|ph| ph.avg_cost)
-                    .filter(|&c| c.is_finite() && c > 0.0)
-                    .unwrap_or(leg.avg_cost)
-            };
+            // Strictly use the replayed Binance Futures moving entry price (never overwrite with
+            // lifetime cumulative position-history.avgCost, which includes already-closed fills).
+            let entry_price = leg.avg_cost;
 
             let mark_price = upper_marks
                 .get(&symbol)
@@ -1347,6 +1321,128 @@ mod tests {
             (flipped_after_reduce[0].qty - 1.0).abs() < 1e-6,
             "Post-flip reduce fill must reduce flipped Short from 3.0 to 1.0, got: {:?}",
             flipped_after_reduce
+        );
+    }
+
+    #[test]
+    fn test_hidden_replay_partial_close_and_readd_uses_moving_entry_price() {
+        let orders = vec![
+            RawOrderFill {
+                symbol: "ETHUSDT".into(),
+                side: "SELL".into(),
+                position_side: "SHORT".into(),
+                executed_qty: 850.0,
+                avg_price: 1900.0,
+                total_pnl: 0.0,
+                order_time_ms: 1_000,
+                order_update_time_ms: 1_000,
+            },
+            RawOrderFill {
+                symbol: "ETHUSDT".into(),
+                side: "BUY".into(),
+                position_side: "SHORT".into(),
+                executed_qty: 600.0,
+                avg_price: 1700.0,
+                total_pnl: 120_000.0,
+                order_time_ms: 2_000,
+                order_update_time_ms: 2_000,
+            },
+            RawOrderFill {
+                symbol: "ETHUSDT".into(),
+                side: "SELL".into(),
+                position_side: "SHORT".into(),
+                executed_qty: 400.0,
+                avg_price: 1500.0,
+                total_pnl: 0.0,
+                order_time_ms: 3_000,
+                order_update_time_ms: 3_000,
+            },
+        ];
+        let pos_hist = vec![RawPositionHistory {
+            symbol: "ETHUSDT".into(),
+            side: "Short".into(),
+            status: "Partially Closed".into(),
+            opened_ms: 1_000,
+            closed_ms: None,
+            avg_cost: 1772.0,
+            avg_close_price: 1700.0,
+            closing_pnl: 120_000.0,
+            max_open_interest: 850.0,
+            closed_volume: 600.0,
+            leverage: Some(44),
+            update_time_ms: 3_000,
+        }];
+        let mut marks = HashMap::new();
+        marks.insert("ETHUSDT".into(), 1500.0);
+
+        let open = reconstruct_hidden_positions(&orders, &pos_hist, &marks);
+        assert_eq!(open.len(), 1);
+        assert!((open[0].qty - 650.0).abs() < 1e-6);
+        let expected_entry = (250.0 * 1900.0 + 400.0 * 1500.0) / 650.0;
+        assert!(
+            (open[0].entry_price - expected_entry).abs() < 1e-4,
+            "must use moving entry price ({expected_entry}), not lifetime ph.avg_cost (1772.0), got {}",
+            open[0].entry_price
+        );
+    }
+
+    #[test]
+    fn test_hidden_replay_aged_window_readd_does_not_overwrite_with_lifetime_avg_cost() {
+        let orders = vec![
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                position_side: "SHORT".into(),
+                executed_qty: 20.0,
+                avg_price: 83_000.0,
+                total_pnl: 0.0,
+                order_time_ms: 10_000,
+                order_update_time_ms: 10_000,
+            },
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "BUY".into(),
+                position_side: "SHORT".into(),
+                executed_qty: 40.0,
+                avg_price: 78_000.0,
+                total_pnl: 0.0,
+                order_time_ms: 20_000,
+                order_update_time_ms: 20_000,
+            },
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                position_side: "SHORT".into(),
+                executed_qty: 15.0,
+                avg_price: 50_023.67,
+                total_pnl: 0.0,
+                order_time_ms: 30_000,
+                order_update_time_ms: 30_000,
+            },
+        ];
+        let pos_hist = vec![RawPositionHistory {
+            symbol: "BTCUSDT".into(),
+            side: "Short".into(),
+            status: "Partially Closed".into(),
+            opened_ms: 1_000,
+            closed_ms: None,
+            avg_cost: 71_940.17,
+            avg_close_price: 64_669.62,
+            closing_pnl: 0.0,
+            max_open_interest: 85.0,
+            closed_volume: 119.0,
+            leverage: Some(49),
+            update_time_ms: 30_000,
+        }];
+        let mut marks = HashMap::new();
+        marks.insert("BTCUSDT".into(), 48_765.5);
+
+        let open = reconstruct_hidden_positions(&orders, &pos_hist, &marks);
+        assert_eq!(open.len(), 1);
+        assert!(
+            (open[0].entry_price - 50_023.67).abs() < 1e-2,
+            "must NOT overwrite replayed entry_price with lifetime ph.avg_cost (71940.17), got {}",
+            open[0].entry_price
         );
     }
 }

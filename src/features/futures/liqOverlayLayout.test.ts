@@ -331,7 +331,7 @@ describe('liqOverlayLayout', () => {
     }
   });
 
-  it('ensures >= 4.5:1 WCAG AA contrast for light-mode short and long liquidation pill text (#156)', () => {
+  it('preserves official Binance bright hues (#2EBD85 / #F6465D) on opaque white pill backdrops in light mode', () => {
     const plotW = 688;
     const { candlePlotW } = computeChartPlotGeometry(plotW);
     const priceToY = (p: number) => 42 + ((49000 - p) / 4000) * 300;
@@ -352,24 +352,13 @@ describe('liqOverlayLayout', () => {
       formatCompactUsd: formatUsd,
     });
 
-    const linear = (v255: number) => {
-      const s = v255 / 255;
-      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-    };
-    const lum = (r: number, g: number, b: number) =>
-      0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
-    const hexRgb = (hex: string): [number, number, number] => {
-      const n = parseInt(hex.replace('#', ''), 16);
-      return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-    };
-
     expect(pills).toHaveLength(2);
+    const shortPill = pills.find((p) => p.band.is_short_liquidation);
+    const longPill = pills.find((p) => !p.band.is_short_liquidation);
+    expect(shortPill?.textColor).toBe('#2EBD85');
+    expect(longPill?.textColor).toBe('#F6465D');
     for (const pill of pills) {
-      const fg = hexRgb(pill.textColor);
-      const l1 = lum(fg[0], fg[1], fg[2]);
-      const l2 = lum(255, 255, 255);
-      const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-      expect(ratio, `light pill ${pill.textColor} contrast=${ratio.toFixed(2)}`).toBeGreaterThanOrEqual(4.5);
+      expect(pill.bgColor).toMatch(/^rgba\(255,\s*255,\s*255,\s*0\.9[06]\)$/);
     }
   });
 

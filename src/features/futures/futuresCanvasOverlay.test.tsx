@@ -725,24 +725,24 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
       expect(unchosenFallback).toHaveStyle({ fontSize: '11px' });
 
       await waitFor(() => {
-        expect(recorder.allStrokeStyles).toContain('#8A6100');
+        expect(recorder.allStrokeStyles).toContain('#C99400');
         expect(recorder.allStrokeStyles).not.toContain('#F0B90B');
         const lightMa7Stroke = recorder.strokeCalls.find(
-          (s) => s.strokeStyle === '#8A6100' && s.lineWidth >= 1.5,
+          (s) => s.strokeStyle === '#C99400' && s.lineWidth >= 1.5,
         );
         expect(lightMa7Stroke).toBeDefined();
-        // Light-mode live price dashed line & right-axis badge must use high-contrast #09794D / #CF304A
+        // Light-mode live price dashed line & right-axis badge preserve official bright #2EBD85 / #F6465D
         const lightLiveBadge = recorder.fillRectCalls.find(
           (r) =>
             r.x === 690 &&
             r.w === 68 &&
             r.h === 18 &&
-            (r.fillStyle === '#09794D' || r.fillStyle === '#CF304A'),
+            (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D'),
         );
         expect(lightLiveBadge).toBeDefined();
         expect(
-          recorder.allStrokeStyles.includes('#09794D') ||
-            recorder.allStrokeStyles.includes('#CF304A'),
+          recorder.allStrokeStyles.includes('#2EBD85') ||
+            recorder.allStrokeStyles.includes('#F6465D'),
         ).toBe(true);
       });
     } finally {

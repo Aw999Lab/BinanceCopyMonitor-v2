@@ -908,7 +908,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             type="button"
             onClick={() => void handleKillSwitch()}
             style={{
-              background: '#C92A42',
+              background: '#F6465D',
               color: '#FFFFFF',
               border: 'none',
               borderRadius: 6,

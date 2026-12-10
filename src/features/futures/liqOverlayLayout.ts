@@ -285,13 +285,7 @@ export function layoutLiquidationBandOverlays({
   const pills: BandPillLayout[] = kept.map((item, idx) => {
     const chosenY = chosenYs[idx];
     const pillX = Math.max(gutterLeft, gutterRight - item.pillW);
-    const textColor = item.rect.band.is_short_liquidation
-      ? isLight
-        ? '#09794D'
-        : '#2EBD85'
-      : isLight
-        ? '#CF304A'
-        : '#F6465D';
+    const textColor = item.rect.band.is_short_liquidation ? '#2EBD85' : '#F6465D';
     const bgColor = isLight
       ? item.rect.isHovered
         ? 'rgba(255, 255, 255, 0.96)'
