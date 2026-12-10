@@ -346,21 +346,106 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
-  // 7. Critical IPC calls in src/**/*.{ts,tsx} must not silently swallow errors (#373)
-  const emptyCatchRe = /catch\s*(?:\([^)]*\))?\s*\{\s*(?:(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/)\s*)*\}|\.catch\s*\(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*(?:(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/)\s*)*\}|undefined|null|false|\[\])\s*\)|\.then\s*\([\s\S]{0,400}?,\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*(?:(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/)\s*)*\}|undefined|null)\s*\)/gm;
-  const criticalIpcPattern = /\b(?:bridge\.\w+|refreshSecrets|subscribeFuturesMarket|getSettings|saveSettings|getSecretStatus|listAlerts|listPriceAlertRules|getAnomalyWsStatus|getCachedCopyLobby|onSettingsUpdated|triggerDemoAlert|dismissOverlay)\b/;
+  // 7. Critical IPC calls in src/**/*.{ts,tsx} must not silently swallow errors (#373, #408)
+  const findEmptyThenRejectOffsets = (raw) => {
+    const hits = [];
+    const thenRe = /\??\.\s*then\s*\(/g;
+    let m;
+    while ((m = thenRe.exec(raw)) !== null) {
+      let i = m.index + m[0].length;
+      let depth = 1;
+      let topCommaIdx = -1;
+      let closeIdx = -1;
+      while (i < raw.length && depth > 0) {
+        const ch = raw[i];
+        if (ch === '"' || ch === "'" || ch === '`') {
+          const q = ch;
+          i += 1;
+          while (i < raw.length && raw[i] !== q) {
+            if (raw[i] === '\\') i += 1;
+            i += 1;
+          }
+        } else if (ch === '/' && raw[i + 1] === '/') {
+          while (i < raw.length && raw[i] !== '\n') i += 1;
+        } else if (ch === '/' && raw[i + 1] === '*') {
+          i += 2;
+          while (i < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i += 1;
+          i += 1;
+        } else if (ch === '(' || ch === '{' || ch === '[') {
+          depth += 1;
+        } else if (ch === ')' || ch === '}' || ch === ']') {
+          depth -= 1;
+          if (depth === 0 && ch === ')') {
+            closeIdx = i;
+            break;
+          }
+        } else if (ch === ',' && depth === 1 && topCommaIdx === -1) {
+          topCommaIdx = i;
+        }
+        i += 1;
+      }
+      if (topCommaIdx !== -1 && closeIdx !== -1) {
+        const arg2 = raw.slice(topCommaIdx + 1, closeIdx).trim();
+        if (
+          /^(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*(?:(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/)\s*)*\}|undefined|null|false|\[\])\s*,?$/.test(
+            arg2,
+          )
+        ) {
+          hits.push({ index: topCommaIdx, snippet: arg2 });
+        }
+      }
+    }
+    return hits;
+  };
+  const findTryBlockBodyBeforeCatch = (raw, catchIdx) => {
+    // Walk backwards from `catch` to find the closing `}` of its `try { ... }`, then balance `{` / `}` to `try {`.
+    let i = catchIdx - 1;
+    while (i >= 0 && /\s/.test(raw[i])) i -= 1;
+    if (i < 0 || raw[i] !== '}') return null;
+    let depth = 1;
+    i -= 1;
+    while (i >= 0 && depth > 0) {
+      const ch = raw[i];
+      if (ch === '}') depth += 1;
+      else if (ch === '{') depth -= 1;
+      i -= 1;
+    }
+    if (depth !== 0) return null;
+    const openBraceIdx = i + 1;
+    const prefix = raw.slice(Math.max(0, openBraceIdx - 16), openBraceIdx);
+    if (!/\btry\s*$/.test(prefix)) return null;
+    return raw.slice(openBraceIdx, catchIdx);
+  };
+  const tryEmptyCatchRe = /catch\s*(?:\([^)]*\))?\s*\{\s*(?:(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/)\s*)*\}/gm;
+  const chainEmptyCatchRe = /\??\.\s*catch\s*\(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*(?:(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/)\s*)*\}|undefined|null|false|\[\])\s*\)/gm;
+  const criticalIpcPattern = /\b(?:bridge\s*(?:\?\.)?\s*\.\s*\w+|refreshSecrets|subscribeFuturesMarket|getSettings|saveSettings|getSecretStatus|listAlerts|listPriceAlertRules|getAnomalyWsStatus|getCachedCopyLobby|onSettingsUpdated|triggerDemoAlert|dismissOverlay|getEndpointHealth|checkAppUpdate|getFuturesWsStatus)\b/;
   for (const file of listFilesRec(srcDir, (_f, n) => /\.[jt]sx?$/.test(n) && !/\.(test|spec)\.[jt]sx?$/.test(n))) {
     const raw = fs.readFileSync(file, 'utf8');
-    emptyCatchRe.lastIndex = 0;
+    const matches = [];
+    tryEmptyCatchRe.lastIndex = 0;
     let m;
-    while ((m = emptyCatchRe.exec(raw)) !== null) {
-      if (/bcm-ignore-empty-catch:/i.test(m[0])) continue;
-      const ctxBefore = raw.slice(Math.max(0, m.index - 450), m.index);
+    while ((m = tryEmptyCatchRe.exec(raw)) !== null) {
+      matches.push({ index: m.index, snippet: m[0], kind: 'try-catch' });
+    }
+    chainEmptyCatchRe.lastIndex = 0;
+    while ((m = chainEmptyCatchRe.exec(raw)) !== null) {
+      matches.push({ index: m.index, snippet: m[0], kind: 'chain' });
+    }
+    for (const hit of findEmptyThenRejectOffsets(raw)) {
+      matches.push({ ...hit, kind: 'chain' });
+    }
+    matches.sort((a, b) => a.index - b.index);
+    for (const hit of matches) {
+      if (/bcm-ignore-empty-catch:/i.test(hit.snippet)) continue;
+      const ctxBefore =
+        hit.kind === 'try-catch'
+          ? (findTryBlockBodyBeforeCatch(raw, hit.index) ?? raw.slice(Math.max(0, hit.index - 2200), hit.index))
+          : raw.slice(Math.max(0, hit.index - 2200), hit.index);
       if (criticalIpcPattern.test(ctxBefore)) {
         violations.push({
           rule: 'critical-ipc-empty-catch',
           file: rel(repoRoot, file),
-          line: findLineNumber(raw, m.index),
+          line: findLineNumber(raw, hit.index),
           message: 'Critical IPC/bridge call silently swallows errors; log console.warn or surface failure state.',
         });
       }

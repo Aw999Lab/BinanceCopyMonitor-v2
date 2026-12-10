@@ -936,7 +936,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                   ),
                 );
               })
-              .catch(() => {})
+              .catch((err) => {
+                console.warn('[bcm] delta hydrate getTraderSnapshot failed:', err);
+              })
               .finally(() => {
                 pendingDeltaHydrateRef.current.delete(delta.portfolio_id);
               });
@@ -1101,7 +1103,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             setEndpoints(fresh);
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.warn('[bcm] periodic getEndpointHealth failed:', err);
+        });
     }, 45_000);
 
     void bridge
@@ -1339,7 +1343,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                   setUpdateError(null);
                 }
               })
-              .catch(() => {})
+              .catch((err) => {
+                console.warn('[bcm] proxy-switch checkAppUpdate failed:', err);
+              })
               .finally(() => {
                 if (checkSeq === updateCheckSeqRef.current) {
                   setCheckingUpdate(false);

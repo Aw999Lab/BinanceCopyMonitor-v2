@@ -2,6 +2,10 @@ function Get-BcmAncestorProcessIds {
     param([int]$StartPid = $PID)
 
     $ids = New-Object 'System.Collections.Generic.HashSet[int]'
+    if (($PSVersionTable.PSVersion.Major -ge 6) -and (-not $IsWindows)) {
+        [void]$ids.Add($StartPid)
+        return @($ids)
+    }
     $currentPid = $StartPid
     for ($depth = 0; $depth -lt 16 -and $currentPid -gt 0; $depth++) {
         if (-not $ids.Add($currentPid)) { break }
@@ -52,6 +56,9 @@ function Get-ConcurrentDogfoodProcess {
         [int]$Port = 0,
         [switch]$DefaultProfileOnly
     )
+    if (($PSVersionTable.PSVersion.Major -ge 6) -and (-not $IsWindows)) {
+        return @()
+    }
     $ancestorIds = Get-BcmAncestorProcessIds -StartPid $PID
     return @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object {
@@ -407,16 +414,33 @@ function Test-SandboxExePath {
 
 function Get-SandboxExeProcesses {
     param([Parameter(Mandatory = $true)][string]$RepoRoot)
+    if (($PSVersionTable.PSVersion.Major -ge 6) -and (-not $IsWindows)) {
+        return @()
+    }
     return @(Get-CimInstance Win32_Process -Filter "Name='binance-copy-monitor.exe'" -ErrorAction SilentlyContinue |
         Where-Object { Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot })
+}
+
+function Test-AiUserLockFileRecent {
+    param(
+        [Parameter(Mandatory = $true)][string]$LockPath,
+        [Parameter(Mandatory = $true)][int]$MaxAgeMinutes
+    )
+    try {
+        $item = Get-Item -LiteralPath $LockPath -Force -ErrorAction Stop
+        $fileAgeMin = ((Get-Date).ToUniversalTime() - $item.LastWriteTimeUtc).TotalMinutes
+        return ($fileAgeMin -ge -5 -and $fileAgeMin -le $MaxAgeMinutes)
+    } catch {
+        return $true
+    }
 }
 
 function Test-AiUserLockActive {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRoot,
-        [int]$MaxAgeMinutes = 35
+        [int]$MaxAgeMinutes = 30
     )
-    $lockPath = Join-Path $RepoRoot "dogfood-runs\ai-user\.ai-user.lock"
+    $lockPath = Join-Path (Join-Path (Join-Path $RepoRoot "dogfood-runs") "ai-user") ".ai-user.lock"
     if (-not (Test-Path -LiteralPath $lockPath)) {
         return $false
     }
@@ -439,6 +463,10 @@ function Test-AiUserLockActive {
     try {
         $info = $rawLockText | ConvertFrom-Json -ErrorAction Stop
         if (-not $info -or [string]::IsNullOrWhiteSpace([string]$info.conversationId) -or -not $info.acquiredAtUtc) {
+            if (Test-AiUserLockFileRecent -LockPath $lockPath -MaxAgeMinutes $MaxAgeMinutes) {
+                Write-Warning "AI-USER-LOCK-INVALID-WARN (fail-closed): missing fields in recent .ai-user.lock"
+                return $true
+            }
             return $false
         }
         $rawTs = $info.acquiredAtUtc
@@ -457,6 +485,10 @@ function Test-AiUserLockActive {
                 if ([DateTime]::TryParse($s, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$parsed)) {
                     $parsed
                 } else {
+                    if (Test-AiUserLockFileRecent -LockPath $lockPath -MaxAgeMinutes $MaxAgeMinutes) {
+                        Write-Warning "AI-USER-LOCK-TIMESTAMP-WARN (fail-closed): unparseable acquiredAtUtc in recent .ai-user.lock"
+                        return $true
+                    }
                     return $false
                 }
             } else {
@@ -540,6 +572,10 @@ function Test-AiUserLockActive {
         }
         return $true
     } catch {
+        if (Test-AiUserLockFileRecent -LockPath $lockPath -MaxAgeMinutes $MaxAgeMinutes) {
+            Write-Warning ("AI-USER-LOCK-PARSE-WARN (fail-closed): {0}" -f $_)
+            return $true
+        }
         return $false
     }
 }

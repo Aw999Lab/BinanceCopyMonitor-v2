@@ -1,7 +1,7 @@
 {
   "name": "binance-copy-monitor-v2",
   "private": true,
-  "version": "0.5.23",
+  "version": "0.5.27",
   "type": "module",
   "scripts": {
     "dev": "vite",

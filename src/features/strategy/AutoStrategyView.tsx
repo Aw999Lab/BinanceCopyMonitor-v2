@@ -460,17 +460,16 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
         }
       })
-      .then(
-        (fn) => {
-          if (!mounted) {
-            fn();
-            return;
-          }
-          unlisten = fn;
-        },
-        () => {},
-      )
-      .catch(() => {});
+      .then((fn) => {
+        if (!mounted) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch((err) => {
+        console.warn('[bcm] onStrategyStateUpdated subscribe failed:', err);
+      });
 
     return () => {
       mounted = false;

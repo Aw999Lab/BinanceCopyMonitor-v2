@@ -55,6 +55,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           RAW_REF: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
           RUST_TARGET: ${{ matrix.target }}
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
@@ -62,6 +63,10 @@ jobs:
           $rawRef = ([string]$rawRef).Trim()
           if ($rawRef -notmatch '^v\d+\.\d+\.\d+$') {
             throw "Invalid release tag '$rawRef': expected format ^v\d+\.\d+\.\d+$"
+          }
+          if ($env:GITHUB_EVENT_NAME -eq "push") {
+            node scripts/verify-release-version.mjs --tag $rawRef
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $ver = $rawRef.TrimStart('v')
           $cfg = @{
@@ -164,6 +169,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           RAW_REF: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
           RUST_TARGET: ${{ matrix.target }}
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
@@ -172,6 +178,9 @@ jobs:
           if [[ ! "$RAW_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
+            node scripts/verify-release-version.mjs --tag "$RAW_REF"
           fi
           VER="${RAW_REF#v}"
           CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1]}))' "$VER")
@@ -255,6 +264,7 @@ jobs:
         env:
           RAW_REF: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
@@ -262,6 +272,9 @@ jobs:
           if [[ ! "$RAW_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
+            node scripts/verify-release-version.mjs --tag "$RAW_REF"
           fi
           VER="${RAW_REF#v}"
           CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1]}))' "$VER")
@@ -356,12 +369,16 @@ jobs:
           GITHUB_REF: ${{ github.ref }}
           RAW_REF: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           if [[ "$RAW_REF" != v* ]]; then RAW_REF="$INPUT_TAG"; fi
           if [[ ! "$RAW_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
+            node scripts/verify-release-version.mjs --tag "$RAW_REF"
           fi
           VER="${RAW_REF#v}"
           CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1]}))' "$VER")
@@ -418,12 +435,16 @@ jobs:
         env:
           RAW_REF: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           if [[ "$RAW_REF" != v* ]]; then RAW_REF="$INPUT_TAG"; fi
           if [[ ! "$RAW_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
+            node scripts/verify-release-version.mjs --tag "$RAW_REF"
           fi
           echo "tag=$RAW_REF" >> "$GITHUB_OUTPUT"
 

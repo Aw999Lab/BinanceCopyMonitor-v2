@@ -2850,17 +2850,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         });
         onCacheDerivatives?.(effectSym, { overview: ov, updatedAtMs: now });
       })
-      .then(
-        (fn) => {
-          if (!active) {
-            fn();
-          } else {
-            unlistenDerivUpdate = fn;
-          }
-        },
-        () => {},
-      )
-      .catch(() => {});
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlistenDerivUpdate = fn;
+        }
+      })
+      .catch((err) => {
+        console.warn('[bcm] futures onDerivativesOverviewUpdated subscribe failed:', err);
+      });
 
     let unlistenMarkPrice: (() => void) | undefined;
     void bridge
@@ -2876,17 +2875,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           receivedAtMs: Date.now(),
         });
       })
-      .then(
-        (fn) => {
-          if (!active) {
-            fn();
-          } else {
-            unlistenMarkPrice = fn;
-          }
-        },
-        () => {},
-      )
-      .catch(() => {});
+      .then((fn) => {
+        if (!active) {
+          fn();
+        } else {
+          unlistenMarkPrice = fn;
+        }
+      })
+      .catch((err) => {
+        console.warn('[bcm] onFuturesMarkPriceUpdate subscribe failed:', err);
+      });
 
     return () => {
       active = false;
@@ -3117,17 +3115,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           return prev;
         });
       })
-      .then(
-        (fn) => {
-          if (!mounted) {
-            fn();
-          } else {
-            unlistenKline = fn;
-          }
-        },
-        () => {},
-      )
-      .catch(() => {});
+      .then((fn) => {
+        if (!mounted) {
+          fn();
+        } else {
+          unlistenKline = fn;
+        }
+      })
+      .catch((err) => {
+        console.warn('[bcm] onFuturesKlineUpdate subscribe failed:', err);
+      });
 
     void bridge
       .onFuturesDepthUpdate((ob) => {
@@ -3136,17 +3133,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         setStreamStale((prev) => (prev ? false : prev));
         setDepthState({ symbol: activeSymbolNorm, depth: ob });
       })
-      .then(
-        (fn) => {
-          if (!mounted) {
-            fn();
-          } else {
-            unlistenDepth = fn;
-          }
-        },
-        () => {},
-      )
-      .catch(() => {});
+      .then((fn) => {
+        if (!mounted) {
+          fn();
+        } else {
+          unlistenDepth = fn;
+        }
+      })
+      .catch((err) => {
+        console.warn('[bcm] onFuturesDepthUpdate subscribe failed:', err);
+      });
 
     void bridge
       .onFuturesTradeTick((tr) => {
@@ -3168,27 +3164,28 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           );
         }
       })
-      .then(
-        (fn) => {
-          if (!mounted) {
-            fn();
-          } else {
-            unlistenTrade = fn;
-          }
-        },
-        () => {},
-      )
-      .catch(() => {});
+      .then((fn) => {
+        if (!mounted) {
+          fn();
+        } else {
+          unlistenTrade = fn;
+        }
+      })
+      .catch((err) => {
+        console.warn('[bcm] onFuturesTradeTick subscribe failed:', err);
+      });
 
     void bridge
       .getFuturesWsStatus?.()
-      .then((st) => {
+      ?.then((st) => {
         if (mounted && st && st.symbol.toUpperCase() === activeSymbolNorm) {
           const nextReconnecting = Boolean(st.reconnecting);
           setWsReconnecting((prev) => (prev === nextReconnecting ? prev : nextReconnecting));
         }
       })
-      .catch(() => {});
+      ?.catch((err) => {
+        console.warn('[bcm] getFuturesWsStatus failed:', err);
+      });
 
     void bridge
       .onFuturesWsStatus?.((st) => {
@@ -3200,13 +3197,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           setStreamStale((prev) => (prev ? false : prev));
         }
       })
-      ?.then(
-        (fn) => {
-          if (!mounted) fn();
-          else unlistenWsStatus = fn;
-        },
-        () => {},
-      );
+      ?.then((fn) => {
+        if (!mounted) fn();
+        else unlistenWsStatus = fn;
+      })
+      ?.catch((err) => {
+        console.warn('[bcm] onFuturesWsStatus subscribe failed:', err);
+      });
 
     void bridge
       .onFuturesMarketBackfill?.((snap) => {
@@ -3245,13 +3242,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           updatedAtMs: now,
         });
       })
-      ?.then(
-        (fn) => {
-          if (!mounted) fn();
-          else unlistenBackfill = fn;
-        },
-        () => {},
-      );
+      ?.then((fn) => {
+        if (!mounted) fn();
+        else unlistenBackfill = fn;
+      })
+      ?.catch((err) => {
+        console.warn('[bcm] onFuturesMarketBackfill subscribe failed:', err);
+      });
 
     return () => {
       mounted = false;

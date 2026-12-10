@@ -235,16 +235,16 @@ export const CopyTradingView = memo(function CopyTradingView({
           setPollerSyncError(formatUserErrorZh(st.error, { proxyMode: proxyModeRef.current }));
         }
       })
-      .then(
-        (fn) => {
-          if (!active) {
-            fn();
-            return;
-          }
-          unlisten = fn;
-        },
-        () => {},
-      );
+      ?.then((fn) => {
+        if (!active) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      ?.catch((err) => {
+        console.warn('[bcm] copy onPollerSyncStatus subscribe failed:', err);
+      });
     return () => {
       active = false;
       unlisten?.();

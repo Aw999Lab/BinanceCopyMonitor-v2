@@ -16,3 +16,9 @@ ui-parity-runs/
 *.sqlite3-wal
 .env
 .env.*
+
+# Tauri platform-specific generated capability schemas
+src-tauri/crates/bcm-app/gen/schemas/macOS-schema.json
+src-tauri/crates/bcm-app/gen/schemas/linux-schema.json
+src-tauri/crates/bcm-app/gen/schemas/android-schema.json
+src-tauri/crates/bcm-app/gen/schemas/iOS-schema.json

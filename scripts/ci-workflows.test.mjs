@@ -176,6 +176,7 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
 
   it('keeps package/Cargo/tauri metadata versions, BCM Terminal branding, and compatibility docs in sync (Issue #263)', async () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+    const pkgLock = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8'));
     const cargoToml = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'Cargo.toml'), 'utf8');
     const tauriConf = JSON.parse(
       fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'tauri.conf.json'), 'utf8'),
@@ -187,18 +188,35 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
       'utf8',
     );
 
-    const workspaceVersionMatch = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+    const workspaceVersionMatch = cargoToml.match(/^\[workspace\.package\](?:(?!^\[)[\s\S])*?^\s*version\s*=\s*"([^"]+)"/m);
     expect(workspaceVersionMatch).not.toBeNull();
     const cargoVersion = workspaceVersionMatch[1];
 
     expect(pkg.version).not.toBe('0.1.0');
     expect(pkg.version).not.toBe('0.5.16');
     expect(pkg.version).toBe(cargoVersion);
+    expect(pkgLock.version).toBe(cargoVersion);
+    expect(pkgLock.packages?.['']?.version).toBe(cargoVersion);
     expect(tauriConf.version).toBe(cargoVersion);
 
     const cargoLock = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'Cargo.lock'), 'utf8');
-    const bcmAppLockMatch = cargoLock.match(/\[\[package\]\]\s+name = "bcm-app"\s+version = "([^"]+)"/);
-    expect(bcmAppLockMatch?.[1]).toBe(cargoVersion);
+    for (const crateName of [
+      'bcm-core',
+      'bcm-anomaly',
+      'bcm-storage',
+      'bcm-binance',
+      'bcm-notify',
+      'bcm-strategy',
+      'bcm-app',
+    ]) {
+      const lockMatch = cargoLock.match(
+        new RegExp(`\\[\\[package\\]\\]\\s+name = "${crateName}"\\s+version = "([^"]+)"`),
+      );
+      expect(lockMatch?.[1], `Cargo.lock ${crateName} version mismatch`).toBe(cargoVersion);
+    }
+
+    const { verifyReleaseManifestVersions } = await import('./verify-release-version.mjs');
+    expect(verifyReleaseManifestVersions(REPO_ROOT, cargoVersion)).toBe(cargoVersion);
 
     const signScript = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'sign-android-apk.sh'), 'utf8');
     expect(signScript).toContain('REQUIRE_ANDROID_KEYSTORE');
@@ -207,6 +225,8 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
 
     const { PLATFORM_TARGETS } = await import('./generate-updater-manifest.mjs');
     const releaseYml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
+    const releaseYmlCheckMatches = releaseYml.match(/scripts\/verify-release-version\.mjs/g) || [];
+    expect(releaseYmlCheckMatches.length).toBeGreaterThanOrEqual(4);
     for (const target of PLATFORM_TARGETS) {
       const normalized = target.asset
         .replace('windows-amd64', 'windows-$($env:TARGET_ARCH)')
