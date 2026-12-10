@@ -76,7 +76,7 @@ import {
 } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
-  parseFuturesSymbolInput,
+  resolveFuturesSymbolInput,
 } from '../../utils/symbolInput';
 
 export const FUTURES_INTERVALS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
@@ -851,7 +851,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         setChartErrorState({
           symbol: symNorm,
           interval: tf,
-          message: formatUserErrorZh(err, { proxyMode: settings.proxy_mode }),
+          message: formatUserErrorZh(err, { proxyMode: settings.proxy_mode, symbol: symNorm }),
         });
       }
     } finally {
@@ -2422,13 +2422,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     e.preventDefault();
     const trimmed = customSymInput.trim();
     if (!trimmed) return;
-    const valid = parseFuturesSymbolInput(trimmed);
-    if (!valid) {
+    const resolved = resolveFuturesSymbolInput(trimmed);
+    if (!resolved) {
       setSymbolInputError(FUTURES_SYMBOL_FORMAT_ERROR);
       return;
     }
     setSymbolInputError(null);
-    onChangeSymbol(valid);
+    onChangeSymbol(resolved.symbol);
     setCustomSymInput('');
   };
 

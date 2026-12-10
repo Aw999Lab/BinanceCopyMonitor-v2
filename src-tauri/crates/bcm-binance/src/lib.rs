@@ -77,6 +77,8 @@ pub enum BinanceNetError {
     Transport(String),
     #[error("接口返回数据异常：{0}")]
     InvalidPayload(String),
+    #[error("{0}")]
+    InvalidSymbol(String),
     #[error("本机系统时间与币安服务器偏差过大（{0}），请在系统设置中同步网络时间后重试")]
     TimestampSkew(String),
     #[error("{0}")]
@@ -1555,5 +1557,126 @@ mod tests {
         assert!(matches!(err, BinanceNetError::TimestampSkew(_)), "got {err:?}");
         assert!(err.to_string().contains("-1021"));
         assert!(pool.snapshot_health().await[0].healthy);
+    }
+
+    #[tokio::test]
+    async fn test_invalid_symbol_1121_short_circuits_without_451_or_poisoning_endpoint() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let l_ok_api = TcpListener::bind("127.0.0.1:0").await.expect("bind ok api");
+        let addr_ok_api = l_ok_api.local_addr().expect("addr ok api");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l_ok_api.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"code":-1121,"msg":"Invalid symbol."}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let l_451 = TcpListener::bind("127.0.0.1:0").await.expect("bind 451");
+        let addr_451 = l_451.local_addr().expect("addr 451");
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let fallback_hits_c = fallback_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l_451.accept().await {
+                let hits = fallback_hits_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 451 Restricted\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = EndpointPool::new(
+            vec![format!("http://{addr_ok_api}"), format!("http://{addr_451}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+
+        let err = pool
+            .get_json("/fapi/v1/premiumIndex?symbol=NOTACOIN")
+            .await
+            .expect_err("-1121 must return InvalidSymbol error");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, BinanceNetError::InvalidSymbol(_)),
+            "expected InvalidSymbol, got {err:?}"
+        );
+        assert!(msg.contains("NOTACOIN"), "must mention symbol: {msg}");
+        assert!(!msg.contains("451"), "must not leak 451: {msg}");
+        assert!(!msg.contains("全部币安节点均不可用"), "must not wrap as AllEndpointsFailed: {msg}");
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            0,
+            "must short-circuit without probing sibling 451/403 mirror"
+        );
+        assert!(
+            pool.snapshot_health().await[0].healthy,
+            "HTTP 400 -1121 must not mark healthy endpoint as unhealthy"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_400_non_negative_gateway_json_code_still_fails_over() {
+        let l_cdn = TcpListener::bind("127.0.0.1:0").await.expect("bind cdn");
+        let addr_cdn = l_cdn.local_addr().expect("addr cdn");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l_cdn.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"code":400,"msg":"CDN Bad Request"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let l_ok = TcpListener::bind("127.0.0.1:0").await.expect("bind ok");
+        let addr_ok = l_ok.local_addr().expect("addr ok");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l_ok.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = EndpointPool::new(
+            vec![format!("http://{addr_cdn}"), format!("http://{addr_ok}")],
+            ProxyMode::DirectFirstAuto,
+            Duration::from_secs(2),
+        )
+        .expect("pool");
+
+        let res = pool
+            .get_json("/fapi/v1/time")
+            .await
+            .expect("non-negative gateway JSON 400 must fail over to mirror 2");
+        assert_eq!(res["ok"], true);
     }
 }

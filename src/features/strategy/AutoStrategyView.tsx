@@ -6,7 +6,7 @@ import { HelpTip } from '../../design-system/HelpTip';
 import { formatTimeZh } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
-  parseFuturesSymbolInput,
+  resolveFuturesSymbolInput,
 } from '../../utils/symbolInput';
 import type {
   BacktestReport,
@@ -447,11 +447,12 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       ? resolveValidatedRiskDraft('回测')
       : state?.config.risk;
     if (draftConfig && !effectiveRisk) return;
-    const sym = parseFuturesSymbolInput(btSymbol.trim() || 'BTCUSDT');
-    if (!sym) {
+    const resolved = resolveFuturesSymbolInput(btSymbol.trim() || 'BTCUSDT');
+    if (!resolved) {
       setErrorMessage(FUTURES_SYMBOL_FORMAT_ERROR);
       return;
     }
+    const sym = resolved.symbol;
     const reqInterval = btInterval;
     const reqLimit = btLimit;
     const reqRisk = effectiveRisk ?? null;
@@ -502,7 +503,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       }
     } catch (err) {
       if (!mountedRef.current || seq !== compareBacktestSeqRef.current) return;
-      setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+      setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current, symbol: sym }));
     } finally {
       comparePendingRef.current = false;
       if (mountedRef.current && seq === compareBacktestSeqRef.current) {

@@ -21,7 +21,7 @@ pub const DEFAULT_BAPI_ENDPOINTS: &[&str] = &[
 ];
 
 enum ClientPassFailure {
-    Auth(BinanceNetError),
+    NonRetriable(BinanceNetError),
     Endpoints {
         errors: Vec<String>,
         any_non_transport: bool,
@@ -207,6 +207,26 @@ pub fn current_system_proxy_signature() -> Option<String> {
     } else {
         Some(parts.join("|"))
     }
+}
+
+fn extract_symbol_from_path(path_and_query: &str) -> Option<String> {
+    let query = path_and_query.split_once('?')?.1;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("symbol") {
+            let trimmed = v.trim().to_ascii_uppercase();
+            if !trimmed.is_empty()
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
 }
 
 fn default_headers() -> HeaderMap {
@@ -637,6 +657,23 @@ impl EndpointPool {
                             None,
                         ));
                     }
+                    if api_code == -1003 {
+                        return Err((
+                            BinanceNetError::RateLimited(format!("错误码 {api_code}: {msg}")),
+                            None,
+                        ));
+                    }
+                    if api_code == -1121 {
+                        let sym_label = extract_symbol_from_path(path_and_query)
+                            .map(|s| format!("合约 {s}"))
+                            .unwrap_or_else(|| "该合约".to_string());
+                        return Err((
+                            BinanceNetError::InvalidSymbol(format!(
+                                "未找到{sym_label}（合约交易对无效 -1121），请检查合约代码（如补全 USDT 或 1000 前缀）"
+                            )),
+                            None,
+                        ));
+                    }
                     if matches!(api_code, -2014 | -2015 | -1022 | -1002)
                         || code_u16 == 401
                     {
@@ -647,12 +684,14 @@ impl EndpointPool {
                             None,
                         ));
                     }
-                    return Err((
-                        BinanceNetError::InvalidPayload(format!(
-                            "HTTP {code_u16}（错误码 {api_code}）：{msg}"
-                        )),
-                        None,
-                    ));
+                    if api_code < 0 {
+                        return Err((
+                            BinanceNetError::InvalidPayload(format!(
+                                "HTTP {code_u16}（错误码 {api_code}）：{msg}"
+                            )),
+                            None,
+                        ));
+                    }
                 }
             }
             if code_u16 == 401 {
@@ -995,10 +1034,18 @@ impl EndpointPool {
                 Err((
                     e @ (BinanceNetError::AuthOrPermission(_)
                     | BinanceNetError::TimestampSkew(_)
-                    | BinanceNetError::MissingCredentials(_)),
+                    | BinanceNetError::MissingCredentials(_)
+                    | BinanceNetError::InvalidSymbol(_)),
                     _,
                 )) => {
-                    return Err(ClientPassFailure::Auth(e));
+                    return Err(ClientPassFailure::NonRetriable(e));
+                }
+                Err((BinanceNetError::InvalidPayload(msg), _))
+                    if msg.starts_with("HTTP 400（错误码 -") =>
+                {
+                    return Err(ClientPassFailure::NonRetriable(
+                        BinanceNetError::InvalidPayload(msg),
+                    ));
                 }
                 Err((err, retry_after)) => {
                     let msg = err.to_string();
@@ -1090,7 +1137,9 @@ impl EndpointPool {
             }
             match self.try_client_pass(target, urls, req).await {
                 Ok(json) => return Ok(json),
-                Err(ClientPassFailure::Auth(e)) => return Err(ClientPassFailure::Auth(e)),
+                Err(ClientPassFailure::NonRetriable(e)) => {
+                    return Err(ClientPassFailure::NonRetriable(e))
+                }
                 Err(ClientPassFailure::Endpoints {
                     errors,
                     any_non_transport,
@@ -1174,7 +1223,7 @@ impl EndpointPool {
                     .await
                 {
                     Ok(json) => return Ok(json),
-                    Err(ClientPassFailure::Auth(e)) => return Err(e),
+                    Err(ClientPassFailure::NonRetriable(e)) => return Err(e),
                     Err(ClientPassFailure::Endpoints {
                         errors,
                         any_non_transport,
@@ -1210,7 +1259,7 @@ impl EndpointPool {
                 }
                 return Ok(json);
             }
-            Err(ClientPassFailure::Auth(e)) => return Err(e),
+            Err(ClientPassFailure::NonRetriable(e)) => return Err(e),
             Err(ClientPassFailure::Endpoints { errors, .. }) => errors,
         };
 
@@ -1232,7 +1281,7 @@ impl EndpointPool {
                         self.set_prefer_fallback_proxy(true);
                         return Ok(json);
                     }
-                    Err(ClientPassFailure::Auth(e)) => return Err(e),
+                    Err(ClientPassFailure::NonRetriable(e)) => return Err(e),
                     Err(ClientPassFailure::Endpoints {
                         errors: sys_errors,
                         any_non_transport,

@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { mapSymbolToUsdmChart, parseFuturesSymbolInput } from './symbolInput';
+import {
+  mapSymbolToUsdmChart,
+  parseFuturesSymbolInput,
+  resolveFuturesSymbolInput,
+} from './symbolInput';
 
 describe('symbolInput', () => {
   it('validates strict USD-M symbols with parseFuturesSymbolInput', () => {
@@ -24,5 +28,25 @@ describe('symbolInput', () => {
     expect(mapSymbolToUsdmChart('BUSD_PERP')).toBeNull();
     expect(mapSymbolToUsdmChart('TUSD_PERP')).toBeNull();
     expect(mapSymbolToUsdmChart('FDUSD_PERP')).toBeNull();
+  });
+
+  it('auto-completes common 2-5 char base coin shorthands to USDT while keeping unknown longer symbols intact (#332)', () => {
+    expect(resolveFuturesSymbolInput('btc')).toEqual({
+      symbol: 'BTCUSDT',
+      autoCompletedFrom: 'BTC',
+    });
+    expect(resolveFuturesSymbolInput('xrp')).toEqual({
+      symbol: 'XRPUSDT',
+      autoCompletedFrom: 'XRP',
+    });
+    expect(resolveFuturesSymbolInput('doge')).toEqual({
+      symbol: 'DOGEUSDT',
+      autoCompletedFrom: 'DOGE',
+    });
+    expect(resolveFuturesSymbolInput('ETHUSDC')).toEqual({ symbol: 'ETHUSDC' });
+    expect(resolveFuturesSymbolInput('NOTACOIN')).toEqual({ symbol: 'NOTACOIN' });
+    expect(resolveFuturesSymbolInput('BTCUSD_PERP')).toEqual({ symbol: 'BTCUSDT' });
+    expect(resolveFuturesSymbolInput('USDT')).toBeNull();
+    expect(resolveFuturesSymbolInput('中文!@#')).toBeNull();
   });
 });

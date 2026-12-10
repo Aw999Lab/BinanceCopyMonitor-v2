@@ -53,7 +53,7 @@ function replaceChannelAndFieldTokens(text: string): string {
  */
 export function formatUserErrorZh(
   err: unknown,
-  options?: { proxyMode?: ProxyMode },
+  options?: { proxyMode?: ProxyMode; symbol?: string },
 ): string {
   const raw = (err instanceof Error ? err.message : String(err ?? ''))
     .replace(/^Error:\s*/i, '')
@@ -67,6 +67,26 @@ export function formatUserErrorZh(
   const usingProxy =
     options?.proxyMode?.kind === 'system_proxy' ||
     options?.proxyMode?.kind === 'custom_proxy';
+
+  const isTestnetError =
+    normalized.startsWith('Testnet 连通失败:') ||
+    normalized.startsWith('Testnet 连通失败：') ||
+    normalized.startsWith('Testnet 请求失败:') ||
+    normalized.startsWith('Testnet 请求失败：');
+
+  if (
+    !isTestnetError &&
+    (normalized.includes('-1121') ||
+      lower.includes('invalid symbol') ||
+      normalized.includes('未找到合约') ||
+      normalized.includes('未找到该合约'))
+  ) {
+    if (normalized.includes('未找到合约') && normalized.includes('请检查合约代码')) {
+      return normalized;
+    }
+    const symLabel = options?.symbol ? `合约 ${options.symbol}` : '该合约';
+    return `未找到${symLabel}（合约交易对无效 -1121），请检查合约代码（如补全 USDT 或 1000 前缀）`;
+  }
 
   if (lower.includes('all endpoints failed') || normalized.includes('全部币安节点均不可用')) {
     const hasRegionRestriction =
@@ -134,21 +154,11 @@ export function formatUserErrorZh(
     return '币安 API 鉴权或权限失败，请核对只读 API Key/Secret 及合约读取权限或 IP 白名单';
   }
 
-  if (
-    normalized.startsWith('接口返回数据异常：') ||
-    normalized.startsWith('Testnet 请求失败:') ||
-    normalized.startsWith('Testnet 请求失败：')
-  ) {
-    const inner = normalized
-      .replace(/^接口返回数据异常：/, '')
-      .replace(/^Testnet 请求失败[:：]\s*/, '')
-      .trim();
+  if (normalized.startsWith('接口返回数据异常：')) {
+    const inner = normalized.replace(/^接口返回数据异常：/, '').trim();
     const innerLower = inner.toLowerCase();
     if (innerLower.includes('invalid portfolio_id')) {
       return '带单员 Portfolio ID 格式无效，请粘贴纯数字 ID';
-    }
-    if (inner.includes('-1121') || innerLower.includes('invalid symbol')) {
-      return '合约交易对无效（错误码 -1121），请检查标的拼写（如 BTCUSDT）';
     }
     if (inner.includes('-2015') || inner.includes('-2014') || inner.includes('-1022')) {
       return 'API Key、密钥签名或 IP 白名单权限校验失败，请核对配置与合约权限';
@@ -167,6 +177,23 @@ export function formatUserErrorZh(
     }
     if (innerLower.includes('http 400')) {
       return `请求参数不被接口接受（${inner}），请检查输入内容是否合法`;
+    }
+  }
+
+  if (normalized.startsWith('Testnet 请求失败:') || normalized.startsWith('Testnet 请求失败：')) {
+    const inner = normalized.replace(/^Testnet 请求失败[:：]\s*/, '').trim();
+    const innerLower = inner.toLowerCase();
+    if (inner.includes('-1121') || innerLower.includes('invalid symbol')) {
+      return 'Testnet 合约交易对无效（错误码 -1121），请检查标的拼写（如 BTCUSDT）';
+    }
+    if (inner.includes('-2015') || inner.includes('-2014') || inner.includes('-1022')) {
+      return 'Testnet API Key、密钥签名或 IP 白名单权限校验失败，请核对配置与合约权限';
+    }
+    if (innerLower.includes('operation timed out') || innerLower.includes('timed out') || innerLower.includes('timeout')) {
+      return '网络请求超时，请检查本机网络或切换代理节点';
+    }
+    if (innerLower.includes('http 400')) {
+      return `Testnet 请求参数不被接口接受（${inner}），请检查输入内容是否合法`;
     }
   }
 

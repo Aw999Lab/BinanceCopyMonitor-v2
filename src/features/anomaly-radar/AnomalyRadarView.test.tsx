@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { defaultBridge } from '../../bridge/client';
@@ -601,5 +601,235 @@ describe('AnomalyRadarView liquidation stream telemetry, clean titles, and categ
 
     await user.click(screen.getByRole('button', { name: '查看 SOLUSD_PERP 合约K线' }));
     expect(onJumpToFuturesChart).toHaveBeenCalledWith('SOLUSDT');
+  });
+});
+
+describe('AnomalyRadarView invalid symbol resilience, leaderboard preservation, muted sentiment & shorthand auto-complete (#332)', () => {
+  it('preserves market-wide funding leaderboards, shows muted -- sentiment bars, and reports -1121 without 451/403 when NOTACOIN fails', async () => {
+    const user = userEvent.setup();
+    const btcOverview = makeOverview({
+      symbol: 'BTCUSDT',
+      funding_top_positive: [
+        {
+          symbol: 'KOMAUSDT',
+          mark_price: 0.0425,
+          index_price: 0.0424,
+          funding_rate_pct: 0.185,
+          annualized_pct: 405.15,
+          funding_interval_hours: 4,
+          next_funding_time_ms: Date.now() + 3_600_000,
+        },
+      ],
+      funding_top_negative: [
+        {
+          symbol: 'NATGASUSDT',
+          mark_price: 3.415,
+          index_price: 3.412,
+          funding_rate_pct: -0.5,
+          annualized_pct: -1095.0,
+          funding_interval_hours: 4,
+          next_funding_time_ms: Date.now() + 3_600_000,
+        },
+      ],
+    });
+
+    const getDerivativesOverview = vi.fn().mockImplementation(async (sym: string) => {
+      if (sym === 'BTCUSDT') return btcOverview;
+      throw new Error(
+        '未找到合约 NOTACOIN（合约交易对无效 -1121），请检查合约代码（如补全 USDT 或 1000 前缀）',
+      );
+    });
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getDerivativesOverview,
+      onDerivativesOverviewUpdated: vi.fn().mockResolvedValue(() => {}),
+    };
+
+    render(
+      <AnomalyRadarView
+        bridge={bridge}
+        elfItems={[]}
+        liveLiqs={[]}
+        rules={[]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={btcOverview}
+      />,
+    );
+
+    expect(await screen.findByText('KOMAUSDT')).toBeInTheDocument();
+    expect(screen.getByText('NATGASUSDT')).toBeInTheDocument();
+
+    const customInput = screen.getByPlaceholderText('合约如 XRPUSDT');
+    await user.type(customInput, 'NOTACOIN{enter}');
+
+    const errBanner = await screen.findByText(/未找到合约 NOTACOIN/);
+    expect(errBanner).toHaveTextContent(/补全 USDT 或 1000 前缀/);
+    expect(errBanner).not.toHaveTextContent(/451|403|节点均不可用/);
+
+    // Global funding leaderboards must NOT be cleared when a single unknown symbol fails
+    expect(screen.getByText('KOMAUSDT')).toBeInTheDocument();
+    expect(screen.getByText('NATGASUSDT')).toBeInTheDocument();
+
+    // Sentiment card must NOT show fake 50.00% / 50.0% bars when symbol overview failed
+    const sentimentCard = screen
+      .getByText(/大户持仓结构与主动成交情绪/)
+      .closest('.ar-card') as HTMLElement;
+    expect(within(sentimentCard).queryByText(/50\.00%/)).not.toBeInTheDocument();
+    expect(within(sentimentCard).queryByText(/50\.0%/)).not.toBeInTheDocument();
+    expect(within(sentimentCard).getAllByText(/--/).length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('auto-completes common coin shorthands (e.g. XRP -> XRPUSDT) in custom symbol input', async () => {
+    const user = userEvent.setup();
+    const btcOverview = makeOverview({ symbol: 'BTCUSDT' });
+    const xrpOverview = makeOverview({ symbol: 'XRPUSDT', mark_price: 2.48 });
+    const getDerivativesOverview = vi.fn().mockImplementation(async (sym: string) => {
+      if (sym === 'XRPUSDT') return xrpOverview;
+      return btcOverview;
+    });
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getDerivativesOverview,
+      onDerivativesOverviewUpdated: vi.fn().mockResolvedValue(() => {}),
+    };
+    const onChangeSymbol = vi.fn();
+
+    render(
+      <AnomalyRadarView
+        bridge={bridge}
+        onChangeSymbol={onChangeSymbol}
+        elfItems={[]}
+        liveLiqs={[]}
+        rules={[]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={btcOverview}
+      />,
+    );
+
+    const customInput = await screen.findByPlaceholderText('合约如 XRPUSDT');
+    await user.type(customInput, 'xrp{enter}');
+
+    expect(onChangeSymbol).toHaveBeenCalledWith('XRPUSDT');
+    expect(getDerivativesOverview).toHaveBeenCalledWith('XRPUSDT', '5m');
+    expect(screen.queryByText(/合约代码格式无效/)).not.toBeInTheDocument();
+  });
+
+  it('ignores older-timestamp funding leaderboard pushes and preserves opposite side when a push omits one side (#332)', async () => {
+    const newerTs = Date.now();
+    const olderTs = newerTs - 60_000;
+    const btcOverview = makeOverview({
+      symbol: 'BTCUSDT',
+      fetched_at_ms: newerTs,
+      funding_top_positive: [
+        {
+          symbol: 'NEWPOSUSDT',
+          mark_price: 1.23,
+          index_price: 1.23,
+          funding_rate_pct: 0.25,
+          annualized_pct: 547.5,
+          funding_interval_hours: 4,
+          next_funding_time_ms: newerTs + 3_600_000,
+        },
+      ],
+      funding_top_negative: [
+        {
+          symbol: 'NEWNEGUSDT',
+          mark_price: 2.34,
+          index_price: 2.34,
+          funding_rate_pct: -0.4,
+          annualized_pct: -876.0,
+          funding_interval_hours: 4,
+          next_funding_time_ms: newerTs + 3_600_000,
+        },
+      ],
+    });
+
+    let pushCb: ((ov: DerivativesOverview) => void) | undefined;
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getDerivativesOverview: vi.fn().mockResolvedValue(btcOverview),
+      onDerivativesOverviewUpdated: vi.fn().mockImplementation(async (cb) => {
+        pushCb = cb;
+        return () => {};
+      }),
+    };
+
+    render(
+      <AnomalyRadarView
+        bridge={bridge}
+        elfItems={[]}
+        liveLiqs={[]}
+        rules={[]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={btcOverview}
+      />,
+    );
+
+    expect(await screen.findByText('NEWPOSUSDT')).toBeInTheDocument();
+    expect(screen.getByText('NEWNEGUSDT')).toBeInTheDocument();
+
+    // Older-timestamp broadcast must NOT overwrite newer leaderboards
+    act(() => {
+      pushCb?.(
+        makeOverview({
+          symbol: 'ETHUSDT',
+          fetched_at_ms: olderTs,
+          funding_top_positive: [
+            {
+              symbol: 'STALEPOSUSDT',
+              mark_price: 1,
+              index_price: 1,
+              funding_rate_pct: 0.1,
+              annualized_pct: 109.5,
+              funding_interval_hours: 8,
+              next_funding_time_ms: olderTs + 3_600_000,
+            },
+          ],
+          funding_top_negative: [],
+        }),
+      );
+    });
+
+    expect(screen.getByText('NEWPOSUSDT')).toBeInTheDocument();
+    expect(screen.getByText('NEWNEGUSDT')).toBeInTheDocument();
+    expect(screen.queryByText('STALEPOSUSDT')).not.toBeInTheDocument();
+
+    // Newer broadcast with only positive side updated must preserve negative side
+    act(() => {
+      pushCb?.(
+        makeOverview({
+          symbol: 'ETHUSDT',
+          fetched_at_ms: newerTs + 5_000,
+          funding_top_positive: [
+            {
+              symbol: 'FRESHERPOSUSDT',
+              mark_price: 1.5,
+              index_price: 1.5,
+              funding_rate_pct: 0.3,
+              annualized_pct: 657.0,
+              funding_interval_hours: 4,
+              next_funding_time_ms: newerTs + 3_600_000,
+            },
+          ],
+          funding_top_negative: [],
+        }),
+      );
+    });
+
+    expect(await screen.findByText('FRESHERPOSUSDT')).toBeInTheDocument();
+    expect(screen.getByText('NEWNEGUSDT')).toBeInTheDocument();
   });
 });
