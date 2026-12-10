@@ -480,6 +480,32 @@ exit 0
     expect(smokePs1).toContain('AddSeconds(15)');
   });
 
+  it('creates an isolated GUID temp subdirectory under TEMP and removes it on Start-Process failure (#414)', () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-smoke-iso-'));
+    try {
+      const isolatedTemp = path.join(tmpBase, 'temp');
+      fs.mkdirSync(isolatedTemp, { recursive: true });
+      const dummyExe = path.join(tmpBase, 'not-a-pe.exe');
+      fs.writeFileSync(dummyExe, 'not-an-executable', 'utf8');
+
+      const smokeScript = path.resolve(DOGFOOD_DIR, '..', 'smoke-launch.ps1');
+      const res = spawnSync(
+        resolvePwsh(),
+        ['-NoProfile', '-File', smokeScript, '-Exe', dummyExe, '-Seconds', '1'],
+        {
+          encoding: 'utf8',
+          env: { ...process.env, TEMP: isolatedTemp, TMP: isolatedTemp },
+          timeout: 35000,
+        },
+      );
+
+      expect(res.status).not.toBe(0);
+      expect(fs.readdirSync(isolatedTemp)).toEqual([]);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
   it('uses Write-Utf8Atomic in run.ps1, concurrency.ps1, and install-latest.ps1 and cleans portable temp dirs', () => {
     const runPs1 = fs.readFileSync(path.join(DOGFOOD_DIR, 'run.ps1'), 'utf8');
     const concPs1 = fs.readFileSync(path.join(LIB_DIR, 'concurrency.ps1'), 'utf8');
@@ -535,6 +561,39 @@ exit 0
       expect(res.stdout || '').toContain('AI-USER-LOCK-READ-WARN');
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('smoke-launch.ps1 temp directory isolation (Issue #414)', () => {
+  it('isolates smoke-launch.ps1 logs inside a random GUID temp subdirectory and cleans it up in finally', () => {
+    const smokePath = path.resolve(DOGFOOD_DIR, '..', 'smoke-launch.ps1');
+    const smokePs1 = fs.readFileSync(smokePath, 'utf8');
+    expect(smokePs1).not.toMatch(/bcm_smoke_out_\{0\}\.log/);
+    expect(smokePs1).toMatch(/NewGuid\(/);
+    expect(smokePs1).toContain('$smokeTempDir');
+    expect(smokePs1).toMatch(/try\s*\{[\s\S]*New-Item[\s\S]*\$smokeTempDir/);
+    expect(smokePs1).toMatch(/finally\s*\{[\s\S]*Remove-Item[\s\S]*\$smokeTempDir/);
+
+    const pwshCheck = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    if (pwshCheck.status === 0) {
+      const parseCmd = `
+        $errors = $null;
+        $tokens = $null;
+        [void][System.Management.Automation.Language.Parser]::ParseFile('${escapePsSingleQuote(smokePath)}', [ref]$tokens, [ref]$errors);
+        if ($errors.Count -gt 0) {
+          $errors | ForEach-Object { Write-Error $_.Message }
+          exit 1
+        }
+      `;
+      const parseRes = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', parseCmd], {
+        encoding: 'utf8',
+        timeout: 10000,
+      });
+      expect(parseRes.status, parseRes.stderr || parseRes.stdout).toBe(0);
     }
   });
 });

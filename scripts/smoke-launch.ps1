@@ -43,14 +43,15 @@ if ($activeHarness) {
 }
 
 $resolvedExe = (Resolve-Path -LiteralPath $Exe).Path
-$outLog = Join-Path $env:TEMP ("bcm_smoke_out_{0}.log" -f $PID)
-$errLog = Join-Path $env:TEMP ("bcm_smoke_err_{0}.log" -f $PID)
-$out2Log = Join-Path $env:TEMP ("bcm_smoke_out2_{0}.log" -f $PID)
-$err2Log = Join-Path $env:TEMP ("bcm_smoke_err2_{0}.log" -f $PID)
-Remove-Item $outLog, $errLog, $out2Log, $err2Log -Force -ErrorAction SilentlyContinue
+$tempRoot = if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+$smokeTempDir = Join-Path $tempRoot ("bcm-smoke-{0}" -f ([guid]::NewGuid().ToString("N")))
+$outLog = Join-Path $smokeTempDir "smoke-out.log"
+$errLog = Join-Path $smokeTempDir "smoke-err.log"
+$out2Log = Join-Path $smokeTempDir "smoke-out2.log"
+$err2Log = Join-Path $smokeTempDir "smoke-err2.log"
 
 $startTime = Get-Date
-$proc = Start-Process -FilePath $resolvedExe -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+$proc = $null
 $proc2 = $null
 
 function Test-Interference {
@@ -96,6 +97,8 @@ function Exit-FailOrBlocked {
 }
 
 try {
+    New-Item -ItemType Directory -Path $smokeTempDir | Out-Null
+    $proc = Start-Process -FilePath $resolvedExe -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
     Start-Sleep -Seconds $Seconds
     $proc.Refresh()
     $stderrText = if (Test-Path $errLog) { Get-Content -Raw -Path $errLog } else { "" }
@@ -172,6 +175,8 @@ try {
             Write-Warning ("msedgewebview2.exe still holding com.bcm.terminal\EBWebView after 15s cleanup (PID={0})" -f ($finalWv.ProcessId -join ","))
         }
     }
-    Remove-Item $outLog, $errLog, $out2Log, $err2Log -Force -ErrorAction SilentlyContinue
+    if ($smokeTempDir -and (Test-Path -LiteralPath $smokeTempDir)) {
+        Remove-Item -LiteralPath $smokeTempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 exit 0
