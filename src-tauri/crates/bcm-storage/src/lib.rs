@@ -101,6 +101,10 @@ pub struct Storage {
 }
 
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5000;
+pub const SQLITE_WAL_AUTOCHECKPOINT_PAGES: i64 = 1000;
+const WAL_CHECKPOINT_MAX_ATTEMPTS: usize = 3;
+const WAL_CHECKPOINT_ATTEMPT_BUSY_MS: u64 = 100;
+const WAL_CHECKPOINT_RETRY_BASE_DELAY_MS: u64 = 40;
 
 pub(crate) fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let mut os: OsString = path.as_os_str().to_os_string();
@@ -280,6 +284,10 @@ impl Storage {
             PRAGMA foreign_keys = ON;
             ",
         ) {
+            return classify_sqlite_error(e);
+        }
+        if let Err(e) = conn.pragma_update(None, "wal_autocheckpoint", SQLITE_WAL_AUTOCHECKPOINT_PAGES)
+        {
             return classify_sqlite_error(e);
         }
 
@@ -1046,10 +1054,75 @@ impl Storage {
     }
 
     pub fn wal_checkpoint_truncate(&self) -> Result<(), StorageError> {
-        let conn = self.lock_conn()?;
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        Ok(())
+        self.wal_checkpoint_truncate_with_retry(
+            WAL_CHECKPOINT_MAX_ATTEMPTS,
+            Duration::from_millis(WAL_CHECKPOINT_ATTEMPT_BUSY_MS),
+            Duration::from_millis(WAL_CHECKPOINT_RETRY_BASE_DELAY_MS),
+        )
+    }
+
+    fn wal_checkpoint_truncate_with_retry(
+        &self,
+        max_attempts: usize,
+        per_attempt_busy_timeout: Duration,
+        retry_base_delay: Duration,
+    ) -> Result<(), StorageError> {
+        if self.newer_schema_version.is_some() {
+            return Ok(());
+        }
+        let attempts = max_attempts.max(1);
+        let mut attempt = 0;
+        loop {
+            let outcome = {
+                let conn = self.lock_conn()?;
+                let _ = conn.busy_timeout(per_attempt_busy_timeout);
+                let res = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                });
+                let _ = conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
+                res
+            };
+
+            match outcome {
+                Ok((0, _, _)) => return Ok(()),
+                Ok((busy, log, checkpointed)) => {
+                    if attempt + 1 < attempts {
+                        let delay = retry_base_delay.saturating_mul((attempt + 1) as u32);
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(StorageError::Sqlite(format!(
+                        "wal_checkpoint(TRUNCATE) busy after {attempts} attempts (busy={busy}, log={log}, checkpointed={checkpointed})"
+                    )));
+                }
+                Err(rusqlite::Error::SqliteFailure(err, _))
+                    if matches!(
+                        err.code,
+                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                    ) =>
+                {
+                    if attempt + 1 < attempts {
+                        let delay = retry_base_delay.saturating_mul((attempt + 1) as u32);
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(StorageError::Sqlite(format!(
+                        "wal_checkpoint(TRUNCATE) busy after {attempts} attempts: {err}"
+                    )));
+                }
+                Err(e) => return Err(StorageError::Sqlite(e.to_string())),
+            }
+        }
     }
 
     pub fn freelist_count(&self) -> Result<usize, StorageError> {
@@ -1569,6 +1642,24 @@ impl Storage {
         )
         .optional()
         .map_err(|e| StorageError::Sqlite(e.to_string()))
+    }
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        if self.newer_schema_version.is_some() {
+            return;
+        }
+        if let Ok(conn) = self.conn.get_mut() {
+            let _ = conn.busy_timeout(Duration::from_millis(0));
+            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            });
+        }
     }
 }
 
@@ -3007,6 +3098,93 @@ mod tests {
         assert!(
             freelist_after < freelist_before,
             "freelist_after ({freelist_after}) must be < freelist_before ({freelist_before})"
+        );
+    }
+
+    #[test]
+    fn test_wal_autocheckpoint_and_busy_checkpoint_handling() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("wal_checkpoint_busy.sqlite3");
+        let wal_path = dir.path().join("wal_checkpoint_busy.sqlite3-wal");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher.clone()).expect("open storage");
+
+        let autocheckpoint: i64 = store
+            .lock_conn()
+            .expect("lock")
+            .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+            .expect("query wal_autocheckpoint");
+        assert_eq!(
+            autocheckpoint, SQLITE_WAL_AUTOCHECKPOINT_PAGES,
+            "init_connection_classified must explicitly configure PRAGMA wal_autocheckpoint"
+        );
+
+        // Seed initial data so WAL exists and has committed frames.
+        store
+            .save_trader_snapshot_json("snap-1", r#"{"portfolio_id":"snap-1"}"#)
+            .expect("save initial snapshot");
+
+        // Hold an open read snapshot on a separate connection so TRUNCATE cannot reset the WAL.
+        let reader = Connection::open(&db_path).expect("open reader");
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM trader_snapshots;")
+            .expect("begin reader snapshot");
+
+        // Write additional data after the reader snapshot started so WAL advances past reader mark.
+        let pad = "w".repeat(4096);
+        for i in 0..8 {
+            store
+                .save_trader_snapshot_json(
+                    &format!("snap-after-{i}"),
+                    &format!(r#"{{"portfolio_id":"snap-after-{i}","pad":"{pad}"}}"#),
+                )
+                .expect("write post-snapshot row");
+        }
+        assert!(
+            wal_path.exists() && std::fs::metadata(&wal_path).expect("wal meta").len() > 0,
+            "WAL file must be non-empty before checkpoint"
+        );
+
+        let busy_err = store
+            .wal_checkpoint_truncate()
+            .expect_err("wal_checkpoint_truncate must return Err when WAL reader blocks truncation");
+        assert!(
+            busy_err.to_string().contains("busy"),
+            "error should explain busy WAL lock contention, got: {busy_err}"
+        );
+
+        // Transient contention: release the reader snapshot after attempt 1's busy_timeout (100ms)
+        // expires so recovery specifically exercises the multi-attempt retry loop.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_handle = std::thread::spawn(move || {
+            let _ = rx.recv();
+            std::thread::sleep(Duration::from_millis(140));
+            let _ = reader.execute_batch("COMMIT;");
+        });
+        tx.send(()).expect("signal reader release");
+        store
+            .wal_checkpoint_truncate()
+            .expect("wal_checkpoint_truncate must succeed once transient reader releases");
+        reader_handle.join().expect("reader thread joined");
+        let wal_len_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_len_after, 0,
+            "WAL file must be truncated to 0 bytes after successful checkpoint"
+        );
+
+        // Dropping Storage must perform a best-effort fallback WAL truncate checkpoint.
+        store
+            .save_trader_snapshot_json("snap-drop", &format!(r#"{{"pad":"{pad}"}}"#))
+            .expect("write before drop");
+        assert!(
+            std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0,
+            "WAL should be non-empty before Storage drop"
+        );
+        drop(store);
+        let wal_len_after_drop = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_len_after_drop, 0,
+            "Drop for Storage must truncate WAL when uncontended"
         );
     }
 }

@@ -5307,9 +5307,14 @@ fn perform_windows_update_before_exit<R: tauri::Runtime>(
     shutdown.cancel();
     if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
         let storage = state.active_storage();
+        let shutdown_worker = shutdown.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
-            if let Err(err) = storage.wal_checkpoint_truncate() {
+            if let Err(err) = crate::shutdown_and_checkpoint_storage(
+                &shutdown_worker,
+                storage.as_ref(),
+                Duration::from_millis(60),
+            ) {
                 eprintln!("[bcm-app] pre-update WAL checkpoint failed: {err}");
             }
             let _ = tx.send(());
@@ -5620,7 +5625,32 @@ pub async fn install_app_update(
 
         #[cfg(not(target_os = "windows"))]
         {
-            state.shutdown.cancel();
+            let storage = state.active_storage();
+            let shutdown = state.shutdown.clone();
+            shutdown.cancel();
+            let checkpoint_res = tokio::time::timeout(
+                Duration::from_millis(800),
+                tokio::task::spawn_blocking(move || {
+                    crate::shutdown_and_checkpoint_storage(
+                        &shutdown,
+                        storage.as_ref(),
+                        Duration::from_millis(60),
+                    )
+                }),
+            )
+            .await;
+            match checkpoint_res {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(err))) => {
+                    eprintln!("[bcm-app] pre-restart WAL checkpoint failed: {err}");
+                }
+                Ok(Err(join_err)) => {
+                    eprintln!("[bcm-app] pre-restart WAL checkpoint panicked: {join_err}");
+                }
+                Err(_) => {
+                    eprintln!("[bcm-app] pre-restart WAL checkpoint timed out after 800ms");
+                }
+            }
             app.restart()
         }
 
