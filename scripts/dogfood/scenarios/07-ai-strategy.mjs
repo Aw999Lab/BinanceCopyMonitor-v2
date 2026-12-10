@@ -77,7 +77,7 @@ export async function run(page, ctx) {
   const rowCount = await page.locator('.as-container table tbody tr').count();
 
   // Strictly enter On-Chain Meme Radar sub-tab (never silently skip if missing)
-  const memeTabBtn = page.getByRole('button', { name: /链上 P 小将/ });
+  const memeTabBtn = page.getByRole('tab', { name: /链上 P 小将/ });
   await memeTabBtn.waitFor({ state: 'visible', timeout: 8000 });
   await memeTabBtn.click();
   await page.getByText(/链上 P 小将 · 枯坐抓金狗雷达/).first().waitFor({ state: 'visible', timeout: 8000 });
@@ -118,7 +118,7 @@ export async function run(page, ctx) {
   await resetMemeBtn.click();
 
   // Switch back to Quant tab before screenshot
-  await page.getByRole('button', { name: /合约量化/ }).click();
+  await page.getByRole('tab', { name: /合约量化/ }).click();
   await page
     .getByText('AI 量化回测 · 模拟盘 · 币安 Testnet 自动托管')
     .waitFor({ state: 'visible', timeout: 8000 });

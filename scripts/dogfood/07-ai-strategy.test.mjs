@@ -36,12 +36,28 @@ function createFakePage({
       isVisible: vi.fn(async () => true),
       selectOption: vi.fn(async () => {}),
     })),
-    getByRole: vi.fn((_role, opts) => {
+    getByRole: vi.fn((role, opts) => {
       const name = opts?.name;
       if (name === 'AI 策略') return makeBtn();
       if (name instanceof RegExp && name.test('拉取币安实盘 K 线并对比 5 套策略')) return compareBtn;
-      if (name instanceof RegExp && name.test('链上 P 小将 · 枯坐抓金狗')) return memeBtn;
-      if (name instanceof RegExp && name.test('合约量化 & 事件驱动')) return quantBtn;
+      if (name instanceof RegExp && name.test('链上 P 小将 · 枯坐抓金狗')) {
+        if (role !== 'tab') {
+          return {
+            waitFor: vi.fn(async () => { throw new Error(`Expected role="tab" for 链上 P 小将, got role="${role}"`); }),
+            isVisible: vi.fn(async () => false),
+            click: vi.fn(async () => { throw new Error(`Expected role="tab" for 链上 P 小将, got role="${role}"`); }),
+          };
+        }
+        return memeBtn;
+      }
+      if (name instanceof RegExp && name.test('合约量化 & 事件驱动')) {
+        if (role !== 'tab') {
+          return {
+            click: vi.fn(async () => { throw new Error(`Expected role="tab" for 合约量化, got role="${role}"`); }),
+          };
+        }
+        return quantBtn;
+      }
       if (name === '高危禁止冲') return makeBtn({ disabled: true });
       return makeBtn();
     }),
