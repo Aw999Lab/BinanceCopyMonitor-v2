@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
-import { HelpTip } from '../../design-system/HelpTip';
+import { HelpTip, dismissHelpTips } from '../../design-system/HelpTip';
 import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
 import type {
   AnomalyKind,
@@ -18,6 +18,7 @@ import { type TickerStore, useTicker } from '../../stores/tickerStore';
 import {
   buildOiChartModel,
   formatCompactUsd,
+  formatLiqTapeNotionalUsd,
   formatOiTimestamp,
   formatSignedCompactUsd,
   formatSignedPct,
@@ -148,7 +149,7 @@ const TAKER_BS_HELP_TEXT =
 const LIQ_MAGNET_HELP_TEXT =
   '基于当前合约持仓量（OI）、大户持仓多空比与标记价，估算 10x~100x 高倍多空仓位最集中的强平价格区间。价格靠近密集区时易触发连环强平扫流动性（插针/磁吸效应），仅供避开扎堆止损位参考，非实盘挂单簿。';
 const LIQ_1H_HELP_TEXT =
-  '默认仅累计客户端本次启动后经 !forceOrder@arr WebSocket 实时捕获的最近 1 小时爆仓金额，刚打开时显示 $0 不代表启动前全网零强平；在设置中配置 CoinGlass API Key 后可补全全网 1H 历史爆仓统计。';
+  '统计当前选中合约的近 1 小时强平爆仓金额：默认仅累计客户端本次启动后经 !forceOrder@arr WebSocket 实时捕获的该合约最近 1 小时爆仓，刚打开时显示 $0 不代表启动前零强平；在设置中配置 CoinGlass API Key 后可补全当前币种跨交易所 1H 历史爆仓统计。';
 
 function FundingLeaderboardCard({
   title,
@@ -1194,6 +1195,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   }, [overview?.mark_price, shortBands, longBands, symbol]);
 
   const selectSymbol = (nextSym: string) => {
+    dismissHelpTips();
     const symNorm = mapSymbolToUsdmChart(nextSym) ?? resolveFuturesSymbolInput(nextSym)?.symbol;
     if (!symNorm) {
       setSymbolInputError(FUTURES_SYMBOL_FORMAT_ERROR);
@@ -1350,12 +1352,26 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             </button>
           ))}
 
+          {!QUICK_SYMBOLS.includes(symbol as (typeof QUICK_SYMBOLS)[number]) && (
+            <button
+              type="button"
+              aria-pressed="true"
+              aria-label={`当前自定义合约 ${symbol}`}
+              className="bn-pill-tab num active ar-custom-symbol-pill"
+              onClick={() => selectSymbol(symbol)}
+            >
+              {symbol}
+            </button>
+          )}
+
           <div style={{ display: 'flex', gap: 4 }}>
             <div className="bn-field num" style={{ width: 148, height: 28, padding: '0 10px' }}>
               <input
                 aria-label="自定义合约代码"
                 placeholder="合约如 XRPUSDT"
                 value={customSymbol}
+                onMouseDown={() => dismissHelpTips()}
+                onFocus={() => dismissHelpTips()}
                 onChange={(e) => {
                   setCustomSymbol(e.target.value);
                   if (symbolInputError) setSymbolInputError(null);
@@ -1394,7 +1410,10 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 aria-selected={period === p}
                 tabIndex={period === p ? 0 : -1}
                 className={`bn-pill-tab num ${period === p ? 'active' : ''}`}
-                onClick={() => setPeriod(p)}
+                onClick={() => {
+                  dismissHelpTips();
+                  setPeriod(p);
+                }}
               >
                 {p}
               </button>
@@ -1653,19 +1672,21 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             {[
               {
                 key: 'long',
-                title: '1H 多单强平爆仓',
+                title: `${symbol} 1H 多单强平爆仓`,
+                helpLabel: '1H 多单强平爆仓',
                 value: liqLong1hUsdt,
                 color: 'var(--color-Sell)',
                 liveCaption: liqDisconnected ? '强平流断连重试中 · 多头止损' : '启动后实时累计 · 多头止损',
-                cgCaption: '全网 1H 汇总 · 多头止损',
+                cgCaption: '当前币种跨所 1H 汇总 · 多头止损',
               },
               {
                 key: 'short',
-                title: '1H 空单强平爆仓',
+                title: `${symbol} 1H 空单强平爆仓`,
+                helpLabel: '1H 空单强平爆仓',
                 value: liqShort1hUsdt,
                 color: 'var(--color-Buy)',
                 liveCaption: liqDisconnected ? '强平流断连重试中 · 空头轧空' : '启动后实时累计 · 空头轧空',
-                cgCaption: '全网 1H 汇总 · 空头轧空',
+                cgCaption: '当前币种跨所 1H 汇总 · 空头轧空',
               },
             ].map((card) => (
               <div key={card.key} className="ar-kpi-card">
@@ -1673,7 +1694,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
                     <span style={{ whiteSpace: 'normal', minWidth: 0 }}>{card.title}</span>
                     <span style={{ flexShrink: 0, display: 'inline-flex' }}>
-                      <HelpTip label={card.title} text={LIQ_1H_HELP_TEXT} />
+                      <HelpTip label={card.helpLabel} text={LIQ_1H_HELP_TEXT} />
                     </span>
                   </span>
                   {overview?.coinglass_api_enhanced && (
@@ -2011,7 +2032,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                               {isLongLiq ? '多单爆仓' : '空单爆仓'}
                             </td>
                             <td className="num-col">{formatSmartPrice(liq.price, undefined, liq.symbol)}</td>
-                            <td className="num-col" style={{ fontWeight: 600 }}>{formatCompactUsd(liq.notional_usdt)}</td>
+                            <td className="num-col" style={{ fontWeight: 600 }}>{formatLiqTapeNotionalUsd(liq.notional_usdt)}</td>
                             {onJumpToFuturesChart && (
                               <td>
                                 <button
@@ -2068,8 +2089,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               <div
                 role="tablist"
                 aria-label="短线精灵异动筛选"
+                className="ar-elf-filter-tabs"
                 onKeyDown={handleTablistKeyDown}
-                style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}
               >
                 {(
                   [

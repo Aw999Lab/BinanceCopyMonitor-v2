@@ -659,6 +659,60 @@ impl ProxyHttpClients {
             }
         }
     }
+
+    /// Fetches plain text (e.g. GitHub release manifest JSON) with optional `DirectFirstAuto`
+    /// fallback on transport error or non-success HTTP status, never bypassing `CustomProxy`.
+    pub async fn get_text_with_fallback(&self, url: &str) -> Result<String, BinanceNetError> {
+        #[cfg(test)]
+        let skip_loopback = self.skip_loopback_fallback;
+        #[cfg(not(test))]
+        let skip_loopback = true;
+        let can_fallback = self.fallback.is_some() && (!skip_loopback || !is_loopback_url(url));
+
+        let primary_resp = match self.primary.get(url).send().await {
+            Ok(resp) if resp.status().is_success() => Some(resp),
+            Ok(resp) => {
+                if can_fallback {
+                    None
+                } else {
+                    return Err(BinanceNetError::Transport(format!(
+                        "HTTP {} 状态异常",
+                        resp.status().as_u16()
+                    )));
+                }
+            }
+            Err(err) => {
+                if can_fallback {
+                    None
+                } else {
+                    return Err(BinanceNetError::Transport(summarize_reqwest_error(err)));
+                }
+            }
+        };
+
+        let resp = match primary_resp {
+            Some(r) => r,
+            None => {
+                let fb = self.fallback.as_ref().expect("fallback checked");
+                let r = fb
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|e| BinanceNetError::Transport(summarize_reqwest_error(e)))?;
+                if !r.status().is_success() {
+                    return Err(BinanceNetError::Transport(format!(
+                        "HTTP {} 状态异常",
+                        r.status().as_u16()
+                    )));
+                }
+                r
+            }
+        };
+
+        resp.text()
+            .await
+            .map_err(|e| BinanceNetError::Transport(summarize_reqwest_error(e)))
+    }
 }
 
 /// Thread-safe cached `ProxyHttpClients` slot that reuses HTTP connection pools across calls
@@ -2025,6 +2079,13 @@ mod proxy_client_tests {
             .expect("direct_first fallback succeeds");
         assert!(resp2.status().is_success());
         assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+
+        let body = direct_fallback
+            .get_text_with_fallback(&dead_url)
+            .await
+            .expect("get_text_with_fallback must fall back on dead direct endpoint");
+        assert!(body.contains("ok"));
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 3);
     }
 
     #[test]

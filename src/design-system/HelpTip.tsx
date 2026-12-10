@@ -26,6 +26,7 @@ function updateSharedTipState(next: TipState) {
   }
 }
 
+/** Dismiss any currently pinned or hovered HelpTip popover (e.g. when focusing inputs or switching symbols). */
 export function dismissHelpTips(): void {
   updateSharedTipState({ pinnedId: null, hoverId: null });
 }
@@ -86,7 +87,6 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
   useEffect(() => {
     if (!open) return;
     const onDocDown = (ev: MouseEvent) => {
-      if (!pinned) return;
       const target = ev.target as Node | null;
       if (btnRef.current?.contains(target)) return;
       updateSharedTipState({ pinnedId: null, hoverId: null });
@@ -102,14 +102,14 @@ export function HelpTip({ label, text, placement = 'auto' }: HelpTipProps) {
         updateSharedTipState({ pinnedId: null, hoverId: null });
       }
     };
+    document.addEventListener('mousedown', onDocDown);
     if (pinned) {
-      document.addEventListener('mousedown', onDocDown);
       document.addEventListener('focusin', onDocFocusIn);
     }
     window.addEventListener('keydown', onKeyDown);
     return () => {
+      document.removeEventListener('mousedown', onDocDown);
       if (pinned) {
-        document.removeEventListener('mousedown', onDocDown);
         document.removeEventListener('focusin', onDocFocusIn);
       }
       window.removeEventListener('keydown', onKeyDown);

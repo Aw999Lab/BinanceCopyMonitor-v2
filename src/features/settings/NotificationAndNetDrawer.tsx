@@ -1833,11 +1833,16 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       {updateInfo.release_notes}
                     </div>
                   )}
+                  {!updateInfo.supported && (
+                    <div style={{ fontSize: 11, color: 'var(--color-SecondaryText)', lineHeight: 1.5 }}>
+                      当前运行环境（便携版 / Linux / 移动端 / 沙盒）不支持端内自动安装，请前往 GitHub Releases 下载对应安装包直接覆盖升级，本地配置与数据库完整保留。
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div style={{ color: 'var(--color-TertiaryText)', fontSize: 12, lineHeight: 1.5 }}>
                   {updateInfo && !updateInfo.supported
-                    ? '当前运行在浏览器预览或移动端环境，支持直接从 GitHub Releases 下载安装包/APK 覆盖升级，本地配置同样完整保留。'
+                    ? '当前运行环境（便携版 / Linux / 移动端 / 沙盒 / 浏览器预览）暂不支持端内自动安装，已自动检测新版并支持前往 GitHub Releases 下载覆盖升级，本地配置同样完整保留。'
                     : checkingUpdate
                       ? '正在获取 GitHub Releases 最新安全版本信息...'
                       : !updateInfo
@@ -1926,7 +1931,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 </div>
               )}
 
-              {confirmingInstall && updateInfo?.update_available && !installingUpdate && (
+              {confirmingInstall && updateInfo?.supported && updateInfo?.update_available && !installingUpdate && (
                 <div
                   role="alertdialog"
                   aria-label="确认安装更新"
@@ -1974,7 +1979,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 >
                   {checkingUpdate ? '检查中...' : '检查更新'}
                 </button>
-                {updateInfo?.update_available && !confirmingInstall && (
+                {updateInfo?.supported && updateInfo?.update_available && !confirmingInstall && (
                   <button
                     type="button"
                     className="bn-btn-yellow"
@@ -1988,7 +1993,16 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 {safeReleaseUrl && (updateInfo?.update_available || !updateInfo?.supported || updateError) && (
                   <button
                     type="button"
-                    className="bn-btn-gray"
+                    className={
+                      updateInfo?.update_available && !updateInfo?.supported
+                        ? 'bn-btn-yellow'
+                        : 'bn-btn-gray'
+                    }
+                    style={
+                      updateInfo?.update_available && !updateInfo?.supported
+                        ? { flex: 1, minWidth: 160 }
+                        : undefined
+                    }
                     onClick={() => void bridge.openExternalUrl(safeReleaseUrl)}
                   >
                     前往 GitHub Releases 下载

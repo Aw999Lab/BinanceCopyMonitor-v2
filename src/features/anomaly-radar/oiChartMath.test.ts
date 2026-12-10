@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildOiChartModel,
   formatCompactUsd,
+  formatLiqTapeNotionalUsd,
   formatOiAxisLabels,
   formatOiDurationSpanZh,
   formatSignedCompactUsd,
@@ -28,6 +29,11 @@ describe('oiChartMath', () => {
   it('formats signed compact USD and percentages without producing $-X or -0.00% artifacts', () => {
     expect(formatCompactUsd(-54_100_000)).toBe('-$54.10M');
     expect(formatCompactUsd(-0.4)).toBe('$0');
+    expect(formatLiqTapeNotionalUsd(0.36)).toBe('< $1');
+    expect(formatLiqTapeNotionalUsd(0.99)).toBe('< $1');
+    expect(formatLiqTapeNotionalUsd(1)).toBe('$1');
+    expect(formatLiqTapeNotionalUsd(1_254_900)).toBe('$1.25M');
+    expect(formatLiqTapeNotionalUsd(0)).toBe('$0');
     expect(formatSignedCompactUsd(-54_100_000)).toBe('-$54.10M');
     expect(formatSignedCompactUsd(275_000_000)).toBe('+$275.00M');
     expect(formatSignedCompactUsd(0)).toBe('$0');

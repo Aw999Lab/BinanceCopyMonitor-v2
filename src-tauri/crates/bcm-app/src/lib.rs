@@ -575,15 +575,14 @@ pub fn run() {
 
     let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
     #[cfg(desktop)]
-    let builder = {
-        let b = if !is_sandbox {
-            builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    let builder = if !is_sandbox {
+        builder
+            .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
                 restore_desktop_main_window(app);
             }))
-        } else {
-            builder
-        };
-        b.plugin(tauri_plugin_updater::Builder::new().build())
+            .plugin(tauri_plugin_updater::Builder::new().build())
+    } else {
+        builder
     };
 
     let setup_profile = active_profile.clone();
