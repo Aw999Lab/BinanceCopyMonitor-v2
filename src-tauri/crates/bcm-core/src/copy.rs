@@ -209,6 +209,8 @@ pub fn reconstruct_hidden_positions(
 
     let mut last_all_closed: HashMap<(String, PositionSideLabel), i64> = HashMap::new();
     let mut last_all_closed_sym: HashMap<String, i64> = HashMap::new();
+    let mut all_closed_by_sym: HashMap<String, Vec<(i64, PositionSideLabel, &RawPositionHistory)>> =
+        HashMap::new();
     let mut active_partial: HashMap<(String, PositionSideLabel), &RawPositionHistory> =
         HashMap::new();
     let mut inferred_lev_by_leg: HashMap<(String, PositionSideLabel), (i64, u32)> = HashMap::new();
@@ -244,10 +246,11 @@ pub fn reconstruct_hidden_positions(
             if ts > *sym_anchor {
                 *sym_anchor = ts;
             }
-            let anchor = last_all_closed.entry((sym, side)).or_insert(i64::MIN);
+            let anchor = last_all_closed.entry((sym.clone(), side)).or_insert(i64::MIN);
             if ts > *anchor {
                 *anchor = ts;
             }
+            all_closed_by_sym.entry(sym).or_default().push((ts, side, ph));
         } else if ph.closed_ms.is_none() {
             let slot = active_partial.entry((sym, side));
             match slot {
@@ -274,6 +277,68 @@ pub fn reconstruct_hidden_positions(
         .collect();
     sorted.sort_by_key(|o| (o.order_update_time_ms, o.order_time_ms));
 
+    // In one-way (`BOTH`) mode, a single order at `closed_ms == T` can close an old position (`All Closed`)
+    // AND reverse into a new opposite position with the remaining quantity. Track the remaining quantity
+    // of the latest `All Closed` record per symbol so same-ms reversal fills preserve the new leg without
+    // resurrecting pre-anchor aged-out fills.
+    let mut both_pending_close_at_t: HashMap<String, (i64, PositionSideLabel, f64)> = HashMap::new();
+    for (sym, mut records) in all_closed_by_sym {
+        records.sort_by_key(|(ts, _, ph)| (*ts, ph.opened_ms, ph.update_time_ms));
+        let closed_side = records.last().map(|(_, side, _)| *side).unwrap();
+        let t_max = records.last().map(|(ts, _, _)| *ts).unwrap();
+        let prev_ts = records
+            .iter()
+            .filter(|(ts, _, _)| *ts < t_max)
+            .map(|(ts, _, _)| *ts)
+            .max()
+            .unwrap_or(i64::MIN);
+        let at_tmax_same_side: Vec<&RawPositionHistory> = records
+            .iter()
+            .filter(|(ts, side, _)| *ts == t_max && *side == closed_side)
+            .map(|(_, _, ph)| *ph)
+            .collect();
+        let closed_total: f64 = at_tmax_same_side
+            .iter()
+            .map(|ph| {
+                if ph.closed_volume.is_finite() && ph.closed_volume > 0.0 {
+                    ph.closed_volume
+                } else if ph.max_open_interest.is_finite() && ph.max_open_interest > 0.0 {
+                    ph.max_open_interest
+                } else {
+                    0.0
+                }
+            })
+            .sum();
+        if closed_total <= 1e-8 {
+            continue;
+        }
+        let min_opened_ms = at_tmax_same_side
+            .iter()
+            .filter(|ph| ph.opened_ms > 0)
+            .map(|ph| ph.opened_ms)
+            .min()
+            .unwrap_or(0);
+        let close_order_side = match closed_side {
+            PositionSideLabel::Short => "BUY",
+            PositionSideLabel::Long => "SELL",
+        };
+        let prior_closes: f64 = sorted
+            .iter()
+            .filter(|fill| {
+                fill.symbol.trim().eq_ignore_ascii_case(&sym)
+                    && fill.order_update_time_ms > prev_ts
+                    && (min_opened_ms <= 0 || fill.order_update_time_ms >= min_opened_ms)
+                    && fill.order_update_time_ms < t_max
+                    && fill.side.trim().eq_ignore_ascii_case(close_order_side)
+                    && (fill.position_side.trim().eq_ignore_ascii_case("BOTH")
+                        || parse_history_side(fill.position_side.trim()) == Some(closed_side))
+            })
+            .map(|fill| fill.executed_qty)
+            .sum();
+        let pending = (closed_total - prior_closes).max(0.0);
+        both_pending_close_at_t.insert(sym, (t_max, closed_side, pending));
+    }
+
     let mut legs: HashMap<(String, PositionSideLabel), RunningLeg> = HashMap::new();
     let mut earliest_open_ms: HashMap<(String, PositionSideLabel), i64> = HashMap::new();
     let mut earliest_open_order_ms: HashMap<(String, PositionSideLabel), i64> = HashMap::new();
@@ -285,8 +350,68 @@ pub fn reconstruct_hidden_positions(
             continue;
         }
         let is_both = fill.position_side.trim().eq_ignore_ascii_case("BOTH");
+        let mut both_post_close_at_t = false;
         if is_both {
-            if let Some(&sym_closed_ts) = last_all_closed_sym.get(&sym) {
+            if let Some((t_max, closed_side, pending_close)) =
+                both_pending_close_at_t.get_mut(&sym)
+            {
+                if fill.order_update_time_ms < *t_max {
+                    continue;
+                }
+                if fill.order_update_time_ms == *t_max {
+                    if *pending_close > 1e-8 {
+                        let is_closing_dir = match *closed_side {
+                            PositionSideLabel::Short => {
+                                fill.side.trim().eq_ignore_ascii_case("BUY")
+                            }
+                            PositionSideLabel::Long => {
+                                fill.side.trim().eq_ignore_ascii_case("SELL")
+                            }
+                        };
+                        if !is_closing_dir {
+                            continue;
+                        }
+                        let used = fill.executed_qty.min(*pending_close);
+                        *pending_close -= used;
+                        let remainder = fill.executed_qty - used;
+                        if remainder <= 1e-8 {
+                            continue;
+                        }
+                        let opp = opposite_side(*closed_side);
+                        if last_all_closed
+                            .get(&(sym.clone(), opp))
+                            .is_some_and(|&ct| fill.order_update_time_ms <= ct)
+                        {
+                            continue;
+                        }
+                        earliest_open_ms
+                            .entry((sym.clone(), opp))
+                            .and_modify(|e| *e = (*e).min(fill.order_update_time_ms))
+                            .or_insert(fill.order_update_time_ms);
+                        if fill.order_time_ms > 0 {
+                            let open_order_ts = fill.order_time_ms.min(fill.order_update_time_ms);
+                            earliest_open_order_ms
+                                .entry((sym.clone(), opp))
+                                .and_modify(|e| *e = (*e).min(open_order_ts))
+                                .or_insert(open_order_ts);
+                        }
+                        *window_open_qty.entry((sym.clone(), opp)).or_insert(0.0) += remainder;
+                        let leg = legs.entry((sym, opp)).or_insert(RunningLeg {
+                            qty: 0.0,
+                            avg_cost: 0.0,
+                        });
+                        let new_qty = leg.qty + remainder;
+                        leg.avg_cost = if new_qty > 1e-12 {
+                            (leg.qty * leg.avg_cost + remainder * fill.avg_price) / new_qty
+                        } else {
+                            fill.avg_price
+                        };
+                        leg.qty = new_qty;
+                        continue;
+                    }
+                    both_post_close_at_t = true;
+                }
+            } else if let Some(&sym_closed_ts) = last_all_closed_sym.get(&sym) {
                 if fill.order_update_time_ms <= sym_closed_ts {
                     continue;
                 }
@@ -306,10 +431,17 @@ pub fn reconstruct_hidden_positions(
             continue;
         };
 
-        if let Some(&closed_ts) = last_all_closed.get(&(sym.clone(), leg_side)) {
-            if fill.order_update_time_ms <= closed_ts {
-                continue;
+        if !both_post_close_at_t {
+            if let Some(&closed_ts) = last_all_closed.get(&(sym.clone(), leg_side)) {
+                if fill.order_update_time_ms <= closed_ts {
+                    continue;
+                }
             }
+        } else if last_all_closed
+            .get(&(sym.clone(), leg_side))
+            .is_some_and(|&ct| fill.order_update_time_ms < ct)
+        {
+            continue;
         }
 
         if is_open {
@@ -1703,5 +1835,311 @@ mod tests {
         ];
         let nodes = build_operation_timeline(&orders, 300_000);
         assert_eq!(nodes.len(), 2);
+    }
+
+    #[test]
+    fn test_one_way_both_same_ms_all_closed_reversal_preserves_new_opposite_leg() {
+        // 1) In-window Short 5 -> single BUY 15 reversal at ts=2_000 with All Closed Short at ts=2_000
+        let orders_flip = vec![
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 5.0,
+                avg_price: 90_000.0,
+                total_pnl: 0.0,
+                order_time_ms: 1_000,
+                order_update_time_ms: 1_000,
+            },
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "BUY".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 15.0,
+                avg_price: 89_000.0,
+                total_pnl: 5_000.0,
+                order_time_ms: 2_000,
+                order_update_time_ms: 2_000,
+            },
+        ];
+        let pos_hist_flip = vec![RawPositionHistory {
+            symbol: "BTCUSDT".into(),
+            side: "Short".into(),
+            status: "All Closed".into(),
+            opened_ms: 1_000,
+            closed_ms: Some(2_000),
+            avg_cost: 90_000.0,
+            avg_close_price: 89_000.0,
+            closing_pnl: 5_000.0,
+            max_open_interest: 5.0,
+            closed_volume: 5.0,
+            leverage: Some(20),
+            update_time_ms: 2_000,
+        }];
+        let mut marks = HashMap::new();
+        marks.insert("BTCUSDT".into(), 91_000.0);
+        let res = reconstruct_hidden_positions(&orders_flip, &pos_hist_flip, &marks);
+        assert_eq!(res.len(), 1, "same-ms BOTH reversal must preserve Long 10, got {res:?}");
+        assert_eq!(res[0].side, PositionSideLabel::Long);
+        assert!((res[0].qty - 10.0).abs() < 1e-6);
+        assert!((res[0].entry_price - 89_000.0).abs() < 1e-6);
+
+        // 2) With prior partial close before reversal: Short 10 -> BUY 4 @ 1500 -> BUY 16 @ 2000 (Long 10)
+        let orders_partial_then_flip = vec![
+            RawOrderFill {
+                symbol: "ETHUSDT".into(),
+                side: "SELL".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 10.0,
+                avg_price: 3_000.0,
+                total_pnl: 0.0,
+                order_time_ms: 1_000,
+                order_update_time_ms: 1_000,
+            },
+            RawOrderFill {
+                symbol: "ETHUSDT".into(),
+                side: "BUY".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 4.0,
+                avg_price: 2_950.0,
+                total_pnl: 200.0,
+                order_time_ms: 1_500,
+                order_update_time_ms: 1_500,
+            },
+            RawOrderFill {
+                symbol: "ETHUSDT".into(),
+                side: "BUY".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 16.0,
+                avg_price: 2_900.0,
+                total_pnl: 600.0,
+                order_time_ms: 2_000,
+                order_update_time_ms: 2_000,
+            },
+        ];
+        let pos_hist_partial = vec![RawPositionHistory {
+            symbol: "ETHUSDT".into(),
+            side: "Short".into(),
+            status: "All Closed".into(),
+            opened_ms: 1_000,
+            closed_ms: Some(2_000),
+            avg_cost: 3_000.0,
+            avg_close_price: 2_920.0,
+            closing_pnl: 800.0,
+            max_open_interest: 10.0,
+            closed_volume: 10.0,
+            leverage: Some(15),
+            update_time_ms: 2_000,
+        }];
+        let res_partial = reconstruct_hidden_positions(&orders_partial_then_flip, &pos_hist_partial, &marks);
+        assert_eq!(res_partial.len(), 1, "partial close + same-ms flip must leave Long 10, got {res_partial:?}");
+        assert_eq!(res_partial[0].side, PositionSideLabel::Long);
+        assert!((res_partial[0].qty - 10.0).abs() < 1e-6);
+
+        // 3) Aged-out opening fill with same-ms reversal BUY 15 closing Short 5 -> Long 10
+        let orders_aged_flip = vec![RawOrderFill {
+            symbol: "SOLUSDT".into(),
+            side: "BUY".into(),
+            position_side: "BOTH".into(),
+            executed_qty: 15.0,
+            avg_price: 150.0,
+            total_pnl: 100.0,
+            order_time_ms: 2_000,
+            order_update_time_ms: 2_000,
+        }];
+        let pos_hist_aged = vec![RawPositionHistory {
+            symbol: "SOLUSDT".into(),
+            side: "Short".into(),
+            status: "All Closed".into(),
+            opened_ms: 100,
+            closed_ms: Some(2_000),
+            avg_cost: 170.0,
+            avg_close_price: 150.0,
+            closing_pnl: 100.0,
+            max_open_interest: 5.0,
+            closed_volume: 5.0,
+            leverage: Some(10),
+            update_time_ms: 2_000,
+        }];
+        let res_aged = reconstruct_hidden_positions(&orders_aged_flip, &pos_hist_aged, &marks);
+        assert_eq!(res_aged.len(), 1, "aged-out open + same-ms BOTH flip must leave Long 10, got {res_aged:?}");
+        assert_eq!(res_aged[0].side, PositionSideLabel::Long);
+        assert!((res_aged[0].qty - 10.0).abs() < 1e-6);
+
+        // 4) Aged-out opening (Short 10 aged out + in-window add SELL 2) + pure BUY 12 close must NOT fabricate phantom Long 10
+        let orders_aged_pure_close = vec![
+            RawOrderFill {
+                symbol: "XRPUSDT".into(),
+                side: "SELL".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 2.0,
+                avg_price: 2.0,
+                total_pnl: 0.0,
+                order_time_ms: 1_000,
+                order_update_time_ms: 1_000,
+            },
+            RawOrderFill {
+                symbol: "XRPUSDT".into(),
+                side: "BUY".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 12.0,
+                avg_price: 1.9,
+                total_pnl: 1.2,
+                order_time_ms: 2_000,
+                order_update_time_ms: 2_000,
+            },
+        ];
+        let pos_hist_aged_close = vec![RawPositionHistory {
+            symbol: "XRPUSDT".into(),
+            side: "Short".into(),
+            status: "All Closed".into(),
+            opened_ms: 100,
+            closed_ms: Some(2_000),
+            avg_cost: 2.0,
+            avg_close_price: 1.9,
+            closing_pnl: 1.2,
+            max_open_interest: 12.0,
+            closed_volume: 12.0,
+            leverage: Some(10),
+            update_time_ms: 2_000,
+        }];
+        let res_pure = reconstruct_hidden_positions(&orders_aged_pure_close, &pos_hist_aged_close, &marks);
+        assert!(res_pure.is_empty(), "aged-out partial + pure close must remain empty, got {res_pure:?}");
+
+        // 5) Two separate BOTH fills at t_max: BUY 5 closes Short 5 + BUY 10 opens Long 10
+        let orders_two_fills = vec![
+            RawOrderFill {
+                symbol: "DOGEUSDT".into(),
+                side: "BUY".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 5.0,
+                avg_price: 0.2,
+                total_pnl: 1.0,
+                order_time_ms: 2_000,
+                order_update_time_ms: 2_000,
+            },
+            RawOrderFill {
+                symbol: "DOGEUSDT".into(),
+                side: "BUY".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 10.0,
+                avg_price: 0.21,
+                total_pnl: 0.0,
+                order_time_ms: 2_001,
+                order_update_time_ms: 2_000,
+            },
+        ];
+        let pos_hist_two = vec![RawPositionHistory {
+            symbol: "DOGEUSDT".into(),
+            side: "Short".into(),
+            status: "All Closed".into(),
+            opened_ms: 1_000,
+            closed_ms: Some(2_000),
+            avg_cost: 0.25,
+            avg_close_price: 0.2,
+            closing_pnl: 1.0,
+            max_open_interest: 5.0,
+            closed_volume: 5.0,
+            leverage: Some(10),
+            update_time_ms: 2_000,
+        }];
+        let res_two = reconstruct_hidden_positions(&orders_two_fills, &pos_hist_two, &marks);
+        assert_eq!(res_two.len(), 1);
+        assert_eq!(res_two[0].side, PositionSideLabel::Long);
+        assert!((res_two[0].qty - 10.0).abs() < 1e-6);
+
+        // 6) Two same-side All Closed lifecycles closing at the exact same t_max=2000 must stay empty
+        let orders_double_close = vec![
+            RawOrderFill {
+                symbol: "ADAUSDT".into(),
+                side: "BUY".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 5.0,
+                avg_price: 0.5,
+                total_pnl: 0.5,
+                order_time_ms: 2_000,
+                order_update_time_ms: 2_000,
+            },
+            RawOrderFill {
+                symbol: "ADAUSDT".into(),
+                side: "SELL".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 3.0,
+                avg_price: 0.5,
+                total_pnl: 0.0,
+                order_time_ms: 2_001,
+                order_update_time_ms: 2_000,
+            },
+            RawOrderFill {
+                symbol: "ADAUSDT".into(),
+                side: "BUY".into(),
+                position_side: "BOTH".into(),
+                executed_qty: 3.0,
+                avg_price: 0.49,
+                total_pnl: 0.03,
+                order_time_ms: 2_002,
+                order_update_time_ms: 2_000,
+            },
+        ];
+        let pos_hist_double = vec![
+            RawPositionHistory {
+                symbol: "ADAUSDT".into(),
+                side: "Short".into(),
+                status: "All Closed".into(),
+                opened_ms: 1_000,
+                closed_ms: Some(2_000),
+                avg_cost: 0.6,
+                avg_close_price: 0.5,
+                closing_pnl: 0.5,
+                max_open_interest: 5.0,
+                closed_volume: 5.0,
+                leverage: Some(10),
+                update_time_ms: 2_000,
+            },
+            RawPositionHistory {
+                symbol: "ADAUSDT".into(),
+                side: "Short".into(),
+                status: "All Closed".into(),
+                opened_ms: 2_000,
+                closed_ms: Some(2_000),
+                avg_cost: 0.5,
+                avg_close_price: 0.49,
+                closing_pnl: 0.03,
+                max_open_interest: 3.0,
+                closed_volume: 3.0,
+                leverage: Some(10),
+                update_time_ms: 2_000,
+            },
+        ];
+        let res_double = reconstruct_hidden_positions(&orders_double_close, &pos_hist_double, &marks);
+        assert!(res_double.is_empty(), "two same-side All Closed at t_max must stay empty, got {res_double:?}");
+
+        // 7) Hedge mode (explicit SHORT) with All Closed at t_max must never flip into Long
+        let orders_hedge = vec![RawOrderFill {
+            symbol: "AVAXUSDT".into(),
+            side: "BUY".into(),
+            position_side: "SHORT".into(),
+            executed_qty: 15.0,
+            avg_price: 30.0,
+            total_pnl: 10.0,
+            order_time_ms: 2_000,
+            order_update_time_ms: 2_000,
+        }];
+        let pos_hist_hedge = vec![RawPositionHistory {
+            symbol: "AVAXUSDT".into(),
+            side: "Short".into(),
+            status: "All Closed".into(),
+            opened_ms: 1_000,
+            closed_ms: Some(2_000),
+            avg_cost: 32.0,
+            avg_close_price: 30.0,
+            closing_pnl: 10.0,
+            max_open_interest: 5.0,
+            closed_volume: 5.0,
+            leverage: Some(10),
+            update_time_ms: 2_000,
+        }];
+        let res_hedge = reconstruct_hidden_positions(&orders_hedge, &pos_hist_hedge, &marks);
+        assert!(res_hedge.is_empty(), "hedge mode SHORT close must never open Long, got {res_hedge:?}");
     }
 }

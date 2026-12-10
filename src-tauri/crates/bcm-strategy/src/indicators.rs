@@ -3,23 +3,44 @@ use bcm_core::KlineBar;
 /// Computes exponential moving average series using Wilder/standard alpha `2/(period+1)`.
 pub fn ema_series(values: &[f64], period: usize) -> Vec<Option<f64>> {
     let mut out = vec![None; values.len()];
-    if period == 0 || values.len() < period || !values[..period].iter().all(|v| v.is_finite()) {
+    if period == 0 || values.len() < period {
         return out;
     }
-    let init: f64 = values[..period].iter().sum::<f64>() / period as f64;
-    out[period - 1] = Some(init);
     let mult = 2.0 / (period as f64 + 1.0);
-    let mut prev = init;
-    for (idx, &v) in values.iter().enumerate().skip(period) {
+    let mut prev: Option<f64> = None;
+    let mut run_sum = 0.0_f64;
+    let mut run_len = 0_usize;
+    for (idx, &v) in values.iter().enumerate() {
         if !v.is_finite() {
-            break;
+            prev = None;
+            run_sum = 0.0;
+            run_len = 0;
+            continue;
         }
-        let next = (v - prev) * mult + prev;
-        if !next.is_finite() {
-            break;
+        if let Some(p) = prev {
+            let next = (v - p) * mult + p;
+            if next.is_finite() {
+                out[idx] = Some(next);
+                prev = Some(next);
+            } else {
+                prev = None;
+                run_sum = 0.0;
+                run_len = 0;
+            }
+        } else {
+            run_sum += v;
+            run_len += 1;
+            if run_len == period {
+                let init = run_sum / period as f64;
+                if init.is_finite() {
+                    out[idx] = Some(init);
+                    prev = Some(init);
+                } else {
+                    run_sum = 0.0;
+                    run_len = 0;
+                }
+            }
         }
-        out[idx] = Some(next);
-        prev = next;
     }
     out
 }
@@ -60,25 +81,42 @@ pub fn atr_series(bars: &[KlineBar], period: usize) -> Vec<Option<f64>> {
             .max((bars[i].low - prev_close).abs());
         trs.push(tr);
     }
-    if !trs[1..=period].iter().all(|v| v.is_finite()) {
-        return out;
-    }
-    let first: f64 = trs[1..=period].iter().sum::<f64>() / period as f64;
-    if !first.is_finite() {
-        return out;
-    }
-    out[period] = Some(first);
-    let mut prev = first;
-    for i in (period + 1)..bars.len() {
-        if !trs[i].is_finite() {
-            break;
+
+    let mut prev: Option<f64> = None;
+    let mut run_sum = 0.0_f64;
+    let mut run_len = 0_usize;
+    for i in 1..bars.len() {
+        let tr = trs[i];
+        if !tr.is_finite() {
+            prev = None;
+            run_sum = 0.0;
+            run_len = 0;
+            continue;
         }
-        let next = (prev * (period as f64 - 1.0) + trs[i]) / period as f64;
-        if !next.is_finite() {
-            break;
+        if let Some(p) = prev {
+            let next = (p * (period as f64 - 1.0) + tr) / period as f64;
+            if next.is_finite() {
+                out[i] = Some(next);
+                prev = Some(next);
+            } else {
+                prev = None;
+                run_sum = 0.0;
+                run_len = 0;
+            }
+        } else {
+            run_sum += tr;
+            run_len += 1;
+            if run_len == period {
+                let first = run_sum / period as f64;
+                if first.is_finite() {
+                    out[i] = Some(first);
+                    prev = Some(first);
+                } else {
+                    run_sum = 0.0;
+                    run_len = 0;
+                }
+            }
         }
-        out[i] = Some(next);
-        prev = next;
     }
     out
 }
@@ -89,33 +127,51 @@ pub fn rsi_series(bars: &[KlineBar], period: usize) -> Vec<Option<f64>> {
     if period == 0 || bars.len() <= period {
         return out;
     }
-    if !bars[..=period].iter().all(|b| b.close.is_finite()) {
-        return out;
-    }
-    let mut avg_gain = 0.0_f64;
-    let mut avg_loss = 0.0_f64;
-    for i in 1..=period {
-        let diff = bars[i].close - bars[i - 1].close;
-        if diff > 0.0 {
-            avg_gain += diff;
-        } else {
-            avg_loss += -diff;
-        }
-    }
-    avg_gain /= period as f64;
-    avg_loss /= period as f64;
-    out[period] = Some(rsi_from_avgs(avg_gain, avg_loss));
+    let mut avgs: Option<(f64, f64)> = None;
+    let mut run_gain = 0.0_f64;
+    let mut run_loss = 0.0_f64;
+    let mut run_len = 0_usize;
 
-    for i in (period + 1)..bars.len() {
+    for i in 1..bars.len() {
         if !bars[i].close.is_finite() || !bars[i - 1].close.is_finite() {
-            break;
+            avgs = None;
+            run_gain = 0.0;
+            run_loss = 0.0;
+            run_len = 0;
+            continue;
         }
         let diff = bars[i].close - bars[i - 1].close;
         let gain = diff.max(0.0);
         let loss = (-diff).max(0.0);
-        avg_gain = (avg_gain * (period as f64 - 1.0) + gain) / period as f64;
-        avg_loss = (avg_loss * (period as f64 - 1.0) + loss) / period as f64;
-        out[i] = Some(rsi_from_avgs(avg_gain, avg_loss));
+        if let Some((avg_gain, avg_loss)) = avgs {
+            let next_gain = (avg_gain * (period as f64 - 1.0) + gain) / period as f64;
+            let next_loss = (avg_loss * (period as f64 - 1.0) + loss) / period as f64;
+            if next_gain.is_finite() && next_loss.is_finite() {
+                out[i] = Some(rsi_from_avgs(next_gain, next_loss));
+                avgs = Some((next_gain, next_loss));
+            } else {
+                avgs = None;
+                run_gain = 0.0;
+                run_loss = 0.0;
+                run_len = 0;
+            }
+        } else {
+            run_gain += gain;
+            run_loss += loss;
+            run_len += 1;
+            if run_len == period {
+                let avg_gain = run_gain / period as f64;
+                let avg_loss = run_loss / period as f64;
+                if avg_gain.is_finite() && avg_loss.is_finite() {
+                    out[i] = Some(rsi_from_avgs(avg_gain, avg_loss));
+                    avgs = Some((avg_gain, avg_loss));
+                } else {
+                    run_gain = 0.0;
+                    run_loss = 0.0;
+                    run_len = 0;
+                }
+            }
+        }
     }
     out
 }
@@ -176,13 +232,18 @@ pub fn donchian_prev(bars: &[KlineBar], end_idx: usize, lookback: usize) -> Opti
     Some((low, high))
 }
 
-/// Computes Wilder ADX at `end_idx` using `period` (typically 14).
-pub fn adx_at(bars: &[KlineBar], end_idx: usize, period: usize) -> Option<f64> {
-    let min_idx = period.checked_mul(2)?;
-    if period < 2 || end_idx >= bars.len() || end_idx < min_idx {
-        return None;
+fn is_bar_ohlc_finite(bar: &KlineBar) -> bool {
+    bar.high.is_finite() && bar.low.is_finite() && bar.close.is_finite()
+}
+
+fn adx_finite_segment_into(seg: &[KlineBar], period: usize, out: &mut [Option<f64>]) {
+    let Some(min_idx) = period.checked_mul(2) else {
+        return;
+    };
+    if period < 2 || seg.len() <= min_idx || out.len() < seg.len() {
+        return;
     }
-    let len = end_idx + 1;
+    let len = seg.len();
     let mut tr = Vec::with_capacity(len);
     let mut pdm = Vec::with_capacity(len);
     let mut mdm = Vec::with_capacity(len);
@@ -190,17 +251,8 @@ pub fn adx_at(bars: &[KlineBar], end_idx: usize, period: usize) -> Option<f64> {
     pdm.push(0.0);
     mdm.push(0.0);
     for i in 1..len {
-        if !bars[i].high.is_finite()
-            || !bars[i].low.is_finite()
-            || !bars[i].close.is_finite()
-            || !bars[i - 1].high.is_finite()
-            || !bars[i - 1].low.is_finite()
-            || !bars[i - 1].close.is_finite()
-        {
-            return None;
-        }
-        let up_move = bars[i].high - bars[i - 1].high;
-        let down_move = bars[i - 1].low - bars[i].low;
+        let up_move = seg[i].high - seg[i - 1].high;
+        let down_move = seg[i - 1].low - seg[i].low;
         pdm.push(if up_move > down_move && up_move > 0.0 {
             up_move
         } else {
@@ -211,9 +263,9 @@ pub fn adx_at(bars: &[KlineBar], end_idx: usize, period: usize) -> Option<f64> {
         } else {
             0.0
         });
-        let true_range = (bars[i].high - bars[i].low)
-            .max((bars[i].high - bars[i - 1].close).abs())
-            .max((bars[i].low - bars[i - 1].close).abs());
+        let true_range = (seg[i].high - seg[i].low)
+            .max((seg[i].high - seg[i - 1].close).abs())
+            .max((seg[i].low - seg[i - 1].close).abs());
         tr.push(true_range);
     }
 
@@ -221,7 +273,7 @@ pub fn adx_at(bars: &[KlineBar], end_idx: usize, period: usize) -> Option<f64> {
     let mut sm_p: f64 = pdm[1..=period].iter().sum();
     let mut sm_m: f64 = mdm[1..=period].iter().sum();
 
-    let mut dxs = Vec::with_capacity(len);
+    let mut dxs = Vec::with_capacity(len - period);
     dxs.push(dx_value(sm_tr, sm_p, sm_m));
     for i in (period + 1)..len {
         sm_tr = sm_tr - (sm_tr / period as f64) + tr[i];
@@ -229,14 +281,35 @@ pub fn adx_at(bars: &[KlineBar], end_idx: usize, period: usize) -> Option<f64> {
         sm_m = sm_m - (sm_m / period as f64) + mdm[i];
         dxs.push(dx_value(sm_tr, sm_p, sm_m));
     }
-    if dxs.len() < period {
-        return None;
+    if dxs.len() <= period {
+        return;
     }
     let mut adx: f64 = dxs[..period].iter().sum::<f64>() / period as f64;
-    for &dx in dxs.iter().skip(period) {
+    for (offset, &dx) in dxs.iter().enumerate().skip(period) {
         adx = (adx * (period as f64 - 1.0) + dx) / period as f64;
+        if adx.is_finite() {
+            out[offset + period] = Some(adx);
+        }
     }
-    adx.is_finite().then_some(adx)
+}
+
+/// Computes Wilder ADX at `end_idx` using `period` (typically 14).
+pub fn adx_at(bars: &[KlineBar], end_idx: usize, period: usize) -> Option<f64> {
+    let min_idx = period.checked_mul(2)?;
+    if period < 2 || end_idx >= bars.len() || end_idx < min_idx {
+        return None;
+    }
+    let mut seg_start = end_idx + 1;
+    while seg_start > 0 && is_bar_ohlc_finite(&bars[seg_start - 1]) {
+        seg_start -= 1;
+    }
+    let seg = &bars[seg_start..=end_idx];
+    if seg.len() <= min_idx {
+        return None;
+    }
+    let mut seg_out = vec![None; seg.len()];
+    adx_finite_segment_into(seg, period, &mut seg_out);
+    seg_out.last().copied().flatten()
 }
 
 /// Computes Wilder ADX series across `bars` in O(N) time, matching `adx_at(&bars[..=i], i, period)` for every index `i`.
@@ -248,67 +321,19 @@ pub fn adx_series(bars: &[KlineBar], period: usize) -> Vec<Option<f64>> {
     if period < 2 || bars.len() <= min_len {
         return out;
     }
-    let len = bars.len();
-    let mut valid_until = len;
-    let mut tr = Vec::with_capacity(len);
-    let mut pdm = Vec::with_capacity(len);
-    let mut mdm = Vec::with_capacity(len);
-    tr.push(0.0);
-    pdm.push(0.0);
-    mdm.push(0.0);
-    for i in 1..len {
-        if !bars[i].high.is_finite()
-            || !bars[i].low.is_finite()
-            || !bars[i].close.is_finite()
-            || !bars[i - 1].high.is_finite()
-            || !bars[i - 1].low.is_finite()
-            || !bars[i - 1].close.is_finite()
-        {
-            valid_until = i;
-            break;
+    let mut i = 0;
+    while i < bars.len() {
+        if !is_bar_ohlc_finite(&bars[i]) {
+            i += 1;
+            continue;
         }
-        let up_move = bars[i].high - bars[i - 1].high;
-        let down_move = bars[i - 1].low - bars[i].low;
-        pdm.push(if up_move > down_move && up_move > 0.0 {
-            up_move
-        } else {
-            0.0
-        });
-        mdm.push(if down_move > up_move && down_move > 0.0 {
-            down_move
-        } else {
-            0.0
-        });
-        let true_range = (bars[i].high - bars[i].low)
-            .max((bars[i].high - bars[i - 1].close).abs())
-            .max((bars[i].low - bars[i - 1].close).abs());
-        tr.push(true_range);
-    }
-    if valid_until <= min_len {
-        return out;
-    }
-
-    let mut sm_tr: f64 = tr[1..=period].iter().sum();
-    let mut sm_p: f64 = pdm[1..=period].iter().sum();
-    let mut sm_m: f64 = mdm[1..=period].iter().sum();
-
-    let mut dxs = Vec::with_capacity(valid_until - period);
-    dxs.push(dx_value(sm_tr, sm_p, sm_m));
-    for i in (period + 1)..valid_until {
-        sm_tr = sm_tr - (sm_tr / period as f64) + tr[i];
-        sm_p = sm_p - (sm_p / period as f64) + pdm[i];
-        sm_m = sm_m - (sm_m / period as f64) + mdm[i];
-        dxs.push(dx_value(sm_tr, sm_p, sm_m));
-    }
-    if dxs.len() <= period {
-        return out;
-    }
-    let mut adx: f64 = dxs[..period].iter().sum::<f64>() / period as f64;
-    for (offset, &dx) in dxs.iter().enumerate().skip(period) {
-        adx = (adx * (period as f64 - 1.0) + dx) / period as f64;
-        if adx.is_finite() {
-            let bar_idx = offset + period;
-            out[bar_idx] = Some(adx);
+        let seg_start = i;
+        while i < bars.len() && is_bar_ohlc_finite(&bars[i]) {
+            i += 1;
+        }
+        let seg_end = i;
+        if seg_end - seg_start > min_len {
+            adx_finite_segment_into(&bars[seg_start..seg_end], period, &mut out[seg_start..seg_end]);
         }
     }
     out
@@ -382,5 +407,61 @@ pub(crate) mod tests {
             make_bar(120_000, 10.0, 11.0, 9.0, 10.5),
         ];
         assert_eq!(donchian_prev(&nan_bars, 2, 2), None);
+    }
+
+    #[test]
+    fn test_indicator_series_recover_after_mid_stream_non_finite_bar() {
+        let mut bars = Vec::new();
+        for i in 0..80 {
+            let p = 100.0 + (i as f64) * 1.1 + if i % 2 == 0 { 0.4 } else { -0.2 };
+            bars.push(make_bar(i * 60_000, p - 0.3, p + 1.0, p - 0.9, p));
+        }
+        // Inject a single NaN bar in the middle (index 35)
+        bars[35].high = f64::NAN;
+        bars[35].low = f64::NAN;
+        bars[35].close = f64::NAN;
+
+        let closes: Vec<f64> = bars.iter().map(|b| b.close).collect();
+        let ema = ema_series(&closes, 5);
+        let atr = atr_series(&bars, 5);
+        let rsi = rsi_series(&bars, 5);
+        let adx = adx_series(&bars, 5);
+
+        assert!(ema[34].is_some() && ema[35].is_none());
+        assert!(ema[79].is_some(), "ema_series must re-warmup after NaN bar");
+        assert!(atr[34].is_some() && atr[35].is_none() && atr[36].is_none());
+        assert!(atr[79].is_some(), "atr_series must re-warmup after NaN bar");
+        assert!(rsi[34].is_some() && rsi[35].is_none() && rsi[36].is_none());
+        assert!(rsi[79].is_some(), "rsi_series must re-warmup after NaN bar");
+        assert!(adx[34].is_some() && adx[35].is_none());
+        assert!(adx[79].is_some(), "adx_series must re-warmup after NaN bar");
+        for i in 0..bars.len() {
+            match (adx[i], adx_at(&bars[..=i], i, 5)) {
+                (Some(a), Some(b)) => assert!((a - b).abs() < 1e-12, "adx mismatch at {i}: {a} vs {b}"),
+                (None, None) => {}
+                (a, b) => panic!("adx Some/None mismatch at {i}: {a:?} vs {b:?}"),
+            }
+        }
+
+        // Leading non-finite bars (0..3) + second mid-stream non-finite bar (40)
+        bars[0].high = f64::NAN;
+        bars[1].low = f64::INFINITY;
+        bars[2].close = f64::NEG_INFINITY;
+        bars[40].close = f64::NAN;
+        let closes2: Vec<f64> = bars.iter().map(|b| b.close).collect();
+        let ema2 = ema_series(&closes2, 5);
+        let atr2 = atr_series(&bars, 5);
+        let rsi2 = rsi_series(&bars, 5);
+        let adx2 = adx_series(&bars, 5);
+        assert!(ema2[79].is_some() && atr2[79].is_some() && rsi2[79].is_some() && adx2[79].is_some());
+        assert!(ema2[0].is_none() && ema2[40].is_none());
+        assert!(adx2[40].is_none());
+        for i in 0..bars.len() {
+            match (adx2[i], adx_at(&bars[..=i], i, 5)) {
+                (Some(a), Some(b)) => assert!((a - b).abs() < 1e-12, "adx2 mismatch at {i}: {a} vs {b}"),
+                (None, None) => {}
+                (a, b) => panic!("adx2 Some/None mismatch at {i}: {a:?} vs {b:?}"),
+            }
+        }
     }
 }
