@@ -11,6 +11,11 @@ import { formatLocaleNumber, isFiniteNumber } from '../../utils/priceFormat';
 import { normalizeAlertSoundMode, playAlertAudio, stopAlertAudio } from '../../utils/alertAudio';
 import { prefersReducedMotion } from '../../utils/scroll';
 import {
+  normalizeTrustedReleaseUrl,
+  validateCustomProxyUrl,
+  validateSecretInput,
+} from '../../utils/url';
+import {
   analyzeNetworkHealth,
   hasRedactedProxyPlaceholder,
   redactProxyUrlUserinfo,
@@ -111,8 +116,6 @@ interface DrawerProps {
   onCheckUpdate?: () => Promise<void>;
   onInstallUpdate?: () => Promise<void>;
 }
-
-const TRUSTED_RELEASE_URL_PREFIX = 'https://github.com/Aw999Lab/bcm-terminal/releases';
 
 function formatBytesMb(bytes: number): string {
   if (!isFiniteNumber(bytes) || bytes < 0) return '--';
@@ -326,6 +329,15 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       setFeedbackMsg(emptyPrompt);
       return;
     }
+    const isUrlSecret = key === 'feishu_webhook' || key === 'ntfy_topic_url';
+    const validationErr = validateSecretInput(rawValue, {
+      label: isUrlSecret ? '配置地址' : '密钥或令牌',
+      isUrlSecret,
+    });
+    if (validationErr) {
+      setFeedbackMsg(`${errorPrefix}：${validationErr}`);
+      return;
+    }
     try {
       await bridge.saveSecret(key, trimmed);
       clearInput();
@@ -393,6 +405,20 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       setFeedbackMsg('请输入 WxPusher AppToken 或 UID 后再保存');
       return;
     }
+    if (token) {
+      const err = validateSecretInput(wxAppTokenInput, { label: 'WxPusher AppToken' });
+      if (err) {
+        setFeedbackMsg(`保存 WxPusher 配置失败：${err}`);
+        return;
+      }
+    }
+    if (uid) {
+      const err = validateSecretInput(wxUidInput, { label: 'WxPusher UID' });
+      if (err) {
+        setFeedbackMsg(`保存 WxPusher 配置失败：${err}`);
+        return;
+      }
+    }
     let savedAny = false;
     try {
       if (token) {
@@ -438,6 +464,20 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     if (!key && !sec) {
       setFeedbackMsg('请输入只读 Binance API Key 或 Secret 后再保存');
       return;
+    }
+    if (key) {
+      const err = validateSecretInput(bnReadOnlyKeyInput, { label: '只读 API Key' });
+      if (err) {
+        setFeedbackMsg(`保存只读 API 密钥失败：${err}`);
+        return;
+      }
+    }
+    if (sec) {
+      const err = validateSecretInput(bnReadOnlySecretInput, { label: '只读 API Secret' });
+      if (err) {
+        setFeedbackMsg(`保存只读 API 密钥失败：${err}`);
+        return;
+      }
     }
     let savedAny = false;
     try {
@@ -706,26 +746,15 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       setFeedbackMsg('代理凭据已脱敏，如需修改自定义代理请重新填写完整的用户名与密码');
       return;
     }
-    if (!/^(https?|socks5h?):\/\/\S+$/i.test(trimmed)) {
-      setFeedbackMsg(
-        '自定义代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头（例如 http://127.0.0.1:7890）',
-      );
+    const validation = validateCustomProxyUrl(trimmed);
+    if (!validation.ok) {
+      setFeedbackMsg(validation.error);
       return;
     }
-    try {
-      const parsed = new URL(trimmed);
-      if (!parsed.hostname) {
-        setFeedbackMsg('自定义代理地址格式无效，请检查主机名与端口');
-        return;
-      }
-    } catch {
-      setFeedbackMsg('自定义代理地址格式无效，请核对端口与协议格式');
-      return;
-    }
-    setCustomProxyUrl(trimmed);
-    const appliedFeedback = `已应用自定义代理：${redactProxyUrlUserinfo(trimmed)}`;
+    setCustomProxyUrl(validation.url);
+    const appliedFeedback = `已应用自定义代理：${redactProxyUrlUserinfo(validation.url)}`;
     await applyProxyModeNonBlocking(
-      { kind: 'custom_proxy', url: trimmed },
+      { kind: 'custom_proxy', url: validation.url },
       { successFeedback: appliedFeedback, autoProbe: true },
     );
   };
@@ -756,10 +785,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   );
   const readOnlyTestReady = settings.personal_readonly_api_enabled && readOnlyKeysConfigured;
   const displayVersion = (updateInfo?.current_version || appVersion || '').trim();
-  const safeReleaseUrl =
-    updateInfo?.release_url && updateInfo.release_url.startsWith(TRUSTED_RELEASE_URL_PREFIX)
-      ? updateInfo.release_url
-      : null;
+  const safeReleaseUrl = normalizeTrustedReleaseUrl(updateInfo?.release_url);
   const isLatestVersionIgnored = Boolean(
     updateInfo?.update_available &&
       updateInfo.latest_version &&
@@ -1063,6 +1089,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
                     <input
                       type="password"
+                      maxLength={512}
                       aria-label="PushPlus Token"
                       placeholder="输入 PushPlus Token"
                       value={pushplusInput}
@@ -1096,6 +1123,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
                     <input
                       type="password"
+                      maxLength={512}
                       aria-label="喵提醒双保险 ID"
                       placeholder="输入喵提醒码 ID"
                       value={miaotixingInput}
@@ -1276,6 +1304,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
                   <input
                     type="password"
+                    maxLength={2048}
                     aria-label="飞书 Webhook 地址"
                     placeholder="飞书 Webhook 地址"
                     value={feishuInput}
@@ -1332,6 +1361,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <div className="bn-field" style={{ height: 34 }}>
                     <input
                       type="password"
+                      maxLength={512}
                       aria-label="WxPusher AppToken"
                       placeholder="输入 WxPusher 应用令牌"
                       value={wxAppTokenInput}
@@ -1340,6 +1370,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   </div>
                   <div className="bn-field" style={{ height: 34 }}>
                     <input
+                      maxLength={512}
                       aria-label="WxPusher UID"
                       placeholder="输入 WxPusher 用户 UID"
                       value={wxUidInput}
@@ -1404,6 +1435,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
                   <input
                     type="password"
+                    maxLength={2048}
                     aria-label="ntfy 私密频道名或地址"
                     placeholder="输入私密频道名（如 bcm-my-secret）或 https://ntfy.sh/..."
                     value={ntfyInput}
@@ -1460,6 +1492,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div className="bn-field" style={{ flex: 1, height: 32 }}>
                   <input
                     type="password"
+                    maxLength={512}
                     aria-label="CoinGlass API Key"
                     placeholder="选填 CoinGlass API Key"
                     value={coinglassKeyInput}
@@ -1575,6 +1608,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     <div className="bn-field" style={{ flex: 1, height: 34 }}>
                       <input
                         ref={customProxyInputRef}
+                        maxLength={512}
                         aria-label="自定义代理地址"
                         disabled={!settingsReady}
                         value={customProxyUrl}
@@ -1813,6 +1847,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div className="bn-field" style={{ height: 34 }}>
                   <input
                     type="password"
+                    maxLength={512}
                     aria-label="Binance 只读 API Key"
                     placeholder="输入仅含读取权限的 Binance API Key"
                     value={bnReadOnlyKeyInput}
@@ -1828,6 +1863,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div className="bn-field" style={{ height: 34 }}>
                   <input
                     type="password"
+                    maxLength={512}
                     aria-label="Binance 只读 API Secret"
                     placeholder="输入 Binance API Secret（本机加密存储）"
                     value={bnReadOnlySecretInput}

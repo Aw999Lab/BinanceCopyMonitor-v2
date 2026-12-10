@@ -19,6 +19,7 @@ import {
   FUTURES_SYMBOL_FORMAT_ERROR,
   resolveFuturesSymbolInput,
 } from '../../utils/symbolInput';
+import { validateAiEndpointUrl, validateSecretInput } from '../../utils/url';
 import type {
   BacktestReport,
   BcmBridge,
@@ -699,6 +700,23 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       setErrorMessage(`托管标的最多支持 ${MAX_MANAGED_SYMBOLS} 个（请删减多余标的后再保存）`);
       return;
     }
+    const trimmedEndpoint = draftConfig.ai_filter.endpoint_url.trim();
+    if (draftConfig.ai_filter.enabled || trimmedEndpoint.length > 0) {
+      const endpointRes = validateAiEndpointUrl(draftConfig.ai_filter.endpoint_url);
+      if (!endpointRes.ok) {
+        setErrorMessage(endpointRes.error);
+        return;
+      }
+    }
+    const trimmedModel = draftConfig.ai_filter.model.trim();
+    if (draftConfig.ai_filter.enabled && !trimmedModel) {
+      setErrorMessage('启用 AI 行情过滤时，AI 模型名称不能为空');
+      return;
+    }
+    if (trimmedModel.length > 128 || /[\u0000-\u001f\u007f]/.test(draftConfig.ai_filter.model)) {
+      setErrorMessage('AI 模型名称长度不得超过 128 个字符且不可包含控制字符');
+      return;
+    }
     strategyMutationPendingRef.current = true;
     setMutatingStrategy(true);
     const seq = ++strategyReqSeq.current;
@@ -805,6 +823,18 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     if (!tnKeyInput.trim() && !tnSecInput.trim() && !aiKeyInput.trim()) {
       setStatusMessage('请先输入至少一项 Testnet 或 AI 密钥后再保存');
       return;
+    }
+    for (const [label, raw] of [
+      ['Testnet API Key', tnKeyInput],
+      ['Testnet API Secret', tnSecInput],
+      ['AI 密钥', aiKeyInput],
+    ] as const) {
+      if (!raw.trim()) continue;
+      const err = validateSecretInput(raw, { label, maxLength: 512 });
+      if (err) {
+        setErrorMessage(err);
+        return;
+      }
     }
     strategyMutationPendingRef.current = true;
     setMutatingStrategy(true);
@@ -1665,6 +1695,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 </div>
                 <input
                   type="password"
+                  maxLength={512}
                   aria-label="Testnet API Key"
                   placeholder="输入 Testnet API Key（仅测试网）"
                   value={tnKeyInput}
@@ -1673,6 +1704,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 />
                 <input
                   type="password"
+                  maxLength={512}
                   aria-label="Testnet API Secret"
                   placeholder="输入 Testnet API Secret"
                   value={tnSecInput}
@@ -1721,6 +1753,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 </label>
                 <input
                   type="text"
+                  maxLength={512}
                   aria-label="AI 接口地址"
                   placeholder="接口地址，例如 https://api.openai.com/v1/chat/completions"
                   value={draftConfig.ai_filter.endpoint_url}
@@ -1736,6 +1769,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <input
                     type="text"
+                    maxLength={128}
                     aria-label="AI 模型名称"
                     placeholder="模型名称，例如 gpt-4o-mini"
                     value={draftConfig.ai_filter.model}
@@ -1750,6 +1784,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   />
                   <input
                     type="password"
+                    maxLength={512}
                     aria-label="AI 密钥"
                     placeholder={`AI 密钥 (${formatSecretStatusLabel(secretStatus?.ai_filter_api_key_masked)})`}
                     value={aiKeyInput}

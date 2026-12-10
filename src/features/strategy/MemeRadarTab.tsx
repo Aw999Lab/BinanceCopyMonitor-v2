@@ -842,7 +842,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                       <button
                         type="button"
                         className="bn-btn-yellow"
-                        disabled={!cand.audit.passed || held || busyKey === cand.token_address}
+                        disabled={!cand.audit.passed || held || busyKey === candKey}
                         onClick={() => void handleSnipe(cand)}
                         style={{
                           padding: '5px 12px',
