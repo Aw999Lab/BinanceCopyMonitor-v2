@@ -12,17 +12,18 @@ pub use ai_filter::{
     AiVerdict,
 };
 pub use backtest::{
-    run_backtest, run_backtest_with_spec, run_backtest_with_spec_and_event, BacktestReport,
-    EquityPoint, SimulatedTrade,
+    compute_partial_2r_split, run_backtest, run_backtest_with_spec,
+    run_backtest_with_spec_and_event, BacktestReport, EquityPoint, SimulatedTrade,
 };
 pub use onchain::{
-    fetch_token_prices_usd, fetch_token_prices_usd_with_base_url_and_proxy,
-    fetch_token_prices_usd_with_proxy, sample_sandbox_candidates, scan_golden_dogs,
-    scan_golden_dogs_with_base_urls, scan_golden_dogs_with_base_urls_and_proxy,
+    chain_address_key, fetch_token_prices_usd, fetch_token_prices_usd_with_base_url,
+    fetch_token_prices_usd_with_base_url_and_proxy, fetch_token_prices_usd_with_proxy,
+    is_valid_token_address_for_chain, normalize_chain_address, sample_sandbox_candidates,
+    scan_golden_dogs, scan_golden_dogs_with_base_urls, scan_golden_dogs_with_base_urls_and_proxy,
     scan_golden_dogs_with_proxy, score_golden_dog, ClosedMemeTrade, GoldenDogCandidate,
     MemeSecurityAudit, MemeSniperConfig, MemeSniperPortfolio, OnchainChain, PaperMemePosition,
 };
-pub use paper::{AutoPosition, PaperLedgerSnapshot, PaperPortfolio};
+pub use paper::{AutoPosition, PaperLedgerSnapshot, PaperPortfolio, TAKER_FEE_RATE};
 pub use risk::{
     validate_ai_endpoint_url, AiFilterConfig, EventCatalystBias, EventCatalystConfig,
     ExecutionMode, OrderSizingInput, RiskGuard, StrategyConfig, StrategyPreset, StrategyRiskConfig,

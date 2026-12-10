@@ -2,7 +2,10 @@ use crate::risk::{EventCatalystConfig, RiskGuard, StrategyPreset, StrategyRiskCo
 use crate::strategies::{
     evaluate_signal_with_indicators, PrecomputedIndicators, SignalAction,
 };
-use bcm_core::{default_symbol_trade_spec, quantize_to_step, KlineBar, PositionSideLabel, SymbolTradeSpec};
+use bcm_core::{
+    default_symbol_trade_spec, effective_precision, quantize_to_step, KlineBar, PositionSideLabel,
+    SymbolTradeSpec,
+};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
@@ -131,11 +134,12 @@ pub(crate) fn compute_2r_target(
     }
 }
 
-pub(crate) fn compute_partial_2r_split(qty: f64, spec: &SymbolTradeSpec) -> Option<(f64, f64)> {
-    let half_qty = quantize_to_step(qty * 0.5, spec.step_size, spec.quantity_precision);
-    let factor = 10_f64.powi(spec.quantity_precision.min(10) as i32);
+pub fn compute_partial_2r_split(qty: f64, spec: &SymbolTradeSpec) -> Option<(f64, f64)> {
+    let qty_prec = effective_precision(spec.step_size, spec.quantity_precision);
+    let half_qty = quantize_to_step(qty * 0.5, spec.step_size, qty_prec);
+    let factor = 10_f64.powi(qty_prec.min(10) as i32);
     let exact_rem = ((qty - half_qty).max(0.0) * factor).round() / factor;
-    let remaining_qty = quantize_to_step(exact_rem, spec.step_size, spec.quantity_precision);
+    let remaining_qty = quantize_to_step(exact_rem, spec.step_size, qty_prec);
     if half_qty >= spec.min_qty && remaining_qty >= spec.min_qty {
         Some((half_qty, remaining_qty))
     } else {
@@ -148,9 +152,20 @@ pub(crate) fn ratchet_breakeven_stop(
     current_stop: f64,
     entry_price: f64,
 ) -> f64 {
+    // Include round-trip taker fee (0.05% * 2) + exit slippage (0.03%) so breakeven exits never settle as net losses
     match side {
-        PositionSideLabel::Long => current_stop.max(entry_price),
-        PositionSideLabel::Short => current_stop.min(entry_price),
+        PositionSideLabel::Long => {
+            let be_floor = entry_price
+                * (((1.0 + TAKER_FEE_RATE) / ((1.0 - SLIPPAGE_RATE) * (1.0 - TAKER_FEE_RATE)))
+                    + 1e-5);
+            current_stop.max(be_floor)
+        }
+        PositionSideLabel::Short => {
+            let be_ceil = entry_price
+                * (((1.0 - TAKER_FEE_RATE) / ((1.0 + SLIPPAGE_RATE) * (1.0 + TAKER_FEE_RATE)))
+                    - 1e-5);
+            current_stop.min(be_ceil)
+        }
     }
 }
 
@@ -197,7 +212,8 @@ fn compute_pyramid_fill_totals(
     step_size: f64,
     quantity_precision: u32,
 ) -> Option<(f64, f64)> {
-    let tot = quantize_to_step(prev_qty + add_qty, step_size, quantity_precision);
+    let qty_prec = effective_precision(step_size, quantity_precision);
+    let tot = quantize_to_step(prev_qty + add_qty, step_size, qty_prec);
     let total_qty = if tot > 0.0 && tot.is_finite() {
         tot
     } else {
@@ -350,6 +366,7 @@ pub fn run_backtest_with_spec_and_event(
         }
 
         // 1. Check exits conservatively on current bar (Liquidation -> Stop-Loss -> Partial 2R TP / Full TP)
+        let mut exited_this_bar = false;
         if let Some(mut pos) = open_pos.take() {
             let mut closed_reason: Option<(f64, &str, bool)> = None;
             let hit_liq = pos.liq_price.is_finite()
@@ -367,8 +384,24 @@ pub fn run_backtest_with_spec_and_event(
                     PositionSideLabel::Short => bar.high >= pos.stop_price,
                 };
                 if hit_sl {
+                    let trigger_px = match pos.side {
+                        PositionSideLabel::Long => {
+                            if bar.open.is_finite() && bar.open <= pos.stop_price {
+                                bar.open
+                            } else {
+                                pos.stop_price
+                            }
+                        }
+                        PositionSideLabel::Short => {
+                            if bar.open.is_finite() && bar.open >= pos.stop_price {
+                                bar.open
+                            } else {
+                                pos.stop_price
+                            }
+                        }
+                    };
                     let exit_px = apply_fill_slippage(
-                        pos.stop_price,
+                        trigger_px,
                         pos.side == PositionSideLabel::Short,
                     );
                     closed_reason = Some((exit_px, "止损离场", false));
@@ -387,8 +420,24 @@ pub fn run_backtest_with_spec_and_event(
                             let half_frac = (half_qty / pos.qty).clamp(0.0, 1.0);
                             let half_margin = pos.margin_used * half_frac;
                             let half_entry_fee = pos.entry_fee_usdt * half_frac;
+                            let fill_2r = match pos.side {
+                                PositionSideLabel::Long => {
+                                    if bar.open.is_finite() && bar.open >= target_2r {
+                                        bar.open
+                                    } else {
+                                        target_2r
+                                    }
+                                }
+                                PositionSideLabel::Short => {
+                                    if bar.open.is_finite() && bar.open <= target_2r {
+                                        bar.open
+                                    } else {
+                                        target_2r
+                                    }
+                                }
+                            };
                             let exit_px = apply_fill_slippage(
-                                target_2r,
+                                fill_2r,
                                 pos.side == PositionSideLabel::Short,
                             );
                             settle_backtest_trade(
@@ -430,7 +479,24 @@ pub fn run_backtest_with_spec_and_event(
                             PositionSideLabel::Short => bar.low <= tp,
                         };
                         if hit_tp {
-                            let exit_px = apply_fill_slippage(tp, pos.side == PositionSideLabel::Short);
+                            let fill_tp = match pos.side {
+                                PositionSideLabel::Long => {
+                                    if bar.open.is_finite() && bar.open >= tp {
+                                        bar.open
+                                    } else {
+                                        tp
+                                    }
+                                }
+                                PositionSideLabel::Short => {
+                                    if bar.open.is_finite() && bar.open <= tp {
+                                        bar.open
+                                    } else {
+                                        tp
+                                    }
+                                }
+                            };
+                            let exit_px =
+                                apply_fill_slippage(fill_tp, pos.side == PositionSideLabel::Short);
                             closed_reason = Some((exit_px, "止盈目标", false));
                         }
                     }
@@ -438,6 +504,7 @@ pub fn run_backtest_with_spec_and_event(
             }
 
             if let Some((exit_px, reason, is_liq)) = closed_reason {
+                exited_this_bar = true;
                 settle_backtest_trade(
                     &mut trades,
                     &mut trade_seq,
@@ -495,8 +562,8 @@ pub fn run_backtest_with_spec_and_event(
             }
         }
 
-        // 3. Evaluate strategy signal on current bar
-        if circuit_locked_day != Some(day_bucket) && cash > 0.0 {
+        // 3. Evaluate strategy signal on current bar (disallow same-bar re-entry after SL/TP/liq exit; allow CloseAll even when cash==0)
+        if !exited_this_bar && circuit_locked_day != Some(day_bucket) && (cash > 0.0 || open_pos.is_some()) {
             let unrealized_r = open_pos
                 .as_ref()
                 .map(|p| {
@@ -676,7 +743,7 @@ pub fn run_backtest_with_spec_and_event(
         if dd_pct > max_dd_pct {
             max_dd_pct = dd_pct;
         }
-        if prev_equity > 0.0 {
+        if i >= 52 && prev_equity > 0.0 {
             bar_returns.push((end_equity - prev_equity) / prev_equity);
         }
         equity_before_last_bar = prev_equity;
@@ -798,7 +865,7 @@ fn compute_sharpe(returns: &[f64], interval: &str) -> f64 {
     }
     let n = returns.len() as f64;
     let mean = returns.iter().sum::<f64>() / n;
-    let var = returns.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / n;
+    let var = returns.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / (n - 1.0);
     let std = var.sqrt();
     if std <= 1e-9 {
         0.0
@@ -1381,6 +1448,74 @@ mod tests {
             "cash delta ({}) must equal recorded pnl_usdt ({})",
             cash - initial,
             trades[0].pnl_usdt
+        );
+    }
+
+    #[test]
+    fn test_backtest_breakeven_fee_buffer_sharpe_no_same_bar_reentry_and_gap_open() {
+        // 1. 2R breakeven stop must cover round-trip fee + close slippage so net PnL >= 0
+        let be_long = ratchet_breakeven_stop(PositionSideLabel::Long, 95.0, 100.0);
+        assert!(be_long > 100.1, "Long BE stop must include fee/slip buffer, got {be_long}");
+        let be_exit_long = apply_fill_slippage(be_long, false);
+        let settle_long = compute_trade_settlement(
+            PositionSideLabel::Long,
+            100.0,
+            be_exit_long,
+            1.0,
+            100.0 * TAKER_FEE_RATE,
+        );
+        assert!(
+            settle_long.net_pnl_usdt >= 0.0,
+            "2R breakeven stop-out must not record net loss: {}",
+            settle_long.net_pnl_usdt
+        );
+
+        let be_short = ratchet_breakeven_stop(PositionSideLabel::Short, 105.0, 100.0);
+        assert!(be_short < 99.9, "Short BE stop must include fee/slip buffer, got {be_short}");
+        let be_exit_short = apply_fill_slippage(be_short, true);
+        let settle_short = compute_trade_settlement(
+            PositionSideLabel::Short,
+            100.0,
+            be_exit_short,
+            1.0,
+            100.0 * TAKER_FEE_RATE,
+        );
+        assert!(
+            settle_short.net_pnl_usdt >= 0.0,
+            "Short 2R breakeven stop-out must not record net loss: {}",
+            settle_short.net_pnl_usdt
+        );
+
+        // 2. Same-bar exit + re-entry forbidden & gap open fills at bar.open
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let trend = (i as f64) * 0.25;
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + trend + wave;
+            bars.push(make_bar(i * 60_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        // Bar 55 breaks out and opens Long @ ~121.0 with stop around ~118.5
+        bars.push(make_bar(55 * 60_000, 114.5, 121.5, 114.2, 121.0));
+        // Bar 56 gaps open DOWN at 112.0 (well below stop!) then recovers above 20-bar high at 122.0!
+        bars.push(make_bar(56 * 60_000, 112.0, 122.5, 111.5, 122.0));
+
+        let rep = run_backtest(
+            "BTCUSDT",
+            "15m",
+            StrategyPreset::TrendBreakout,
+            &bars,
+            &StrategyRiskConfig::default(),
+        );
+        assert_eq!(
+            rep.trades.len(),
+            1,
+            "stopped-out position on bar 56 must NOT re-enter on bar 56: {:?}",
+            rep.trades
+        );
+        assert!(
+            rep.trades[0].exit_price <= 112.0,
+            "gap open below stop must fill near bar.open (112.0), got {}",
+            rep.trades[0].exit_price
         );
     }
 }

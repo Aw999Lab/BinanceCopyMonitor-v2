@@ -17,6 +17,49 @@ const DEFAULT_GOPLUS_BASE: &str = "https://api.gopluslabs.io";
 const PAPER_SWAP_SLIPPAGE: f64 = 0.015;
 const PAPER_SWAP_GAS_USDT: f64 = 0.25;
 const MAX_CLOSED_MEME_TRADES: usize = 100;
+const MIN_VALID_MTM_LIQUIDITY_USD: f64 = 1_000.0;
+
+fn is_base58_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z'
+    )
+}
+
+/// Validates a token contract/mint address strictly by chain format to block URL/query injection.
+pub fn is_valid_token_address_for_chain(chain: &str, address: &str) -> bool {
+    let ch = chain.trim().to_ascii_lowercase();
+    let addr = address.trim();
+    match ch.as_str() {
+        "solana" => (32..=44).contains(&addr.len()) && addr.bytes().all(is_base58_byte),
+        "bsc" | "base" => {
+            addr.len() == 42
+                && (addr.starts_with("0x") || addr.starts_with("0X"))
+                && addr[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        _ => false,
+    }
+}
+
+/// Preserves Base58 case sensitivity for Solana and normalizes EVM hex addresses to lowercase.
+pub fn normalize_chain_address(chain: &str, address: &str) -> String {
+    let ch = chain.trim().to_ascii_lowercase();
+    let addr = address.trim();
+    if ch == "solana" {
+        addr.to_string()
+    } else {
+        addr.to_ascii_lowercase()
+    }
+}
+
+/// Composite `(chain, normalized_address)` key preventing cross-chain collision on identical addresses.
+pub fn chain_address_key(chain: &str, address: &str) -> String {
+    format!(
+        "{}:{}",
+        chain.trim().to_ascii_lowercase(),
+        normalize_chain_address(chain, address)
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
@@ -191,7 +234,7 @@ impl MemeSniperConfig {
             15_000.0
         };
         self.min_fdv_usd = if self.min_fdv_usd.is_finite() {
-            self.min_fdv_usd.clamp(5_000.0, 50_000_000.0)
+            self.min_fdv_usd.clamp(5_000.0, 500_000_000.0)
         } else {
             30_000.0
         };
@@ -238,6 +281,10 @@ pub struct PaperMemePosition {
     pub realized_usdt: f64,
     pub doubled_principal_out: bool,
     pub stop_loss_price_usd: f64,
+    #[serde(default)]
+    pub buy_tax_pct: f64,
+    #[serde(default)]
+    pub sell_tax_pct: f64,
     pub unrealized_pnl_usdt: f64,
     pub unrealized_pnl_pct: f64,
     pub dex_url: String,
@@ -260,6 +307,8 @@ impl Default for PaperMemePosition {
             realized_usdt: 0.0,
             doubled_principal_out: false,
             stop_loss_price_usd: 0.0,
+            buy_tax_pct: 0.0,
+            sell_tax_pct: 0.0,
             unrealized_pnl_usdt: 0.0,
             unrealized_pnl_pct: 0.0,
             dex_url: String::new(),
@@ -345,7 +394,13 @@ impl MemeSniperPortfolio {
     pub fn recompute_equity(&mut self) {
         let mut total_pos_val = 0.0;
         for p in &mut self.open_positions {
-            let val = (p.qty * p.current_price_usd).max(0.0);
+            let sell_tax = if p.sell_tax_pct.is_finite() {
+                p.sell_tax_pct.clamp(0.0, 99.0)
+            } else {
+                0.0
+            };
+            let sell_factor = (1.0 - sell_tax / 100.0).max(0.0);
+            let val = (p.qty * p.current_price_usd * sell_factor).max(0.0);
             p.unrealized_pnl_usdt = val + p.realized_usdt - p.cost_usdt;
             p.unrealized_pnl_pct = if p.cost_usdt > 0.0 {
                 (p.unrealized_pnl_usdt / p.cost_usdt) * 100.0
@@ -376,14 +431,14 @@ impl MemeSniperPortfolio {
         if self.open_positions.len() >= clean.max_open_dogs as usize {
             return Err(format!("已达最大同时持仓上限 ({} 只)", clean.max_open_dogs));
         }
-        let target_norm = candidate.token_address.trim().to_ascii_lowercase();
-        if target_norm.is_empty() {
+        let target_key = chain_address_key(&candidate.chain, &candidate.token_address);
+        if candidate.token_address.trim().is_empty() {
             return Err("合约地址为空".into());
         }
         if self
             .open_positions
             .iter()
-            .any(|p| p.token_address.eq_ignore_ascii_case(&target_norm))
+            .any(|p| chain_address_key(&p.chain, &p.token_address) == target_key)
         {
             return Err(format!("{} 已在持仓中，跳过重复冲狗", candidate.symbol));
         }
@@ -397,8 +452,19 @@ impl MemeSniperPortfolio {
             ));
         }
 
+        let buy_tax = if candidate.audit.buy_tax_pct.is_finite() {
+            candidate.audit.buy_tax_pct.clamp(0.0, 99.0)
+        } else {
+            0.0
+        };
+        let sell_tax = if candidate.audit.sell_tax_pct.is_finite() {
+            candidate.audit.sell_tax_pct.clamp(0.0, 99.0)
+        } else {
+            0.0
+        };
         let fill_price = candidate.price_usd * (1.0 + PAPER_SWAP_SLIPPAGE);
-        let qty = spend / fill_price;
+        let net_spend = spend * (1.0 - buy_tax / 100.0);
+        let qty = net_spend / fill_price;
         if !qty.is_finite() || qty <= 0.0 {
             return Err("计算买入代币数量无效".into());
         }
@@ -407,8 +473,8 @@ impl MemeSniperPortfolio {
         let sl_price = fill_price * (1.0 - clean.stop_loss_pct / 100.0);
         let pos = PaperMemePosition {
             id: format!("meme-{}-{}", now_ms, self.open_positions.len() + 1),
-            chain: candidate.chain.clone(),
-            token_address: candidate.token_address.clone(),
+            chain: candidate.chain.trim().to_ascii_lowercase(),
+            token_address: candidate.token_address.trim().to_string(),
             symbol: candidate.symbol.clone(),
             name: candidate.name.clone(),
             entry_price_usd: fill_price,
@@ -418,6 +484,8 @@ impl MemeSniperPortfolio {
             realized_usdt: 0.0,
             doubled_principal_out: false,
             stop_loss_price_usd: sl_price.max(0.0),
+            buy_tax_pct: buy_tax,
+            sell_tax_pct: sell_tax,
             unrealized_pnl_usdt: 0.0,
             unrealized_pnl_pct: 0.0,
             dex_url: sanitize_https_url(&candidate.dex_url),
@@ -438,37 +506,55 @@ impl MemeSniperPortfolio {
         let mut events = Vec::new();
         let prev = std::mem::take(&mut self.open_positions);
         for mut pos in prev {
-            let key = pos.token_address.to_ascii_lowercase();
+            let key = chain_address_key(&pos.chain, &pos.token_address);
+            let fallback_addr = normalize_chain_address(&pos.chain, &pos.token_address);
             let px = price_map
                 .get(&key)
+                .or_else(|| price_map.get(&fallback_addr))
                 .copied()
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(pos.current_price_usd);
             pos.current_price_usd = px;
 
-            // 1. 翻倍自动出本：价格 >= 2.0x 入场价，卖出一半筹码收回本金，止损抬升至 1.05x 保本利润
+            let buy_tax = if pos.buy_tax_pct.is_finite() {
+                pos.buy_tax_pct.clamp(0.0, 99.0)
+            } else {
+                0.0
+            };
+            let sell_tax = if pos.sell_tax_pct.is_finite() {
+                pos.sell_tax_pct.clamp(0.0, 99.0)
+            } else {
+                0.0
+            };
+            let buy_factor = (1.0 - buy_tax / 100.0).max(0.01);
+            let sell_factor = (1.0 - sell_tax / 100.0).max(0.0);
+            let tax_adj_entry = pos.entry_price_usd / (buy_factor * sell_factor).max(0.01);
+
+            // 1. 翻倍自动出本：税后净值 >= 2.0x 入场成本，卖出一半筹码收回本金，止损抬升至 1.05x 税后保本位
             if clean.double_take_half
                 && !pos.doubled_principal_out
-                && px >= pos.entry_price_usd * 2.0
+                && px >= tax_adj_entry * 2.0
             {
                 let sell_qty = pos.qty * 0.5;
-                let net_proceeds =
-                    (sell_qty * px * (1.0 - PAPER_SWAP_SLIPPAGE) - PAPER_SWAP_GAS_USDT).max(0.0);
+                let net_proceeds = (sell_qty * px * (1.0 - PAPER_SWAP_SLIPPAGE) * sell_factor
+                    - PAPER_SWAP_GAS_USDT)
+                    .max(0.0);
                 pos.qty -= sell_qty;
                 pos.realized_usdt += net_proceeds;
                 self.cash_usdt += net_proceeds;
                 pos.doubled_principal_out = true;
-                pos.stop_loss_price_usd = pos.stop_loss_price_usd.max(pos.entry_price_usd * 1.05);
+                pos.stop_loss_price_usd = pos.stop_loss_price_usd.max(tax_adj_entry * 1.05);
                 events.push(format!(
                     "{} 翻倍出本！已自动卖出 50% 收回 {:.2}U，剩余零成本仓位止损上移至保本位",
                     pos.symbol, net_proceeds
                 ));
             }
 
-            // 2. 硬止损触发：跌破止损价无条件清仓
+            // 2. 硬止损触发：跌破止损价无条件清仓（扣减卖出税与滑点/Gas）
             if px <= pos.stop_loss_price_usd {
-                let net_proceeds =
-                    (pos.qty * px * (1.0 - PAPER_SWAP_SLIPPAGE) - PAPER_SWAP_GAS_USDT).max(0.0);
+                let net_proceeds = (pos.qty * px * (1.0 - PAPER_SWAP_SLIPPAGE) * sell_factor
+                    - PAPER_SWAP_GAS_USDT)
+                    .max(0.0);
                 self.cash_usdt += net_proceeds;
                 let total_out = pos.realized_usdt + net_proceeds;
                 let pnl = total_out - pos.cost_usdt;
@@ -515,8 +601,14 @@ impl MemeSniperPortfolio {
         };
         let pos = self.open_positions.remove(idx);
         let px = pos.current_price_usd.max(0.0);
+        let sell_tax = if pos.sell_tax_pct.is_finite() {
+            pos.sell_tax_pct.clamp(0.0, 99.0)
+        } else {
+            0.0
+        };
+        let sell_factor = (1.0 - sell_tax / 100.0).max(0.0);
         let net_proceeds =
-            (pos.qty * px * (1.0 - PAPER_SWAP_SLIPPAGE) - PAPER_SWAP_GAS_USDT).max(0.0);
+            (pos.qty * px * (1.0 - PAPER_SWAP_SLIPPAGE) * sell_factor - PAPER_SWAP_GAS_USDT).max(0.0);
         self.cash_usdt += net_proceeds;
         let total_out = pos.realized_usdt + net_proceeds;
         let pnl = total_out - pos.cost_usdt;
@@ -774,13 +866,15 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
     proxy_mode: &ProxyMode,
 ) -> Result<Vec<GoldenDogCandidate>, String> {
     let clean = cfg.clone().sanitize();
-    let clients = ONCHAIN_SCAN_HTTP_POOL
-        .get_or_build(
-            proxy_mode,
-            Duration::from_secs(8),
-            Some(bcm_binance::CLIENT_USER_AGENT),
-        )
-        .map_err(|e| format!("链上扫链 HTTP 客户端初始化失败: {e}"))?;
+    let clients = std::sync::Arc::new(
+        ONCHAIN_SCAN_HTTP_POOL
+            .get_or_build(
+                proxy_mode,
+                Duration::from_secs(8),
+                Some(bcm_binance::CLIENT_USER_AGENT),
+            )
+            .map_err(|e| format!("链上扫链 HTTP 客户端初始化失败: {e}"))?,
+    );
 
     let boosts_url = format!("{dex_base}/token-boosts/latest/v1");
     let profiles_url = format!("{dex_base}/token-profiles/latest/v1");
@@ -809,8 +903,9 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
                         .unwrap_or("")
                         .trim()
                         .to_string();
-                    if chain.matches_chain_id(&ch) && !addr.is_empty() && addr.len() <= 64 {
-                        by_chain.entry(ch).or_default().insert(addr);
+                    if chain.matches_chain_id(&ch) && is_valid_token_address_for_chain(&ch, &addr) {
+                        let norm = normalize_chain_address(&ch, &addr);
+                        by_chain.entry(ch).or_default().insert(norm);
                     }
                 }
             }
@@ -851,11 +946,11 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                if token_addr.is_empty() {
+                if !is_valid_token_address_for_chain(&ch, &token_addr) {
                     continue;
                 }
                 let liq = value_f64(&pair, &["liquidity", "usd"]);
-                let key = (ch.clone(), token_addr.to_ascii_lowercase());
+                let key = (ch.clone(), normalize_chain_address(&ch, &token_addr));
                 let replace = best_pairs
                     .get(&key)
                     .map(|existing| liq > value_f64(existing, &["liquidity", "usd"]))
@@ -871,30 +966,42 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
         return Err("DexScreener 代币详情接口请求失败（网络超时或接口限流）".into());
     }
 
-    // Pre-filter and sort by hourly volume before running security audits (max 8 per chain family)
-    let mut pre_pairs: Vec<(String, Value)> = best_pairs
-        .into_iter()
-        .filter(|(_, p)| {
-            let price = value_f64(p, &["priceUsd"]);
-            let liq = value_f64(p, &["liquidity", "usd"]);
-            let fdv = value_f64(p, &["fdv"]);
-            price > 0.0
-                && liq >= (clean.min_liquidity_usd * 0.5).max(3_000.0)
-                && (fdv == 0.0 || fdv <= clean.max_fdv_usd * 1.5)
-        })
-        .map(|((ch, _), p)| (ch, p))
-        .collect();
-    pre_pairs.sort_by(|a, b| {
-        value_f64(&b.1, &["volume", "h1"])
-            .partial_cmp(&value_f64(&a.1, &["volume", "h1"]))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    pre_pairs.truncate(20);
+    // Pre-filter strictly against configured liquidity/FDV thresholds and distribute quotas across chains
+    let mut by_chain_pairs: HashMap<String, Vec<Value>> = HashMap::new();
+    for ((ch, _), p) in best_pairs {
+        let price = value_f64(&p, &["priceUsd"]);
+        let liq = value_f64(&p, &["liquidity", "usd"]);
+        let fdv = value_f64(&p, &["fdv"]);
+        let fdv_ok = fdv == 0.0 || (fdv >= clean.min_fdv_usd && fdv <= clean.max_fdv_usd);
+        if price > 0.0 && liq >= clean.min_liquidity_usd && fdv_ok {
+            by_chain_pairs.entry(ch).or_default().push(p);
+        }
+    }
+    let mut pre_pairs: Vec<(String, Value)> = Vec::new();
+    let per_chain_cap = |ch: &str| -> usize {
+        if chain == OnchainChain::All {
+            match ch {
+                "solana" => 8,
+                "bsc" => 6,
+                "base" => 6,
+                _ => 4,
+            }
+        } else {
+            10
+        }
+    };
+    for (ch, mut list) in by_chain_pairs {
+        list.sort_by(|a, b| {
+            value_f64(b, &["volume", "h1"])
+                .partial_cmp(&value_f64(a, &["volume", "h1"]))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for p in list.into_iter().take(per_chain_cap(&ch)) {
+            pre_pairs.push((ch.clone(), p));
+        }
+    }
 
-    let mut sol_audited = 0_usize;
-    let mut evm_audited = 0_usize;
-    let mut candidates = Vec::new();
-
+    let mut join_set = tokio::task::JoinSet::new();
     for (ch, pair) in pre_pairs {
         let base_token = pair.get("baseToken").unwrap_or(&Value::Null);
         let token_address = base_token
@@ -903,6 +1010,9 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
             .unwrap_or("")
             .trim()
             .to_string();
+        if !is_valid_token_address_for_chain(&ch, &token_address) {
+            continue;
+        }
         let symbol = base_token
             .get("symbol")
             .and_then(|v| v.as_str())
@@ -940,55 +1050,65 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
         let pair_age_hours = ((now_ms - created_ms).max(0) as f64) / 3_600_000.0;
         let dex_url = sanitize_https_url(pair.get("url").and_then(|v| v.as_str()).unwrap_or(""));
 
-        let mut audit = if ch == "solana" && sol_audited < 8 {
-            sol_audited += 1;
-            fetch_rugcheck_audit(&clients, rugcheck_base, &token_address).await
-        } else if (ch == "bsc" || ch == "base") && evm_audited < 8 {
-            evm_audited += 1;
-            let chain_num = if ch == "bsc" { "56" } else { "8453" };
-            fetch_goplus_audit(&clients, goplus_base, chain_num, &token_address).await
-        } else {
-            unavailable_audit("未审计 (超出限额)", "单轮安全审计上限 8 只，超额未审计禁止冲狗")
-        };
+        let clients_c = clients.clone();
+        let rug_base = rugcheck_base.to_string();
+        let gp_base = goplus_base.to_string();
+        join_set.spawn(async move {
+            let mut audit = if ch == "solana" {
+                fetch_rugcheck_audit(&clients_c, &rug_base, &token_address).await
+            } else if ch == "bsc" || ch == "base" {
+                let chain_num = if ch == "bsc" { "56" } else { "8453" };
+                fetch_goplus_audit(&clients_c, &gp_base, chain_num, &token_address).await
+            } else {
+                unavailable_audit("未审计 (不支持链)", "不支持的链，禁止冲狗")
+            };
 
-        let (score, grade, reasons) = score_golden_dog(
-            liquidity_usd,
-            fdv_usd,
-            vol_h1_usd,
-            buys_m5,
-            sells_m5,
-            buys_h1,
-            sells_h1,
-            price_change_h1_pct,
-            pair_age_hours,
-            &mut audit,
-        );
+            let (score, grade, reasons) = score_golden_dog(
+                liquidity_usd,
+                fdv_usd,
+                vol_h1_usd,
+                buys_m5,
+                sells_m5,
+                buys_h1,
+                sells_h1,
+                price_change_h1_pct,
+                pair_age_hours,
+                &mut audit,
+            );
 
-        candidates.push(GoldenDogCandidate {
-            chain: ch,
-            token_address,
-            pair_address,
-            symbol,
-            name,
-            price_usd,
-            liquidity_usd,
-            fdv_usd,
-            vol_h1_usd,
-            vol_h24_usd,
-            price_change_m5_pct,
-            price_change_h1_pct,
-            buys_m5,
-            sells_m5,
-            buys_h1,
-            sells_h1,
-            pair_age_hours,
-            score,
-            grade,
-            reasons,
-            audit,
-            dex_url,
-            scanned_at_ms: now_ms,
+            GoldenDogCandidate {
+                chain: ch,
+                token_address,
+                pair_address,
+                symbol,
+                name,
+                price_usd,
+                liquidity_usd,
+                fdv_usd,
+                vol_h1_usd,
+                vol_h24_usd,
+                price_change_m5_pct,
+                price_change_h1_pct,
+                buys_m5,
+                sells_m5,
+                buys_h1,
+                sells_h1,
+                pair_age_hours,
+                score,
+                grade,
+                reasons,
+                audit,
+                dex_url,
+                scanned_at_ms: now_ms,
+            }
         });
+    }
+
+    let mut candidates = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(cand) = res {
+            candidates.push(cand);
+        }
     }
 
     candidates.sort_by(|a, b| {
@@ -1172,10 +1292,14 @@ pub async fn fetch_token_prices_usd_with_base_url_and_proxy(
     let dex_base = dex_base.trim_end_matches('/');
     let mut by_chain: HashMap<String, Vec<String>> = HashMap::new();
     for (ch, addr) in pairs {
-        by_chain
-            .entry(ch.trim().to_ascii_lowercase())
-            .or_default()
-            .push(addr.trim().to_string());
+        let ch_norm = ch.trim().to_ascii_lowercase();
+        let addr_trim = addr.trim();
+        if is_valid_token_address_for_chain(&ch_norm, addr_trim) {
+            by_chain
+                .entry(ch_norm.clone())
+                .or_default()
+                .push(normalize_chain_address(&ch_norm, addr_trim));
+        }
     }
     for (ch, addrs) in by_chain {
         for chunk in addrs.chunks(25) {
@@ -1193,27 +1317,25 @@ pub async fn fetch_token_prices_usd_with_base_url_and_proxy(
                 continue;
             };
             for row in rows {
-                let addr = row
+                let raw_addr = row
                     .get("baseToken")
                     .and_then(|b| b.get("address"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
+                    .trim();
+                if !is_valid_token_address_for_chain(&ch, raw_addr) {
+                    continue;
+                }
                 let px = value_f64(&row, &["priceUsd"]);
                 let liq = value_f64(&row, &["liquidity", "usd"]);
-                if !addr.is_empty() && px.is_finite() && px > 0.0 {
-                    let liq_clean = if liq.is_finite() && liq >= 0.0 {
-                        liq
-                    } else {
-                        0.0
-                    };
+                if px.is_finite() && px > 0.0 && liq.is_finite() && liq >= MIN_VALID_MTM_LIQUIDITY_USD {
+                    let key = chain_address_key(&ch, raw_addr);
                     let replace = best_by_addr
-                        .get(&addr)
-                        .map(|(best_liq, _)| liq_clean > *best_liq)
+                        .get(&key)
+                        .map(|(best_liq, _)| liq > *best_liq)
                         .unwrap_or(true);
                     if replace {
-                        best_by_addr.insert(addr, (liq_clean, px));
+                        best_by_addr.insert(key, (liq, px));
                     }
                 }
             }
@@ -1435,7 +1557,7 @@ mod tests {
 
         // 2x surge triggers auto "翻倍出本" (sells half, locks SL >= 1.05x)
         let mut px_2x = HashMap::new();
-        px_2x.insert(good.token_address.to_ascii_lowercase(), entry * 2.05);
+        px_2x.insert(chain_address_key(&good.chain, &good.token_address), entry * 2.05);
         let ev1 = portfolio.mark_to_market(&px_2x, &cfg, 1_060_000);
         assert_eq!(ev1.len(), 1);
         assert!(ev1[0].contains("翻倍出本"));
@@ -1445,7 +1567,7 @@ mod tests {
 
         // Retrace to 1.02x hits raised trailing breakeven SL cleanly with net profit!
         let mut px_be = HashMap::new();
-        px_be.insert(good.token_address.to_ascii_lowercase(), entry * 1.02);
+        px_be.insert(chain_address_key(&good.chain, &good.token_address), entry * 1.02);
         let ev2 = portfolio.mark_to_market(&px_be, &cfg, 1_120_000);
         assert_eq!(ev2.len(), 1);
         assert!(portfolio.open_positions.is_empty());
@@ -1463,7 +1585,7 @@ mod tests {
     async fn test_scan_golden_dogs_parses_mock_dexscreener_and_rugcheck() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let mint = "MockMintSolana11111111111111111111111111111";
+        let mint = "MockMintSo1ana11111111111111111111111111111";
 
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
@@ -1515,7 +1637,7 @@ mod tests {
     async fn test_failed_audit_and_tokens_endpoint_fail_closed_and_prefer_max_liq_price() {
         let listener_fail_audit = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr_fail_audit = listener_fail_audit.local_addr().expect("addr");
-        let mint = "MockMintFailClosed11111111111111111111111111";
+        let mint = "MockMintFai1C1osed11111111111111111111111111";
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener_fail_audit.accept().await {
                 let mut buf = [0u8; 4096];
@@ -1616,7 +1738,7 @@ mod tests {
         )
         .await;
         let px = price_map
-            .get(&mint.to_ascii_lowercase())
+            .get(&chain_address_key("solana", mint))
             .copied()
             .expect("price present");
         assert!(
@@ -1662,7 +1784,7 @@ mod tests {
         )
         .await;
         assert!(
-            (prices.get(&mint.to_ascii_lowercase()).copied().unwrap_or(0.0) - 123.45).abs() < 1e-6
+            (prices.get(&chain_address_key("solana", mint)).copied().unwrap_or(0.0) - 123.45).abs() < 1e-6
         );
         let raw_req = captured_ua.lock().unwrap();
         assert!(
@@ -1670,5 +1792,137 @@ mod tests {
             "expected dynamic package version User-Agent {}, got: {raw_req}",
             bcm_binance::CLIENT_USER_AGENT
         );
+    }
+
+    #[tokio::test]
+    async fn test_onchain_rejects_malicious_addresses_filters_dust_liq_and_preserves_solana_case() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requested_urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let url_log = requested_urls.clone();
+        let sol_mint = "So11111111111111111111111111111111111111112";
+        let dust_mint = "DuSt111111111111111111111111111111111111111";
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = url_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(first_line.clone());
+
+                    let body = if first_line.contains("/token-boosts/") {
+                        r#"[{"chainId":"solana","tokenAddress":"../../admin?x=1"},{"chainId":"bsc","tokenAddress":"0xnothex"}]"#.to_string()
+                    } else if first_line.contains("/token-profiles/") {
+                        "[]".to_string()
+                    } else if first_line.contains(&format!("/tokens/v1/solana/{dust_mint}")) {
+                        format!(r#"[{{"baseToken":{{"address":"{dust_mint}"}},"priceUsd":"99.0","liquidity":{{"usd":80.0}}}}]"#)
+                    } else if first_line.contains("/tokens/v1/solana/") {
+                        format!(r#"[{{"baseToken":{{"address":"{sol_mint}"}},"priceUsd":"1.50","liquidity":{{"usd":50000.0}}}}]"#)
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let cfg = MemeSniperConfig::default();
+        let cands = scan_golden_dogs_with_base_urls(
+            OnchainChain::All,
+            &cfg,
+            1_700_010_000_000,
+            &base,
+            &base,
+            &base,
+        )
+        .await
+        .expect("scan succeeds cleanly ignoring malformed addresses");
+        assert!(cands.is_empty(), "malformed addresses must be rejected, got: {cands:?}");
+        assert!(
+            !requested_urls.lock().unwrap().iter().any(|u| u.contains("admin") || u.contains("0xnothex")),
+            "malformed addresses must never be interpolated into outbound URLs"
+        );
+
+        let dust_map = fetch_token_prices_usd_with_base_url(
+            &[("solana".into(), dust_mint.into())],
+            &base,
+        )
+        .await;
+        assert!(
+            dust_map.is_empty(),
+            "dust pool with liquidity < $1000 must be filtered out, got: {dust_map:?}"
+        );
+
+        let sol_map = fetch_token_prices_usd_with_base_url(
+            &[("solana".into(), sol_mint.into())],
+            &base,
+        )
+        .await;
+        assert!(
+            sol_map.values().any(|&px| (px - 1.50).abs() < 1e-9)
+                && !sol_map.keys().any(|k| k == &sol_mint.to_ascii_lowercase()),
+            "Solana price key must preserve Base58 case, got: {sol_map:?}"
+        );
+    }
+
+    #[test]
+    fn test_paper_meme_snipe_accounts_for_buy_and_sell_taxes_and_chain_isolation() {
+        let mut port = MemeSniperPortfolio::new(500.0);
+        let cfg = MemeSniperConfig {
+            budget_per_snipe_usdt: 100.0,
+            double_take_half: true,
+            stop_loss_pct: 35.0,
+            ..Default::default()
+        };
+        let mut bsc_taxed = sample_sandbox_candidates(1_000_000)[1].clone();
+        bsc_taxed.token_address = "0x1111111111111111111111111111111111111111".into();
+        bsc_taxed.price_usd = 1.0;
+        bsc_taxed.audit.buy_tax_pct = 10.0;
+        bsc_taxed.audit.sell_tax_pct = 10.0;
+
+        let mut base_same_addr = bsc_taxed.clone();
+        base_same_addr.chain = "base".into();
+        base_same_addr.symbol = "BASECOPY".into();
+        base_same_addr.audit.buy_tax_pct = 0.0;
+        base_same_addr.audit.sell_tax_pct = 0.0;
+
+        let pos_bsc = port.snipe_buy(&bsc_taxed, &cfg, 1_000_000).expect("bsc snipe");
+        // 10% buy tax reduces received qty by 10%
+        let expected_qty = 90.0 / (1.0 * (1.0 + PAPER_SWAP_SLIPPAGE));
+        assert!((pos_bsc.qty - expected_qty).abs() < 1e-6);
+        assert!((pos_bsc.buy_tax_pct - 10.0).abs() < 1e-6);
+        assert!((pos_bsc.sell_tax_pct - 10.0).abs() < 1e-6);
+
+        // Same contract address on Base must NOT be falsely blocked as duplicate of BSC
+        let pos_base = port.snipe_buy(&base_same_addr, &cfg, 1_000_100).expect("base snipe");
+        assert_eq!(port.open_positions.len(), 2);
+
+        // At 2.0x raw price on BSC taxed token, 10%+10% tax means net value is NOT 2x yet -> must NOT trigger 2x principal-out early!
+        let mut px_2x_raw = HashMap::new();
+        px_2x_raw.insert(
+            chain_address_key("bsc", &bsc_taxed.token_address),
+            pos_bsc.entry_price_usd * 2.0,
+        );
+        let ev_early = port.mark_to_market(&px_2x_raw, &cfg, 1_010_000);
+        assert!(ev_early.is_empty(), "taxed token at raw 2.0x must not falsely trigger 2x principal-out");
+
+        // Closing taxed position deducts 10% sell tax
+        let cash_before = port.cash_usdt;
+        let closed = port.close_position(&pos_bsc.id, 1_020_000).expect("close bsc");
+        let expected_proceeds =
+            pos_bsc.qty * (pos_bsc.entry_price_usd * 2.0) * (1.0 - PAPER_SWAP_SLIPPAGE) * 0.90
+                - PAPER_SWAP_GAS_USDT;
+        assert!(((port.cash_usdt - cash_before) - expected_proceeds).abs() < 1e-6);
+        assert!((closed.pnl_usdt - (expected_proceeds - pos_bsc.cost_usdt)).abs() < 1e-6);
+        // Base position remains untouched
+        assert_eq!(port.open_positions[0].id, pos_base.id);
     }
 }

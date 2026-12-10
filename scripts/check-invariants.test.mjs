@@ -15,7 +15,7 @@ function makeTmpRepo(files) {
 }
 
 describe('scripts/check-invariants.mjs', () => {
-  it('passes when all 6 invariants are satisfied', () => {
+  it('passes when all 7 invariants are satisfied', () => {
     const root = makeTmpRepo({
       'src-tauri/crates/bcm-strategy/bindings/Cfg.ts': 'export type Cfg = { timeout: number };',
       'src-tauri/crates/bcm-app/src/lib.rs':
@@ -35,7 +35,7 @@ describe('scripts/check-invariants.mjs', () => {
     }
   });
 
-  it('catches all 6 static invariant violations (Break check)', () => {
+  it('catches all 7 static invariant violations (Break check)', () => {
     const root = makeTmpRepo({
       'src-tauri/crates/bcm-strategy/bindings/Bad.ts': 'export type Bad = { id: bigint };',
       'src-tauri/crates/bcm-app/src/lib.rs':
@@ -43,7 +43,7 @@ describe('scripts/check-invariants.mjs', () => {
       'src-tauri/crates/bcm-strategy/src/risk.rs':
         '#[derive(Serialize)]\npub struct BrokenConfig { pub x: f64 }\n',
       'src/features/strategy/BadInput.tsx':
-        '<input type="number" value={10} />',
+        '<input type="number" value={10} /><a href="https://example.com" target="_blank">go</a>',
       'src/App.test.tsx':
         "it('flaky unguarded flow', async () => {\n  await userEvent.click(a);\n  await userEvent.type(b, '1');\n  await userEvent.click(c);\n});\n",
       'docs/subsystems/README.md': 'bcm-app only\n',
@@ -55,6 +55,7 @@ describe('scripts/check-invariants.mjs', () => {
         'multistep-test-explicit-timeout',
         'no-bare-tokio-spawn-in-setup',
         'no-bigint-ts-bindings',
+        'no-uncontrolled-external-open',
         'strategy-config-serde-default',
         'subsystems-readme-sync',
       ]);

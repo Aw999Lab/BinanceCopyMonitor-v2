@@ -740,6 +740,16 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     } catch (err) {
       if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+      try {
+        const refreshed = await bridge.getStrategyState();
+        if (mountedRef.current && seq === strategyReqSeq.current) {
+          setState(refreshed);
+          syncConfigDrafts(refreshed.config);
+        }
+      } catch (refreshErr) {
+        // Original kill-switch error is already shown; log secondary refresh failure for diagnostics.
+        console.warn('[AutoStrategyView] refresh strategy state after kill-switch failed:', refreshErr);
+      }
     } finally {
       strategyMutationCountRef.current = Math.max(0, strategyMutationCountRef.current - 1);
     }

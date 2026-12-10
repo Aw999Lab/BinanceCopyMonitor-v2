@@ -127,7 +127,9 @@ pub fn evaluate_signal_at_with_event(
     ) else {
         return hold(MarketRegime::Warmup, "指标计算预热中");
     };
-    let adx = adx_at(prefix, end_idx, 14).unwrap_or(20.0);
+    let adx = adx_at(prefix, end_idx, 14)
+        .filter(|v| v.is_finite())
+        .unwrap_or(20.0);
 
     evaluate_signal_from_values(
         preset,
@@ -173,6 +175,7 @@ pub fn evaluate_signal_with_indicators(
         .get(end_idx)
         .copied()
         .flatten()
+        .filter(|v| v.is_finite())
         .unwrap_or(20.0);
 
     evaluate_signal_from_values(
@@ -208,6 +211,25 @@ fn evaluate_signal_from_values(
 ) -> StrategySignal {
     let bar = &bars[end_idx];
     let prev_bar = &bars[end_idx - 1];
+    let bar_ok = bar.open.is_finite()
+        && bar.high.is_finite()
+        && bar.low.is_finite()
+        && bar.close.is_finite()
+        && bar.close > 0.0
+        && prev_bar.open.is_finite()
+        && prev_bar.high.is_finite()
+        && prev_bar.low.is_finite()
+        && prev_bar.close.is_finite()
+        && prev_bar.close > 0.0;
+    if !bar_ok
+        || !ema20.is_finite()
+        || !ema50.is_finite()
+        || !atr.is_finite()
+        || atr <= 0.0
+        || !rsi.is_finite()
+    {
+        return hold(MarketRegime::Warmup, "行情或指标数据异常/零波动，暂停信号");
+    }
     let atr_pct = (atr / bar.close.max(1e-9)) * 100.0;
 
     let regime = if atr_pct > 4.0 {
@@ -379,6 +401,15 @@ fn evaluate_signal_from_values(
                 if b.high.is_finite() && b.high > range_high {
                     range_high = b.high;
                 }
+            }
+            if !range_low.is_finite()
+                || !range_high.is_finite()
+                || !bars[short_idx].close.is_finite()
+                || bars[short_idx].close <= 0.0
+                || !bars[win_start].close.is_finite()
+                || bars[win_start].close <= 0.0
+            {
+                return hold(regime, "事件驱动区间行情数据异常，暂停信号");
             }
             let span = (range_high - range_low).max(1e-9);
             let pos_pct = (((bar.close - range_low) / span) * 100.0).clamp(0.0, 100.0);
@@ -782,5 +813,41 @@ mod tests {
             None,
         );
         assert_eq!(sig.action, SignalAction::Hold);
+    }
+
+    #[test]
+    fn test_strategies_reject_nan_and_zero_atr_without_panic() {
+        let mut nan_bars = Vec::new();
+        for i in 0..55 {
+            nan_bars.push(make_bar(i * 60_000, 100.0, 101.0, 99.0, 100.0));
+        }
+        nan_bars.push(make_bar(55 * 60_000, f64::NAN, f64::NAN, f64::NAN, 90.0));
+        for preset in StrategyPreset::all() {
+            let sig = evaluate_signal_at_with_event(
+                preset,
+                &nan_bars,
+                nan_bars.len() - 1,
+                None,
+                0.0,
+                0,
+                None,
+            );
+            assert_eq!(sig.action, SignalAction::Hold, "NaN bars must Hold safely for {preset:?}");
+        }
+
+        // Flat zero-ATR market must not emit OpenLong/OpenShort with stop == close
+        let flat_bars = vec![make_bar(0, 100.0, 100.0, 100.0, 100.0); 56];
+        for preset in StrategyPreset::all() {
+            let sig = evaluate_signal_at_with_event(
+                preset,
+                &flat_bars,
+                flat_bars.len() - 1,
+                None,
+                0.0,
+                0,
+                None,
+            );
+            assert_eq!(sig.action, SignalAction::Hold, "zero ATR bars must Hold safely for {preset:?}");
+        }
     }
 }

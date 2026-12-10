@@ -164,7 +164,7 @@ function extractBalancedBraceBlock(text, startIdx) {
 }
 
 /**
- * Runs 7 zero-token static invariants across a repo root.
+ * Runs 8 zero-token static invariants across a repo root.
  * Returns an array of `{ rule, file, line, message }` violations.
  */
 export function collectInvariantViolations(repoRoot) {
@@ -367,6 +367,31 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
+  // 8. No uncontrolled target="_blank" or window.open( in src/ (use controlled bridge.openExternalUrl)
+  if (fs.existsSync(srcDir)) {
+    const srcFiles = listFilesRec(
+      srcDir,
+      (_f, n) =>
+        (n.endsWith('.ts') || n.endsWith('.tsx')) &&
+        !n.endsWith('.test.ts') &&
+        !n.endsWith('.test.tsx'),
+    );
+    const unsafeOpenRe = /target\s*=\s*["']_blank["']|\bwindow\.open\s*\(/g;
+    for (const file of srcFiles) {
+      const text = fs.readFileSync(file, 'utf8');
+      let m;
+      unsafeOpenRe.lastIndex = 0;
+      while ((m = unsafeOpenRe.exec(text)) !== null) {
+        violations.push({
+          rule: 'no-uncontrolled-external-open',
+          file: rel(repoRoot, file),
+          line: findLineNumber(text, m.index),
+          message: `Disallowed raw "${m[0]}"; route external links through controlled bridge.openExternalUrl() / open_external_url.`,
+        });
+      }
+    }
+  }
+
   return violations;
 }
 
@@ -379,7 +404,7 @@ export function runInvariantsCli(repoRoot = process.cwd()) {
     }
     return 1;
   }
-  console.log('check-invariants.mjs: all 7 static invariants passed');
+  console.log('check-invariants.mjs: all 8 static invariants passed');
   return 0;
 }
 

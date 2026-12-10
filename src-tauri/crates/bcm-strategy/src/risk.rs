@@ -1,6 +1,6 @@
 use bcm_core::{
-    estimate_position_liquidation_price, quantize_to_step, PositionSideLabel, SymbolTradeSpec,
-    TraderPosition,
+    effective_precision, estimate_position_liquidation_price, quantize_to_step, PositionSideLabel,
+    SymbolTradeSpec, TraderPosition,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "ts-export")]
@@ -379,7 +379,8 @@ impl RiskGuard {
         if !raw_qty.is_finite() {
             return Err("下单数量计算超出数值安全上限".into());
         }
-        let qty = quantize_to_step(raw_qty, input.spec.step_size, input.spec.quantity_precision);
+        let qty_prec = effective_precision(input.spec.step_size, input.spec.quantity_precision);
+        let qty = quantize_to_step(raw_qty, input.spec.step_size, qty_prec);
         let actual_notional = qty * input.entry_price;
         let margin_used = actual_notional / (input.risk.max_leverage as f64);
         if !qty.is_finite()

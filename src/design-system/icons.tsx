@@ -165,7 +165,11 @@ export function DrawBarIcons({
   );
 }
 
-export function MobileTabIcon({ kind }: { kind: 'futures' | 'copy' | 'data' | 'square' | 'academy' }) {
+export function MobileTabIcon({
+  kind,
+}: {
+  kind: 'futures' | 'copy' | 'data' | 'strategy' | 'square' | 'academy';
+}) {
   switch (kind) {
     case 'futures':
       return (
@@ -183,6 +187,12 @@ export function MobileTabIcon({ kind }: { kind: 'futures' | 'copy' | 'data' | 's
       return (
         <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
           <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" />
+        </svg>
+      );
+    case 'strategy':
+      return (
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M9 2h6v2h3a2 2 0 012 2v3h2v2h-2v2h2v2h-2v3a2 2 0 01-2 2h-3v2H9v-2H6a2 2 0 01-2-2v-3H2v-2h2v-2H2V9h2V6a2 2 0 012-2h3V2zm-3 4v12h12V6H6zm3 3h6v6H9V9z" />
         </svg>
       );
     case 'square':

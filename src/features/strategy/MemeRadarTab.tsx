@@ -39,6 +39,12 @@ function sanitizeHttpsHref(url: string): string | null {
   return normalizeSafeHttpUrl(url, { allowHttp: false, allowDataImage: false });
 }
 
+function memeAddrKey(chain: string, addr: string): string {
+  const c = chain.trim().toLowerCase();
+  const a = c === 'solana' ? addr.trim() : addr.trim().toLowerCase();
+  return `${c}:${a}`;
+}
+
 export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeRadarTabProps) {
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
@@ -47,6 +53,8 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
   const [numDrafts, setNumDrafts] = useState({
     budget: '50',
     minLiq: '15000',
+    minFdv: '30000',
+    maxFdv: '15000000',
     minScore: '65',
     stopLoss: '35',
     maxOpen: '5',
@@ -69,6 +77,8 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
     setNumDrafts({
       budget: String(cfg.budget_per_snipe_usdt),
       minLiq: String(cfg.min_liquidity_usd),
+      minFdv: String(cfg.min_fdv_usd),
+      maxFdv: String(cfg.max_fdv_usd),
       minScore: String(cfg.min_score),
       stopLoss: String(cfg.stop_loss_pct),
       maxOpen: String(cfg.max_open_dogs),
@@ -154,36 +164,62 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
     }
   };
 
-  const clampNum = (raw: string, min: number, max: number, fallback: number): number => {
-    const parsed = Number(raw.trim());
-    if (!raw.trim() || !Number.isFinite(parsed)) return fallback;
-    return Math.min(max, Math.max(min, parsed));
+  const parseBoundedNum = (
+    raw: string,
+    label: string,
+    min: number,
+    max: number,
+    integer = false,
+  ): number | string => {
+    const trimmed = raw.trim();
+    const parsed = Number(trimmed);
+    if (!trimmed || !Number.isFinite(parsed)) {
+      return `「${label}」请输入有效数字（允许范围 ${min} ~ ${max}）`;
+    }
+    if (integer && !Number.isInteger(parsed)) {
+      return `「${label}」必须为整数（允许范围 ${min} ~ ${max}）`;
+    }
+    if (parsed < min || parsed > max) {
+      return `「${label}」超出允许范围（${min} ~ ${max}）`;
+    }
+    return parsed;
   };
 
   const handleSaveConfig = async () => {
     if (!draftConfig || saving) return;
+    setErrorMsg(null);
+    setStatusMsg(null);
+
+    const budget = parseBoundedNum(numDrafts.budget, '单笔模拟预算 (USDT)', 5, 5000);
+    if (typeof budget === 'string') return setErrorMsg(budget);
+    const minLiq = parseBoundedNum(numDrafts.minLiq, '最低流动性 (USD)', 3000, 5_000_000);
+    if (typeof minLiq === 'string') return setErrorMsg(minLiq);
+    const minFdv = parseBoundedNum(numDrafts.minFdv, '最低 FDV (USD)', 5000, 500_000_000);
+    if (typeof minFdv === 'string') return setErrorMsg(minFdv);
+    const maxFdv = parseBoundedNum(numDrafts.maxFdv, '最高 FDV (USD)', 10_000, 500_000_000);
+    if (typeof maxFdv === 'string') return setErrorMsg(maxFdv);
+    if (minFdv > maxFdv) {
+      return setErrorMsg('「最低 FDV」不能高于「最高 FDV」');
+    }
+    const minScore = parseBoundedNum(numDrafts.minScore, '最低金狗评分', 30, 95, true);
+    if (typeof minScore === 'string') return setErrorMsg(minScore);
+    const stopLoss = parseBoundedNum(numDrafts.stopLoss, '硬止损跌幅 (%)', 10, 80);
+    if (typeof stopLoss === 'string') return setErrorMsg(stopLoss);
+    const maxOpen = parseBoundedNum(numDrafts.maxOpen, '最大同时持有数', 1, 10, true);
+    if (typeof maxOpen === 'string') return setErrorMsg(maxOpen);
+
     const seq = ++reqSeqRef.current;
     mutationCountRef.current += 1;
     setSaving(true);
-    setErrorMsg(null);
-    setStatusMsg(null);
     const payload: MemeSniperConfig = {
       ...draftConfig,
-      budget_per_snipe_usdt: clampNum(
-        numDrafts.budget,
-        5,
-        5000,
-        draftConfig.budget_per_snipe_usdt,
-      ),
-      min_liquidity_usd: clampNum(
-        numDrafts.minLiq,
-        3000,
-        5_000_000,
-        draftConfig.min_liquidity_usd,
-      ),
-      min_score: Math.round(clampNum(numDrafts.minScore, 30, 95, draftConfig.min_score)),
-      stop_loss_pct: clampNum(numDrafts.stopLoss, 10, 80, draftConfig.stop_loss_pct),
-      max_open_dogs: Math.round(clampNum(numDrafts.maxOpen, 1, 10, draftConfig.max_open_dogs)),
+      budget_per_snipe_usdt: budget,
+      min_liquidity_usd: minLiq,
+      min_fdv_usd: minFdv,
+      max_fdv_usd: maxFdv,
+      min_score: minScore,
+      stop_loss_pct: stopLoss,
+      max_open_dogs: maxOpen,
     };
     try {
       const next = await bridge.saveMemeSniperConfig(payload);
@@ -206,11 +242,11 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
     if (busyKey !== null) return;
     const seq = ++reqSeqRef.current;
     mutationCountRef.current += 1;
-    setBusyKey(cand.token_address);
+    setBusyKey(memeAddrKey(cand.chain, cand.token_address));
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const next = await bridge.paperSnipeGoldenDog(cand.token_address);
+      const next = await bridge.paperSnipeGoldenDog(cand.token_address, cand.chain);
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
       setRadarState(next);
       setStatusMsg(`已模拟冲狗 ${cand.symbol}（零私钥本地记账）`);
@@ -221,6 +257,17 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
         setBusyKey(null);
+      }
+    }
+  };
+
+  const handleOpenDex = async (url: string) => {
+    setErrorMsg(null);
+    try {
+      await bridge.openExternalUrl(url);
+    } catch (err) {
+      if (mountedRef.current) {
+        setErrorMsg(`打开外链失败: ${formatUserErrorZh(err)}`);
       }
     }
   };
@@ -250,20 +297,23 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
 
   const handleResetPortfolio = async () => {
     if (resetting) return;
+    setErrorMsg(null);
+    setStatusMsg(null);
+    const parsedCap = parseBoundedNum(resetCapInput, '模拟初始本金 (USDT)', 20, 1_000_000);
+    if (typeof parsedCap === 'string') {
+      setErrorMsg(parsedCap);
+      return;
+    }
     const seq = ++reqSeqRef.current;
     mutationCountRef.current += 1;
     setResetting(true);
-    const cap = Number(resetCapInput);
-    const safeCap = Number.isFinite(cap) ? Math.min(1_000_000, Math.max(20, cap)) : 500;
-    setErrorMsg(null);
-    setStatusMsg(null);
     try {
-      const next = await bridge.resetPaperMemePortfolio(safeCap);
+      const next = await bridge.resetPaperMemePortfolio(parsedCap);
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
       setRadarState(next);
       syncDraftFromConfig(next.config);
       setResetCapInput(String(next.config.initial_capital_usdt));
-      setStatusMsg(`链上金狗模拟盘已重置为 ${safeCap} USDT`);
+      setStatusMsg(`链上金狗模拟盘已重置为 ${parsedCap} USDT`);
     } catch (err) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
       setErrorMsg(`重置失败: ${formatUserErrorZh(err, { proxyMode })}`);
@@ -289,7 +339,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
   const portfolio = radarState?.portfolio;
   const candidates = radarState?.candidates ?? [];
   const heldAddrs = new Set(
-    (portfolio?.open_positions ?? []).map((p) => p.token_address.toLowerCase()),
+    (portfolio?.open_positions ?? []).map((p) => memeAddrKey(p.chain, p.token_address)),
   );
 
   return (
@@ -420,7 +470,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                 }}
                 style={{ accentColor: '#FCD535' }}
               />
-              <span>30s 后台自动扫链</span>
+              <span>30s 后台自动扫链（关闭扫链时已有持仓仍每 30s 独立刷新现价与翻倍/止损风控）</span>
             </label>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
               <input
@@ -517,6 +567,48 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                 onChange={(e) => {
                   dirtyDraftRef.current = true;
                   setNumDrafts((p) => ({ ...p, minLiq: e.target.value }));
+                }}
+                style={{
+                  background: 'var(--color-Input)',
+                  color: 'var(--color-PrimaryText)',
+                  border: '1px solid var(--color-Line)',
+                  borderRadius: 4,
+                  padding: '6px 8px',
+                }}
+              />
+            </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>最低 FDV (USD)</span>
+              <input
+                aria-label="最低 FDV (USD)"
+                type="text"
+                inputMode="numeric"
+                value={numDrafts.minFdv}
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
+                  setNumDrafts((p) => ({ ...p, minFdv: e.target.value }));
+                }}
+                style={{
+                  background: 'var(--color-Input)',
+                  color: 'var(--color-PrimaryText)',
+                  border: '1px solid var(--color-Line)',
+                  borderRadius: 4,
+                  padding: '6px 8px',
+                }}
+              />
+            </label>
+
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <span style={{ color: 'var(--color-SecondaryText)' }}>最高 FDV (USD)</span>
+              <input
+                aria-label="最高 FDV (USD)"
+                type="text"
+                inputMode="numeric"
+                value={numDrafts.maxFdv}
+                onChange={(e) => {
+                  dirtyDraftRef.current = true;
+                  setNumDrafts((p) => ({ ...p, maxFdv: e.target.value }));
                 }}
                 style={{
                   background: 'var(--color-Input)',
@@ -669,7 +761,8 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {candidates.map((cand) => {
-              const held = heldAddrs.has(cand.token_address.toLowerCase());
+              const candKey = memeAddrKey(cand.chain, cand.token_address);
+              const held = heldAddrs.has(candKey);
               const safeUrl = sanitizeHttpsHref(cand.dex_url);
               const scoreColor = !cand.audit.passed
                 ? 'var(--color-Sell)'
@@ -753,7 +846,7 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                           ? '高危禁止冲'
                           : held
                             ? '已在模拟仓'
-                            : busyKey === cand.token_address
+                            : busyKey === candKey
                               ? '下单中...'
                               : '模拟冲狗'}
                       </button>
@@ -765,15 +858,13 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
                         复制 CA
                       </button>
                       {safeUrl && (
-                        <a
-                          href={safeUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                        <button
+                          type="button"
                           className="bn-tiny-btn"
-                          style={{ textDecoration: 'none' }}
+                          onClick={() => void handleOpenDex(safeUrl)}
                         >
                           DexScreener ↗
-                        </a>
+                        </button>
                       )}
                     </div>
                   </div>

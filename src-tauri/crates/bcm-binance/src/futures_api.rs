@@ -354,8 +354,12 @@ impl FuturesMarketClient {
                 is_closed: true,
             });
         }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         if let Some(last) = bars.last_mut() {
-            last.is_closed = false;
+            last.is_closed = now_ms > 0 && last.close_time_ms <= now_ms;
         }
         if bars.is_empty() {
             return Err(BinanceNetError::InvalidPayload(format!(
@@ -657,5 +661,45 @@ mod tests {
         let step_nan = "NaN".parse::<f64>().ok().filter(|&x| x.is_finite() && x > 0.0);
         assert_eq!(tick_inf, None);
         assert_eq!(step_nan, None);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_klines_marks_future_close_time_as_unclosed_and_past_close_time_as_closed() {
+        let lok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lok.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = lok.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await.unwrap_or(0);
+                    let body = r#"[
+                        [1700000000000,"100.0","102.0","99.0","101.0","500.0",1700000899999,"50000.0",10,"250","25000","0"],
+                        [1700000900000,"101.0","103.0","100.5","102.5","300.0",9999999999999,"30000.0",8,"150","15000","0"]
+                    ]"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = FuturesMarketClient::new(pool);
+        let bars = client.fetch_klines("BTCUSDT", "15m", 10).await.expect("klines");
+        assert_eq!(bars.len(), 2);
+        assert!(bars[0].is_closed, "historical bar must be closed");
+        assert!(
+            !bars[1].is_closed,
+            "trailing bar with close_time_ms in the future must NOT be marked closed"
+        );
     }
 }

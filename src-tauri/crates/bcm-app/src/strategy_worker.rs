@@ -2,9 +2,10 @@ use crate::commands::AppCoreState;
 use bcm_binance::FuturesMarketClient;
 use bcm_core::{KlineBar, SymbolTradeSpec};
 use bcm_strategy::{
-    evaluate_signal_at_with_event, evaluate_with_ai_context_with_proxy,
-    fetch_token_prices_usd_with_proxy, scan_golden_dogs_with_proxy, AiDecision, AutoPosition,
-    ExecutionMode, SignalAction, StrategyConfig, TestnetExecutor, TestnetOrderError,
+    compute_partial_2r_split, evaluate_signal_at_with_event, evaluate_with_ai_context_with_proxy,
+    fetch_token_prices_usd_with_base_url_and_proxy, fetch_token_prices_usd_with_proxy,
+    scan_golden_dogs_with_base_urls_and_proxy, scan_golden_dogs_with_proxy, AiDecision,
+    AutoPosition, ExecutionMode, SignalAction, StrategyConfig, TestnetExecutor, TestnetOrderError,
     TestnetOrderRequest,
 };
 use std::collections::{HashMap, HashSet};
@@ -199,6 +200,45 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                             }
                         }
                         untracked_tn_syms = untracked;
+                        let pending_closes = state
+                            .paper_portfolio
+                            .read()
+                            .await
+                            .pending_testnet_closes
+                            .clone();
+                        if !pending_closes.is_empty() {
+                            let specs = state.get_futures_specs_snapshot().await;
+                            match exec.close_symbols(&k, &s, &pending_closes, &specs).await {
+                                Ok(actions) => {
+                                    for act in actions {
+                                        state.append_strategy_log("INFO", "TESTNET", act).await;
+                                    }
+                                    if !epoch_stale(state, Some(start_epoch)) {
+                                        state
+                                            .paper_portfolio
+                                            .write()
+                                            .await
+                                            .pending_testnet_closes
+                                            .clear();
+                                        untracked_tn_syms.retain(|s| {
+                                            !pending_closes
+                                                .iter()
+                                                .any(|c| c.eq_ignore_ascii_case(s))
+                                        });
+                                        changed = true;
+                                    }
+                                }
+                                Err(err) => {
+                                    state
+                                        .append_strategy_log(
+                                            "ERROR",
+                                            "TESTNET",
+                                            format!("重试 Testnet 待平仓队列失败: {err}"),
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
                     }
                     Err(err) => {
                         state
@@ -463,7 +503,14 @@ async fn process_realtime_risk_price_only(
     let bar_failed_partial_2r = cfg.mode == ExecutionMode::BinanceTestnet
         && !state.is_sandbox()
         && should_skip_failed_testnet_bar_action(state, sym, "partial2r", last_bar_ts).await;
-    let (existing_pos, prev_available_margin, prev_day_bucket, rt_msg, other_closed_syms) = {
+    let (
+        existing_pos,
+        prev_available_margin,
+        prev_unpnl_in_avail,
+        prev_day_bucket,
+        rt_msg,
+        other_closed_syms,
+    ) = {
         let mut paper = state.paper_portfolio.write().await;
         if epoch_stale(state, expected_epoch) {
             return false;
@@ -475,6 +522,7 @@ async fn process_realtime_risk_price_only(
             .find(|p| p.symbol.eq_ignore_ascii_case(sym))
             .cloned();
         let avail = paper.available_margin_usdt;
+        let unpnl = paper.testnet_unpnl_in_avail;
         let day_before = paper.last_day_bucket;
         let msg = paper.check_realtime_risk_with_spec_opts(
             sym,
@@ -491,7 +539,7 @@ async fn process_realtime_risk_price_only(
                     && !paper.open_positions.iter().any(|p| p.symbol.eq_ignore_ascii_case(s))
             })
             .collect();
-        (pos, avail, day_before, msg, others)
+        (pos, avail, unpnl, day_before, msg, others)
     };
     if let Some(msg) = rt_msg {
         if epoch_stale(state, expected_epoch) {
@@ -507,6 +555,7 @@ async fn process_realtime_risk_price_only(
             sym,
             existing_pos.as_ref(),
             prev_available_margin,
+            prev_unpnl_in_avail,
             last_bar_ts,
             now_ms,
             expected_epoch,
@@ -558,6 +607,7 @@ async fn maybe_sync_testnet(
     sym: &str,
     prev_pos: Option<&AutoPosition>,
     prev_available_margin: f64,
+    prev_unpnl_in_avail: f64,
     last_bar_ts: i64,
     now_ms: i64,
     expected_epoch: Option<u64>,
@@ -581,7 +631,7 @@ async fn maybe_sync_testnet(
         .unwrap_or_default();
     match TestnetExecutor::new_with_proxy(testnet_base_url, &proxy_mode) {
         Ok(exec) => {
-            sync_paper_action_to_testnet_with_epoch(
+            sync_paper_action_to_testnet_with_epoch_and_unpnl(
                 state,
                 &exec,
                 k,
@@ -589,6 +639,7 @@ async fn maybe_sync_testnet(
                 sym,
                 prev_pos,
                 prev_available_margin,
+                prev_unpnl_in_avail,
                 &spec,
                 last_bar_ts,
                 now_ms,
@@ -657,6 +708,13 @@ pub(crate) async fn reconcile_testnet_portfolio_with_epoch(
             return Ok((false, HashSet::new()));
         }
         let (changed, logs) = paper.sync_testnet_account_with_info(tn_balance, &tn_positions, now_ms);
+        let open_tn_syms: HashSet<String> = tn_positions
+            .iter()
+            .map(|tp| tp.symbol.to_ascii_uppercase())
+            .collect();
+        paper
+            .pending_testnet_closes
+            .retain(|s| open_tn_syms.contains(&s.to_ascii_uppercase()));
         let tracked: HashSet<String> = paper
             .open_positions
             .iter()
@@ -721,7 +779,7 @@ pub(crate) async fn process_symbol_bars_with_options(
     allow_new_entries: bool,
     expected_epoch: Option<u64>,
 ) -> bool {
-    if bars.len() < 55 {
+    if bars.len() < 54 {
         return false;
     }
 
@@ -774,8 +832,18 @@ pub(crate) async fn process_symbol_bars_with_options(
         }
     }
 
-    // Evaluate strictly up to the last closed candle to prevent intrabar repainting
-    let closed_bars = &bars[..bars.len() - 1];
+    // Evaluate strictly up to the last closed candle (respecting close_time_ms <= now_ms) to prevent intrabar repainting
+    let last_is_closed = bars
+        .last()
+        .is_some_and(|b| b.is_closed && b.close_time_ms <= now_ms);
+    let closed_bars = if last_is_closed {
+        bars
+    } else {
+        &bars[..bars.len() - 1]
+    };
+    if closed_bars.len() < 54 {
+        return reconciled_dirty;
+    }
     let last_bar_ts = closed_bars.last().map(|b| b.open_time_ms).unwrap_or(0);
     let latest_price = bars.last().map(|b| b.close).unwrap_or(0.0);
 
@@ -792,6 +860,7 @@ pub(crate) async fn process_symbol_bars_with_options(
     let (
         existing_pos,
         prev_available_margin,
+        prev_unpnl_in_avail,
         prev_day_bucket,
         already_processed,
         rt_msg_if_processed,
@@ -808,6 +877,7 @@ pub(crate) async fn process_symbol_bars_with_options(
             .find(|p| p.symbol.eq_ignore_ascii_case(sym))
             .cloned();
         let avail = paper.available_margin_usdt;
+        let unpnl = paper.testnet_unpnl_in_avail;
         let day_before = paper.last_day_bucket;
         let processed = paper.has_processed_bar(sym, last_bar_ts);
         let rt_msg = if processed {
@@ -829,7 +899,7 @@ pub(crate) async fn process_symbol_bars_with_options(
                     && !paper.open_positions.iter().any(|p| p.symbol.eq_ignore_ascii_case(s))
             })
             .collect();
-        (pos, avail, day_before, processed, rt_msg, others)
+        (pos, avail, unpnl, day_before, processed, rt_msg, others)
     };
 
     if already_processed {
@@ -847,6 +917,7 @@ pub(crate) async fn process_symbol_bars_with_options(
                 sym,
                 existing_pos.as_ref(),
                 prev_available_margin,
+                prev_unpnl_in_avail,
                 last_bar_ts,
                 now_ms,
                 expected_epoch,
@@ -972,6 +1043,7 @@ pub(crate) async fn process_symbol_bars_with_options(
     }
     let mut state_dirty = true;
     let (step_msg, step_other_closed) = {
+        let _op_guard = state.strategy_op_lock.lock().await;
         let mut paper = state.paper_portfolio.write().await;
         if epoch_stale(state, expected_epoch) {
             return reconciled_dirty;
@@ -997,6 +1069,16 @@ pub(crate) async fn process_symbol_bars_with_options(
     };
 
     if let Some(msg) = step_msg {
+        if cfg.mode == ExecutionMode::BinanceTestnet
+            && !state.is_sandbox()
+            && existing_pos.is_none()
+            && should_abort_testnet_sync(state, expected_epoch).await
+        {
+            let _op_guard = state.strategy_op_lock.lock().await;
+            let mut paper = state.paper_portfolio.write().await;
+            paper.rollback_unfilled_open(sym);
+            return reconciled_dirty;
+        }
         state.append_strategy_log("INFO", sym, msg).await;
         maybe_sync_testnet(
             state,
@@ -1007,6 +1089,7 @@ pub(crate) async fn process_symbol_bars_with_options(
             sym,
             existing_pos.as_ref(),
             prev_available_margin,
+            prev_unpnl_in_avail,
             last_bar_ts,
             now_ms,
             expected_epoch,
@@ -1036,7 +1119,7 @@ pub(crate) async fn process_symbol_bars_with_options(
         let allow_rt_2r = !(cfg.mode == ExecutionMode::BinanceTestnet
             && !state.is_sandbox()
             && should_skip_failed_testnet_bar_action(state, sym, "partial2r", last_bar_ts).await);
-        let (mid_pos, mid_avail, rt_msg, rt_others) = {
+        let (mid_pos, mid_avail, mid_unpnl, rt_msg, rt_others) = {
             let mut paper = state.paper_portfolio.write().await;
             if epoch_stale(state, expected_epoch) {
                 return reconciled_dirty || state_dirty;
@@ -1048,6 +1131,7 @@ pub(crate) async fn process_symbol_bars_with_options(
                 .find(|p| p.symbol.eq_ignore_ascii_case(sym))
                 .cloned();
             let avail = paper.available_margin_usdt;
+            let unpnl = paper.testnet_unpnl_in_avail;
             let rt_msg = paper.check_realtime_risk_with_spec_opts(
                 sym,
                 latest_price,
@@ -1063,7 +1147,7 @@ pub(crate) async fn process_symbol_bars_with_options(
                         && !paper.open_positions.iter().any(|p| p.symbol.eq_ignore_ascii_case(s))
                 })
                 .collect();
-            (pos, avail, rt_msg, others)
+            (pos, avail, unpnl, rt_msg, others)
         };
         if let Some(msg) = rt_msg {
             state_dirty = true;
@@ -1077,6 +1161,7 @@ pub(crate) async fn process_symbol_bars_with_options(
                 sym,
                 mid_pos.as_ref(),
                 mid_avail,
+                mid_unpnl,
                 last_bar_ts,
                 now_ms,
                 expected_epoch,
@@ -1215,10 +1300,43 @@ async fn handle_testnet_order_failure(
     err: TestnetOrderError,
     prev_pos: Option<&AutoPosition>,
     prev_available_margin: f64,
+    prev_unpnl_in_avail: f64,
     after_pos: &AutoPosition,
     bar_open_time_ms: i64,
     now_ms: i64,
     expected_epoch: Option<u64>,
+) {
+    handle_testnet_order_failure_inner(
+        state,
+        sym,
+        action,
+        err,
+        prev_pos,
+        prev_available_margin,
+        prev_unpnl_in_avail,
+        after_pos,
+        bar_open_time_ms,
+        now_ms,
+        expected_epoch,
+        false,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_testnet_order_failure_inner(
+    state: &Arc<AppCoreState>,
+    sym: &str,
+    action: &str,
+    err: TestnetOrderError,
+    prev_pos: Option<&AutoPosition>,
+    prev_available_margin: f64,
+    prev_unpnl_in_avail: f64,
+    after_pos: &AutoPosition,
+    bar_open_time_ms: i64,
+    now_ms: i64,
+    expected_epoch: Option<u64>,
+    preserve_2r_trade: bool,
 ) {
     state
         .append_strategy_log("ERROR", sym, format!("Testnet 下单失败: {err}"))
@@ -1242,7 +1360,20 @@ async fn handle_testnet_order_failure(
                     return;
                 }
                 if let Some(prev) = prev_pos {
-                    paper.restore_position_snapshot_at(prev, prev_available_margin, now_ms);
+                    if preserve_2r_trade {
+                        paper.restore_position_snapshot_preserving_2r_with_unpnl(
+                            prev,
+                            prev_available_margin,
+                            prev_unpnl_in_avail,
+                        );
+                    } else {
+                        paper.restore_position_snapshot_with_unpnl(
+                            prev,
+                            prev_available_margin,
+                            prev_unpnl_in_avail,
+                            now_ms,
+                        );
+                    }
                 } else {
                     paper.rollback_unfilled_open(sym);
                 }
@@ -1255,8 +1386,19 @@ async fn handle_testnet_order_failure(
                 )
                 .await;
         }
-        TestnetOrderError::StopRejectedCompensated { .. } => {
+        TestnetOrderError::StopRejectedCompensated { close_avg_price, .. } => {
             mark_failed_testnet_bar_action(state, sym, action, bar_open_time_ms).await;
+            let exit_px = close_avg_price
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|&p| p.is_finite() && p > 0.0)
+                .unwrap_or_else(|| {
+                    if after_pos.mark_price.is_finite() && after_pos.mark_price > 0.0 {
+                        after_pos.mark_price
+                    } else {
+                        after_pos.entry_price
+                    }
+                });
             {
                 let mut paper = state.paper_portfolio.write().await;
                 if epoch_stale(state, expected_epoch) {
@@ -1264,7 +1406,7 @@ async fn handle_testnet_order_failure(
                 }
                 paper.close_symbol_position(
                     sym,
-                    after_pos.entry_price,
+                    exit_px,
                     "Testnet 止损挂单失败并已补偿平仓",
                     now_ms,
                 );
@@ -1347,6 +1489,39 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
     now_ms: i64,
     expected_epoch: Option<u64>,
 ) {
+    let prev_unpnl = state.paper_portfolio.read().await.testnet_unpnl_in_avail;
+    sync_paper_action_to_testnet_with_epoch_and_unpnl(
+        state,
+        exec,
+        api_key,
+        api_secret,
+        sym,
+        prev_pos,
+        prev_available_margin,
+        prev_unpnl,
+        spec,
+        bar_open_time_ms,
+        now_ms,
+        expected_epoch,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
+    state: &Arc<AppCoreState>,
+    exec: &TestnetExecutor,
+    api_key: &str,
+    api_secret: &str,
+    sym: &str,
+    prev_pos: Option<&AutoPosition>,
+    prev_available_margin: f64,
+    prev_unpnl_in_avail: f64,
+    spec: &SymbolTradeSpec,
+    bar_open_time_ms: i64,
+    now_ms: i64,
+    expected_epoch: Option<u64>,
+) {
     let _op_guard = state.strategy_op_lock.lock().await;
     if should_abort_testnet_sync(state, expected_epoch).await {
         return;
@@ -1375,6 +1550,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                         )),
                         None,
                         prev_available_margin,
+                        prev_unpnl_in_avail,
                         &pos,
                         bar_open_time_ms,
                         now_ms,
@@ -1397,6 +1573,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                         side: pos.side,
                         qty: pos.qty,
                         stop_price: pos.stop_price,
+                        take_profit_price: pos.take_profit_price,
                         client_order_id: &cid,
                         spec: Some(spec),
                     },
@@ -1448,7 +1625,174 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                         err,
                         None,
                         prev_available_margin,
+                        prev_unpnl_in_avail,
                         &pos,
+                        bar_open_time_ms,
+                        now_ms,
+                        expected_epoch,
+                    )
+                    .await;
+                }
+            }
+        }
+        (Some(prev), Some(after))
+            if !prev.partial_taken && after.partial_taken && after.pyramid_count > prev.pyramid_count =>
+        {
+            // Same-bar 2R partial reduce + pyramid add: execute both legs sequentially instead of net diff!
+            let (half_qty, rem_qty) = compute_partial_2r_split(prev.qty, spec)
+                .unwrap_or((prev.qty * 0.5, prev.qty * 0.5));
+            let cid_2r = format!("bcm_2r_{}_{}", sym.to_lowercase(), now_ms);
+            match exec
+                .reduce_position_with_stop(
+                    api_key,
+                    api_secret,
+                    &TestnetOrderRequest {
+                        symbol: sym,
+                        side: after.side,
+                        qty: half_qty,
+                        stop_price: after.stop_price,
+                        take_profit_price: after.take_profit_price,
+                        client_order_id: &cid_2r,
+                        spec: Some(spec),
+                    },
+                    rem_qty,
+                )
+                .await
+            {
+                Ok(r_2r) => {
+                    state
+                        .append_strategy_log(
+                            "INFO",
+                            sym,
+                            format!(
+                                "Testnet 同柱 2R 减半平仓成交: orderId={}, reduceQty={}",
+                                r_2r.entry_order_id, r_2r.executed_qty
+                            ),
+                        )
+                        .await;
+                    let actual_rem = (prev.qty - r_2r.executed_qty).max(0.0);
+                    let closed_qty = r_2r.executed_qty.min(prev.qty).max(0.0);
+                    let frac = if prev.qty > 0.0 {
+                        (closed_qty / prev.qty).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let released_margin = prev.margin_used_usdt * frac;
+                    let exit_px_2r = if r_2r.avg_price.is_finite() && r_2r.avg_price > 0.0 {
+                        r_2r.avg_price
+                    } else {
+                        after.mark_price
+                    };
+                    let gross_pnl_2r = match prev.side {
+                        bcm_core::PositionSideLabel::Long => {
+                            (exit_px_2r - prev.entry_price) * closed_qty
+                        }
+                        bcm_core::PositionSideLabel::Short => {
+                            (prev.entry_price - exit_px_2r) * closed_qty
+                        }
+                    };
+                    let exit_fee_2r = exit_px_2r * closed_qty * bcm_strategy::TAKER_FEE_RATE;
+                    let post_2r_avail =
+                        (prev_available_margin + released_margin + gross_pnl_2r - exit_fee_2r)
+                            .max(0.0);
+                    let mut post_2r_prev = prev.clone();
+                    post_2r_prev.qty = actual_rem;
+                    post_2r_prev.margin_used_usdt = (prev.margin_used_usdt - released_margin).max(0.0);
+                    post_2r_prev.entry_fee_usdt = prev.entry_fee_usdt * (1.0 - frac);
+                    post_2r_prev.partial_taken = true;
+                    post_2r_prev.stop_price = after.stop_price;
+                    post_2r_prev.take_profit_price = after.take_profit_price;
+
+                    let add_qty = ((after.qty - actual_rem).max(0.0) * 1e10).round() / 1e10;
+                    if add_qty > 1e-9 && !should_abort_testnet_sync(state, expected_epoch).await {
+                        let target_lev = after.leverage.max(1);
+                        let actual_lev = exec
+                            .set_leverage(api_key, api_secret, sym, target_lev)
+                            .await
+                            .unwrap_or(target_lev);
+                        let cid_pyr = format!("bcm_pyr_{}_{}", sym.to_lowercase(), now_ms);
+                        match exec
+                            .place_pyramid_add_with_stop(
+                                api_key,
+                                api_secret,
+                                &TestnetOrderRequest {
+                                    symbol: sym,
+                                    side: after.side,
+                                    qty: add_qty,
+                                    stop_price: after.stop_price,
+                                    take_profit_price: after.take_profit_price,
+                                    client_order_id: &cid_pyr,
+                                    spec: Some(spec),
+                                },
+                                actual_rem,
+                            )
+                            .await
+                        {
+                            Ok(r_pyr) => {
+                                if !epoch_stale(state, expected_epoch) {
+                                    let mut paper = state.paper_portfolio.write().await;
+                                    if !epoch_stale(state, expected_epoch) {
+                                        paper.apply_testnet_pyramid_fill(
+                                            sym,
+                                            &post_2r_prev,
+                                            post_2r_avail,
+                                            r_pyr.executed_qty,
+                                            r_pyr.avg_price,
+                                            actual_lev,
+                                            spec,
+                                        );
+                                    }
+                                }
+                                state
+                                    .append_strategy_log(
+                                        "INFO",
+                                        sym,
+                                        format!(
+                                            "Testnet 同柱加码成交: orderId={}, addQty={}, avgPrice={:.4}",
+                                            r_pyr.entry_order_id, r_pyr.executed_qty, r_pyr.avg_price
+                                        ),
+                                    )
+                                    .await;
+                            }
+                            Err(err) => {
+                                handle_testnet_order_failure_inner(
+                                    state,
+                                    sym,
+                                    "entry",
+                                    err,
+                                    Some(&post_2r_prev),
+                                    post_2r_avail,
+                                    prev_unpnl_in_avail,
+                                    &after,
+                                    bar_open_time_ms,
+                                    now_ms,
+                                    expected_epoch,
+                                    true,
+                                )
+                                .await;
+                            }
+                        }
+                    } else if !epoch_stale(state, expected_epoch) {
+                        let mut paper = state.paper_portfolio.write().await;
+                        if !epoch_stale(state, expected_epoch) {
+                            paper.restore_position_snapshot_preserving_2r_with_unpnl(
+                                &post_2r_prev,
+                                post_2r_avail,
+                                prev_unpnl_in_avail,
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    handle_testnet_order_failure(
+                        state,
+                        sym,
+                        "partial2r",
+                        err,
+                        Some(prev),
+                        prev_available_margin,
+                        prev_unpnl_in_avail,
+                        &after,
                         bar_open_time_ms,
                         now_ms,
                         expected_epoch,
@@ -1471,6 +1815,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                         )),
                         Some(prev),
                         prev_available_margin,
+                        prev_unpnl_in_avail,
                         &after,
                         bar_open_time_ms,
                         now_ms,
@@ -1494,6 +1839,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                         side: after.side,
                         qty: add_qty,
                         stop_price: after.stop_price,
+                        take_profit_price: after.take_profit_price,
                         client_order_id: &cid,
                         spec: Some(spec),
                     },
@@ -1549,6 +1895,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                         err,
                         Some(prev),
                         prev_available_margin,
+                        prev_unpnl_in_avail,
                         &after,
                         bar_open_time_ms,
                         now_ms,
@@ -1570,6 +1917,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                         side: after.side,
                         qty: reduce_qty,
                         stop_price: after.stop_price,
+                        take_profit_price: after.take_profit_price,
                         client_order_id: &cid,
                         spec: Some(spec),
                     },
@@ -1597,6 +1945,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                         err,
                         Some(prev),
                         prev_available_margin,
+                        prev_unpnl_in_avail,
                         &after,
                         bar_open_time_ms,
                         now_ms,
@@ -1617,6 +1966,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                         side: after.side,
                         qty: after.qty,
                         stop_price: after.stop_price,
+                        take_profit_price: after.take_profit_price,
                         client_order_id: &cid,
                         spec: Some(spec),
                     },
@@ -1643,6 +1993,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                         err,
                         Some(prev),
                         prev_available_margin,
+                        prev_unpnl_in_avail,
                         &after,
                         bar_open_time_ms,
                         now_ms,
@@ -1666,14 +2017,19 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
                 }
                 Err(err) => {
                     state
-                        .append_strategy_log("ERROR", sym, format!("Testnet 平仓同步失败: {err}"))
+                        .append_strategy_log(
+                            "ERROR",
+                            sym,
+                            format!("Testnet 平仓同步失败，已加入待重试平仓队列（不波及其他持仓）: {err}"),
+                        )
                         .await;
                     if !epoch_stale(state, expected_epoch) {
                         let mut paper = state.paper_portfolio.write().await;
                         if !epoch_stale(state, expected_epoch) {
-                            paper.trigger_circuit_breaker(format!(
-                                "Testnet {sym} 平仓同步失败，请核对测试网持仓: {err}"
-                            ));
+                            let upper = sym.to_ascii_uppercase();
+                            if !paper.pending_testnet_closes.contains(&upper) {
+                                paper.pending_testnet_closes.push(upper);
+                            }
                         }
                     }
                 }
@@ -1684,15 +2040,23 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch(
 }
 
 pub async fn run_meme_radar_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
+    run_meme_radar_cycle_with_urls(Some(app), state, None, None, None).await;
+}
+
+pub(crate) async fn run_meme_radar_cycle_with_urls(
+    app: Option<&AppHandle>,
+    state: &Arc<AppCoreState>,
+    dex_base: Option<&str>,
+    rugcheck_base: Option<&str>,
+    goplus_base: Option<&str>,
+) {
     if state.is_sandbox() {
         return;
     }
     let _cycle_guard = state.meme_cycle_lock.lock().await;
     let start_epoch = state.meme_epoch.load(Ordering::SeqCst);
     let cfg = state.meme_sniper_config.read().await.clone().sanitize();
-    if !cfg.auto_scan_enabled {
-        return;
-    }
+    let price_pairs = state.meme_open_price_pairs().await;
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -1701,13 +2065,55 @@ pub async fn run_meme_radar_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
         .get_settings_sync()
         .map(|s| s.proxy_mode)
         .unwrap_or_default();
-    let price_pairs = state.meme_open_price_pairs().await;
+
+    if !cfg.auto_scan_enabled {
+        if price_pairs.is_empty() {
+            return;
+        }
+        let price_map = match dex_base {
+            Some(base) => {
+                fetch_token_prices_usd_with_base_url_and_proxy(&price_pairs, base, &proxy_mode).await
+            }
+            None => fetch_token_prices_usd_with_proxy(&price_pairs, &proxy_mode).await,
+        };
+        if state.meme_epoch.load(Ordering::SeqCst) != start_epoch {
+            return;
+        }
+        match state
+            .apply_meme_mtm_only_outcome(price_map, now_ms, Some(start_epoch))
+            .await
+        {
+            Ok(true) => {
+                if let Some(handle) = app {
+                    let snapshot = state.get_meme_radar_dashboard_state().await;
+                    let _ = handle.emit("meme-radar-updated", &snapshot);
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("[bcm-app] meme_radar_cycle mtm-only error: {err}");
+            }
+        }
+        return;
+    }
+
     let price_map = if price_pairs.is_empty() {
         HashMap::new()
     } else {
-        fetch_token_prices_usd_with_proxy(&price_pairs, &proxy_mode).await
+        match dex_base {
+            Some(base) => {
+                fetch_token_prices_usd_with_base_url_and_proxy(&price_pairs, base, &proxy_mode).await
+            }
+            None => fetch_token_prices_usd_with_proxy(&price_pairs, &proxy_mode).await,
+        }
     };
-    let scan_res = scan_golden_dogs_with_proxy(cfg.chain, &cfg, now_ms, &proxy_mode).await;
+    let scan_res = match (dex_base, rugcheck_base, goplus_base) {
+        (Some(d), Some(r), Some(g)) => {
+            scan_golden_dogs_with_base_urls_and_proxy(cfg.chain, &cfg, now_ms, d, r, g, &proxy_mode)
+                .await
+        }
+        _ => scan_golden_dogs_with_proxy(cfg.chain, &cfg, now_ms, &proxy_mode).await,
+    };
     if state.meme_epoch.load(Ordering::SeqCst) != start_epoch {
         return;
     }
@@ -1717,8 +2123,10 @@ pub async fn run_meme_radar_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
     {
         eprintln!("[bcm-app] meme_radar_cycle outcome error: {err}");
     }
-    let snapshot = state.get_meme_radar_dashboard_state().await;
-    let _ = app.emit("meme-radar-updated", &snapshot);
+    if let Some(handle) = app {
+        let snapshot = state.get_meme_radar_dashboard_state().await;
+        let _ = handle.emit("meme-radar-updated", &snapshot);
+    }
 }
 
 #[cfg(test)]
@@ -3039,6 +3447,321 @@ mod tests {
         assert!(
             !should_skip_failed_testnet_bar_action(&state, "BTCUSDT", "partial2r", 55 * 900_000).await,
             "entry/pyramid failure must NOT block 2R partial TP"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_meme_radar_mtm_runs_when_auto_scan_disabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        let sol_mint = "MockMintSo1ana11111111111111111111111111111";
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let body = if line.contains("/tokens/v1/solana/") {
+                        format!(
+                            r#"[{{"chainId":"solana","baseToken":{{"address":"{sol_mint}","symbol":"SOLM","name":"SolMeme"}},"priceUsd":"0.0025","liquidity":{{"usd":50000.0}}}}]"#
+                        )
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        {
+            let mut cfg = state.meme_sniper_config.write().await;
+            cfg.auto_scan_enabled = false;
+            cfg.double_take_half = true;
+            cfg.stop_loss_pct = 20.0;
+        }
+        {
+            let mut mp = state.meme_sniper_portfolio.write().await;
+            mp.open_positions.push(bcm_strategy::PaperMemePosition {
+                id: "pos-meme-1".into(),
+                chain: "solana".into(),
+                token_address: sol_mint.into(),
+                symbol: "SOLM".into(),
+                name: "SolMeme".into(),
+                entry_price_usd: 0.001,
+                current_price_usd: 0.001,
+                qty: 20_000.0,
+                cost_usdt: 20.0,
+                realized_usdt: 0.0,
+                doubled_principal_out: false,
+                stop_loss_price_usd: 0.0008,
+                buy_tax_pct: 0.0,
+                sell_tax_pct: 0.0,
+                unrealized_pnl_usdt: 0.0,
+                unrealized_pnl_pct: 0.0,
+                dex_url: "https://dexscreener.com/solana/mock".into(),
+                opened_at_ms: 1_000,
+            });
+            mp.recompute_equity();
+        }
+
+        let base = format!("http://{addr}");
+        run_meme_radar_cycle_with_urls(None, &state, Some(&base), Some(&base), Some(&base)).await;
+
+        {
+            let recorded = requests.lock().unwrap();
+            assert!(
+                recorded.iter().any(|r| r.contains("/tokens/v1/solana/")),
+                "expected MTM price lookup even with auto_scan_enabled=false: {recorded:?}"
+            );
+            assert!(
+                !recorded.iter().any(|r| r.contains("/token-boosts/")),
+                "must NOT scan new boosts when auto_scan_enabled=false: {recorded:?}"
+            );
+        }
+
+        let mp = state.meme_sniper_portfolio.read().await;
+        assert_eq!(mp.open_positions.len(), 1);
+        assert!(
+            mp.open_positions[0].doubled_principal_out,
+            "expected 2x principal out to fire when auto_scan_enabled=false"
+        );
+        assert!((mp.open_positions[0].current_price_usd - 0.0025).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn test_worker_single_symbol_close_failure_queues_retry_without_global_circuit_breaker() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"code":-1000,"msg":"close failed temporarily"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        {
+            let mut cfg = state.strategy_config.write().await;
+            cfg.auto_enabled = true;
+            cfg.mode = ExecutionMode::BinanceTestnet;
+        }
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.available_margin_usdt = 1_000.0;
+            // Only ETHUSDT remains open after BTCUSDT was closed locally in PaperPortfolio
+            paper.open_positions.push(sample_position("ETHUSDT"));
+            paper.refresh_equity();
+        }
+
+        let prev_btc = sample_position("BTCUSDT");
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let spec = default_symbol_trade_spec("BTCUSDT");
+
+        sync_paper_action_to_testnet(
+            &state,
+            &exec,
+            "k",
+            "s",
+            "BTCUSDT",
+            Some(&prev_btc),
+            1_000.0,
+            &spec,
+            900_000,
+            3_000,
+        )
+        .await;
+
+        assert!(state.strategy_config.read().await.auto_enabled);
+        let paper = state.paper_portfolio.read().await;
+        assert!(!paper.kill_switch_triggered);
+        assert!(paper.circuit_breaker_reason.is_none());
+        assert_eq!(paper.pending_testnet_closes, vec!["BTCUSDT".to_string()]);
+        assert!(
+            paper.open_positions.iter().any(|p| p.symbol == "ETHUSDT"),
+            "other open positions must remain untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_worker_closed_bar_respects_close_time_le_now_and_same_bar_2r_pyramid_sync() {
+        // Part A: close_time_ms > now_ms must NOT evaluate the unclosed candle even if is_closed == true
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        let fc = state.futures_client().await;
+        let cfg = StrategyConfig {
+            auto_enabled: true,
+            mode: ExecutionMode::Paper,
+            preset: bcm_strategy::StrategyPreset::TrendBreakout,
+            symbols: vec!["BTCUSDT".into()],
+            ..Default::default()
+        };
+        let mut bars = Vec::new();
+        for i in 0..54 {
+            bars.push(KlineBar {
+                open_time_ms: i * 900_000,
+                close_time_ms: (i + 1) * 900_000 - 1,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.5,
+                volume: 100.0,
+                quote_volume: 10_000.0,
+                is_closed: true,
+            });
+        }
+        let future_close_ts = 54 * 900_000 + 5_000;
+        bars[53].close_time_ms = future_close_ts;
+        let dirty_early = process_symbol_bars(
+            &state,
+            &fc,
+            "BTCUSDT",
+            &bars,
+            &cfg,
+            None,
+            None,
+            None,
+            future_close_ts - 1_000,
+        )
+        .await;
+        assert!(!dirty_early, "bar with close_time_ms > now_ms must be treated as unclosed");
+        assert!(
+            !state.paper_portfolio.read().await.has_processed_bar("BTCUSDT", 53 * 900_000),
+            "unclosed bar timestamp must not be marked processed"
+        );
+
+        let dirty_ready = process_symbol_bars(
+            &state,
+            &fc,
+            "BTCUSDT",
+            &bars,
+            &cfg,
+            None,
+            None,
+            None,
+            future_close_ts,
+        )
+        .await;
+        assert!(dirty_ready);
+        assert!(
+            state.paper_portfolio.read().await.has_processed_bar("BTCUSDT", 53 * 900_000),
+            "bar with close_time_ms <= now_ms must be processed"
+        );
+
+        // Part B: same-bar 2R partial reduce + pyramid add sequentially dispatches BOTH orders + TAKE_PROFIT_MARKET
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let body = if line.contains("POST /fapi/v1/leverage") {
+                        r#"{"leverage":5,"symbol":"BTCUSDT"}"#
+                    } else if line.contains("type=STOP_MARKET") {
+                        r#"{"orderId":9102}"#
+                    } else if line.contains("type=TAKE_PROFIT_MARKET") {
+                        r#"{"orderId":9103}"#
+                    } else if line.contains("reduceOnly=true") {
+                        r#"{"orderId":9101,"status":"FILLED","executedQty":"0.050","avgPrice":"110.0"}"#
+                    } else {
+                        r#"{"orderId":9104,"status":"FILLED","executedQty":"0.030","avgPrice":"110.0"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state2 = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        {
+            let mut cfg2 = state2.strategy_config.write().await;
+            cfg2.auto_enabled = true;
+            cfg2.mode = ExecutionMode::BinanceTestnet;
+        }
+        let mut prev_pos = sample_position("BTCUSDT");
+        prev_pos.entry_price = 100.0;
+        prev_pos.mark_price = 110.0;
+        prev_pos.stop_price = 90.0;
+        prev_pos.qty = 0.100;
+        prev_pos.leverage = 5;
+        prev_pos.margin_used_usdt = 2.0;
+        prev_pos.partial_taken = false;
+        prev_pos.pyramid_count = 0;
+
+        let mut after_pos = prev_pos.clone();
+        after_pos.partial_taken = true;
+        after_pos.pyramid_count = 1;
+        after_pos.stop_price = 100.5;
+        after_pos.qty = 0.080; // 0.100 - 0.050 (2R) + 0.030 (pyramid)
+        after_pos.take_profit_price = Some(130.0);
+
+        {
+            let mut paper = state2.paper_portfolio.write().await;
+            paper.available_margin_usdt = 100.0;
+            paper.open_positions.push(after_pos);
+            paper.refresh_equity();
+        }
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let spec = default_symbol_trade_spec("BTCUSDT");
+
+        sync_paper_action_to_testnet(
+            &state2,
+            &exec,
+            "k",
+            "s",
+            "BTCUSDT",
+            Some(&prev_pos),
+            100.0,
+            &spec,
+            900_000,
+            5_000,
+        )
+        .await;
+
+        let recorded = requests.lock().unwrap();
+        let reduce_idx = recorded
+            .iter()
+            .position(|l| l.contains("newClientOrderId=bcm_2r_"))
+            .expect("expected 2R reduce request");
+        let pyr_idx = recorded
+            .iter()
+            .position(|l| l.contains("newClientOrderId=bcm_pyr_"))
+            .expect("expected sequential pyramid request");
+        assert!(reduce_idx < pyr_idx, "2R reduce must precede pyramid add: {recorded:?}");
+        assert!(
+            recorded.iter().any(|l| l.contains("type=TAKE_PROFIT_MARKET")),
+            "expected TAKE_PROFIT_MARKET order placement when take_profit_price is Some: {recorded:?}"
         );
     }
 }
