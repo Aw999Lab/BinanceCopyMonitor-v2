@@ -23,6 +23,7 @@ import { HelpTip, dismissHelpTips } from '../../design-system/HelpTip';
 import { canvasFont } from '../../design-system/fonts';
 import { getLruMapEntry, setLruMapEntry } from '../../utils/lruCache';
 import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
+import { copyTextToClipboard } from '../../utils/clipboard';
 import { prefersReducedMotion } from '../../utils/scroll';
 import {
   DepthAskOnlyIcon,
@@ -57,6 +58,7 @@ import {
   summarizeOutOfViewportTraderOverlays,
   type TraderAxisTagLayout,
   type TraderOverlayPillInput,
+  type TraderOverlayPillLayout,
 } from './traderOverlayLayout';
 import {
   type AxisBadgeRange,
@@ -322,18 +324,47 @@ function getClampedDevicePixelRatio(): number {
   return Math.min(3, Math.max(1, raw));
 }
 
+export function snapToDevicePixel(v: number, dpr: number): number {
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return Math.round(v * safeDpr) / safeDpr;
+}
+
+export function snapStrokeToDevicePixel(v: number, dpr: number, lineWidth = 1): number {
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const physW = Math.round(lineWidth * safeDpr);
+  if (physW % 2 === 1) {
+    return (Math.floor(v * safeDpr) + 0.5) / safeDpr;
+  }
+  return Math.round(v * safeDpr) / safeDpr;
+}
+
 function syncCanvasSize(
   cvs: HTMLCanvasElement,
   width: number,
   height: number,
   dpr: number,
-): number {
+  pixelWidth?: number,
+  pixelHeight?: number,
+): { safeDpr: number; scaleX: number; scaleY: number } {
   const safeDpr = Number.isFinite(dpr) && dpr > 0 ? Math.min(3, Math.max(1, dpr)) : 1;
-  const targetW = Math.max(1, Math.round(width * safeDpr));
-  const targetH = Math.max(1, Math.round(height * safeDpr));
+  const targetW =
+    pixelWidth && Number.isFinite(pixelWidth) && pixelWidth > 0
+      ? Math.max(1, Math.round(pixelWidth))
+      : Math.max(1, Math.round(width * safeDpr));
+  const targetH =
+    pixelHeight && Number.isFinite(pixelHeight) && pixelHeight > 0
+      ? Math.max(1, Math.round(pixelHeight))
+      : Math.max(1, Math.round(height * safeDpr));
   if (cvs.width !== targetW) cvs.width = targetW;
   if (cvs.height !== targetH) cvs.height = targetH;
-  return safeDpr;
+  const hasExplicitPixels =
+    Boolean(pixelWidth && Number.isFinite(pixelWidth) && pixelWidth > 0 && width > 0) &&
+    Boolean(pixelHeight && Number.isFinite(pixelHeight) && pixelHeight > 0 && height > 0);
+  return {
+    safeDpr,
+    scaleX: hasExplicitPixels ? cvs.width / width : safeDpr,
+    scaleY: hasExplicitPixels ? cvs.height / height : safeDpr,
+  };
 }
 
 function prepareHiDpiCanvas(
@@ -342,14 +373,16 @@ function prepareHiDpiCanvas(
   width: number,
   height: number,
   dpr: number,
+  pixelWidth?: number,
+  pixelHeight?: number,
 ) {
-  const safeDpr = syncCanvasSize(cvs, width, height, dpr);
+  const { scaleX, scaleY } = syncCanvasSize(cvs, width, height, dpr, pixelWidth, pixelHeight);
   if (typeof ctx.setTransform === 'function') {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     if (typeof ctx.clearRect === 'function') {
       ctx.clearRect(0, 0, cvs.width, cvs.height);
     }
-    ctx.setTransform(safeDpr, 0, 0, safeDpr, 0, 0);
+    ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
   } else if (typeof ctx.clearRect === 'function') {
     ctx.clearRect(0, 0, width, height);
   }
@@ -381,7 +414,8 @@ function drawRoundedPillFrame(
 
 function getDefaultChartHeight(): number {
   if (typeof window === 'undefined') return 400;
-  if (window.innerWidth <= 767) return 300;
+  if (window.innerWidth <= 480) return 390;
+  if (window.innerWidth <= 767) return 340;
   if (window.innerHeight <= 760) return 320;
   return 400;
 }
@@ -420,16 +454,21 @@ export function computeChartFrame(width: number, height: number, ohlcHudHeight =
   const plotW = Math.max(120, width - axisW);
   const { candlePlotW, rightGutterW } = computeChartPlotGeometry(plotW);
   // Reserve dynamic top clearance while ensuring topPad + plotH + volH + bottomPad never overflows height
-  const baseTopPad = width < 460 ? 66 : 42;
+  const baseTopPad = ohlcHudHeight > 0 ? 42 : width <= 480 ? 52 : 42;
   const bottomPad = 18;
   const desiredTopPad = Math.max(
     baseTopPad,
-    ohlcHudHeight > 0 ? Math.ceil(ohlcHudHeight) + 12 : baseTopPad,
+    ohlcHudHeight > 0 ? Math.ceil(ohlcHudHeight) + 10 : baseTopPad,
   );
   const maxTopPad = Math.max(24, height - bottomPad - 130);
   const topPad = Math.min(desiredTopPad, maxTopPad);
   const remainingH = Math.max(120, height - topPad - bottomPad);
-  const volH = remainingH < 210 ? Math.max(36, Math.round(remainingH * 0.22)) : 68;
+  const volH =
+    remainingH < 210
+      ? Math.max(36, Math.round(remainingH * 0.22))
+      : width <= 480
+        ? 56
+        : 68;
   const plotH = Math.max(84, remainingH - volH);
   const plotBot = topPad + plotH;
   return { axisW, plotW, candlePlotW, rightGutterW, topPad, volH, plotH, plotBot };
@@ -1055,7 +1094,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
   onNavigateCopy,
   onOpenDrawer,
 }: CopySizerColumnProps) {
-  const [copiedQty, setCopiedQty] = useState(false);
+  const [copyQtyState, setCopyQtyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const copiedQtyTimerRef = useRef<number | null>(null);
 
   useEffect(() => () => {
@@ -1071,14 +1110,10 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
 
   const handleCopySuggestedQty = async () => {
     if (!suggestedQtyNumStr) return;
-    try {
-      await navigator.clipboard?.writeText(suggestedQtyNumStr);
-      setCopiedQty(true);
-      if (copiedQtyTimerRef.current !== null) window.clearTimeout(copiedQtyTimerRef.current);
-      copiedQtyTimerRef.current = window.setTimeout(() => setCopiedQty(false), 1800);
-    } catch {
-      // ignore clipboard errors
-    }
+    const ok = await copyTextToClipboard(suggestedQtyNumStr);
+    setCopyQtyState(ok ? 'copied' : 'failed');
+    if (copiedQtyTimerRef.current !== null) window.clearTimeout(copiedQtyTimerRef.current);
+    copiedQtyTimerRef.current = window.setTimeout(() => setCopyQtyState('idle'), ok ? 1800 : 2600);
   };
 
   return (
@@ -1346,9 +1381,11 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
                 type="button"
                 className="bn-tiny-btn"
                 aria-label="复制建议开仓数量"
+                title={copyQtyState === 'failed' ? '无法访问剪贴板，请手动选中数量复制' : '复制建议开仓数量'}
+                style={copyQtyState === 'failed' ? { color: 'var(--color-Sell)', borderColor: 'var(--color-Sell)' } : undefined}
                 onClick={() => void handleCopySuggestedQty()}
               >
-                {copiedQty ? '已复制' : '复制'}
+                {copyQtyState === 'copied' ? '已复制' : copyQtyState === 'failed' ? '复制失败' : '复制'}
               </button>
             )}
           </span>
@@ -2269,6 +2306,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const ohlcOverlayRef = useRef<HTMLDivElement | null>(null);
   const symSearchInputRef = useRef<HTMLInputElement | null>(null);
   const traderAxisTagsRef = useRef<TraderAxisTagLayout[]>([]);
+  const baseTraderPillsRef = useRef<TraderOverlayPillLayout[]>([]);
+  const baseExtremeLabelsRef = useRef<
+    Array<{ text: string; x: number; y: number; tw: number; color: string }>
+  >([]);
+  const wheelAccumRef = useRef<number>(0);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
   const baseCanvasDrawnTailRef = useRef<KlineBar | null>(null);
   const touchDragRef = useRef<{ active: boolean; startX: number; startOffset: number }>({
     active: false,
@@ -2282,6 +2325,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const [chartViewportSize, setChartViewportSize] = useState<{
     width: number;
     height: number;
+    pixelWidth?: number;
+    pixelHeight?: number;
+    pixelDpr?: number;
   } | null>(null);
   const visibleCountRef = useRef<number>(visibleCount);
   visibleCountRef.current = visibleCount;
@@ -3350,7 +3396,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const chartScale = useMemo(() => {
     if (baseScaleBars.length === 0) return null;
     return computeChartScale({
-      width: chartViewportSize?.width || 760,
+      width: chartViewportSize?.width || canvasRef.current?.clientWidth || 760,
       height: effectiveChartHeight,
       ohlcHudHeight,
       visibleBars: baseScaleBars,
@@ -3404,32 +3450,84 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   useEffect(() => {
     const cvs = canvasRef.current;
     if (!cvs) return;
-    const updateSize = (nextW: number, nextH: number) => {
-      const w = Math.round(nextW);
-      const h = Math.round(nextH);
-      if (w <= 0 || h <= 0) return;
-      setChartViewportSize((prev) =>
-        prev && prev.width === w && prev.height === h ? prev : { width: w, height: h },
-      );
-    };
-      if (typeof ResizeObserver !== 'undefined') {
-        const observer = new ResizeObserver((entries) => {
-          const entry = entries[0];
-          if (!entry) return;
-          updateSize(entry.contentRect.width, entry.contentRect.height);
-        });
-        observer.observe(cvs);
-        const rect = cvs.getBoundingClientRect?.();
-        updateSize(cvs.clientWidth || rect?.width || 0, cvs.clientHeight || rect?.height || 0);
-        return () => observer.disconnect();
+    let rafId: number | null = null;
+    const updateSize = (
+      nextW: number,
+      nextH: number,
+      pixelW?: number,
+      pixelH?: number,
+    ) => {
+      if (!Number.isFinite(nextW) || !Number.isFinite(nextH) || nextW <= 0 || nextH <= 0) {
+        return;
       }
-      const onResize = () => {
-        const rect = cvs.getBoundingClientRect?.();
-        updateSize(cvs.clientWidth || rect?.width || 0, cvs.clientHeight || rect?.height || 0);
+      const rawDpr =
+        typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+          ? window.devicePixelRatio
+          : 1;
+      const nextDpr = getClampedDevicePixelRatio();
+      const canUsePhysicalBox = Math.abs(rawDpr - nextDpr) < 1e-6;
+      const nextPixW =
+        canUsePhysicalBox && pixelW && Number.isFinite(pixelW) && pixelW > 0
+          ? Math.round(pixelW)
+          : undefined;
+      const nextPixH =
+        canUsePhysicalBox && pixelH && Number.isFinite(pixelH) && pixelH > 0
+          ? Math.round(pixelH)
+          : undefined;
+      const pixDpr = nextPixW && nextPixH ? nextDpr : undefined;
+      setChartViewportSize((prev) =>
+        prev &&
+        prev.width === nextW &&
+        prev.height === nextH &&
+        prev.pixelWidth === nextPixW &&
+        prev.pixelHeight === nextPixH &&
+        prev.pixelDpr === pixDpr
+          ? prev
+          : {
+              width: nextW,
+              height: nextH,
+              pixelWidth: nextPixW,
+              pixelHeight: nextPixH,
+              pixelDpr: pixDpr,
+            },
+      );
+      setDevicePixelRatio((prev) => (prev === nextDpr ? prev : nextDpr));
+    };
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        const dpBox = entry.devicePixelContentBoxSize?.[0];
+        const nextW = entry.contentRect.width;
+        const nextH = entry.contentRect.height;
+        const pixW = dpBox?.inlineSize;
+        const pixH = dpBox?.blockSize;
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          updateSize(nextW, nextH, pixW, pixH);
+        });
+      });
+      observer.observe(cvs);
+      const rect = cvs.getBoundingClientRect?.();
+      updateSize(rect?.width || cvs.clientWidth || 0, rect?.height || cvs.clientHeight || 0);
+      return () => {
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        observer.disconnect();
       };
-      onResize();
+    }
+
+    const onResize = () => {
+      const rect = cvs.getBoundingClientRect?.();
+      updateSize(rect?.width || cvs.clientWidth || 0, rect?.height || cvs.clientHeight || 0);
+    };
+    onResize();
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', onResize);
+    };
   }, []);
 
   useEffect(() => {
@@ -3438,57 +3536,86 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       setOhlcHudHeight(0);
       return;
     }
+    let rafId: number | null = null;
     const measure = () => {
       const h = Math.round(hud.getBoundingClientRect().height || hud.clientHeight || 0);
       setOhlcHudHeight((prev) => (prev === h ? prev : h));
     };
     measure();
     if (typeof ResizeObserver !== 'undefined') {
-      const observer = new ResizeObserver(measure);
+      const observer = new ResizeObserver(() => {
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          measure();
+        });
+      });
       observer.observe(hud);
-      return () => observer.disconnect();
+      return () => {
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        observer.disconnect();
+      };
     }
     window.addEventListener('resize', measure);
-    return () => window.removeEventListener('resize', measure);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', measure);
+    };
   }, [Boolean(inspectedBar), chartViewportSize?.width]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    let removeMediaListener: (() => void) | undefined;
+    let removeMediaListeners: Array<() => void> = [];
+
+    const syncDpr = () => {
+      const next = getClampedDevicePixelRatio();
+      setDevicePixelRatio((prev) => (prev === next ? prev : next));
+    };
+
+    const addMqlListener = (query: string, onChange: () => void): MediaQueryList | null => {
+      const mql = window.matchMedia(query);
+      if (!mql) return null;
+      if (typeof mql.addEventListener === 'function') {
+        mql.addEventListener('change', onChange);
+        removeMediaListeners.push(() => mql.removeEventListener('change', onChange));
+      } else if (typeof mql.addListener === 'function') {
+        mql.addListener(onChange);
+        removeMediaListeners.push(() => mql.removeListener(onChange));
+      }
+      return mql;
+    };
 
     const subscribeCurrentDpr = () => {
-      removeMediaListener?.();
-      removeMediaListener = undefined;
+      for (const cleanup of removeMediaListeners) cleanup();
+      removeMediaListeners = [];
       if (typeof window.matchMedia !== 'function') return;
       const rawDpr =
         Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
           ? window.devicePixelRatio
           : 1;
-      const mql = window.matchMedia(`(resolution: ${rawDpr}dppx)`);
-      if (!mql) return;
       const handleDprChange = () => {
-        const next = getClampedDevicePixelRatio();
-        setDevicePixelRatio((prev) => (prev === next ? prev : next));
+        syncDpr();
         subscribeCurrentDpr();
       };
-      if (typeof mql.addEventListener === 'function') {
-        mql.addEventListener('change', handleDprChange);
-        removeMediaListener = () => mql.removeEventListener('change', handleDprChange);
-      } else if (typeof mql.addListener === 'function') {
-        mql.addListener(handleDprChange);
-        removeMediaListener = () => mql.removeListener(handleDprChange);
+      const exactMql = addMqlListener(`(resolution: ${rawDpr}dppx)`, handleDprChange);
+      // Fractional Windows DPI (125%/150%/175%) can cause float64 vs CSS float32 mismatch where
+      // exact `(resolution: ...dppx)` initializes with `matches === false` and never fires change.
+      if (exactMql && !exactMql.matches) {
+        const lo = Math.max(0.5, rawDpr - 0.01).toFixed(3);
+        const hi = (rawDpr + 0.01).toFixed(3);
+        addMqlListener(`(min-resolution: ${lo}dppx) and (max-resolution: ${hi}dppx)`, handleDprChange);
       }
     };
 
     subscribeCurrentDpr();
-    const onResize = () => {
-      const next = getClampedDevicePixelRatio();
-      setDevicePixelRatio((prev) => (prev === next ? prev : next));
-    };
-    window.addEventListener('resize', onResize);
+    window.addEventListener('resize', syncDpr);
+    window.addEventListener('focus', syncDpr);
+    window.visualViewport?.addEventListener('resize', syncDpr);
     return () => {
-      removeMediaListener?.();
-      window.removeEventListener('resize', onResize);
+      for (const cleanup of removeMediaListeners) cleanup();
+      window.removeEventListener('resize', syncDpr);
+      window.removeEventListener('focus', syncDpr);
+      window.visualViewport?.removeEventListener('resize', syncDpr);
     };
   }, []);
 
@@ -3514,7 +3641,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
       if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
       if (document.documentElement.classList.contains('bn-drawer-open')) return;
-      if (document.querySelector('[role="dialog"]')) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
 
       if (isEditableElement(ev.target as Element | null) || isEditableElement(document.activeElement)) {
         return;
@@ -3560,6 +3687,28 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       if (ev.key === '-' || ev.key === '_') {
         ev.preventDefault();
         setVisibleCount((prev) => Math.min(200, prev + 10));
+        return;
+      }
+
+      if (ev.key === 'End') {
+        ev.preventDefault();
+        setPanOffset(0);
+        return;
+      }
+
+      if (ev.key === '0') {
+        ev.preventDefault();
+        setPanOffset(0);
+        setVisibleCount(80);
+        return;
+      }
+
+      if (ev.key >= '1' && ev.key <= '6') {
+        const tf = FUTURES_INTERVALS[Number(ev.key) - 1];
+        if (tf) {
+          ev.preventDefault();
+          setInterval(tf);
+        }
       }
     };
 
@@ -3582,7 +3731,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       const width = chartViewportSize?.width || cvs.clientWidth || 760;
       const height = chartViewportSize?.height || cvs.clientHeight || getDefaultChartHeight();
-      prepareHiDpiCanvas(cvs, ctx, width, height, devicePixelRatio);
+      const dpr = devicePixelRatio;
+      const useMeasuredPixels = chartViewportSize?.pixelDpr === dpr;
+      prepareHiDpiCanvas(
+        cvs,
+        ctx,
+        width,
+        height,
+        dpr,
+        useMeasuredPixels ? chartViewportSize?.pixelWidth : undefined,
+        useMeasuredPixels ? chartViewportSize?.pixelHeight : undefined,
+      );
 
       const isLight = settings.theme === 'Light';
       ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
@@ -3594,19 +3753,20 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         ohlcHudHeight,
       );
 
-      // Grid lines
+      // Grid lines (snapped to physical pixel centers)
       ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(193,204,219,0.07)';
       ctx.lineWidth = 1;
       for (let i = 0; i <= 4; i += 1) {
-        const y = topPad + (plotH / 4) * i;
+        const y = snapStrokeToDevicePixel(topPad + (plotH / 4) * i, dpr, 1);
         ctx.beginPath();
         ctx.moveTo(0, y);
         ctx.lineTo(plotW, y);
         ctx.stroke();
       }
+      const plotWStroke = snapStrokeToDevicePixel(plotW, dpr, 1);
       ctx.beginPath();
-      ctx.moveTo(plotW, 0);
-      ctx.lineTo(plotW, height);
+      ctx.moveTo(plotWStroke, 0);
+      ctx.lineTo(plotWStroke, height);
       ctx.stroke();
 
       const { tailBar: latestTail, tailMa7: curTailMa7, tailMa25: curTailMa25, tailMa99: curTailMa99 } =
@@ -3617,6 +3777,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       if (drawBars.length === 0 || !chartScale) {
         traderAxisTagsRef.current = [];
+        baseTraderPillsRef.current = [];
+        baseExtremeLabelsRef.current = [];
         ctx.fillStyle = isLight ? '#5E6673' : '#96A0AD';
         ctx.font = canvasFont(12);
         ctx.fillText(
@@ -3631,7 +3793,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const totalSlots = Math.max(1, drawBars.length);
       const slotW = candlePlotW / totalSlots;
       const bodyW = Math.max(2, Math.min(14, slotW * 0.68));
-      const volBaseY = plotBot + volH - 4;
+      const volBaseY = snapToDevicePixel(plotBot + volH - 4, dpr);
 
       // Volume bars
       const maxVol = Math.max(1e-9, baseMaxVol);
@@ -3640,8 +3802,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         const bull = b.close >= b.open;
         const cx = i * slotW + slotW * 0.5;
         const vh = (b.volume / maxVol) * (volH - 8);
+        const bx = snapToDevicePixel(cx - bodyW / 2, dpr);
+        const bw = Math.min(14, Math.max(2, snapToDevicePixel(cx + bodyW / 2, dpr) - bx));
+        const by = snapToDevicePixel(volBaseY - vh, dpr);
+        const bh = Math.max(0, volBaseY - by);
         ctx.fillStyle = bull ? 'rgba(46,189,133,0.38)' : 'rgba(246,70,93,0.38)';
-        ctx.fillRect(cx - bodyW / 2, volBaseY - vh, bodyW, vh);
+        ctx.fillRect(bx, by, bw, bh);
       }
 
       // Bottom time axis ticks
@@ -3674,28 +3840,35 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         const bull = b.close >= b.open;
         const color = bull ? '#2EBD85' : '#F6465D';
         const cx = i * slotW + slotW * 0.5;
-        const yHigh = priceToY(b.high);
-        const yLow = priceToY(b.low);
+        const cxStroke = snapStrokeToDevicePixel(cx, dpr, 1);
+        const yHigh = snapToDevicePixel(priceToY(b.high), dpr);
+        const yLow = snapToDevicePixel(priceToY(b.low), dpr);
         const yOpen = priceToY(b.open);
         const yClose = priceToY(b.close);
         ctx.strokeStyle = color;
         ctx.fillStyle = color;
+        ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(cx, yHigh);
-        ctx.lineTo(cx, yLow);
+        ctx.moveTo(cxStroke, yHigh);
+        ctx.lineTo(cxStroke, yLow);
         ctx.stroke();
-        const top = Math.min(yOpen, yClose);
-        const h = Math.max(1.5, Math.abs(yClose - yOpen));
-        ctx.fillRect(cx - bodyW / 2, top, bodyW, h);
+        const rawTop = Math.min(yOpen, yClose);
+        const rawBot = Math.max(yOpen, yClose);
+        const bx = snapToDevicePixel(cx - bodyW / 2, dpr);
+        const bw = Math.min(14, Math.max(2, snapToDevicePixel(cx + bodyW / 2, dpr) - bx));
+        const by = snapToDevicePixel(rawTop, dpr);
+        const bh = Math.max(1.5, snapToDevicePixel(rawBot, dpr) - by);
+        ctx.fillRect(bx, by, bw, bh);
         obstacles.push({
-          x1: cx - bodyW / 2 - 2,
-          x2: cx + bodyW / 2 + 2,
+          x1: bx - 2,
+          x2: bx + bw + 2,
           y1: Math.min(yHigh, yLow) - 2,
           y2: Math.max(yHigh, yLow) + 2,
         });
       }
 
       // Visible High / Low extreme markers inside candlePlotW
+      baseExtremeLabelsRef.current = [];
       if (drawBars.length > 0) {
         let hiIdx = 0;
         let loIdx = 0;
@@ -3703,6 +3876,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           if (drawBars[i].high > drawBars[hiIdx].high) hiIdx = i;
           if (drawBars[i].low < drawBars[loIdx].low) loIdx = i;
         }
+        const extremeColor = isLight ? '#474D57' : '#B7BDC6';
         const drawExtreme = (idx: number, price: number, isHigh: boolean) => {
           const cx = idx * slotW + slotW * 0.5;
           const py = Math.min(plotBot - 6, Math.max(topPad + 6, priceToY(price)));
@@ -3711,12 +3885,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           const label = placeLeft ? `${priceStr} →` : `← ${priceStr}`;
           ctx.save();
           ctx.font = canvasFont(10);
-          ctx.fillStyle = isLight ? '#474D57' : '#B7BDC6';
+          ctx.fillStyle = extremeColor;
           const tw = ctx.measureText(label).width;
-          const lx = placeLeft ? Math.max(4, cx - tw - 4) : Math.min(candlePlotW - tw - 4, cx + 4);
-          const ly = isHigh ? Math.max(topPad + 10, py - 2) : Math.min(plotBot - 3, py + 9);
+          const lx = placeLeft
+            ? Math.max(4, cx - tw - 4)
+            : Math.min(Math.max(4, candlePlotW - tw - 4), cx + 4);
+          const ly = isHigh ? Math.max(topPad + 12, py - 3) : Math.min(plotBot - 4, py + 10);
           ctx.fillText(label, lx, ly);
           ctx.restore();
+          baseExtremeLabelsRef.current.push({ text: label, x: lx, y: ly, tw, color: extremeColor });
         };
         drawExtreme(hiIdx, drawBars[hiIdx].high, true);
         drawExtreme(loIdx, drawBars[loIdx].low, false);
@@ -3766,14 +3943,21 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       // Watched Trader Entry Avg + Liquidation Estimate Lines & Pill Labels
       traderAxisTagsRef.current = [];
+      baseTraderPillsRef.current = [];
       if (showTraderOverlay) {
         const pillInputs: TraderOverlayPillInput[] = [];
         const pillBg = isLight ? 'rgba(255, 255, 255, 0.94)' : 'rgba(24, 26, 32, 0.92)';
+        const isNarrowChart = width <= 480;
+        const multiTrader = traderOverlayLines.length > 1;
 
         for (const line of traderOverlayLines) {
           const entryY = priceToY(line.pos.entry_price);
           if (entryY >= topPad - 6 && entryY <= plotBot + 6) {
-            const clampedEntryY = Math.min(plotBot, Math.max(topPad, entryY));
+            const clampedEntryY = snapStrokeToDevicePixel(
+              Math.min(plotBot, Math.max(topPad, entryY)),
+              dpr,
+              1.5,
+            );
             const entryLineColor = line.isBenchmark
               ? isLight
                 ? '#C99400'
@@ -3800,16 +3984,22 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             ctx.restore();
 
             const sideTag = line.pos.side === 'Long' ? '做多' : '做空';
+            const sideShort = line.pos.side === 'Long' ? '多' : '空';
             const levTag = line.pos.leverage
               ? `${line.pos.leverage_inferred ? '~' : ''}${line.pos.leverage}x`
               : '全仓';
             const entryPriceText = formatByPrecision(line.pos.entry_price, symbolSpec.price_precision);
+            const compactEntryText = multiTrader
+              ? `[${line.nickname.slice(0, 2)}] ${sideShort}${levTag} ${entryPriceText}`
+              : `${sideShort}${levTag} ${entryPriceText}`;
             pillInputs.push({
               id: `${line.portfolioId}-${line.pos.symbol}-${line.pos.side}-entry`,
               kind: 'entry',
               isBenchmark: line.isBenchmark,
               lineY: clampedEntryY,
-              text: `[${line.nickname}] ${sideTag} ${levTag} 均价 ${entryPriceText}`,
+              text: isNarrowChart
+                ? compactEntryText
+                : `[${line.nickname}] ${sideTag} ${levTag} 均价 ${entryPriceText}`,
               priceText: entryPriceText,
               textColor: entryLineColor,
               bgColor: pillBg,
@@ -3821,7 +4011,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           if (line.liqPrice !== null) {
             const liqY = priceToY(line.liqPrice);
             if (liqY >= topPad - 6 && liqY <= plotBot + 6) {
-              const clampedLiqY = Math.min(plotBot, Math.max(topPad, liqY));
+              const clampedLiqY = snapStrokeToDevicePixel(
+                Math.min(plotBot, Math.max(topPad, liqY)),
+                dpr,
+                1.25,
+              );
               const liqColor = isLight ? '#D9381E' : '#FF693D';
               const liqBorderColor = isLight
                 ? 'rgba(217, 56, 30, 0.78)'
@@ -3838,12 +4032,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               ctx.restore();
 
               const liqPriceText = formatByPrecision(line.liqPrice, symbolSpec.price_precision);
+              const compactLiqText = multiTrader
+                ? `[${line.nickname.slice(0, 2)}] 强平 ${liqPriceText}`
+                : `强平 ${liqPriceText}`;
               pillInputs.push({
                 id: `${line.portfolioId}-${line.pos.symbol}-${line.pos.side}-liq`,
                 kind: 'liq',
                 isBenchmark: line.isBenchmark,
                 lineY: clampedLiqY,
-                text: `[${line.nickname}] 强平估算 ${liqPriceText}`,
+                text: isNarrowChart
+                  ? compactLiqText
+                  : `[${line.nickname}] 强平估算 ${liqPriceText}`,
                 priceText: liqPriceText,
                 textColor: liqColor,
                 bgColor: pillBg,
@@ -3893,6 +4092,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             ctx.restore();
           }
 
+          baseTraderPillsRef.current = pills;
           traderAxisTagsRef.current = axisTags;
         }
       }
@@ -3939,29 +4139,38 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       if (!ctx) return;
 
       const isLight = settings.theme === 'Light';
-      const { candlePlotW, topPad, volH, plotH, plotBot, priceToY } = chartScale;
+      const dpr = devicePixelRatio;
+      const { plotW, candlePlotW, topPad, volH, plotH, plotBot, priceToY } = chartScale;
       const slotW = candlePlotW / visibleBarsCount;
       const bodyW = Math.max(2, Math.min(14, slotW * 0.68));
-      const volBaseY = plotBot + volH - 4;
+      const volBaseY = snapToDevicePixel(plotBot + volH - 4, dpr);
       const idx = visibleBarsCount - 1;
       const cx = idx * slotW + slotW * 0.5;
-      const slotLeft = Math.max(0, Math.floor(cx - bodyW / 2 - 1));
-      const slotClearW = Math.max(2, Math.ceil(bodyW) + 2);
+      // Align clip and fillRect bounds strictly to integer physical pixels to eliminate fractional-DPI seams
+      const slotLeft = Math.max(0, Math.floor((cx - bodyW / 2 - 1) * dpr) / dpr);
+      const slotRight = Math.min(
+        Math.floor(plotW * dpr) / dpr,
+        Math.ceil((cx + bodyW / 2 + 1) * dpr) / dpr,
+      );
+      const slotClearW = Math.max(2 / dpr, slotRight - slotLeft);
+      const clipTop = Math.floor(topPad * dpr) / dpr;
+      const clipBot = Math.ceil((plotBot + volH) * dpr) / dpr;
+      const clipH = Math.max(1 / dpr, clipBot - clipTop);
 
       ctx.save();
       if (typeof ctx.rect === 'function' && typeof ctx.clip === 'function') {
         ctx.beginPath();
-        ctx.rect(slotLeft, topPad, slotClearW, plotBot + volH - topPad);
+        ctx.rect(slotLeft, clipTop, slotClearW, clipH);
         ctx.clip();
       }
       ctx.fillStyle = isLight ? '#FFFFFF' : '#181A20';
-      ctx.fillRect(slotLeft, topPad, slotClearW, plotBot + volH - topPad);
+      ctx.fillRect(slotLeft, clipTop, slotClearW, clipH);
 
-      // Re-stroke horizontal grid lines across the clipped rightmost slot
+      // Re-stroke horizontal grid lines across the clipped rightmost slot at exact base-canvas Y positions
       ctx.strokeStyle = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(193,204,219,0.07)';
       ctx.lineWidth = 1;
       for (let i = 0; i <= 4; i += 1) {
-        const y = topPad + (plotH / 4) * i;
+        const y = snapStrokeToDevicePixel(topPad + (plotH / 4) * i, dpr, 1);
         ctx.beginPath();
         ctx.moveTo(slotLeft, y);
         ctx.lineTo(slotLeft + slotClearW, y);
@@ -3973,7 +4182,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         for (const line of traderOverlayLines) {
           const entryY = priceToY(line.pos.entry_price);
           if (entryY >= topPad - 6 && entryY <= plotBot + 6) {
-            const clampedEntryY = Math.min(plotBot, Math.max(topPad, entryY));
+            const clampedEntryY = snapStrokeToDevicePixel(
+              Math.min(plotBot, Math.max(topPad, entryY)),
+              dpr,
+              1.5,
+            );
             ctx.save();
             ctx.setLineDash([6, 4]);
             ctx.strokeStyle = line.isBenchmark
@@ -3989,7 +4202,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           if (line.liqPrice !== null) {
             const liqY = priceToY(line.liqPrice);
             if (liqY >= topPad - 6 && liqY <= plotBot + 6) {
-              const clampedLiqY = Math.min(plotBot, Math.max(topPad, liqY));
+              const clampedLiqY = snapStrokeToDevicePixel(
+                Math.min(plotBot, Math.max(topPad, liqY)),
+                dpr,
+                1.25,
+              );
               ctx.save();
               ctx.setLineDash([3, 3]);
               ctx.strokeStyle = isLight ? '#D9381E' : '#FF693D';
@@ -4004,24 +4221,32 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         }
       }
 
-      // Tail volume bar + candle
+      // Tail volume bar + candle (physical pixel aligned)
       const bull = tailBar.close >= tailBar.open;
       const color = bull ? '#2EBD85' : '#F6465D';
       const vh = (tailBar.volume / Math.max(1e-9, baseMaxVol)) * (volH - 8);
+      const bx = snapToDevicePixel(cx - bodyW / 2, dpr);
+      const bw = Math.min(14, Math.max(2, snapToDevicePixel(cx + bodyW / 2, dpr) - bx));
+      const vby = snapToDevicePixel(volBaseY - vh, dpr);
+      const vbh = Math.max(0, volBaseY - vby);
       ctx.fillStyle = bull ? 'rgba(46,189,133,0.38)' : 'rgba(246,70,93,0.38)';
-      ctx.fillRect(cx - bodyW / 2, volBaseY - vh, bodyW, vh);
+      ctx.fillRect(bx, vby, bw, vbh);
 
-      const yHigh = priceToY(tailBar.high);
-      const yLow = priceToY(tailBar.low);
+      const cxStroke = snapStrokeToDevicePixel(cx, dpr, 1);
+      const yHigh = snapToDevicePixel(priceToY(tailBar.high), dpr);
+      const yLow = snapToDevicePixel(priceToY(tailBar.low), dpr);
       const yOpen = priceToY(tailBar.open);
       const yClose = priceToY(tailBar.close);
       ctx.strokeStyle = color;
       ctx.fillStyle = color;
+      ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(cx, yHigh);
-      ctx.lineTo(cx, yLow);
+      ctx.moveTo(cxStroke, yHigh);
+      ctx.lineTo(cxStroke, yLow);
       ctx.stroke();
-      ctx.fillRect(cx - bodyW / 2, Math.min(yOpen, yClose), bodyW, Math.max(1.5, Math.abs(yClose - yOpen)));
+      const bodyTop = snapToDevicePixel(Math.min(yOpen, yClose), dpr);
+      const bodyBot = snapToDevicePixel(Math.max(yOpen, yClose), dpr);
+      ctx.fillRect(bx, bodyTop, bw, Math.max(1.5, bodyBot - bodyTop));
 
       // Re-stroke rightmost MA(7/25/99) segment across the clipped slot
       if (showMaLines && idx > 0) {
@@ -4042,6 +4267,39 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         drawTailMaSegment(prefixMa7, tailMa7, isLight ? '#C99400' : '#F0B90B');
         drawTailMaSegment(prefixMa25, tailMa25, isLight ? '#B81D8A' : '#EB40B5');
         drawTailMaSegment(prefixMa99, tailMa99, '#7358FF');
+      }
+
+      // Restore any base-canvas extreme price labels or trader pills overlapping the cleared slot
+      for (const lbl of baseExtremeLabelsRef.current) {
+        if (lbl.x <= slotLeft + slotClearW && lbl.x + lbl.tw >= slotLeft) {
+          ctx.save();
+          ctx.font = canvasFont(10);
+          ctx.fillStyle = lbl.color;
+          ctx.fillText(lbl.text, lbl.x, lbl.y);
+          ctx.restore();
+        }
+      }
+      if (showTraderOverlay) {
+        for (const pill of baseTraderPillsRef.current) {
+          if (pill.x - 2 <= slotLeft + slotClearW && pill.x + pill.w + 2 >= slotLeft) {
+            ctx.save();
+            if (pill.leaderX !== null) {
+              ctx.setLineDash([2, 2]);
+              ctx.strokeStyle = pill.borderColor;
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              ctx.moveTo(pill.leaderX, pill.leaderFromY);
+              ctx.lineTo(pill.leaderX, pill.leaderToY);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+            drawRoundedPillFrame(ctx, pill.x, pill.y, pill.w, pill.h, 4, pill.bgColor, pill.borderColor);
+            ctx.font = canvasFont(11);
+            ctx.fillStyle = pill.textColor;
+            ctx.fillText(pill.text, pill.textX, pill.textY);
+            ctx.restore();
+          }
+        }
       }
 
       ctx.restore();
@@ -4065,6 +4323,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     tailMa99,
     showTraderOverlay,
     traderOverlayLines,
+    devicePixelRatio,
   ]);
 
   // Lightweight overlay canvas: redraws liquidation bands/pills, live price reference line, axis ticks, and crosshair
@@ -4087,7 +4346,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         baseCvs?.clientHeight ||
         cvs.clientHeight ||
         getDefaultChartHeight();
-      prepareHiDpiCanvas(cvs, ctx, width, height, devicePixelRatio);
+      const dpr = devicePixelRatio;
+      const useMeasuredPixels = chartViewportSize?.pixelDpr === dpr;
+      prepareHiDpiCanvas(
+        cvs,
+        ctx,
+        width,
+        height,
+        dpr,
+        useMeasuredPixels ? chartViewportSize?.pixelWidth : undefined,
+        useMeasuredPixels ? chartViewportSize?.pixelHeight : undefined,
+      );
       if (visibleBarsCount === 0 || !chartScale) return;
 
       const isLight = settings.theme === 'Light';
@@ -4101,12 +4370,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       // Draw last price reference dashed line before right-gutter pills so pills cleanly mask it
       if (livePriceY !== null) {
+        const livePriceYStroke = snapStrokeToDevicePixel(livePriceY, dpr, 1);
         ctx.save();
         ctx.setLineDash([2, 3]);
         ctx.strokeStyle = livePriceColor;
+        ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.moveTo(0, livePriceY);
-        ctx.lineTo(plotW, livePriceY);
+        ctx.moveTo(0, livePriceYStroke);
+        ctx.lineTo(plotW, livePriceYStroke);
         ctx.stroke();
         ctx.restore();
       }
@@ -4221,11 +4492,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         hoverY !== null
       ) {
         const slotW = candlePlotW / visibleBarsCount;
-        const cx = hoverIdx * slotW + slotW * 0.5;
-        const cy = Math.min(plotBot, Math.max(topPad, hoverY));
+        const cx = snapStrokeToDevicePixel(hoverIdx * slotW + slotW * 0.5, dpr, 1);
+        const cy = snapStrokeToDevicePixel(Math.min(plotBot, Math.max(topPad, hoverY)), dpr, 1);
         ctx.save();
         ctx.setLineDash([4, 4]);
         ctx.strokeStyle = 'rgba(146,154,165,0.6)';
+        ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(cx, topPad);
         ctx.lineTo(cx, plotBot);
@@ -4507,12 +4779,32 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     const el = chartContainerRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
+      const modeScale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 120 : 1;
+      const normX = e.deltaX * modeScale;
+      const normY = e.deltaY * modeScale;
+      // Ignore horizontal trackpad swipes so vertical scroll & chart zoom stay distinct
+      if (!Number.isFinite(normY) || normY === 0 || Math.abs(normY) <= Math.abs(normX)) {
+        return;
+      }
       e.preventDefault();
-      const delta = e.deltaY > 0 ? 10 : -10;
-      setVisibleCount((prev) => Math.min(200, Math.max(20, prev + delta)));
+      // Reset accumulator when scroll direction flips
+      if (wheelAccumRef.current !== 0 && Math.sign(wheelAccumRef.current) !== Math.sign(normY)) {
+        wheelAccumRef.current = 0;
+      }
+      wheelAccumRef.current += normY;
+      if (Math.abs(wheelAccumRef.current) < 20) return;
+      const rawStep = Math.trunc(wheelAccumRef.current / 10);
+      const clampedStep = Math.max(-16, Math.min(16, rawStep));
+      wheelAccumRef.current -= rawStep * 10;
+      if (clampedStep !== 0) {
+        setVisibleCount((prev) => Math.min(200, Math.max(20, prev + clampedStep)));
+      }
     };
     el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      cleanupDragRef.current?.();
+    };
   }, []);
 
   const handleSymbolSubmit = (e: React.FormEvent) => {
@@ -4568,7 +4860,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   list="futures-symbol-suggestions"
                   aria-label="输入合约代码"
                   aria-keyshortcuts="/"
-                  title="支持简称如 SUI / BTC；快捷键：/ 聚焦搜索，Esc 失焦；←/→ 平移 K 线，+/- 缩放"
+                  title="支持简称如 SUI / BTC；快捷键：/ 聚焦搜索，Esc 失焦；1-6 切周期，0/End 回最新，←/→ 平移 K 线，+/- 缩放"
                   placeholder="搜合约 SUIUSDT"
                   className="sym-header-search-input"
                   value={customSymInput}
@@ -4949,19 +5241,55 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             </div>
             <div
               ref={chartContainerRef}
-              style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden', cursor: crosshairEnabled ? 'crosshair' : 'grab', touchAction: 'pan-y' }}
+              style={{
+                position: 'relative',
+                width: '100%',
+                height: '100%',
+                overflow: 'hidden',
+                cursor: crosshairEnabled ? 'crosshair' : 'grab',
+                touchAction: 'pan-y',
+                userSelect: 'none',
+              }}
               onMouseDown={(e) => {
+                if (e.button !== 0) return;
+                cleanupDragRef.current?.();
                 dragRef.current = {
                   dragging: true,
                   startX: e.clientX,
                   startOffset: panOffset,
                 };
+                const handleWinMove = (ev: MouseEvent) => {
+                  if (!dragRef.current.dragging) return;
+                  const barLen = Math.min(klinesLengthRef.current, visibleCountRef.current);
+                  if (barLen <= 0) return;
+                  const rect = (canvasRef.current ?? chartContainerRef.current)?.getBoundingClientRect();
+                  const plotW = Math.max(120, (rect?.width ?? 760) - 72);
+                  const { candlePlotW } = computeChartPlotGeometry(plotW);
+                  const dx = ev.clientX - dragRef.current.startX;
+                  const barShift = Math.round((dx / candlePlotW) * barLen);
+                  const maxOff = Math.max(0, klinesLengthRef.current - visibleCountRef.current);
+                  setPanOffset(
+                    Math.min(maxOff, Math.max(0, dragRef.current.startOffset + barShift)),
+                  );
+                };
+                const stopDrag = () => {
+                  dragRef.current.dragging = false;
+                  window.removeEventListener('mousemove', handleWinMove);
+                  window.removeEventListener('mouseup', stopDrag);
+                  window.removeEventListener('blur', stopDrag);
+                  if (cleanupDragRef.current === stopDrag) {
+                    cleanupDragRef.current = null;
+                  }
+                };
+                cleanupDragRef.current = stopDrag;
+                window.addEventListener('mousemove', handleWinMove);
+                window.addEventListener('mouseup', stopDrag);
+                window.addEventListener('blur', stopDrag);
               }}
               onMouseUp={() => {
-                dragRef.current.dragging = false;
+                cleanupDragRef.current?.();
               }}
               onMouseLeave={() => {
-                dragRef.current.dragging = false;
                 setHoverIdx(null);
                 setHoverY(null);
               }}
@@ -4971,14 +5299,6 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 const { candlePlotW } = computeChartPlotGeometry(plotW);
                 const relX = e.clientX - rect.left;
                 const relY = e.clientY - rect.top;
-                if (dragRef.current.dragging && visibleBars.length > 0) {
-                  const dx = e.clientX - dragRef.current.startX;
-                  const barShift = Math.round((dx / candlePlotW) * visibleBars.length);
-                  const maxOff = Math.max(0, klines.length - visibleCount);
-                  setPanOffset(
-                    Math.min(maxOff, Math.max(0, dragRef.current.startOffset + barShift)),
-                  );
-                }
                 if (relX >= 0 && relX <= candlePlotW && visibleBars.length > 0) {
                   const idx = Math.min(
                     visibleBars.length - 1,
@@ -4996,7 +5316,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 }
               }}
               onTouchStart={(e) => {
-                if (e.touches.length !== 1) return;
+                if (e.touches.length !== 1) {
+                  touchDragRef.current.active = false;
+                  return;
+                }
                 touchDragRef.current = {
                   active: true,
                   startX: e.touches[0].clientX,
@@ -5015,7 +5338,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   Math.min(maxOff, Math.max(0, touchDragRef.current.startOffset + barShift)),
                 );
               }}
-              onTouchEnd={() => {
+              onTouchEnd={(e) => {
+                if (e.touches.length === 0) {
+                  touchDragRef.current.active = false;
+                }
+              }}
+              onTouchCancel={() => {
                 touchDragRef.current.active = false;
               }}
             >
@@ -5035,19 +5363,29 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 }}
               />
 
-              {(panOffset > 0 || visibleCount !== 80) && (
+              {(panOffset > 0 || visibleCount !== 80) && (() => {
+                const chartWidthPx = chartViewportSize?.width || canvasRef.current?.clientWidth || 760;
+                const resetBtnRight = chartScale
+                  ? Math.max(84, chartWidthPx - chartScale.candlePlotW + 8)
+                  : 84;
+                const resetBtnBottom = Math.max(
+                  84,
+                  effectiveChartHeight - (chartScale?.plotBot ?? effectiveChartHeight - 86) + 8,
+                );
+                return (
                 <button
                   type="button"
                   className="bn-tiny-btn"
                   onMouseDown={(e) => e.stopPropagation()}
+                  onTouchStart={(e) => e.stopPropagation()}
                   onClick={() => {
                     setPanOffset(0);
                     setVisibleCount(80);
                   }}
                   style={{
                     position: 'absolute',
-                    right: 84,
-                    bottom: 84,
+                    right: resetBtnRight,
+                    bottom: resetBtnBottom,
                     zIndex: 3,
                     background: 'var(--color-BasicBg)',
                     borderColor: 'var(--color-PrimaryYellow)',
@@ -5056,29 +5394,47 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 >
                   回到最新
                 </button>
-              )}
+                );
+              })()}
 
               {/* OHLCV + MA HUD */}
-              {inspectedBar && (
+              {inspectedBar && (() => {
+                const chartWidthPx =
+                  chartViewportSize?.width || canvasRef.current?.clientWidth || 760;
+                const isNarrowChart = chartWidthPx <= 480;
+                const showDetailedHud = !isNarrowChart || hoverIdx !== null;
+                return (
                 <div
                   ref={ohlcOverlayRef}
                   className="ohlc-overlay num"
                   style={{
                     maxWidth: chartScale
-                      ? Math.max(120, chartScale.candlePlotW - 14)
+                      ? Math.max(
+                          120,
+                          (isNarrowChart ? chartScale.plotW : chartScale.candlePlotW) - 12,
+                        )
                       : 'calc(100% - 88px)',
                   }}
                 >
-                  <div style={{ color: 'var(--color-TertiaryText)', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    <span>
-                      {formatDateTimeZh(inspectedBar.open_time_ms, {
-                        month: '2-digit',
-                        day: '2-digit',
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        hour12: false,
-                      })}
-                    </span>
+                  <div
+                    style={{
+                      color: 'var(--color-TertiaryText)',
+                      display: 'flex',
+                      gap: isNarrowChart ? '1px 6px' : 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    {showDetailedHud && (
+                      <span>
+                        {formatDateTimeZh(inspectedBar.open_time_ms, {
+                          month: '2-digit',
+                          day: '2-digit',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          hour12: false,
+                        })}
+                      </span>
+                    )}
                     <span>
                       开{' '}
                       <b style={{ color: inspectedBar.close >= inspectedBar.open ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
@@ -5103,9 +5459,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                         {formatByPrecision(inspectedBar.close, symbolSpec.price_precision)}
                       </b>
                     </span>
-                    <span>量 {formatFixed(inspectedBar.volume, 1)}</span>
+                    {showDetailedHud && <span>量 {formatFixed(inspectedBar.volume, 1)}</span>}
                   </div>
-                  <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontWeight: 600 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      gap: isNarrowChart ? '1px 8px' : 12,
+                      flexWrap: 'wrap',
+                      fontWeight: 600,
+                    }}
+                  >
                     {inspectedMa7 !== null && (
                       <span style={{ color: 'var(--color-PrimaryYellow)' }}>
                         MA(7) {formatByPrecision(inspectedMa7, symbolSpec.price_precision)}
@@ -5116,14 +5479,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                         MA(25) {formatByPrecision(inspectedMa25, symbolSpec.price_precision)}
                       </span>
                     )}
-                    {inspectedMa99 !== null && (
+                    {showDetailedHud && inspectedMa99 !== null && (
                       <span style={{ color: '#7358FF' }}>
                         MA(99) {formatByPrecision(inspectedMa99, symbolSpec.price_precision)}
                       </span>
                     )}
                   </div>
                 </div>
-              )}
+                );
+              })()}
 
               {/* Out-of-viewport trader price directional indicators + one-click zoom fit */}
               {outOfViewportTraderBadges.map((badge) => {
@@ -5154,6 +5518,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     <div
                       className="num"
                       onMouseDown={(e) => e.stopPropagation()}
+                      onTouchStart={(e) => e.stopPropagation()}
                       style={{
                         pointerEvents: 'auto',
                         display: 'inline-flex',

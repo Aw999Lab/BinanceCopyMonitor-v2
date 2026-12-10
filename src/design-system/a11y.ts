@@ -11,6 +11,28 @@ export function interactiveRowProps(label: string, onActivate: () => void) {
     'aria-label': label,
     onClick: onActivate,
     onKeyDown: (ev: ReactKeyboardEvent<HTMLTableRowElement>) => {
+      if (ev.target !== ev.currentTarget) return;
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        onActivate();
+      }
+    },
+  };
+}
+
+/**
+ * Builds keyboard and accessibility props for clickable cards so keyboard users
+ * can tab to the card, see `:focus-visible` outlines, and activate it via Enter/Space
+ * without intercepting nested interactive buttons inside the card.
+ */
+export function interactiveCardProps(label: string, onActivate: () => void) {
+  return {
+    tabIndex: 0,
+    role: 'button' as const,
+    'aria-label': label,
+    onClick: onActivate,
+    onKeyDown: (ev: ReactKeyboardEvent<HTMLElement>) => {
+      if (ev.target !== ev.currentTarget) return;
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
         onActivate();

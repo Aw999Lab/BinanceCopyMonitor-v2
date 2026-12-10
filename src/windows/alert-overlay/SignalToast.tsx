@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import type { AlertEvent } from '../../bridge/types';
 import { PhoneWaveIcon } from '../../design-system/icons';
 import { formatTimeZh } from '../../utils/priceFormat';
@@ -28,6 +29,18 @@ export function SignalToast({
 
   const timeStr = formatTimeZh(event.timestamp_ms);
 
+  useEffect(() => {
+    if (!onDismiss) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape' || ev.defaultPrevented) return;
+      if (!standalone && document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      ev.preventDefault();
+      onDismiss();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onDismiss, standalone]);
+
   return (
     <div
       role="alert"
@@ -38,6 +51,8 @@ export function SignalToast({
         width: standalone ? '100%' : 'min(368px, calc(100vw - 32px))',
         maxWidth: standalone ? undefined : 'calc(100vw - 32px)',
         height: standalone ? '100vh' : undefined,
+        maxHeight: standalone ? '100vh' : 'calc(100vh - 48px)',
+        overflowY: 'auto',
         background: 'var(--color-CardBg)',
         border: '1px solid var(--color-Line)',
         borderLeft: `4px solid ${accentColor}`,

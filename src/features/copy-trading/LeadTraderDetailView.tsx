@@ -10,6 +10,7 @@ import type {
 import { Avatar } from '../../design-system/Avatar';
 import { HelpTip } from '../../design-system/HelpTip';
 import { handleTablistKeyDown } from '../../design-system/a11y';
+import { copyTextToClipboard } from '../../utils/clipboard';
 import {
   formatFixed,
   formatLocaleNumber,
@@ -217,7 +218,7 @@ export function LeadTraderDetailView({
   );
   const [watchPending, setWatchPending] = useState(false);
   const [watchError, setWatchError] = useState<string | null>(null);
-  const [copiedPid, setCopiedPid] = useState(false);
+  const [copyPidState, setCopyPidState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const watchPendingRef = useRef(false);
   const copiedTimerRef = useRef<number | null>(null);
 
@@ -228,14 +229,10 @@ export function LeadTraderDetailView({
   }, []);
 
   const handleCopyPid = async () => {
-    try {
-      await navigator.clipboard?.writeText(snapshot.portfolio_id);
-      setCopiedPid(true);
-      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = window.setTimeout(() => setCopiedPid(false), 1800);
-    } catch {
-      // ignore clipboard errors
-    }
+    const ok = await copyTextToClipboard(snapshot.portfolio_id);
+    setCopyPidState(ok ? 'copied' : 'failed');
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = window.setTimeout(() => setCopyPidState('idle'), ok ? 1800 : 2600);
   };
 
   const runWatchAction = async (op: () => Promise<void>) => {
@@ -365,9 +362,11 @@ export function LeadTraderDetailView({
                   type="button"
                   className="bn-tiny-btn"
                   aria-label="复制 Portfolio ID"
+                  title={copyPidState === 'failed' ? '无法访问剪贴板，请手动选中 ID 复制' : '复制 Portfolio ID'}
+                  style={copyPidState === 'failed' ? { color: 'var(--color-Sell)', borderColor: 'var(--color-Sell)' } : undefined}
                   onClick={() => void handleCopyPid()}
                 >
-                  {copiedPid ? '已复制' : '复制ID'}
+                  {copyPidState === 'copied' ? '已复制' : copyPidState === 'failed' ? '复制失败' : '复制ID'}
                 </button>
               </span>
             </div>

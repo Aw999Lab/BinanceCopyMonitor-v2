@@ -60,9 +60,11 @@ export interface LiquidationOverlayLayoutInput {
 export function computeChartPlotGeometry(plotW: number): ChartPlotGeometry {
   const safePlotW = Math.max(120, plotW);
   const desiredGutter =
-    safePlotW >= 260
+    safePlotW >= 380
       ? Math.min(118, Math.max(96, Math.round(safePlotW * 0.16)))
-      : Math.min(84, Math.max(56, Math.round(safePlotW * 0.24)));
+      : safePlotW >= 260
+        ? Math.min(82, Math.max(76, Math.round(safePlotW * 0.24)))
+        : Math.min(84, Math.max(56, Math.round(safePlotW * 0.24)));
   const candlePlotW = Math.max(80, safePlotW - desiredGutter);
   return {
     candlePlotW,
@@ -155,6 +157,7 @@ export function layoutLiquidationBandOverlays({
     idealY: number;
   }
 
+  const isCompactNarrow = plotW < 380;
   const eligible: EligiblePill[] = [];
   for (const rect of bandRects) {
     const sideLabel = rect.band.is_short_liquidation ? '空' : '多';
@@ -165,7 +168,9 @@ export function layoutLiquidationBandOverlays({
     const shortUsdText = `${rect.band.leverage_tier}x${sideLabel}$${roundedUsd}`;
     const compactText = `${rect.band.leverage_tier}x${sideLabel}`;
 
-    const candidates = [fullText, tightUsdText, shortUsdText, compactText];
+    const candidates = isCompactNarrow
+      ? [shortUsdText, compactText]
+      : [fullText, tightUsdText, shortUsdText, compactText];
     let chosenText = compactText;
     for (const candidate of candidates) {
       const w = Math.ceil(measureTextWidth(candidate)) + padX * 2;
@@ -208,8 +213,9 @@ export function layoutLiquidationBandOverlays({
   });
 
   const globalCap = 1 + Math.floor((maxY - minY) / step);
+  const effectiveCap = isCompactNarrow ? Math.min(globalCap, 4) : globalCap;
   let kept = sortedTopToBottom;
-  if (sortedTopToBottom.length > globalCap) {
+  if (sortedTopToBottom.length > effectiveCap) {
     // Keep highest-priority bands (hovered > higher leverage > higher intensity) in monotonic order
     const priorityIndices = sortedTopToBottom
       .map((item, idx) => ({ item, idx }))
@@ -222,7 +228,7 @@ export function layoutLiquidationBandOverlays({
         }
         return b.item.rect.band.intensity_usdt - a.item.rect.band.intensity_usdt;
       })
-      .slice(0, globalCap)
+      .slice(0, effectiveCap)
       .map((entry) => entry.idx);
     const keepSet = new Set(priorityIndices);
     kept = sortedTopToBottom.filter((_, idx) => keepSet.has(idx));

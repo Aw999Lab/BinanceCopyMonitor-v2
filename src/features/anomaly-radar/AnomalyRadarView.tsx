@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { HelpTip, dismissHelpTips } from '../../design-system/HelpTip';
-import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
+import { handleTablistKeyDown, interactiveCardProps, interactiveRowProps } from '../../design-system/a11y';
 import type {
   AnomalyKind,
   AnomalyRuleConfig,
@@ -593,7 +593,10 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
           onTouchMove={(e) => {
             if (e.touches[0]) updateHoverByClientX(e.touches[0].clientX, e.currentTarget);
           }}
-          onTouchEnd={() => setHoverIdx(null)}
+          onTouchEnd={(e) => {
+            if (e.touches.length === 0) setHoverIdx(null);
+          }}
+          onTouchCancel={() => setHoverIdx(null)}
         >
           <svg
             viewBox={`0 0 ${w} ${h}`}
@@ -2124,7 +2127,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   <div
                     key={item.id}
                     className={`ar-elf-card ar-elf-card-clickable ${isActiveSym ? 'ar-elf-card-active' : ''}`}
-                    onClick={() => selectSymbol(item.symbol)}
+                    {...interactiveCardProps(`切换雷达至 ${item.symbol} 异动`, () => selectSymbol(item.symbol))}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>

@@ -142,7 +142,11 @@ export function layoutTraderOverlayPills({
   const pillH = 18;
   const padX = 6;
   const minX = 6;
-  const maxAllowedW = Math.max(24, candlePlotW - minX * 2);
+  const rightEdgePad = candlePlotW < 340 ? 10 : 6;
+  const maxAllowedW =
+    candlePlotW < 340
+      ? Math.min(Math.max(24, candlePlotW - minX - rightEdgePad), Math.max(92, Math.round(candlePlotW * 0.62)))
+      : Math.max(24, candlePlotW - minX * 2);
   const minY = topPad + 2;
   const maxY = Math.max(minY, plotBot - pillH - 2);
   const pills: TraderOverlayPillLayout[] = [];
@@ -150,7 +154,7 @@ export function layoutTraderOverlayPills({
   for (const { item } of ordered) {
     const fittedText = fitTextToWidth(item.text, Math.max(24, maxAllowedW - padX * 2), measureTextWidth);
     const pillW = Math.min(maxAllowedW, Math.ceil(measureTextWidth(fittedText)) + padX * 2);
-    const maxX = Math.max(minX, candlePlotW - pillW - 6);
+    const maxX = Math.max(minX, candlePlotW - pillW - rightEdgePad);
     const leftAnchorX = clamp(8, minX, maxX);
 
     const rawXs: number[] = [leftAnchorX];
@@ -189,8 +193,10 @@ export function layoutTraderOverlayPills({
       dy: number;
       dx: number;
       sameSidePenalty: number;
+      entersLatestZone: number;
     }
 
+    const latestZoneStart = candlePlotW * 0.72;
     const candidates: ScoredCandidate[] = [];
     for (const cy of candidateYs) {
       for (const cx of candidateXs) {
@@ -233,6 +239,7 @@ export function layoutTraderOverlayPills({
         const isPreferredSide =
           item.preferSide === 'above' ? pillCenterY <= item.lineY : pillCenterY >= item.lineY;
         const sameSidePenalty = isPreferredSide && dy <= pillH + 6 ? 0 : 1;
+        const entersLatestZone = candlePlotW >= 180 && cx + pillW > latestZoneStart ? 1 : 0;
 
         candidates.push({
           x: cx,
@@ -244,6 +251,7 @@ export function layoutTraderOverlayPills({
           dy,
           dx: Math.abs(cx - leftAnchorX),
           sameSidePenalty,
+          entersLatestZone,
         });
       }
     }
@@ -268,6 +276,9 @@ export function layoutTraderOverlayPills({
       if (a.straddlesLine !== b.straddlesLine) return a.straddlesLine - b.straddlesLine;
       if (a.sameSidePenalty !== b.sameSidePenalty) return a.sameSidePenalty - b.sameSidePenalty;
       if (a.dy !== b.dy) return a.dy - b.dy;
+      if (a.entersLatestZone !== b.entersLatestZone) {
+        return a.entersLatestZone - b.entersLatestZone;
+      }
       return a.dx - b.dx;
     });
 

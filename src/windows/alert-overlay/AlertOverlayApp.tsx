@@ -29,6 +29,12 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
       })
       .catch((err) => {
         console.warn('[bcm] alert-overlay getSettings failed:', err);
+        if (!mounted || settingsEventReceived) return;
+        const prefersLight =
+          typeof window !== 'undefined' &&
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-color-scheme: light)').matches;
+        document.documentElement.setAttribute('data-theme', prefersLight ? 'light' : 'dark');
       });
 
     void bridge

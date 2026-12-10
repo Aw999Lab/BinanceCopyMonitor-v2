@@ -67,6 +67,26 @@ describe('SquareView image lightbox keyboard & focus management (#242)', () => {
     fireEvent.keyDown(window, { key: 'ArrowLeft' });
     expect(await screen.findByText('3 / 3')).toBeInTheDocument();
 
+    // Tab / Shift+Tab stays trapped inside the lightbox dialog (#357)
+    const outsideProbe = document.createElement('button');
+    outsideProbe.textContent = '外部按钮';
+    document.body.appendChild(outsideProbe);
+    try {
+      const closeBtn = screen.getByRole('button', { name: '关闭' });
+      closeBtn.focus();
+      fireEvent.keyDown(window, { key: 'Tab' });
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(outsideProbe);
+
+      const prevBtn = screen.getByRole('button', { name: '上一张' });
+      prevBtn.focus();
+      fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).toBe(closeBtn);
+    } finally {
+      outsideProbe.remove();
+    }
+
     // Escape closes dialog and restores focus to trigger thumbnail
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
@@ -142,5 +162,48 @@ describe('SquareView image lightbox keyboard & focus management (#242)', () => {
     expect(screen.getByText('1 / 1')).toBeInTheDocument();
 
     expect(() => unmount()).not.toThrow();
+  }, 15000);
+
+  it('supports keyboard Tab focusability and Enter/Space activation on .sq-post-card without intercepting nested buttons (#357)', async () => {
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [MULTI_IMAGE_POST],
+        has_more: false,
+      }),
+      getSquareComments: vi.fn().mockResolvedValue({
+        comments: [],
+        has_more: false,
+      }),
+    };
+
+    const { container } = render(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+        proxyMode={{ kind: 'direct_first_auto' }}
+      />,
+    );
+
+    await screen.findByText('多图灯箱测试帖');
+    const card = container.querySelector('.sq-post-card') as HTMLElement;
+    expect(card).toHaveAttribute('tabindex', '0');
+    expect(card).toHaveAttribute('role', 'button');
+
+    // Pressing Enter on a nested button must not bubble and open post detail
+    const watchBtn = card.querySelector('button') as HTMLElement;
+    fireEvent.keyDown(watchBtn, { key: 'Enter' });
+    expect(screen.queryByRole('button', { name: '← 返回广场' })).not.toBeInTheDocument();
+
+    // Pressing Enter directly on the card opens post detail
+    card.focus();
+    fireEvent.keyDown(card, { key: 'Enter' });
+    expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
   }, 15000);
 });

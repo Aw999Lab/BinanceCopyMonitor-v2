@@ -21,7 +21,7 @@ import type {
 } from '../../bridge/types';
 import { Avatar } from '../../design-system/Avatar';
 import { HelpTip } from '../../design-system/HelpTip';
-import { handleTablistKeyDown } from '../../design-system/a11y';
+import { handleTablistKeyDown, interactiveCardProps } from '../../design-system/a11y';
 import { LeadTraderDetailView } from './LeadTraderDetailView';
 import {
   formatLeverageSummaryDisplay,
@@ -767,7 +767,9 @@ export const CopyTradingView = memo(function CopyTradingView({
       <div
         key={card.portfolio_id}
         className="ct-card"
-        onClick={() => void openTraderDetail(card.portfolio_id)}
+        {...interactiveCardProps(`查看带单员 ${card.nickname} 详情`, () =>
+          void openTraderDetail(card.portfolio_id),
+        )}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
           <div style={{ display: 'flex', gap: 10, alignItems: 'center', minWidth: 0, flex: 1 }}>

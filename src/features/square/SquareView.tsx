@@ -11,7 +11,7 @@ import type {
 } from '../../bridge/types';
 import { Avatar } from '../../design-system/Avatar';
 import { SquareActionSvg, SquareVerifiedBadgeSvg } from '../../design-system/icons';
-import { handleTablistKeyDown } from '../../design-system/a11y';
+import { handleTablistKeyDown, interactiveCardProps, trapFocusKeyDown } from '../../design-system/a11y';
 import { type TickerStore, useTicker } from '../../stores/tickerStore';
 import { formatSignedPct, isDisplayNonNegative, isFiniteNumber } from '../../utils/priceFormat';
 import { getWindowScrollTop, resetWindowScrollTop, setWindowScrollTop } from '../../utils/scroll';
@@ -463,6 +463,10 @@ export const SquareView = memo(function SquareView({
     lightboxDialogRef.current?.focus();
 
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Tab' && lightboxDialogRef.current) {
+        trapFocusKeyDown(ev, lightboxDialogRef.current);
+        return;
+      }
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
@@ -1732,10 +1736,10 @@ export const SquareView = memo(function SquareView({
                     key={post.id}
                     className="sq-post-card"
                     style={{ cursor: 'pointer' }}
-                    onClick={() => {
+                    {...interactiveCardProps(`查看 ${post.author_name} 帖子详情`, () => {
                       if (window.getSelection()?.toString().trim()) return;
                       openPostDetail(post);
-                    }}
+                    })}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>

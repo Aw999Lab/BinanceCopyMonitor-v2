@@ -5,6 +5,7 @@ import {
   formatFixed,
   isDisplayNonNegative,
 } from '../../utils/priceFormat';
+import { copyTextToClipboard } from '../../utils/clipboard';
 import { normalizeSafeHttpUrl } from '../../utils/url';
 import type {
   BcmBridge,
@@ -326,13 +327,11 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
   };
 
   const handleCopyCa = async (cand: GoldenDogCandidate) => {
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(cand.token_address);
-      }
+    const ok = await copyTextToClipboard(cand.token_address);
+    if (ok) {
       setStatusMsg(`已复制 ${cand.symbol} 合约地址: ${cand.token_address}`);
-    } catch {
-      setStatusMsg(`合约地址 (${cand.symbol}): ${cand.token_address}`);
+    } else {
+      setStatusMsg(`自动复制失败，请手动复制 ${cand.symbol} 合约地址: ${cand.token_address}`);
     }
   };
 
