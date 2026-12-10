@@ -1,4 +1,4 @@
-<!-- reviewed-through: fe24507 (2026-12-09) -->
+<!-- reviewed-through: 3e241c4 (2026-12-10) -->
 # Lessons from Merged Work
 
 `BinanceCopyMonitor-v2`'s code is written, reviewed, merged, and released by agents. Each night (and after any user-reported regression), recent commits and issues are audited for three failure modes:
@@ -41,47 +41,40 @@ Read this file before changing code. Format each entry as **Rule → Why → Evi
 - **Evidence**: Issue `#15` 同时存在 `.worktrees/fix-launch-reactor`（`fix/launch-no-reactor`）与 `.worktrees/issue-15`（`fix/issue-15`）两个并发 worktree 修改 `commands.rs`。
 - **Seen**: `1×` (2026-12-06)
 
-### 5. Close-to-tray desktop apps must enforce single-instance focus, and smoke checks must detect concurrent harness interference
-
-- **Rule**: Register `tauri_plugin_single_instance` on desktop so a second launch unminimizes/shows/focuses the existing `main` window and exits cleanly (`0`), and verify `-CheckSecondInstance` via `./scripts/smoke-launch.ps1`. Any automated smoke script sharing a WebView2 profile or process name must classify concurrent dogfood/foreign runs as `BLOCKED` (exit `2`) rather than reporting false `PASS` or `FAIL`.
-- **Why**: Closing a close-to-tray window leaves the primary process holding `%LOCALAPPDATA%\com.bcm.terminal\EBWebView` and WebView2 resources; double-clicking the desktop shortcut a second time without single-instance handling hits `HRESULT(0x800700AA)` and silently exits (`101`), looking identical to "won't open". Conversely, concurrent dogfood harnesses running `-ForceRestart` kill sibling `binance-copy-monitor` processes (`ExitCode=-1`) and contaminate test runs unless explicitly blocked and retried.
-- **Evidence**: `Issue #25` caught WebView2 `0x800700AA` on second launch (`b6d5b7d`) plus concurrent `.worktrees/dogfood-harness` `-ForceRestart` (`ExitCode=-1`) interference during verification (`2026-12-06`).
-- **Seen**: `1×` (2026-12-06)
-
-### 6. 向用户提问时必须写明选项对频率、覆盖面与是否打扰的影响，禁止凭可执行文件路径猜任务归属
+### 5. 向用户提问时必须写明选项对频率、覆盖面与是否打扰的影响，禁止凭可执行文件路径猜任务归属
 
 - **Rule**: 涉及后台定时任务的去留或接管提问时，每个选项必须明确说明改变后的**运行频率、覆盖范围以及是否打扰用户客户端**；严禁仅因脚本路径恰好解析到某工具目录（如 `pwsh`/`node` 路径）就推断该任务属于外部工具并提议删除或合并降频。
 - **Why**: 选项未说明「并入夜间循环」会把每 15 分钟全天候试用降频为每日凌晨 3 点一次且客户端开着即跳过，导致用户误选后持续试用中断约 5.5 小时；彻底消除打扰的正解是应用原生沙箱分身（`BCM_PROFILE=dogfood`）。
 - **Evidence**: `2026-12-06 04:39`，`BCM Dogfood` 计划任务被误判为 Codex 任务并经 `ask_question` 删除（空窗至 `11:09`）。
 - **Seen**: `1×` (2026-12-06)
 
-### 7. 发行与试用脚本改动必须隔离临时冒烟端口/状态、断连即止并共享并发判定与单测
-
-- **Rule**: 任何修改 `scripts/release.ps1`、`scripts/smoke-launch.ps1`、`scripts/dogfood/*.ps1` 或 `run-scenarios.mjs` 的提交，必须：(1) 将 `-StopAfterSmoke` 临时冒烟隔离到非默认端口（如 `-Port 9334`）且不覆写 `sandbox-instance.json`；(2) 复用已有沙箱前必须核对 `exe_path` 与 `port` 完全匹配；(3) CDP 浏览器连接断开后立即中止剩余场景，禁止继续跑出级联误报；(4) 并发进程匹配与退出码处理须共享 `concurrency.ps1` 并附带 `*.test.mjs` 回归单测（`smoke-launch.ps1` 结尾须显式 `exit 0`）。
-- **Why**: 脚手架细节缺少单测与状态隔离，导致同一天连续出现 5 次返工与级联误报：只查直接父进程导致嵌套 `pwsh` 自锁、漏写 `exit 0` 导致 `release.ps1` 死等残留 `LASTEXITCODE=2` 20 分钟、`release.ps1` 在默认 `9333` 端口启动 20 秒临时冒烟而被 `run.ps1` 误复用后中途退出并级联报出 `#72`–`#76`。
-- **Evidence**: `8bb1670` (`#39`) → `2acb452` (`#47`) → `aeb4b12` (`#48` / Issue `#46`) → `c99d4be` (`#59`) → `7638700` (`#64` / Issue `#60`) → `d1e866f` (`#77` / Issues `#72`–`#76`)。
-- **Seen**: `1×` (2026-12-06)
-
-### 8. 枚举中文化、兄弟代码路径与 Dogfood 发行版选择器必须同步覆盖
+### 6. 枚举中文化、兄弟代码路径与 Dogfood 发行版选择器必须同步覆盖
 
 - **Rule**: (1) 修复展示枚举或接口分支（如 `traderDisplay.ts` 与 `LeadTraderDetailView.tsx`、`fetch_trader_snapshot` 的 `position_show == true/false` 兄弟分支）时，必须 `git grep` 全仓库同类分支一次改齐；(2) 修改会改变界面按钮文案的 PR 若同步改写了 `scripts/dogfood/scenarios/*.mjs`，选择器应使用兼容正则或先考虑正在巡检的已发布版本，避免在发版空窗期导致持续试用误报红。
 - **Why**: `6352e11`（`#99`）仅中文化大厅标签而漏掉详情页风险标签与「项目的列表」，导致立即返工 `#103`（`b7d82b3`）；`b7d82b3` 将 `02-copy-trading.mjs` 改为精确匹配 `'← 返回带单列表'`，而巡检脚本当时仍在测试 `v0.5.3` 产物，立即触发误报 Issue `#114`；`a4a2114` 升级 `position_show == false` 为 3 页并发流水线却把 `position_show == true` 兄弟分支留在 1 页且 `.unwrap_or_default()` 吞错。
 - **Evidence**: `6352e11` → `b7d82b3`（`#103` / `#109`）→ `dogfood-runs/20261208-024934`（`#114`）；`a4a2114` `copy_api.rs` 兄弟分支不一致（诱发 `#102`）。
 - **Seen**: `1×` (2026-12-08)
 
-### 9. 新增子系统须同步架构文档、保持单目标 PR 范围并为多步交互测试设显式超时
-
-- **Rule**: 新增 Crate/IPC/SQLite 表必须在同一 PR 更新 `docs/subsystems/README.md`；禁止在功能修复 PR 中夹带无关页面的大段样式包裹改动；前端 `App.test.tsx` 中含多次 `userEvent` 点击与异步断言的端到端测试用例必须显式设置合理超时（如 `15000ms`），不可依赖 Vitest 默认 `5000ms`。
-- **Why**: 并发跑全量测试时，5+ 次交互的 jsdom 测试耗时常达 `4.5s–5.2s`，默认 `5000ms` 极易偶发超时失败；夹带无关页面改动与漏更子系统文档会增加审阅回归面并误导后续 Agent。
-- **Evidence**: `ba16497`（`#81`，+4663 行）新增 `bcm-strategy` 却漏更 `docs/subsystems/README.md`，且新增策略端到端测试未设超时导致在 `5150ms` 失败；`93e6ea7`（`#95`，策略页修复）夹带了 214 行 `LeadTraderDetailView.tsx` 改动；`1c1d21a`（`#85`）在中文硬规则合入后仍使用纯英文 PR 标题。
-- **Seen**: `1×` (2026-12-08)
-
-### 10. 禁止涉及 `src-tauri/**`、`.github/**` 或发版/安全脚本的改动绕过 PR 走主干快车道
+### 7. 禁止涉及 `src-tauri/**`、`.github/**` 或发版/安全脚本的改动绕过 PR 走主干快车道
 
 - **Rule**: `AGENTS.md` §5.3 的主干快车道严格限于纯前端（`src/**`）、文档、样式与前端测试；任何涉及 `src-tauri/**`、`.github/**` 或发版/安全脚本的改动（含自动派发提示词 `dispatch-worker.ps1`）一律必须走 PR + 三端云端 CI 全绿后 Squash 合并。
-- **Why**: 自动派发模板若擅自将 `src-tauri/crates/**` 划入快车道，会导致修改 Rust 核心/网络/风控代码的提交跳过 PR 与跨平台编译校验直接推送 `main`，在 Windows/macOS/Linux/Android 异步 CI 结果出来前即污染主干。
-- **Evidence**: `fe24507`（关联 `#266`）修改了 7 个 `src-tauri/crates/**` Rust 文件却自称“通过快车道合入 main”直接推送 `main`（合入时 CI `run #48286367447` 仍在运行）。
+- **Why**: 若自动派发或人工操作将 `src-tauri/crates/**` 划入快车道直接推送 `main`，会导致修改 Rust 核心/网络/风控代码的提交跳过 PR 与跨平台编译校验，在多端异步 CI 结果出来前即污染主干。
+- **Evidence**: `fe24507`（关联 `#266`）修改了 7 个 `src-tauri/crates/**` Rust 文件却自称“通过快车道合入 main”直接推送 `main`（合入时 CI 仍在运行）；`fe3713b` 写入本规则后，同日 `75f8a9b` 再次未走 PR 直接在 `main` 修改 `src-tauri/crates/bcm-core/src/copy.rs`。
 - **Seen**: `1×` (2026-12-09)
+
+### 8. 收紧 CSP 与媒体白名单须对照实盘 CDN 域名并三端同步，E2E 巡检严禁放行控制台报错
+
+- **Rule**: 收紧 `tauri.conf.json` 的 CSP（如 `img-src`）或 URL/媒体白名单前，必须对照实盘接口返回的真实 CDN 域名并同步对齐 Rust 解析器、前端校验与 CSP 三端规则（禁止只改一端）；E2E 巡检（`run-scenarios.mjs`）严禁忽略 `consoleErrors`。
+- **Why**: `ab2d1c7`（`#344`）仅凭静态域名列表收紧 `img-src`，漏掉币安实盘头像/图文实际使用的 `public-1306379396.file.myqcloud.com` 与 `public.nftstatic.com`，同时巡检脚本当时忽略 `consoleErrors` 报假绿，导致 `v0.5.21` 实盘爆发 15 条 CSP 拦截报错；`07e144f`（`#371`）虽已同步 Rust 与 CSP，但 `#375` 仍暴露前端 `url.ts` 与 SQLite 旧缓存路径校验脱节。
+- **Evidence**: `ab2d1c7`（`#344`）→ `Issue #350` / `#354` → `07e144f`（`#371`）；`Issue #375`。
+- **Seen**: `1×` (2026-12-10)
+
+### 9. 状态层缓存驱逐必须豁免当前活跃视图上下文并补齐交互后停留验证
+
+- **Rule**: 在状态层新增缓存驱逐/裁剪逻辑（如 `pruneTraderSnapshots`）时，必须豁免当前正在展示的活跃视图上下文（如 `selectedId`），并在对应交互视图内补齐「操作后仍停留当前页且可继续交互」的组件级回归测试。
+- **Why**: `f38ee13`（`#353`）仅在 `perfMemoryBounds.test.tsx` 单测中验证了缓存裁剪上限，未测 `LeadTraderDetailView` 内点击「取消监控」后详情页仍挂载的真实路径；`handleRefreshWatched` 立即驱逐 `removedIds` 导致 `cachedSnapshots[selectedId]` 瞬间变为 `undefined`，详情页永久卡死在加载提示，直接阻断 `v0.5.24` 发版。
+- **Evidence**: `f38ee13`（`#353`）引发 `Issue #393`（`dogfood-runs/20261210-022145` 场景 `02-copy-trading` 失败阻断 `v0.5.24` 发版）。
+- **Seen**: `1×` (2026-12-10)
 
 ---
 
@@ -105,3 +98,7 @@ Read this file before changing code. Format each entry as **Rule → Why → Evi
 - **Normalize dynamic tokens & carry unit tests in `file-issues.mjs` (`Seen 2×`, 2026-12-06, 2026-12-07)**: Hardened via `scripts/dogfood/file-issues.mjs` + `scripts/dogfood/file-issues.test.mjs` (`npm test` gate). Archived on 2026-12-09.
 - **Check non-desktop/Android compilation branches under `#[cfg(desktop)]` (`Seen 1×`, 2026-12-06)**: Hardened via `.github/workflows/ci.yml` `verify-android` (`cargo clippy --target aarch64-linux-android -- -D warnings`). Archived on 2026-12-09.
 - **Never weaken release smoke gates by redirecting `WEBVIEW2_USER_DATA_FOLDER` or skipping `-CheckSecondInstance` (`Seen 1×`, 2026-12-06)**: Hardened via `.github/workflows/release.yml` (`./scripts/smoke-launch.ps1 ... -CheckSecondInstance`) and `scripts/ci-workflows.test.mjs` assertion (`npm test` gate). Archived on 2026-12-09.
+- **Close-to-tray single-instance focus & concurrent dogfood `BLOCKED` isolation (`Seen 1×`, 2026-12-06)**: Hardened via `tauri_plugin_single_instance` (`src-tauri/crates/bcm-app/src/lib.rs`), `.github/workflows/release.yml` (`-CheckSecondInstance`), `scripts/ci-workflows.test.mjs`, and `scripts/dogfood/lib/concurrency.ps1` + `concurrency.test.mjs` (`npm test` gate). Archived on 2026-12-10.
+- **Release & dogfood script port/state isolation, `exe_path+port` match & CDP disconnect abort (`Seen 1×`, 2026-12-06)**: Hardened via `scripts/release.ps1` (`-Port 9334`), `scripts/dogfood/lib/concurrency.ps1` + `concurrency.test.mjs`, `scripts/dogfood/lib/cdp.mjs` + `cdp.test.mjs`, and `scripts/dogfood/run-scenarios.mjs` + `run-scenarios.test.mjs`. Archived on 2026-12-10.
+- **New subsystem docs sync, single-goal PR scope & explicit timeout on multi-step tests (`Seen 1×`, 2026-12-08)**: Hardened via `scripts/check-invariants.mjs` (`subsystems-readme-sync`, `multistep-test-explicit-timeout`), `vite.config.ts` (`testTimeout: 15000`), and `docs/code-standards.md` §1. Archived on 2026-12-10.
+- **L0 moving entry price replay & L1 Binance official bright brand hues (`Seen 1×`, 2026-12-09)**: Hardened via `AGENTS.md` §0 L0–L1, `src/design-system/invariants.test.ts` (`Anti-Overcorrection Gate`), and `src-tauri/crates/bcm-core/src/copy.rs` moving-entry-price unit tests (`75f8a9b`). Archived on 2026-12-10.

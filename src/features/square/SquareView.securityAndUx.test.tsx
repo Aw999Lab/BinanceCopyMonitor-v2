@@ -283,9 +283,13 @@ describe('SquareView security, detail images, cross-tab coin filter, live ticker
         },
       ]);
     });
-    for (const btn of btcButtons) {
-      expect(btn).toHaveTextContent('+6.00%');
-    }
+    await waitFor(() => {
+      const updatedButtons = screen.getAllByRole('button', { name: /\$BTC.*K线→/ });
+      expect(updatedButtons).toHaveLength(2);
+      for (const btn of updatedButtons) {
+        expect(btn).toHaveTextContent('+6.00%');
+      }
+    });
   });
 
   it('displays explicit "刷新中" loading label instead of "..." on mobile Square refresh button (#330)', async () => {

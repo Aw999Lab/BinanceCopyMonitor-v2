@@ -159,8 +159,8 @@ describe('Issue #302 empty states and beginner onboarding', () => {
     const searchBox = await screen.findByPlaceholderText(
       /搜索交易员昵称或粘贴带单主页链接或 ID/,
     );
-    await user.type(
-      searchBox,
+    await user.click(searchBox);
+    await user.paste(
       'https://www.binance.com/zh-CN/copy-trading/lead-details/5108371059752839168',
     );
     const directBtn = await screen.findByRole('button', { name: '直达穿透' });
