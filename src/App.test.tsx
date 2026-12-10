@@ -1688,6 +1688,9 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     for (const tf of ['1m', '5m', '15m', '1h', '4h', '1d']) {
       expect(screen.getByRole('tab', { name: tf })).toBeInTheDocument();
     }
+    // Overlays default to OFF; opt in for overlay assertions
+    await user.click(screen.getByLabelText('带单员均价与强平线'));
+    await user.click(screen.getByLabelText('CoinGlass 8档清算磁吸带'));
 
     // Switch timeframe to 4h
     await user.click(screen.getByRole('tab', { name: '4h' }));
@@ -3923,6 +3926,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(detailBtns[0]);
     const jumpBtn = await screen.findByRole('button', { name: /在合约K线叠图与算仓查看/ });
     await user.click(jumpBtn);
+    await user.click(await screen.findByLabelText('带单员均价与强平线'));
 
     expect(await screen.findByText(/临时对标/)).toBeInTheDocument();
     expect(screen.getByText(/均价 96,100\.0/)).toBeInTheDocument();
@@ -4656,6 +4660,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
     expect((await screen.findAllByText('96,420.5')).length).toBeGreaterThan(0);
     expect(screen.getByText('-0.0185%')).toBeInTheDocument();
+    const liqCb171Early = screen.getByLabelText('CoinGlass 8档清算磁吸带') as HTMLInputElement;
+    if (!liqCb171Early.checked) fireEvent.click(liqCb171Early);
     expect(screen.getByText(/97,960\.0/)).toBeInTheDocument();
 
     // Cross-symbol update for ETHUSDT must be ignored while viewing BTCUSDT
@@ -4671,6 +4677,9 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
     expect(screen.queryByText('3,510.25')).not.toBeInTheDocument();
     expect(screen.getByText('-0.0185%')).toBeInTheDocument();
+
+    const liqCb171 = screen.getByLabelText('CoinGlass 8档清算磁吸带') as HTMLInputElement;
+    if (!liqCb171.checked) fireEvent.click(liqCb171);
 
     // Live BTCUSDT markPriceUpdate updates header mark price, funding rate, and re-anchors liquidation bands
     act(() => {
@@ -6706,6 +6715,10 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
 
     render(<App bridge={bridge} />);
+
+    const liqCb167 = await screen.findByLabelText('CoinGlass 8档清算磁吸带') as HTMLInputElement;
+    expect(liqCb167.checked).toBe(false);
+    fireEvent.click(liqCb167);
 
     // 1) Even with historical alerts present, empty watched list defaults to 监控带单持仓 (0) onboarding card
     expect(await screen.findByText('暂未添加监控带单员')).toBeInTheDocument();

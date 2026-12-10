@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { computeChartFrame, FuturesWorkspaceView } from './FuturesWorkspaceView';
+import { computeChartFrame,
+  computeChartScale, FuturesWorkspaceView } from './FuturesWorkspaceView';
 import { defaultBridge } from '../../bridge/client';
 
 interface RecordedTextCall {
@@ -102,6 +103,18 @@ function createRecordingCanvas2dContext(options: { includeRoundRect?: boolean } 
   };
 }
 
+
+function enableChartOverlays(opts: { trader?: boolean; liq?: boolean }) {
+  if (opts.trader) {
+    const cb = screen.getByLabelText('带单员均价与强平线') as HTMLInputElement;
+    if (!cb.checked) fireEvent.click(cb);
+  }
+  if (opts.liq) {
+    const cb = screen.getByLabelText('CoinGlass 8档清算磁吸带') as HTMLInputElement;
+    if (!cb.checked) fireEvent.click(cb);
+  }
+}
+
 describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', () => {
   it('places liquidation band labels in a clean right-side gutter clear of all candlesticks with pill backdrops', async () => {
     const recorder = createRecordingCanvas2dContext();
@@ -143,6 +156,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
         />,
       );
 
+      enableChartOverlays({ liq: true });
       await waitFor(() => {
         const liqTexts = recorder.textCalls.filter((c) => /^\d+x[空多]/.test(c.text));
         expect(liqTexts.length).toBeGreaterThan(0);
@@ -248,6 +262,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
         />,
       );
 
+      enableChartOverlays({ trader: true });
       await waitFor(() => {
         expect(
           recorder.textCalls.some(
@@ -336,6 +351,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
         />,
       );
 
+      enableChartOverlays({ trader: true, liq: true });
       await waitFor(() => {
         expect(
           recorder.textCalls.some((c) => c.text.includes('[鎏渊]') && c.text.includes('强平估算')),
@@ -439,6 +455,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
         />,
       );
 
+      enableChartOverlays({ trader: true, liq: true });
       await waitFor(() => {
         expect(
           recorder.textCalls.some((c) => c.text.includes('[鎏渊]') && c.text.includes('强平估算')),
@@ -630,6 +647,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
         />,
       );
 
+      enableChartOverlays({ trader: true });
       await waitFor(() => {
         const traderTag = [
           ...recorder.getLatestFrameRoundRectCalls(),
@@ -817,6 +835,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
       );
 
       // Before fit: directional out-of-viewport indicator must appear at top edge with one-click fit button
+      enableChartOverlays({ trader: true });
       await waitFor(() => {
         expect(
           screen.getByText(/↑\s*鎏渊\s+均价\s*4,600\.00\s*\/\s*强平\s*4,685\.\d+（当前视口外）/),
@@ -916,6 +935,10 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
         />,
       );
 
+      const initialCb = screen.getByLabelText('带单员均价与强平线') as HTMLInputElement;
+      expect(initialCb.checked).toBe(false);
+      expect((screen.getByLabelText('CoinGlass 8档清算磁吸带') as HTMLInputElement).checked).toBe(false);
+      fireEvent.click(initialCb);
       await waitFor(() => {
         expect(
           screen.getByText(/↓\s*鎏渊\s+均价\s*2,500\.00\s*\/\s*强平\s*2,259\.04（当前视口外）/),
@@ -943,5 +966,54 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
 
     const compact720p = computeChartFrame(864, 320, 48);
     expect(compact720p.plotBot + compact720p.volH + 18).toBeLessThanOrEqual(320);
+  });
+
+  it('supports free vertical price-axis scaling via priceScaleFactor in computeChartScale', () => {
+    const bars = [
+      { open_time_ms: 1000, close_time_ms: 1999, open: 100, high: 110, low: 90, close: 105, volume: 10, quote_volume: 1050, is_closed: true },
+      { open_time_ms: 2000, close_time_ms: 2999, open: 105, high: 115, low: 95, close: 108, volume: 12, quote_volume: 1296, is_closed: true },
+    ];
+    const base = computeChartScale({
+      width: 760,
+      height: 380,
+      visibleBars: bars,
+      showTraderOverlay: false,
+      fitTraderOverlay: false,
+      traderOverlayLines: [],
+      scaleAnchorPrice: 105,
+      showLiqOverlay: false,
+      fitAllLiqBands: false,
+      liquidationBands: [],
+      priceScaleFactor: 1,
+    });
+    const stretched = computeChartScale({
+      width: 760,
+      height: 380,
+      visibleBars: bars,
+      showTraderOverlay: false,
+      fitTraderOverlay: false,
+      traderOverlayLines: [],
+      scaleAnchorPrice: 105,
+      showLiqOverlay: false,
+      fitAllLiqBands: false,
+      liquidationBands: [],
+      priceScaleFactor: 2,
+    });
+    const compressed = computeChartScale({
+      width: 760,
+      height: 380,
+      visibleBars: bars,
+      showTraderOverlay: false,
+      fitTraderOverlay: false,
+      traderOverlayLines: [],
+      scaleAnchorPrice: 105,
+      showLiqOverlay: false,
+      fitAllLiqBands: false,
+      liquidationBands: [],
+      priceScaleFactor: 0.5,
+    });
+    const baseSpan = base.maxP - base.minP;
+    expect(stretched.maxP - stretched.minP).toBeCloseTo(baseSpan / 2, 4);
+    expect(compressed.maxP - compressed.minP).toBeCloseTo(baseSpan * 2, 4);
   });
 });

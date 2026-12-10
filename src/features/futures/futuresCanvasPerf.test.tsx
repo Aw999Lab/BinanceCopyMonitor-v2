@@ -129,7 +129,19 @@ describe('Futures K-line canvas allocation & hover/tick redraw isolation (#124)'
             r.x < 688,
         ).length;
 
-      // Wait for initial candlesticks AND startup trader-overlay / derivatives hydrations + rAF flush to settle
+      // Overlays default to OFF; opt in so perf test also covers active overlay redraw isolation
+      await waitFor(() => {
+        expect(countCandleRects()).toBeGreaterThan(5);
+      }, { timeout: 5000 });
+      const traderToggle = container.querySelector('input[type="checkbox"]') as HTMLInputElement | null;
+      if (traderToggle && !traderToggle.checked) {
+        fireEvent.click(traderToggle);
+      }
+      const allChecks = Array.from(container.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
+      const liqToggle = allChecks.find((cb) => cb.closest('label')?.textContent?.includes('CoinGlass'));
+      if (liqToggle && !liqToggle.checked) {
+        fireEvent.click(liqToggle);
+      }
       await waitFor(
         () => {
           expect(countCandleRects()).toBeGreaterThan(5);

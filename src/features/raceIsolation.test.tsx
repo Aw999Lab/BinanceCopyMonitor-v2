@@ -250,6 +250,8 @@ describe('Issue #89 in-flight race & cross-symbol state isolation', () => {
       />,
     );
 
+    const liqCb = screen.getByLabelText('CoinGlass 8档清算磁吸带') as HTMLInputElement;
+    if (!liqCb.checked) fireEvent.click(liqCb);
     expect(await screen.findByText(/97,960\.0/)).toBeInTheDocument();
     expect(screen.getByText(/\$5\.12B/)).toBeInTheDocument();
 

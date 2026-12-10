@@ -240,7 +240,7 @@ function sanitizeKlineBars(bars: KlineBar[]): KlineBar[] {
 
 function sanitizeVisibleCount(val: unknown): number {
   if (!isFiniteNumber(val) || val <= 0) return 80;
-  return Math.min(200, Math.max(12, Math.round(val)));
+  return Math.min(500, Math.max(8, Math.round(val)));
 }
 
 function computeSmaSeries(bars: KlineBar[], period: number): (number | null)[] {
@@ -484,7 +484,7 @@ export function computeChartFrame(width: number, height: number, ohlcHudHeight =
   return { axisW, plotW, candlePlotW, rightGutterW, topPad, volH, plotH, plotBot };
 }
 
-function computeChartScale({
+export function computeChartScale({
   width,
   height,
   ohlcHudHeight = 0,
@@ -496,6 +496,7 @@ function computeChartScale({
   showLiqOverlay,
   fitAllLiqBands,
   liquidationBands,
+  priceScaleFactor = 1,
 }: {
   width: number;
   height: number;
@@ -508,6 +509,7 @@ function computeChartScale({
   showLiqOverlay: boolean;
   fitAllLiqBands: boolean;
   liquidationBands: DerivativesOverview['liquidation_bands'];
+  priceScaleFactor?: number;
 }) {
   const { axisW, plotW, candlePlotW, rightGutterW, topPad, volH, plotH, plotBot } =
     computeChartFrame(width, height, ohlcHudHeight);
@@ -562,8 +564,14 @@ function computeChartScale({
   }
 
   const span = Math.max(maxP - minP, maxP * 0.002, 1e-6);
-  minP -= span * 0.08;
-  maxP += span * 0.08;
+  const clampedYScale =
+    Number.isFinite(priceScaleFactor) && priceScaleFactor > 0
+      ? Math.min(4, Math.max(0.25, priceScaleFactor))
+      : 1;
+  const midP = (maxP + minP) / 2;
+  const halfSpan = (span * 0.58) / clampedYScale;
+  minP = Math.max(1e-8, midP - halfSpan);
+  maxP = midP + halfSpan;
   const priceToY = (p: number) => topPad + ((maxP - p) / (maxP - minP)) * plotH;
 
   return {
@@ -2306,12 +2314,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const proxyModeRef = useRef(settings.proxy_mode);
   proxyModeRef.current = settings.proxy_mode;
   const [showTraderOverlay, setShowTraderOverlay] = useState(
-    initialViewPrefs?.showTraderOverlay ?? true,
+    initialViewPrefs?.showTraderOverlay ?? false,
   );
   const [fitTraderOverlay, setFitTraderOverlay] = useState(
     initialViewPrefs?.fitTraderOverlay ?? false,
   );
-  const [showLiqOverlay, setShowLiqOverlay] = useState(initialViewPrefs?.showLiqOverlay ?? true);
+  const [showLiqOverlay, setShowLiqOverlay] = useState(initialViewPrefs?.showLiqOverlay ?? false);
   const [fitAllLiqBands, setFitAllLiqBands] = useState(
     initialViewPrefs?.fitAllLiqBands ?? false,
   );
@@ -2327,6 +2335,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     sanitizeVisibleCount(initialViewPrefs?.visibleCount),
   );
   const [panOffset, setPanOffset] = useState<number>(0);
+  const [priceScaleFactor, setPriceScaleFactor] = useState<number>(1);
+  const [hoveringPriceAxis, setHoveringPriceAxis] = useState<boolean>(false);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [hoverY, setHoverY] = useState<number | null>(null);
   const [crosshairEnabled, setCrosshairEnabled] = useState<boolean>(true);
@@ -2420,10 +2430,20 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const wheelAccumRef = useRef<number>(0);
   const cleanupDragRef = useRef<(() => void) | null>(null);
   const baseCanvasDrawnTailRef = useRef<KlineBar | null>(null);
-  const touchDragRef = useRef<{ active: boolean; startX: number; startOffset: number }>({
+  const touchDragRef = useRef<{
+    active: boolean;
+    mode: 'pan' | 'pinch';
+    startX: number;
+    startOffset: number;
+    startDist: number;
+    startVisibleCount: number;
+  }>({
     active: false,
+    mode: 'pan',
     startX: 0,
     startOffset: 0,
+    startDist: 0,
+    startVisibleCount: 80,
   });
   const [ohlcHudHeight, setOhlcHudHeight] = useState<number>(0);
   const [devicePixelRatio, setDevicePixelRatio] = useState<number>(() =>
@@ -2438,12 +2458,24 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   } | null>(null);
   const visibleCountRef = useRef<number>(visibleCount);
   visibleCountRef.current = visibleCount;
+  const priceScaleFactorRef = useRef<number>(priceScaleFactor);
+  priceScaleFactorRef.current = priceScaleFactor;
   const klinesLengthRef = useRef<number>(klines.length);
   klinesLengthRef.current = klines.length;
-  const dragRef = useRef<{ dragging: boolean; startX: number; startOffset: number }>({
+  const dragRef = useRef<{
+    dragging: boolean;
+    mode: 'pan' | 'y-zoom';
+    startX: number;
+    startY: number;
+    startOffset: number;
+    startYScale: number;
+  }>({
     dragging: false,
+    mode: 'pan',
     startX: 0,
+    startY: 0,
     startOffset: 0,
+    startYScale: 1,
   });
   const marketReqSeq = useRef(0);
   const derivReqSeq = useRef(0);
@@ -3512,6 +3544,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       showLiqOverlay,
       fitAllLiqBands,
       liquidationBands: fitAllLiqBands ? liquidationBands : EMPTY_LIQ_BANDS,
+      priceScaleFactor,
     });
   }, [
     chartViewportSize,
@@ -3525,6 +3558,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     showLiqOverlay,
     fitAllLiqBands,
     liquidationBands,
+    priceScaleFactor,
   ]);
   const outOfViewportTraderBadges = useMemo(() => {
     if (!showTraderOverlay || !chartScale || traderOverlayLines.length === 0) return [];
@@ -3792,13 +3826,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       if (ev.key === '+' || ev.key === '=') {
         ev.preventDefault();
-        setVisibleCount((prev) => Math.max(20, prev - 10));
+        setVisibleCount((prev) => Math.max(8, prev - 10));
         return;
       }
 
       if (ev.key === '-' || ev.key === '_') {
         ev.preventDefault();
-        setVisibleCount((prev) => Math.min(200, prev + 10));
+        setVisibleCount((prev) => Math.min(500, prev + 10));
         return;
       }
 
@@ -3812,6 +3846,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         ev.preventDefault();
         setPanOffset(0);
         setVisibleCount(80);
+        setPriceScaleFactor(1);
         return;
       }
 
@@ -4917,7 +4952,20 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const clampedStep = Math.max(-16, Math.min(16, rawStep));
       wheelAccumRef.current -= rawStep * 10;
       if (clampedStep !== 0) {
-        setVisibleCount((prev) => Math.min(200, Math.max(20, prev + clampedStep)));
+        if (e.ctrlKey || e.altKey || e.shiftKey) {
+          const factor = clampedStep < 0 ? 1.12 : 1 / 1.12;
+          setPriceScaleFactor((prev) =>
+            Math.min(4, Math.max(0.25, Number((prev * factor).toFixed(3)))),
+          );
+        } else {
+          setVisibleCount((prev) => {
+            const proportionalDelta = Math.sign(clampedStep) * Math.max(
+              Math.abs(clampedStep),
+              Math.round((prev * Math.min(Math.abs(clampedStep), 8)) / 60),
+            );
+            return Math.min(500, Math.max(8, prev + proportionalDelta));
+          });
+        }
       }
     };
     el.addEventListener('wheel', onWheel, { passive: false });
@@ -5362,12 +5410,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 onToggleCrosshair={() => setCrosshairEnabled((v) => !v)}
                 showMaLines={showMaLines}
                 onToggleMaLines={() => setShowMaLines((v) => !v)}
-                onZoomIn={() => setVisibleCount((prev) => Math.max(20, prev - 10))}
-                onZoomOut={() => setVisibleCount((prev) => Math.min(200, prev + 10))}
-                canResetView={panOffset > 0 || visibleCount !== 80}
+                onZoomIn={() => setVisibleCount((prev) => Math.max(8, prev - 10))}
+                onZoomOut={() => setVisibleCount((prev) => Math.min(500, prev + 10))}
+                canResetView={panOffset > 0 || visibleCount !== 80 || Math.abs(priceScaleFactor - 1) > 0.01}
                 onResetView={() => {
                   setPanOffset(0);
                   setVisibleCount(80);
+                  setPriceScaleFactor(1);
                 }}
               />
             </div>
@@ -5378,20 +5427,40 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 width: '100%',
                 height: '100%',
                 overflow: 'hidden',
-                cursor: crosshairEnabled ? 'crosshair' : 'grab',
+                cursor: hoveringPriceAxis ? 'ns-resize' : crosshairEnabled ? 'crosshair' : 'grab',
                 touchAction: 'pan-y',
                 userSelect: 'none',
+              }}
+              onDoubleClick={(e) => {
+                const rect = (canvasRef.current ?? e.currentTarget).getBoundingClientRect();
+                const plotW = Math.max(120, rect.width - 72);
+                const relX = e.clientX - rect.left;
+                if (relX > plotW) {
+                  setPriceScaleFactor(1);
+                }
               }}
               onMouseDown={(e) => {
                 if (e.button !== 0) return;
                 cleanupDragRef.current?.();
+                const initRect = (canvasRef.current ?? e.currentTarget).getBoundingClientRect();
+                const initPlotW = Math.max(120, initRect.width - 72);
+                const isPriceAxisDrag = e.clientX - initRect.left > initPlotW;
                 dragRef.current = {
                   dragging: true,
+                  mode: isPriceAxisDrag ? 'y-zoom' : 'pan',
                   startX: e.clientX,
+                  startY: e.clientY,
                   startOffset: panOffset,
+                  startYScale: priceScaleFactorRef.current,
                 };
                 const handleWinMove = (ev: MouseEvent) => {
                   if (!dragRef.current.dragging) return;
+                  if (dragRef.current.mode === 'y-zoom') {
+                    const dy = dragRef.current.startY - ev.clientY;
+                    const nextScale = dragRef.current.startYScale * Math.exp(dy / 140);
+                    setPriceScaleFactor(Math.min(4, Math.max(0.25, Number(nextScale.toFixed(3)))));
+                    return;
+                  }
                   const barLen = Math.min(klinesLengthRef.current, visibleCountRef.current);
                   if (barLen <= 0) return;
                   const rect = (canvasRef.current ?? chartContainerRef.current)?.getBoundingClientRect();
@@ -5424,6 +5493,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               onMouseLeave={() => {
                 setHoverIdx(null);
                 setHoverY(null);
+                setHoveringPriceAxis(false);
               }}
               onMouseMove={(e) => {
                 const rect = (canvasRef.current ?? e.currentTarget).getBoundingClientRect();
@@ -5431,6 +5501,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 const { candlePlotW } = computeChartPlotGeometry(plotW);
                 const relX = e.clientX - rect.left;
                 const relY = e.clientY - rect.top;
+                const onAxis = relX > plotW;
+                if (onAxis !== hoveringPriceAxis) {
+                  setHoveringPriceAxis(onAxis);
+                }
                 if (relX >= 0 && relX <= candlePlotW && visibleBars.length > 0) {
                   const idx = Math.min(
                     visibleBars.length - 1,
@@ -5448,18 +5522,45 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 }
               }}
               onTouchStart={(e) => {
+                if (e.touches.length === 2) {
+                  const dx = e.touches[0].clientX - e.touches[1].clientX;
+                  const dy = e.touches[0].clientY - e.touches[1].clientY;
+                  touchDragRef.current = {
+                    active: true,
+                    mode: 'pinch',
+                    startX: 0,
+                    startOffset: panOffset,
+                    startDist: Math.max(10, Math.hypot(dx, dy)),
+                    startVisibleCount: visibleCountRef.current,
+                  };
+                  return;
+                }
                 if (e.touches.length !== 1) {
                   touchDragRef.current.active = false;
                   return;
                 }
                 touchDragRef.current = {
                   active: true,
+                  mode: 'pan',
                   startX: e.touches[0].clientX,
                   startOffset: panOffset,
+                  startDist: 0,
+                  startVisibleCount: visibleCountRef.current,
                 };
               }}
               onTouchMove={(e) => {
-                if (!touchDragRef.current.active || e.touches.length !== 1 || visibleBars.length === 0) return;
+                if (!touchDragRef.current.active) return;
+                if (touchDragRef.current.mode === 'pinch' && e.touches.length === 2) {
+                  const dx = e.touches[0].clientX - e.touches[1].clientX;
+                  const dy = e.touches[0].clientY - e.touches[1].clientY;
+                  const dist = Math.max(10, Math.hypot(dx, dy));
+                  const ratio = touchDragRef.current.startDist / dist;
+                  setVisibleCount(
+                    Math.min(500, Math.max(8, Math.round(touchDragRef.current.startVisibleCount * ratio))),
+                  );
+                  return;
+                }
+                if (e.touches.length !== 1 || visibleBars.length === 0) return;
                 const rect = (canvasRef.current ?? e.currentTarget).getBoundingClientRect();
                 const plotW = Math.max(120, rect.width - 72);
                 const { candlePlotW } = computeChartPlotGeometry(plotW);
@@ -5495,7 +5596,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 }}
               />
 
-              {(panOffset > 0 || visibleCount !== 80) && (() => {
+              {(panOffset > 0 || visibleCount !== 80 || Math.abs(priceScaleFactor - 1) > 0.01) && (() => {
                 const chartWidthPx = chartViewportSize?.width || canvasRef.current?.clientWidth || 760;
                 const resetBtnRight = chartScale
                   ? Math.max(84, chartWidthPx - chartScale.candlePlotW + 8)
