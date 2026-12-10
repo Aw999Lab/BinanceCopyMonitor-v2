@@ -1163,7 +1163,7 @@ export function buildDemoStrategyState(): StrategyDashboardState {
         timestamp_ms: BASE_NOW - 180_000,
         level: 'INFO',
         symbol: 'BTCUSDT',
-        message: 'RegimeAdaptive 识别 Trending 多头趋势 (ADX 28.4)，开多 0.012 BTC @ 95,120.00，硬止损 93,850.00',
+        message: '自适应策略识别多头趋势 (ADX 28.4)，开多 0.012 BTC @ 95,120.00，硬止损 93,850.00',
       },
       {
         timestamp_ms: BASE_NOW - 120_000,
@@ -1181,7 +1181,7 @@ export function buildDemoStrategyState(): StrategyDashboardState {
         timestamp_ms: BASE_NOW - 15_000,
         level: 'INFO',
         symbol: 'SYSTEM',
-        message: '模拟盘引擎已同步 5 标的 15m 已收盘 K 线，RiskGuard 风控护栏正常',
+        message: '模拟盘引擎已同步 5 标的 15m 已收盘 K 线，硬风控护栏正常',
       },
     ],
   };
@@ -1278,7 +1278,7 @@ const PRESET_FIXTURES: Record<StrategyPreset, PresetFixtureSpec> = {
     ],
   },
   EventDrivenAoying: {
-    label: '事件驱动 · 熬鹰预期差 (催化剂+极端情绪)',
+    label: '事件驱动 · 熬鹰预期差',
     retPct: 18.4,
     maxDdPct: 3.6,
     winRatePct: 62.5,

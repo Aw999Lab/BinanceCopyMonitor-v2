@@ -102,8 +102,8 @@ const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
   },
   {
     id: 'EventDrivenAoying',
-    name: '事件驱动 · 熬鹰预期差 (催化剂+极端情绪)',
-    desc: '融合重大催化预期发酵顺势埋伏 + 恐慌/FOMO 极端情绪接针反打 + >20% 逻辑破坏硬止损与宏观事件暂停',
+    name: '事件驱动 · 熬鹰预期差',
+    desc: '融合重大催化预期发酵顺势埋伏 + 恐慌抛售 / 盲目追高（FOMO）极端情绪接针反打 + >20% 逻辑破坏硬止损与宏观事件暂停',
   },
 ];
 
@@ -213,7 +213,13 @@ function formatBacktestTimeSpan(report: BacktestReport | null): string | null {
     return null;
   }
   const effectiveBars = Math.max(0, report.bar_count - 52);
-  return `${formatShortDateTime(firstTs)} ~ ${formatShortDateTime(lastTs)}（共 ${report.bar_count} 根 · 预热 52 根 · 有效评估 ${effectiveBars} 根）`;
+  return `${formatShortDateTime(firstTs)} ~ ${formatShortDateTime(lastTs)}（共 ${report.bar_count} 根 · 指标预热 52 根 · 有效评估 ${effectiveBars} 根）`;
+}
+
+function formatStrategyLogTag(symbol: string): string {
+  if (symbol === 'SYSTEM') return '系统';
+  if (symbol === 'RISK') return '风控';
+  return symbol;
 }
 
 function isBlurTargetingAction(
@@ -289,6 +295,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   );
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [stateLoadError, setStateLoadError] = useState<string | null>(null);
+  const [showCatalystConfig, setShowCatalystConfig] = useState(false);
 
   const [draftConfig, setDraftConfig] = useState<StrategyConfig | null>(
     () => initialCache?.state?.config ?? null,
@@ -424,6 +432,29 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     }
   }, [backtestSyncSeq, initialCache]);
 
+  const loadStrategyState = async () => {
+    const seq = ++strategyReqSeq.current;
+    setStateLoadError(null);
+    try {
+      const st = await bridge.getStrategyState();
+      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
+      stateUpdatedAtMsRef.current = Date.now();
+      setState(st);
+      setStateLoadError(null);
+      if (!dirtyDraftRef.current) {
+        syncConfigDrafts(st.config);
+      }
+      if (!dirtyResetCapitalRef.current) {
+        setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
+      }
+    } catch (err) {
+      if (!mountedRef.current || seq !== strategyReqSeq.current) return;
+      const msg = `加载策略与风控状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`;
+      setStateLoadError(msg);
+      setErrorMessage(msg);
+    }
+  };
+
   useEffect(() => {
     mountedRef.current = true;
     let mounted = true;
@@ -440,26 +471,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     );
 
     if (!hasFreshState) {
-      const seq = ++strategyReqSeq.current;
-      void bridge
-        .getStrategyState()
-        .then((st) => {
-          if (!mounted || seq !== strategyReqSeq.current) return;
-          stateUpdatedAtMsRef.current = Date.now();
-          setState(st);
-          if (!dirtyDraftRef.current) {
-            syncConfigDrafts(st.config);
-          }
-          if (!dirtyResetCapitalRef.current) {
-            setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
-          }
-        })
-        .catch((err) => {
-          if (!mounted || seq !== strategyReqSeq.current) return;
-          setErrorMessage(
-            `加载策略与风控状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
-          );
-        });
+      void loadStrategyState();
     }
 
     if (!hasFreshSecrets) {
@@ -762,11 +774,33 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       setErrorMessage('AI 模型名称长度不得超过 128 个字符且不可包含控制字符');
       return;
     }
+    const pendingAiKey = aiKeyInput.trim();
+    const aiSecretEntries = pendingAiKey
+      ? [
+          {
+            key: 'ai_filter_api_key' as const,
+            label: 'AI 密钥',
+            raw: aiKeyInput,
+            clear: () => setAiKeyInput(''),
+          },
+        ]
+      : [];
+    const secretValidationErr = validateSecretEntries(aiSecretEntries);
+    if (secretValidationErr) {
+      setErrorMessage(secretValidationErr);
+      return;
+    }
     strategyMutationPendingRef.current = true;
     setMutatingStrategy(true);
     const seq = ++strategyReqSeq.current;
     strategyMutationCountRef.current += 1;
+    let aiKeySaved = false;
     try {
+      if (aiSecretEntries.length > 0) {
+        await persistSecretsAndRefreshStatus(aiSecretEntries);
+        if (!mountedRef.current) return;
+        aiKeySaved = true;
+      }
       const next = await bridge.saveStrategyConfig({
         ...draftConfig,
         symbols: parsedSyms.symbols,
@@ -779,12 +813,15 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       syncConfigDrafts(next.config);
       setStatusMessage(
         autoEnabled
-          ? `自动托管已启动（${next.config.mode === 'Paper' ? '本地模拟盘 Paper' : '币安测试网 Testnet'}）`
-          : '已保存风控与策略配置（托管暂停中）',
+          ? `自动托管已启动（${next.config.mode === 'Paper' ? '本地模拟盘' : '币安合约测试网'}）${aiKeySaved ? ' · AI 密钥已同步保存' : ''}`
+          : `已保存风控与策略配置（托管暂停中）${aiKeySaved ? ' · AI 密钥已同步保存' : ''}`,
       );
     } catch (err) {
       if (!mountedRef.current || seq !== strategyReqSeq.current) return;
-      setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+      const errZh = formatUserErrorZh(err, { proxyMode: proxyModeRef.current });
+      setErrorMessage(
+        aiKeySaved ? `AI 密钥已加密保存，但策略配置保存失败：${errZh}` : errZh,
+      );
     } finally {
       strategyMutationPendingRef.current = false;
       strategyMutationCountRef.current = Math.max(0, strategyMutationCountRef.current - 1);
@@ -870,50 +907,66 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     }
   };
 
-  const handleSaveApiSecrets = async () => {
-    if (strategyMutationPendingRef.current) return;
-    setErrorMessage(null);
-    if (!tnKeyInput.trim() && !tnSecInput.trim() && !aiKeyInput.trim()) {
-      setStatusMessage('请先输入至少一项 Testnet 或 AI 密钥后再保存');
-      return;
+  type SecretSaveEntry = {
+    key: 'binance_testnet_api_key' | 'binance_testnet_api_secret' | 'ai_filter_api_key';
+    label: string;
+    raw: string;
+    clear: () => void;
+  };
+
+  const validateSecretEntries = (entries: SecretSaveEntry[]): string | null => {
+    for (const entry of entries) {
+      if (!entry.raw.trim()) continue;
+      const err = validateSecretInput(entry.raw, { label: entry.label, maxLength: 512 });
+      if (err) return err;
     }
-    for (const [label, raw] of [
-      ['Testnet API Key', tnKeyInput],
-      ['Testnet API Secret', tnSecInput],
-      ['AI 密钥', aiKeyInput],
-    ] as const) {
-      if (!raw.trim()) continue;
-      const err = validateSecretInput(raw, { label, maxLength: 512 });
-      if (err) {
-        setErrorMessage(err);
-        return;
-      }
-    }
-    strategyMutationPendingRef.current = true;
-    setMutatingStrategy(true);
+    return null;
+  };
+
+  const persistSecretsAndRefreshStatus = async (entries: SecretSaveEntry[]) => {
     const secSeq = ++secretStatusSeqRef.current;
+    for (const entry of entries) {
+      const trimmed = entry.raw.trim();
+      if (!trimmed) continue;
+      await bridge.saveSecret(entry.key, trimmed);
+      if (!mountedRef.current) return;
+      entry.clear();
+    }
     try {
-      if (tnKeyInput.trim()) {
-        await bridge.saveSecret('binance_testnet_api_key', tnKeyInput.trim());
-        if (!mountedRef.current) return;
-        setTnKeyInput('');
-      }
-      if (tnSecInput.trim()) {
-        await bridge.saveSecret('binance_testnet_api_secret', tnSecInput.trim());
-        if (!mountedRef.current) return;
-        setTnSecInput('');
-      }
-      if (aiKeyInput.trim()) {
-        await bridge.saveSecret('ai_filter_api_key', aiKeyInput.trim());
-        if (!mountedRef.current) return;
-        setAiKeyInput('');
-      }
       const refreshed = await bridge.getSecretStatus();
       if (!mountedRef.current || secSeq !== secretStatusSeqRef.current) return;
       secretStatusUpdatedAtMsRef.current = Date.now();
       setSecretStatus(refreshed);
       onSecretStatusChange?.(refreshed);
-      setStatusMessage('密钥已加密保存至本地密钥库');
+    } catch (refreshErr) {
+      console.warn('[AutoStrategyView] refresh secret status after save failed:', refreshErr);
+    }
+  };
+
+  const runSecretSaveEntries = async (
+    entries: SecretSaveEntry[],
+    emptyPrompt: string,
+    successMsg: string,
+  ) => {
+    if (strategyMutationPendingRef.current) return;
+    setErrorMessage(null);
+    setStatusMessage(null);
+    const nonEmpty = entries.filter((e) => e.raw.trim().length > 0);
+    if (nonEmpty.length === 0) {
+      setStatusMessage(emptyPrompt);
+      return;
+    }
+    const validationErr = validateSecretEntries(nonEmpty);
+    if (validationErr) {
+      setErrorMessage(validationErr);
+      return;
+    }
+    strategyMutationPendingRef.current = true;
+    setMutatingStrategy(true);
+    try {
+      await persistSecretsAndRefreshStatus(nonEmpty);
+      if (!mountedRef.current) return;
+      setStatusMessage(successMsg);
     } catch (err) {
       if (!mountedRef.current) return;
       setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
@@ -924,6 +977,46 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       }
     }
   };
+
+  const handleSaveApiSecrets = () =>
+    runSecretSaveEntries(
+      [
+        {
+          key: 'binance_testnet_api_key',
+          label: 'Testnet API Key',
+          raw: tnKeyInput,
+          clear: () => setTnKeyInput(''),
+        },
+        {
+          key: 'binance_testnet_api_secret',
+          label: 'Testnet API Secret',
+          raw: tnSecInput,
+          clear: () => setTnSecInput(''),
+        },
+        {
+          key: 'ai_filter_api_key',
+          label: 'AI 密钥',
+          raw: aiKeyInput,
+          clear: () => setAiKeyInput(''),
+        },
+      ],
+      '请先输入至少一项 Testnet 或 AI 密钥后再保存',
+      '密钥已加密保存至本地密钥库',
+    );
+
+  const handleSaveAiSecret = () =>
+    runSecretSaveEntries(
+      [
+        {
+          key: 'ai_filter_api_key',
+          label: 'AI 密钥',
+          raw: aiKeyInput,
+          clear: () => setAiKeyInput(''),
+        },
+      ],
+      '请先输入 AI 密钥后再保存',
+      'AI 密钥已加密保存至本地密钥库',
+    );
 
   const handleTestTestnet = async () => {
     if (testnetTestPendingRef.current) return;
@@ -1119,7 +1212,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             默认 1,000 U 本地虚拟盘 · 免 API · 零真金风险
           </span>
           <span style={{ color: 'var(--color-SecondaryText)' }}>
-            新手 3 步试用：① 点「对比 5 套策略」跑实盘回测 → ② 下方确认策略与 RiskGuard 风控 → ③ 点「开启自动托管」纯虚拟资金运行
+            新手 3 步试用：① 点「对比 5 套策略」跑实盘回测 → ② 下方确认策略与硬风控参数 → ③ 点「开启自动托管」纯虚拟资金运行
           </span>
         </div>
       </div>
@@ -1243,7 +1336,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             >
               {BACKTEST_LIMIT_OPTIONS.map((lim) => (
                 <option key={lim} value={lim}>
-                  {lim === 500 ? '500 根 (推荐)' : `${lim} 根`}
+                  {lim === 500 ? '500 根 (默认)' : lim === 1000 ? '1000 根 (推荐)' : `${lim} 根`}
                 </option>
               ))}
             </select>
@@ -1263,8 +1356,12 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           <>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between', fontSize: 11, color: 'var(--color-SecondaryText)' }}>
               {formatBacktestTimeSpan(activeReport ?? reports[0]) && (
-                <span className="num">
-                  样本区间：{formatBacktestTimeSpan(activeReport ?? reports[0])}
+                <span className="num" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span>样本区间：{formatBacktestTimeSpan(activeReport ?? reports[0])}</span>
+                  <HelpTip
+                    label="指标预热说明"
+                    text="策略需要先用前 52 根 K 线计算均线（EMA50）、波动率（ATR）等技术指标，因此前 52 根只做数据预热不开仓，仅对其后的有效 K 线进行盈亏评估。"
+                  />
                 </span>
               )}
               {reports.some((r) => r.total_trades < 5) && (
@@ -1446,8 +1543,38 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         )}
       </section>
 
-      {/* Auto-Execution & RiskGuard Config */}
-      {draftConfig && (
+      {/* Auto-Execution & Hard Risk Control Config */}
+      {!draftConfig ? (
+        <section
+          style={{
+            background: 'var(--color-CardBg)',
+            border: '1px solid var(--color-Line)',
+            borderRadius: 16,
+            padding: 16,
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+          }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>2. 自动托管与硬风控底线</h2>
+            <div style={{ fontSize: 12, color: stateLoadError ? 'var(--color-Sell)' : 'var(--color-SecondaryText)' }}>
+              {stateLoadError ?? '正在加载策略与风控配置...'}
+            </div>
+          </div>
+          {stateLoadError && (
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              onClick={() => void loadStrategyState()}
+            >
+              重试加载配置
+            </button>
+          )}
+        </section>
+      ) : (
         <section
           style={{
             background: 'var(--color-CardBg)',
@@ -1471,29 +1598,6 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               >
                 {showApiConfig ? '收起 Testnet & AI 密钥配置' : '配置 Testnet API 与 AI 过滤'}
               </button>
-              <button
-                type="button"
-                data-strategy-action="save"
-                className="bn-tiny-btn"
-                disabled={mutatingStrategy}
-                onPointerDown={() => markPendingAction('save')}
-                onMouseDown={() => markPendingAction('save')}
-                onClick={() => void handleSaveAndToggle(false)}
-              >
-                仅保存配置 / 停止托管
-              </button>
-              <button
-                type="button"
-                data-strategy-action="save"
-                className="bn-btn-yellow"
-                disabled={mutatingStrategy}
-                onPointerDown={() => markPendingAction('save')}
-                onMouseDown={() => markPendingAction('save')}
-                onClick={() => void handleSaveAndToggle(true)}
-                style={{ padding: '7px 14px', fontSize: 12, fontWeight: 700 }}
-              >
-                开启自动托管
-              </button>
             </div>
           </div>
 
@@ -1509,7 +1613,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 }}
                 style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
               >
-                <option value="Paper">本地模拟盘 (Paper · 零资金风险)</option>
+                <option value="Paper">本地模拟盘（零资金风险）</option>
                 <option value="BinanceTestnet">币安合约测试网 (Testnet)</option>
               </select>
             </label>
@@ -1533,8 +1637,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               </select>
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ color: 'var(--color-SecondaryText)' }}>单笔最大止损风险 · 占账户总权益比例 (0.25%–5%)</span>
+            <label
+              title="占账户总权益比例 (0.25%–5%)"
+              style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}
+            >
+              <span style={{ color: 'var(--color-SecondaryText)' }}>单笔最大止损风险 (0.25%–5%)</span>
               <input
                 type="text"
                 inputMode="decimal"
@@ -1630,89 +1737,121 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             </label>
           </div>
 
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-              padding: '10px 12px',
-              borderRadius: 6,
-              border: '1px solid var(--color-Line)',
-              background: 'rgba(132, 142, 156, 0.05)',
-              fontSize: 12,
-              minWidth: 0,
-            }}
-          >
-            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <strong style={{ color: 'var(--color-PrimaryText)' }}>
-                事件催化与预期差配置（熬鹰事件驱动 + AI 共振上下文）
-              </strong>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-                <input
-                  aria-label="宏观重磅数据/议息前禁止新开仓"
-                  type="checkbox"
-                  checked={draftConfig.event_catalyst.pause_before_macro_event}
-                  onChange={(e) => {
-                    dirtyDraftRef.current = true;
-                    setDraftConfig({
-                      ...draftConfig,
-                      event_catalyst: {
-                        ...draftConfig.event_catalyst,
-                        pause_before_macro_event: e.target.checked,
-                      },
-                    });
-                  }}
-                  style={{ accentColor: '#FCD535' }}
-                />
-                <span>宏观重磅数据/议息前暂停新开仓</span>
-              </label>
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-                <span style={{ color: 'var(--color-SecondaryText)' }}>当前事件预期差方向</span>
-                <select
-                  aria-label="事件催化剂预期方向"
-                  value={draftConfig.event_catalyst.bias}
-                  onChange={(e) => {
-                    dirtyDraftRef.current = true;
-                    setDraftConfig({
-                      ...draftConfig,
-                      event_catalyst: {
-                        ...draftConfig.event_catalyst,
-                        bias: e.target.value as EventCatalystBias,
-                      },
-                    });
-                  }}
-                  style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
-                >
-                  <option value="Neutral">Neutral · 中性 (纯技术突破 + 极端情绪接针)</option>
-                  <option value="Bullish">Bullish · 看多预期发酵 (未落地前提前埋伏/回调接多)</option>
-                  <option value="Bearish">Bearish · 看空/利好兑现反打 (防高潮追多/顺势放空)</option>
-                </select>
-              </label>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-                <span style={{ color: 'var(--color-SecondaryText)' }}>核心事件逻辑笔记 (最多 400 字，自动注入 AI 二次过滤)</span>
-                <input
-                  aria-label="核心事件催化剂笔记"
-                  type="text"
-                  maxLength={400}
-                  placeholder="例如：议息前资金预期降息，回踩只多不空；落地后防卖事实"
-                  value={draftConfig.event_catalyst.catalyst_note}
-                  onChange={(e) => {
-                    dirtyDraftRef.current = true;
-                    setDraftConfig({
-                      ...draftConfig,
-                      event_catalyst: {
-                        ...draftConfig.event_catalyst,
-                        catalyst_note: e.target.value,
-                      },
-                    });
-                  }}
-                  style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
-                />
-              </label>
-            </div>
-          </div>
+          {(() => {
+            const isCatalystAutoOpen =
+              draftConfig.preset === 'EventDrivenAoying' ||
+              draftConfig.event_catalyst.bias !== 'Neutral' ||
+              draftConfig.event_catalyst.catalyst_note.trim().length > 0;
+            const isCatalystExpanded = showCatalystConfig || isCatalystAutoOpen;
+            return (
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  padding: '10px 12px',
+                  borderRadius: 6,
+                  border: '1px solid var(--color-Line)',
+                  background: 'rgba(132, 142, 156, 0.05)',
+                  fontSize: 12,
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ color: 'var(--color-PrimaryText)' }}>
+                      事件催化与预期差配置（高阶可选 · 熬鹰事件驱动 / AI 共振上下文）
+                    </strong>
+                    {!isCatalystExpanded && (
+                      <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
+                        当前已收起（切换「熬鹰预期差」时自动展开，或点右侧展开）
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    {isCatalystExpanded && (
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                        <input
+                          aria-label="宏观重磅数据/议息前禁止新开仓"
+                          type="checkbox"
+                          checked={draftConfig.event_catalyst.pause_before_macro_event}
+                          onChange={(e) => {
+                            dirtyDraftRef.current = true;
+                            setDraftConfig({
+                              ...draftConfig,
+                              event_catalyst: {
+                                ...draftConfig.event_catalyst,
+                                pause_before_macro_event: e.target.checked,
+                              },
+                            });
+                          }}
+                          style={{ accentColor: '#FCD535' }}
+                        />
+                        <span>宏观重磅数据/议息前暂停新开仓</span>
+                      </label>
+                    )}
+                    {!isCatalystAutoOpen && (
+                      <button
+                        type="button"
+                        className="bn-tiny-btn"
+                        aria-expanded={isCatalystExpanded}
+                        onClick={() => setShowCatalystConfig((v) => !v)}
+                      >
+                        {isCatalystExpanded ? '收起高阶配置' : '展开高阶配置'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {isCatalystExpanded && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+                      <span style={{ color: 'var(--color-SecondaryText)' }}>当前事件预期差方向</span>
+                      <select
+                        aria-label="事件催化剂预期方向"
+                        value={draftConfig.event_catalyst.bias}
+                        onChange={(e) => {
+                          dirtyDraftRef.current = true;
+                          setDraftConfig({
+                            ...draftConfig,
+                            event_catalyst: {
+                              ...draftConfig.event_catalyst,
+                              bias: e.target.value as EventCatalystBias,
+                            },
+                          });
+                        }}
+                        style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                      >
+                        <option value="Neutral">中性观察（纯技术突破 + 极端情绪接针）</option>
+                        <option value="Bullish">看多预期发酵（未落地前提前埋伏/回调接多）</option>
+                        <option value="Bearish">看空 / 利好兑现反打（防高潮追多/顺势放空）</option>
+                      </select>
+                    </label>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+                      <span style={{ color: 'var(--color-SecondaryText)' }}>核心事件逻辑笔记 (最多 400 字，自动注入 AI 二次过滤)</span>
+                      <input
+                        aria-label="核心事件催化剂笔记"
+                        type="text"
+                        maxLength={400}
+                        placeholder="例如：议息前资金预期降息，回踩只多不空；落地后防卖事实"
+                        value={draftConfig.event_catalyst.catalyst_note}
+                        onChange={(e) => {
+                          dirtyDraftRef.current = true;
+                          setDraftConfig({
+                            ...draftConfig,
+                            event_catalyst: {
+                              ...draftConfig.event_catalyst,
+                              catalyst_note: e.target.value,
+                            },
+                          });
+                        }}
+                        style={{ width: '100%', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', fontSize: 12, paddingTop: 4 }}>
             <span style={{ color: 'var(--color-TertiaryText)', minWidth: 0, display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -1760,6 +1899,42 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             </div>
           </div>
 
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              justifyContent: 'flex-end',
+              alignItems: 'center',
+              gap: 8,
+              paddingTop: 8,
+              borderTop: '1px solid var(--color-Line)',
+            }}
+          >
+            <button
+              type="button"
+              data-strategy-action="save"
+              className="bn-tiny-btn"
+              disabled={mutatingStrategy}
+              onPointerDown={() => markPendingAction('save')}
+              onMouseDown={() => markPendingAction('save')}
+              onClick={() => void handleSaveAndToggle(false)}
+            >
+              仅保存配置 / 停止托管
+            </button>
+            <button
+              type="button"
+              data-strategy-action="save"
+              className="bn-btn-yellow"
+              disabled={mutatingStrategy}
+              onPointerDown={() => markPendingAction('save')}
+              onMouseDown={() => markPendingAction('save')}
+              onClick={() => void handleSaveAndToggle(true)}
+              style={{ padding: '7px 14px', fontSize: 12, fontWeight: 700 }}
+            >
+              开启自动托管
+            </button>
+          </div>
+
           {(() => {
             const undecryptableStrategy = summarizeUndecryptableKeys(secretStatus?.undecryptable_keys);
             if (undecryptableStrategy.strategyLabels.length === 0) return null;
@@ -1803,6 +1978,9 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
                 <div style={{ fontWeight: 700, overflowWrap: 'anywhere' }}>
                   Binance Futures Testnet API（加密存储：{formatSecretStatusLabel(secretStatus?.binance_testnet_api_key_masked)}）
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--color-SecondaryText)', lineHeight: '16px' }}>
+                  安全提示：测试网密钥需在 <code className="num">testnet.binancefuture.com</code> 单独申请，切勿填写币安主站实盘密钥（本地模拟盘模式无需填写）。
                 </div>
                 <input
                   type="password"
@@ -1902,6 +2080,19 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                     onChange={(e) => setAiKeyInput(e.target.value)}
                     style={{ flex: '1 1 130px', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
                   />
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    disabled={mutatingStrategy}
+                    onClick={() => void handleSaveAiSecret()}
+                  >
+                    保存 AI 密钥
+                  </button>
+                  <span style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
+                    密钥独立加密保存；接口地址与模型随上方「仅保存配置」同步保存
+                  </span>
                 </div>
               </div>
             </div>
@@ -2084,7 +2275,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   {formatTimeZh(entry.timestamp_ms)}
                 </span>
                 <span style={{ color: entry.level === 'ERROR' || entry.level === 'WARN' ? 'var(--color-Sell)' : 'var(--color-PrimaryYellow)', marginRight: 6 }}>
-                  [{entry.symbol}]
+                  [{formatStrategyLogTag(entry.symbol)}]
                 </span>
                 <span>{entry.message}</span>
               </div>

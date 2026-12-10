@@ -556,3 +556,141 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     expect(resetCapInp.maxLength).toBe(16);
   });
 });
+
+describe('AutoStrategyView layout parity & beginner UX (#431, #450)', () => {
+  it('aligns RiskGuard row controls at bottom with concise stop-loss & preset labels (#431)', async () => {
+    const baseState = await defaultBridge.getStrategyState();
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(baseState),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+    };
+
+    const { container } = render(<AutoStrategyView bridge={bridge} />);
+
+    const riskInput = await screen.findByLabelText(/单笔最大止损风险/);
+    const riskGrid = container.querySelector('.as-risk-grid') as HTMLElement | null;
+    expect(riskGrid).not.toBeNull();
+    expect(getComputedStyle(riskGrid!).alignItems).toBe('end');
+
+    // Concise label avoids wrapping onto 2 lines at 1440px
+    const stopLossLabel = riskInput.closest('label')?.querySelector('span');
+    expect(stopLossLabel?.textContent?.trim()).toBe('单笔最大止损风险 (0.25%–5%)');
+
+    // EventDrivenAoying preset option is concise enough not to truncate in the <select>
+    const presetSelect = screen.getByLabelText('主执行策略预设') as HTMLSelectElement;
+    const eventOption = Array.from(presetSelect.options).find(
+      (opt) => opt.value === 'EventDrivenAoying',
+    );
+    expect(eventOption?.textContent).toBe('事件驱动 · 熬鹰预期差');
+  });
+
+  it('renders loading placeholder & retry fallback when draftConfig is null (#450)', async () => {
+    const user = userEvent.setup();
+    const baseState = await defaultBridge.getStrategyState();
+    const getStrategyState = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('network timeout'))
+      .mockResolvedValueOnce(baseState);
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState,
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+    };
+
+    render(<AutoStrategyView bridge={bridge} />);
+
+    // Loading state before promise settles
+    expect(screen.getByText(/2\. 自动托管与硬风控底线/)).toBeInTheDocument();
+
+    const retryBtn = await screen.findByRole('button', { name: '重试加载配置' });
+    await user.click(retryBtn);
+
+    expect(await screen.findByLabelText('主执行策略预设')).toBeInTheDocument();
+    expect(getStrategyState).toHaveBeenCalledTimes(2);
+  }, 15000);
+
+  it('collapses high-order catalyst config by default under RegimeAdaptive, removes raw English enums/logs, and exposes dedicated AI key save (#450)', async () => {
+    const user = userEvent.setup();
+    const baseState = await defaultBridge.getStrategyState();
+    const stateWithLogs = {
+      ...baseState,
+      config: {
+        ...baseState.config,
+        preset: 'RegimeAdaptive' as const,
+        ai_filter: { ...baseState.config.ai_filter, enabled: false },
+      },
+      logs: [
+        { timestamp_ms: 1796540000000, level: 'INFO', symbol: 'SYSTEM', message: '策略引擎就绪' },
+        { timestamp_ms: 1796540001000, level: 'WARN', symbol: 'RISK', message: '单笔风险校验通过' },
+      ],
+    };
+    const saveSecret = vi.fn().mockResolvedValue(undefined);
+    const saveStrategyConfig = vi.fn().mockImplementation(async (cfg) => ({
+      ...stateWithLogs,
+      config: cfg,
+    }));
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(stateWithLogs),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+      saveSecret,
+      saveStrategyConfig,
+    };
+
+    const { container } = render(<AutoStrategyView bridge={bridge} />);
+
+    await screen.findByLabelText('主执行策略预设');
+
+    // 1) High-order catalyst fields are collapsed by default under RegimeAdaptive
+    expect(screen.queryByLabelText('事件催化剂预期方向')).not.toBeInTheDocument();
+
+    // Expanding manually reveals pure Chinese bias labels (no Neutral · / Bullish · / Bearish ·)
+    await user.click(screen.getByRole('button', { name: /展开高阶配置/ }));
+    const biasSelect = screen.getByLabelText('事件催化剂预期方向') as HTMLSelectElement;
+    const optionTexts = Array.from(biasSelect.options).map((o) => o.textContent ?? '');
+    for (const txt of optionTexts) {
+      expect(txt).not.toMatch(/\b(Neutral|Bullish|Bearish)\b/);
+    }
+
+    // 2) Strategy logs translate [SYSTEM] / [RISK] into [系统] / [风控]
+    expect(container.textContent).not.toContain('[SYSTEM]');
+    expect(container.textContent).not.toContain('[RISK]');
+    expect(screen.getByText('[系统]')).toBeInTheDocument();
+    expect(screen.getByText('[风控]')).toBeInTheDocument();
+
+    // 3) API drawer has Testnet mainnet warning and a dedicated "保存 AI 密钥" button
+    await user.click(screen.getByRole('button', { name: '配置 Testnet API 与 AI 过滤' }));
+    const testnetWarning = screen.getByText(/切勿填写币安主站实盘密钥/);
+    expect(testnetWarning.textContent).toContain('testnet.binancefuture.com');
+
+    const saveAiKeyBtn = screen.getByRole('button', { name: '保存 AI 密钥' });
+    await user.click(saveAiKeyBtn);
+    expect(saveSecret).not.toHaveBeenCalled();
+    expect(screen.getByText(/请先输入 AI 密钥/)).toBeInTheDocument();
+
+    const aiKeyInput = screen.getByLabelText('AI 密钥') as HTMLInputElement;
+    await user.type(aiKeyInput, 'sk-test-ai-key-1234');
+    await user.click(saveAiKeyBtn);
+    await waitFor(() => {
+      expect(saveSecret).toHaveBeenCalledWith('ai_filter_api_key', 'sk-test-ai-key-1234');
+    });
+    expect(aiKeyInput.value).toBe('');
+
+    // 4) Pending AI key is also saved when clicking "仅保存配置 / 停止托管"
+    await user.type(aiKeyInput, 'sk-test-ai-key-5678');
+    await user.click(screen.getByRole('button', { name: '仅保存配置 / 停止托管' }));
+    await waitFor(() => {
+      expect(saveSecret).toHaveBeenCalledWith('ai_filter_api_key', 'sk-test-ai-key-5678');
+      expect(saveStrategyConfig).toHaveBeenCalled();
+    });
+
+    // 5) Partial failure: if saveSecret succeeds while saveStrategyConfig rejects, error clearly notes AI key was saved
+    saveStrategyConfig.mockRejectedValueOnce(new Error('backend busy'));
+    await user.type(aiKeyInput, 'sk-test-ai-key-9999');
+    await user.click(screen.getByRole('button', { name: '仅保存配置 / 停止托管' }));
+    const partialAlert = await screen.findByRole('alert');
+    expect(partialAlert).toHaveTextContent(/AI 密钥已加密保存，但策略配置保存失败/);
+    expect(aiKeyInput.value).toBe('');
+  }, 15000);
+});

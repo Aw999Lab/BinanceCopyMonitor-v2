@@ -367,4 +367,70 @@ describe('MemeRadarTab', () => {
     // Underlying form validation errorMsg is preserved rather than wiped
     expect(screen.getByRole('alert')).toHaveTextContent(/单笔模拟预算/);
   }, 15000);
+
+  it('provides HelpTips, empty-state scan CTA, visible USDT unit on reset capital, and unified chain casing (#450)', async () => {
+    const user = userEvent.setup();
+    const emptyState = makeMemeState({ candidates: [] });
+    emptyState.portfolio.open_positions = [
+      {
+        id: 'pos-sol-1',
+        chain: 'solana',
+        token_address: 'So1GoldenDogSample1111111111111111111111111',
+        symbol: 'GOLDDOG',
+        name: 'Golden Dog Sandbox',
+        entry_price_usd: 0.0042,
+        current_price_usd: 0.0045,
+        qty: 11904,
+        cost_usdt: 50,
+        realized_usdt: 0,
+        stop_loss_price_usd: 0.00273,
+        buy_tax_pct: 0,
+        sell_tax_pct: 0,
+        doubled_principal_out: false,
+        unrealized_pnl_usdt: 3.57,
+        unrealized_pnl_pct: 7.14,
+        dex_url: 'https://dexscreener.com/solana/PairSolGolden111',
+        opened_at_ms: 1700000001000,
+      },
+    ];
+    emptyState.portfolio.closed_trades = [
+      {
+        id: 'closed-bsc-1',
+        chain: 'bsc',
+        symbol: 'BONKTEST',
+        entry_price_usd: 0.001,
+        exit_price_usd: 0.002,
+        cost_usdt: 50,
+        pnl_usdt: 50,
+        pnl_pct: 100,
+        close_reason: '止盈测试',
+        opened_at_ms: 1700000050000,
+        closed_at_ms: 1700000100000,
+      },
+    ];
+    const bridge = makeFakeBridge(emptyState);
+    const { container } = render(<MemeRadarTab bridge={bridge} />);
+
+    // 1) Avoids raw SQLite developer jargon and exposes beginner HelpTips
+    await screen.findByText('GOLDDOG');
+    expect(container.textContent).not.toContain('SQLite');
+    expect(screen.getByRole('button', { name: /解释：FDV/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /解释：最低流动性/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /解释：综合金狗评分/ })).toBeInTheDocument();
+
+    // 2) Visible label + USDT suffix on reset capital input
+    const resetInput = screen.getByLabelText('链上金狗模拟盘初始资金');
+    const resetLabel = resetInput.closest('label');
+    expect(resetLabel).toHaveTextContent('模拟盘初始本金');
+    expect(resetInput.closest('.bn-field')).toHaveTextContent('USDT');
+
+    // 3) Unified chain casing (Solana / BSC, not raw lowercase solana / bsc)
+    expect(screen.getByText('(Solana)')).toBeInTheDocument();
+    expect(screen.getByText(/BONKTEST \(BSC\)/)).toBeInTheDocument();
+
+    // 4) Actionable scan CTA inside empty candidates state
+    const emptyScanBtn = screen.getByRole('button', { name: '开始首次扫链' });
+    await user.click(emptyScanBtn);
+    expect(bridge.scanGoldenDogsNow).toHaveBeenCalledTimes(1);
+  }, 15000);
 });

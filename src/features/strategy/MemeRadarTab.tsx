@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
+import './strategy.css';
 import { formatUserErrorZh } from '../../bridge/formatZh';
+import { HelpTip } from '../../design-system/HelpTip';
 import {
   formatCompactDollar,
   formatFixed,
@@ -126,6 +128,14 @@ function memeAddrKey(chain: string, addr: string): string {
   return `${c}:${a}`;
 }
 
+function formatChainDisplay(chain: string): string {
+  const c = chain.trim().toLowerCase();
+  if (c === 'solana') return 'Solana';
+  if (c === 'bsc') return 'BSC';
+  if (c === 'base') return 'Base';
+  return chain.trim().toUpperCase();
+}
+
 export function MemeRadarTab({
   bridge,
   proxyMode,
@@ -162,6 +172,7 @@ export function MemeRadarTab({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [copyStatusMsg, setCopyStatusMsg] = useState<string | null>(null);
   const [copyErrorMsg, setCopyErrorMsg] = useState<string | null>(null);
   const [copyCaFeedback, setCopyCaFeedback] = useState<{
@@ -218,6 +229,7 @@ export function MemeRadarTab({
   const loadRadarState = async () => {
     const seq = ++loadSeqRef.current;
     setErrorMsg(null);
+    setLoadError(null);
     try {
       const st = await bridge.getMemeRadarState();
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -228,7 +240,9 @@ export function MemeRadarTab({
       }
     } catch (err) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
-      setErrorMsg(`加载金狗雷达状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
+      const msg = `加载金狗雷达状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`;
+      setLoadError(msg);
+      setErrorMsg(msg);
     }
   };
 
@@ -610,11 +624,17 @@ export function MemeRadarTab({
         }}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-          <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--color-PrimaryText)' }}>
-            链上 P 小将 · 枯坐抓金狗雷达（SOL / BSC / Base · 零私钥纯模拟）
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 14, fontWeight: 700, color: 'var(--color-PrimaryText)' }}>
+              链上 P 小将 · 枯坐抓金狗雷达（SOL / BSC / Base · 零私钥纯模拟）
+            </span>
+            <HelpTip
+              label="链上雷达与防貔貅原理"
+              text="自动扫描 Solana、BSC、Base 链上刚出现异动的新币（俗称「抓金狗/土狗」），并用 RugCheck 与 GoPlus 自动检查合约是否只能买不能卖（「貔貅盘」）或暗藏高额交易税，再通过虚拟资金演练「模拟买入（冲狗）」与翻倍自动出本。"
+            />
           </div>
           <div style={{ fontSize: 12, color: 'var(--color-SecondaryText)', overflowWrap: 'anywhere' }}>
-            数据源：DexScreener 公开热门流 + RugCheck (Solana) + GoPlus (EVM) 自动防貔貅/高税审计；严禁保存任何钱包私钥，不发起任何真实链上转账，所有“模拟冲狗”仅记入本地 SQLite 账本，支持翻倍自动出本 (2x 卖 50% + 保本移动止损)。
+            数据源：DexScreener 公开热门流 + RugCheck (Solana) + GoPlus (EVM) 自动防貔貅/高税审计；不保存钱包私钥、不发起任何真实链上转账，所有「模拟冲狗」（即新币模拟买入）仅在本地安全记账，支持翻倍自动出本（涨至 2 倍先卖 50% 回本 + 保本移动止损）。
           </div>
         </div>
         <button
@@ -696,7 +716,22 @@ export function MemeRadarTab({
       )}
 
       {/* Config & Paper Account Controls */}
-      {draftConfig && (
+      {!draftConfig ? (
+        <section
+          style={{
+            background: 'var(--color-CardBg)',
+            border: '1px solid var(--color-Line)',
+            borderRadius: 16,
+            padding: 14,
+            fontSize: 12,
+            color: loadError ? 'var(--color-Sell)' : 'var(--color-SecondaryText)',
+          }}
+        >
+          {loadError
+            ? '扫链与模拟盘配置暂不可用，请点击上方「重试加载」。'
+            : '正在加载链上扫链筛选与模拟盘配置...'}
+        </section>
+      ) : (
         <section
           style={{
             background: 'var(--color-CardBg)',
@@ -737,19 +772,25 @@ export function MemeRadarTab({
               />
               <span>30s 后台自动扫链（关闭扫链时已有持仓仍每 30s 独立刷新现价与翻倍/止损风控）</span>
             </label>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
-              <input
-                aria-label="高分过审自动模拟冲狗"
-                type="checkbox"
-                checked={draftConfig.auto_paper_snipe}
-                onChange={(e) => {
-                  dirtyDraftRef.current = true;
-                  setDraftConfig({ ...draftConfig, auto_paper_snipe: e.target.checked });
-                }}
-                style={{ accentColor: '#FCD535' }}
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input
+                  aria-label="高分过审自动模拟冲狗"
+                  type="checkbox"
+                  checked={draftConfig.auto_paper_snipe}
+                  onChange={(e) => {
+                    dirtyDraftRef.current = true;
+                    setDraftConfig({ ...draftConfig, auto_paper_snipe: e.target.checked });
+                  }}
+                  style={{ accentColor: '#FCD535' }}
+                />
+                <span>高分过审自动模拟冲狗</span>
+              </label>
+              <HelpTip
+                label="高分过审自动模拟买入"
+                text="开启后，扫描到综合评分达标且通过合约安全审计的新币时，自动按单笔模拟预算以虚拟资金买入一笔（绝不触碰真实钱包）。"
               />
-              <span>高分过审自动模拟冲狗</span>
-            </label>
+            </div>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
               <input
                 aria-label="翻倍自动出本"
@@ -794,11 +835,10 @@ export function MemeRadarTab({
           </div>
 
           <div
+            className="as-risk-grid"
             style={{
-              display: 'grid',
               gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
-              gap: 10,
-              fontSize: 12,
+              alignItems: 'end',
             }}
           >
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
@@ -825,9 +865,18 @@ export function MemeRadarTab({
               />
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ color: 'var(--color-SecondaryText)' }}>最低流动性 (USD)</span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <label htmlFor="meme-min-liq-input" style={{ color: 'var(--color-SecondaryText)' }}>
+                  最低流动性 (USD)
+                </label>
+                <HelpTip
+                  label="最低流动性 (池子深度)"
+                  text="指去中心化交易所资金池里的美元总价值。流动性过低时，小额买卖就会导致价格剧烈滑点或无法顺利卖出。"
+                />
+              </div>
               <input
+                id="meme-min-liq-input"
                 aria-label="最低流动性 (USD)"
                 type="text"
                 inputMode="numeric"
@@ -847,11 +896,20 @@ export function MemeRadarTab({
                   padding: '6px 8px',
                 }}
               />
-            </label>
+            </div>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ color: 'var(--color-SecondaryText)' }}>最低 FDV (USD)</span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <label htmlFor="meme-min-fdv-input" style={{ color: 'var(--color-SecondaryText)' }}>
+                  最低 FDV (USD)
+                </label>
+                <HelpTip
+                  label="FDV (全稀释估值)"
+                  text="按代币最大总供应量 × 当前单价计算的总市值，用于过滤市值过小（流动性脆弱）或过大（缺乏弹性）的候选币。"
+                />
+              </div>
               <input
+                id="meme-min-fdv-input"
                 aria-label="最低 FDV (USD)"
                 type="text"
                 inputMode="numeric"
@@ -871,7 +929,7 @@ export function MemeRadarTab({
                   padding: '6px 8px',
                 }}
               />
-            </label>
+            </div>
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>最高 FDV (USD)</span>
@@ -897,9 +955,18 @@ export function MemeRadarTab({
               />
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ color: 'var(--color-SecondaryText)' }}>最低金狗评分 (30–95)</span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <label htmlFor="meme-min-score-input" style={{ color: 'var(--color-SecondaryText)' }}>
+                  最低金狗评分 (30–95)
+                </label>
+                <HelpTip
+                  label="综合金狗评分 (0–100)"
+                  text="综合池子深度、估值区间、1 小时成交量、买卖比与合约安全审计打出的 0–100 分；80 分以上为高潜候选，未过安全审计会直接禁止模拟买入。"
+                />
+              </div>
               <input
+                id="meme-min-score-input"
                 aria-label="最低金狗评分"
                 type="text"
                 inputMode="numeric"
@@ -919,7 +986,7 @@ export function MemeRadarTab({
                   padding: '6px 8px',
                 }}
               />
-            </label>
+            </div>
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
               <span style={{ color: 'var(--color-SecondaryText)' }}>硬止损跌幅 (%)</span>
@@ -991,26 +1058,27 @@ export function MemeRadarTab({
               )}
             </div>
 
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-              <input
-                aria-label="链上金狗模拟盘初始资金"
-                type="text"
-                inputMode="decimal"
-                maxLength={MEME_NUM_INPUT_MAX_LEN}
-                className="num"
-                value={resetCapInput}
-                onChange={(e) => setResetCapInput(e.target.value)}
-                onBlur={(e) => handleResetCapBlur(e.relatedTarget)}
-                style={{
-                  width: 86,
-                  background: 'var(--color-Input)',
-                  color: 'var(--color-PrimaryText)',
-                  border: '1px solid var(--color-Line)',
-                  borderRadius: 4,
-                  padding: '5px 8px',
-                  fontSize: 12,
-                }}
-              />
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }}>
+                <span style={{ color: 'var(--color-SecondaryText)', whiteSpace: 'nowrap', fontSize: 12 }}>
+                  模拟盘初始本金
+                </span>
+                <span className="bn-field num as-reset-capital-field">
+                  <input
+                    aria-label="链上金狗模拟盘初始资金"
+                    type="text"
+                    inputMode="decimal"
+                    maxLength={MEME_NUM_INPUT_MAX_LEN}
+                    value={resetCapInput}
+                    onChange={(e) => setResetCapInput(e.target.value)}
+                    onBlur={(e) => handleResetCapBlur(e.relatedTarget)}
+                    style={{ fontSize: 12 }}
+                  />
+                  <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0 }}>
+                    USDT
+                  </span>
+                </span>
+              </label>
               <button
                 type="button"
                 data-meme-action="reset"
@@ -1041,17 +1109,43 @@ export function MemeRadarTab({
         }}
       >
         <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-          <h2 style={{ fontSize: 14, fontWeight: 700, margin: 0 }}>
-            2. 链上金狗雷达候选池 ({candidates.length})
-          </h2>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <h2 style={{ fontSize: 14, fontWeight: 700, margin: 0 }}>
+              2. 链上金狗雷达候选池 ({candidates.length})
+            </h2>
+            <HelpTip
+              label="RugCheck / GoPlus 与貔貅盘"
+              text="RugCheck（针对 Solana）和 GoPlus（针对 BSC/Base）是合约安全审计工具，用于识别只能买不能卖的「貔貅盘」、异常高卖出税或危险权限；未通过审计的高危币会自动拦截。"
+            />
+          </div>
           <span style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
-            按 0–100 综合金狗分降序排列 · 高危貔貅盘自动拦截
+            按 0–100 综合金狗分降序排列 · 高危貔貅盘自动拦截（CA = 代币合约地址）
           </span>
         </div>
 
         {candidates.length === 0 ? (
-          <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', padding: '12px 0' }}>
-            暂未扫描到候选代币，请点击「立即扫链」按钮抓取公开 DEX 异动流。
+          <div
+            style={{
+              fontSize: 12,
+              color: 'var(--color-TertiaryText)',
+              padding: '12px 0',
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <span>暂未扫描到候选代币，点击按钮即可抓取 Solana / BSC / Base 公开 DEX 异动新币。</span>
+            <button
+              type="button"
+              className="bn-btn-yellow"
+              disabled={scanning}
+              onClick={() => void handleScanNow()}
+              style={{ padding: '6px 12px', fontSize: 12, fontWeight: 700 }}
+            >
+              {scanning ? '扫链审计中...' : '开始首次扫链'}
+            </button>
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -1088,12 +1182,11 @@ export function MemeRadarTab({
                       <span
                         className="micro-badge"
                         style={{
-                          textTransform: 'uppercase',
                           background: 'rgba(132, 142, 156, 0.16)',
                           color: 'var(--color-SecondaryText)',
                         }}
                       >
-                        {cand.chain}
+                        {formatChainDisplay(cand.chain)}
                       </span>
                       <span
                         className="micro-badge num"
@@ -1263,7 +1356,7 @@ export function MemeRadarTab({
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <strong style={{ fontSize: 13 }}>{pos.symbol}</strong>
                       <span style={{ fontSize: 11, color: 'var(--color-SecondaryText)' }}>
-                        ({pos.chain})
+                        ({formatChainDisplay(pos.chain)})
                       </span>
                       {pos.doubled_principal_out && (
                         <span
@@ -1356,7 +1449,7 @@ export function MemeRadarTab({
                   return (
                     <tr key={tr.id} style={{ borderTop: '1px solid var(--color-Line)' }}>
                       <td style={{ padding: '5px 6px', fontWeight: 600 }}>
-                        {tr.symbol} ({tr.chain})
+                        {tr.symbol} ({formatChainDisplay(tr.chain)})
                       </td>
                       <td className="num-col" style={{ padding: '5px 6px' }}>
                         {formatTokenPrice(tr.entry_price_usd)} → {formatTokenPrice(tr.exit_price_usd)}
