@@ -304,26 +304,80 @@ export function formatUserErrorZh(
   }
 
   if (
-    lower === 'timeout' ||
-    lower === 'timed out' ||
-    lower.includes('operation timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('deadline has elapsed') ||
     lower === 'offline' ||
     lower.includes('connection refused') ||
+    lower.includes('connection reset') ||
+    lower.includes('broken pipe') ||
+    lower.includes('unexpected eof') ||
     lower.includes('dns error') ||
+    lower.includes('failed to lookup address') ||
+    lower.includes('no such host') ||
+    lower.includes('socks') ||
+    lower.includes('proxy connect') ||
+    lower.includes('ws proxy') ||
+    lower.includes('tunnel') ||
+    /\bhttp\s*407\b/i.test(normalized) ||
+    lower.includes('proxy authentication') ||
+    lower.includes('tls') ||
+    lower.includes('certificate') ||
+    lower.includes('ssl') ||
+    /\bhttp\s*(500|502|503|504)\b/i.test(normalized) ||
+    lower.includes('bad gateway') ||
+    lower.includes('service unavailable') ||
+    lower.includes('gateway timeout') ||
     lower.includes('error trying to connect') ||
     lower.includes('error sending request for url') ||
+    lower.includes('direct ws connect failed') ||
     lower.includes('could not fetch a valid release json')
   ) {
     if (lower.includes('release json')) {
       return '无法获取有效的版本更新清单，可在「免梯网络」配置代理后重试';
     }
-    if (lower.includes('timeout') || lower.includes('timed out')) {
-      return '网络请求超时，请检查本机网络或切换代理节点';
+    if (
+      lower.includes('socks') ||
+      lower.includes('proxy connect') ||
+      lower.includes('ws proxy') ||
+      lower.includes('tunnel') ||
+      /\bhttp\s*407\b/i.test(normalized) ||
+      lower.includes('proxy authentication')
+    ) {
+      return '代理连接或握手失败，请检查「免梯网络」中的代理端口/节点，或切回「免梯直连优先」重试';
+    }
+    if (lower.includes('timeout') || lower.includes('timed out') || lower.includes('deadline has elapsed')) {
+      return usingProxy
+        ? '网络请求超时，请检查本地代理端口、切换代理节点或切回「免梯直连优先」后重试'
+        : '网络请求超时，请检查本机网络或在「免梯网络」开启代理后重试';
+    }
+    if (lower.includes('dns error') || lower.includes('failed to lookup address') || lower.includes('no such host')) {
+      return usingProxy
+        ? '域名解析失败，请检查代理节点状态或切回「免梯直连优先」后重试'
+        : '域名解析失败，请检查本机网络 DNS 或在「免梯网络」开启代理后重试';
+    }
+    if (lower.includes('tls') || lower.includes('certificate') || lower.includes('ssl')) {
+      return '安全连接 (TLS) 握手异常，请核对本机时间或更换代理节点后重试';
+    }
+    if (lower.includes('connection reset') || lower.includes('broken pipe') || lower.includes('unexpected eof')) {
+      return usingProxy
+        ? '网络连接意外中断，请检查本地代理节点稳定性或切回直连重试'
+        : '网络连接意外中断，请检查本机网络或在「免梯网络」开启代理后重试';
+    }
+    if (
+      /\bhttp\s*(500|502|503|504)\b/i.test(normalized) ||
+      lower.includes('bad gateway') ||
+      lower.includes('service unavailable') ||
+      lower.includes('gateway timeout')
+    ) {
+      return '服务端暂时异常（HTTP 5xx），请稍后重试或切换代理节点';
     }
     if (lower === 'offline') {
       return '当前网络离线，请检查网络连接或开启代理后重试';
     }
-    return '无法建立网络连接，请检查代理或防火墙设置后重试';
+    return usingProxy
+      ? '无法建立网络连接，请检查「免梯网络」代理端口或切回直连后重试'
+      : '无法建立网络连接，请检查代理或防火墙设置后重试';
   }
 
   return normalized;

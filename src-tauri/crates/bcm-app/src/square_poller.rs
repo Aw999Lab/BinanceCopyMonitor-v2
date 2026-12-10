@@ -2,10 +2,19 @@ use crate::commands::{present_alert_on_host, AppCoreState};
 use bcm_binance::{SquareFeedQuery, SquareFeedTab, SquarePost};
 use bcm_core::{AlertCategory, AlertEvent, AlertSeverity};
 use bcm_storage::WatchedSquareCreatorRecord;
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
+
+#[derive(Debug, Clone, Serialize)]
+struct SquarePollerSyncStatus {
+    source: &'static str,
+    ok: bool,
+    error: Option<String>,
+    timestamp_ms: i64,
+}
 
 #[derive(Debug, Default)]
 pub struct SquarePollDiff {
@@ -426,6 +435,7 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
         );
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut seen_fallback: HashMap<String, (String, i64)> = HashMap::new();
+        let mut last_poll_failed = false;
 
         loop {
             tokio::select! {
@@ -451,6 +461,18 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             };
             if creators.is_empty() {
                 seen_fallback.clear();
+                if last_poll_failed {
+                    last_poll_failed = false;
+                    let _ = app.emit(
+                        "poller-sync-status",
+                        SquarePollerSyncStatus {
+                            source: "square",
+                            ok: true,
+                            error: None,
+                            timestamp_ms: current_epoch_ms(),
+                        },
+                    );
+                }
                 continue;
             }
             apply_square_seen_fallback(&mut creators, &seen_fallback);
@@ -480,8 +502,12 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
 
             let mut ip_banned = false;
             let mut rate_limited = false;
+            let mut first_err: Option<String> = None;
             for res in [&p1, &p2, &news] {
                 if let Err(err) = res {
+                    if first_err.is_none() {
+                        first_err = Some(err.to_string());
+                    }
                     if err.is_ip_banned() {
                         ip_banned = true;
                     } else if err.is_rate_limited() {
@@ -497,6 +523,21 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 }
             }
             if dedup.is_empty() {
+                if let Some(err_msg) = first_err {
+                    if !last_poll_failed {
+                        eprintln!("[bcm-app] square_poller feed fetch failed: {err_msg}");
+                    }
+                    last_poll_failed = true;
+                    let _ = app.emit(
+                        "poller-sync-status",
+                        SquarePollerSyncStatus {
+                            source: "square",
+                            ok: false,
+                            error: Some(err_msg),
+                            timestamp_ms: current_epoch_ms(),
+                        },
+                    );
+                }
                 if let Some(backoff) = square_poller_throttle_backoff(ip_banned, rate_limited) {
                     tokio::select! {
                         _ = state.shutdown.cancelled() => break,
@@ -504,6 +545,18 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                     }
                 }
                 continue;
+            }
+            if last_poll_failed {
+                last_poll_failed = false;
+                let _ = app.emit(
+                    "poller-sync-status",
+                    SquarePollerSyncStatus {
+                        source: "square",
+                        ok: true,
+                        error: None,
+                        timestamp_ms: current_epoch_ms(),
+                    },
+                );
             }
             let combined: Vec<SquarePost> = dedup.into_values().collect();
 

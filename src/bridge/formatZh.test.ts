@@ -167,4 +167,19 @@ describe('formatZh localization helpers (#145)', () => {
     expect(proxyFallback451).toContain('当前借用的系统代理出口同样受币安合约限制');
     expect(proxyFallback451).not.toContain('可在「免梯网络」开启');
   });
+
+  it('translates timeouts, DNS, SOCKS/proxy, socket reset, TLS, and 5xx with proxyMode hints (#312)', () => {
+    const proxyMode = { kind: 'custom_proxy', url: 'http://127.0.0.1:7897' } as const;
+    const directMode = { kind: 'direct_first_auto' } as const;
+
+    expect(formatUserErrorZh('request timeout', { proxyMode })).toContain('代理端口');
+    expect(formatUserErrorZh('deadline has elapsed', { proxyMode: directMode })).toContain('免梯网络');
+    expect(formatUserErrorZh('HTTP 504 Gateway Timeout', { proxyMode })).toContain('网络请求超时');
+    expect(formatUserErrorZh('failed to lookup address information: no such host', { proxyMode: directMode })).toContain('域名解析失败');
+    expect(formatUserErrorZh('ws proxy connect timed out', { proxyMode })).toContain('代理连接或握手失败');
+    expect(formatUserErrorZh('socks5 tunnel error HTTP 407', { proxyMode })).toContain('代理连接或握手失败');
+    expect(formatUserErrorZh('connection reset by peer', { proxyMode: directMode })).toContain('网络连接意外中断');
+    expect(formatUserErrorZh('tls handshake eof', { proxyMode })).toContain('TLS');
+    expect(formatUserErrorZh('HTTP 502 Bad Gateway', { proxyMode })).toContain('HTTP 5xx');
+  });
 });

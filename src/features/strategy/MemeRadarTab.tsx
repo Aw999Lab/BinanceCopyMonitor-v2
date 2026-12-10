@@ -12,10 +12,13 @@ import type {
   MemeRadarDashboardState,
   MemeSniperConfig,
   OnchainChain,
+  ProxyMode,
 } from '../../bridge/types';
 
 interface MemeRadarTabProps {
   bridge: BcmBridge;
+  proxyMode?: ProxyMode;
+  onOpenNetworkSettings?: () => void;
 }
 
 const CHAIN_OPTIONS: { id: OnchainChain; label: string }[] = [
@@ -36,7 +39,9 @@ function sanitizeHttpsHref(url: string): string | null {
   return normalizeSafeHttpUrl(url, { allowHttp: false, allowDataImage: false });
 }
 
-export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
+export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeRadarTabProps) {
+  const proxyModeRef = useRef(proxyMode);
+  proxyModeRef.current = proxyMode;
   const [radarState, setRadarState] = useState<MemeRadarDashboardState | null>(null);
   const [draftConfig, setDraftConfig] = useState<MemeSniperConfig | null>(null);
   const [numDrafts, setNumDrafts] = useState({
@@ -83,7 +88,7 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
       }
     } catch (err) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setErrorMsg(`加载金狗雷达状态失败：${formatUserErrorZh(err)}`);
+      setErrorMsg(`加载金狗雷达状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     }
   };
 
@@ -139,7 +144,7 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
       setStatusMsg(`扫链完成：共发现 ${next.candidates.length} 个候选代币`);
     } catch (err) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setErrorMsg(`链上扫链失败: ${formatUserErrorZh(err)}`);
+      setErrorMsg(`链上扫链失败: ${formatUserErrorZh(err, { proxyMode })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -187,7 +192,7 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
       setStatusMsg('链上 P 小将扫链与风控配置已保存');
     } catch (err) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setErrorMsg(`保存配置失败: ${formatUserErrorZh(err)}`);
+      setErrorMsg(`保存配置失败: ${formatUserErrorZh(err, { proxyMode })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -210,7 +215,7 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
       setStatusMsg(`已模拟冲狗 ${cand.symbol}（零私钥本地记账）`);
     } catch (err) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setErrorMsg(`模拟冲狗被拦截: ${formatUserErrorZh(err)}`);
+      setErrorMsg(`模拟冲狗被拦截: ${formatUserErrorZh(err, { proxyMode })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -233,7 +238,7 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
       setStatusMsg(`已模拟卖出 ${symbol}`);
     } catch (err) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setErrorMsg(`模拟卖出失败: ${formatUserErrorZh(err)}`);
+      setErrorMsg(`模拟卖出失败: ${formatUserErrorZh(err, { proxyMode })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -260,7 +265,7 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
       setStatusMsg(`链上金狗模拟盘已重置为 ${safeCap} USDT`);
     } catch (err) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setErrorMsg(`重置失败: ${formatUserErrorZh(err)}`);
+      setErrorMsg(`重置失败: ${formatUserErrorZh(err, { proxyMode })}`);
     } finally {
       mutationCountRef.current = Math.max(0, mutationCountRef.current - 1);
       if (mountedRef.current) {
@@ -323,6 +328,8 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
 
       {(statusMsg || errorMsg || radarState?.last_error) && (
         <div
+          role={errorMsg || radarState?.last_error ? 'alert' : 'status'}
+          aria-live={errorMsg || radarState?.last_error ? undefined : 'polite'}
           style={{
             padding: '8px 12px',
             borderRadius: 6,
@@ -343,17 +350,31 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
                 : 'rgba(46, 189, 133, 0.35)'
             }`,
             overflowWrap: 'anywhere',
+            flexWrap: 'wrap',
           }}
         >
           <span>{errorMsg ?? radarState?.last_error ?? statusMsg}</span>
-          {errorMsg && !draftConfig && (
-            <button
-              type="button"
-              className="bn-tiny-btn"
-              onClick={() => void loadRadarState()}
-            >
-              重试加载
-            </button>
+          {((errorMsg && !draftConfig) || ((errorMsg || radarState?.last_error) && onOpenNetworkSettings)) && (
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+              {errorMsg && !draftConfig && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => void loadRadarState()}
+                >
+                  重试加载
+                </button>
+              )}
+              {(errorMsg || radarState?.last_error) && onOpenNetworkSettings && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={onOpenNetworkSettings}
+                >
+                  打开免梯网络
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}

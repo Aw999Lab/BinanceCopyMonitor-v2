@@ -1673,11 +1673,11 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       expect(bridge.subscribeFuturesMarket).toHaveBeenCalledWith('BTCUSDT', '15m');
     });
     for (const tf of ['1m', '5m', '15m', '1h', '4h', '1d']) {
-      expect(screen.getByRole('button', { name: tf })).toBeInTheDocument();
+      expect(screen.getByRole('tab', { name: tf })).toBeInTheDocument();
     }
 
     // Switch timeframe to 4h
-    await user.click(screen.getByRole('button', { name: '4h' }));
+    await user.click(screen.getByRole('tab', { name: '4h' }));
     await waitFor(() => {
       expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('BTCUSDT', '4h');
       expect(bridge.subscribeFuturesMarket).toHaveBeenCalledWith('BTCUSDT', '4h');
@@ -1771,7 +1771,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(syllabus.querySelectorAll('button').length).toBe(12);
 
     // Filter by 杠杆三口径 (4 lessons) -> auto-switches reader to lesson 5, answer quiz option B, mark completed
-    await user.click(screen.getByRole('button', { name: '杠杆三口径' }));
+    await user.click(screen.getByRole('tab', { name: '杠杆三口径' }));
     expect(syllabus.querySelectorAll('button').length).toBe(4);
     expect(screen.getByRole('heading', { level: 2, name: /杠杆第一口径/ })).toBeInTheDocument();
 
@@ -1955,6 +1955,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     );
 
     const bridge = createMockBridge({
+      getCachedCopyLobby: vi.fn().mockResolvedValue(null),
       queryCopyLobby: vi.fn().mockResolvedValue({
         total: extraCards.length,
         items: extraCards,
@@ -1968,8 +1969,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByRole('heading', { name: '高盈亏排行（30天）' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: /高收益/ })).not.toBeInTheDocument();
 
-    const detailBtns = screen.getAllByRole('button', { name: '穿透详情' });
-    const watchBtns = screen.getAllByRole('button', { name: '加入监控' });
+    const detailBtns = screen.getAllByRole('button', { name: /^穿透详情/ });
+    const watchBtns = screen.getAllByRole('button', { name: /^加入监控/ });
     expect(detailBtns.length).toBe(5);
     expect(watchBtns.length).toBe(5);
 
@@ -2620,7 +2621,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
         expect.objectContaining({ auto_enabled: true, mode: 'Paper' }),
       );
     });
-    await user.click(screen.getByRole('button', { name: '紧急一键全平 (Kill Switch)' }));
+    await user.click(screen.getByRole('button', { name: '紧急一键全平' }));
     expect(bridge.triggerStrategyKillSwitch).toHaveBeenCalledTimes(1);
     expect(await screen.findByText('已熔断 (Kill Switch)')).toBeInTheDocument();
 
@@ -3117,7 +3118,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     // Open Testnet & AI Filter drawer and ensure <empty> is not exposed
     await user.click(screen.getByRole('button', { name: '配置 Testnet API 与 AI 过滤' }));
     expect(screen.queryByText(/<empty>/)).not.toBeInTheDocument();
-    expect(screen.getByPlaceholderText('AI Key (未配置)')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('AI 密钥 (未配置)')).toBeInTheDocument();
 
     // LeadTraderDetailView bottom tables should wrap in .bn-table-scroll
     await user.click(screen.getByRole('button', { name: '跟单交易' }));
@@ -3332,6 +3333,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     ];
 
     const bridge = createMockBridge({
+      getCachedCopyLobby: vi.fn().mockResolvedValue(null),
       queryCopyLobby: vi.fn().mockImplementation(async (query) => {
         const kw = query.nickname?.trim().toLowerCase();
         const filtered = kw
@@ -3430,12 +3432,12 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     render(<App bridge={bridge} />);
     // Select SOLUSDT and 5m interval on Futures
     await user.click(await screen.findByRole('button', { name: /SOLUSDT/ }));
-    await user.click(screen.getByRole('button', { name: '5m' }));
+    await user.click(screen.getByRole('tab', { name: '5m' }));
     await waitFor(() => {
       expect(bridge.getFuturesMarketSnapshot).toHaveBeenCalledWith('SOLUSDT', '5m');
       expect(bridge.subscribeFuturesMarket).toHaveBeenCalledWith('SOLUSDT', '5m');
     });
-    expect(screen.getByRole('button', { name: '5m' })).toHaveClass('active');
+    expect(screen.getByRole('tab', { name: '5m' })).toHaveClass('active');
 
     const snapshotCallsAfterSelect = (bridge.getFuturesMarketSnapshot as ReturnType<typeof vi.fn>).mock.calls.length;
 
@@ -3456,8 +3458,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // Return to 合约: 5m interval and SOLUSDT must be preserved without reverting to 15m or refetching fresh cache
     await user.click(screen.getByRole('button', { name: '合约' }));
-    expect(screen.getByRole('button', { name: '5m' })).toHaveClass('active');
-    expect(screen.getByRole('button', { name: '15m' })).not.toHaveClass('active');
+    expect(screen.getByRole('tab', { name: '5m' })).toHaveClass('active');
+    expect(screen.getByRole('tab', { name: '15m' })).not.toHaveClass('active');
     expect(screen.getByRole('combobox', { name: '切换合约交易对' })).toHaveValue('SOLUSDT');
     expect(
       (bridge.getFuturesMarketSnapshot as ReturnType<typeof vi.fn>).mock.calls.slice(snapshotCallsAfterSelect),
@@ -3901,7 +3903,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     render(<App bridge={bridge} />);
     await user.click(await screen.findByRole('button', { name: '跟单交易' }));
-    const detailBtns = await screen.findAllByRole('button', { name: '穿透详情' });
+    const detailBtns = await screen.findAllByRole('button', { name: /^穿透详情/ });
     await user.click(detailBtns[0]);
     const jumpBtn = await screen.findByRole('button', { name: /在合约K线叠图与算仓查看/ });
     await user.click(jumpBtn);
@@ -5212,7 +5214,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       // 1) Filter by "强平", pick 第 10 课, then clear search -> 第 10 课 must scroll into syllabus view
       const searchInput = screen.getByLabelText('离线搜索交易学院课程');
       await user.type(searchInput, '强平');
-      await user.click(screen.getByRole('button', { name: /第 10 课/ }));
+      await user.click(screen.getByRole('tab', { name: /第 10 课/ }));
       scrollIntoViewSpy.mockClear();
 
       await user.clear(searchInput);
@@ -6052,7 +6054,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       await user.click(await screen.findByRole('button', { name: '学院' }));
       expect(await screen.findByText('币安合约跟单实战交易学院')).toBeInTheDocument();
 
-      await user.click(screen.getByRole('button', { name: /第 12 课/ }));
+      await user.click(screen.getByRole('tab', { name: /第 12 课/ }));
       expect(screen.getByRole('heading', { level: 2, name: /实盘个人仓位对照/ })).toBeInTheDocument();
 
       scrollToSpy.mockClear();
@@ -6359,6 +6361,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
           added_at_ms: 1796425200000,
         },
       ]),
+      getCachedCopyLobby: vi.fn().mockResolvedValue(null),
       queryCopyLobby: vi.fn().mockResolvedValue({
         total: 2,
         items: [basePage.items[0], secondCard],
@@ -6389,7 +6392,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true });
       scrollToMock.mockClear();
 
-      const detailBtns = screen.getAllByRole('button', { name: '穿透详情' });
+      const detailBtns = screen.getAllByRole('button', { name: /^穿透详情/ });
       await user.click(detailBtns[0]);
       expect(await screen.findByRole('button', { name: '← 返回带单列表' })).toBeInTheDocument();
       expect(scrollToMock).toHaveBeenCalledWith(0, 0);
@@ -6902,7 +6905,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     });
 
     // 2) Switch to 链上 P 小将 · 枯坐抓金狗 tab, scan & test paper snipe + rug block + close
-    await user.click(screen.getByRole('button', { name: '链上 P 小将 · 枯坐抓金狗' }));
+    await user.click(screen.getByRole('tab', { name: '链上 P 小将 · 枯坐抓金狗' }));
     expect(await screen.findByText(/链上 P 小将 · 枯坐抓金狗雷达/)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: '立即扫链' }));
@@ -7133,8 +7136,84 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // LeadTraderDetailView #311: >2min fetched_at_ms shows stale snapshot warning
     await user.click(screen.getByRole('button', { name: '跟单交易' }));
-    const detailBtns = await screen.findAllByRole('button', { name: '穿透详情' });
+    const detailBtns = await screen.findAllByRole('button', { name: /^穿透详情/ });
     await user.click(detailBtns[0]);
     expect(await screen.findByText(/当前仓位数据更新于/)).toBeInTheDocument();
+  });
+
+  it('keeps copy-lobby skeletons steady, localizes time-range/badges, and guards a11y/reduced-motion (#298, #312, #369)', async () => {
+    const user = userEvent.setup();
+    let resolveLobby!: (page: Awaited<ReturnType<ReturnType<typeof createMockBridge>['queryCopyLobby']>>) => void;
+    const baseBridge = createMockBridge();
+    const bridge = createMockBridge({
+      getFuturesMarketSnapshot: vi.fn(
+        () => new Promise<Awaited<ReturnType<typeof baseBridge.getFuturesMarketSnapshot>>>(() => {}),
+      ),
+      getDerivativesOverview: vi.fn(async (sym, period) => {
+        const ov = await baseBridge.getDerivativesOverview(sym, period);
+        return { ...ov, recent_liquidations: [] };
+      }),
+      getCachedCopyLobby: vi.fn().mockResolvedValue(null),
+      queryCopyLobby: vi.fn(
+        () =>
+          new Promise<Awaited<ReturnType<typeof baseBridge.queryCopyLobby>>>((res) => {
+            resolveLobby = res;
+          }),
+      ),
+      getAnomalyWsStatus: vi.fn().mockResolvedValue({
+        connected: false,
+        active_endpoint: '',
+        using_proxy: false,
+        total_frames: 0,
+        total_liq_events: 0,
+        last_error: 'ws proxy connect timed out',
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+
+    // 1) Desktop nav has aria-current="page" on active section (#369)
+    const futuresNav = screen.getByRole('button', { name: '合约' });
+    expect(futuresNav).toHaveAttribute('aria-current', 'page');
+
+    // 2) Futures orderbook renders steady skeleton rows while depth is null (#298)
+    const emptyDepthMsg = await screen.findByText(/等待 BTCUSDT 实时盘口深度/);
+    expect(emptyDepthMsg).toBeInTheDocument();
+
+    // 3) Copy Trading skeleton keeps section header + .ct-skeleton-card and localizes 30天 after load (#298)
+    await user.click(screen.getByRole('button', { name: '跟单交易' }));
+    expect(screen.getByRole('button', { name: '跟单交易' })).toHaveAttribute('aria-current', 'page');
+    expect(await screen.findByText(/正在加载公域带单项目/)).toBeInTheDocument();
+    expect(document.querySelectorAll('.ct-skeleton-card').length).toBe(4);
+    expect(document.querySelector('h2.ct-section-title')).toBeTruthy();
+
+    const demoLobby = await baseBridge.queryCopyLobby({
+      page_number: 1,
+      page_size: 20,
+      time_range: '30D',
+      data_type: 'PNL',
+      nickname: '',
+      hide_full: false,
+    });
+    resolveLobby(demoLobby);
+    expect(await screen.findByText('收益率 (30天)')).toBeInTheDocument();
+
+    // 4) AnomalyRadarView localizes ws last_error & supports interactiveRowProps + tablist (#312, #369)
+    await user.click(screen.getByRole('button', { name: '数据与异动' }));
+    expect(await screen.findByText(/代理连接或握手失败/)).toBeInTheDocument();
+    expect(screen.getByLabelText('自定义合约代码')).toBeInTheDocument();
+    const radarTables = document.querySelectorAll('.ar-container table.bn-tbl tbody tr[tabindex="0"]');
+    expect(radarTables.length).toBeGreaterThan(0);
+
+    // 5) AutoStrategyView uses Chinese labels, aria-expanded, and role="tablist" (#298, #369)
+    await user.click(screen.getByRole('button', { name: 'AI 策略' }));
+    expect(await screen.findByRole('button', { name: '紧急一键全平' })).toBeInTheDocument();
+    const apiToggleBtn = screen.getByRole('button', { name: '配置 Testnet API 与 AI 过滤' });
+    expect(apiToggleBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(apiToggleBtn);
+    expect(apiToggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByLabelText('AI 接口地址')).toBeInTheDocument();
+    expect(screen.getByLabelText('AI 模型名称')).toBeInTheDocument();
+    expect(screen.getByLabelText('AI 密钥')).toBeInTheDocument();
   }, 15000);
 });

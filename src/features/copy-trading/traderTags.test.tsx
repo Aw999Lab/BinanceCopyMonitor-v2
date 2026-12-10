@@ -139,7 +139,7 @@ describe('Copy-Trading detail back label & localized trader tags (#103)', () => 
     expect(screen.queryByText('HIGH_LEVERAGE')).not.toBeInTheDocument();
 
     // Open lead trader detail view
-    await user.click(screen.getByRole('button', { name: '穿透详情' }));
+    await user.click(screen.getByRole('button', { name: /^穿透详情/ }));
 
     // Back link uses natural Simplified Chinese and never shows literal "← 项目的列表"
     const backBtn = await screen.findByRole('button', { name: '← 返回带单列表' });
@@ -206,7 +206,7 @@ describe('Copy-Trading detail back label & localized trader tags (#103)', () => 
     for (const card of cards) {
       const bottom = card.querySelector('.ct-card-bottom');
       expect(bottom).not.toBeNull();
-      expect(bottom?.textContent).toContain('收益率 (30D)');
+      expect(bottom?.textContent).toContain('收益率 (30天)');
       expect(bottom?.textContent).toContain('资产规模');
       expect(bottom?.querySelector('.ct-card-actions')).not.toBeNull();
     }
@@ -236,7 +236,7 @@ describe('Copy-Trading detail back label & localized trader tags (#103)', () => 
     const lobbySparkLine = container.querySelector('.ct-card svg line[stroke-width="1.8"]');
     expect(lobbySparkLine?.getAttribute('stroke')).toBe('var(--color-Buy)');
 
-    await user.click(screen.getByRole('button', { name: '穿透详情' }));
+    await user.click(screen.getByRole('button', { name: /^穿透详情/ }));
     await screen.findByRole('button', { name: '← 返回带单列表' });
 
     const roiLine = container.querySelector('svg[viewBox="0 0 720 216"] line[stroke-width="2.2"]');
@@ -279,7 +279,7 @@ describe('Copy-Trading detail back label & localized trader tags (#103)', () => 
 
     const { container } = render(<CopyTradingHarness bridge={bridge} />);
     await screen.findByText('小杰瑞jerry');
-    await user.click(screen.getByRole('button', { name: '穿透详情' }));
+    await user.click(screen.getByRole('button', { name: /^穿透详情/ }));
     await screen.findByRole('button', { name: '← 返回带单列表' });
 
     const svg = container.querySelector('svg[viewBox="0 0 720 216"]');

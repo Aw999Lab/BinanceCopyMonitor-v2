@@ -69,6 +69,7 @@ interface SquareViewProps {
   proxyMode?: ProxyMode;
   resetToFeedSeq?: number;
   cacheEpoch?: number;
+  onOpenNetworkSettings?: () => void;
 }
 
 const MemoSquareRichText = memo(function MemoSquareRichText({
@@ -235,6 +236,7 @@ export const SquareView = memo(function SquareView({
   proxyMode,
   resetToFeedSeq,
   cacheEpoch = 0,
+  onOpenNetworkSettings,
 }: SquareViewProps) {
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
@@ -245,6 +247,8 @@ export const SquareView = memo(function SquareView({
     () => initialContext?.selectedCoin ?? '全部',
   );
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState<boolean>(false);
+  const mobileFilterBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [pollerSyncError, setPollerSyncError] = useState<string | null>(null);
   const [keywordFilter, setKeywordFilter] = useState<string>(
     () => initialContext?.keywordFilter ?? '',
   );
@@ -263,6 +267,34 @@ export const SquareView = memo(function SquareView({
   );
   const [loadingFeed, setLoadingFeed] = useState<boolean>(false);
   const [feedError, setFeedError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void bridge
+      .onPollerSyncStatus?.((st) => {
+        if (!active || st.source !== 'square') return;
+        if (st.ok) {
+          setPollerSyncError(null);
+        } else if (st.error) {
+          setPollerSyncError(formatUserErrorZh(st.error, { proxyMode: proxyModeRef.current }));
+        }
+      })
+      .then(
+        (fn) => {
+          if (!active) {
+            fn();
+            return;
+          }
+          unlisten = fn;
+        },
+        () => {},
+      );
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [bridge]);
 
   const [detailPost, setDetailPost] = useState<SquarePost | null>(
     () => initialContext?.detailPost ?? null,
@@ -1145,11 +1177,19 @@ export const SquareView = memo(function SquareView({
         </button>
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
           <button
+            ref={mobileFilterBtnRef}
             type="button"
             className={`bn-pill-tab ${mobileFiltersOpen || selectedCoin !== '全部' ? 'active' : ''}`}
             aria-label="展开币种筛选"
             aria-expanded={mobileFiltersOpen}
+            aria-controls="sq-mobile-filters"
             onClick={() => setMobileFiltersOpen((v) => !v)}
+            onKeyDown={(ev) => {
+              if (ev.key === 'Escape' && mobileFiltersOpen) {
+                ev.preventDefault();
+                setMobileFiltersOpen(false);
+              }
+            }}
             style={{
               color:
                 selectedCoin !== '全部' ? 'var(--color-PrimaryYellow)' : undefined,
@@ -1173,7 +1213,17 @@ export const SquareView = memo(function SquareView({
         </div>
       </div>
 
-      <div className={`sq-mobile-filters ${mobileFiltersOpen ? 'open' : ''}`}>
+      <div
+        id="sq-mobile-filters"
+        className={`sq-mobile-filters ${mobileFiltersOpen ? 'open' : ''}`}
+        onKeyDown={(ev) => {
+          if (ev.key === 'Escape' && mobileFiltersOpen) {
+            ev.preventDefault();
+            setMobileFiltersOpen(false);
+            mobileFilterBtnRef.current?.focus();
+          }
+        }}
+      >
         {COIN_FILTER_CHIPS.map((coin) => (
           <button
             key={`mob-${coin}`}
@@ -1422,7 +1472,7 @@ export const SquareView = memo(function SquareView({
                 </div>
 
                 {commentsError && (
-                  <div style={{ padding: '14px 20px', color: 'var(--color-Sell)' }}>
+                  <div role="alert" style={{ padding: '14px 20px', color: 'var(--color-Sell)' }}>
                     拉取公开评论失败：{commentsError}
                   </div>
                 )}
@@ -1590,8 +1640,36 @@ export const SquareView = memo(function SquareView({
                 </div>
               )}
 
+              {pollerSyncError && !feedError && (
+                <div
+                  role="alert"
+                  style={{
+                    padding: '10px 20px',
+                    color: 'var(--color-Sell)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    flexWrap: 'wrap',
+                    fontSize: 12,
+                  }}
+                >
+                  <span>后台博主监控轮询异常：{pollerSyncError}</span>
+                  {onOpenNetworkSettings && (
+                    <button
+                      type="button"
+                      className="bn-tiny-btn"
+                      onClick={onOpenNetworkSettings}
+                    >
+                      打开免梯网络
+                    </button>
+                  )}
+                </div>
+              )}
+
               {feedError && (leftTab === 'discover' || leftTab === 'news' || leftTab === 'watched') && (
                 <div
+                  role="alert"
                   style={{
                     padding: '14px 20px',
                     color: 'var(--color-Sell)',
@@ -1603,14 +1681,25 @@ export const SquareView = memo(function SquareView({
                   }}
                 >
                   <span>拉取广场动态失败：{feedError}</span>
-                  <button
-                    type="button"
-                    className="bn-tiny-btn"
-                    disabled={loadingFeed}
-                    onClick={refreshActiveFeed}
-                  >
-                    重试加载
-                  </button>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    {onOpenNetworkSettings && (
+                      <button
+                        type="button"
+                        className="bn-tiny-btn"
+                        onClick={onOpenNetworkSettings}
+                      >
+                        打开免梯网络
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="bn-tiny-btn"
+                      disabled={loadingFeed}
+                      onClick={refreshActiveFeed}
+                    >
+                      重试加载
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -1808,7 +1897,7 @@ export const SquareView = memo(function SquareView({
             </form>
 
             {creatorStatusMsg && (
-              <div style={{ marginTop: 8, fontSize: 11, color: 'var(--color-Buy)' }}>
+              <div role="status" aria-live="polite" style={{ marginTop: 8, fontSize: 11, color: 'var(--color-Buy)' }}>
                 {creatorStatusMsg}
               </div>
             )}

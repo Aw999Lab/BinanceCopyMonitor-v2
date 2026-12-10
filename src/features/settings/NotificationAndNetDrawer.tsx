@@ -3,6 +3,7 @@ import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import { handleTablistKeyDown, trapFocusKeyDown } from '../../design-system/a11y';
 import { formatLocaleNumber, isFiniteNumber } from '../../utils/priceFormat';
+import { prefersReducedMotion } from '../../utils/scroll';
 import {
   analyzeNetworkHealth,
   hasRedactedProxyPlaceholder,
@@ -320,7 +321,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       const st = await refreshSecrets();
       setFeedbackMsg(formatSuccess(st));
     } catch (err) {
-      setFeedbackMsg(`${errorPrefix}：${formatUserErrorZh(err)}`);
+      setFeedbackMsg(`${errorPrefix}：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     }
   };
 
@@ -332,7 +333,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       await refreshSecrets();
       setFeedbackMsg(successText);
     } catch (err) {
-      setFeedbackMsg(`清除失败：${formatUserErrorZh(err)}`);
+      setFeedbackMsg(`清除失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     }
   };
 
@@ -395,7 +396,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       if (savedAny) {
         await refreshSecrets().catch(() => {});
       }
-      setFeedbackMsg(`保存 WxPusher 配置失败：${formatUserErrorZh(err)}`);
+      setFeedbackMsg(`保存 WxPusher 配置失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     }
   };
 
@@ -437,7 +438,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       if (savedAny) {
         await refreshSecrets().catch(() => {});
       }
-      setFeedbackMsg(`保存只读 API 密钥失败：${formatUserErrorZh(err)}`);
+      setFeedbackMsg(`保存只读 API 密钥失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     }
   };
 
@@ -456,7 +457,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       }
     } catch (err) {
       await refreshSecrets().catch(() => {});
-      setFeedbackMsg(`清除个人 API 密钥失败：${formatUserErrorZh(err)}`);
+      setFeedbackMsg(`清除个人 API 密钥失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     }
   };
 
@@ -576,7 +577,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     } catch (err) {
       if (seq === settingsSaveSeqRef.current) {
         latestSettingsRef.current = confirmedSettingsRef.current;
-        setFeedbackMsg(`保存配置失败：${formatUserErrorZh(err)}`);
+        setFeedbackMsg(`保存配置失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
       }
       return false;
     } finally {
@@ -903,6 +904,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         )}
         {feedbackMsg && (
           <div
+            role={/失败|错误|无效|异常/.test(feedbackMsg) ? 'alert' : 'status'}
+            aria-live={/失败|错误|无效|异常/.test(feedbackMsg) ? undefined : 'polite'}
             style={{
               margin: '12px 18px 0',
               padding: '8px 12px',
@@ -945,6 +948,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
                 <span style={{ color: 'var(--color-SecondaryText)' }}>运营商通道</span>
                 <select
+                  aria-label="语音电话运营商通道"
                   disabled={!settingsReady}
                   value={settings.voice_phone_provider}
                   onChange={(e) =>
@@ -1023,6 +1027,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
                     <input
                       type="password"
+                      aria-label="PushPlus Token"
                       placeholder="输入 PushPlus Token"
                       value={pushplusInput}
                       onChange={(e) => setPushplusInput(e.target.value)}
@@ -1055,6 +1060,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
                     <input
                       type="password"
+                      aria-label="喵提醒双保险 ID"
                       placeholder="输入喵提醒码 ID"
                       value={miaotixingInput}
                       onChange={(e) => setMiaotixingInput(e.target.value)}
@@ -1188,6 +1194,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div className="bn-field" style={{ flex: '1 1 160px', minWidth: 160, height: 34 }}>
                   <input
                     type="password"
+                    aria-label="飞书 Webhook 地址"
                     placeholder="飞书 Webhook 地址"
                     value={feishuInput}
                     onChange={(e) => setFeishuInput(e.target.value)}
@@ -1243,6 +1250,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <div className="bn-field" style={{ height: 34 }}>
                     <input
                       type="password"
+                      aria-label="WxPusher AppToken"
                       placeholder="AppToken"
                       value={wxAppTokenInput}
                       onChange={(e) => setWxAppTokenInput(e.target.value)}
@@ -1250,6 +1258,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   </div>
                   <div className="bn-field" style={{ height: 34 }}>
                     <input
+                      aria-label="WxPusher UID"
                       placeholder="WxPusher UID"
                       value={wxUidInput}
                       onChange={(e) => setWxUidInput(e.target.value)}
@@ -1310,6 +1319,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div className="bn-field" style={{ flex: 1, height: 32 }}>
                   <input
                     type="password"
+                    aria-label="CoinGlass API Key"
                     placeholder="选填 CoinGlass API Key"
                     value={coinglassKeyInput}
                     onChange={(e) => setCoinglassKeyInput(e.target.value)}
@@ -1644,6 +1654,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div className="bn-field" style={{ height: 34 }}>
                   <input
                     type="password"
+                    aria-label="Binance 只读 API Key"
                     placeholder="输入仅含读取权限的 Binance API Key"
                     value={bnReadOnlyKeyInput}
                     onChange={(e) => setBnReadOnlyKeyInput(e.target.value)}
@@ -1658,6 +1669,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 <div className="bn-field" style={{ height: 34 }}>
                   <input
                     type="password"
+                    aria-label="Binance 只读 API Secret"
                     placeholder="输入 Binance API Secret（本机加密存储）"
                     value={bnReadOnlySecretInput}
                     onChange={(e) => setBnReadOnlySecretInput(e.target.value)}
@@ -1861,7 +1873,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                           width: `${updateProgress.percent}%`,
                           height: '100%',
                           background: 'var(--color-BtnBg)',
-                          transition: 'width 150ms linear',
+                          transition: prefersReducedMotion() ? 'none' : 'width 150ms linear',
                         }}
                       />
                     ) : (
@@ -1890,6 +1902,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
               {updateError && (
                 <div
+                  role="alert"
                   style={{
                     background: 'rgba(246, 70, 93, 0.12)',
                     border: '1px solid var(--color-Sell)',

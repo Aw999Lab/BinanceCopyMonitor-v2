@@ -43,6 +43,14 @@ export function resetWindowScrollTop(): void {
   setWindowScrollTop(0);
 }
 
+export function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
 /** Smoothly scroll an item into view inside its scroll container without scrolling the window. */
 export function scrollItemIntoContainerView(
   container: HTMLElement | null,
@@ -50,6 +58,7 @@ export function scrollItemIntoContainerView(
   padding = 8,
 ): void {
   if (!container || !item) return;
+  const behavior: ScrollBehavior = prefersReducedMotion() ? 'auto' : 'smooth';
   if (container.clientHeight > 0) {
     if (container.scrollHeight <= container.clientHeight) return;
     const cRect = container.getBoundingClientRect();
@@ -63,12 +72,12 @@ export function scrollItemIntoContainerView(
     }
     if (nextTop !== null) {
       if (typeof container.scrollTo === 'function') {
-        container.scrollTo({ top: nextTop, behavior: 'smooth' });
+        container.scrollTo({ top: nextTop, behavior });
       } else {
         container.scrollTop = nextTop;
       }
     }
     return;
   }
-  item.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+  item.scrollIntoView?.({ block: 'nearest', behavior });
 }

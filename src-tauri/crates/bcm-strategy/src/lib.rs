@@ -22,7 +22,7 @@ pub use onchain::{
     scan_golden_dogs_with_proxy, score_golden_dog, ClosedMemeTrade, GoldenDogCandidate,
     MemeSecurityAudit, MemeSniperConfig, MemeSniperPortfolio, OnchainChain, PaperMemePosition,
 };
-pub use paper::{AutoPosition, PaperPortfolio};
+pub use paper::{AutoPosition, PaperLedgerSnapshot, PaperPortfolio};
 pub use risk::{
     validate_ai_endpoint_url, AiFilterConfig, EventCatalystBias, EventCatalystConfig,
     ExecutionMode, OrderSizingInput, RiskGuard, StrategyConfig, StrategyPreset, StrategyRiskConfig,

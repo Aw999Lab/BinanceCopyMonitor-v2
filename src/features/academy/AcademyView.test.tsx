@@ -47,7 +47,7 @@ describe('AcademyView scroll and syllabus positioning (#154)', () => {
 
     const origGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-      if (this.classList?.contains('ac-lesson-item') && this.parentElement === syllabus) {
+      if (this.classList?.contains('ac-lesson-item') && this.closest('.ac-syllabus') === syllabus) {
         const visibleButtons = Array.from(syllabus.querySelectorAll('button.ac-lesson-item'));
         const idx = visibleButtons.indexOf(this);
         const top = 108 + Math.max(0, idx) * 78 - currentScrollTop;
@@ -72,7 +72,7 @@ describe('AcademyView scroll and syllabus positioning (#154)', () => {
     // Search "强平", pick 第 10 课, then clear search -> 第 10 课 sits below container bottom (108 + 9*78 + 72 = 882 > 712)
     const searchInput = screen.getByLabelText('离线搜索交易学院课程');
     await user.type(searchInput, '强平');
-    await user.click(screen.getByRole('button', { name: /第 10 课/ }));
+    await user.click(screen.getByRole('tab', { name: /第 10 课/ }));
     syllabusScrollTo.mockClear();
     itemScrollIntoViewSpy.mockClear();
 
@@ -109,7 +109,7 @@ describe('AcademyView scroll and syllabus positioning (#154)', () => {
     expect(currentScrollTop).toBeGreaterThan(0);
 
     // Select 第 01 课 while scrolled down -> scrolls syllabus back up toward 0
-    await user.click(screen.getByRole('button', { name: /第 01 课/ }));
+    await user.click(screen.getByRole('tab', { name: /第 01 课/ }));
     expect(currentScrollTop).toBe(0);
   });
 });
@@ -128,26 +128,26 @@ describe('AcademyView track sync, empty search reset, bottom completion, and Les
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('等比跟单精度陷阱');
 
     // Switch to 杠杆三口径 -> 第 01 课 is filtered out, reader must switch to 第 05 课
-    await user.click(screen.getByRole('button', { name: '杠杆三口径' }));
+    await user.click(screen.getByRole('tab', { name: '杠杆三口径' }));
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('杠杆第一口径');
     const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
     expect(syllabus.querySelector('button.ac-lesson-item.active')?.textContent).toContain('第 05 课');
 
     // Pick 第 06 课, then switch to 全部 12 课 -> 第 06 课 remains active
-    await user.click(within(syllabus).getByRole('button', { name: /第 06 课/ }));
+    await user.click(within(syllabus).getByRole('tab', { name: /第 06 课/ }));
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('杠杆第二与第三口径');
-    await user.click(screen.getByRole('button', { name: '全部 12 课' }));
+    await user.click(screen.getByRole('tab', { name: '全部 12 课' }));
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('杠杆第二与第三口径');
 
     // With 0-hit search active while on 第 06 课 (leverage), switching back to 杠杆三口径 preserves 第 06 课
     const searchInput = screen.getByLabelText('离线搜索交易学院课程');
     await user.type(searchInput, '不存在XYZ');
-    await user.click(screen.getByRole('button', { name: '杠杆三口径' }));
+    await user.click(screen.getByRole('tab', { name: '杠杆三口径' }));
     await user.click(screen.getByRole('button', { name: '清空搜索关键词' }));
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('杠杆第二与第三口径');
 
     // On last lesson of 杠杆三口径 (第 08 课), 下一课 stays scoped within filtered track
-    await user.click(within(syllabus).getByRole('button', { name: /第 08 课/ }));
+    await user.click(within(syllabus).getByRole('tab', { name: /第 08 课/ }));
     expect(screen.getByRole('button', { name: '下一课' })).toBeDisabled();
   });
 
@@ -159,7 +159,7 @@ describe('AcademyView track sync, empty search reset, bottom completion, and Les
     expect(screen.queryByRole('button', { name: '清空搜索关键词' })).not.toBeInTheDocument();
 
     // Filter to 杠杆三口径 and search non-existent keyword
-    await user.click(screen.getByRole('button', { name: '杠杆三口径' }));
+    await user.click(screen.getByRole('tab', { name: '杠杆三口径' }));
     await user.type(searchInput, '不存在XYZ');
 
     // Inline clear × button appears
@@ -181,14 +181,14 @@ describe('AcademyView track sync, empty search reset, bottom completion, and Les
     await user.click(within(syllabus).getByRole('button', { name: '仅清空关键词' }));
     expect(searchInput.value).toBe('');
     expect(syllabus.querySelectorAll('button.ac-lesson-item')).toHaveLength(4);
-    expect(screen.getByRole('button', { name: '杠杆三口径' })).toHaveClass('active');
+    expect(screen.getByRole('tab', { name: '杠杆三口径' })).toHaveClass('active');
 
     // Search again and click one-click reset -> restores all 12 lessons and clears search
     await user.type(searchInput, '不存在XYZ');
     await user.click(within(syllabus).getByRole('button', { name: '重置筛选并查看全部 12 课' }));
     expect(searchInput.value).toBe('');
     expect(syllabus.querySelectorAll('button.ac-lesson-item')).toHaveLength(12);
-    expect(screen.getByRole('button', { name: '全部 12 课' })).toHaveClass('active');
+    expect(screen.getByRole('tab', { name: '全部 12 课' })).toHaveClass('active');
 
     // Full-catalog empty state when trackFilter is 'all'
     await user.type(searchInput, '不存在XYZ');
@@ -203,7 +203,7 @@ describe('AcademyView track sync, empty search reset, bottom completion, and Les
     render(<AcademyView onNavigateTarget={vi.fn()} />);
 
     const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
-    await user.click(within(syllabus).getByRole('button', { name: /第 08 课/ }));
+    await user.click(within(syllabus).getByRole('tab', { name: /第 08 课/ }));
     expect(screen.getByText(/已完成 0 \/ 12 课/)).toBeInTheDocument();
 
     const reader = screen.getByRole('article', { name: '课程正文' });
@@ -243,7 +243,7 @@ describe('AcademyView track sync, empty search reset, bottom completion, and Les
     expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('短线精灵 8 大异动信号');
 
     // On final lesson (第 12 课, no nextLesson), answering correctly still leaves the single footer toggle visible
-    await user.click(within(syllabus).getByRole('button', { name: /第 12 课/ }));
+    await user.click(within(syllabus).getByRole('tab', { name: /第 12 课/ }));
     await user.click(screen.getByRole('button', { name: /B\. 仅开启“只读权限（Read-Only）”/ }));
     expect(screen.getByText(/回答正确：/)).toBeInTheDocument();
     expect(countCompletionButtons()).toHaveLength(1);
@@ -256,7 +256,7 @@ describe('AcademyView track sync, empty search reset, bottom completion, and Les
     render(<AcademyView onNavigateTarget={onNavigateTarget} />);
 
     const syllabus = screen.getByRole('complementary', { name: '12 节课程目录' });
-    await user.click(within(syllabus).getByRole('button', { name: /第 12 课/ }));
+    await user.click(within(syllabus).getByRole('tab', { name: /第 12 课/ }));
     await user.click(screen.getByRole('button', { name: '去合约台底部查看个人仓位对照' }));
     expect(onNavigateTarget).toHaveBeenCalledWith('futures_personal_compare');
   });

@@ -22,6 +22,7 @@ import type {
 import { HelpTip } from '../../design-system/HelpTip';
 import { getLruMapEntry, setLruMapEntry } from '../../utils/lruCache';
 import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
+import { prefersReducedMotion } from '../../utils/scroll';
 import {
   DepthAskOnlyIcon,
   DepthBidOnlyIcon,
@@ -652,6 +653,7 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
             <button
               type="button"
               aria-label="买卖盘双显"
+              aria-pressed={depthMode === 'both'}
               onClick={() => onChangeDepthMode('both')}
               style={{
                 background: 'none',
@@ -665,6 +667,7 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
             <button
               type="button"
               aria-label="仅看买盘"
+              aria-pressed={depthMode === 'bid'}
               onClick={() => onChangeDepthMode('bid')}
               style={{
                 background: 'none',
@@ -678,6 +681,7 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
             <button
               type="button"
               aria-label="仅看卖盘"
+              aria-pressed={depthMode === 'ask'}
               onClick={() => onChangeDepthMode('ask')}
               style={{
                 background: 'none',
@@ -720,27 +724,35 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
         </div>
 
         {depthMode !== 'bid' && (
-          <div className="num">
-            {askRows.map((row) => (
-              <div key={`ask-${row.price}`} className="ob-row">
-                <div
-                  className="ob-bar"
-                  style={{
-                    width: `${Math.min(100, Math.max(0, (row.total / maxObTotal) * 100))}%`,
-                    background: 'var(--color-DepthSellBg)',
-                  }}
-                />
-                <span style={{ color: 'var(--color-Sell)', zIndex: 1 }}>
-                  {formatByPrecision(row.price, symbolSpec.price_precision)}
-                </span>
-                <span style={{ textAlign: 'right', zIndex: 1 }}>
-                  {formatSmartQty(row.qty, activeSymbolNorm, symbolSpec.quantity_precision)}
-                </span>
-                <span style={{ textAlign: 'right', zIndex: 1 }}>
-                  {formatSmartQty(row.total, activeSymbolNorm, symbolSpec.quantity_precision)}
-                </span>
-              </div>
-            ))}
+          <div className="num" aria-busy={askRows.length === 0 || undefined}>
+            {askRows.length > 0
+              ? askRows.map((row) => (
+                  <div key={`ask-${row.price}`} className="ob-row">
+                    <div
+                      className="ob-bar"
+                      style={{
+                        width: `${Math.min(100, Math.max(0, (row.total / maxObTotal) * 100))}%`,
+                        background: 'var(--color-DepthSellBg)',
+                      }}
+                    />
+                    <span style={{ color: 'var(--color-Sell)', zIndex: 1 }}>
+                      {formatByPrecision(row.price, symbolSpec.price_precision)}
+                    </span>
+                    <span style={{ textAlign: 'right', zIndex: 1 }}>
+                      {formatSmartQty(row.qty, activeSymbolNorm, symbolSpec.quantity_precision)}
+                    </span>
+                    <span style={{ textAlign: 'right', zIndex: 1 }}>
+                      {formatSmartQty(row.total, activeSymbolNorm, symbolSpec.quantity_precision)}
+                    </span>
+                  </div>
+                ))
+              : Array.from({ length: depthMode === 'ask' ? 12 : 6 }, (_, idx) => (
+                  <div key={`ask-skel-${idx}`} className="ob-row" aria-hidden="true">
+                    <span className="ct-skeleton-line" style={{ width: '62%', height: 11 }} />
+                    <span className="ct-skeleton-line" style={{ width: '54%', height: 11, justifySelf: 'end' }} />
+                    <span className="ct-skeleton-line" style={{ width: '68%', height: 11, justifySelf: 'end' }} />
+                  </div>
+                ))}
           </div>
         )}
 
@@ -763,36 +775,43 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
           }}
         >
           {refPrice > 0 ? formatByPrecision(refPrice, symbolSpec.price_precision) : '--'}
+          {askRows.length === 0 && bidRows.length === 0 && (
+            <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--color-TertiaryText)', marginLeft: 'auto' }}>
+              等待 {activeSymbolNorm} 实时盘口深度...
+            </span>
+          )}
         </div>
 
         {depthMode !== 'ask' && (
-          <div className="num">
-            {bidRows.map((row) => (
-              <div key={`bid-${row.price}`} className="ob-row">
-                <div
-                  className="ob-bar"
-                  style={{
-                    width: `${Math.min(100, Math.max(0, (row.total / maxObTotal) * 100))}%`,
-                    background: 'var(--color-DepthBuyBg)',
-                  }}
-                />
-                <span style={{ color: 'var(--color-Buy)', zIndex: 1 }}>
-                  {formatByPrecision(row.price, symbolSpec.price_precision)}
-                </span>
-                <span style={{ textAlign: 'right', zIndex: 1 }}>
-                  {formatSmartQty(row.qty, activeSymbolNorm, symbolSpec.quantity_precision)}
-                </span>
-                <span style={{ textAlign: 'right', zIndex: 1 }}>
-                  {formatSmartQty(row.total, activeSymbolNorm, symbolSpec.quantity_precision)}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {askRows.length === 0 && bidRows.length === 0 && (
-          <div style={{ padding: '12px', color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-            等待 {activeSymbolNorm} 实时盘口深度...
+          <div className="num" aria-busy={bidRows.length === 0 || undefined}>
+            {bidRows.length > 0
+              ? bidRows.map((row) => (
+                  <div key={`bid-${row.price}`} className="ob-row">
+                    <div
+                      className="ob-bar"
+                      style={{
+                        width: `${Math.min(100, Math.max(0, (row.total / maxObTotal) * 100))}%`,
+                        background: 'var(--color-DepthBuyBg)',
+                      }}
+                    />
+                    <span style={{ color: 'var(--color-Buy)', zIndex: 1 }}>
+                      {formatByPrecision(row.price, symbolSpec.price_precision)}
+                    </span>
+                    <span style={{ textAlign: 'right', zIndex: 1 }}>
+                      {formatSmartQty(row.qty, activeSymbolNorm, symbolSpec.quantity_precision)}
+                    </span>
+                    <span style={{ textAlign: 'right', zIndex: 1 }}>
+                      {formatSmartQty(row.total, activeSymbolNorm, symbolSpec.quantity_precision)}
+                    </span>
+                  </div>
+                ))
+              : Array.from({ length: depthMode === 'bid' ? 12 : 6 }, (_, idx) => (
+                  <div key={`bid-skel-${idx}`} className="ob-row" aria-hidden="true">
+                    <span className="ct-skeleton-line" style={{ width: '62%', height: 11 }} />
+                    <span className="ct-skeleton-line" style={{ width: '54%', height: 11, justifySelf: 'end' }} />
+                    <span className="ct-skeleton-line" style={{ width: '68%', height: 11, justifySelf: 'end' }} />
+                  </div>
+                ))}
           </div>
         )}
       </div>
@@ -1377,6 +1396,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
 
       {sizingResult.warning && (
         <div
+          role="alert"
           style={{
             padding: '8px 10px',
             borderRadius: 6,
@@ -1584,7 +1604,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                     >
                       <td>{formatTimeZh(item.event.timestamp_ms)}</td>
                       <td>
-                        <b>{item.event.symbol ?? 'SYS'}</b>
+                        <b>{item.event.symbol ?? '系统'}</b>
                       </td>
                       <td style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
                         {item.event.title}
@@ -1840,6 +1860,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
 
               {compareError && (
                 <div
+                  role="alert"
                   style={{
                     padding: '8px 10px',
                     borderRadius: 6,
@@ -2248,6 +2269,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const marketReqSeq = useRef(0);
   const derivReqSeq = useRef(0);
   const derivPollSeqRef = useRef(0);
+  const retryDerivativesRef = useRef<(() => void) | null>(null);
   const compareReqSeq = useRef(0);
   const compareDebounceTimerRef = useRef<number | null>(null);
   const comparisonCacheRef = useRef<{
@@ -2430,6 +2452,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         MAX_FUTURES_MARKET_CACHE_ENTRIES,
       );
       latestMarketRef.current.fetchedAtMs = now;
+      setChartErrorState(null);
       setMarketSnapState({ symbol: symNorm, interval: tf, snap });
       setKlineState({
         symbol: symNorm,
@@ -2528,6 +2551,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           derivInFlight = false;
         });
     };
+    retryDerivativesRef.current = fetchDerivatives;
 
     if (!cachedDeriv || Date.now() - cachedDeriv.updatedAtMs >= DERIVATIVES_CACHE_TTL_MS) {
       fetchDerivatives();
@@ -2605,6 +2629,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
     return () => {
       active = false;
+      retryDerivativesRef.current = null;
       derivReqSeq.current += 1;
       window.clearInterval(refreshTimerId);
       if (typeof document !== 'undefined') {
@@ -4407,7 +4432,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
   useEffect(() => {
     if (!scrollToBottomSeq) return;
-    bottomPanelRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+    bottomPanelRef.current?.scrollIntoView?.({
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      block: 'start',
+    });
   }, [scrollToBottomSeq]);
 
   useEffect(() => {
@@ -4735,16 +4763,26 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           {/* 32px Timeframe Toolbar */}
           <div className="chart-tf-bar num">
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              {FUTURES_INTERVALS.map((tf) => (
-                <button
-                  key={tf}
-                  type="button"
-                  className={`tf-btn ${interval === tf ? 'active' : ''}`}
-                  onClick={() => setInterval(tf)}
-                >
-                  {tf}
-                </button>
-              ))}
+              <div
+                role="tablist"
+                aria-label="K线周期切换"
+                onKeyDown={handleTablistKeyDown}
+                style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+              >
+                {FUTURES_INTERVALS.map((tf) => (
+                  <button
+                    key={tf}
+                    type="button"
+                    role="tab"
+                    aria-selected={interval === tf}
+                    tabIndex={interval === tf ? 0 : -1}
+                    className={`tf-btn ${interval === tf ? 'active' : ''}`}
+                    onClick={() => setInterval(tf)}
+                  >
+                    {tf}
+                  </button>
+                ))}
+              </div>
               <span style={{ color: 'var(--color-Line)', margin: '0 4px' }}>|</span>
               <button
                 type="button"
@@ -4790,8 +4828,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             </div>
           )}
 
-          {chartError && (
+          {(chartError || activeDerivError) && (
             <div
+              role="alert"
               style={{
                 padding: '6px 12px',
                 background: 'var(--color-DepthSellBg)',
@@ -4800,16 +4839,38 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
               }}
             >
-              <span>K 线与盘口拉取失败: {chartError}</span>
-              <button
-                type="button"
-                className="bn-tiny-btn"
-                onClick={() => void loadMarketData(activeSymbolNorm, interval, true)}
-              >
-                重试
-              </button>
+              <span>
+                {chartError
+                  ? `K 线与盘口拉取失败: ${chartError}`
+                  : `衍生品资金费率/OI 刷新失败: ${activeDerivError}`}
+              </span>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => onOpenDrawer('network')}
+                >
+                  打开免梯网络
+                </button>
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => {
+                    if (chartError) {
+                      void loadMarketData(activeSymbolNorm, interval, true);
+                    }
+                    if (activeDerivError) {
+                      retryDerivativesRef.current?.();
+                    }
+                  }}
+                >
+                  重试
+                </button>
+              </div>
             </div>
           )}
 

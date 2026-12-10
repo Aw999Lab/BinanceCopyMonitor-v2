@@ -26,6 +26,7 @@ import {
   formatOrderDirection,
   formatPositionSide,
   formatPositionStatus,
+  formatTimeRangeZh,
   formatTraderTagEntries,
   traderTagColor,
 } from './traderDisplay';
@@ -40,6 +41,7 @@ interface LeadDetailProps {
   onRemoveWatch: () => Promise<void>;
   onBack: () => void;
   onJumpToFuturesChart: (symbol?: string) => void;
+  proxyMode?: import('../../bridge/types').ProxyMode;
 }
 
 const DONUT_COLORS = ['#1E80FF', 'var(--color-PrimaryYellow)', 'var(--color-Buy)', 'var(--color-Sell)', '#8C62FF', 'var(--color-EmphasizeText)'];
@@ -182,11 +184,16 @@ export function LeadTraderDetailView({
   onRemoveWatch,
   onBack,
   onJumpToFuturesChart,
+  proxyMode,
 }: LeadDetailProps) {
   // Only enter loading-placeholder mode while an actual time-range fetch is in flight;
   // once settled, display snapshot.time_range so cards never deadlock in loading state.
   const isPendingRangeSwitch = loadingTimeRange;
-  const effectiveDisplayRange = isPendingRangeSwitch ? timeRange : (snapshot.time_range || timeRange);
+  const effectiveDisplayRange = formatTimeRangeZh(
+    isPendingRangeSwitch ? timeRange : (snapshot.time_range || timeRange),
+    true,
+  );
+  const pendingTimeRangeZh = formatTimeRangeZh(timeRange, true);
   const [bottomTab, setBottomTab] = useState<'positions' | 'timeline' | 'pos_hist' | 'orders'>(
     'positions',
   );
@@ -221,7 +228,7 @@ export function LeadTraderDetailView({
     try {
       await op();
     } catch (err) {
-      setWatchError(formatUserErrorZh(err));
+      setWatchError(formatUserErrorZh(err, { proxyMode }));
     } finally {
       watchPendingRef.current = false;
       setWatchPending(false);
@@ -456,10 +463,11 @@ export function LeadTraderDetailView({
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               {isPendingRangeSwitch && (
                 <span style={{ fontSize: 11, color: 'var(--color-PrimaryYellow)' }}>
-                  正在加载 {timeRange}...
+                  正在加载 {pendingTimeRangeZh}...
                 </span>
               )}
               <select
+                aria-label="统计周期"
                 className="ct-select"
                 style={{ height: 30, fontSize: 12 }}
                 value={timeRange}
@@ -588,7 +596,7 @@ export function LeadTraderDetailView({
               收益率走势
             </span>
             <span style={{ color: isPendingRangeSwitch ? 'var(--color-PrimaryYellow)' : 'var(--color-TertiaryText)', fontSize: isPendingRangeSwitch ? 12 : undefined }}>
-              {isPendingRangeSwitch ? `切换至 ${timeRange} 加载中...` : effectiveDisplayRange}
+              {isPendingRangeSwitch ? `切换至 ${pendingTimeRangeZh} 加载中...` : effectiveDisplayRange}
             </span>
           </div>
           {isPendingRangeSwitch ? (
@@ -602,7 +610,7 @@ export function LeadTraderDetailView({
                 fontSize: 13,
               }}
             >
-              正在加载 {timeRange} 收益率走势...
+              正在加载 {pendingTimeRangeZh} 收益率走势...
             </div>
           ) : (
             <DualZoneRoiChart points={snapshot.roi_curve} />
@@ -687,7 +695,7 @@ export function LeadTraderDetailView({
           >
             <span style={{ fontSize: 18, fontWeight: 700 }}>资产偏好</span>
             <span style={{ color: isPendingRangeSwitch ? 'var(--color-PrimaryYellow)' : 'var(--color-TertiaryText)', fontSize: isPendingRangeSwitch ? 12 : undefined }}>
-              {isPendingRangeSwitch ? `切换至 ${timeRange} 加载中...` : effectiveDisplayRange}
+              {isPendingRangeSwitch ? `切换至 ${pendingTimeRangeZh} 加载中...` : effectiveDisplayRange}
             </span>
           </div>
           {isPendingRangeSwitch ? (
@@ -701,7 +709,7 @@ export function LeadTraderDetailView({
                 fontSize: 13,
               }}
             >
-              正在加载 {timeRange} 资产偏好...
+              正在加载 {pendingTimeRangeZh} 资产偏好...
             </div>
           ) : snapshot.coin_preferences.length === 0 ? (
             <div

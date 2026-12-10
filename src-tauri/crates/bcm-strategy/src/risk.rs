@@ -226,13 +226,18 @@ impl RiskGuard {
         cfg.risk.max_open_positions = cfg.risk.max_open_positions.clamp(1, 5);
         cfg.risk.initial_capital_usdt = sanitize_initial_capital(cfg.risk.initial_capital_usdt);
 
+        let mut seen_syms = std::collections::HashSet::new();
         let mut cleaned_syms: Vec<String> = cfg
             .symbols
             .into_iter()
             .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty() && s.len() <= 24 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 24
+                    && s.chars().all(|c| c.is_ascii_alphanumeric())
+                    && seen_syms.insert(s.clone())
+            })
             .collect();
-        cleaned_syms.dedup();
         if cleaned_syms.is_empty() {
             cleaned_syms.push("BTCUSDT".into());
         }
@@ -340,6 +345,7 @@ impl RiskGuard {
             return Err("账户可用保证金不足".into());
         }
         if !input.risk_multiplier.is_finite()
+            || input.risk_multiplier <= 0.0
             || !input.risk.risk_per_trade_pct.is_finite()
             || input.risk.risk_per_trade_pct <= 0.0
             || input.risk.max_leverage == 0
@@ -349,17 +355,17 @@ impl RiskGuard {
         let stop_dist_pct =
             ((input.entry_price - input.stop_price).abs() / input.entry_price).max(0.002);
         let mult = input.risk_multiplier.clamp(0.1, 1.0);
-        let max_loss_usdt = input.equity_usdt * (input.risk.risk_per_trade_pct / 100.0) * mult;
-        let risk_notional = max_loss_usdt / stop_dist_pct;
+        let base_max_loss_usdt = input.equity_usdt * (input.risk.risk_per_trade_pct / 100.0);
+        let base_risk_notional = base_max_loss_usdt / stop_dist_pct;
         let leverage_cap_notional =
             input.available_margin_usdt.max(0.0) * (input.risk.max_leverage as f64) * 0.92;
-        if !max_loss_usdt.is_finite()
-            || !risk_notional.is_finite()
+        if !base_max_loss_usdt.is_finite()
+            || !base_risk_notional.is_finite()
             || !leverage_cap_notional.is_finite()
         {
             return Err("仓位名义价值计算超出数值安全上限".into());
         }
-        let target_notional = risk_notional.min(leverage_cap_notional);
+        let target_notional = base_risk_notional.min(leverage_cap_notional) * mult;
         if !target_notional.is_finite() {
             return Err("仓位名义价值计算超出数值安全上限".into());
         }
@@ -619,5 +625,74 @@ mod tests {
                 .expect("partial SimulatedTrade must deserialize");
         assert_eq!(partial_trade.id, "legacy-2");
         assert_eq!(partial_trade.symbol, "SOLUSDT");
+    }
+
+    #[test]
+    fn test_risk_guard_non_adjacent_symbol_dedup_zero_multiplier_and_margin_cap_half() {
+        let cfg = RiskGuard::sanitize_config(StrategyConfig {
+            symbols: vec![
+                "BTCUSDT".into(),
+                "ethusdt".into(),
+                "BTCUSDT".into(),
+                "SOLUSDT".into(),
+                "ETHUSDT".into(),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            cfg.symbols,
+            vec![
+                "BTCUSDT".to_string(),
+                "ETHUSDT".to_string(),
+                "SOLUSDT".to_string()
+            ]
+        );
+
+        let spec = default_symbol_trade_spec("BTCUSDT");
+        let risk_cfg = StrategyRiskConfig::default();
+        let zero_res = RiskGuard::compute_order_qty(&OrderSizingInput {
+            equity_usdt: 1_000.0,
+            available_margin_usdt: 1_000.0,
+            entry_price: 50_000.0,
+            stop_price: 49_000.0,
+            side: PositionSideLabel::Long,
+            risk: &risk_cfg,
+            spec: &spec,
+            risk_multiplier: 0.0,
+        });
+        assert!(zero_res.is_err(), "zero risk_multiplier must be rejected");
+
+        // Margin-capped scenario: 100U available * 5x * 0.92 = 460U cap, while 5% risk on 1% SL = 5000U
+        let capped_risk = StrategyRiskConfig {
+            risk_per_trade_pct: 5.0,
+            max_leverage: 5,
+            ..Default::default()
+        };
+        let (full_qty, _) = RiskGuard::compute_order_qty(&OrderSizingInput {
+            equity_usdt: 1_000.0,
+            available_margin_usdt: 100.0,
+            entry_price: 100.0,
+            stop_price: 99.0,
+            side: PositionSideLabel::Long,
+            risk: &capped_risk,
+            spec: &default_symbol_trade_spec("SOLUSDT"),
+            risk_multiplier: 1.0,
+        })
+        .expect("full qty");
+        let (half_qty, _) = RiskGuard::compute_order_qty(&OrderSizingInput {
+            equity_usdt: 1_000.0,
+            available_margin_usdt: 100.0,
+            entry_price: 100.0,
+            stop_price: 99.0,
+            side: PositionSideLabel::Long,
+            risk: &capped_risk,
+            spec: &default_symbol_trade_spec("SOLUSDT"),
+            risk_multiplier: 0.5,
+        })
+        .expect("half qty");
+        assert!(
+            half_qty <= full_qty * 0.55,
+            "ReduceHalf must halve margin-capped qty too: full={full_qty}, half={half_qty}"
+        );
     }
 }

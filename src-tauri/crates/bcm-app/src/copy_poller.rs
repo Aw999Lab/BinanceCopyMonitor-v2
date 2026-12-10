@@ -16,6 +16,14 @@ use tauri::{AppHandle, Emitter};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
+#[derive(Debug, Clone, Serialize)]
+struct PollerSyncStatusPayload {
+    source: &'static str,
+    ok: bool,
+    error: Option<String>,
+    timestamp_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
@@ -412,6 +420,7 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
         let mut last_full_hydration: HashMap<String, i64> = HashMap::new();
         let mut last_db_persisted: HashMap<String, i64> = HashMap::new();
         let mut global_throttle_until_ms: i64 = 0;
+        let mut last_poll_error: HashSet<String> = HashSet::new();
 
         loop {
             if state.shutdown.is_cancelled() {
@@ -434,6 +443,19 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             last_polled.retain(|k, _| active_ids.contains(k));
             last_full_hydration.retain(|k, _| active_ids.contains(k));
             last_db_persisted.retain(|k, _| active_ids.contains(k));
+            let had_poll_errors = !last_poll_error.is_empty();
+            last_poll_error.retain(|k| active_ids.contains(k));
+            if had_poll_errors && last_poll_error.is_empty() {
+                let _ = app.emit(
+                    "poller-sync-status",
+                    PollerSyncStatusPayload {
+                        source: "copy",
+                        ok: true,
+                        error: None,
+                        timestamp_ms: current_epoch_ms(),
+                    },
+                );
+            }
 
             let now_ms = current_epoch_ms();
             match compute_next_poll_delay(&watched, &last_polled, now_ms) {
@@ -455,6 +477,18 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
 
             let watched = state.list_watched_traders_cached();
             if watched.is_empty() {
+                if !last_poll_error.is_empty() {
+                    last_poll_error.clear();
+                    let _ = app.emit(
+                        "poller-sync-status",
+                        PollerSyncStatusPayload {
+                            source: "copy",
+                            ok: true,
+                            error: None,
+                            timestamp_ms: current_epoch_ms(),
+                        },
+                    );
+                }
                 continue;
             }
 
@@ -528,9 +562,38 @@ pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 };
 
                 let mut curr_snap = match fetch_res {
-                    Ok(snap) => snap,
+                    Ok(snap) => {
+                        if last_poll_error.remove(&trader.portfolio_id) && last_poll_error.is_empty() {
+                            let _ = app.emit(
+                                "poller-sync-status",
+                                PollerSyncStatusPayload {
+                                    source: "copy",
+                                    ok: true,
+                                    error: None,
+                                    timestamp_ms: current_epoch_ms(),
+                                },
+                            );
+                        }
+                        snap
+                    }
                     Err(err) => {
                         let err_now_ms = current_epoch_ms();
+                        let err_msg = err.to_string();
+                        if last_poll_error.insert(trader.portfolio_id.clone()) {
+                            eprintln!(
+                                "[bcm-app] copy_poller fetch failed for {}: {err_msg}",
+                                trader.portfolio_id
+                            );
+                        }
+                        let _ = app.emit(
+                            "poller-sync-status",
+                            PollerSyncStatusPayload {
+                                source: "copy",
+                                ok: false,
+                                error: Some(err_msg),
+                                timestamp_ms: err_now_ms,
+                            },
+                        );
                         let anchor = next_poll_anchor_after_error(err_now_ms, &err);
                         last_polled.insert(trader.portfolio_id.clone(), anchor);
                         if let Some(global_until) =

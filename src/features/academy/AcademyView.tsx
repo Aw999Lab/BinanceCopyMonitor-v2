@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { resetWindowScrollTop, scrollItemIntoContainerView } from '../../utils/scroll';
+import { handleTablistKeyDown } from '../../design-system/a11y';
+import { prefersReducedMotion, resetWindowScrollTop, scrollItemIntoContainerView } from '../../utils/scroll';
 import {
   ACADEMY_LESSONS,
   ACADEMY_TRACK_LABELS,
@@ -271,7 +272,7 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
                 width: `${progressPct}%`,
                 height: '100%',
                 background: 'var(--color-BtnBg)',
-                transition: 'width 0.2s ease',
+                transition: prefersReducedMotion() ? 'none' : 'width 0.2s ease',
               }}
             />
           </div>
@@ -280,11 +281,19 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
 
       {/* Filter & Offline Search Bar */}
       <section className="ac-toolbar">
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <div
+          role="tablist"
+          aria-label="课程主题过滤"
+          onKeyDown={handleTablistKeyDown}
+          style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
+        >
           {(['all', 'risk', 'leverage', 'orderbook'] as const).map((tr) => (
             <button
               key={tr}
               type="button"
+              role="tab"
+              aria-selected={trackFilter === tr}
+              tabIndex={trackFilter === tr ? 0 : -1}
               className={`bn-pill-tab ${trackFilter === tr ? 'active' : ''}`}
               onClick={() => handleSelectTrack(tr)}
             >
@@ -322,7 +331,18 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
 
       {/* Main Split: 12-Lesson Syllabus + Structured Reader */}
       <div className="ac-grid">
-        <aside ref={syllabusRef} className="ac-syllabus" aria-label="12 节课程目录">
+        <aside
+          ref={syllabusRef}
+          className="ac-syllabus"
+          aria-label="12 节课程目录"
+        >
+          <div
+            role="tablist"
+            aria-label="12 节课程选项卡"
+            aria-orientation="vertical"
+            onKeyDown={(ev) => handleTablistKeyDown(ev, { orientation: 'vertical' })}
+            style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+          >
           {filteredLessons.map((lesson) => {
             const active = lesson.id === activeLesson.id;
             const done = completedIds.includes(lesson.id);
@@ -333,6 +353,9 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
                   lessonButtonRefs.current[lesson.id] = el;
                 }}
                 type="button"
+                role="tab"
+                aria-selected={active}
+                tabIndex={active ? 0 : -1}
                 className={`ac-lesson-item ${active ? 'active' : ''}`}
                 onClick={() => selectLesson(lesson.id)}
               >
@@ -358,6 +381,7 @@ export const AcademyView = memo(function AcademyView({ onNavigateTarget }: Acade
               </button>
             );
           })}
+          </div>
           {filteredLessons.length === 0 && (
             <div className="ac-empty-state">
               <p>
