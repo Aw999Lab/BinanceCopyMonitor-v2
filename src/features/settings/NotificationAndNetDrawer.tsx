@@ -223,7 +223,13 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       .then((st) => {
         if (!cancelled) setSecretStatus(st);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) {
+          setFeedbackMsg(
+            `加载密钥状态失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`,
+          );
+        }
+      });
     return () => {
       cancelled = true;
     };

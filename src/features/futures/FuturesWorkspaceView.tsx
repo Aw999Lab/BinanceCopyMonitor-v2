@@ -585,11 +585,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       updatedAtLocalMs: cachedAt ?? Date.now(),
     };
   });
+  const [derivErrorState, setDerivErrorState] = useState<{
+    symbol: string;
+    message: string;
+  } | null>(null);
   const [liveMarkState, setLiveMarkState] = useState<{
     symbol: string;
     data: FuturesMarkPriceUpdate;
     receivedAtMs: number;
   } | null>(null);
+  const proxyModeRef = useRef(settings.proxy_mode);
+  proxyModeRef.current = settings.proxy_mode;
   const [showTraderOverlay, setShowTraderOverlay] = useState(
     initialViewPrefs?.showTraderOverlay ?? true,
   );
@@ -876,6 +882,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     setSymbolInputError(null);
 
     const cachedDeriv = getCachedDerivatives?.(effectSym);
+    setDerivErrorState(null);
     if (cachedDeriv) {
       setDerivativesState({
         symbol: effectSym,
@@ -898,6 +905,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         .then((ov) => {
           if (!active || seq !== derivReqSeq.current || pollSeq !== derivPollSeqRef.current) return;
           const now = Date.now();
+          setDerivErrorState(null);
           setDerivativesState({
             symbol: effectSym,
             data: ov,
@@ -908,8 +916,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             onBtcDerivativesLoaded(ov);
           }
         })
-        .catch(() => {
+        .catch((err) => {
           if (!active || seq !== derivReqSeq.current || pollSeq !== derivPollSeqRef.current) return;
+          setDerivErrorState({
+            symbol: effectSym,
+            message: formatUserErrorZh(err, { proxyMode: proxyModeRef.current, symbol: effectSym }),
+          });
           if (effectSym !== 'BTCUSDT' && !getCachedDerivatives?.(effectSym)) {
             setDerivativesState((prev) => (prev?.symbol === effectSym ? prev : null));
           }
@@ -929,6 +941,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         if (ov.symbol.toUpperCase() !== effectSym || ov.period !== '5m') return;
         derivPollSeqRef.current += 1;
         const now = Date.now();
+        setDerivErrorState(null);
         setDerivativesState({
           symbol: effectSym,
           data: ov,
@@ -936,13 +949,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         });
         onCacheDerivatives?.(effectSym, { overview: ov, updatedAtMs: now });
       })
-      .then((fn) => {
-        if (!active) {
-          fn();
-        } else {
-          unlistenDerivUpdate = fn;
-        }
-      });
+      .then(
+        (fn) => {
+          if (!active) {
+            fn();
+          } else {
+            unlistenDerivUpdate = fn;
+          }
+        },
+        () => {},
+      );
 
     let unlistenMarkPrice: (() => void) | undefined;
     void bridge
@@ -956,13 +972,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           receivedAtMs: Date.now(),
         });
       })
-      .then((fn) => {
-        if (!active) {
-          fn();
-        } else {
-          unlistenMarkPrice = fn;
-        }
-      });
+      .then(
+        (fn) => {
+          if (!active) {
+            fn();
+          } else {
+            unlistenMarkPrice = fn;
+          }
+        },
+        () => {},
+      );
 
     return () => {
       active = false;
@@ -1124,26 +1143,32 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           return prev;
         });
       })
-      .then((fn) => {
-        if (!mounted) {
-          fn();
-        } else {
-          unlistenKline = fn;
-        }
-      });
+      .then(
+        (fn) => {
+          if (!mounted) {
+            fn();
+          } else {
+            unlistenKline = fn;
+          }
+        },
+        () => {},
+      );
 
     void bridge
       .onFuturesDepthUpdate((ob) => {
         if (!mounted || ob.symbol.toUpperCase() !== activeSymbolNorm) return;
         setDepthState({ symbol: activeSymbolNorm, depth: ob });
       })
-      .then((fn) => {
-        if (!mounted) {
-          fn();
-        } else {
-          unlistenDepth = fn;
-        }
-      });
+      .then(
+        (fn) => {
+          if (!mounted) {
+            fn();
+          } else {
+            unlistenDepth = fn;
+          }
+        },
+        () => {},
+      );
 
     void bridge
       .onFuturesTradeTick((tr) => {
@@ -1163,13 +1188,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           );
         }
       })
-      .then((fn) => {
-        if (!mounted) {
-          fn();
-        } else {
-          unlistenTrade = fn;
-        }
-      });
+      .then(
+        (fn) => {
+          if (!mounted) {
+            fn();
+          } else {
+            unlistenTrade = fn;
+          }
+        },
+        () => {},
+      );
 
     return () => {
       mounted = false;
@@ -1183,6 +1211,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       unlistenTrade?.();
     };
   }, [bridge, activeSymbolNorm, interval]);
+
+  const activeDerivError =
+    derivErrorState && derivErrorState.symbol === activeSymbolNorm
+      ? derivErrorState.message
+      : null;
 
   const liveMark =
     liveMarkState && liveMarkState.symbol === activeSymbolNorm ? liveMarkState : null;
@@ -2579,14 +2612,23 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 </span>
                 <span
                   className="sym-stat-v"
-                  title={getFundingRateVisualMeta(activeFundingRatePct).label || undefined}
+                  title={
+                    activeDerivError && !isFiniteNumber(activeFundingRatePct)
+                      ? `资金费率拉取异常：${activeDerivError}`
+                      : getFundingRateVisualMeta(activeFundingRatePct).label || undefined
+                  }
                   style={{
-                    color: getFundingRateVisualMeta(activeFundingRatePct).color,
+                    color:
+                      activeDerivError && !isFiniteNumber(activeFundingRatePct)
+                        ? 'var(--color-Sell)'
+                        : getFundingRateVisualMeta(activeFundingRatePct).color,
                   }}
                 >
                   {isFiniteNumber(activeFundingRatePct)
                     ? `${isDisplayNonNegative(activeFundingRatePct, 4) ? '+' : ''}${formatFixed(activeFundingRatePct, 4)}%`
-                    : '--'}
+                    : activeDerivError
+                      ? '拉取异常'
+                      : '--'}
                 </span>
               </div>
 
@@ -2616,8 +2658,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     text="全市场当前尚未平仓的永续合约总价值（USDT）；持仓量急升通常意味着大资金正在集中建仓或加杠杆博弈。"
                   />
                 </span>
-                <span className="sym-stat-v">
-                  {derivatives ? formatCompactDollar(derivatives.current_oi_usdt) : '--'}
+                <span
+                  className="sym-stat-v"
+                  title={derivatives === null && activeDerivError ? `持仓量拉取异常：${activeDerivError}` : undefined}
+                  style={derivatives === null && activeDerivError ? { color: 'var(--color-Sell)' } : undefined}
+                >
+                  {derivatives
+                    ? formatCompactDollar(derivatives.current_oi_usdt)
+                    : activeDerivError
+                      ? '拉取异常'
+                      : '--'}
                 </span>
               </div>
 

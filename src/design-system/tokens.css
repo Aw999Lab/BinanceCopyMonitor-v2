@@ -1985,6 +1985,14 @@ table.bn-tbl.ar-compact-tbl td {
   margin-top: 10px;
 }
 
+.sq-img-grid.sq-detail-img-grid {
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+}
+
+.sq-img-grid.sq-detail-img-grid.sq-detail-single-img {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .sq-post-card .sq-img-grid {
   display: flex;
   flex-wrap: wrap;
@@ -2017,13 +2025,17 @@ table.bn-tbl.ar-compact-tbl td {
 .sq-img-thumb {
   display: block;
   width: 100%;
-  max-height: 240px;
-  object-fit: cover;
+  height: auto;
+  max-height: min(70vh, 540px);
+  object-fit: contain;
+  background: var(--color-TerminalBg, #0B0E11);
 }
 
 .sq-post-card .sq-img-thumb {
   height: 100%;
   max-height: none;
+  object-fit: cover;
+  background: transparent;
 }
 
 .sq-lightbox-backdrop {

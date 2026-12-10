@@ -3,6 +3,7 @@ import { formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   BcmBridge,
   ProxyMode,
+  SquareCoinTag,
   SquareComment,
   SquareFeedTab,
   SquarePost,
@@ -11,8 +12,10 @@ import type {
 import { Avatar } from '../../design-system/Avatar';
 import { SquareActionSvg, SquareVerifiedBadgeSvg } from '../../design-system/icons';
 import { handleTablistKeyDown } from '../../design-system/a11y';
+import { type TickerStore, useTicker } from '../../stores/tickerStore';
 import { formatSignedPct, isDisplayNonNegative, isFiniteNumber } from '../../utils/priceFormat';
 import { getWindowScrollTop, resetWindowScrollTop, setWindowScrollTop } from '../../utils/scroll';
+import { normalizeSquareImageUrl } from '../../utils/url';
 import {
   formatSquareShareNumber,
   formatSquareText,
@@ -52,6 +55,7 @@ interface SquareViewProps {
   bookmarks: SquarePost[];
   cachedPosts: SquarePost[];
   liveNewPosts: SquarePost[];
+  tickerStore?: TickerStore;
   initialContext?: Partial<SquareViewContext>;
   onContextChange?: (ctx: SquareViewContext) => void;
   onRefreshWatchedCreators: (list: WatchedSquareCreatorRecord[]) => void;
@@ -127,12 +131,82 @@ function AuthorAvatar({ name, url, size = 40 }: { name: string; url: string | nu
   );
 }
 
+const SquareCoinTagButton = memo(function SquareCoinTagButton({
+  tag,
+  tickerStore,
+  onJumpToFuturesChart,
+}: {
+  tag: SquareCoinTag;
+  tickerStore?: TickerStore;
+  onJumpToFuturesChart: (symbol: string) => void;
+}) {
+  const directTick = useTicker(tickerStore, tag.futures_symbol);
+  const usdtTick = useTicker(tickerStore, `${tag.code}USDT`);
+  const k1000Tick = useTicker(tickerStore, `1000${tag.code}USDT`);
+  const liveTick = directTick ?? usdtTick ?? k1000Tick;
+
+  let livePct: number | null = null;
+  if (
+    liveTick &&
+    isFiniteNumber(liveTick.last_price) &&
+    liveTick.last_price > 0 &&
+    isFiniteNumber(liveTick.open_price) &&
+    liveTick.open_price > 0
+  ) {
+    const computed = ((liveTick.last_price - liveTick.open_price) / liveTick.open_price) * 100;
+    if (isFiniteNumber(computed)) {
+      livePct = computed;
+    }
+  }
+
+  const snapshotPct = isFiniteNumber(tag.price_change_pct) ? tag.price_change_pct : null;
+  const pct = livePct ?? snapshotPct;
+  const isSnapshotOnly = livePct === null && snapshotPct !== null;
+  const up = pct === null || isDisplayNonNegative(pct, 2);
+  const tooltip =
+    livePct !== null
+      ? `实时合约 24h 涨跌 ${formatSignedPct(livePct, 2)} · 点击跳转 ${tag.futures_symbol} 合约 K 线`
+      : isSnapshotOnly
+        ? `发帖时快照 ${formatSignedPct(snapshotPct, 2)}（未命中本地实时合约行情）· 点击跳转 ${tag.futures_symbol} 合约 K 线`
+        : `点击跳转 ${tag.futures_symbol} 合约 K 线`;
+
+  return (
+    <button
+      type="button"
+      className="micro-badge"
+      title={tooltip}
+      onClick={(ev) => {
+        ev.stopPropagation();
+        onJumpToFuturesChart(tag.futures_symbol);
+      }}
+      style={{
+        height: 24,
+        padding: '0 9px',
+        border: '1px solid var(--color-Line)',
+        cursor: 'pointer',
+        color: pct === null ? 'var(--color-PrimaryYellow)' : up ? 'var(--color-Buy)' : 'var(--color-Sell)',
+        fontWeight: 600,
+      }}
+    >
+      <span>${tag.code}</span>
+      {pct !== null && (
+        <span>
+          {formatSignedPct(pct, 2)}
+          {isSnapshotOnly ? ' (快照)' : ''}
+        </span>
+      )}
+      <span style={{ color: 'var(--color-TertiaryText)', fontSize: 10 }}>K线→</span>
+    </button>
+  );
+});
+
 export const SquareView = memo(function SquareView({
   bridge,
   watchedCreators,
   bookmarks,
   cachedPosts,
   liveNewPosts,
+  tickerStore,
   initialContext,
   onContextChange,
   onRefreshWatchedCreators,
@@ -187,6 +261,7 @@ export const SquareView = memo(function SquareView({
 
   const [lightboxImages, setLightboxImages] = useState<string[] | null>(null);
   const [lightboxIdx, setLightboxIdx] = useState<number>(0);
+  const [failedImgUrls, setFailedImgUrls] = useState<Record<string, boolean>>({});
   const lightboxDialogRef = useRef<HTMLDivElement | null>(null);
   const lightboxTriggerRef = useRef<HTMLElement | null>(null);
   const wasLightboxOpenRef = useRef<boolean>(false);
@@ -250,14 +325,14 @@ export const SquareView = memo(function SquareView({
     feedScrollY: feedScrollYRef.current,
   };
   const prevFeedKeyRef = useRef<string>(
-    `${leftTab}:${leftTab === 'discover' ? selectedCoin : ''}`,
+    `${leftTab}:${leftTab === 'discover' || leftTab === 'news' ? selectedCoin : ''}`,
   );
   const restoredSkipKeyRef = useRef<string | null>(
     initialContext?.pageIndex &&
       initialContext.pageIndex > 1 &&
       initialContext.feedPosts &&
       initialContext.feedPosts.length > 0
-      ? `${initialContext.leftTab ?? 'discover'}:${(initialContext.leftTab ?? 'discover') === 'discover' ? (initialContext.selectedCoin ?? '全部') : ''}`
+      ? `${initialContext.leftTab ?? 'discover'}:${(initialContext.leftTab ?? 'discover') === 'discover' || initialContext.leftTab === 'news' ? (initialContext.selectedCoin ?? '全部') : ''}`
       : null,
   );
 
@@ -356,7 +431,7 @@ export const SquareView = memo(function SquareView({
         const query = {
           tab,
           page_index: page,
-          page_size: 12,
+          page_size: tab === 'News' && coin !== '全部' ? 40 : 12,
           coin: tab === 'Discover' && coin !== '全部' ? coin : null,
         };
         const res = force
@@ -397,7 +472,7 @@ export const SquareView = memo(function SquareView({
   }, [leftTab, selectedCoin, loadFeed]);
 
   useEffect(() => {
-    const nextKey = `${leftTab}:${leftTab === 'discover' ? selectedCoin : ''}`;
+    const nextKey = `${leftTab}:${leftTab === 'discover' || leftTab === 'news' ? selectedCoin : ''}`;
     const tabOrCoinChanged = prevFeedKeyRef.current !== nextKey;
     prevFeedKeyRef.current = nextKey;
     if (tabOrCoinChanged) {
@@ -419,7 +494,7 @@ export const SquareView = memo(function SquareView({
         setPageIndex(1);
         setHasMoreFeed(false);
       }
-      void loadFeed('News', 1, '全部', false);
+      void loadFeed('News', 1, selectedCoin, false);
     } else {
       feedSeqRef.current += 1;
       setFeedError(null);
@@ -668,9 +743,10 @@ export const SquareView = memo(function SquareView({
   };
 
   const visiblePosts = useMemo(() => {
+    const activeCoin = selectedCoin !== '全部' ? selectedCoin : null;
     let base: SquarePost[] = [];
     if (leftTab === 'bookmarks') {
-      base = bookmarks;
+      base = activeCoin ? bookmarks.filter((p) => postMatchesSquareCoin(p, activeCoin)) : bookmarks;
     } else if (leftTab === 'watched') {
       const merged = new Map<string, SquarePost>();
       for (const p of [...liveNewPosts, ...feedPosts, ...cachedPosts]) {
@@ -678,6 +754,7 @@ export const SquareView = memo(function SquareView({
       }
       base = Array.from(merged.values())
         .filter((p) => {
+          if (activeCoin && !postMatchesSquareCoin(p, activeCoin)) return false;
           if (selectedCreatorFilter) {
             const target = watchedCreators.find((c) => c.author_id === selectedCreatorFilter);
             return target ? matchesCreatorRecord(p, target) : false;
@@ -687,8 +764,6 @@ export const SquareView = memo(function SquareView({
         .sort((a, b) => b.published_at_sec - a.published_at_sec);
     } else {
       const merged = new Map<string, SquarePost>();
-      const activeCoin =
-        leftTab === 'discover' && selectedCoin !== '全部' ? selectedCoin : null;
       const includeCached =
         leftTab === 'discover' && (activeCoin !== null || feedPosts.length === 0);
       const sourcePosts = includeCached ? [...feedPosts, ...cachedPosts] : feedPosts;
@@ -742,34 +817,14 @@ export const SquareView = memo(function SquareView({
     if (uniqueTags.length === 0) return null;
     return (
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 10 }} className="num">
-        {uniqueTags.map((tag) => {
-          const pct = isFiniteNumber(tag.price_change_pct) ? tag.price_change_pct : null;
-          const up = pct === null || isDisplayNonNegative(pct, 2);
-          return (
-            <button
-              key={tag.code}
-              type="button"
-              className="micro-badge"
-              title={`点击跳转 ${tag.futures_symbol} 合约 K 线`}
-              onClick={(ev) => {
-                ev.stopPropagation();
-                onJumpToFuturesChart(tag.futures_symbol);
-              }}
-              style={{
-                height: 24,
-                padding: '0 9px',
-                border: '1px solid var(--color-Line)',
-                cursor: 'pointer',
-                color: pct === null ? 'var(--color-PrimaryYellow)' : up ? 'var(--color-Buy)' : 'var(--color-Sell)',
-                fontWeight: 600,
-              }}
-            >
-              <span>${tag.code}</span>
-              {pct !== null && <span>{formatSignedPct(pct, 2)}</span>}
-              <span style={{ color: 'var(--color-TertiaryText)', fontSize: 10 }}>K线→</span>
-            </button>
-          );
-        })}
+        {uniqueTags.map((tag) => (
+          <SquareCoinTagButton
+            key={tag.code}
+            tag={tag}
+            tickerStore={tickerStore}
+            onJumpToFuturesChart={onJumpToFuturesChart}
+          />
+        ))}
       </div>
     );
   };
@@ -870,11 +925,17 @@ export const SquareView = memo(function SquareView({
     );
   };
 
-  const renderImageThumbnails = (images: string[], maxCount?: number) => {
-    if (images.length === 0) return null;
-    const visibleImages = maxCount ? images.slice(0, maxCount) : images;
+  const renderImageThumbnails = (images: string[], maxCount?: number, isDetail = false) => {
+    const safeImages = images
+      .map((u) => normalizeSquareImageUrl(u))
+      .filter((u): u is string => u !== null && !failedImgUrls[u]);
+    if (safeImages.length === 0) return null;
+    const visibleImages = maxCount ? safeImages.slice(0, maxCount) : safeImages;
+    const gridClass = isDetail
+      ? `sq-img-grid sq-detail-img-grid${visibleImages.length === 1 ? ' sq-detail-single-img' : ''}`
+      : 'sq-img-grid';
     return (
-      <div className="sq-img-grid">
+      <div className={gridClass}>
         {visibleImages.map((imgUrl, idx) => (
           <button
             key={`${imgUrl}-${idx}`}
@@ -884,7 +945,7 @@ export const SquareView = memo(function SquareView({
             onClick={(ev) => {
               ev.stopPropagation();
               lightboxTriggerRef.current = ev.currentTarget;
-              setLightboxImages(images);
+              setLightboxImages(safeImages);
               setLightboxIdx(idx);
             }}
           >
@@ -892,6 +953,8 @@ export const SquareView = memo(function SquareView({
               src={imgUrl}
               alt={`配图 ${idx + 1}`}
               className="sq-img-thumb"
+              referrerPolicy="no-referrer"
+              onError={() => setFailedImgUrls((prev) => ({ ...prev, [imgUrl]: true }))}
             />
           </button>
         ))}
@@ -1010,49 +1073,47 @@ export const SquareView = memo(function SquareView({
           书签 ({bookmarks.length})
         </button>
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-          {leftTab === 'discover' && (
-            <button
-              type="button"
-              className={`bn-pill-tab ${mobileFiltersOpen || selectedCoin !== '全部' ? 'active' : ''}`}
-              aria-label="展开币种筛选"
-              aria-expanded={mobileFiltersOpen}
-              onClick={() => setMobileFiltersOpen((v) => !v)}
-              style={{
-                color:
-                  selectedCoin !== '全部' ? 'var(--color-PrimaryYellow)' : undefined,
-              }}
-            >
-              {selectedCoin === '全部' ? '币种' : `$${selectedCoin}`}
-            </button>
-          )}
+          <button
+            type="button"
+            className={`bn-pill-tab ${mobileFiltersOpen || selectedCoin !== '全部' ? 'active' : ''}`}
+            aria-label="展开币种筛选"
+            aria-expanded={mobileFiltersOpen}
+            onClick={() => setMobileFiltersOpen((v) => !v)}
+            style={{
+              color:
+                selectedCoin !== '全部' ? 'var(--color-PrimaryYellow)' : undefined,
+            }}
+          >
+            {selectedCoin === '全部' ? '币种' : `$${selectedCoin}`}
+          </button>
           {(leftTab === 'discover' || leftTab === 'news' || leftTab === 'watched') && (
             <button
               type="button"
               className="bn-tiny-btn"
               disabled={loadingFeed}
+              aria-busy={loadingFeed}
               aria-label="刷新广场动态"
+              style={{ whiteSpace: 'nowrap' }}
               onClick={refreshActiveFeed}
             >
-              {loadingFeed ? '...' : '刷新'}
+              {loadingFeed ? '刷新中' : '刷新'}
             </button>
           )}
         </div>
       </div>
 
-      {leftTab === 'discover' && (
-        <div className={`sq-mobile-filters ${mobileFiltersOpen ? 'open' : ''}`}>
-          {COIN_FILTER_CHIPS.map((coin) => (
-            <button
-              key={`mob-${coin}`}
-              type="button"
-              className={`bn-pill-tab ${selectedCoin === coin ? 'active' : ''}`}
-              onClick={() => navigateFeedList('discover', coin)}
-            >
-              {coin}
-            </button>
-          ))}
-        </div>
-      )}
+      <div className={`sq-mobile-filters ${mobileFiltersOpen ? 'open' : ''}`}>
+        {COIN_FILTER_CHIPS.map((coin) => (
+          <button
+            key={`mob-${coin}`}
+            type="button"
+            className={`bn-pill-tab ${selectedCoin === coin ? 'active' : ''}`}
+            onClick={() => navigateFeedList(leftTab, coin)}
+          >
+            {coin}
+          </button>
+        ))}
+      </div>
 
       <div className="sq-grid">
         {/* Left Navigation Column (Strictly Read-Only: NO Compose Post Input/Button) */}
@@ -1123,7 +1184,7 @@ export const SquareView = memo(function SquareView({
                   key={coin}
                   type="button"
                   className={`bn-pill-tab ${selectedCoin === coin ? 'active' : ''}`}
-                  onClick={() => navigateFeedList('discover', coin)}
+                  onClick={() => navigateFeedList(leftTab, coin)}
                 >
                   {coin}
                 </button>
@@ -1254,7 +1315,7 @@ export const SquareView = memo(function SquareView({
                   <SquareRichText segments={parseSquareTextSegments(detailPost.body)} />
                 </div>
 
-                {renderImageThumbnails(detailPost.images)}
+                {renderImageThumbnails(detailPost.images, undefined, true)}
 
                 {renderFuturesShareCard(detailPost)}
                 {renderQuoteCard(detailPost)}
@@ -1382,9 +1443,9 @@ export const SquareView = memo(function SquareView({
                 <div>
                   <div style={{ fontSize: 16, fontWeight: 700 }}>
                     {leftTab === 'discover' && `发现广场${selectedCoin !== '全部' ? ` · $${selectedCoin}` : ''}`}
-                    {leftTab === 'watched' && `已监控创作者动态 (${watchedCreators.length})`}
-                    {leftTab === 'news' && '币安快讯与长文'}
-                    {leftTab === 'bookmarks' && `本地书签收藏 (${bookmarks.length})`}
+                    {leftTab === 'watched' && `已监控创作者动态 (${watchedCreators.length})${selectedCoin !== '全部' ? ` · $${selectedCoin}` : ''}`}
+                    {leftTab === 'news' && `币安快讯与长文${selectedCoin !== '全部' ? ` · $${selectedCoin}` : ''}`}
+                    {leftTab === 'bookmarks' && `本地书签收藏 (${bookmarks.length})${selectedCoin !== '全部' ? ` · $${selectedCoin}` : ''}`}
                   </div>
                   <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)', marginTop: 2 }}>
                     点击任意动态在应用内展开全文与评论区 · 点击币种标签直达合约 K 线
@@ -1484,7 +1545,9 @@ export const SquareView = memo(function SquareView({
                   {leftTab === 'watched'
                     ? '暂无已监控创作者的匹配动态，可在「发现」流点击 + 监控博主，或等待后台 30 秒轮询更新。'
                     : leftTab === 'bookmarks'
-                      ? '暂无本地收藏的帖子，点击任意动态右下角「收藏」即可离线保存。'
+                      ? selectedCoin !== '全部' || keywordFilter.trim()
+                        ? '当前筛选条件下暂无本地收藏的帖子。'
+                        : '暂无本地收藏的帖子，点击任意动态右下角「收藏」即可离线保存。'
                       : '当前筛选条件下暂无动态。'}
                 </div>
               )}
@@ -1828,7 +1891,12 @@ export const SquareView = memo(function SquareView({
       </div>
 
       {/* In-App Multi-Image Lightbox */}
-      {lightboxImages && lightboxImages.length > 0 && (
+      {lightboxImages && lightboxImages.length > 0 && (() => {
+        const activeLightboxSrc = normalizeSquareImageUrl(
+          lightboxImages[lightboxIdx] ?? lightboxImages[0],
+        );
+        if (!activeLightboxSrc) return null;
+        return (
         <div
           ref={lightboxDialogRef}
           className="sq-lightbox-backdrop"
@@ -1850,8 +1918,9 @@ export const SquareView = memo(function SquareView({
             }}
           >
             <img
-              src={lightboxImages[lightboxIdx] ?? lightboxImages[0]}
+              src={activeLightboxSrc}
               alt={`大图 ${lightboxIdx + 1}`}
+              referrerPolicy="no-referrer"
               style={{
                 maxWidth: '88vw',
                 maxHeight: '78vh',
@@ -1893,7 +1962,8 @@ export const SquareView = memo(function SquareView({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 });

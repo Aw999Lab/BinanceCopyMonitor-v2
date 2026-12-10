@@ -428,4 +428,24 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     expect(await screen.findByText(/历史回测横向对比/)).toBeInTheDocument();
     expect(container.textContent).not.toContain('---%');
   });
+
+  it('catches initial IPC errors and uses layout-agnostic backtest guidance copy (#273, #330)', async () => {
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockRejectedValue(new Error('sqlite busy')),
+      getSecretStatus: vi.fn().mockRejectedValue(new Error('dpapi error')),
+      onStrategyStateUpdated: vi.fn().mockRejectedValue(new Error('listen failed')),
+    };
+
+    render(<AutoStrategyView bridge={bridge} />);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/加载策略与风控状态失败/);
+
+    // Mobile-friendly layout-agnostic guidance text (no "点击右上角按钮")
+    expect(screen.queryByText(/点击右上角按钮/)).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/点击「拉取币安实盘 K 线并对比 5 套策略」按钮/),
+    ).toBeInTheDocument();
+  });
 });

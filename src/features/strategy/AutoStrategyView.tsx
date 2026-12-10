@@ -370,41 +370,62 @@ export const AutoStrategyView = memo(function AutoStrategyView({
     let mounted = true;
     const seq = ++strategyReqSeq.current;
     const secSeq = ++secretStatusSeqRef.current;
-    void bridge.getStrategyState().then((st) => {
-      if (!mounted || seq !== strategyReqSeq.current) return;
-      setState(st);
-      if (!dirtyDraftRef.current) {
-        syncConfigDrafts(st.config);
-      }
-      if (!dirtyResetCapitalRef.current) {
-        setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
-      }
-    });
-    void bridge.getSecretStatus().then((sec) => {
-      if (!mounted || secSeq !== secretStatusSeqRef.current) return;
-      setSecretStatus(sec);
-    });
+    void bridge
+      .getStrategyState()
+      .then((st) => {
+        if (!mounted || seq !== strategyReqSeq.current) return;
+        setState(st);
+        if (!dirtyDraftRef.current) {
+          syncConfigDrafts(st.config);
+        }
+        if (!dirtyResetCapitalRef.current) {
+          setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
+        }
+      })
+      .catch((err) => {
+        if (!mounted || seq !== strategyReqSeq.current) return;
+        setErrorMessage(
+          `加载策略与风控状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
+        );
+      });
+    void bridge
+      .getSecretStatus()
+      .then((sec) => {
+        if (!mounted || secSeq !== secretStatusSeqRef.current) return;
+        setSecretStatus(sec);
+      })
+      .catch((err) => {
+        if (!mounted || secSeq !== secretStatusSeqRef.current) return;
+        setErrorMessage((prev) =>
+          prev ?? `加载密钥配置状态失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`,
+        );
+      });
 
     let unlisten: (() => void) | undefined;
-    void bridge.onStrategyStateUpdated((st) => {
-      if (!mounted) return;
-      // Ignore background worker pushes while an explicit save/kill/reset mutation is in flight.
-      if (strategyMutationCountRef.current > 0) return;
-      strategyReqSeq.current += 1;
-      setState(st);
-      if (!dirtyDraftRef.current) {
-        syncConfigDrafts(st.config);
-      }
-      if (!dirtyResetCapitalRef.current) {
-        setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
-      }
-    }).then((fn) => {
-      if (!mounted) {
-        fn();
-        return;
-      }
-      unlisten = fn;
-    });
+    void bridge
+      .onStrategyStateUpdated((st) => {
+        if (!mounted) return;
+        // Ignore background worker pushes while an explicit save/kill/reset mutation is in flight.
+        if (strategyMutationCountRef.current > 0) return;
+        strategyReqSeq.current += 1;
+        setState(st);
+        if (!dirtyDraftRef.current) {
+          syncConfigDrafts(st.config);
+        }
+        if (!dirtyResetCapitalRef.current) {
+          setResetCapitalInput(String(st.config.risk.initial_capital_usdt));
+        }
+      })
+      .then(
+        (fn) => {
+          if (!mounted) {
+            fn();
+            return;
+          }
+          unlisten = fn;
+        },
+        () => {},
+      );
 
     return () => {
       mounted = false;
@@ -904,6 +925,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
 
       {(statusMessage || errorMessage) && (
         <div
+          role={errorMessage ? 'alert' : 'status'}
           style={{
             padding: '8px 12px',
             borderRadius: 6,
@@ -1196,7 +1218,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           </>
         ) : (
           <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', padding: '12px 0' }}>
-            点击右上角按钮，实时拉取币安合约 K 线并对比 5 套策略的真实收益率、最大回撤与胜率。
+            点击「拉取币安实盘 K 线并对比 5 套策略」按钮，实时拉取币安合约 K 线并对比 5 套策略的真实收益率、最大回撤与胜率。
           </div>
         )}
       </section>

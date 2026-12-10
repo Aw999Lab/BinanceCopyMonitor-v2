@@ -492,7 +492,7 @@ fn parse_coin_tags(item: &Value, fallback_text: &str) -> Vec<SquareCoinTag> {
             futures_symbol: futures_symbol.clone(),
             price: non_empty_str(pair.get("price")),
             price_change_pct: num_f64_opt(pair.get("priceChange")),
-            logo_url: non_empty_str(pair.get("logoUrl")),
+            logo_url: crate::parse_square_media_url(pair.get("logoUrl")),
         };
 
         if let Some(&idx) = seen_codes.get(&code) {
@@ -580,7 +580,7 @@ fn parse_quote_post(item: &Value) -> Option<SquareQuotedPost> {
     Some(SquareQuotedPost {
         id,
         author_name,
-        author_avatar: crate::parse_avatar_url(q.get("authorAvatar")),
+        author_avatar: crate::parse_square_media_url(q.get("authorAvatar")),
         title,
         body,
     })
@@ -627,8 +627,7 @@ fn parse_square_post(item: &Value) -> Option<SquarePost> {
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                .map(ToOwned::to_owned)
+                .filter_map(|v| crate::parse_square_media_url(Some(v)))
                 .collect()
         })
         .unwrap_or_default();
@@ -661,7 +660,7 @@ fn parse_square_post(item: &Value) -> Option<SquarePost> {
         author_id,
         username,
         author_name,
-        author_avatar: crate::parse_avatar_url(item.get("authorAvatar")),
+        author_avatar: crate::parse_square_media_url(item.get("authorAvatar")),
         author_verified,
         author_verification_type: verification_type,
         published_at_sec: num_i64(item.get("date")),
@@ -675,7 +674,7 @@ fn parse_square_post(item: &Value) -> Option<SquarePost> {
         quote_count: num_u64(item.get("quoteCount")),
         share_count: num_u64(item.get("shareCount")),
         view_count: num_u64(item.get("viewCount")),
-        web_link: non_empty_str(item.get("webLink")),
+        web_link: crate::parse_square_web_link(item.get("webLink")),
     })
 }
 
@@ -765,7 +764,7 @@ pub fn parse_comments_response(
                 square_uid,
                 nickname,
                 username,
-                avatar_url: crate::parse_avatar_url(row.get("userIcon")),
+                avatar_url: crate::parse_square_media_url(row.get("userIcon")),
                 verified_type: row
                     .get("userVerificationType")
                     .and_then(|v| v.as_i64())
@@ -1390,5 +1389,79 @@ mod tests {
             .expect("filtered feed");
         let ids: Vec<&str> = page.posts.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec!["p-btc"]);
+    }
+
+    #[test]
+    fn test_square_post_sanitizes_images_logo_url_and_web_link() {
+        let root = json!({
+            "code": "000000",
+            "data": {
+                "contents": [
+                    {
+                        "id": "p-sec-1",
+                        "content": "安全测试帖子 $BTC",
+                        "authorName": "安全测试",
+                        "authorAvatar": "//public.bnbstatic.com/avatar/ok.png",
+                        "images": [
+                            "https://public.bnbstatic.com/image/kline.png",
+                            " //bin.bnbstatic.com/image/chart2.webp ",
+                            "http://public.bnbstatic.com/insecure.png",
+                            "javascript:alert(1)",
+                            "data:image/svg+xml;base64,PHN2Zz4=",
+                            "https://evil.tracker.example/pixel.png",
+                            "https://user:pass@public.bnbstatic.com/cred.png",
+                            "https://127.0.0.1/local.png"
+                        ],
+                        "tradingPairsV2": [
+                            {
+                                "displayCode": "BTC",
+                                "futuresSymbol": "BTCUSDT",
+                                "logoUrl": "https://bin.bnbstatic.com/image/btc.png"
+                            },
+                            {
+                                "displayCode": "ETH",
+                                "futuresSymbol": "ETHUSDT",
+                                "logoUrl": "http://evil.example/eth.png"
+                            }
+                        ],
+                        "webLink": "https://www.binance.com/zh-CN/square/post/123"
+                    },
+                    {
+                        "id": "p-sec-2",
+                        "content": "恶意链接过滤",
+                        "authorName": "测试2",
+                        "webLink": "javascript:alert(document.cookie)"
+                    }
+                ]
+            },
+            "success": true
+        });
+        let page = parse_community_feed_response(&root, 20).expect("parse");
+        assert_eq!(page.posts.len(), 2);
+
+        let p1 = &page.posts[0];
+        assert_eq!(
+            p1.author_avatar.as_deref(),
+            Some("https://public.bnbstatic.com/avatar/ok.png")
+        );
+        assert_eq!(
+            p1.images,
+            vec![
+                "https://public.bnbstatic.com/image/kline.png".to_string(),
+                "https://bin.bnbstatic.com/image/chart2.webp".to_string(),
+            ]
+        );
+        assert_eq!(
+            p1.coin_tags[0].logo_url.as_deref(),
+            Some("https://bin.bnbstatic.com/image/btc.png")
+        );
+        assert_eq!(p1.coin_tags[1].logo_url, None);
+        assert_eq!(
+            p1.web_link.as_deref(),
+            Some("https://www.binance.com/zh-CN/square/post/123")
+        );
+
+        let p2 = &page.posts[1];
+        assert_eq!(p2.web_link, None);
     }
 }

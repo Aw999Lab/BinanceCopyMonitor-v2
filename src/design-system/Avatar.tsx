@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { normalizeSafeHttpUrl } from '../utils/url';
 
 const AVATAR_PALETTES = [
   { bg: 'linear-gradient(135deg, #2B3544 0%, #1E242E 100%)', fg: '#FCD535' },
@@ -19,19 +20,12 @@ function pickAvatarPalette(name: string) {
 
 /** Normalizes remote avatar URLs and filters out generic placeholder icons. */
 export function normalizeAvatarUrl(url: string | null | undefined): string | null {
-  if (!url) return null;
-  let trimmed = url.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith('//')) {
-    trimmed = `https:${trimmed}`;
-  }
-  if (!/^(https?:\/\/|data:image\/)/i.test(trimmed)) {
+  const safe = normalizeSafeHttpUrl(url, { allowHttp: true, allowDataImage: true });
+  if (!safe) return null;
+  if (/\/square-default-avatar\./i.test(safe)) {
     return null;
   }
-  if (/\/square-default-avatar\./i.test(trimmed)) {
-    return null;
-  }
-  return trimmed;
+  return safe;
 }
 
 interface AvatarProps {
