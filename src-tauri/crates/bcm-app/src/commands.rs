@@ -855,12 +855,20 @@ impl AppCoreState {
 
     fn build_fail_closed_pool(
         default_endpoints: &[&str],
+        proxy_mode: ProxyMode,
+        system_proxy_sig: Option<String>,
         timeout: Duration,
         cooldowns: Arc<EgressCooldownRegistry>,
     ) -> Result<EndpointPool, String> {
         let endpoints: Vec<String> = default_endpoints.iter().map(|s| (*s).to_string()).collect();
-        EndpointPool::new_fail_closed_custom_proxy_with_cooldowns(endpoints, timeout, cooldowns)
-            .map_err(|e| e.to_string())
+        EndpointPool::new_fail_closed_with_mode_and_cooldowns(
+            endpoints,
+            proxy_mode,
+            system_proxy_sig,
+            timeout,
+            cooldowns,
+        )
+        .map_err(|e| e.to_string())
     }
 
     fn format_custom_proxy_secret_warning(issue: &bcm_storage::CustomProxySecretIssue) -> String {
@@ -877,20 +885,38 @@ impl AppCoreState {
     }
 
     fn is_custom_proxy_startup_warning(msg: &str) -> bool {
-        msg.starts_with("自定义代理凭据") || msg.starts_with("自定义代理配置加载失败")
+        msg.starts_with("自定义代理凭据")
+            || msg.starts_with("自定义代理配置加载失败")
+            || msg.starts_with("系统代理配置加载失败")
     }
 
-    fn build_startup_pools_with_fail_closed(
+    fn build_startup_pools_with_builders<FFapi, FBapi>(
         proxy_mode: &ProxyMode,
         cooldowns: Arc<EgressCooldownRegistry>,
-    ) -> Result<(EndpointPool, EndpointPool, Option<String>), String> {
+        fapi_builder: FFapi,
+        bapi_builder: FBapi,
+    ) -> Result<(EndpointPool, EndpointPool, Option<String>), String>
+    where
+        FFapi: FnOnce(ProxyMode, Arc<EgressCooldownRegistry>) -> Result<EndpointPool, String>,
+        FBapi: FnOnce(ProxyMode, Arc<EgressCooldownRegistry>) -> Result<EndpointPool, String>,
+    {
         let is_custom = matches!(proxy_mode, ProxyMode::CustomProxy { .. });
-        let (fapi, fapi_err) = match Self::build_fapi_pool(proxy_mode.clone(), cooldowns.clone()) {
+        let is_system = matches!(proxy_mode, ProxyMode::SystemProxy);
+        let sys_sig = is_system.then(bcm_binance::current_system_proxy_signature).flatten();
+        let fail_closed_mode = if is_custom {
+            ProxyMode::CustomProxy { url: String::new() }
+        } else {
+            proxy_mode.clone()
+        };
+
+        let (fapi, fapi_err) = match fapi_builder(proxy_mode.clone(), cooldowns.clone()) {
             Ok(p) => (p, None),
             Err(err) => {
-                let pool = if is_custom {
+                let pool = if is_custom || is_system {
                     Self::build_fail_closed_pool(
                         DEFAULT_FAPI_ENDPOINTS,
+                        fail_closed_mode.clone(),
+                        sys_sig.clone(),
                         Duration::from_secs(4),
                         cooldowns.clone(),
                     )?
@@ -900,12 +926,14 @@ impl AppCoreState {
                 (pool, Some(err))
             }
         };
-        let (bapi, bapi_err) = match Self::build_bapi_pool(proxy_mode.clone(), cooldowns.clone()) {
+        let (bapi, bapi_err) = match bapi_builder(proxy_mode.clone(), cooldowns.clone()) {
             Ok(p) => (p, None),
             Err(err) => {
-                let pool = if is_custom {
+                let pool = if is_custom || is_system {
                     Self::build_fail_closed_pool(
                         DEFAULT_BAPI_ENDPOINTS,
+                        fail_closed_mode,
+                        sys_sig,
                         Duration::from_secs(BAPI_POOL_TIMEOUT_SECS),
                         cooldowns,
                     )?
@@ -922,10 +950,29 @@ impl AppCoreState {
                     bcm_core::sanitize_error_for_ui(&err)
                 )
             })
+        } else if is_system {
+            fapi_err.or(bapi_err).map(|err| {
+                format!(
+                    "系统代理配置加载失败（{}），已阻断直连出网以防止真实网络暴露；请在「设置 → 免梯网络」检查系统代理或切换网络模式",
+                    bcm_core::sanitize_error_for_ui(&err)
+                )
+            })
         } else {
             None
         };
         Ok((fapi, bapi, pool_warn))
+    }
+
+    fn build_startup_pools_with_fail_closed(
+        proxy_mode: &ProxyMode,
+        cooldowns: Arc<EgressCooldownRegistry>,
+    ) -> Result<(EndpointPool, EndpointPool, Option<String>), String> {
+        Self::build_startup_pools_with_builders(
+            proxy_mode,
+            cooldowns,
+            Self::build_fapi_pool,
+            Self::build_bapi_pool,
+        )
     }
 
     fn hydrate_strategy_state(
@@ -10647,5 +10694,40 @@ mod tests {
         assert!(recorded.iter().any(|r| r.event.id == "async-ev-424"));
 
         state.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn test_system_proxy_startup_pool_failure_fails_closed_without_direct_fallback() {
+        let cooldowns = EgressCooldownRegistry::new();
+        let (fapi, bapi, warn) = AppCoreState::build_startup_pools_with_builders(
+            &ProxyMode::SystemProxy,
+            cooldowns,
+            |_mode, _cd| Err("模拟系统代理客户端构建失败".to_string()),
+            |_mode, _cd| Err("模拟系统代理 BAPI 构建失败".to_string()),
+        )
+        .expect("SystemProxy failure must construct fail-closed pools instead of failing boot");
+
+        assert!(
+            matches!(fapi.proxy_mode(), ProxyMode::SystemProxy),
+            "fail-closed SystemProxy pool must preserve ProxyMode::SystemProxy, got {:?}",
+            fapi.proxy_mode()
+        );
+        assert!(
+            matches!(bapi.proxy_mode(), ProxyMode::SystemProxy),
+            "fail-closed SystemProxy BAPI pool must preserve ProxyMode::SystemProxy, got {:?}",
+            bapi.proxy_mode()
+        );
+        let warn_msg = warn.expect("SystemProxy failure must emit startup warning");
+        assert!(
+            warn_msg.starts_with("系统代理配置加载失败")
+                && AppCoreState::is_custom_proxy_startup_warning(&warn_msg),
+            "unexpected warning message: {warn_msg}"
+        );
+        // Dead loopback proxy (127.0.0.1:0) must fail any request rather than bypassing directly.
+        let probe = fapi.probe_all("/fapi/v1/time").await;
+        assert!(
+            probe.iter().all(|h| !h.healthy && h.via_proxy),
+            "fail-closed SystemProxy pool must keep via_proxy=true and fail closed: {probe:?}"
+        );
     }
 }

@@ -105,29 +105,33 @@ pub struct NotificationBus {
     phone_cooldown: CooldownGuard,
 }
 
+fn build_notify_http_clients_with_explicit(
+    timeout: Duration,
+    proxy_mode: &ProxyMode,
+    sys_sig: Option<String>,
+    explicit_proxy_url: bool,
+) -> Result<ProxyHttpClients, String> {
+    ensure_rustls_provider();
+    ProxyHttpClients::build_with_sys_sig(proxy_mode, sys_sig, timeout, None, explicit_proxy_url)
+        .map_err(|err| match proxy_mode {
+            ProxyMode::CustomProxy { .. } => {
+                format!("自定义代理配置无效，已阻止通知直连外发：{err}")
+            }
+            ProxyMode::SystemProxy => {
+                format!("系统代理配置无效，已阻止通知直连外发：{err}")
+            }
+            ProxyMode::DirectFirstAuto => {
+                format!("初始化通知网络客户端失败：{err}")
+            }
+        })
+}
+
 fn build_notify_http_clients(
     timeout: Duration,
     proxy_mode: &ProxyMode,
     sys_sig: Option<String>,
 ) -> Result<ProxyHttpClients, String> {
-    ensure_rustls_provider();
-    match ProxyHttpClients::build_with_sys_sig(proxy_mode, sys_sig.clone(), timeout, None, false) {
-        Ok(clients) => Ok(clients),
-        Err(err) => {
-            // If an explicit CustomProxy failed to build, fail closed instead of bypassing onto no_proxy/direct.
-            if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
-                return Err(format!("自定义代理配置无效，已阻止通知直连外发：{err}"));
-            }
-            ProxyHttpClients::build_with_sys_sig(
-                &ProxyMode::DirectFirstAuto,
-                sys_sig,
-                timeout,
-                None,
-                false,
-            )
-            .map_err(|fallback_err| format!("初始化通知网络客户端失败：{fallback_err}"))
-        }
-    }
+    build_notify_http_clients_with_explicit(timeout, proxy_mode, sys_sig, false)
 }
 
 impl NotificationBus {
@@ -1005,5 +1009,69 @@ mod tests {
             "notification client must not follow HTTP redirects"
         );
         redir_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_system_proxy_build_failure_fails_closed_without_no_proxy_fallback() {
+        let (target_url, target_hits, _) =
+            spawn_capture_server("200 OK", r#"{"code":0,"msg":"ok"}"#, Duration::ZERO).await;
+
+        let bad_sys_clients = build_notify_http_clients_with_explicit(
+            Duration::from_secs(5),
+            &ProxyMode::SystemProxy,
+            Some("socks://127.0.0.1:1080".into()),
+            true,
+        );
+        let err_msg = match bad_sys_clients {
+            Ok(_) => panic!("SystemProxy client build failure must fail closed without falling back to no_proxy"),
+            Err(e) => e,
+        };
+        assert!(err_msg.contains("系统代理"), "got: {err_msg}");
+
+        let bus = NotificationBus {
+            http: StdRwLock::new(Err(err_msg.clone())),
+            dynamic_proxy_state: StdRwLock::new(Some((
+                ProxyMode::SystemProxy,
+                Some("socks://127.0.0.1:1080".into()),
+            ))),
+            endpoints: NotifyEndpointOverrides::default(),
+            phone_cooldown: CooldownGuard::new(),
+        };
+        let secrets = ChannelSecrets {
+            feishu_webhook_url: Some(format!("{target_url}/hook").into()),
+            ..ChannelSecrets::default()
+        };
+        let send_err = bus
+            .send_test(ChannelKind::FeishuWebhook, &secrets)
+            .await
+            .expect_err("failed SystemProxy must not send directly");
+        assert!(send_err.to_string().contains("系统代理"), "got: {send_err}");
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "failed SystemProxy must never silently bypass via no_proxy"
+        );
+
+        // Switching a previously healthy DirectFirstAuto bus onto an invalid CustomProxy must also fail closed.
+        let healthy_bus = NotificationBus::new_with_proxy(ProxyMode::DirectFirstAuto, None);
+        assert!(healthy_bus.sync_proxy(
+            &ProxyMode::CustomProxy {
+                url: "socks://127.0.0.1:1080".into(),
+            },
+            None,
+        ));
+        let switched_err = healthy_bus
+            .send_test(ChannelKind::FeishuWebhook, &secrets)
+            .await
+            .expect_err("switching to invalid CustomProxy must fail closed");
+        assert!(
+            switched_err.to_string().contains("自定义代理配置无效"),
+            "got: {switched_err}"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "switching to invalid CustomProxy must not send directly"
+        );
     }
 }

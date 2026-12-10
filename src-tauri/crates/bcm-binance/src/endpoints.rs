@@ -718,12 +718,15 @@ impl ProxyHttpClients {
         let skip_loopback = self.skip_loopback_fallback;
         #[cfg(not(test))]
         let skip_loopback = true;
-        let can_fallback = self.fallback.is_some() && (!skip_loopback || !is_loopback_url(url));
+        let fallback_client = self
+            .fallback
+            .as_ref()
+            .filter(|_| !skip_loopback || !is_loopback_url(url));
 
         let primary_resp = match self.primary.get(url).send().await {
             Ok(resp) if resp.status().is_success() => Some(resp),
             Ok(resp) => {
-                if can_fallback {
+                if fallback_client.is_some() {
                     None
                 } else {
                     return Err(BinanceNetError::Transport(format!(
@@ -733,7 +736,7 @@ impl ProxyHttpClients {
                 }
             }
             Err(err) => {
-                if can_fallback {
+                if fallback_client.is_some() {
                     None
                 } else {
                     return Err(BinanceNetError::Transport(summarize_reqwest_error(err)));
@@ -744,7 +747,9 @@ impl ProxyHttpClients {
         let resp = match primary_resp {
             Some(r) => r,
             None => {
-                let fb = self.fallback.as_ref().expect("fallback checked");
+                let Some(fb) = fallback_client else {
+                    return Err(BinanceNetError::Transport("系统代理回退客户端不可用".into()));
+                };
                 let r = fb
                     .get(url)
                     .send()
@@ -1001,11 +1006,13 @@ impl EndpointPool {
         )
     }
 
-    /// Builds a fail-closed `EndpointPool` that keeps `ProxyMode::CustomProxy` and routes all
-    /// requests through an unreachable loopback proxy so misconfigured/undecryptable `CustomProxy`
+    /// Builds a fail-closed `EndpointPool` that preserves the configured `proxy_mode` and routes
+    /// all requests through an unreachable loopback proxy so misconfigured/undecryptable proxy
     /// settings never fall back to direct egress.
-    pub fn new_fail_closed_custom_proxy_with_cooldowns(
+    pub fn new_fail_closed_with_mode_and_cooldowns(
         endpoints: Vec<String>,
+        proxy_mode: ProxyMode,
+        system_proxy_sig: Option<String>,
         timeout: Duration,
         cooldowns: Arc<EgressCooldownRegistry>,
     ) -> Result<Self, BinanceNetError> {
@@ -1018,8 +1025,8 @@ impl EndpointPool {
             Some(fail_closed_proxy),
         )?;
         let clients = PoolClients {
-            proxy_mode: ProxyMode::CustomProxy { url: String::new() },
-            system_proxy_sig: None,
+            proxy_mode,
+            system_proxy_sig,
             primary_client: dead_client,
             primary_uses_proxy: true,
             fallback_proxy_client: None,
@@ -1028,6 +1035,23 @@ impl EndpointPool {
             endpoints,
             clients,
             SystemProxyDetector::Os,
+            timeout,
+            cooldowns,
+        )
+    }
+
+    /// Builds a fail-closed `EndpointPool` that keeps `ProxyMode::CustomProxy` and routes all
+    /// requests through an unreachable loopback proxy so misconfigured/undecryptable `CustomProxy`
+    /// settings never fall back to direct egress.
+    pub fn new_fail_closed_custom_proxy_with_cooldowns(
+        endpoints: Vec<String>,
+        timeout: Duration,
+        cooldowns: Arc<EgressCooldownRegistry>,
+    ) -> Result<Self, BinanceNetError> {
+        Self::new_fail_closed_with_mode_and_cooldowns(
+            endpoints,
+            ProxyMode::CustomProxy { url: String::new() },
+            None,
             timeout,
             cooldowns,
         )

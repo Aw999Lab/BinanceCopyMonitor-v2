@@ -66,7 +66,7 @@ fn build_cg_http_client_with_sig(
     proxy_mode: &ProxyMode,
     sys_sig: Option<&str>,
     detector: &SystemProxyDetector,
-) -> reqwest::Client {
+) -> Result<reqwest::Client, String> {
     ensure_rustls_provider();
     let mut b = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -77,7 +77,7 @@ fn build_cg_http_client_with_sig(
         .pool_max_idle_per_host(4)
         .pool_idle_timeout(Duration::from_secs(45));
     match proxy_mode {
-        ProxyMode::DirectFirstAuto | ProxyMode::SystemProxy => {
+        ProxyMode::DirectFirstAuto => {
             if detector.uses_explicit_proxy_url() {
                 match sys_sig {
                     Some(url) => {
@@ -93,32 +93,45 @@ fn build_cg_http_client_with_sig(
                 b = b.no_proxy();
             }
         }
-        ProxyMode::CustomProxy { url } => {
-            match crate::endpoints::parse_custom_proxy(url) {
-                Ok(px) => {
-                    b = b.proxy(px);
-                }
-                Err(_) => {
-                    // Fail closed if persisted CustomProxy is invalid so CustomProxy never bypasses directly.
-                    if let Ok(dead_px) = reqwest::Proxy::all("http://127.0.0.1:0") {
-                        b = b.proxy(dead_px);
+        ProxyMode::SystemProxy => {
+            if detector.uses_explicit_proxy_url() {
+                match sys_sig {
+                    Some(url) => {
+                        let px = reqwest::Proxy::all(url.trim()).map_err(|e| {
+                            let clean = bcm_core::redact_url_userinfo(&e.to_string());
+                            format!("系统代理配置无效，已阻止 CoinGlass 直连外发：{clean}")
+                        })?;
+                        b = b.proxy(px);
+                    }
+                    None => {
+                        b = b.no_proxy();
                     }
                 }
+            } else if sys_sig.is_none() {
+                b = b.no_proxy();
             }
+        }
+        ProxyMode::CustomProxy { url } => {
+            let px = crate::endpoints::parse_custom_proxy(url)
+                .map_err(|e| format!("自定义代理配置无效，已阻止 CoinGlass 直连外发：{e}"))?;
+            b = b.proxy(px);
         }
     }
-    b.build().unwrap_or_else(|_| {
-        let mut fallback = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
-        if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
-            if let Ok(dead_px) = reqwest::Proxy::all("http://127.0.0.1:0") {
-                fallback = fallback.proxy(dead_px);
+    b.build().map_err(|e| {
+        let clean = bcm_core::redact_url_userinfo(&e.to_string());
+        match proxy_mode {
+            ProxyMode::CustomProxy { .. } => {
+                format!("自定义代理客户端初始化失败，已阻止 CoinGlass 直连外发：{clean}")
             }
+            ProxyMode::SystemProxy => {
+                format!("系统代理客户端初始化失败，已阻止 CoinGlass 直连外发：{clean}")
+            }
+            ProxyMode::DirectFirstAuto => format!("初始化 CoinGlass 网络客户端失败：{clean}"),
         }
-        fallback.build().unwrap_or_default()
     })
 }
 
-pub fn build_cg_http_client(proxy_mode: &ProxyMode) -> reqwest::Client {
+pub fn build_cg_http_client(proxy_mode: &ProxyMode) -> Result<reqwest::Client, String> {
     let detector = SystemProxyDetector::Os;
     let sys_sig = detector.current_signature();
     build_cg_http_client_with_sig(proxy_mode, sys_sig.as_deref(), &detector)
@@ -129,7 +142,7 @@ pub struct DerivativesHttpPool {
     proxy_mode: ProxyMode,
     system_proxy_sig: Option<String>,
     detector: SystemProxyDetector,
-    cg_client: reqwest::Client,
+    cg_client: Result<reqwest::Client, String>,
     cg_cache: CoinGlassCache,
     funding_info_cache: FundingInfoCache,
 }
@@ -164,7 +177,9 @@ impl DerivativesHttpPool {
         Self::new_with_detector(proxy_mode, SystemProxyDetector::Mock(detector_fn))
     }
 
-    pub fn build_cg_client_for(proxy_mode: &ProxyMode) -> (Option<String>, reqwest::Client) {
+    pub fn build_cg_client_for(
+        proxy_mode: &ProxyMode,
+    ) -> (Option<String>, Result<reqwest::Client, String>) {
         let detector = SystemProxyDetector::Os;
         let next_sig = if matches!(proxy_mode, ProxyMode::CustomProxy { .. }) {
             None
@@ -179,7 +194,7 @@ impl DerivativesHttpPool {
         &mut self,
         proxy_mode: &ProxyMode,
         next_sig: Option<String>,
-        next_client: reqwest::Client,
+        next_client: Result<reqwest::Client, String>,
     ) -> bool {
         if &self.proxy_mode != proxy_mode || self.system_proxy_sig != next_sig {
             self.proxy_mode = proxy_mode.clone();
@@ -294,7 +309,7 @@ fn parse_oi_series_json(oi_root: &Value) -> Vec<OiSeriesPoint> {
 #[derive(Debug, Clone)]
 pub struct DerivativesClient {
     pool: Arc<EndpointPool>,
-    cg_client: reqwest::Client,
+    cg_client: Result<reqwest::Client, String>,
     cg_cache: CoinGlassCache,
     funding_info_cache: FundingInfoCache,
 }
@@ -315,7 +330,7 @@ impl DerivativesClient {
 
     pub fn with_shared(
         pool: Arc<EndpointPool>,
-        cg_client: reqwest::Client,
+        cg_client: Result<reqwest::Client, String>,
         cg_cache: CoinGlassCache,
         funding_info_cache: FundingInfoCache,
     ) -> Self {
@@ -503,9 +518,9 @@ impl DerivativesClient {
             }
         }
 
+        let cg_client = self.cg_client.as_ref().map_err(Clone::clone)?;
         let url = format!("{}/api/futures/liquidation/v2/coin-list", base_url.trim_end_matches('/'));
-        let resp = self
-            .cg_client
+        let resp = cg_client
             .get(&url)
             .header("CG-API-KEY", api_key.trim())
             .send()
@@ -1488,5 +1503,67 @@ mod tests {
                 && !err_conn.contains("secret-path"),
             "CoinGlass error must strip URL and credentials: {err_conn}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_cg_client_fails_closed_on_invalid_custom_or_system_proxy() {
+        let target_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let target_hit_srv = Arc::clone(&target_hit);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                target_hit_srv.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let bad_custom_pool = DerivativesHttpPool::new(&ProxyMode::CustomProxy {
+            url: "socks://127.0.0.1:1080".into(),
+        });
+        let custom_client = bad_custom_pool.build_client(Arc::clone(&pool));
+        let custom_err = custom_client
+            .try_fetch_coinglass_1h_liq_with_base(
+                &format!("http://{addr}"),
+                "BTCUSDT",
+                "cg-secret",
+                1_000_000,
+            )
+            .await
+            .expect_err("invalid CustomProxy must fail closed on CoinGlass request");
+        assert!(custom_err.contains("自定义代理配置无效"), "got: {custom_err}");
+
+        let bad_sys_pool = DerivativesHttpPool::new_with_proxy_detector_for_test(
+            &ProxyMode::SystemProxy,
+            Arc::new(|| Some("://bad-system-proxy".to_string())),
+        );
+        let sys_client = bad_sys_pool.build_client(pool);
+        let sys_err = sys_client
+            .try_fetch_coinglass_1h_liq_with_base(
+                &format!("http://{addr}"),
+                "BTCUSDT",
+                "cg-secret",
+                1_000_000,
+            )
+            .await
+            .expect_err("invalid explicit SystemProxy must fail closed on CoinGlass request");
+        assert!(sys_err.contains("系统代理配置无效"), "got: {sys_err}");
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "invalid CustomProxy or SystemProxy must never hit CoinGlass directly"
+        );
+        srv.abort();
     }
 }
