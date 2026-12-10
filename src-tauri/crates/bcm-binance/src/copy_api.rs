@@ -1524,9 +1524,26 @@ mod tests {
     fn test_parse_avatar_url_and_detail_tags_edge_cases() {
         assert_eq!(parse_avatar_url(Some(&json!("javascript:alert(1)"))), None);
         assert_eq!(parse_avatar_url(Some(&json!("ftp://files.example/a.png"))), None);
+        assert_eq!(parse_avatar_url(Some(&json!("http://img.example/a.png"))), None);
         assert_eq!(
-            parse_avatar_url(Some(&json!("http://img.example/a.png"))),
-            Some("http://img.example/a.png".to_string())
+            parse_avatar_url(Some(&json!("http://public.bnbstatic.com/a.png"))),
+            None
+        );
+        assert_eq!(
+            parse_avatar_url(Some(&json!("https://evil-999.file.myqcloud.com/a.png"))),
+            None
+        );
+        assert_eq!(
+            parse_avatar_url(Some(&json!(
+                "https://public-1306379396.file.myqcloud.com/image/pgc/202508/a.png"
+            ))),
+            Some("https://public-1306379396.file.myqcloud.com/image/pgc/202508/a.png".to_string())
+        );
+        assert_eq!(
+            parse_avatar_url(Some(&json!(
+                "https://public.nftstatic.com/static/nft/res/nft-cex/S3/a.png"
+            ))),
+            Some("https://public.nftstatic.com/static/nft/res/nft-cex/S3/a.png".to_string())
         );
         assert_eq!(
             parse_avatar_url(Some(&json!(" //public.bnbstatic.com/a.jpg "))),

@@ -1,6 +1,7 @@
 use crate::commands::{acquire_inflight_lock, present_alert_on_host, AppCoreState};
 use bcm_binance::{
-    merge_fast_orders_with_cached, BinanceNetError, TraderFullSnapshot, MAX_RETAINED_ORDERS,
+    merge_fast_orders_with_cached, sanitize_trusted_media_url_opt, BinanceNetError,
+    TraderFullSnapshot, MAX_RETAINED_ORDERS,
 };
 use bcm_core::{
     build_operation_timeline, diff_positions_for_alerts, AlertEvent, PortfolioStatus,
@@ -148,6 +149,10 @@ pub(crate) fn load_cached_snapshot(storage: &Storage, portfolio_id: &str) -> Opt
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<TraderFullSnapshot>(&raw).ok())
+        .map(|mut snap| {
+            snap.avatar_url = sanitize_trusted_media_url_opt(snap.avatar_url.as_deref());
+            snap
+        })
 }
 
 pub(crate) fn reconcile_poller_snapshot(

@@ -18,6 +18,7 @@ const SCENARIO_ZH_LABELS = {
   'ai-strategy': 'AI 策略',
   'theme-and-network': '主题与网络',
   'app-alive-after-scenarios': '运行存活检查',
+  'console-errors-gate': '启动与运行控制台门禁',
 };
 
 function scenarioLabel(name) {
@@ -26,6 +27,8 @@ function scenarioLabel(name) {
 
 export function summarizeErrorZh(norm) {
   const s = String(norm || '');
+  if (/content security policy/i.test(s)) return '页面触发 CSP 安全策略拦截';
+  if (/unexpected console\.error/i.test(s)) return '巡检期间产生未豁免控制台报错';
   if (/timeout|timed out|exceeded/i.test(s)) return '等待页面元素或接口响应超时';
   if (/target page, context or browser has been closed|browser disconnected/i.test(s)) return '页面或浏览器窗口意外关闭';
   if (/exited during\/after scenarios|process exited/i.test(s)) return '沙箱进程在运行期间意外退出';
@@ -116,6 +119,7 @@ export function normalizeError(err) {
     .replace(/\bPID=\d+\b/gi, 'PID=<n>')
     .replace(/\b\d+ms\b/g, '<n>ms')
     .replace(/\(single snapshot:[^)]*\)/gi, '(single snapshot: <snapshot>)')
+    .replace(/\b(https?:\/\/[^/\s'"]+)\/[^\s'"]*/gi, '$1/<path>')
     .replace(/\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b/g, '<num>')
     .replace(/\b\d+\.\d+\b/g, '<num>')
     .trim()
