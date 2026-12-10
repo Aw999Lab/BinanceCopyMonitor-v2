@@ -58,7 +58,7 @@ export function SignalToast({
             </span>
           )}
           <span className="micro-badge" style={{ color: accentColor, fontWeight: 700 }}>
-            {event.symbol ?? 'SIGNAL'}
+            {event.symbol ?? '信号'}
           </span>
           <span className="num" style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
             {timeStr}

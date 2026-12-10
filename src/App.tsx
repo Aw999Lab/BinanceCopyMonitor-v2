@@ -1560,6 +1560,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               <button
                 type="button"
                 className={`bn-nav-item ${section === 'futures' ? 'active' : ''}`}
+                aria-current={section === 'futures' ? 'page' : undefined}
                 onClick={() => setSection('futures')}
               >
                 合约
@@ -1567,6 +1568,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               <button
                 type="button"
                 className={`bn-nav-item ${section === 'copy' ? 'active' : ''}`}
+                aria-current={section === 'copy' ? 'page' : undefined}
                 onClick={() => setSection('copy')}
               >
                 跟单交易
@@ -1574,6 +1576,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               <button
                 type="button"
                 className={`bn-nav-item ${section === 'data' ? 'active' : ''}`}
+                aria-current={section === 'data' ? 'page' : undefined}
                 onClick={() => setSection('data')}
               >
                 数据与异动
@@ -1581,6 +1584,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               <button
                 type="button"
                 className={`bn-nav-item ${section === 'square' ? 'active' : ''}`}
+                aria-current={section === 'square' ? 'page' : undefined}
                 onClick={handleSelectSquareSection}
               >
                 广场
@@ -1588,6 +1592,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               <button
                 type="button"
                 className={`bn-nav-item ${section === 'academy' ? 'active' : ''}`}
+                aria-current={section === 'academy' ? 'page' : undefined}
                 onClick={() => setSection('academy')}
               >
                 学院
@@ -1595,6 +1600,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               <button
                 type="button"
                 className={`bn-nav-item ${section === 'strategy' ? 'active' : ''}`}
+                aria-current={section === 'strategy' ? 'page' : undefined}
                 onClick={() => setSection('strategy')}
               >
                 AI 策略
@@ -1608,6 +1614,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             <button
               type="button"
               className="bn-tiny-btn"
+              aria-current={section === 'strategy' ? 'page' : undefined}
               style={
                 section === 'strategy'
                   ? { borderColor: 'var(--color-PrimaryYellow)', color: 'var(--color-PrimaryYellow)' }
@@ -1802,6 +1809,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onCacheSnapshot={handleCacheSnapshot}
               onSelectTraderForFutures={handleSelectTraderForFutures}
               proxyMode={settings.proxy_mode}
+              onOpenNetworkSettings={() => openDrawer('network')}
             />
           </Suspense>
         </ErrorBoundary>
@@ -1836,6 +1844,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               getCachedDerivatives={getCachedDerivatives}
               onCacheDerivatives={handleCacheDerivatives}
               proxyMode={settings.proxy_mode}
+              onOpenNetworkSettings={() => openDrawer('network')}
             />
           </Suspense>
         </ErrorBoundary>
@@ -1866,6 +1875,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               proxyMode={settings.proxy_mode}
               resetToFeedSeq={squareResetSeq}
               cacheEpoch={proxyCacheEpoch}
+              onOpenNetworkSettings={() => openDrawer('network')}
             />
           </Suspense>
         </ErrorBoundary>
@@ -1902,6 +1912,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onBacktestPatch={handlePatchStrategyBacktest}
               backtestSyncSeq={strategyBacktestSyncSeq}
               proxyMode={settings.proxy_mode}
+              onOpenNetworkSettings={() => openDrawer('network')}
             />
           </Suspense>
         </ErrorBoundary>

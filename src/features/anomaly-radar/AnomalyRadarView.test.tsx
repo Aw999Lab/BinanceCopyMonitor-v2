@@ -466,7 +466,7 @@ describe('AnomalyRadarView liquidation stream telemetry, clean titles, and categ
     );
 
     await screen.findByText('短线精灵实时异动流');
-    await user.click(screen.getByRole('button', { name: '大单/放量' }));
+    await user.click(screen.getByRole('tab', { name: '大单/放量' }));
 
     expect(screen.getByText(/当前「大单\/放量」筛选暂无命中记录/)).toBeInTheDocument();
     expect(screen.getByText(/单笔主力大单 >= \$500K 或 1m 放量 >= 3.5x/)).toBeInTheDocument();

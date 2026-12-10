@@ -207,6 +207,13 @@ export type SecretKey =
   | 'binance_testnet_api_secret'
   | 'ai_filter_api_key';
 
+export interface PollerSyncStatus {
+  source: 'copy' | 'square';
+  ok: boolean;
+  error: string | null;
+  timestamp_ms: number;
+}
+
 export interface BcmBridge {
   getSettings(): Promise<AppSettings>;
   saveSettings(settings: AppSettings): Promise<void>;
@@ -246,6 +253,7 @@ export interface BcmBridge {
   onLiquidationTick(cb: (tick: LiquidationOrderTick) => void): Promise<() => void>;
   onAnomalyWsStatus?(cb: (status: AnomalyWsStatus) => void): Promise<() => void>;
   onDerivativesOverviewUpdated(cb: (ov: DerivativesOverview) => void): Promise<() => void>;
+  onPollerSyncStatus?(cb: (status: PollerSyncStatus) => void): Promise<() => void>;
 
   getFuturesMarketSnapshot(symbol: string, interval: string): Promise<FuturesMarketSnapshot>;
   getFuturesWsStatus?(): Promise<FuturesWsStatus>;

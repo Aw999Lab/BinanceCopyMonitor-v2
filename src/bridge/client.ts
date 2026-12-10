@@ -465,6 +465,16 @@ const rawDefaultBridge: BcmBridge = {
     return () => {};
   },
 
+  async onPollerSyncStatus(cb: (status: import('./types').PollerSyncStatus) => void) {
+    if (isTauriRuntime()) {
+      const unlisten = await listen<import('./types').PollerSyncStatus>('poller-sync-status', (ev) => {
+        cb(ev.payload);
+      });
+      return unlisten;
+    }
+    return () => {};
+  },
+
   async getFuturesMarketSnapshot(symbol: string, interval: string) {
     if (isTauriRuntime()) {
       return invoke<FuturesMarketSnapshot>('get_futures_market_snapshot', {

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { prefersReducedMotion } from '../utils/scroll';
 import { normalizeSafeHttpUrl } from '../utils/url';
 
 const AVATAR_PALETTES = [
@@ -60,6 +61,7 @@ export function Avatar({
   const chars = Array.from(name.trim());
   const initial = chars.length > 0 ? chars[0].toUpperCase() : 'B';
   const palette = pickAvatarPalette(name);
+  const reduceMotion = prefersReducedMotion();
   const showImage = Boolean(normalizedUrl && effectiveStatus !== 'failed');
   const showFallback = !normalizedUrl || effectiveStatus !== 'loaded';
   const activeBorderColor =
@@ -103,7 +105,7 @@ export function Avatar({
             height: '100%',
             objectFit: 'cover',
             opacity: effectiveStatus === 'loaded' ? 1 : 0,
-            transition: 'opacity 150ms linear',
+            transition: reduceMotion ? 'none' : 'opacity 150ms linear',
           }}
         />
       )}

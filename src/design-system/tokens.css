@@ -241,7 +241,13 @@ body[data-section]:not([data-section='futures']) {
 
 @media (prefers-reduced-motion: reduce) {
   .bn-btn-yellow,
-  .bn-btn-spinner {
+  .bn-btn-spinner,
+  .bn-footer-btn,
+  .ct-card,
+  .ar-elf-card-clickable,
+  .sq-post-card,
+  .bn-help-tip-btn,
+  .bn-help-tip-btn::after {
     animation: none;
     transition: none;
   }
@@ -1395,6 +1401,7 @@ html.bn-drawer-open body {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-height: 286px;
   height: 100%;
 }
 

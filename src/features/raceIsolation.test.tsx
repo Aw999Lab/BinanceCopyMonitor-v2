@@ -1311,7 +1311,7 @@ describe('Issue #267 async lifecycle, seq cleanup, cache persistence & re-entran
 
     render(<CopyWatchHarness />);
 
-    const watchBtn = await screen.findByRole('button', { name: '加入监控' });
+    const watchBtn = await screen.findByRole('button', { name: /^加入监控/ });
     await user.click(watchBtn);
     expect(watchBtn).toBeDisabled();
     await user.click(watchBtn);
@@ -1322,7 +1322,7 @@ describe('Issue #267 async lifecycle, seq cleanup, cache persistence & re-entran
     });
 
     // Enter detail view and verify watch error is caught and rendered inline
-    await user.click(screen.getByRole('button', { name: '穿透详情' }));
+    await user.click(screen.getByRole('button', { name: /^穿透详情/ }));
     await user.click(await screen.findByRole('button', { name: '加入重点监控 (1s)' }));
     expect(await screen.findByText(/network down|操作失败/)).toBeInTheDocument();
 
@@ -1342,7 +1342,7 @@ describe('Issue #267 async lifecycle, seq cleanup, cache persistence & re-entran
         onSelectTraderForFutures={vi.fn()}
       />,
     );
-    const detailBtns = await screen.findAllByRole('button', { name: '穿透详情' });
+    const detailBtns = await screen.findAllByRole('button', { name: /^穿透详情/ });
     await user.click(detailBtns[detailBtns.length - 1]);
     unmountView.unmount();
     await act(async () => {
@@ -1528,7 +1528,7 @@ describe('Issue #313 cross-ratio & cross-timeframe async race isolation', () => 
     }
 
     render(<CopyRangeHarness />);
-    await user.click(await screen.findByRole('button', { name: '穿透详情' }));
+    await user.click(await screen.findByRole('button', { name: /^穿透详情/ }));
     expect(await screen.findByText('+186.42%')).toBeInTheDocument();
 
     // Switch to 7D while request is pending
@@ -1536,8 +1536,8 @@ describe('Issue #313 cross-ratio & cross-timeframe async race isolation', () => 
     await user.selectOptions(rangeSelect, '7D');
 
     // Should show loading indicator for 7D and NOT render stale 30D ROI/curve/prefs under 7D
-    expect(screen.getByText('正在加载 7D 收益率走势...')).toBeInTheDocument();
-    expect(screen.getByText('正在加载 7D 资产偏好...')).toBeInTheDocument();
+    expect(screen.getByText('正在加载 7 天 收益率走势...')).toBeInTheDocument();
+    expect(screen.getByText('正在加载 7 天 资产偏好...')).toBeInTheDocument();
     expect(screen.queryByText('+186.42%')).not.toBeInTheDocument();
     expect(screen.queryByText(/BTC 100\.00%/)).not.toBeInTheDocument();
 
@@ -1546,7 +1546,7 @@ describe('Issue #313 cross-ratio & cross-timeframe async race isolation', () => 
     });
     expect(await screen.findByText('+12.34%')).toBeInTheDocument();
     expect(screen.getByText(/SOL 100\.00%/)).toBeInTheDocument();
-    expect(screen.queryByText('正在加载 7D 收益率走势...')).not.toBeInTheDocument();
+    expect(screen.queryByText('正在加载 7 天 收益率走势...')).not.toBeInTheDocument();
   }, 15000);
 
   it('prevents an older 7D snapshot in App.tsx from overwriting newer 30D live positions/timeline while applying 7D stats', async () => {
@@ -1637,7 +1637,7 @@ describe('Issue #313 cross-ratio & cross-timeframe async race isolation', () => 
     });
 
     await user.click(within(screen.getByRole('navigation', { name: '主导航' })).getByRole('button', { name: '跟单交易' }));
-    await user.click(await screen.findByRole('button', { name: '穿透详情' }));
+    await user.click(await screen.findByRole('button', { name: /^穿透详情/ }));
     expect(await screen.findByText('BTCUSDT')).toBeInTheDocument();
 
     // Start slow 7D request
@@ -1889,12 +1889,12 @@ describe('Issue #313 cross-ratio & cross-timeframe async race isolation', () => 
     }
 
     render(<CopyClosedHarness />);
-    await user.click(await screen.findByRole('button', { name: '穿透详情' }));
+    await user.click(await screen.findByRole('button', { name: /^穿透详情/ }));
     expect(await screen.findByText('+42.10%')).toBeInTheDocument();
 
     await user.selectOptions(screen.getByRole('combobox'), '7D');
     await waitFor(() => {
-      expect(screen.queryByText('正在加载 7D 收益率走势...')).not.toBeInTheDocument();
+      expect(screen.queryByText('正在加载 7 天 收益率走势...')).not.toBeInTheDocument();
     });
     expect(screen.getByText('+42.10%')).toBeInTheDocument();
     expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('30D');

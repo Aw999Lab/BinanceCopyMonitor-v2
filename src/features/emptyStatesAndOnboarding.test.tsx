@@ -188,7 +188,7 @@ describe('Issue #302 empty states and beginner onboarding', () => {
       />,
     );
 
-    expect(screen.getByText('暂无 30D 成交资产偏好分布数据')).toBeInTheDocument();
+    expect(screen.getByText('暂无 30 天 成交资产偏好分布数据')).toBeInTheDocument();
     await user.click(screen.getByRole('tab', { name: /仓位历史记录/ }));
     expect(screen.getByText(/暂无近期历史仓位记录/)).toBeInTheDocument();
     await user.click(screen.getByRole('tab', { name: /最新操作记录/ }));

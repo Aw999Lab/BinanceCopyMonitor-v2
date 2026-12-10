@@ -80,9 +80,18 @@ impl Default for AutoPosition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(TS))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
+pub struct PaperLedgerSnapshot {
+    pub day_bucket: i64,
+    pub available_margin_usdt: f64,
+    pub daily_anchor_equity_usdt: f64,
+    pub circuit_breaker_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub struct PaperPortfolio {
     pub initial_capital_usdt: f64,
@@ -111,6 +120,15 @@ pub struct PaperPortfolio {
     #[serde(default)]
     #[cfg_attr(feature = "ts-export", ts(skip))]
     pub testnet_cross_unpnl_tracked: bool,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
+    pub paper_saved_ledger: Option<PaperLedgerSnapshot>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
+    pub testnet_saved_breaker: Option<(i64, String)>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
+    pub last_breaker_day_bucket: Option<i64>,
 }
 
 impl Default for PaperPortfolio {
@@ -144,7 +162,15 @@ impl PaperPortfolio {
             testnet_balance_synced: false,
             testnet_unpnl_in_avail: 0.0,
             testnet_cross_unpnl_tracked: false,
+            paper_saved_ledger: None,
+            testnet_saved_breaker: None,
+            last_breaker_day_bucket: None,
         }
+    }
+
+    pub fn trigger_circuit_breaker(&mut self, reason: String) {
+        self.circuit_breaker_reason = Some(reason);
+        self.last_breaker_day_bucket = Some(self.last_day_bucket);
     }
 
     fn alloc_trade_id(&mut self, now_ms: i64) -> String {
@@ -535,7 +561,42 @@ impl PaperPortfolio {
             self.refresh_equity();
             self.daily_anchor_equity_usdt = self.equity_usdt;
             self.circuit_breaker_reason = None;
+            if let Some(saved) = self.paper_saved_ledger.as_mut() {
+                if saved.day_bucket < day_bucket {
+                    saved.circuit_breaker_reason = None;
+                }
+            }
+            if self
+                .testnet_saved_breaker
+                .as_ref()
+                .is_some_and(|(d, _)| *d < day_bucket)
+            {
+                self.testnet_saved_breaker = None;
+            }
         }
+    }
+
+    fn close_all_open_positions_for_breaker(
+        &mut self,
+        primary_symbol: &str,
+        primary_price: f64,
+        reason: &str,
+        now_ms: i64,
+    ) -> bool {
+        let mut closed_any = false;
+        if self
+            .open_positions
+            .iter()
+            .any(|p| p.symbol.eq_ignore_ascii_case(primary_symbol))
+        {
+            self.close_symbol_position(primary_symbol, primary_price, reason, now_ms);
+            closed_any = true;
+        }
+        while let Some(other_sym) = self.open_positions.first().map(|p| p.symbol.clone()) {
+            self.close_symbol_position(&other_sym, 0.0, reason, now_ms);
+            closed_any = true;
+        }
+        closed_any
     }
 
     /// Evaluates real-time mark-to-market risk (daily drawdown breaker, liquidation, 2R partial TP, SL/TP)
@@ -609,7 +670,12 @@ impl PaperPortfolio {
                     self.daily_anchor_equity_usdt,
                     &cfg.risk,
                 ) {
-                    self.circuit_breaker_reason = Some(reason);
+                    self.trigger_circuit_breaker(reason.clone());
+                    let closed_others =
+                        self.close_all_open_positions_for_breaker(symbol, live_price, &reason, now_ms);
+                    if closed_others {
+                        return Some(format!("{msg}; {reason}"));
+                    }
                 }
                 return Some(msg);
             }
@@ -622,13 +688,8 @@ impl PaperPortfolio {
             self.daily_anchor_equity_usdt,
             &cfg.risk,
         ) {
-            self.circuit_breaker_reason = Some(reason.clone());
-            if self
-                .open_positions
-                .iter()
-                .any(|p| p.symbol.eq_ignore_ascii_case(symbol))
-            {
-                self.close_symbol_position(symbol, live_price, &reason, now_ms);
+            self.trigger_circuit_breaker(reason.clone());
+            if self.close_all_open_positions_for_breaker(symbol, live_price, &reason, now_ms) {
                 return Some(match partial_msg {
                     Some(p) => format!("{p}; {reason}"),
                     None => reason,
@@ -637,12 +698,7 @@ impl PaperPortfolio {
             return partial_msg;
         }
         if let Some(reason) = self.circuit_breaker_reason.clone() {
-            if self
-                .open_positions
-                .iter()
-                .any(|p| p.symbol.eq_ignore_ascii_case(symbol))
-            {
-                self.close_symbol_position(symbol, live_price, &reason, now_ms);
+            if self.close_all_open_positions_for_breaker(symbol, live_price, &reason, now_ms) {
                 return Some(match partial_msg {
                     Some(p) => format!("{p}; {reason}"),
                     None => reason,
@@ -742,15 +798,24 @@ impl PaperPortfolio {
                 now_ms,
             ) {
                 PriceTriggerOutcome::Closed(msg) => {
-                    self.rollover_day_if_needed(effective_day);
+                    let mut full_msg = msg;
                     if let Some(reason) = RiskGuard::check_daily_breaker(
                         self.equity_usdt,
                         self.daily_anchor_equity_usdt,
                         &cfg.risk,
                     ) {
-                        self.circuit_breaker_reason = Some(reason);
+                        self.trigger_circuit_breaker(reason.clone());
+                        if self.close_all_open_positions_for_breaker(
+                            symbol,
+                            last_bar.close,
+                            &reason,
+                            now_ms,
+                        ) {
+                            full_msg = format!("{full_msg}; {reason}");
+                        }
                     }
-                    return Some(msg);
+                    self.rollover_day_if_needed(effective_day);
+                    return Some(full_msg);
                 }
                 PriceTriggerOutcome::Partial2R(msg) => Some(msg),
                 PriceTriggerOutcome::None => None,
@@ -760,20 +825,17 @@ impl PaperPortfolio {
         };
 
         self.update_mark_price(symbol, last_bar.close);
-        self.rollover_day_if_needed(effective_day);
 
         if let Some(reason) = RiskGuard::check_daily_breaker(
             self.equity_usdt,
             self.daily_anchor_equity_usdt,
             &cfg.risk,
         ) {
-            self.circuit_breaker_reason = Some(reason.clone());
-            if self
-                .open_positions
-                .iter()
-                .any(|p| p.symbol.eq_ignore_ascii_case(symbol))
-            {
-                self.close_symbol_position(symbol, last_bar.close, &reason, now_ms);
+            self.trigger_circuit_breaker(reason.clone());
+            let closed_any =
+                self.close_all_open_positions_for_breaker(symbol, last_bar.close, &reason, now_ms);
+            self.rollover_day_if_needed(effective_day);
+            if closed_any {
                 return Some(match partial_msg {
                     Some(p) => format!("{p}; {reason}"),
                     None => reason,
@@ -782,17 +844,21 @@ impl PaperPortfolio {
             return partial_msg;
         }
         if let Some(reason) = self.circuit_breaker_reason.clone() {
-            if self
-                .open_positions
-                .iter()
-                .any(|p| p.symbol.eq_ignore_ascii_case(symbol))
-            {
-                self.close_symbol_position(symbol, last_bar.close, &reason, now_ms);
+            let closed_any =
+                self.close_all_open_positions_for_breaker(symbol, last_bar.close, &reason, now_ms);
+            self.rollover_day_if_needed(effective_day);
+            if closed_any {
                 return Some(match partial_msg {
                     Some(p) => format!("{p}; {reason}"),
                     None => reason,
                 });
             }
+            return partial_msg;
+        }
+        // Even if another symbol's tick already rolled last_day_bucket forward at 00:00:xx,
+        // a 23:45 candle belonging to `bar_day` must remain locked by `bar_day`'s breaker.
+        if self.last_breaker_day_bucket == Some(bar_day) {
+            self.rollover_day_if_needed(effective_day);
             return partial_msg;
         }
 
@@ -981,6 +1047,9 @@ impl PaperPortfolio {
             }
             _ => None,
         };
+
+        // Roll over to effective_day only AFTER evaluating last_bar under its own bar_day bucket
+        self.rollover_day_if_needed(effective_day);
 
         match (partial_msg, action_msg) {
             (Some(p), Some(a)) => Some(format!("{p}; {a}")),
@@ -2676,5 +2745,92 @@ mod tests {
         let msg = portfolio.step_bar_with_options("BTCUSDT", &bars, &cfg, None, 1.0, 60 * 60_000, false);
         assert!(msg.is_none());
         assert!(portfolio.open_positions.is_empty());
+    }
+
+    #[test]
+    fn test_daily_breaker_closes_all_open_symbols_and_midnight_candle_does_not_bypass_lock() {
+        let day0_base = 10 * 86_400_000_i64;
+        let mut paper = PaperPortfolio::new(1_000.0, day0_base + 1_000);
+        paper.available_margin_usdt = 600.0;
+        paper.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 0.02,
+            entry_price: 50_000.0,
+            mark_price: 50_000.0,
+            initial_stop: 48_000.0,
+            stop_price: 48_000.0,
+            take_profit_price: None,
+            liquidation_price: 40_000.0,
+            leverage: 5,
+            margin_used_usdt: 200.0,
+            unrealized_pnl_usdt: 0.0,
+            pyramid_count: 0,
+            partial_taken: false,
+            opened_at_ms: day0_base + 1_000,
+            entry_fee_usdt: 0.5,
+            opened_bar_open_time_ms: Some(day0_base),
+        });
+        paper.open_positions.push(AutoPosition {
+            symbol: "ETHUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 1.0,
+            entry_price: 2_000.0,
+            mark_price: 2_000.0,
+            initial_stop: 1_800.0,
+            stop_price: 1_800.0,
+            take_profit_price: None,
+            liquidation_price: 1_500.0,
+            leverage: 10,
+            margin_used_usdt: 200.0,
+            unrealized_pnl_usdt: 0.0,
+            pyramid_count: 0,
+            partial_taken: false,
+            opened_at_ms: day0_base + 1_000,
+            entry_fee_usdt: 0.5,
+            opened_bar_open_time_ms: Some(day0_base),
+        });
+        paper.refresh_equity();
+
+        let cfg = StrategyConfig {
+            risk: StrategyRiskConfig {
+                daily_max_drawdown_pct: 3.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Stepping BTCUSDT with a 4% portfolio loss trips daily breaker and must close BOTH BTCUSDT and ETHUSDT
+        let msg = paper.check_realtime_risk("BTCUSDT", 48_100.0, &cfg, day0_base + 5_000);
+        assert!(msg.is_some());
+        assert!(paper.circuit_breaker_reason.is_some());
+        assert!(
+            paper.open_positions.is_empty(),
+            "daily breaker must flatten ALL open positions, remaining: {:?}",
+            paper.open_positions.iter().map(|p| &p.symbol).collect::<Vec<_>>()
+        );
+
+        // Next, verify 23:45 candle of day0 evaluated at 00:00:05 of day1 does NOT prematurely unlock breaker
+        let mut bars = Vec::new();
+        for i in 0..56_i64 {
+            let open_ms = day0_base + (96 - 56 + i) * 900_000;
+            let base = 100.0 + (i as f64) * 0.2;
+            bars.push(make_bar(open_ms, base, base + 0.5, base - 0.3, base + 0.2));
+        }
+        // Final bar is day0 23:45 (open_ms = day0_base + 95*900_000), strong breakout
+        let last_open = day0_base + 95 * 900_000;
+        bars.push(make_bar(last_open, 111.5, 130.0, 111.0, 129.0));
+        let now_day1 = day0_base + 86_400_000 + 5_000;
+        let step_msg = paper.step_bar("BTCUSDT", &bars, &cfg, 1.0, now_day1);
+        assert!(
+            paper.open_positions.is_empty(),
+            "day0 23:45 bar must remain blocked by day0 breaker even when now_ms is day1 00:00:05; msg={step_msg:?}"
+        );
+        // Even after BTCUSDT rolled last_day_bucket to day1 and cleared circuit_breaker_reason,
+        // ETHUSDT evaluating its day0 23:45 candle at day1 00:00:05 must STILL remain locked!
+        let eth_step_msg = paper.step_bar("ETHUSDT", &bars, &cfg, 1.0, now_day1);
+        assert!(
+            paper.open_positions.is_empty(),
+            "second symbol evaluating day0 23:45 bar after rollover must remain blocked by day0 breaker; msg={eth_step_msg:?}"
+        );
     }
 }

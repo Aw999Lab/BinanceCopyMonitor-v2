@@ -328,3 +328,19 @@ export function formatLeverageSummaryDisplay(
     effectiveColor: isHighRiskEff ? 'var(--color-Sell)' : 'var(--color-Buy)',
   };
 }
+
+/** Localizes API time-range codes (`7D`/`30D`/`90D`) into Simplified Chinese labels (`7天`/`30天`/`90天`). */
+export function formatTimeRangeZh(range: string | null | undefined, spaced = false): string {
+  const norm = (range ?? '').trim().toUpperCase();
+  const sep = spaced ? ' ' : '';
+  switch (norm) {
+    case '7D':
+      return `7${sep}天`;
+    case '30D':
+      return `30${sep}天`;
+    case '90D':
+      return `90${sep}天`;
+    default:
+      return range?.trim() || `30${sep}天`;
+  }
+}

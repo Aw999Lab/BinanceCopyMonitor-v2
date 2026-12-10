@@ -28,8 +28,8 @@ use bcm_storage::{
 use bcm_strategy::{
     fetch_token_prices_usd_with_proxy, run_backtest_with_spec_and_event, sample_sandbox_candidates,
     scan_golden_dogs_with_proxy, BacktestReport, ExecutionMode, GoldenDogCandidate,
-    MemeSniperConfig, MemeSniperPortfolio, PaperPortfolio, RiskGuard, StrategyConfig,
-    StrategyPreset, StrategyRiskConfig, TestnetExecutor,
+    MemeSniperConfig, MemeSniperPortfolio, PaperLedgerSnapshot, PaperPortfolio, RiskGuard,
+    StrategyConfig, StrategyPreset, StrategyRiskConfig, TestnetExecutor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -4840,26 +4840,115 @@ impl AppCoreState {
                 return Err(msg);
             }
             let interval_changed = cfg_guard.interval != clean.interval;
+            let preset_changed = cfg_guard.preset != clean.preset;
+            let prev_preset = cfg_guard.preset;
+            let now_day = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)
+                / 86_400_000;
+            let mut migrated_preset_positions = false;
             *cfg_guard = clean.clone();
-            if interval_changed || mode_changed {
+            if interval_changed || mode_changed || preset_changed {
                 paper.last_bar_open_time_ms.clear();
+                if preset_changed && !paper.open_positions.is_empty() {
+                    for pos in &mut paper.open_positions {
+                        pos.take_profit_price = None;
+                    }
+                    migrated_preset_positions = true;
+                }
                 if mode_changed {
                     paper.testnet_balance_synced = false;
                     paper.testnet_unpnl_in_avail = 0.0;
                     paper.testnet_cross_unpnl_tracked = false;
-                    if !paper.kill_switch_triggered {
-                        paper.circuit_breaker_reason = None;
-                    }
-                    if clean.mode == ExecutionMode::Paper {
-                        paper.available_margin_usdt = clean.risk.initial_capital_usdt;
-                        paper.daily_anchor_equity_usdt = clean.risk.initial_capital_usdt;
+                    if prev_mode == ExecutionMode::Paper && clean.mode == ExecutionMode::BinanceTestnet {
+                        paper.paper_saved_ledger = Some(PaperLedgerSnapshot {
+                            day_bucket: paper.last_day_bucket,
+                            available_margin_usdt: paper.available_margin_usdt,
+                            daily_anchor_equity_usdt: paper.daily_anchor_equity_usdt,
+                            circuit_breaker_reason: if paper.kill_switch_triggered {
+                                None
+                            } else {
+                                paper.circuit_breaker_reason.clone()
+                            },
+                        });
+                        if !paper.kill_switch_triggered {
+                            paper.circuit_breaker_reason = paper
+                                .testnet_saved_breaker
+                                .as_ref()
+                                .filter(|(d, _)| *d >= now_day)
+                                .map(|(_, r)| r.clone());
+                            paper.last_breaker_day_bucket =
+                                paper.circuit_breaker_reason.as_ref().map(|_| now_day);
+                        }
+                    } else if prev_mode == ExecutionMode::BinanceTestnet
+                        && clean.mode == ExecutionMode::Paper
+                    {
+                        if !paper.kill_switch_triggered {
+                            if let Some(reason) = paper.circuit_breaker_reason.clone() {
+                                paper.testnet_saved_breaker =
+                                    Some((paper.last_day_bucket, reason));
+                            } else {
+                                paper.testnet_saved_breaker = None;
+                            }
+                        }
+                        if let Some(saved) = paper.paper_saved_ledger.clone() {
+                            paper.available_margin_usdt = saved.available_margin_usdt;
+                            if saved.day_bucket >= now_day {
+                                paper.last_day_bucket = saved.day_bucket;
+                                paper.daily_anchor_equity_usdt = saved.daily_anchor_equity_usdt;
+                                if !paper.kill_switch_triggered {
+                                    paper.circuit_breaker_reason = saved.circuit_breaker_reason;
+                                    paper.last_breaker_day_bucket =
+                                        paper.circuit_breaker_reason.as_ref().map(|_| saved.day_bucket);
+                                }
+                            } else {
+                                paper.last_day_bucket = now_day;
+                                paper.daily_anchor_equity_usdt = saved.available_margin_usdt;
+                                if !paper.kill_switch_triggered {
+                                    paper.circuit_breaker_reason = None;
+                                    paper.last_breaker_day_bucket = None;
+                                }
+                            }
+                        } else {
+                            paper.available_margin_usdt = clean.risk.initial_capital_usdt;
+                            paper.daily_anchor_equity_usdt = clean.risk.initial_capital_usdt;
+                            if !paper.kill_switch_triggered {
+                                paper.circuit_breaker_reason = None;
+                                paper.last_breaker_day_bucket = None;
+                            }
+                        }
                         paper.refresh_equity();
+                    } else {
+                        if !paper.kill_switch_triggered {
+                            paper.circuit_breaker_reason = None;
+                            paper.last_breaker_day_bucket = None;
+                        }
+                        if clean.mode == ExecutionMode::Paper {
+                            paper.available_margin_usdt = clean.risk.initial_capital_usdt;
+                            paper.daily_anchor_equity_usdt = clean.risk.initial_capital_usdt;
+                            paper.refresh_equity();
+                        }
                     }
                 }
             } else {
                 paper.prune_last_bar_symbols(&clean.symbols);
             }
             self.strategy_epoch.fetch_add(1, Ordering::SeqCst);
+            if migrated_preset_positions {
+                drop(paper);
+                drop(cfg_guard);
+                self.append_strategy_log(
+                    "WARN",
+                    "SYSTEM",
+                    format!(
+                        "切换策略预设（{} -> {}）：已清空 K 线缓存并清除旧持仓预设止盈目标，现有硬止损继续保留",
+                        prev_preset.label_zh(),
+                        clean.preset.label_zh()
+                    ),
+                )
+                .await;
+            }
         }
         self.testnet_failed_bar_guard.write().await.clear();
         self.append_strategy_log(
@@ -4988,7 +5077,7 @@ impl AppCoreState {
             if let Some(ref err) = testnet_close_err {
                 {
                     let mut paper = self.paper_portfolio.write().await;
-                    paper.circuit_breaker_reason = Some(format!(
+                    paper.trigger_circuit_breaker(format!(
                         "Testnet Kill Switch 清仓报错，请立即人工核查测试网持仓: {err}"
                     ));
                 }
@@ -7698,6 +7787,132 @@ mod tests {
             .await
             .circuit_breaker_reason
             .is_none());
+
+        // Switching back BinanceTestnet -> Paper on the same UTC day must restore Paper's same-day breaker & ledger
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::Paper,
+                ..Default::default()
+            })
+            .await
+            .expect("ensure paper");
+        let now_day = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+            / 86_400_000;
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.last_day_bucket = now_day;
+            paper.available_margin_usdt = 950.0;
+            paper.daily_anchor_equity_usdt = 1_000.0;
+            paper.refresh_equity();
+            paper.circuit_breaker_reason = Some("触发日内最大回撤熔断 (-5.00% >= 阈值 -3.00%)".into());
+        }
+        // Switch Paper -> Testnet -> Paper on the same day
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::BinanceTestnet,
+                ..Default::default()
+            })
+            .await
+            .expect("paper -> testnet");
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::Paper,
+                ..Default::default()
+            })
+            .await
+            .expect("testnet -> paper");
+        {
+            let paper = state.paper_portfolio.read().await;
+            assert!(
+                paper.circuit_breaker_reason.is_some(),
+                "same-day Paper -> Testnet -> Paper toggle must NOT erase Paper daily breaker lock"
+            );
+            assert!(
+                (paper.available_margin_usdt - 950.0).abs() < 1e-6,
+                "same-day Paper -> Testnet -> Paper toggle must NOT wipe realized paper loss (got {})",
+                paper.available_margin_usdt
+            );
+        }
+
+        // Cross-day expired breaker (yesterday's day_bucket) must NOT be promoted to today
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.last_day_bucket = now_day - 1;
+            paper.circuit_breaker_reason = Some("昨日已过期熔断".into());
+        }
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::BinanceTestnet,
+                ..Default::default()
+            })
+            .await
+            .expect("overnight paper -> testnet");
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                mode: ExecutionMode::Paper,
+                ..Default::default()
+            })
+            .await
+            .expect("overnight testnet -> paper");
+        {
+            let paper = state.paper_portfolio.read().await;
+            assert!(
+                paper.circuit_breaker_reason.is_none(),
+                "yesterday's expired breaker must NOT be promoted to today on overnight mode toggle"
+            );
+            assert_eq!(paper.last_day_bucket, now_day);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_save_strategy_config_preset_switch_clears_bar_cache_and_stale_take_profit() {
+        let state = AppCoreState::new_in_memory().expect("in-memory");
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.last_bar_open_time_ms.insert("BTCUSDT".into(), 900_000);
+            paper.open_positions.push(bcm_strategy::AutoPosition {
+                symbol: "BTCUSDT".into(),
+                side: bcm_core::PositionSideLabel::Long,
+                qty: 0.02,
+                entry_price: 50_000.0,
+                mark_price: 50_100.0,
+                initial_stop: 49_000.0,
+                stop_price: 49_000.0,
+                take_profit_price: Some(54_000.0),
+                liquidation_price: 40_000.0,
+                leverage: 5,
+                margin_used_usdt: 200.0,
+                unrealized_pnl_usdt: 2.0,
+                pyramid_count: 0,
+                partial_taken: false,
+                opened_at_ms: 1_000,
+                entry_fee_usdt: 0.5,
+                opened_bar_open_time_ms: None,
+            });
+        }
+        state
+            .save_strategy_config_sync(StrategyConfig {
+                preset: StrategyPreset::MeanReversion,
+                ..Default::default()
+            })
+            .await
+            .expect("preset switch");
+        let paper = state.paper_portfolio.read().await;
+        assert!(
+            paper.last_bar_open_time_ms.is_empty(),
+            "preset switch must clear last_bar_open_time_ms"
+        );
+        assert!(
+            paper.open_positions[0].take_profit_price.is_none(),
+            "preset switch must clear stale take_profit_price from previous preset"
+        );
+        assert!(
+            (paper.open_positions[0].stop_price - 49_000.0).abs() < 1e-6,
+            "preset switch must preserve protective stop_price"
+        );
     }
 
     #[tokio::test]

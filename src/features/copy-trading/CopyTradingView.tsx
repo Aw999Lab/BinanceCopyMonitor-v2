@@ -25,6 +25,7 @@ import { handleTablistKeyDown } from '../../design-system/a11y';
 import { LeadTraderDetailView } from './LeadTraderDetailView';
 import {
   formatLeverageSummaryDisplay,
+  formatTimeRangeZh,
   formatTraderTagEntries,
   traderTagColor,
 } from './traderDisplay';
@@ -41,6 +42,7 @@ interface CopyTradingProps {
   onCacheSnapshot: (snap: TraderFullSnapshot) => void;
   onSelectTraderForFutures: (portfolioId: string, symbol?: string) => void;
   proxyMode?: ProxyMode;
+  onOpenNetworkSettings?: () => void;
 }
 
 const COPY_LOBBY_CACHE_TTL_MS = 30_000;
@@ -100,6 +102,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   onCacheSnapshot,
   onSelectTraderForFutures,
   proxyMode,
+  onOpenNetworkSettings,
 }: CopyTradingProps) {
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
@@ -134,6 +137,11 @@ export const CopyTradingView = memo(function CopyTradingView({
     message: string;
   } | null>(null);
   const [confirmUnwatchPid, setConfirmUnwatchPid] = useState<string | null>(null);
+  const [pollerSyncError, setPollerSyncError] = useState<string | null>(null);
+  const unwatchTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const confirmCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const prevConfirmPidRef = useRef<string | null>(null);
+  const restoreUnwatchFocusPidRef = useRef<string | null>(null);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailRange, setDetailRange] = useState('30D');
@@ -146,6 +154,45 @@ export const CopyTradingView = memo(function CopyTradingView({
   const pendingRemoveRef = useRef<Set<string>>(new Set());
   const pendingUpdateRef = useRef<Set<string>>(new Set());
   const [watchedActionError, setWatchedActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void bridge
+      .onPollerSyncStatus?.((st) => {
+        if (!active || st.source !== 'copy') return;
+        if (st.ok) {
+          setPollerSyncError(null);
+        } else if (st.error) {
+          setPollerSyncError(formatUserErrorZh(st.error, { proxyMode: proxyModeRef.current }));
+        }
+      })
+      .then(
+        (fn) => {
+          if (!active) {
+            fn();
+            return;
+          }
+          unlisten = fn;
+        },
+        () => {},
+      );
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [bridge]);
+
+  useEffect(() => {
+    if (confirmUnwatchPid && confirmUnwatchPid !== prevConfirmPidRef.current) {
+      confirmCancelBtnRef.current?.focus();
+    } else if (!confirmUnwatchPid && restoreUnwatchFocusPidRef.current) {
+      const targetPid = restoreUnwatchFocusPidRef.current;
+      restoreUnwatchFocusPidRef.current = null;
+      unwatchTriggerRefs.current[targetPid]?.focus();
+    }
+    prevConfirmPidRef.current = confirmUnwatchPid;
+  }, [confirmUnwatchPid]);
 
   const lobbyReqSeqRef = useRef(0);
   const detailReqSeqRef = useRef(0);
@@ -462,7 +509,7 @@ export const CopyTradingView = memo(function CopyTradingView({
           <button type="button" data-testid="ct-back-to-list" className="bn-btn-gray" onClick={handleBackToLobby}>
             ← 返回大厅
           </button>
-          <div style={{ marginTop: 24, color: 'var(--color-Sell)' }}>
+          <div role="alert" style={{ marginTop: 24, color: 'var(--color-Sell)' }}>
             获取带单主页失败：{detailError}
           </div>
         </div>
@@ -497,6 +544,7 @@ export const CopyTradingView = memo(function CopyTradingView({
               void openTraderDetail(selectedId, nextRange);
             }}
             watchedRecord={watchedRec}
+            proxyMode={proxyMode}
             onUpsertWatch={async (tier: WatchTier, phoneEnabled: boolean) => {
               try {
                 const nextList = await bridge.upsertWatchedTrader({
@@ -730,7 +778,7 @@ export const CopyTradingView = memo(function CopyTradingView({
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div>
               <div style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
-                收益率 ({cardTimeRange})
+                收益率 ({formatTimeRangeZh(cardTimeRange)})
               </div>
               <div
                 style={{
@@ -785,10 +833,20 @@ export const CopyTradingView = memo(function CopyTradingView({
 
           <div className="ct-card-actions" onClick={(e) => e.stopPropagation()}>
             {isWatched && confirmUnwatchPid === card.portfolio_id ? (
-              <div style={{ display: 'flex', gap: 4 }}>
+              <div
+                style={{ display: 'flex', gap: 4 }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    restoreUnwatchFocusPidRef.current = card.portfolio_id;
+                    setConfirmUnwatchPid(null);
+                  }
+                }}
+              >
                 <button
                   type="button"
                   className="bn-btn-gray"
+                  aria-label={`确认移除 ${card.nickname}`}
                   disabled={Boolean(pendingCardWatchPids[card.portfolio_id])}
                   style={{ height: 34, flex: 1, fontWeight: 600, color: 'var(--color-Sell)', border: '1px solid var(--color-Sell)' }}
                   onClick={() => void handleConfirmUnwatch(card.portfolio_id)}
@@ -796,19 +854,28 @@ export const CopyTradingView = memo(function CopyTradingView({
                   确认移除
                 </button>
                 <button
+                  ref={confirmCancelBtnRef}
                   type="button"
                   className="bn-btn-gray"
+                  aria-label={`取消移除 ${card.nickname}`}
                   disabled={Boolean(pendingCardWatchPids[card.portfolio_id])}
                   style={{ height: 34, padding: '0 8px' }}
-                  onClick={() => setConfirmUnwatchPid(null)}
+                  onClick={() => {
+                    restoreUnwatchFocusPidRef.current = card.portfolio_id;
+                    setConfirmUnwatchPid(null);
+                  }}
                 >
                   取消
                 </button>
               </div>
             ) : (
               <button
+                ref={(el) => {
+                  unwatchTriggerRefs.current[card.portfolio_id] = el;
+                }}
                 type="button"
                 className="bn-btn-gray"
+                aria-label={isWatched ? `已监控 ${card.nickname}，点击取消监控` : `加入监控 ${card.nickname}`}
                 disabled={Boolean(pendingCardWatchPids[card.portfolio_id])}
                 style={{ height: 34, fontWeight: 600 }}
                 onClick={() => void handleToggleCardWatch(card, isWatched)}
@@ -819,6 +886,7 @@ export const CopyTradingView = memo(function CopyTradingView({
             <button
               type="button"
               className="bn-btn-yellow"
+              aria-label={`穿透详情 ${card.nickname}`}
               style={{ height: 34 }}
               onClick={() => void openTraderDetail(card.portfolio_id)}
             >
@@ -952,6 +1020,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                 style={{ width: 320, height: 38, background: 'var(--color-BasicBg)', borderColor: 'var(--color-Line)' }}
               >
                 <input
+                  aria-label="搜索交易员昵称或粘贴带单主页链接或 ID"
                   placeholder="搜索交易员昵称或粘贴带单主页链接或 ID"
                   maxLength={256}
                   value={searchInput}
@@ -1035,6 +1104,33 @@ export const CopyTradingView = memo(function CopyTradingView({
             </div>
           )}
 
+          {pollerSyncError && !lobbyError && (
+            <div
+              role="alert"
+              className="ct-empty-msg ct-error-banner"
+              style={{
+                color: 'var(--color-Sell)',
+                marginBottom: 14,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span>后台监控同步异常：{pollerSyncError}</span>
+              {onOpenNetworkSettings && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={onOpenNetworkSettings}
+                >
+                  打开免梯网络
+                </button>
+              )}
+            </div>
+          )}
+
           {lobbyError && (
             <div
               className="ct-empty-msg ct-error-banner"
@@ -1050,13 +1146,24 @@ export const CopyTradingView = memo(function CopyTradingView({
               }}
             >
               <span>大厅加载异常：{lobbyError}</span>
-              <button
-                type="button"
-                className="bn-tiny-btn"
-                onClick={() => void loadLobby(true)}
-              >
-                重新加载
-              </button>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                {onOpenNetworkSettings && (
+                  <button
+                    type="button"
+                    className="bn-tiny-btn"
+                    onClick={onOpenNetworkSettings}
+                  >
+                    打开免梯网络
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => void loadLobby(true)}
+                >
+                  重新加载
+                </button>
+              </div>
             </div>
           )}
 
@@ -1071,9 +1178,12 @@ export const CopyTradingView = memo(function CopyTradingView({
 
           {loadingLobby && displayedItems.length === 0 && (
             <div aria-busy="true" aria-live="polite">
-              <div className="ct-loading-banner">
-                正在加载公域带单项目，请稍候...
-              </div>
+              <h2 className="ct-section-title" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <span>{sectionTitle}</span>
+                <span style={{ fontSize: 12, fontWeight: 400, color: 'var(--color-SecondaryText)' }}>
+                  正在加载公域带单项目...
+                </span>
+              </h2>
               <div className="ct-cards-grid">
                 {[0, 1, 2, 3].map((idx) => (
                   <div key={idx} className="ct-skeleton-card">
@@ -1084,8 +1194,29 @@ export const CopyTradingView = memo(function CopyTradingView({
                         <div className="ct-skeleton-line" style={{ width: '36%', height: 10 }} />
                       </div>
                     </div>
-                    <div className="ct-skeleton-line" style={{ width: '48%', height: 22 }} />
-                    <div className="ct-skeleton-line" style={{ width: '100%', height: 34 }} />
+                    <div className="ct-card-tags">
+                      <div className="ct-skeleton-line" style={{ width: 64, height: 16 }} />
+                      <div className="ct-skeleton-line" style={{ width: 52, height: 16 }} />
+                    </div>
+                    <div className="ct-card-bottom">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div style={{ display: 'grid', gap: 6 }}>
+                          <div className="ct-skeleton-line" style={{ width: 68, height: 11 }} />
+                          <div className="ct-skeleton-line" style={{ width: 96, height: 24 }} />
+                          <div className="ct-skeleton-line" style={{ width: 78, height: 11 }} />
+                        </div>
+                        <div className="ct-skeleton-line" style={{ width: 92, height: 42 }} />
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6, paddingTop: 10, borderTop: '1px solid var(--color-LineSubtle)' }}>
+                        <div className="ct-skeleton-line" style={{ height: 28 }} />
+                        <div className="ct-skeleton-line" style={{ height: 28 }} />
+                        <div className="ct-skeleton-line" style={{ height: 28 }} />
+                      </div>
+                      <div className="ct-card-actions">
+                        <div className="ct-skeleton-line" style={{ height: 34 }} />
+                        <div className="ct-skeleton-line" style={{ height: 34 }} />
+                      </div>
+                    </div>
                   </div>
                 ))}
               </div>

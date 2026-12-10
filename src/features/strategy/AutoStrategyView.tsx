@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
-import { interactiveRowProps } from '../../design-system/a11y';
+import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
 import { HelpTip } from '../../design-system/HelpTip';
 import {
   formatLocaleNumber,
@@ -60,6 +60,7 @@ interface AutoStrategyViewProps {
   ) => void;
   backtestSyncSeq?: number;
   proxyMode?: ProxyMode;
+  onOpenNetworkSettings?: () => void;
 }
 
 const PRESET_OPTIONS: { id: StrategyPreset; name: string; desc: string }[] = [
@@ -245,6 +246,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   onBacktestPatch,
   backtestSyncSeq = 0,
   proxyMode,
+  onOpenNetworkSettings,
 }: AutoStrategyViewProps) {
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
@@ -734,7 +736,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       stateUpdatedAtMsRef.current = Date.now();
       setState(next);
       syncConfigDrafts(next.config);
-      setStatusMessage('已触发紧急一键全平 (Kill Switch)，所有模拟/Testnet 仓位已清仓并停止托管');
+      setStatusMessage('已触发紧急一键全平，所有模拟/Testnet 仓位已清仓并停止托管');
     } catch (err) {
       if (!mountedRef.current || seq !== strategyReqSeq.current) return;
       setErrorMessage(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
@@ -852,9 +854,17 @@ export const AutoStrategyView = memo(function AutoStrategyView({
   return (
     <div className="as-container">
       {/* Top Sub-Tab Switcher: Quant/Event-Driven vs On-Chain Meme Radar */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+      <div
+        role="tablist"
+        aria-label="策略模块切换"
+        onKeyDown={handleTablistKeyDown}
+        style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}
+      >
         <button
           type="button"
+          role="tab"
+          aria-selected={strategyTab === 'quant'}
+          tabIndex={strategyTab === 'quant' ? 0 : -1}
           onClick={() => setStrategyTab('quant')}
           style={{
             padding: '7px 14px',
@@ -871,6 +881,9 @@ export const AutoStrategyView = memo(function AutoStrategyView({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={strategyTab === 'meme'}
+          tabIndex={strategyTab === 'meme' ? 0 : -1}
           onClick={() => setStrategyTab('meme')}
           style={{
             padding: '7px 14px',
@@ -888,7 +901,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       </div>
 
       {strategyTab === 'meme' ? (
-        <MemeRadarTab bridge={bridge} />
+        <MemeRadarTab
+          bridge={bridge}
+          proxyMode={proxyMode}
+          onOpenNetworkSettings={onOpenNetworkSettings}
+        />
       ) : (
         <>
           {/* Top Safety Banner & Kill Switch */}
@@ -955,7 +972,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               cursor: 'pointer',
             }}
           >
-            紧急一键全平 (Kill Switch)
+            紧急一键全平
           </button>
           <HelpTip
             label="紧急全平熔断 (Kill Switch)"
@@ -999,6 +1016,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
       {(statusMessage || errorMessage) && (
         <div
           role={errorMessage ? 'alert' : 'status'}
+          aria-live={errorMessage ? undefined : 'polite'}
           style={{
             padding: '8px 12px',
             borderRadius: 6,
@@ -1006,9 +1024,23 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             background: errorMessage ? 'var(--color-DepthSellBg)' : 'var(--color-DepthBuyBg)',
             color: errorMessage ? 'var(--color-Sell)' : 'var(--color-Buy)',
             border: `1px solid ${errorMessage ? 'var(--color-Sell)' : 'var(--color-Buy)'}`,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            flexWrap: 'wrap',
           }}
         >
-          {errorMessage ?? statusMessage}
+          <span>{errorMessage ?? statusMessage}</span>
+          {errorMessage && onOpenNetworkSettings && (
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              onClick={onOpenNetworkSettings}
+            >
+              打开免梯网络
+            </button>
+          )}
         </div>
       )}
 
@@ -1315,6 +1347,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
               <button
                 type="button"
                 className="bn-tiny-btn"
+                aria-expanded={showApiConfig}
+                aria-controls="as-api-config-panel"
                 onClick={() => setShowApiConfig((v) => !v)}
               >
                 {showApiConfig ? '收起 Testnet & AI 密钥配置' : '配置 Testnet API 与 AI 过滤'}
@@ -1599,13 +1633,14 @@ export const AutoStrategyView = memo(function AutoStrategyView({
           </div>
 
           {showApiConfig && (
-            <div className="as-api-grid">
+            <div id="as-api-config-panel" className="as-api-grid">
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
                 <div style={{ fontWeight: 700, overflowWrap: 'anywhere' }}>
                   Binance Futures Testnet API（加密存储：{formatSecretStatusLabel(secretStatus?.binance_testnet_api_key_masked)}）
                 </div>
                 <input
                   type="password"
+                  aria-label="Testnet API Key"
                   placeholder="输入 Testnet API Key（仅测试网）"
                   value={tnKeyInput}
                   onChange={(e) => setTnKeyInput(e.target.value)}
@@ -1613,6 +1648,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 />
                 <input
                   type="password"
+                  aria-label="Testnet API Secret"
                   placeholder="输入 Testnet API Secret"
                   value={tnSecInput}
                   onChange={(e) => setTnSecInput(e.target.value)}
@@ -1638,7 +1674,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   </button>
                 </div>
                 {tnTestResult && (
-                  <div style={{ color: 'var(--color-SecondaryText)', overflowWrap: 'anywhere' }}>{tnTestResult}</div>
+                  <div role="status" aria-live="polite" style={{ color: 'var(--color-SecondaryText)', overflowWrap: 'anywhere' }}>{tnTestResult}</div>
                 )}
               </div>
 
@@ -1660,6 +1696,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 </label>
                 <input
                   type="text"
+                  aria-label="AI 接口地址"
                   placeholder="接口地址，例如 https://api.openai.com/v1/chat/completions"
                   value={draftConfig.ai_filter.endpoint_url}
                   onChange={(e) => {
@@ -1674,6 +1711,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <input
                     type="text"
+                    aria-label="AI 模型名称"
                     placeholder="模型名称，例如 gpt-4o-mini"
                     value={draftConfig.ai_filter.model}
                     onChange={(e) => {
@@ -1687,7 +1725,8 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   />
                   <input
                     type="password"
-                    placeholder={`AI Key (${formatSecretStatusLabel(secretStatus?.ai_filter_api_key_masked)})`}
+                    aria-label="AI 密钥"
+                    placeholder={`AI 密钥 (${formatSecretStatusLabel(secretStatus?.ai_filter_api_key_masked)})`}
                     value={aiKeyInput}
                     onChange={(e) => setAiKeyInput(e.target.value)}
                     style={{ flex: '1 1 130px', minWidth: 0, background: 'var(--color-Input)', color: 'var(--color-PrimaryText)', border: '1px solid var(--color-Line)', borderRadius: 4, padding: '6px 8px' }}
@@ -1709,7 +1748,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             </span>
           </div>
           {portfolio?.circuit_breaker_reason && (
-            <div style={{ fontSize: 12, color: 'var(--color-Sell)', marginBottom: 8 }}>
+            <div role="alert" style={{ fontSize: 12, color: 'var(--color-Sell)', marginBottom: 8 }}>
               熔断告警：{portfolio.circuit_breaker_reason}
             </div>
           )}

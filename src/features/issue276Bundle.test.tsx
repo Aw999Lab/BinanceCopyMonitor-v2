@@ -307,10 +307,16 @@ describe('Bundle regression tests (#276, #294, #304, #268, #287, #323)', () => {
         onSelectTraderForFutures={vi.fn()}
       />,
     );
-    const watchedBtn = await screen.findByRole('button', { name: '已监控' });
+    const watchedBtn = await screen.findByRole('button', { name: /^已监控/ });
     await user.click(watchedBtn);
     expect(removeSpy).not.toHaveBeenCalled();
-    const confirmBtn = await screen.findByRole('button', { name: '确认移除' });
+    const cancelBtn = await screen.findByRole('button', { name: /^取消移除/ });
+    expect(cancelBtn).toHaveFocus();
+    await user.keyboard('{Escape}');
+    const restoredWatchedBtn = await screen.findByRole('button', { name: /^已监控/ });
+    expect(restoredWatchedBtn).toHaveFocus();
+    await user.click(restoredWatchedBtn);
+    const confirmBtn = await screen.findByRole('button', { name: /^确认移除/ });
     await user.click(confirmBtn);
     expect(removeSpy).toHaveBeenCalledWith(firstPid);
   }, 15000);

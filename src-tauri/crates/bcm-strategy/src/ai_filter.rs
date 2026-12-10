@@ -197,6 +197,39 @@ pub async fn evaluate_with_ai_context_with_proxy(
     parse_ai_completion_json(&root)
 }
 
+fn extract_ai_json_value(content: &str) -> Option<Value> {
+    let trimmed = content.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+
+    // Extract from Markdown fenced code block (` ```json ... ``` ` or ` ``` ... ``` `, any case)
+    if let Some(fence_start) = trimmed.find("```") {
+        let after_fence = &trimmed[fence_start + 3..];
+        let body_start = after_fence
+            .find('\n')
+            .map(|nl| nl + 1)
+            .unwrap_or(0);
+        let rest = &after_fence[body_start..];
+        if let Some(fence_end) = rest.find("```") {
+            let block = rest[..fence_end].trim();
+            if let Ok(v) = serde_json::from_str::<Value>(block) {
+                return Some(v);
+            }
+        }
+    }
+
+    // Fallback: extract outermost JSON object `{ ... }` when wrapped in prose
+    if let (Some(open_idx), Some(close_idx)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if close_idx > open_idx {
+            if let Ok(v) = serde_json::from_str::<Value>(&trimmed[open_idx..=close_idx]) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 pub fn parse_ai_completion_json(root: &Value) -> AiVerdict {
     let content = root
         .get("choices")
@@ -206,40 +239,49 @@ pub fn parse_ai_completion_json(root: &Value) -> AiVerdict {
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let trimmed = content
-        .trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim();
-
-    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-        let decision = match parsed
+    if let Some(parsed) = extract_ai_json_value(content) {
+        let raw_decision = parsed
             .get("decision")
             .and_then(|v| v.as_str())
-            .unwrap_or("Allow")
-            .trim()
-        {
-            "Reject" => AiDecision::Reject,
-            "ReduceHalf" => AiDecision::ReduceHalf,
-            _ => AiDecision::Allow,
+            .map(str::trim)
+            .unwrap_or("");
+        let (decision, used_fallback, fallback_note) = match raw_decision.to_ascii_lowercase().as_str() {
+            "reject" | "block" | "deny" | "refuse" => (AiDecision::Reject, false, None),
+            "reducehalf" | "reduce_half" | "reduce-half" | "reduce half" => {
+                (AiDecision::ReduceHalf, false, None)
+            }
+            "allow" | "approve" | "pass" => (AiDecision::Allow, false, None),
+            other => (
+                AiDecision::ReduceHalf,
+                true,
+                Some(if other.is_empty() {
+                    "AI 响应缺少 decision 字段，保守降级减半仓位".to_string()
+                } else {
+                    format!("AI 判决无法识别 ({raw_decision})，保守降级减半仓位")
+                }),
+            ),
         };
         let confidence = parsed
             .get("confidence")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.5)
             .clamp(0.0, 1.0);
-        let reason = parsed
+        let base_reason = parsed
             .get("reason")
             .and_then(|v| v.as_str())
             .unwrap_or("AI 过滤评估完成")
             .trim()
             .to_string();
+        let reason = match fallback_note {
+            Some(note) if base_reason.is_empty() || base_reason == "AI 过滤评估完成" => note,
+            Some(note) => format!("{note}：{base_reason}"),
+            None => base_reason,
+        };
         return AiVerdict {
             decision,
             confidence,
             reason,
-            used_fallback: false,
+            used_fallback,
         };
     }
 
@@ -403,5 +445,52 @@ mod tests {
         assert_eq!(verdict.decision, AiDecision::Reject);
         assert!(!verdict.used_fallback);
         assert_eq!(verdict.reason, "代理链路验证拦截");
+    }
+
+    #[test]
+    fn test_parse_ai_completion_json_fenced_markdown_case_variants_and_unknown_fallback() {
+        let fenced_reject = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "分析如下：\n```JSON\n{\"decision\":\"REJECT\",\"confidence\":0.88,\"reason\":\"反向假突破\"}\n```\n请谨慎。"
+                }
+            }]
+        });
+        let v1 = parse_ai_completion_json(&fenced_reject);
+        assert_eq!(v1.decision, AiDecision::Reject);
+        assert!(!v1.used_fallback);
+
+        let block_variant = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "{\"decision\":\"Block\",\"confidence\":0.8,\"reason\":\"波动剧烈\"}"
+                }
+            }]
+        });
+        let v2 = parse_ai_completion_json(&block_variant);
+        assert_eq!(v2.decision, AiDecision::Reject);
+        assert!(!v2.used_fallback);
+
+        let half_variant = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "{\"decision\":\"reduce_half\",\"confidence\":0.6,\"reason\":\"减半\"}"
+                }
+            }]
+        });
+        let v3 = parse_ai_completion_json(&half_variant);
+        assert_eq!(v3.decision, AiDecision::ReduceHalf);
+        assert!(!v3.used_fallback);
+
+        let unknown_verdict = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "{\"decision\":\"Maybe\",\"confidence\":0.4,\"reason\":\"观望\"}"
+                }
+            }]
+        });
+        let v4 = parse_ai_completion_json(&unknown_verdict);
+        assert!(v4.used_fallback, "unrecognized decision must flag used_fallback=true");
+        assert_ne!(v4.decision, AiDecision::Allow, "unrecognized decision must not fail-open as Allow");
     }
 }

@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
 import { HelpTip } from '../../design-system/HelpTip';
-import { handleTablistKeyDown } from '../../design-system/a11y';
+import { handleTablistKeyDown, interactiveRowProps } from '../../design-system/a11y';
 import type {
   AnomalyKind,
   AnomalyRuleConfig,
@@ -74,6 +74,7 @@ interface AnomalyRadarProps {
   getCachedDerivatives?: (sym: string) => { overview: DerivativesOverview; updatedAtMs: number } | undefined;
   onCacheDerivatives?: (sym: string, entry: { overview: DerivativesOverview; updatedAtMs: number }) => void;
   proxyMode?: ProxyMode;
+  onOpenNetworkSettings?: () => void;
 }
 
 const ANOMALY_DERIV_CACHE_TTL_MS = 15_000;
@@ -195,8 +196,7 @@ function FundingLeaderboardCard({
               return (
                 <tr
                   key={item.symbol}
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => onSelectSymbol(item.symbol)}
+                  {...interactiveRowProps(`切换雷达至 ${item.symbol}`, () => onSelectSymbol(item.symbol))}
                 >
                   <td>
                     <button
@@ -407,13 +407,16 @@ function getLiqStreamBadgeMeta(
   return { text: `已连通 (${route}) · 实时收包中`, color: 'var(--color-Buy)' };
 }
 
-function getLiqTapeEmptyMessage(status: AnomalyWsStatus | null): string {
+function getLiqTapeEmptyMessage(status: AnomalyWsStatus | null, proxyMode?: ProxyMode): string {
   if (!status) {
     return '正在检测全市场强平实时流连接状态...';
   }
   const route = status.using_proxy ? '代理' : '直连';
   if (!status.connected) {
-    return `强平实时流未连接${status.last_error ? `（${status.last_error}）` : ''}，正在自动切换节点重试。`;
+    const errText = status.last_error
+      ? formatUserErrorZh(status.last_error, { proxyMode })
+      : '';
+    return `强平实时流未连接${errText ? `（${errText}）` : ''}，正在自动切换节点重试。`;
   }
   if (status.total_frames === 0) {
     return `已接入 ${status.active_endpoint || '行情通道'}（${route}），暂未收到任何行情帧，正在等待数据或自动切换备用节点...`;
@@ -776,6 +779,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
   getCachedDerivatives,
   onCacheDerivatives,
   proxyMode,
+  onOpenNetworkSettings,
 }: AnomalyRadarProps) {
   const proxyModeRef = useRef(proxyMode);
   proxyModeRef.current = proxyMode;
@@ -1242,7 +1246,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           : `已添加 ${cleanSym} 点位预警（满足条件即刻弹窗${rulePhone ? '并拨打语音电话' : ''}）`,
       );
     } catch (err) {
-      setRuleStatusMsg(`保存失败：${formatUserErrorZh(err)}`);
+      setRuleStatusMsg(`保存失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     }
   };
 
@@ -1264,7 +1268,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           : `已暂停 ${rule.symbol} 点位预警（规则已保留，可随时恢复）`,
       );
     } catch (err) {
-      setRuleStatusMsg(`更新失败：${formatUserErrorZh(err)}`);
+      setRuleStatusMsg(`更新失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     } finally {
       setBusyRuleId((curr) => (curr === rule.id ? null : curr));
     }
@@ -1278,7 +1282,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       onRefreshRules(next);
       setRuleStatusMsg(`已删除 ${rule.symbol} 点位预警`);
     } catch (err) {
-      setRuleStatusMsg(`删除失败：${formatUserErrorZh(err)}`);
+      setRuleStatusMsg(`删除失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     } finally {
       setBusyRuleId((curr) => (curr === rule.id ? null : curr));
     }
@@ -1304,7 +1308,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
       onRefreshConfig(saved);
       setRuleStatusMsg('短线精灵异动阈值与防骚扰冷却参数已生效并持久化');
     } catch (err) {
-      setRuleStatusMsg(`阈值保存失败：${formatUserErrorZh(err)}`);
+      setRuleStatusMsg(`阈值保存失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     }
   };
 
@@ -1334,6 +1338,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             <button
               key={sym}
               type="button"
+              aria-pressed={symbol === sym}
               className={`bn-pill-tab num ${symbol === sym ? 'active' : ''}`}
               onClick={() => selectSymbol(sym)}
             >
@@ -1344,6 +1349,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
           <div style={{ display: 'flex', gap: 4 }}>
             <div className="bn-field num" style={{ width: 148, height: 28, padding: '0 10px' }}>
               <input
+                aria-label="自定义合约代码"
                 placeholder="合约如 XRPUSDT"
                 value={customSymbol}
                 onChange={(e) => {
@@ -1370,11 +1376,19 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', gap: 4 }}>
+          <div
+            role="tablist"
+            aria-label="持仓指标周期"
+            onKeyDown={handleTablistKeyDown}
+            style={{ display: 'flex', gap: 4 }}
+          >
             {PERIODS.map((p) => (
               <button
                 key={p}
                 type="button"
+                role="tab"
+                aria-selected={period === p}
+                tabIndex={period === p ? 0 : -1}
                 className={`bn-pill-tab num ${period === p ? 'active' : ''}`}
                 onClick={() => setPeriod(p)}
               >
@@ -1459,6 +1473,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
       {loadError && (
         <div
+          role="alert"
           style={{
             marginTop: 12,
             padding: '10px 14px',
@@ -1466,9 +1481,32 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
             border: '1px solid var(--color-Sell)',
             background: 'var(--color-DepthSellBg)',
             color: 'var(--color-PrimaryText)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
           }}
         >
-          拉取 {symbol} 衍生品指标失败：{loadError}
+          <span>拉取 {symbol} 衍生品指标失败：{loadError}</span>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            {onOpenNetworkSettings && (
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                onClick={onOpenNetworkSettings}
+              >
+                打开免梯网络
+              </button>
+            )}
+            <button
+              type="button"
+              className="bn-tiny-btn"
+              onClick={() => void fetchOverview(symbol, period)}
+            >
+              重试
+            </button>
+          </div>
         </div>
       )}
 
@@ -1714,18 +1752,58 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   </div>
                 ) : (
                   <div
+                    aria-busy={loading || undefined}
                     style={{
-                      padding: '18px 12px',
-                      borderRadius: 6,
-                      border: '1px dashed var(--color-Line)',
-                      textAlign: 'center',
-                      color: 'var(--color-TertiaryText)',
-                      fontSize: 12,
+                      minHeight: 330,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      justifyContent: loading ? 'space-between' : 'center',
+                      gap: 6,
                     }}
                   >
-                    {loading
-                      ? `正在拉取 ${symbol} 持仓量与多空筹码估算清算磁吸区...`
-                      : `暂无 ${symbol} 清算磁吸估算数据，可点击上方「立即刷新」重试`}
+                    {loading ? (
+                      <>
+                        {[0, 1, 2, 3].map((i) => (
+                          <div
+                            key={`skel-short-${i}`}
+                            className="ct-skeleton-line"
+                            style={{ height: 30, borderRadius: 6 }}
+                          />
+                        ))}
+                        <div
+                          style={{
+                            padding: '6px 12px',
+                            borderRadius: 6,
+                            border: '1px dashed var(--color-PrimaryYellow)',
+                            color: 'var(--color-PrimaryYellow)',
+                            fontSize: 12,
+                            textAlign: 'center',
+                          }}
+                        >
+                          正在拉取 {symbol} 持仓量与多空筹码估算清算磁吸区...
+                        </div>
+                        {[0, 1, 2, 3].map((i) => (
+                          <div
+                            key={`skel-long-${i}`}
+                            className="ct-skeleton-line"
+                            style={{ height: 30, borderRadius: 6 }}
+                          />
+                        ))}
+                      </>
+                    ) : (
+                      <div
+                        style={{
+                          padding: '18px 12px',
+                          borderRadius: 6,
+                          border: '1px dashed var(--color-Line)',
+                          textAlign: 'center',
+                          color: 'var(--color-TertiaryText)',
+                          fontSize: 12,
+                        }}
+                      >
+                        暂无 {symbol} 清算磁吸估算数据，可点击上方「立即刷新」重试
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1904,8 +1982,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                         return (
                           <tr
                             key={`${liq.symbol}-${liq.timestamp_ms}-${idx}`}
-                            style={{ cursor: 'pointer' }}
-                            onClick={() => selectSymbol(liq.symbol)}
+                            {...interactiveRowProps(`切换雷达至 ${liq.symbol}`, () => selectSymbol(liq.symbol))}
                           >
                             <td>{formatTimeZh(liq.timestamp_ms)}</td>
                             <td>
@@ -1961,7 +2038,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                       {mergedLiqs.length === 0 && (
                         <tr>
                           <td colSpan={onJumpToFuturesChart ? 6 : 5} style={{ color: 'var(--color-TertiaryText)' }}>
-                            {getLiqTapeEmptyMessage(effectiveWsStatus)}
+                            {getLiqTapeEmptyMessage(effectiveWsStatus, proxyMode)}
                           </td>
                         </tr>
                       )}
@@ -1984,7 +2061,12 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 </button>
               </div>
 
-              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+              <div
+                role="tablist"
+                aria-label="短线精灵异动筛选"
+                onKeyDown={handleTablistKeyDown}
+                style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}
+              >
                 {(
                   [
                     ['ALL', '全部'],
@@ -1997,6 +2079,9 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   <button
                     key={k}
                     type="button"
+                    role="tab"
+                    aria-selected={elfFilter === k}
+                    tabIndex={elfFilter === k ? 0 : -1}
                     className={`bn-pill-tab ${elfFilter === k ? 'active' : ''}`}
                     onClick={() => setElfFilter(k)}
                   >
@@ -2133,6 +2218,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
             {!voicePhoneEnabled && (
               <div
+                role="status"
+                aria-live="polite"
                 style={{
                   padding: '10px 12px',
                   borderRadius: 8,
@@ -2161,6 +2248,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
 
             {ruleStatusMsg && (
               <div
+                role="status"
+                aria-live="polite"
                 style={{
                   padding: '8px 12px',
                   borderRadius: 6,
