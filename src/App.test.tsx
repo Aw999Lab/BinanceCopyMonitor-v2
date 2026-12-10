@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import { buildDemoMemeRadarState } from './bridge/demoFixtures';
+import { buildDemoMemeRadarState, buildDemoStrategyState } from './bridge/demoFixtures';
 import type { BcmBridge, DerivativesOverview } from './bridge/types';
 import { SquareView } from './features/square/SquareView';
 import { AlertOverlayApp } from './windows/alert-overlay/AlertOverlayApp';
@@ -837,7 +837,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       memeState = { ...memeState, last_scan_ms: 1796540005000, last_error: null };
       return structuredClone(memeState);
     }),
-    paperSnipeGoldenDog: vi.fn().mockImplementation(async (tokenAddress: string) => {
+    paperSnipeGoldenDog: vi.fn().mockImplementation(async (tokenAddress: string, _chain?: string) => {
       const cand = memeState.candidates.find(
         (c) => c.token_address.toLowerCase() === tokenAddress.toLowerCase(),
       );
@@ -857,6 +857,8 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
         realized_usdt: 0,
         doubled_principal_out: false,
         stop_loss_price_usd: cand.price_usd * 0.65,
+        buy_tax_pct: cand.audit.buy_tax_pct ?? 0,
+        sell_tax_pct: cand.audit.sell_tax_pct ?? 0,
         unrealized_pnl_usdt: -0.99,
         unrealized_pnl_pct: -1.97,
         dex_url: cand.dex_url,
@@ -864,6 +866,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       };
       memeState = {
         ...memeState,
+        last_error: null,
         portfolio: {
           ...memeState.portfolio,
           cash_usdt: memeState.portfolio.cash_usdt - pos.cost_usdt,
@@ -920,6 +923,7 @@ function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
       return structuredClone(memeState);
     }),
     onMemeRadarUpdated: vi.fn().mockResolvedValue(() => {}),
+    openExternalUrl: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   };
 }
@@ -1000,7 +1004,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     );
   });
 
-  it('switches to 5-tab Binance Mobile bottom bar on < 768px Android viewport', async () => {
+  it('switches to 6-tab Binance Mobile bottom bar on < 768px Android viewport', async () => {
+    const user = userEvent.setup();
     const origMatchMedia = window.matchMedia;
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
       matches: query === '(max-width: 767px)',
@@ -1016,15 +1021,23 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     try {
       const bridge = createMockBridge();
       render(<App bridge={bridge} />);
+      const nav = await screen.findByRole('navigation', { name: '手机端底部导航' });
+      expect(within(nav).getByRole('button', { name: '数据与异动' })).toBeInTheDocument();
+      expect(within(nav).getByRole('button', { name: '跟单交易' })).toBeInTheDocument();
+      expect(within(nav).getByRole('button', { name: '合约' })).toBeInTheDocument();
+      const strategyTab = within(nav).getByRole('button', { name: 'AI 策略' });
+      expect(strategyTab).toBeInTheDocument();
+      expect(within(nav).getByRole('button', { name: '广场' })).toBeInTheDocument();
+      expect(within(nav).getByRole('button', { name: '学院' })).toBeInTheDocument();
+
+      await user.click(strategyTab);
       await waitFor(() => {
-        expect(screen.getByRole('navigation', { name: '手机端底部导航' })).toBeInTheDocument();
+        expect(document.body.getAttribute('data-section')).toBe('strategy');
       });
-      expect(screen.getByRole('button', { name: '数据与异动' })).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: '跟单交易' })).toBeInTheDocument();
     } finally {
       window.matchMedia = origMatchMedia;
     }
-  });
+  }, 15000);
 
   it('shows truthful connecting/offline state without fake 96,420.5 prices when ticks are empty and endpoints fail', async () => {
     const bridge = createMockBridge({
@@ -6920,8 +6933,36 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     await user.click(snipeBtns[0]);
     expect(bridge.paperSnipeGoldenDog).toHaveBeenCalledWith(
       '7xKpDemoGoldenDogSolMint111111111111111111',
+      'solana',
     );
     expect(await screen.findByText(/3\. 土狗模拟持仓 \(1\)/)).toBeInTheDocument();
+
+    const dexButtons = screen.getAllByRole('button', { name: 'DexScreener ↗' });
+    await user.click(dexButtons[0]);
+    expect(bridge.openExternalUrl).toHaveBeenCalledWith(
+      'https://dexscreener.com/solana/pair-golddog-sol',
+    );
+
+    // Invalid reset capital input must show validation error and NOT silently reset to 20U
+    const resetCapInput = screen.getByLabelText('链上金狗模拟盘初始资金');
+    await user.clear(resetCapInput);
+    await user.type(resetCapInput, '5');
+    await user.click(screen.getByRole('button', { name: '重置模拟盘' }));
+    expect(await screen.findByText(/超出允许范围/)).toBeInTheDocument();
+    expect(bridge.resetPaperMemePortfolio).not.toHaveBeenCalled();
+
+    // FDV range inputs save cleanly
+    const minFdvInput = screen.getByLabelText('最低 FDV (USD)');
+    await user.clear(minFdvInput);
+    await user.type(minFdvInput, '45000');
+    await user.click(screen.getByRole('button', { name: '保存扫链配置' }));
+    await waitFor(() => {
+      expect(bridge.saveMemeSniperConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          min_fdv_usd: 45000,
+        }),
+      );
+    });
 
     await user.click(screen.getByRole('button', { name: '立即模拟卖出' }));
     expect(bridge.closePaperMemePosition).toHaveBeenCalled();
@@ -7001,10 +7042,10 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       expect(within(drawer).getByRole('button', { name: '立即在线更新并重启' })).toBeInTheDocument();
     });
 
-    // Release link is clickable & safe
-    const releaseLink = within(drawer).getByRole('link', { name: '前往 GitHub Releases 下载' });
-    expect(releaseLink).toHaveAttribute(
-      'href',
+    // Release link is clickable & routed through controlled openExternalUrl
+    const releaseBtn = within(drawer).getByRole('button', { name: '前往 GitHub Releases 下载' });
+    await user.click(releaseBtn);
+    expect(bridge.openExternalUrl).toHaveBeenCalledWith(
       'https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.2.0',
     );
 
@@ -7215,5 +7256,36 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(screen.getByLabelText('AI 接口地址')).toBeInTheDocument();
     expect(screen.getByLabelText('AI 模型名称')).toBeInTheDocument();
     expect(screen.getByLabelText('AI 密钥')).toBeInTheDocument();
+  }, 15000);
+
+  it('refreshes strategy state after Kill Switch failure in AutoStrategyView (#362)', async () => {
+    const user = userEvent.setup();
+    const initialState = buildDemoStrategyState();
+    const partialRefreshedState = {
+      ...initialState,
+      portfolio: {
+        ...initialState.portfolio,
+        kill_switch_triggered: true,
+        circuit_breaker_reason: 'Testnet 平仓部分失败',
+      },
+    };
+    const getStrategyState = vi
+      .fn()
+      .mockResolvedValueOnce(initialState)
+      .mockResolvedValueOnce(partialRefreshedState);
+    const bridge = createMockBridge({
+      getStrategyState,
+      triggerStrategyKillSwitch: vi.fn().mockRejectedValue(new Error('SOLUSDT 平仓失败')),
+    });
+    render(<App bridge={bridge} />);
+
+    await user.click(await screen.findByRole('button', { name: 'AI 策略' }));
+    const killBtn = await screen.findByRole('button', { name: '紧急一键全平' });
+    await user.click(killBtn);
+
+    expect(await screen.findByText(/SOLUSDT 平仓失败/)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(getStrategyState).toHaveBeenCalledTimes(2);
+    });
   }, 15000);
 });

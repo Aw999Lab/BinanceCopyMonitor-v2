@@ -1,12 +1,14 @@
 use bcm_binance::personal_api::sign_hmac_sha256_hex;
 use bcm_binance::{ProxyHttpClients, SharedProxyHttpClient};
 use bcm_core::{
-    default_symbol_trade_spec, quantize_to_step, PositionSideLabel, ProxyMode, SymbolTradeSpec,
+    default_symbol_trade_spec, effective_precision, quantize_to_step, PositionSideLabel, ProxyMode,
+    SymbolTradeSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
@@ -31,6 +33,7 @@ pub struct TestnetPosition {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
+#[serde(default)]
 pub struct TestnetOrderReceipt {
     pub symbol: String,
     pub client_order_id: String,
@@ -38,8 +41,25 @@ pub struct TestnetOrderReceipt {
     pub entry_order_id: i64,
     #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
     pub stop_order_id: Option<i64>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
+    pub tp_order_id: Option<i64>,
     pub executed_qty: f64,
     pub avg_price: f64,
+}
+
+impl Default for TestnetOrderReceipt {
+    fn default() -> Self {
+        Self {
+            symbol: String::new(),
+            client_order_id: String::new(),
+            entry_order_id: 0,
+            stop_order_id: None,
+            tp_order_id: None,
+            executed_qty: 0.0,
+            avg_price: 0.0,
+        }
+    }
 }
 
 /// Structured failure variants for Testnet order/stop workflows so callers know whether
@@ -52,6 +72,7 @@ pub enum TestnetOrderError {
         entry_order_id: i64,
         stop_error: String,
         close_order_id: Option<i64>,
+        close_avg_price: Option<String>,
     },
     StopRejectedCompensationFailed {
         entry_order_id: i64,
@@ -69,6 +90,7 @@ impl fmt::Display for TestnetOrderError {
                 entry_order_id,
                 stop_error,
                 close_order_id,
+                ..
             } => write!(
                 f,
                 "Testnet 保护止损单(STOP_MARKET)失败 ({stop_error})，已立即对该标的补偿平仓 (entryId={entry_order_id}, closeId={close_order_id:?})"
@@ -87,25 +109,37 @@ impl fmt::Display for TestnetOrderError {
 
 impl std::error::Error for TestnetOrderError {}
 
-/// Signed Testnet market order + STOP_MARKET protective order payload.
+/// Signed Testnet market order + STOP_MARKET (+ optional TAKE_PROFIT_MARKET) protective order payload.
 pub struct TestnetOrderRequest<'a> {
     pub symbol: &'a str,
     pub side: PositionSideLabel,
     pub qty: f64,
     pub stop_price: f64,
+    pub take_profit_price: Option<f64>,
     pub client_order_id: &'a str,
     pub spec: Option<&'a SymbolTradeSpec>,
 }
 
 struct PreparedOrderParams<'a> {
     sym_upper: String,
+    side: PositionSideLabel,
     spec: SymbolTradeSpec,
     qty_str: String,
     quantized_qty: f64,
     stop_price_str: String,
+    tp_price_str: Option<String>,
     order_side: &'static str,
     stop_side: &'static str,
     authoritative_spec: Option<&'a SymbolTradeSpec>,
+}
+
+impl PreparedOrderParams<'_> {
+    fn position_side_str(&self) -> &'static str {
+        match self.side {
+            PositionSideLabel::Long => "LONG",
+            PositionSideLabel::Short => "SHORT",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -147,6 +181,11 @@ pub struct TestnetBalanceInfo {
 pub struct TestnetExecutor {
     base_url: String,
     clients: ProxyHttpClients,
+    is_loopback: bool,
+    /// 0 = unknown, 1 = one-way, 2 = hedge (dualSidePosition=true)
+    position_mode: AtomicU8,
+    time_offset_ms: AtomicI64,
+    time_synced: AtomicBool,
 }
 
 impl TestnetExecutor {
@@ -168,9 +207,8 @@ impl TestnetExecutor {
         let parsed = reqwest::Url::parse(&base)
             .map_err(|e| format!("Testnet URL 格式错误: {e}"))?;
         let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-        let allowed = host == "testnet.binancefuture.com"
-            || host == "127.0.0.1"
-            || host == "localhost";
+        let is_loopback = host == "127.0.0.1" || host == "localhost";
+        let allowed = host == "testnet.binancefuture.com" || is_loopback;
         if !allowed {
             return Err(format!(
                 "安全拦截：TestnetExecutor 拒绝连接非测试网域名 ({host})，实盘资金已被硬隔离"
@@ -189,11 +227,40 @@ impl TestnetExecutor {
         Ok(Self {
             base_url: base,
             clients,
+            is_loopback,
+            position_mode: AtomicU8::new(0),
+            time_offset_ms: AtomicI64::new(0),
+            time_synced: AtomicBool::new(false),
         })
     }
 
     pub fn proxy_mode(&self) -> &ProxyMode {
         self.clients.proxy_mode()
+    }
+
+    async fn sync_server_time(&self) -> Result<(), String> {
+        let url = format!("{}/fapi/v1/time", self.base_url);
+        let resp = self
+            .clients
+            .send_request_with_fallback(&url, |c| c.get(&url).timeout(Duration::from_secs(3)))
+            .await
+            .map_err(|e| format!("Testnet 校时请求失败: {}", e.without_url()))?;
+        if !resp.status().is_success() {
+            return Err(format!("Testnet 校时 HTTP {}", resp.status()));
+        }
+        let json: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Testnet 校时响应解析失败: {}", e.without_url()))?;
+        if let Some(srv_ms) = json.get("serverTime").and_then(|v| v.as_i64()) {
+            let local_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            self.time_offset_ms.store(srv_ms - local_ms, Ordering::Relaxed);
+            self.time_synced.store(true, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     async fn signed_request(
@@ -209,46 +276,126 @@ impl TestnetExecutor {
         if key.is_empty() || secret.is_empty() {
             return Err("请先配置 Binance Futures Testnet API Key 与 Secret".into());
         }
-        let build_signed_url = || {
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-
-            let mut query_parts: Vec<String> = params
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            query_parts.push("recvWindow=5000".into());
-            query_parts.push(format!("timestamp={now_ms}"));
-            let query = query_parts.join("&");
-            let sig = sign_hmac_sha256_hex(secret, &query);
-            format!("{}{path}?{query}&signature={sig}", self.base_url)
-        };
-        let url = build_signed_url();
-
-        let resp = self
-            .clients
-            .send_request_with_fallback(&url, |c| {
-                let fresh_url = build_signed_url();
-                c.request(method.clone(), &fresh_url).header("X-MBX-APIKEY", key)
-            })
-            .await
-            .map_err(|e| format!("Testnet 请求失败: {}", e.without_url()))?;
-
-        let status = resp.status();
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Testnet 返回体解析失败 ({status}): {}", e.without_url()))?;
-        if !status.is_success() {
-            let msg = body
-                .get("msg")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error");
-            return Err(format!("Testnet HTTP {status}: {msg}"));
+        if !self.is_loopback && !self.time_synced.load(Ordering::Relaxed) {
+            let _ = self.sync_server_time().await;
         }
-        Ok(body)
+
+        for attempt in 0..2 {
+            let build_signed_url = || {
+                let local_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let now_ms = local_ms + self.time_offset_ms.load(Ordering::Relaxed);
+
+                let mut query_parts: Vec<String> = params
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                query_parts.push("recvWindow=5000".into());
+                query_parts.push(format!("timestamp={now_ms}"));
+                let query = query_parts.join("&");
+                let sig = sign_hmac_sha256_hex(secret, &query);
+                format!("{}{path}?{query}&signature={sig}", self.base_url)
+            };
+            let url = build_signed_url();
+
+            let resp = self
+                .clients
+                .send_request_with_fallback(&url, |c| {
+                    let fresh_url = build_signed_url();
+                    c.request(method.clone(), &fresh_url)
+                        .header("X-MBX-APIKEY", key)
+                })
+                .await
+                .map_err(|e| format!("Testnet 请求失败: {}", e.without_url()))?;
+
+            let status = resp.status();
+            let retry_after_secs = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let body_text = resp
+                .text()
+                .await
+                .map_err(|e| format!("Testnet 响应读取失败 ({status}): {}", e.without_url()))?;
+
+            if status.as_u16() == 418 {
+                return Err("Testnet HTTP 418: 测试网接口临时限流封禁，请稍后再试".into());
+            }
+            if status.as_u16() == 429 {
+                if attempt == 0 {
+                    let wait_s = retry_after_secs.unwrap_or(1).clamp(1, 5);
+                    tokio::time::sleep(Duration::from_secs(wait_s)).await;
+                    continue;
+                }
+                return Err("Testnet HTTP 429: 请求过于频繁，已触发限流退避".into());
+            }
+
+            let parsed_json = serde_json::from_str::<Value>(&body_text);
+            if !status.is_success() {
+                if let Ok(ref body) = parsed_json {
+                    let code = body.get("code").and_then(|v| v.as_i64());
+                    if code == Some(-1021) && attempt == 0 {
+                        let _ = self.sync_server_time().await;
+                        continue;
+                    }
+                    if matches!(code, Some(-4061) | Some(-1106)) {
+                        self.position_mode.store(0, Ordering::Release);
+                    }
+                    let msg = body
+                        .get("msg")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown error");
+                    return Err(match code {
+                        Some(c) => format!("Testnet HTTP {status} (code={c}): {msg}"),
+                        None => format!("Testnet HTTP {status}: {msg}"),
+                    });
+                }
+                let snippet: String = body_text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(140)
+                    .collect();
+                return Err(format!("Testnet HTTP {status}: {snippet}"));
+            }
+
+            return parsed_json
+                .map_err(|e| format!("Testnet 返回体解析失败 ({status}): {e}"));
+        }
+        Err("Testnet 请求重试耗尽".into())
+    }
+
+    async fn fetch_is_hedge_mode(&self, api_key: &str, api_secret: &str) -> bool {
+        match self.position_mode.load(Ordering::Acquire) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        match self
+            .signed_request(
+                reqwest::Method::GET,
+                "/fapi/v1/positionSide/dual",
+                &[],
+                api_key,
+                api_secret,
+            )
+            .await
+        {
+            Ok(val) => {
+                let is_hedge = val
+                    .get("dualSidePosition")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.position_mode
+                    .store(if is_hedge { 2 } else { 1 }, Ordering::Release);
+                is_hedge
+            }
+            Err(_) => false,
+        }
     }
 
     pub async fn set_leverage(
@@ -341,6 +488,8 @@ impl TestnetExecutor {
         let arr = rows
             .as_array()
             .ok_or_else(|| "Testnet /fapi/v2/positionRisk 返回非数组".to_string())?;
+        let mut saw_hedge_side = false;
+        let mut saw_both_side = false;
         let mut out = Vec::new();
         for row in arr {
             let amt = row.get("positionAmt").and_then(parse_num).unwrap_or(0.0);
@@ -355,10 +504,36 @@ impl TestnetExecutor {
             if sym.is_empty() {
                 continue;
             }
-            let side = if amt >= 0.0 {
-                PositionSideLabel::Long
-            } else {
-                PositionSideLabel::Short
+            let raw_pos_side = row
+                .get("positionSide")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            let side = match raw_pos_side.as_str() {
+                "LONG" => {
+                    saw_hedge_side = true;
+                    PositionSideLabel::Long
+                }
+                "SHORT" => {
+                    saw_hedge_side = true;
+                    PositionSideLabel::Short
+                }
+                "BOTH" => {
+                    saw_both_side = true;
+                    if amt >= 0.0 {
+                        PositionSideLabel::Long
+                    } else {
+                        PositionSideLabel::Short
+                    }
+                }
+                _ => {
+                    if amt >= 0.0 {
+                        PositionSideLabel::Long
+                    } else {
+                        PositionSideLabel::Short
+                    }
+                }
             };
             let leverage = row
                 .get("leverage")
@@ -375,6 +550,11 @@ impl TestnetExecutor {
                 unrealized_pnl_usdt: row.get("unRealizedProfit").and_then(parse_num).unwrap_or(0.0),
                 leverage,
             });
+        }
+        if saw_hedge_side {
+            self.position_mode.store(2, Ordering::Release);
+        } else if saw_both_side {
+            self.position_mode.store(1, Ordering::Release);
         }
         Ok(out)
     }
@@ -420,6 +600,26 @@ impl TestnetExecutor {
         let price_prec = effective_precision(spec.tick_size, spec.price_precision);
         let stop_price_str = format_with_precision(quantized_stop, price_prec);
 
+        let tp_price_str = match req.take_profit_price {
+            Some(tp) if tp.is_finite() && tp > 0.0 => {
+                let valid_dir = match req.side {
+                    PositionSideLabel::Long => tp > quantized_stop,
+                    PositionSideLabel::Short => tp < quantized_stop,
+                };
+                if valid_dir {
+                    let q_tp = quantize_tp_price(tp, req.side, &spec);
+                    if q_tp.is_finite() && q_tp > 0.0 {
+                        Some(format_with_precision(q_tp, price_prec))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
         let order_side = match req.side {
             PositionSideLabel::Long => "BUY",
             PositionSideLabel::Short => "SELL",
@@ -431,10 +631,12 @@ impl TestnetExecutor {
 
         Ok(PreparedOrderParams {
             sym_upper,
+            side: req.side,
             spec,
             qty_str,
             quantized_qty,
             stop_price_str,
+            tp_price_str,
             order_side,
             stop_side,
             authoritative_spec: req.spec,
@@ -449,18 +651,22 @@ impl TestnetExecutor {
         kind: MarketOrderKind,
         client_order_id: &str,
     ) -> Result<(i64, f64, f64), TestnetOrderError> {
+        let is_hedge = self.fetch_is_hedge_mode(api_key, api_secret).await;
+        let safe_cid = sanitize_client_order_id(client_order_id);
         let mut params = vec![
             ("symbol", prep.sym_upper.clone()),
             ("side", kind.order_side(prep).into()),
             ("type", "MARKET".into()),
             ("quantity", prep.qty_str.clone()),
             ("newOrderRespType", "RESULT".into()),
-            ("newClientOrderId", client_order_id.into()),
+            ("newClientOrderId", safe_cid.clone()),
         ];
-        if kind.is_reduce_only() {
+        if is_hedge {
+            params.push(("positionSide", prep.position_side_str().into()));
+        } else if kind.is_reduce_only() {
             params.push(("reduceOnly", "true".into()));
         }
-        let entry = self
+        let mut entry = self
             .signed_request(
                 reqwest::Method::POST,
                 "/fapi/v1/order",
@@ -471,7 +677,7 @@ impl TestnetExecutor {
             .await
             .map_err(TestnetOrderError::EntryRejected)?;
 
-        let status_str = entry
+        let mut status_str = entry
             .get("status")
             .and_then(|v| v.as_str())
             .unwrap_or("")
@@ -485,13 +691,75 @@ impl TestnetExecutor {
         }
 
         let entry_order_id = entry.get("orderId").and_then(|v| v.as_i64()).unwrap_or(0);
-        // Only treat missing/zero executedQty as rejected when status explicitly indicates unfilled;
-        // otherwise fall back to requested quantized_qty so ACK-like responses never trigger phantom rollback.
-        let executed_qty = entry
+        let mut exec_qty_opt = entry
             .get("executedQty")
             .and_then(parse_num)
-            .filter(|&q| q.is_finite() && q > 0.0)
-            .unwrap_or(prep.quantized_qty);
+            .filter(|&q| q.is_finite() && q >= 0.0);
+
+        let needs_poll = matches!(status_str.as_str(), "NEW" | "PARTIALLY_FILLED")
+            || exec_qty_opt.is_some_and(|q| q <= 0.0)
+            || (exec_qty_opt.is_none() && status_str != "FILLED");
+        if needs_poll && entry_order_id > 0 {
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let Ok(queried) = self
+                    .signed_request(
+                        reqwest::Method::GET,
+                        "/fapi/v1/order",
+                        &[
+                            ("symbol", prep.sym_upper.clone()),
+                            ("orderId", entry_order_id.to_string()),
+                        ],
+                        api_key,
+                        api_secret,
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                entry = queried;
+                status_str = entry
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&status_str)
+                    .to_ascii_uppercase();
+                exec_qty_opt = entry
+                    .get("executedQty")
+                    .and_then(parse_num)
+                    .filter(|&q| q.is_finite() && q >= 0.0);
+                if status_str == "FILLED"
+                    || matches!(status_str.as_str(), "EXPIRED" | "CANCELED" | "REJECTED")
+                {
+                    break;
+                }
+            }
+            if matches!(status_str.as_str(), "NEW" | "PARTIALLY_FILLED") {
+                let _ = self
+                    .signed_request(
+                        reqwest::Method::DELETE,
+                        "/fapi/v1/order",
+                        &[
+                            ("symbol", prep.sym_upper.clone()),
+                            ("orderId", entry_order_id.to_string()),
+                        ],
+                        api_key,
+                        api_secret,
+                    )
+                    .await;
+            }
+        }
+
+        let executed_qty = match exec_qty_opt {
+            Some(q) if q > 0.0 => q,
+            None if status_str == "FILLED" => prep.quantized_qty,
+            _ => {
+                return Err(TestnetOrderError::EntryRejected(format!(
+                    "{} {}未成交 (status={status_str}, executedQty=0)",
+                    prep.sym_upper,
+                    kind.label_zh()
+                )));
+            }
+        };
         let avg_price = entry.get("avgPrice").and_then(parse_num).unwrap_or(0.0);
         Ok((entry_order_id, executed_qty, avg_price))
     }
@@ -503,7 +771,7 @@ impl TestnetExecutor {
         prep: &PreparedOrderParams<'_>,
         entry_order_id: i64,
         fallback_close_qty: f64,
-    ) -> Result<i64, TestnetOrderError> {
+    ) -> Result<(i64, Option<i64>), TestnetOrderError> {
         let cancel_res = self
             .signed_request(
                 reqwest::Method::DELETE,
@@ -520,7 +788,13 @@ impl TestnetExecutor {
         };
 
         match stop_res {
-            Ok(id) => Ok(id),
+            Ok(id) => {
+                let tp_id = self
+                    .submit_take_profit_order(api_key, api_secret, prep)
+                    .await
+                    .ok();
+                Ok((id, tp_id))
+            }
             Err(stop_error) => {
                 let mut specs = HashMap::new();
                 if let Some(s) = prep.authoritative_spec {
@@ -537,11 +811,24 @@ impl TestnetExecutor {
                     )
                     .await
                 {
-                    Ok(_) => Err(TestnetOrderError::StopRejectedCompensated {
-                        entry_order_id,
-                        stop_error,
-                        close_order_id: None,
-                    }),
+                    Ok(actions) if !actions.is_empty() => {
+                        Err(TestnetOrderError::StopRejectedCompensated {
+                            entry_order_id,
+                            stop_error,
+                            close_order_id: None,
+                            close_avg_price: None,
+                        })
+                    }
+                    Ok(_) => Err(self
+                        .compensate_single_symbol_close(
+                            api_key,
+                            api_secret,
+                            prep,
+                            entry_order_id,
+                            fallback_close_qty,
+                            format!("{stop_error}; positionRisk empty fallback"),
+                        )
+                        .await),
                     Err(close_err) => Err(self
                         .compensate_single_symbol_close(
                             api_key,
@@ -563,18 +850,23 @@ impl TestnetExecutor {
         api_secret: &str,
         prep: &PreparedOrderParams<'_>,
     ) -> Result<i64, String> {
+        let is_hedge = self.fetch_is_hedge_mode(api_key, api_secret).await;
+        let mut params = vec![
+            ("symbol", prep.sym_upper.clone()),
+            ("side", prep.stop_side.into()),
+            ("type", "STOP_MARKET".into()),
+            ("stopPrice", prep.stop_price_str.clone()),
+            ("closePosition", "true".into()),
+            ("workingType", "MARK_PRICE".into()),
+        ];
+        if is_hedge {
+            params.push(("positionSide", prep.position_side_str().into()));
+        }
         let stop_resp = self
             .signed_request(
                 reqwest::Method::POST,
                 "/fapi/v1/order",
-                &[
-                    ("symbol", prep.sym_upper.clone()),
-                    ("side", prep.stop_side.into()),
-                    ("type", "STOP_MARKET".into()),
-                    ("stopPrice", prep.stop_price_str.clone()),
-                    ("closePosition", "true".into()),
-                    ("workingType", "MARK_PRICE".into()),
-                ],
+                &params,
                 api_key,
                 api_secret,
             )
@@ -587,6 +879,44 @@ impl TestnetExecutor {
             .ok_or_else(|| format!("STOP_MARKET 响应缺少有效 orderId: {stop_resp}"))
     }
 
+    async fn submit_take_profit_order(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        prep: &PreparedOrderParams<'_>,
+    ) -> Result<i64, String> {
+        let Some(ref tp_str) = prep.tp_price_str else {
+            return Err("未配置止盈触发价".into());
+        };
+        let is_hedge = self.fetch_is_hedge_mode(api_key, api_secret).await;
+        let mut params = vec![
+            ("symbol", prep.sym_upper.clone()),
+            ("side", prep.stop_side.into()),
+            ("type", "TAKE_PROFIT_MARKET".into()),
+            ("stopPrice", tp_str.clone()),
+            ("closePosition", "true".into()),
+            ("workingType", "MARK_PRICE".into()),
+        ];
+        if is_hedge {
+            params.push(("positionSide", prep.position_side_str().into()));
+        }
+        let tp_resp = self
+            .signed_request(
+                reqwest::Method::POST,
+                "/fapi/v1/order",
+                &params,
+                api_key,
+                api_secret,
+            )
+            .await?;
+
+        tp_resp
+            .get("orderId")
+            .and_then(|o| o.as_i64())
+            .filter(|&id| id > 0)
+            .ok_or_else(|| format!("TAKE_PROFIT_MARKET 响应缺少有效 orderId: {tp_resp}"))
+    }
+
     async fn compensate_single_symbol_close(
         &self,
         api_key: &str,
@@ -596,18 +926,24 @@ impl TestnetExecutor {
         close_qty: f64,
         stop_error: String,
     ) -> TestnetOrderError {
+        let is_hedge = self.fetch_is_hedge_mode(api_key, api_secret).await;
         let close_qty_str = format_close_qty(close_qty, prep.authoritative_spec);
+        let mut params = vec![
+            ("symbol", prep.sym_upper.clone()),
+            ("side", prep.stop_side.into()),
+            ("type", "MARKET".into()),
+            ("quantity", close_qty_str),
+        ];
+        if is_hedge {
+            params.push(("positionSide", prep.position_side_str().into()));
+        } else {
+            params.push(("reduceOnly", "true".into()));
+        }
         match self
             .signed_request(
                 reqwest::Method::POST,
                 "/fapi/v1/order",
-                &[
-                    ("symbol", prep.sym_upper.clone()),
-                    ("side", prep.stop_side.into()),
-                    ("type", "MARKET".into()),
-                    ("quantity", close_qty_str),
-                    ("reduceOnly", "true".into()),
-                ],
+                &params,
                 api_key,
                 api_secret,
             )
@@ -618,10 +954,16 @@ impl TestnetExecutor {
                     .get("orderId")
                     .and_then(|o| o.as_i64())
                     .filter(|&id| id > 0);
+                let close_avg_price = close_val
+                    .get("avgPrice")
+                    .and_then(parse_num)
+                    .filter(|&p| p.is_finite() && p > 0.0)
+                    .map(|p| p.to_string());
                 TestnetOrderError::StopRejectedCompensated {
                     entry_order_id,
                     stop_error,
                     close_order_id,
+                    close_avg_price,
                 }
             }
             Err(close_error) => TestnetOrderError::StopRejectedCompensationFailed {
@@ -649,6 +991,18 @@ impl TestnetExecutor {
             )
             .await?;
 
+        // Clear any lingering closePosition=true STOP_MARKET/TAKE_PROFIT_MARKET orders from a prior
+        // external close so Binance does not reject new protective stops with -4130.
+        let _ = self
+            .signed_request(
+                reqwest::Method::DELETE,
+                "/fapi/v1/allOpenOrders",
+                &[("symbol", prep.sym_upper.clone())],
+                api_key,
+                api_secret,
+            )
+            .await;
+
         let stop_order_id = match self.submit_protective_stop(api_key, api_secret, &prep).await {
             Ok(id) => id,
             Err(stop_error) => {
@@ -664,12 +1018,17 @@ impl TestnetExecutor {
                     .await);
             }
         };
+        let tp_order_id = self
+            .submit_take_profit_order(api_key, api_secret, &prep)
+            .await
+            .ok();
 
         Ok(TestnetOrderReceipt {
             symbol: prep.sym_upper,
-            client_order_id: req.client_order_id.to_string(),
+            client_order_id: sanitize_client_order_id(req.client_order_id),
             entry_order_id,
             stop_order_id: Some(stop_order_id),
+            tp_order_id,
             executed_qty,
             avg_price,
         })
@@ -696,22 +1055,23 @@ impl TestnetExecutor {
             .await?;
 
         let total_qty = (prior_qty.max(0.0) + executed_add_qty).max(executed_add_qty);
-        let stop_order_id = self
+        let (stop_order_id, tp_order_id) = self
             .replace_symbol_stop_or_compensate(api_key, api_secret, &prep, entry_order_id, total_qty)
             .await?;
 
         Ok(TestnetOrderReceipt {
             symbol: prep.sym_upper,
-            client_order_id: req.client_order_id.to_string(),
+            client_order_id: sanitize_client_order_id(req.client_order_id),
             entry_order_id,
             stop_order_id: Some(stop_order_id),
+            tp_order_id,
             executed_qty: executed_add_qty,
             avg_price,
         })
     }
 
-    /// Reduces an open position (`req.qty` = delta quantity to close) via `reduceOnly=true` market order
-    /// and replaces the symbol's `STOP_MARKET` at `req.stop_price` (e.g. 2R partial TP & breakeven ratchet).
+    /// Reduces an open position (`req.qty` = delta quantity to close) via `reduceOnly=true` (or Hedge `positionSide`)
+    /// market order and replaces the symbol's `STOP_MARKET` at `req.stop_price`.
     pub async fn reduce_position_with_stop(
         &self,
         api_key: &str,
@@ -730,7 +1090,7 @@ impl TestnetExecutor {
             )
             .await?;
 
-        let stop_order_id = self
+        let (stop_order_id, tp_order_id) = self
             .replace_symbol_stop_or_compensate(
                 api_key,
                 api_secret,
@@ -742,9 +1102,10 @@ impl TestnetExecutor {
 
         Ok(TestnetOrderReceipt {
             symbol: prep.sym_upper,
-            client_order_id: req.client_order_id.to_string(),
+            client_order_id: sanitize_client_order_id(req.client_order_id),
             entry_order_id: reduce_order_id,
             stop_order_id: Some(stop_order_id),
+            tp_order_id,
             executed_qty: executed_reduce_qty,
             avg_price,
         })
@@ -758,8 +1119,10 @@ impl TestnetExecutor {
         req: &TestnetOrderRequest<'_>,
     ) -> Result<i64, TestnetOrderError> {
         let prep = Self::prepare_order_params(req)?;
-        self.replace_symbol_stop_or_compensate(api_key, api_secret, &prep, 0, prep.quantized_qty)
-            .await
+        let (stop_id, _) = self
+            .replace_symbol_stop_or_compensate(api_key, api_secret, &prep, 0, prep.quantized_qty)
+            .await?;
+        Ok(stop_id)
     }
 
     /// Cancels open orders and closes active Testnet positions strictly for `symbols`.
@@ -856,24 +1219,38 @@ impl TestnetExecutor {
             }
         }
 
+        let is_hedge = if positions_to_close.is_empty() {
+            false
+        } else {
+            self.fetch_is_hedge_mode(api_key, api_secret).await
+        };
         for pos in positions_to_close {
             let close_side = match pos.side {
                 PositionSideLabel::Long => "SELL",
                 PositionSideLabel::Short => "BUY",
             };
             let qty_str = format_close_qty(pos.qty, specs.get(&pos.symbol));
+            let mut close_params = vec![
+                ("symbol", pos.symbol.clone()),
+                ("side", close_side.into()),
+                ("type", "MARKET".into()),
+                ("quantity", qty_str.clone()),
+            ];
+            if is_hedge {
+                let pside = match pos.side {
+                    PositionSideLabel::Long => "LONG",
+                    PositionSideLabel::Short => "SHORT",
+                };
+                close_params.push(("positionSide", pside.into()));
+            } else {
+                close_params.push(("reduceOnly", "true".into()));
+            }
 
             match self
                 .signed_request(
                     reqwest::Method::POST,
                     "/fapi/v1/order",
-                    &[
-                        ("symbol", pos.symbol.clone()),
-                        ("side", close_side.into()),
-                        ("type", "MARKET".into()),
-                        ("quantity", qty_str.clone()),
-                        ("reduceOnly", "true".into()),
-                    ],
+                    &close_params,
                     api_key,
                     api_secret,
                 )
@@ -903,19 +1280,46 @@ impl TestnetExecutor {
     }
 }
 
-fn decimals_from_step(step: f64) -> u32 {
-    if !step.is_finite() || step <= 0.0 {
-        return 0;
+/// Clamps `newClientOrderId` to Binance Futures' 36-char ASCII limit while preserving uniqueness suffix.
+pub fn sanitize_client_order_id(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
+        .collect();
+    if clean.is_empty() {
+        return "bcm_ord".to_string();
     }
-    let s = format!("{step:.8}");
-    let Some((_, frac)) = s.split_once('.') else {
-        return 0;
-    };
-    frac.trim_end_matches('0').len() as u32
+    if clean.len() <= 36 {
+        return clean;
+    }
+    if let Some((head, tail)) = clean.rsplit_once('_') {
+        if tail.len() < 34 {
+            let max_head = 35 - tail.len();
+            let head_trim: String = head.chars().take(max_head).collect();
+            return format!("{head_trim}_{tail}");
+        }
+    }
+    clean.chars().take(36).collect()
 }
 
-fn effective_precision(step: f64, declared_precision: u32) -> u32 {
-    declared_precision.max(decimals_from_step(step)).min(8)
+fn quantize_tp_price(tp_price: f64, side: PositionSideLabel, spec: &SymbolTradeSpec) -> f64 {
+    if !tp_price.is_finite() || tp_price <= 0.0 {
+        return 0.0;
+    }
+    let prec = effective_precision(spec.tick_size, spec.price_precision);
+    let factor = 10_f64.powi(prec as i32);
+    if !spec.tick_size.is_finite() || spec.tick_size <= 0.0 {
+        return match side {
+            PositionSideLabel::Long => (tp_price * factor).floor() / factor,
+            PositionSideLabel::Short => (tp_price * factor).ceil() / factor,
+        };
+    }
+    let steps = match side {
+        PositionSideLabel::Long => ((tp_price / spec.tick_size) + 1e-12).floor(),
+        PositionSideLabel::Short => ((tp_price / spec.tick_size) - 1e-12).ceil(),
+    };
+    let quantized = steps * spec.tick_size;
+    (quantized * factor).round() / factor
 }
 
 fn format_with_precision(val: f64, precision: u32) -> String {
@@ -1042,6 +1446,7 @@ mod tests {
                     side: PositionSideLabel::Long,
                     qty: 0.05,
                     stop_price: 46_000.0,
+                    take_profit_price: None,
                     client_order_id: "bcm_auto_1",
                     spec: None,
                 },
@@ -1123,6 +1528,7 @@ mod tests {
                     side: PositionSideLabel::Short,
                     qty: 4.9,
                     stop_price: 0.27123,
+                    take_profit_price: None,
                     client_order_id: "bcm_min_reject",
                     spec: Some(&doge_spec),
                 },
@@ -1142,6 +1548,7 @@ mod tests {
                     side: PositionSideLabel::Short,
                     qty: 12.78,
                     stop_price: 0.27123,
+                    take_profit_price: None,
                     client_order_id: "bcm_doge_1",
                     spec: Some(&doge_spec),
                 },
@@ -1198,6 +1605,7 @@ mod tests {
                     side: PositionSideLabel::Long,
                     qty: 10.0,
                     stop_price: 0.23,
+                    take_profit_price: None,
                     client_order_id: "bcm_red_1",
                     spec: None,
                 },
@@ -1260,6 +1668,7 @@ mod tests {
                     side: PositionSideLabel::Long,
                     qty: 0.05,
                     stop_price: 46_000.0,
+                    take_profit_price: None,
                     client_order_id: "bcm_naked_1",
                     spec: None,
                 },
@@ -1426,6 +1835,7 @@ mod tests {
                     side: PositionSideLabel::Long,
                     qty: 0.03,
                     stop_price: 50_000.0,
+                    take_profit_price: None,
                     client_order_id: "bcm_pyr_1",
                     spec: None,
                 },
@@ -1508,6 +1918,7 @@ mod tests {
                     side: PositionSideLabel::Long,
                     qty: 0.025,
                     stop_price: 50_000.0,
+                    take_profit_price: None,
                     client_order_id: "bcm_2r_btcusdt_1",
                     spec: None,
                 },
@@ -1677,5 +2088,187 @@ mod tests {
             .expect("balance via custom proxy");
         assert!((bal - 2400.0).abs() < 1e-6);
         assert_eq!(proxy_reqs.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_testnet_unfilled_new_order_rejected_and_client_order_id_clamped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let body = if line.contains("POST /fapi/v1/order")
+                        || line.contains("GET /fapi/v1/order")
+                    {
+                        r#"{"orderId":9901,"status":"NEW","executedQty":"0","avgPrice":"0"}"#
+                    } else {
+                        r#"{"orderId":9901,"status":"CANCELED"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let long_cid = "bcm_pyr_1000shibpepebonkusdt_1700000000123";
+        assert!(long_cid.len() > 36);
+        let res = exec
+            .place_market_order_with_stop(
+                "tn_key",
+                "tn_sec",
+                &TestnetOrderRequest {
+                    symbol: "BTCUSDT",
+                    side: PositionSideLabel::Long,
+                    qty: 0.05,
+                    stop_price: 49_000.0,
+                    take_profit_price: None,
+                    client_order_id: long_cid,
+                    spec: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(res, Err(TestnetOrderError::EntryRejected(_))),
+            "NEW + executedQty=0 must NOT fabricate 100% fill: {res:?}"
+        );
+        let recorded = requests.lock().unwrap();
+        let order_req = recorded
+            .iter()
+            .find(|l| l.starts_with("POST /fapi/v1/order?"))
+            .expect("order request");
+        let cid_val = order_req
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("newClientOrderId="))
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap_or("");
+        assert!(
+            cid_val.len() <= 36,
+            "newClientOrderId must be <= 36 chars, got len={} ({cid_val})",
+            cid_val.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_testnet_hedge_mode_take_profit_market_1021_retry_and_empty_pos_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+        let saw_1021 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_1021_clone = saw_1021.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                let flag = saw_1021_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    log.lock().unwrap().push(line.clone());
+
+                    let (status, body) = if line.contains("/fapi/v1/time") {
+                        let srv_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        ("200 OK", format!(r#"{{"serverTime":{srv_ms}}}"#))
+                    } else if line.contains("/fapi/v1/positionSide/dual") {
+                        if !flag.swap(true, Ordering::SeqCst) {
+                            ("400 Bad Request", r#"{"code":-1021,"msg":"Timestamp for this request is outside of the recvWindow."}"#.to_string())
+                        } else {
+                            ("200 OK", r#"{"dualSidePosition":true}"#.to_string())
+                        }
+                    } else if line.contains("/fapi/v2/positionRisk") {
+                        // Return empty positionRisk to exercise fallback_close_qty compensation
+                        ("200 OK", "[]".to_string())
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        ("200 OK", r#"{"code":200,"msg":"success"}"#.to_string())
+                    } else if line.contains("type=STOP_MARKET") && line.contains("stopPrice=50500") {
+                        ("400 Bad Request", r#"{"code":-2021,"msg":"immediately trigger"}"#.to_string())
+                    } else if line.contains("type=TAKE_PROFIT_MARKET") {
+                        ("200 OK", r#"{"orderId":7103}"#.to_string())
+                    } else if line.contains("type=STOP_MARKET") {
+                        ("200 OK", r#"{"orderId":7102}"#.to_string())
+                    } else {
+                        ("200 OK", r#"{"orderId":7101,"status":"FILLED","executedQty":"0.05","avgPrice":"50000"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        // 1. Entry with TAKE_PROFIT_MARKET in Hedge Mode after -1021 time sync retry
+        let receipt = exec
+            .place_market_order_with_stop(
+                "tn_key",
+                "tn_sec",
+                &TestnetOrderRequest {
+                    symbol: "BTCUSDT",
+                    side: PositionSideLabel::Long,
+                    qty: 0.05,
+                    stop_price: 49_000.0,
+                    take_profit_price: Some(52_000.0),
+                    client_order_id: "bcm_hedge_1",
+                    spec: None,
+                },
+            )
+            .await
+            .expect("hedge mode entry + stop + TP must succeed");
+        assert_eq!(receipt.stop_order_id, Some(7102));
+        assert_eq!(receipt.tp_order_id, Some(7103));
+
+        // 2. Replace stop fails while positionRisk lags empty -> must fall back to compensate_single_symbol_close
+        let comp_err = exec
+            .replace_protective_stop(
+                "tn_key",
+                "tn_sec",
+                &TestnetOrderRequest {
+                    symbol: "BTCUSDT",
+                    side: PositionSideLabel::Long,
+                    qty: 0.05,
+                    stop_price: 50_500.0,
+                    take_profit_price: None,
+                    client_order_id: "bcm_hedge_sl",
+                    spec: None,
+                },
+            )
+            .await
+            .expect_err("failed stop replace must compensate");
+        assert!(matches!(
+            comp_err,
+            TestnetOrderError::StopRejectedCompensated {
+                close_order_id: Some(7101),
+                ..
+            }
+        ));
+
+        let recorded = requests.lock().unwrap();
+        assert!(recorded.iter().any(|l| l.contains("/fapi/v1/time")));
+        assert!(recorded.iter().any(|l| l.contains("type=TAKE_PROFIT_MARKET") && l.contains("positionSide=LONG")));
+        assert!(
+            recorded.iter().filter(|l| l.contains("POST /fapi/v1/order")).all(|l| l.contains("positionSide=LONG") && !l.contains("reduceOnly=")),
+            "Hedge Mode orders must send positionSide=LONG and never reduceOnly=true: {recorded:?}"
+        );
     }
 }

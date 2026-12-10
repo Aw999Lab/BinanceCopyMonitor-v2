@@ -133,6 +133,8 @@ function makeFakeBridge(initialState: MemeRadarDashboardState): BcmBridge {
               cost_usdt: 50,
               realized_usdt: 0,
               stop_loss_price_usd: 0.00273,
+              buy_tax_pct: 0,
+              sell_tax_pct: 0,
               doubled_principal_out: false,
               unrealized_pnl_usdt: 3.57,
               unrealized_pnl_pct: 7.14,

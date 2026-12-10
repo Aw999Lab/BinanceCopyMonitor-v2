@@ -573,7 +573,7 @@ pub fn run() {
     #[cfg(desktop)]
     let is_sandbox = active_profile.is_some();
 
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
     #[cfg(desktop)]
     let builder = {
         let b = if !is_sandbox {
@@ -869,6 +869,7 @@ pub fn run() {
             commands::paper_snipe_golden_dog,
             commands::close_paper_meme_position,
             commands::reset_paper_meme_portfolio,
+            commands::open_external_url,
         ])
         .build(tauri::generate_context!());
 

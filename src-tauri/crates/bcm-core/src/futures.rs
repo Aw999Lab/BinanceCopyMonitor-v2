@@ -312,6 +312,22 @@ pub const MAX_COPY_CAPITAL_USDT: f64 = 1_000_000_000.0;
 pub const MAX_COPY_RATIO: f64 = 100.0;
 pub const MAX_STOP_LOSS_PCT: f64 = 100.0;
 
+pub fn decimals_from_step(step: f64) -> u32 {
+    if !step.is_finite() || step <= 0.0 {
+        return 0;
+    }
+    let s = format!("{step:.8}");
+    let Some((_, frac)) = s.split_once('.') else {
+        return 0;
+    };
+    frac.trim_end_matches('0').len() as u32
+}
+
+/// Computes the effective decimal precision from both step/tick size and exchange-declared precision.
+pub fn effective_precision(step: f64, declared_precision: u32) -> u32 {
+    declared_precision.max(decimals_from_step(step)).min(8)
+}
+
 pub fn quantize_to_step(value: f64, step: f64, precision: u32) -> f64 {
     if !value.is_finite() || value <= 0.0 {
         return 0.0;

@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { formatChannelLabelZh } from './formatZh';
 import { createCoalescedBridge } from './requestCoalescer';
+import { normalizeSafeHttpUrl } from '../utils/url';
 import type {
   AlertEvent,
   AnomalyRuleConfig,
@@ -926,6 +927,7 @@ const rawDefaultBridge: BcmBridge = {
     localMemeState = {
       ...base,
       config: structuredClone(config),
+      last_error: null,
     };
     return structuredClone(localMemeState);
   },
@@ -943,25 +945,36 @@ const rawDefaultBridge: BcmBridge = {
     return structuredClone(localMemeState);
   },
 
-  async paperSnipeGoldenDog(tokenAddress: string) {
+  async paperSnipeGoldenDog(tokenAddress: string, chain?: string) {
     if (isTauriRuntime()) {
       return invoke<import('./types').MemeRadarDashboardState>('paper_snipe_golden_dog', {
         tokenAddress,
+        chain: chain ?? null,
       });
     }
     const base = await getOrInitLocalMemeState();
-    const cand = base.candidates.find(
-      (c) => c.token_address.toLowerCase() === tokenAddress.trim().toLowerCase(),
-    );
+    const normAddr = (addr: string, c: string) =>
+      c.trim().toLowerCase() === 'solana' ? addr.trim() : addr.trim().toLowerCase();
+    const reqChain = chain?.trim().toLowerCase();
+    const cand = base.candidates.find((c) => {
+      const cChain = c.chain.trim().toLowerCase();
+      if (reqChain && cChain !== reqChain) return false;
+      return normAddr(c.token_address, cChain) === normAddr(tokenAddress, cChain);
+    });
     if (!cand) {
       throw new Error('未在当前雷达列表中找到该代币');
     }
     if (!cand.audit.passed) {
       throw new Error(`${cand.symbol} 未通过链上安全审计，严禁模拟冲狗`);
     }
+    if (base.portfolio.open_positions.length >= base.config.max_open_dogs) {
+      throw new Error(`已达到最大同时持仓上限 (${base.config.max_open_dogs})`);
+    }
     if (
       base.portfolio.open_positions.some(
-        (p) => p.token_address.toLowerCase() === cand.token_address.toLowerCase(),
+        (p) =>
+          p.chain.trim().toLowerCase() === cand.chain.trim().toLowerCase() &&
+          normAddr(p.token_address, p.chain) === normAddr(cand.token_address, cand.chain),
       )
     ) {
       throw new Error(`${cand.symbol} 已在持仓中，跳过重复冲狗`);
@@ -971,8 +984,11 @@ const rawDefaultBridge: BcmBridge = {
     if (base.portfolio.cash_usdt < totalDebit) {
       throw new Error('模拟可用资金不足');
     }
+    const buyTaxPct = Math.min(25, Math.max(0, cand.audit.buy_tax_pct || 0));
+    const sellTaxPct = Math.min(25, Math.max(0, cand.audit.sell_tax_pct || 0));
     const fillPrice = cand.price_usd * 1.015;
-    const qty = spend / fillPrice;
+    const qty = (spend * (1 - buyTaxPct / 100)) / fillPrice;
+    const estExitValue = qty * cand.price_usd * (1 - sellTaxPct / 100) * 0.985;
     const pos: import('./types').PaperMemePosition = {
       id: `meme-${Date.now()}`,
       chain: cand.chain,
@@ -986,16 +1002,22 @@ const rawDefaultBridge: BcmBridge = {
       realized_usdt: 0,
       doubled_principal_out: false,
       stop_loss_price_usd: fillPrice * (1 - base.config.stop_loss_pct / 100),
-      unrealized_pnl_usdt: qty * cand.price_usd - totalDebit,
-      unrealized_pnl_pct: ((qty * cand.price_usd - totalDebit) / totalDebit) * 100,
+      buy_tax_pct: buyTaxPct,
+      sell_tax_pct: sellTaxPct,
+      unrealized_pnl_usdt: estExitValue - totalDebit,
+      unrealized_pnl_pct: ((estExitValue - totalDebit) / totalDebit) * 100,
       dex_url: cand.dex_url,
       opened_at_ms: Date.now(),
     };
     const nextPositions = [...base.portfolio.open_positions, pos];
     const nextCash = base.portfolio.cash_usdt - totalDebit;
-    const openVal = nextPositions.reduce((sum, p) => sum + p.qty * p.current_price_usd, 0);
+    const openVal = nextPositions.reduce((sum, p) => {
+      const sellMult = 1 - Math.min(25, Math.max(0, p.sell_tax_pct || 0)) / 100;
+      return sum + p.qty * p.current_price_usd * sellMult;
+    }, 0);
     localMemeState = {
       ...base,
+      last_error: null,
       portfolio: {
         ...base.portfolio,
         cash_usdt: nextCash,
@@ -1017,7 +1039,8 @@ const rawDefaultBridge: BcmBridge = {
     if (!pos) {
       throw new Error('未找到对应模拟持仓');
     }
-    const netProceeds = Math.max(0, pos.qty * pos.current_price_usd * 0.985 - 0.25);
+    const sellTaxMult = 1 - Math.min(25, Math.max(0, pos.sell_tax_pct || 0)) / 100;
+    const netProceeds = Math.max(0, pos.qty * pos.current_price_usd * sellTaxMult * 0.985 - 0.25);
     const totalOut = pos.realized_usdt + netProceeds;
     const pnl = totalOut - pos.cost_usdt;
     const closed: import('./types').ClosedMemeTrade = {
@@ -1035,9 +1058,13 @@ const rawDefaultBridge: BcmBridge = {
     };
     const nextOpen = base.portfolio.open_positions.filter((p) => p.id !== positionId);
     const nextCash = base.portfolio.cash_usdt + netProceeds;
-    const openVal = nextOpen.reduce((sum, p) => sum + p.qty * p.current_price_usd, 0);
+    const openVal = nextOpen.reduce((sum, p) => {
+      const sellMult = 1 - Math.min(25, Math.max(0, p.sell_tax_pct || 0)) / 100;
+      return sum + p.qty * p.current_price_usd * sellMult;
+    }, 0);
     localMemeState = {
       ...base,
+      last_error: null,
       portfolio: {
         ...base.portfolio,
         cash_usdt: nextCash,
@@ -1062,6 +1089,7 @@ const rawDefaultBridge: BcmBridge = {
     const base = await getOrInitLocalMemeState();
     localMemeState = {
       ...base,
+      last_error: null,
       config: { ...base.config, initial_capital_usdt: safeCap },
       portfolio: {
         initial_capital_usdt: safeCap,
@@ -1086,6 +1114,30 @@ const rawDefaultBridge: BcmBridge = {
       return unlisten;
     }
     return () => {};
+  },
+
+  async openExternalUrl(url: string) {
+    const safe = normalizeSafeHttpUrl(url, { allowHttp: false, allowDataImage: false });
+    if (!safe) {
+      throw new Error('仅允许打开受信任的 HTTPS 外部链接');
+    }
+    const host = new URL(safe).hostname.toLowerCase();
+    const allowedDomains = [
+      'dexscreener.com',
+      'rugcheck.xyz',
+      'gopluslabs.io',
+      'gmgn.ai',
+      'birdeye.so',
+      'binance.com',
+      'binance.info',
+      'github.com',
+    ];
+    if (!allowedDomains.some((d) => host === d || host.endsWith(`.${d}`))) {
+      throw new Error(`不允许打开未授权外链域名: ${host}`);
+    }
+    if (isTauriRuntime()) {
+      await invoke<void>('open_external_url', { url: safe });
+    }
   },
 };
 

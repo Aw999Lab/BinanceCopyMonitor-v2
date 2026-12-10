@@ -311,8 +311,9 @@ export interface BcmBridge {
   getMemeRadarState(): Promise<MemeRadarDashboardState>;
   saveMemeSniperConfig(config: MemeSniperConfig): Promise<MemeRadarDashboardState>;
   scanGoldenDogsNow(): Promise<MemeRadarDashboardState>;
-  paperSnipeGoldenDog(tokenAddress: string): Promise<MemeRadarDashboardState>;
+  paperSnipeGoldenDog(tokenAddress: string, chain?: string): Promise<MemeRadarDashboardState>;
   closePaperMemePosition(positionId: string): Promise<MemeRadarDashboardState>;
   resetPaperMemePortfolio(initialCapitalUsdt: number): Promise<MemeRadarDashboardState>;
   onMemeRadarUpdated(cb: (state: MemeRadarDashboardState) => void): Promise<() => void>;
+  openExternalUrl(url: string): Promise<void>;
 }

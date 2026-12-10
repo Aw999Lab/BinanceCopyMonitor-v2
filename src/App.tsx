@@ -1640,21 +1640,6 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         </div>
 
         <div className="bn-h-right">
-          {isMobile && (
-            <button
-              type="button"
-              className="bn-tiny-btn"
-              aria-current={section === 'strategy' ? 'page' : undefined}
-              style={
-                section === 'strategy'
-                  ? { borderColor: 'var(--color-PrimaryYellow)', color: 'var(--color-PrimaryYellow)' }
-                  : undefined
-              }
-              onClick={() => setSection('strategy')}
-            >
-              AI策略
-            </button>
-          )}
           {runtimeProfile.sandbox && (
             <span
               className="micro-badge"
@@ -2041,6 +2026,15 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           >
             <MobileTabIcon kind="futures" />
             <span>合约</span>
+          </button>
+          <button
+            type="button"
+            className={`m-tab ${section === 'strategy' ? 'active' : ''}`}
+            aria-current={section === 'strategy' ? 'page' : undefined}
+            onClick={() => setSection('strategy')}
+          >
+            <MobileTabIcon kind="strategy" />
+            <span>AI 策略</span>
           </button>
           <button
             type="button"

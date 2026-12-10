@@ -1986,15 +1986,13 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   </button>
                 )}
                 {safeReleaseUrl && (updateInfo?.update_available || !updateInfo?.supported || updateError) && (
-                  <a
-                    href={safeReleaseUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                  <button
+                    type="button"
                     className="bn-btn-gray"
-                    style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+                    onClick={() => void bridge.openExternalUrl(safeReleaseUrl)}
                   >
                     前往 GitHub Releases 下载
-                  </a>
+                  </button>
                 )}
               </div>
             </div>

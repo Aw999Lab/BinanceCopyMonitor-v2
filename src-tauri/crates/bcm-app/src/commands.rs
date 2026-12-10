@@ -26,10 +26,11 @@ use bcm_storage::{
     StoredAlertRecord, WatchedSquareCreatorRecord, WatchedTraderRecord,
 };
 use bcm_strategy::{
-    fetch_token_prices_usd_with_proxy, run_backtest_with_spec_and_event, sample_sandbox_candidates,
-    scan_golden_dogs_with_proxy, BacktestReport, ExecutionMode, GoldenDogCandidate,
-    MemeSniperConfig, MemeSniperPortfolio, PaperLedgerSnapshot, PaperPortfolio, RiskGuard,
-    StrategyConfig, StrategyPreset, StrategyRiskConfig, TestnetExecutor,
+    chain_address_key, fetch_token_prices_usd_with_proxy, normalize_chain_address,
+    run_backtest_with_spec_and_event, sample_sandbox_candidates, scan_golden_dogs_with_proxy,
+    BacktestReport, ExecutionMode, GoldenDogCandidate, MemeSniperConfig, MemeSniperPortfolio,
+    PaperLedgerSnapshot, PaperPortfolio, RiskGuard, StrategyConfig, StrategyPreset,
+    StrategyRiskConfig, TestnetExecutor,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -5228,6 +5229,7 @@ impl AppCoreState {
             *cfg_guard = clean.clone();
         }
         self.meme_epoch.fetch_add(1, Ordering::SeqCst);
+        *self.meme_last_error.write().await = None;
         self.append_strategy_log(
             "INFO",
             "MEME",
@@ -5263,7 +5265,7 @@ impl AppCoreState {
                 for cand in &cands {
                     if cand.price_usd.is_finite() && cand.price_usd > 0.0 {
                         price_map
-                            .entry(cand.token_address.to_ascii_lowercase())
+                            .entry(chain_address_key(&cand.chain, &cand.token_address))
                             .or_insert(cand.price_usd);
                     }
                 }
@@ -5283,8 +5285,19 @@ impl AppCoreState {
                     {
                         return Ok(());
                     }
+                    let prev_prices: Vec<(String, f64)> = port
+                        .open_positions
+                        .iter()
+                        .map(|p| (p.id.clone(), p.current_price_usd))
+                        .collect();
                     let mtm_events = port.mark_to_market(&price_map, &live_cfg, now_ms);
-                    if !mtm_events.is_empty() {
+                    let price_moved = port.open_positions.iter().any(|p| {
+                        prev_prices
+                            .iter()
+                            .find(|(id, _)| id == &p.id)
+                            .is_some_and(|(_, old)| (p.current_price_usd - old).abs() > old * 1e-4)
+                    });
+                    if !mtm_events.is_empty() || price_moved {
                         dirty = true;
                         log_events.extend(mtm_events);
                     }
@@ -5301,10 +5314,11 @@ impl AppCoreState {
                             {
                                 continue;
                             }
+                            let cand_key = chain_address_key(&cand.chain, &cand.token_address);
                             if port
                                 .open_positions
                                 .iter()
-                                .any(|p| p.token_address.eq_ignore_ascii_case(&cand.token_address))
+                                .any(|p| chain_address_key(&p.chain, &p.token_address) == cand_key)
                             {
                                 continue;
                             }
@@ -5331,8 +5345,19 @@ impl AppCoreState {
                 let live_cfg = self.meme_sniper_config.read().await.clone().sanitize();
                 if !price_map.is_empty() {
                     let mut port = self.meme_sniper_portfolio.write().await;
+                    let prev_prices: Vec<(String, f64)> = port
+                        .open_positions
+                        .iter()
+                        .map(|p| (p.id.clone(), p.current_price_usd))
+                        .collect();
                     let mtm_events = port.mark_to_market(&price_map, &live_cfg, now_ms);
-                    if !mtm_events.is_empty() {
+                    let price_moved = port.open_positions.iter().any(|p| {
+                        prev_prices
+                            .iter()
+                            .find(|(id, _)| id == &p.id)
+                            .is_some_and(|(_, old)| (p.current_price_usd - old).abs() > old * 1e-4)
+                    });
+                    if !mtm_events.is_empty() || price_moved {
                         dirty = true;
                         log_events.extend(mtm_events);
                     }
@@ -5358,6 +5383,53 @@ impl AppCoreState {
         } else {
             Ok(())
         }
+    }
+
+    /// Refreshes open paper meme positions' mark-to-market risk (2x principal-out & hard stop-loss)
+    /// independently of `auto_scan_enabled`, persisting price updates when changed.
+    pub async fn apply_meme_mtm_only_outcome(
+        &self,
+        price_map: HashMap<String, f64>,
+        now_ms: i64,
+        expected_epoch: Option<u64>,
+    ) -> Result<bool, String> {
+        let _op_guard = self.meme_op_lock.lock().await;
+        if expected_epoch.is_some_and(|exp| self.meme_epoch.load(Ordering::SeqCst) != exp) {
+            return Ok(false);
+        }
+        if price_map.is_empty() {
+            return Ok(false);
+        }
+        let live_cfg = self.meme_sniper_config.read().await.clone().sanitize();
+        let (dirty, mtm_events) = {
+            let mut port = self.meme_sniper_portfolio.write().await;
+            if expected_epoch.is_some_and(|exp| self.meme_epoch.load(Ordering::SeqCst) != exp) {
+                return Ok(false);
+            }
+            if port.open_positions.is_empty() {
+                return Ok(false);
+            }
+            let prev_prices: Vec<(String, f64)> = port
+                .open_positions
+                .iter()
+                .map(|p| (p.id.clone(), p.current_price_usd))
+                .collect();
+            let events = port.mark_to_market(&price_map, &live_cfg, now_ms);
+            let price_moved = port.open_positions.iter().any(|p| {
+                prev_prices
+                    .iter()
+                    .find(|(id, _)| id == &p.id)
+                    .is_some_and(|(_, old)| (p.current_price_usd - old).abs() > old * 1e-4)
+            });
+            (!events.is_empty() || price_moved, events)
+        };
+        for msg in mtm_events {
+            self.append_strategy_log("INFO", "MEME", msg).await;
+        }
+        if dirty {
+            self.persist_meme_sniper_state().await?;
+        }
+        Ok(dirty)
     }
 
     pub async fn scan_golden_dogs_now_sync(&self) -> Result<MemeRadarDashboardState, String> {
@@ -5394,17 +5466,34 @@ impl AppCoreState {
         &self,
         token_address: &str,
     ) -> Result<MemeRadarDashboardState, String> {
+        self.paper_snipe_golden_dog_on_chain_sync(token_address, None)
+            .await
+    }
+
+    pub async fn paper_snipe_golden_dog_on_chain_sync(
+        &self,
+        token_address: &str,
+        chain: Option<&str>,
+    ) -> Result<MemeRadarDashboardState, String> {
         self.ensure_db_writable()?;
         if self.meme_persistence_locked.load(Ordering::SeqCst) {
             return Err("金狗狙击启动加载异常，已锁定模拟盘写回以保护原磁盘存档；请先重置金狗模拟盘".into());
         }
         let _op_guard = self.meme_op_lock.lock().await;
         let target = token_address.trim();
+        let target_chain = chain.map(|c| c.trim().to_ascii_lowercase()).filter(|c| !c.is_empty());
         let cand = {
             let cands = self.meme_candidates.read().await;
             cands
                 .iter()
-                .find(|c| c.token_address.eq_ignore_ascii_case(target))
+                .find(|c| {
+                    let chain_ok = target_chain
+                        .as_ref()
+                        .is_none_or(|ch| c.chain.eq_ignore_ascii_case(ch));
+                    chain_ok
+                        && normalize_chain_address(&c.chain, &c.token_address)
+                            == normalize_chain_address(&c.chain, target)
+                })
                 .cloned()
         }
         .ok_or_else(|| "未在当前雷达列表中找到该代币，请先扫描".to_string())?;
@@ -5417,6 +5506,7 @@ impl AppCoreState {
             let mut port = self.meme_sniper_portfolio.write().await;
             port.snipe_buy(&cand, &cfg, now_ms)?
         };
+        *self.meme_last_error.write().await = None;
         self.append_strategy_log(
             "INFO",
             "MEME",
@@ -5447,6 +5537,7 @@ impl AppCoreState {
             let mut port = self.meme_sniper_portfolio.write().await;
             port.close_position(position_id.trim(), now_ms)?
         };
+        *self.meme_last_error.write().await = None;
         self.append_strategy_log(
             "INFO",
             "MEME",
@@ -5476,6 +5567,7 @@ impl AppCoreState {
             cfg.initial_capital_usdt
         };
         self.meme_epoch.fetch_add(1, Ordering::SeqCst);
+        *self.meme_last_error.write().await = None;
         self.append_strategy_log(
             "INFO",
             "MEME",
@@ -5656,9 +5748,53 @@ pub async fn scan_golden_dogs_now(
 #[tauri::command]
 pub async fn paper_snipe_golden_dog(
     token_address: String,
+    chain: Option<String>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<MemeRadarDashboardState, String> {
-    state.paper_snipe_golden_dog_sync(&token_address).await
+    state
+        .paper_snipe_golden_dog_on_chain_sync(&token_address, chain.as_deref())
+        .await
+}
+
+pub(crate) fn validate_allowed_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = tauri::Url::parse(trimmed).map_err(|_| "外部链接格式无效".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("仅允许打开 https:// 安全外部链接".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("禁止打开携带账号凭据的外部链接".into());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "外部链接缺少域名".to_string())?
+        .to_ascii_lowercase();
+    const ALLOWED_DOMAINS: &[&str] = &[
+        "dexscreener.com",
+        "rugcheck.xyz",
+        "gopluslabs.io",
+        "gmgn.ai",
+        "birdeye.so",
+        "binance.com",
+        "binance.info",
+        "github.com",
+    ];
+    let allowed = ALLOWED_DOMAINS
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")));
+    if !allowed {
+        return Err(format!("外部域名不在安全白名单中: {host}"));
+    }
+    Ok(parsed.to_string())
+}
+
+#[tauri::command]
+pub async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let safe_url = validate_allowed_external_url(&url)?;
+    app.opener()
+        .open_url(safe_url, None::<&str>)
+        .map_err(|e| format!("打开系统浏览器失败: {e}"))
 }
 
 #[tauri::command]
@@ -7926,7 +8062,11 @@ mod tests {
 
         let mut klines = Vec::new();
         for i in 0..81_i64 {
-            let open_ms = i * 900_000;
+            let open_ms = if i == 80 {
+                9_999_000_000_000_i64
+            } else {
+                i * 900_000
+            };
             let close_ms = open_ms + 899_999;
             let base = 100.0 + (i as f64) * 0.4;
             let close_px = if i == 80 { 999.0 } else { base + 0.2 };
@@ -8259,7 +8399,7 @@ mod tests {
         // Mark 2.1x price -> triggers auto double-take-half principal out
         let mut price_map = HashMap::new();
         price_map.insert(
-            safe_cand.token_address.to_ascii_lowercase(),
+            chain_address_key(&safe_cand.chain, &safe_cand.token_address),
             safe_cand.price_usd * 2.1,
         );
         state
@@ -8947,6 +9087,61 @@ mod tests {
         assert_eq!(
             state.funding_cache_updated_at_ms.load(Ordering::Relaxed),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_external_url_whitelist_and_meme_mtm_persistence_and_error_clear() {
+        assert!(validate_allowed_external_url("https://dexscreener.com/solana/pair1").is_ok());
+        assert!(validate_allowed_external_url("https://sub.binance.com/zh-CN").is_ok());
+        assert!(validate_allowed_external_url("http://dexscreener.com/solana/pair1").is_err());
+        assert!(validate_allowed_external_url("javascript:alert(1)").is_err());
+        assert!(validate_allowed_external_url("https://evil.example.com/phish").is_err());
+        assert!(validate_allowed_external_url("https://user:pass@dexscreener.com/a").is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("meme_mtm_persist.sqlite3");
+        let state = AppCoreState::open_at(&db_path).expect("init db");
+        let cands = sample_sandbox_candidates(1_750_000_000_000);
+        let safe_cand = cands[0].clone();
+        let cfg = MemeSniperConfig::default();
+        state
+            .apply_meme_scan_outcome(&cfg, Err("临时扫链超时".into()), HashMap::new(), 1_750_000_000_000, None)
+            .await
+            .ok();
+        assert!(state.get_meme_radar_dashboard_state().await.last_error.is_some());
+
+        // Successful scan populates candidates, and snipe clears stale last_error
+        state
+            .apply_meme_scan_outcome(&cfg, Ok(vec![safe_cand.clone()]), HashMap::new(), 1_750_000_001_000, None)
+            .await
+            .expect("scan ok");
+        *state.meme_last_error.write().await = Some("旧报错".into());
+        let after_snipe = state
+            .paper_snipe_golden_dog_on_chain_sync(&safe_cand.token_address, Some(&safe_cand.chain))
+            .await
+            .expect("snipe");
+        assert_eq!(after_snipe.last_error, None);
+
+        // MTM-only price movement (+30%) must persist updated price to SQLite even without 2x/SL event
+        let mut pm = HashMap::new();
+        pm.insert(
+            chain_address_key(&safe_cand.chain, &safe_cand.token_address),
+            safe_cand.price_usd * 1.30,
+        );
+        let dirty = state
+            .apply_meme_mtm_only_outcome(pm, 1_750_000_031_000, None)
+            .await
+            .expect("mtm only");
+        assert!(dirty);
+        drop(state);
+
+        let reopened = AppCoreState::open_at(&db_path).expect("reopen");
+        let reopened_state = reopened.get_meme_radar_dashboard_state().await;
+        assert_eq!(reopened_state.portfolio.open_positions.len(), 1);
+        assert!(
+            (reopened_state.portfolio.open_positions[0].current_price_usd - safe_cand.price_usd * 1.30).abs() < 1e-9,
+            "MTM price must survive restart"
         );
     }
 }
