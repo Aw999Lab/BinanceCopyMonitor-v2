@@ -1,9 +1,10 @@
 import { useState } from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { BcmBridge, LobbyTraderCard, TraderFullSnapshot } from '../../bridge/types';
 import { CopyTradingView } from './CopyTradingView';
+import { LeadTraderDetailView } from './LeadTraderDetailView';
 
 function makeMockCard(tags: string[]): LobbyTraderCard {
   return {
@@ -256,5 +257,173 @@ describe('Copy-Trading detail back label & localized trader tags (#103)', () => 
     ).map((el) => el.textContent?.trim());
     expect(roiTexts).toContain('0.0%');
     expect(roiTexts).not.toContain('0%');
+  });
+});
+
+describe('Copy-Trading sub-cent precision, negative-zero, and ∞ leverage parity (#292)', () => {
+  it('preserves low-price coin precision, tiny quantities, and normalizes -0.00 in LeadTraderDetailView (#292)', async () => {
+    const user = userEvent.setup();
+    const snap = makeMockSnapshot([]);
+    snap.pnl_30d = -0.001;
+    snap.copier_pnl_usdt = -0.002;
+    snap.roi_30d = -0.001;
+    snap.positions = [
+      {
+        symbol: '1000PEPEUSDT',
+        side: 'Long',
+        qty: 125000,
+        entry_price: 0.0085123,
+        mark_price: 0.0086234,
+        unrealized_pnl: -0.001,
+        roe_pct: -0.001,
+        leverage: 10,
+        leverage_inferred: false,
+        is_hidden_penetrated: false,
+      },
+      {
+        symbol: 'BTCUSDT',
+        side: 'Long',
+        qty: 0.0004,
+        entry_price: 96420.5,
+        mark_price: 96450.1,
+        unrealized_pnl: 0.0118,
+        roe_pct: 0.01,
+        leverage: 20,
+        leverage_inferred: false,
+        is_hidden_penetrated: false,
+      },
+    ];
+    snap.timeline = [
+      {
+        id: 'tl-1',
+        symbol: 'BONKUSDT',
+        side: 'Long',
+        action: 'OpenEntry',
+        total_qty: 0.0004,
+        avg_price: 0.0000123,
+        qty_before: 0,
+        qty_after: 0.0004,
+        avg_cost_after: 0.0000123,
+        realized_pnl: 0,
+        fill_count: 1,
+        start_time_ms: 1796425000000,
+        end_time_ms: 1796425000000,
+      },
+    ];
+    snap.position_history = [
+      {
+        symbol: 'BONKUSDT',
+        side: 'Long',
+        status: 'All Closed',
+        leverage: 5,
+        avg_cost: 0.0000123,
+        avg_close_price: 0.0000145,
+        closing_pnl: -0.001,
+        max_open_interest: 1000,
+        closed_volume: 1000,
+        opened_ms: 1796400000000,
+        closed_ms: 1796410000000,
+        update_time_ms: 1796410000000,
+      },
+    ];
+    snap.recent_orders = [
+      {
+        symbol: '1000PEPEUSDT',
+        side: 'BUY',
+        position_side: 'LONG',
+        executed_qty: 0.00005,
+        avg_price: 0.0085123,
+        total_pnl: -0.001,
+        order_time_ms: 1796425000000,
+        order_update_time_ms: 1796425000000,
+      },
+    ];
+
+    const { container } = render(
+      <LeadTraderDetailView
+        snapshot={snap}
+        timeRange="30D"
+        onChangeTimeRange={vi.fn()}
+        watchedRecord={undefined}
+        onUpsertWatch={vi.fn()}
+        onRemoveWatch={vi.fn()}
+        onBack={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('0.0085123')).toBeInTheDocument();
+    expect(screen.getByText('0.0086234')).toBeInTheDocument();
+    expect(screen.getByText('+0.0004')).toBeInTheDocument();
+    expect(container.textContent).not.toContain('-0.00');
+
+    await user.click(screen.getByRole('tab', { name: /操作时间线/ }));
+    expect((await screen.findAllByText(/0\.00001230/)).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/成交数量 0\.0004/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: /仓位历史记录/ }));
+    expect(await screen.findByText('0.00001230')).toBeInTheDocument();
+    expect(screen.getByText('0.00001450')).toBeInTheDocument();
+    expect(container.textContent).not.toContain('-0.00');
+
+    await user.click(screen.getByRole('tab', { name: /最新操作记录/ }));
+    expect(await screen.findByText('0.00005')).toBeInTheDocument();
+    expect(screen.getByText('0.0085123')).toBeInTheDocument();
+    expect(container.textContent).not.toContain('-0.00');
+  });
+
+  it('shows red 纯浮盈 (∞) / 高危 (∞) in CopyTradingView watched table matching LeadTraderDetailView (#292)', async () => {
+    const user = userEvent.setup();
+    const snap = makeMockSnapshot([]);
+    snap.positions = [
+      {
+        symbol: 'BTCUSDT',
+        side: 'Long',
+        qty: 0.5,
+        entry_price: 90000,
+        mark_price: 92000,
+        unrealized_pnl: 1000,
+        roe_pct: 10,
+        leverage: 10,
+        leverage_inferred: false,
+        is_hidden_penetrated: false,
+      },
+    ];
+    snap.leverage_summary = {
+      static_wallet_usdt: 0,
+      dynamic_equity_usdt: 0,
+      total_notional_usdt: 46000,
+      total_unrealized_pnl_usdt: 1000,
+      nominal_leverage: null,
+      effective_leverage: null,
+    };
+
+    const bridge = makeCopyBridge([], []);
+    render(
+      <CopyTradingView
+        bridge={bridge}
+        watched={[
+          {
+            portfolio_id: snap.portfolio_id,
+            nickname: snap.nickname,
+            avatar_url: null,
+            tier: 'VipSubSecond',
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            added_at_ms: 1796400000000,
+          },
+        ]}
+        cachedSnapshots={{ [snap.portfolio_id]: snap }}
+        onRefreshWatched={vi.fn()}
+        onCacheSnapshot={vi.fn()}
+        onSelectTraderForFutures={vi.fn()}
+      />,
+    );
+
+    await user.click(await screen.findByRole('tab', { name: /我的监控/ }));
+    const row = screen.getByRole('row', { name: new RegExp(snap.nickname) });
+    expect(within(row).getByText(/纯浮盈 \(∞\)/)).toBeInTheDocument();
+    const effEl = within(row).getByText(/高危 \(∞\)/);
+    expect(effEl).toHaveStyle({ color: 'var(--color-Sell)' });
   });
 });

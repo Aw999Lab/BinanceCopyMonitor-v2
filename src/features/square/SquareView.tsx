@@ -11,7 +11,7 @@ import type {
 import { Avatar } from '../../design-system/Avatar';
 import { SquareActionSvg, SquareVerifiedBadgeSvg } from '../../design-system/icons';
 import { handleTablistKeyDown } from '../../design-system/a11y';
-import { formatSignedPct, isFiniteNumber } from '../../utils/priceFormat';
+import { formatSignedPct, isDisplayNonNegative, isFiniteNumber } from '../../utils/priceFormat';
 import { getWindowScrollTop, resetWindowScrollTop, setWindowScrollTop } from '../../utils/scroll';
 import {
   formatSquareShareNumber,
@@ -744,7 +744,7 @@ export const SquareView = memo(function SquareView({
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 10 }} className="num">
         {uniqueTags.map((tag) => {
           const pct = isFiniteNumber(tag.price_change_pct) ? tag.price_change_pct : null;
-          const up = pct === null || pct >= 0;
+          const up = pct === null || isDisplayNonNegative(pct, 2);
           return (
             <button
               key={tag.code}
@@ -779,7 +779,7 @@ export const SquareView = memo(function SquareView({
     if (!fs) return null;
     const isLong = fs.position_side === 'LONG';
     const roe = isFiniteNumber(fs.return_rate_pct) ? fs.return_rate_pct : null;
-    const roePositive = roe === null || roe >= 0;
+    const roePositive = roe === null || isDisplayNonNegative(roe, 2);
     const entryPriceText = fs.entry_price ? formatSquareShareNumber(fs.entry_price) : '';
     const markPriceText = fs.mark_price ? formatSquareShareNumber(fs.mark_price) : '';
     const pnlText = fs.pnl ? formatSquareShareNumber(fs.pnl) : '';

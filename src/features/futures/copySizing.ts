@@ -5,6 +5,36 @@ import type {
   TraderPosition,
 } from '../../bridge/types';
 
+const KNOWN_SYMBOL_SPEC_SYMBOLS = new Set([
+  'BTCUSDT',
+  'BTCUSDC',
+  'ETHUSDT',
+  'ETHUSDC',
+  'SOLUSDT',
+  'BNBUSDT',
+  'CLUSDT',
+  'MUUSDT',
+  'SNDKUSDT',
+  'DOGEUSDT',
+  'XRPUSDT',
+  'SUIUSDT',
+  '1000PEPEUSDT',
+  '1000SHIBUSDT',
+  '1000BONKUSDT',
+  '1000FLOKIUSDT',
+  '1000LUNCUSDT',
+  'NEIROUSDT',
+  'PEPEUSDT',
+  'BONKUSDT',
+  'SHIBUSDT',
+  'WIFUSDT',
+]);
+
+/** Return true if `symbol` has an explicit built-in Binance Futures spec table entry. */
+export function isKnownSymbolTradeSpec(symbol: string): boolean {
+  return KNOWN_SYMBOL_SPEC_SYMBOLS.has(symbol.trim().toUpperCase());
+}
+
 export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
   const sym = symbol.trim().toUpperCase();
   const quoteAsset = sym.endsWith('USDC') ? 'USDC' : 'USDT';
@@ -54,7 +84,7 @@ export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
       quantity_precision: 2,
     };
   }
-  if (sym === 'DOGEUSDT') {
+  if (sym === 'DOGEUSDT' || sym === '1000BONKUSDT' || sym === '1000FLOKIUSDT') {
     return {
       symbol: sym,
       base_asset: baseAsset,
@@ -67,7 +97,7 @@ export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
       quantity_precision: 0,
     };
   }
-  if (sym === 'XRPUSDT' || sym === 'SUIUSDT') {
+  if (sym === 'XRPUSDT' || sym === 'SUIUSDT' || sym === 'WIFUSDT') {
     return {
       symbol: sym,
       base_asset: baseAsset,
@@ -80,7 +110,12 @@ export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
       quantity_precision: 1,
     };
   }
-  if (sym === '1000PEPEUSDT') {
+  if (
+    sym === '1000PEPEUSDT' ||
+    sym === '1000SHIBUSDT' ||
+    sym === '1000LUNCUSDT' ||
+    sym === 'NEIROUSDT'
+  ) {
     return {
       symbol: sym,
       base_asset: baseAsset,
@@ -90,6 +125,19 @@ export function defaultSymbolTradeSpec(symbol: string): SymbolTradeSpec {
       min_qty: 1,
       min_notional: 5,
       price_precision: 7,
+      quantity_precision: 0,
+    };
+  }
+  if (sym === 'PEPEUSDT' || sym === 'BONKUSDT' || sym === 'SHIBUSDT') {
+    return {
+      symbol: sym,
+      base_asset: baseAsset,
+      quote_asset: quoteAsset,
+      tick_size: 0.00000001,
+      step_size: 1,
+      min_qty: 1,
+      min_notional: 5,
+      price_precision: 8,
       quantity_precision: 0,
     };
   }

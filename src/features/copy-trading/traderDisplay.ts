@@ -1,3 +1,6 @@
+import type { TraderFullSnapshot } from '../../bridge/types';
+import { formatFixed, isFiniteNumber } from '../../utils/priceFormat';
+
 export type TraderTagTone = 'neutral' | 'caution' | 'risk';
 
 export interface LocalizedTraderTag {
@@ -275,4 +278,53 @@ export function formatOrderDirection(side: string, positionSide: string): string
           ? ''
           : positionSide.trim();
   return posLabel ? `${sideLabel} (${posLabel})` : sideLabel;
+}
+
+export interface LeverageSummaryDisplay {
+  nominalText: string;
+  effectiveText: string;
+  nominalColor: string;
+  effectiveColor: string;
+}
+
+/**
+ * Formats nominal and effective leverage consistently across CopyTradingView's watched table
+ * and LeadTraderDetailView, highlighting house-money (`∞`) and high-risk (`>= 10x`) states.
+ */
+export function formatLeverageSummaryDisplay(
+  snap: TraderFullSnapshot | undefined,
+): LeverageSummaryDisplay {
+  if (!snap) {
+    return {
+      nominalText: '--',
+      effectiveText: '--',
+      nominalColor: 'var(--color-SecondaryText)',
+      effectiveColor: 'var(--color-SecondaryText)',
+    };
+  }
+  const hasPositions = snap.positions.length > 0;
+  const prefix = !snap.position_show && hasPositions ? '~' : '';
+  const nom = snap.leverage_summary.nominal_leverage;
+  const eff = snap.leverage_summary.effective_leverage;
+
+  const nominalText = isFiniteNumber(nom)
+    ? `${prefix}${formatFixed(nom, 2)}x`
+    : hasPositions
+      ? '纯浮盈 (∞)'
+      : '0.00x';
+
+  const isInfiniteEff = !isFiniteNumber(eff) && hasPositions;
+  const isHighRiskEff = isInfiniteEff || (isFiniteNumber(eff) && eff >= 10);
+  const effectiveText = isFiniteNumber(eff)
+    ? `${prefix}${formatFixed(eff, 2)}x`
+    : hasPositions
+      ? '高危 (∞)'
+      : '0.00x';
+
+  return {
+    nominalText,
+    effectiveText,
+    nominalColor: 'var(--color-PrimaryYellow)',
+    effectiveColor: isHighRiskEff ? 'var(--color-Sell)' : 'var(--color-Buy)',
+  };
 }

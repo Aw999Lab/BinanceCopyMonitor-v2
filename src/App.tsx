@@ -44,7 +44,7 @@ import { analyzeNetworkHealth } from './features/settings/networkDiagnostics';
 import type { SquareViewContext } from './features/square/SquareView';
 import type { StrategyViewCache } from './features/strategy/AutoStrategyView';
 import { createTickerStore, type TickerStore, useTicker } from './stores/tickerStore';
-import { formatFixed, formatSymbolPrice } from './utils/priceFormat';
+import { formatFixed, formatSymbolPrice, isDisplayNonNegative } from './utils/priceFormat';
 import { resetWindowScrollTop } from './utils/scroll';
 import { mapSymbolToUsdmChart, parseFuturesSymbolInput } from './utils/symbolInput';
 
@@ -251,7 +251,7 @@ const TickerTapeButton = memo(function TickerTapeButton({
     );
   }
   const pct = calcChangePct(item);
-  const up = pct >= 0;
+  const up = isDisplayNonNegative(pct, 2);
   return (
     <button
       type="button"

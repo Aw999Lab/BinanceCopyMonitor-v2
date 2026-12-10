@@ -3,7 +3,15 @@ import { formatUserErrorZh } from '../../bridge/formatZh';
 import { formatSecretStatusLabel } from '../../bridge/secretFormat';
 import { interactiveRowProps } from '../../design-system/a11y';
 import { HelpTip } from '../../design-system/HelpTip';
-import { formatTimeZh } from '../../utils/priceFormat';
+import {
+  formatLocaleNumber,
+  formatSmartPrice,
+  formatSmartQty,
+  formatTimeZh,
+  isDisplayNonNegative,
+  isDisplayZero,
+  isFiniteNumber,
+} from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
   resolveFuturesSymbolInput,
@@ -197,8 +205,7 @@ function isBlurTargetingAction(
 }
 
 function formatNum(n: number, digits = 2): string {
-  if (!Number.isFinite(n)) return '--';
-  return n.toLocaleString('en-US', {
+  return formatLocaleNumber(n, {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   });
@@ -1090,15 +1097,21 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                         <td
                           style={{
                             padding: '8px 6px',
-                            color: rep.total_return_pct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                            color: isDisplayNonNegative(rep.total_return_pct, 2)
+                              ? 'var(--color-Buy)'
+                              : 'var(--color-Sell)',
                             fontWeight: 700,
                           }}
                         >
-                          {rep.total_return_pct >= 0 ? '+' : ''}
+                          {isDisplayNonNegative(rep.total_return_pct, 2) ? '+' : ''}
                           {formatNum(rep.total_return_pct)}%
                         </td>
                         <td style={{ padding: '8px 6px', color: 'var(--color-Sell)' }}>
-                          -{formatNum(rep.max_drawdown_pct)}%
+                          {!isFiniteNumber(rep.max_drawdown_pct)
+                            ? '--'
+                            : isDisplayZero(rep.max_drawdown_pct, 2)
+                              ? '0.00%'
+                              : `-${formatNum(Math.abs(rep.max_drawdown_pct))}%`}
                         </td>
                         <td style={{ padding: '8px 6px' }}>{formatNum(rep.win_rate_pct, 1)}%</td>
                         <td style={{ padding: '8px 6px' }}>
@@ -1142,7 +1155,11 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                   <svg viewBox="0 0 320 84" style={{ width: '100%', height: 90 }}>
                     <polyline
                       fill="none"
-                      stroke={activeReport.total_return_pct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)'}
+                      stroke={
+                        isDisplayNonNegative(activeReport.total_return_pct, 2)
+                          ? 'var(--color-Buy)'
+                          : 'var(--color-Sell)'
+                      }
                       strokeWidth="2"
                       points={buildEquityPolyline(activeReport)}
                     />
@@ -1160,8 +1177,14 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                         <span>
                           {tr.side === 'Long' ? '多' : '空'} {tr.symbol} ({tr.close_reason})
                         </span>
-                        <span style={{ color: tr.pnl_usdt >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                          {tr.pnl_usdt >= 0 ? '+' : ''}
+                        <span
+                          style={{
+                            color: isDisplayNonNegative(tr.pnl_usdt, 2)
+                              ? 'var(--color-Buy)'
+                              : 'var(--color-Sell)',
+                          }}
+                        >
+                          {isDisplayNonNegative(tr.pnl_usdt, 2) ? '+' : ''}
                           {formatNum(tr.pnl_usdt)}U ({formatNum(tr.pnl_pct, 1)}%)
                         </span>
                       </div>
@@ -1629,13 +1652,23 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                         )}
                       </td>
                       <td style={{ padding: '6px 4px' }}>
-                        {pos.qty} · {pos.leverage}x
+                        {formatSmartQty(pos.qty, pos.symbol)} · {pos.leverage}x
                       </td>
                       <td style={{ padding: '6px 4px' }}>
-                        {formatNum(pos.entry_price)} / <span style={{ color: 'var(--color-Sell)' }}>{formatNum(pos.stop_price)}</span>
+                        {formatSmartPrice(pos.entry_price, undefined, pos.symbol)} /{' '}
+                        <span style={{ color: 'var(--color-Sell)' }}>
+                          {formatSmartPrice(pos.stop_price, undefined, pos.symbol)}
+                        </span>
                       </td>
-                      <td style={{ padding: '6px 4px', color: pos.unrealized_pnl_usdt >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
-                        {pos.unrealized_pnl_usdt >= 0 ? '+' : ''}
+                      <td
+                        style={{
+                          padding: '6px 4px',
+                          color: isDisplayNonNegative(pos.unrealized_pnl_usdt, 2)
+                            ? 'var(--color-Buy)'
+                            : 'var(--color-Sell)',
+                        }}
+                      >
+                        {isDisplayNonNegative(pos.unrealized_pnl_usdt, 2) ? '+' : ''}
                         {formatNum(pos.unrealized_pnl_usdt)}U
                       </td>
                     </tr>
@@ -1656,8 +1689,15 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                 return (
                   <span className="num" style={{ fontSize: 11, color: 'var(--color-SecondaryText)' }}>
                     胜 {wins}/{portfolio.closed_trades.length} · 累计净盈亏{' '}
-                    <span style={{ color: totalPnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)', fontWeight: 700 }}>
-                      {totalPnl >= 0 ? '+' : ''}
+                    <span
+                      style={{
+                        color: isDisplayNonNegative(totalPnl, 2)
+                          ? 'var(--color-Buy)'
+                          : 'var(--color-Sell)',
+                        fontWeight: 700,
+                      }}
+                    >
+                      {isDisplayNonNegative(totalPnl, 2) ? '+' : ''}
                       {formatNum(totalPnl)}U
                     </span>
                   </span>
@@ -1691,13 +1731,22 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                           {tr.symbol} ({tr.side === 'Long' ? '多' : '空'})
                         </td>
                         <td style={{ padding: '5px 4px' }}>
-                          {formatNum(tr.entry_price)} → {formatNum(tr.exit_price)}
+                          {formatSmartPrice(tr.entry_price, undefined, tr.symbol)} →{' '}
+                          {formatSmartPrice(tr.exit_price, undefined, tr.symbol)}
                         </td>
                         <td style={{ padding: '5px 4px' }}>
-                          {tr.qty} · {tr.leverage}x
+                          {formatSmartQty(tr.qty, tr.symbol)} · {tr.leverage}x
                         </td>
-                        <td style={{ padding: '5px 4px', color: tr.pnl_usdt >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)', fontWeight: 600 }}>
-                          {tr.pnl_usdt >= 0 ? '+' : ''}
+                        <td
+                          style={{
+                            padding: '5px 4px',
+                            color: isDisplayNonNegative(tr.pnl_usdt, 2)
+                              ? 'var(--color-Buy)'
+                              : 'var(--color-Sell)',
+                            fontWeight: 600,
+                          }}
+                        >
+                          {isDisplayNonNegative(tr.pnl_usdt, 2) ? '+' : ''}
                           {formatNum(tr.pnl_usdt)}U ({formatNum(tr.pnl_pct, 1)}%)
                         </td>
                         <td style={{ padding: '5px 4px', color: 'var(--color-SecondaryText)' }}>

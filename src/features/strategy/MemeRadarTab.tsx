@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
+import {
+  formatCompactDollar,
+  formatFixed,
+  isDisplayNonNegative,
+} from '../../utils/priceFormat';
 import type {
   BcmBridge,
   GoldenDogCandidate,
@@ -24,13 +29,6 @@ function formatTokenPrice(price: number): string {
   if (price >= 1) return `$${price.toFixed(4)}`;
   if (price >= 0.0001) return `$${price.toFixed(6)}`;
   return `$${price.toExponential(3)}`;
-}
-
-function formatCompactUsd(val: number): string {
-  if (!Number.isFinite(val)) return '$0';
-  if (val >= 1_000_000) return `$${(val / 1_000_000).toFixed(2)}M`;
-  if (val >= 1_000) return `$${(val / 1_000).toFixed(1)}K`;
-  return `$${val.toFixed(0)}`;
 }
 
 function sanitizeHttpsHref(url: string): string | null {
@@ -356,10 +354,10 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
               1. 扫链筛选条件与模拟资金管理
             </h2>
             <div className="num" style={{ fontSize: 12, color: 'var(--color-PrimaryYellow)', fontWeight: 700 }}>
-              总净值 {portfolio ? portfolio.equity_usdt.toFixed(2) : '500.00'} U · 可用{' '}
-              {portfolio ? portfolio.cash_usdt.toFixed(2) : '500.00'} U · 已实现盈亏{' '}
+              总净值 {portfolio ? formatFixed(portfolio.equity_usdt, 2) : '500.00'} U · 可用{' '}
+              {portfolio ? formatFixed(portfolio.cash_usdt, 2) : '500.00'} U · 已实现盈亏{' '}
               {portfolio
-                ? `${portfolio.realized_pnl_usdt >= 0 ? '+' : ''}${portfolio.realized_pnl_usdt.toFixed(2)}`
+                ? `${isDisplayNonNegative(portfolio.realized_pnl_usdt, 2) ? '+' : ''}${formatFixed(portfolio.realized_pnl_usdt, 2)}`
                 : '+0.00'}{' '}
               U
             </div>
@@ -746,32 +744,34 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
                     }}
                   >
                     <span>现价 {formatTokenPrice(cand.price_usd)}</span>
-                    <span>池子 {formatCompactUsd(cand.liquidity_usd)}</span>
-                    <span>FDV {formatCompactUsd(cand.fdv_usd)}</span>
-                    <span>1h量 {formatCompactUsd(cand.vol_h1_usd)}</span>
+                    <span>池子 {formatCompactDollar(cand.liquidity_usd, '$0')}</span>
+                    <span>FDV {formatCompactDollar(cand.fdv_usd, '$0')}</span>
+                    <span>1h量 {formatCompactDollar(cand.vol_h1_usd, '$0')}</span>
                     <span
                       style={{
-                        color:
-                          cand.price_change_m5_pct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                        color: isDisplayNonNegative(cand.price_change_m5_pct, 1)
+                          ? 'var(--color-Buy)'
+                          : 'var(--color-Sell)',
                       }}
                     >
-                      5m {cand.price_change_m5_pct >= 0 ? '+' : ''}
-                      {cand.price_change_m5_pct.toFixed(1)}%
+                      5m {isDisplayNonNegative(cand.price_change_m5_pct, 1) ? '+' : ''}
+                      {formatFixed(cand.price_change_m5_pct, 1)}%
                     </span>
                     <span
                       style={{
-                        color:
-                          cand.price_change_h1_pct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                        color: isDisplayNonNegative(cand.price_change_h1_pct, 1)
+                          ? 'var(--color-Buy)'
+                          : 'var(--color-Sell)',
                       }}
                     >
-                      1h {cand.price_change_h1_pct >= 0 ? '+' : ''}
-                      {cand.price_change_h1_pct.toFixed(1)}%
+                      1h {isDisplayNonNegative(cand.price_change_h1_pct, 1) ? '+' : ''}
+                      {formatFixed(cand.price_change_h1_pct, 1)}%
                     </span>
                     <span>
                       1h 买/卖 {cand.buys_h1}/{cand.sells_h1}
                     </span>
                     <span>
-                      税率 买{cand.audit.buy_tax_pct.toFixed(1)}% / 卖{cand.audit.sell_tax_pct.toFixed(1)}%
+                      税率 买{formatFixed(cand.audit.buy_tax_pct, 1)}% / 卖{formatFixed(cand.audit.sell_tax_pct, 1)}%
                     </span>
                   </div>
 
@@ -841,7 +841,7 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
                     <div className="num" style={{ fontSize: 11, color: 'var(--color-SecondaryText)' }}>
                       成本 {formatTokenPrice(pos.entry_price_usd)} · 现价{' '}
                       {formatTokenPrice(pos.current_price_usd)} · 止损{' '}
-                      {formatTokenPrice(pos.stop_loss_price_usd)} · 投入 {pos.cost_usdt.toFixed(2)}U
+                      {formatTokenPrice(pos.stop_loss_price_usd)} · 投入 {formatFixed(pos.cost_usdt, 2)}U
                     </div>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -850,12 +850,13 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
                       style={{
                         fontSize: 12,
                         fontWeight: 700,
-                        color:
-                          pos.unrealized_pnl_usdt >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                        color: isDisplayNonNegative(pos.unrealized_pnl_usdt, 2)
+                          ? 'var(--color-Buy)'
+                          : 'var(--color-Sell)',
                       }}
                     >
-                      {pos.unrealized_pnl_usdt >= 0 ? '+' : ''}
-                      {pos.unrealized_pnl_usdt.toFixed(2)}U ({pos.unrealized_pnl_pct.toFixed(1)}%)
+                      {isDisplayNonNegative(pos.unrealized_pnl_usdt, 2) ? '+' : ''}
+                      {formatFixed(pos.unrealized_pnl_usdt, 2)}U ({formatFixed(pos.unrealized_pnl_pct, 1)}%)
                     </span>
                     <button
                       type="button"
@@ -912,11 +913,13 @@ export function MemeRadarTab({ bridge }: MemeRadarTabProps) {
                       style={{
                         padding: '5px 6px',
                         fontWeight: 600,
-                        color: tr.pnl_usdt >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                        color: isDisplayNonNegative(tr.pnl_usdt, 2)
+                          ? 'var(--color-Buy)'
+                          : 'var(--color-Sell)',
                       }}
                     >
-                      {tr.pnl_usdt >= 0 ? '+' : ''}
-                      {tr.pnl_usdt.toFixed(2)}U ({tr.pnl_pct.toFixed(1)}%)
+                      {isDisplayNonNegative(tr.pnl_usdt, 2) ? '+' : ''}
+                      {formatFixed(tr.pnl_usdt, 2)}U ({formatFixed(tr.pnl_pct, 1)}%)
                     </td>
                     <td style={{ padding: '5px 6px', color: 'var(--color-SecondaryText)' }}>
                       {tr.close_reason}

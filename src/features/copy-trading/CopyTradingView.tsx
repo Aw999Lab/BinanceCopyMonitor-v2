@@ -5,6 +5,7 @@ import {
   formatLocaleNumber,
   formatPct,
   formatSignedPct,
+  isDisplayNonNegative,
   isFiniteNumber,
 } from '../../utils/priceFormat';
 import { getWindowScrollTop, resetWindowScrollTop, setWindowScrollTop } from '../../utils/scroll';
@@ -22,7 +23,11 @@ import { Avatar } from '../../design-system/Avatar';
 import { HelpTip } from '../../design-system/HelpTip';
 import { handleTablistKeyDown } from '../../design-system/a11y';
 import { LeadTraderDetailView } from './LeadTraderDetailView';
-import { formatTraderTagEntries, traderTagColor } from './traderDisplay';
+import {
+  formatLeverageSummaryDisplay,
+  formatTraderTagEntries,
+  traderTagColor,
+} from './traderDisplay';
 import { getLobbySectionTitle, sortLobbyCards } from './lobbySort';
 
 interface CopyTradingProps {
@@ -470,8 +475,9 @@ export const CopyTradingView = memo(function CopyTradingView({
     const isWatched = watched.some((w) => w.portfolio_id === card.portfolio_id);
     const localizedTags = formatTraderTagEntries(card.tags);
     const roiText = formatSignedPct(card.roi, 2);
+    const pnlPositive = isDisplayNonNegative(card.pnl, 0);
     const pnlText = isFiniteNumber(card.pnl)
-      ? `${card.pnl >= 0 ? '+' : ''}${formatLocaleNumber(card.pnl, { maximumFractionDigits: 0 })} U`
+      ? `${pnlPositive ? '+' : ''}${formatLocaleNumber(card.pnl, { maximumFractionDigits: 0 })} U`
       : '--';
     const aumText = isFiniteNumber(card.aum) ? `${formatFixed(card.aum / 10000, 1)}万U` : '--';
     const mddText = formatPct(card.mdd, 1);
@@ -543,7 +549,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                   fontSize: 20,
                   fontWeight: 700,
                   color: isFiniteNumber(card.roi)
-                    ? card.roi >= 0
+                    ? isDisplayNonNegative(card.roi, 2)
                       ? 'var(--color-Buy)'
                       : 'var(--color-Sell)'
                     : 'var(--color-SecondaryText)',
@@ -887,8 +893,7 @@ export const CopyTradingView = memo(function CopyTradingView({
               <tbody>
                 {watched.map((w) => {
                   const snap = cachedSnapshots[w.portfolio_id];
-                  const nom = snap?.leverage_summary.nominal_leverage;
-                  const eff = snap?.leverage_summary.effective_leverage;
+                  const levDisplay = formatLeverageSummaryDisplay(snap);
                   const unwatchLabel = `取消监控 ${w.nickname.trim() || w.portfolio_id}`;
                   const isRemoving = Boolean(removingPids[w.portfolio_id]);
                   return (
@@ -909,9 +914,12 @@ export const CopyTradingView = memo(function CopyTradingView({
                       </td>
                       <td>{snap ? `${snap.positions.length} 个仓位` : '待同步'}</td>
                       <td>
-                        {isFiniteNumber(nom) ? `${nom.toFixed(2)}x` : '--'} /{' '}
-                        <b style={{ color: 'var(--color-Buy)' }}>
-                          {isFiniteNumber(eff) ? `${eff.toFixed(2)}x` : '--'}
+                        <span style={snap ? { color: levDisplay.nominalColor } : undefined}>
+                          {levDisplay.nominalText}
+                        </span>{' '}
+                        /{' '}
+                        <b style={{ color: levDisplay.effectiveColor }}>
+                          {levDisplay.effectiveText}
                         </b>
                       </td>
                       <td>{w.phone_call_enabled ? '已开启' : '关闭'}</td>

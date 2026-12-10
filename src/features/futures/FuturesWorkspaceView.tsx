@@ -35,6 +35,7 @@ import {
   computeSymbolEffectiveLeverage,
   defaultSymbolTradeSpec,
   estimatePositionLiquidationPrice,
+  isKnownSymbolTradeSpec,
   loadCopySizerPrefs,
   saveCopySizerPrefs,
 } from './copySizing';
@@ -64,15 +65,20 @@ import { type TickerStore, useTicker } from '../../stores/tickerStore';
 import {
   clampPrecision,
   formatByPrecision,
+  formatCompactDollar,
   formatCompactUsd,
   formatDateTimeZh,
   formatFixed,
   formatLocaleNumber,
   formatPct,
   formatSignedPct,
-  formatSymbolPrice,
+  formatSmartPrice,
+  formatSmartQty,
   formatTimeZh,
+  isDisplayNonNegative,
+  isDisplayZero,
   isFiniteNumber,
+  smartPriceDecimals,
 } from '../../utils/priceFormat';
 import {
   FUTURES_SYMBOL_FORMAT_ERROR,
@@ -652,7 +658,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       : [];
   const depth = depthState && depthState.symbol === activeSymbolNorm ? depthState.depth : null;
   const recentTrades = tradesState.symbol === activeSymbolNorm ? tradesState.trades : [];
-  const symbolSpec =
+  const rawSymbolSpec =
     specState.symbol === activeSymbolNorm ? specState.spec : defaultSymbolTradeSpec(activeSymbolNorm);
   const derivatives =
     derivativesState && derivativesState.symbol === activeSymbolNorm ? derivativesState.data : null;
@@ -754,13 +760,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     klines,
     depth,
     recentTrades,
-    spec: symbolSpec,
+    spec: rawSymbolSpec,
     fetchedAtMs: currentFetchedAtMs,
   };
   if (
     marketSnap &&
     klines.length > 0 &&
-    marketSnap.symbol === symbolSpec.symbol &&
+    marketSnap.symbol === rawSymbolSpec.symbol &&
     marketSnap.interval === interval
   ) {
     marketByKeyRef.current.set(`${marketSnap.symbol}:${marketSnap.interval}`, {
@@ -768,7 +774,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       klines,
       depth,
       recentTrades,
-      spec: symbolSpec,
+      spec: rawSymbolSpec,
       fetchedAtMs: currentFetchedAtMs,
     });
   }
@@ -1211,6 +1217,27 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         finitePositive(latestBar?.close) ??
         finitePositive(activeMarkPrice) ??
         0);
+  const symbolSpec = useMemo(() => {
+    if (refPrice <= 0) return rawSymbolSpec;
+    const isFallbackSpec =
+      !isKnownSymbolTradeSpec(activeSymbolNorm) && rawSymbolSpec.price_precision === 3;
+    const belowTickFloor = Math.abs(refPrice) < 0.5 * 10 ** -rawSymbolSpec.price_precision;
+    if (!belowTickFloor && !(isFallbackSpec && refPrice < 1)) {
+      return rawSymbolSpec;
+    }
+    const widenedPrecision = Math.max(
+      rawSymbolSpec.price_precision,
+      smartPriceDecimals(refPrice, activeSymbolNorm),
+    );
+    if (widenedPrecision <= rawSymbolSpec.price_precision) {
+      return rawSymbolSpec;
+    }
+    return {
+      ...rawSymbolSpec,
+      price_precision: widenedPrecision,
+      tick_size: 10 ** -widenedPrecision,
+    };
+  }, [rawSymbolSpec, refPrice, activeSymbolNorm]);
   const rawChangePct = activeTick
     ? isFiniteNumber(activeTick.last_price) &&
       isFiniteNumber(activeTick.open_price) &&
@@ -2219,7 +2246,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const activeBenchSymPos = activeBenchSnap?.positions.find(
     (p) => p.symbol.toUpperCase() === activeSymbolNorm,
   );
-  const benchmarkEffLev = activeBenchSnap?.leverage_summary.effective_leverage ?? 0;
+  const rawBenchEffLev = activeBenchSnap?.leverage_summary.effective_leverage;
+  const isBenchInfiniteLev = Boolean(
+    activeBenchSnap &&
+      activeBenchSnap.positions.length > 0 &&
+      !isFiniteNumber(rawBenchEffLev),
+  );
+  const benchmarkEffLev = isFiniteNumber(rawBenchEffLev) ? rawBenchEffLev : 0;
+  const sizingTraderEffLev = isBenchInfiniteLev ? 1 : benchmarkEffLev;
   const trimmedCapitalInput = capitalInput.replace(/,/g, '').trim();
   const rawCapitalParsed = Number(trimmedCapitalInput);
   const capitalValidationError =
@@ -2257,7 +2291,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           user_capital_usdt: capitalNum,
           trader_margin_balance_usdt: activeBenchSnap?.margin_balance_usdt ?? 0,
           trader_position_notional_usdt: traderPosNotional,
-          trader_effective_leverage: benchmarkEffLev,
+          trader_effective_leverage: sizingTraderEffLev,
           copy_ratio: copyRatio,
           ref_price: refPrice,
           stop_loss_pct: stopLossPctNum,
@@ -2268,7 +2302,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       capitalNum,
       activeBenchSnap?.margin_balance_usdt,
       traderPosNotional,
-      benchmarkEffLev,
+      sizingTraderEffLev,
       copyRatio,
       refPrice,
       stopLossPctNum,
@@ -2495,7 +2529,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   fontWeight: 700,
                   color:
                     refPrice > 0
-                      ? priceChangePct >= 0
+                      ? isDisplayNonNegative(priceChangePct, 2)
                         ? 'var(--color-Buy)'
                         : 'var(--color-Sell)'
                       : 'var(--color-TertiaryText)',
@@ -2509,7 +2543,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   fontSize: 11,
                   color:
                     refPrice > 0
-                      ? priceChangePct >= 0
+                      ? isDisplayNonNegative(priceChangePct, 2)
                         ? 'var(--color-Buy)'
                         : 'var(--color-Sell)'
                       : 'var(--color-TertiaryText)',
@@ -2551,7 +2585,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   }}
                 >
                   {isFiniteNumber(activeFundingRatePct)
-                    ? `${activeFundingRatePct >= 0 ? '+' : ''}${formatFixed(activeFundingRatePct, 4)}%`
+                    ? `${isDisplayNonNegative(activeFundingRatePct, 4) ? '+' : ''}${formatFixed(activeFundingRatePct, 4)}%`
                     : '--'}
                 </span>
               </div>
@@ -2583,7 +2617,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   />
                 </span>
                 <span className="sym-stat-v">
-                  {derivatives ? `$${formatCompactUsd(derivatives.current_oi_usdt)}` : '--'}
+                  {derivatives ? formatCompactDollar(derivatives.current_oi_usdt) : '--'}
                 </span>
               </div>
 
@@ -3279,27 +3313,28 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                           }}
                         >
                           {row.pos.side === 'Long' ? '+' : '-'}
-                          {formatLocaleNumber(row.pos.qty, {
-                            minimumFractionDigits: 3,
-                            maximumFractionDigits: 4,
-                          })}
+                          {formatSmartQty(row.pos.qty, row.pos.symbol)}
                         </td>
                         <td>
-                          {formatSymbolPrice(row.pos.entry_price, row.pos.symbol)}
+                          {formatSmartPrice(row.pos.entry_price, undefined, row.pos.symbol)}
                         </td>
                         <td>
-                          {formatSymbolPrice(row.pos.mark_price, row.pos.symbol)}
+                          {formatSmartPrice(row.pos.mark_price, undefined, row.pos.symbol)}
                         </td>
                         <td
                           style={{
                             color:
-                              isFiniteNumber(row.pos.unrealized_pnl) && row.pos.unrealized_pnl >= 0
+                              isFiniteNumber(row.pos.unrealized_pnl) &&
+                              isDisplayNonNegative(row.pos.unrealized_pnl, 2)
                                 ? 'var(--color-Buy)'
                                 : 'var(--color-Sell)',
                             fontWeight: 600,
                           }}
                         >
-                          {isFiniteNumber(row.pos.unrealized_pnl) && row.pos.unrealized_pnl >= 0 ? '+' : ''}
+                          {isFiniteNumber(row.pos.unrealized_pnl) &&
+                          isDisplayNonNegative(row.pos.unrealized_pnl, 2)
+                            ? '+'
+                            : ''}
                           {formatLocaleNumber(row.pos.unrealized_pnl, {
                             minimumFractionDigits: 2,
                             maximumFractionDigits: 2,
@@ -3368,18 +3403,18 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                           <span>
                             个人权益 / 杠杆：
                             <b>
-                              ${formatCompactUsd(comparisonReport.personal_margin_balance_usdt)} ·{' '}
+                              {formatCompactDollar(comparisonReport.personal_margin_balance_usdt)} ·{' '}
                               {isFiniteNumber(comparisonReport.personal_effective_leverage)
-                                ? `${comparisonReport.personal_effective_leverage.toFixed(2)}x`
+                                ? `${formatFixed(comparisonReport.personal_effective_leverage, 2)}x`
                                 : '--'}
                             </b>
                           </span>
                           <span>
                             带单权益 / 杠杆：
                             <b>
-                              ${formatCompactUsd(comparisonReport.trader_margin_balance_usdt)} ·{' '}
+                              {formatCompactDollar(comparisonReport.trader_margin_balance_usdt)} ·{' '}
                               {isFiniteNumber(comparisonReport.trader_effective_leverage)
-                                ? `${comparisonReport.trader_effective_leverage.toFixed(2)}x`
+                                ? `${formatFixed(comparisonReport.trader_effective_leverage, 2)}x`
                                 : '--'}
                             </b>
                           </span>
@@ -3501,12 +3536,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                               </td>
                               <td>
                                 {isFiniteNumber(row.trader_qty) && row.trader_qty > 0
-                                  ? `${row.trader_qty.toFixed(3)} (${formatPct(row.trader_weight_pct, 1)})`
+                                  ? `${formatSmartQty(row.trader_qty, row.symbol)} (${formatPct(row.trader_weight_pct, 1)})`
                                   : '--'}
                               </td>
                               <td>
                                 {isFiniteNumber(row.personal_qty) && row.personal_qty > 0
-                                  ? `${row.personal_qty.toFixed(3)} (${formatPct(row.personal_weight_pct, 1)})`
+                                  ? `${formatSmartQty(row.personal_qty, row.symbol)} (${formatPct(row.personal_weight_pct, 1)})`
                                   : '--'}
                               </td>
                               <td
@@ -3659,10 +3694,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     {formatByPrecision(row.price, symbolSpec.price_precision)}
                   </span>
                   <span style={{ textAlign: 'right', zIndex: 1 }}>
-                    {formatFixed(row.qty, clampPrecision(symbolSpec.quantity_precision, 3, 20))}
+                    {formatSmartQty(row.qty, activeSymbolNorm, symbolSpec.quantity_precision)}
                   </span>
                   <span style={{ textAlign: 'right', zIndex: 1 }}>
-                    {formatFixed(row.total, clampPrecision(Math.min(2, symbolSpec.quantity_precision), 2, 20))}
+                    {formatSmartQty(row.total, activeSymbolNorm, symbolSpec.quantity_precision)}
                   </span>
                 </div>
               ))}
@@ -3681,7 +3716,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               fontWeight: 700,
               color:
                 refPrice > 0
-                  ? priceChangePct >= 0
+                  ? isDisplayNonNegative(priceChangePct, 2)
                     ? 'var(--color-Buy)'
                     : 'var(--color-Sell)'
                   : 'var(--color-TertiaryText)',
@@ -3705,10 +3740,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     {formatByPrecision(row.price, symbolSpec.price_precision)}
                   </span>
                   <span style={{ textAlign: 'right', zIndex: 1 }}>
-                    {formatFixed(row.qty, clampPrecision(symbolSpec.quantity_precision, 3, 20))}
+                    {formatSmartQty(row.qty, activeSymbolNorm, symbolSpec.quantity_precision)}
                   </span>
                   <span style={{ textAlign: 'right', zIndex: 1 }}>
-                    {formatFixed(row.total, clampPrecision(Math.min(2, symbolSpec.quantity_precision), 2, 20))}
+                    {formatSmartQty(row.total, activeSymbolNorm, symbolSpec.quantity_precision)}
                   </span>
                 </div>
               ))}
@@ -3840,7 +3875,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     {formatByPrecision(tr.price, symbolSpec.price_precision)}
                   </span>
                   <span style={{ textAlign: 'right' }}>
-                    {formatFixed(tr.qty, clampPrecision(symbolSpec.quantity_precision, 3, 20))}
+                    {formatSmartQty(tr.qty, activeSymbolNorm, symbolSpec.quantity_precision)}
                   </span>
                   <span style={{ textAlign: 'right', color: 'var(--color-TertiaryText)' }}>
                     {formatTimeZh(tr.timestamp_ms)}
@@ -3918,7 +3953,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               {benchTraderCandidates.map((item) => (
                 <option key={item.id} value={item.id}>
                   {item.nickname}
-                  {!item.isWatched ? ' [示例/未监控]' : ''} (保证金 ${formatCompactUsd(item.snap.margin_balance_usdt)})
+                  {!item.isWatched ? ' [示例/未监控]' : ''} (保证金 {formatCompactDollar(item.snap.margin_balance_usdt)})
                 </option>
               ))}
             </select>
@@ -4012,8 +4047,19 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               />
             </span>
             {activeBenchSnap ? (
-              isFiniteNumber(benchmarkEffLev) && benchmarkEffLev > 0 ? (
-                <b style={{ color: 'var(--color-Buy)', flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto' }}>~{benchmarkEffLev.toFixed(2)}x</b>
+              isBenchInfiniteLev ? (
+                <b style={{ color: 'var(--color-Sell)', flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto' }}>高危 (∞)</b>
+              ) : isFiniteNumber(rawBenchEffLev) && rawBenchEffLev > 0 ? (
+                <b
+                  style={{
+                    color: rawBenchEffLev >= 10 ? 'var(--color-Sell)' : 'var(--color-Buy)',
+                    flexShrink: 0,
+                    whiteSpace: 'nowrap',
+                    marginLeft: 'auto',
+                  }}
+                >
+                  ~{formatFixed(rawBenchEffLev, 2)}x
+                </b>
               ) : (
                 <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>0.00x (当前空仓，暂不开仓)</span>
               )
@@ -4031,7 +4077,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 />
               </span>
               <span style={{ flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 'auto', textAlign: 'right' }}>
-                <b style={{ color: 'var(--color-PrimaryYellow)' }}>{symbolEffLev.toFixed(2)}x</b>
+                <b style={{ color: 'var(--color-PrimaryYellow)' }}>{formatFixed(symbolEffLev, 2)}x</b>
                 {capitalNum > 0 && (
                   <span style={{ color: 'var(--color-SecondaryText)', marginLeft: 4 }}>
                     (实开 {formatFixed(sizingResult.effective_ratio_leverage, 2)}x)
@@ -4045,7 +4091,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               style={{
                 fontSize: 11,
                 lineHeight: '16px',
-                color: 'var(--color-PrimaryYellow)',
+                color: isBenchInfiniteLev ? 'var(--color-Sell)' : 'var(--color-PrimaryYellow)',
                 background: 'var(--color-BasicBg)',
                 border: '1px solid var(--color-Line)',
                 borderRadius: 6,
@@ -4053,9 +4099,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               }}
             >
               该带单员当前无 {activeSymbolNorm} 持仓；
-              {benchmarkEffLev > 0
-                ? `以下按其全账户总有效杠杆 (~${benchmarkEffLev.toFixed(2)}x) 推算，非 ${activeSymbolNorm} 实盘仓位`
-                : '当前账户总有效杠杆为 0.00x（空仓），暂不建议跟随开仓'}
+              {isBenchInfiniteLev
+                ? '当前账户为纯浮盈/零净值高危状态 (∞)，算仓按 1.00x 保守估算，请谨慎核对爆仓风险'
+                : benchmarkEffLev > 0
+                  ? `以下按其全账户总有效杠杆 (~${formatFixed(benchmarkEffLev, 2)}x) 推算，非 ${activeSymbolNorm} 实盘仓位`
+                  : '当前账户总有效杠杆为 0.00x（空仓），暂不建议跟随开仓'}
             </div>
           )}
           {!activeBenchSnap && (
@@ -4105,19 +4153,43 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           </div>
           <div className="f-sizer-row">
             <span className="f-sizer-label">止损风险额</span>
-            <b style={{ color: 'var(--color-Sell)', marginLeft: 'auto', textAlign: 'right' }}>
-              {isFiniteNumber(sizingResult.stop_loss_risk_usdt) &&
-              isFiniteNumber(sizingResult.stop_loss_capital_pct)
-                ? `-${formatLocaleNumber(sizingResult.stop_loss_risk_usdt, { maximumFractionDigits: 2 })} USDT (占本金 ${formatFixed(sizingResult.stop_loss_capital_pct, 2)}%)`
-                : '--'}
-            </b>
+            {(() => {
+              const hasRisk =
+                isFiniteNumber(sizingResult.stop_loss_risk_usdt) &&
+                !isDisplayZero(sizingResult.stop_loss_risk_usdt, 2) &&
+                sizingResult.stop_loss_risk_usdt > 0;
+              return (
+                <b
+                  style={{
+                    color: hasRisk ? 'var(--color-Sell)' : 'var(--color-SecondaryText)',
+                    marginLeft: 'auto',
+                    textAlign: 'right',
+                  }}
+                >
+                  {isFiniteNumber(sizingResult.stop_loss_risk_usdt) &&
+                  isFiniteNumber(sizingResult.stop_loss_capital_pct)
+                    ? `${hasRisk ? '-' : ''}${formatLocaleNumber(sizingResult.stop_loss_risk_usdt, {
+                        maximumFractionDigits: 2,
+                      })} USDT (占本金 ${formatFixed(sizingResult.stop_loss_capital_pct, 2)}%)`
+                    : '--'}
+                </b>
+              );
+            })()}
           </div>
           {isFiniteNumber(entryDiffPct) && activeBenchSymPos && (
             <div className="f-sizer-row">
               <span className="f-sizer-label">
                 距带单均价 ({formatByPrecision(activeBenchSymPos.entry_price, symbolSpec.price_precision)})
               </span>
-              <span style={{ color: entryDiffPct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)', marginLeft: 'auto', textAlign: 'right' }}>
+              <span
+                style={{
+                  color: isDisplayNonNegative(entryDiffPct, 2)
+                    ? 'var(--color-Buy)'
+                    : 'var(--color-Sell)',
+                  marginLeft: 'auto',
+                  textAlign: 'right',
+                }}
+              >
                 {formatSignedPct(entryDiffPct, 2)}
               </span>
             </div>

@@ -15,9 +15,14 @@ import {
   formatLocaleNumber,
   formatPct,
   formatSignedPct,
+  formatSmartPrice,
+  formatSmartQty,
+  isDisplayNonNegative,
+  isDisplayZero,
   isFiniteNumber,
 } from '../../utils/priceFormat';
 import {
+  formatLeverageSummaryDisplay,
   formatOrderDirection,
   formatPositionSide,
   formatPositionStatus,
@@ -203,9 +208,7 @@ export function LeadTraderDetailView({
     }
   };
 
-  const nomLev = snapshot.leverage_summary.nominal_leverage;
-  const effLev = snapshot.leverage_summary.effective_leverage;
-  const levPrefix = snapshot.position_show ? '' : '~';
+  const levDisplay = formatLeverageSummaryDisplay(snapshot);
 
   const totalCoinWeight =
     snapshot.coin_preferences.reduce(
@@ -450,7 +453,7 @@ export function LeadTraderDetailView({
                   fontWeight: 700,
                   color:
                     !isPendingRangeSwitch && isFiniteNumber(snapshot.roi_30d)
-                      ? snapshot.roi_30d >= 0
+                      ? isDisplayNonNegative(snapshot.roi_30d, 2)
                         ? 'var(--color-Buy)'
                         : 'var(--color-Sell)'
                       : 'var(--color-SecondaryText)',
@@ -476,7 +479,7 @@ export function LeadTraderDetailView({
                   fontWeight: 700,
                   color:
                     !isPendingRangeSwitch && isFiniteNumber(snapshot.pnl_30d)
-                      ? snapshot.pnl_30d >= 0
+                      ? isDisplayNonNegative(snapshot.pnl_30d, 2)
                         ? 'var(--color-Buy)'
                         : 'var(--color-Sell)'
                       : 'var(--color-SecondaryText)',
@@ -485,7 +488,7 @@ export function LeadTraderDetailView({
               >
                 {isPendingRangeSwitch
                   ? '--'
-                  : `${isFiniteNumber(snapshot.pnl_30d) && snapshot.pnl_30d >= 0 ? '+' : ''}${formatUsd(snapshot.pnl_30d)}`}
+                  : `${isFiniteNumber(snapshot.pnl_30d) && isDisplayNonNegative(snapshot.pnl_30d, 2) ? '+' : ''}${formatUsd(snapshot.pnl_30d)}`}
               </div>
             </div>
           </div>
@@ -499,14 +502,14 @@ export function LeadTraderDetailView({
                 style={{
                   color:
                     !isPendingRangeSwitch && isFiniteNumber(snapshot.copier_pnl_usdt)
-                      ? snapshot.copier_pnl_usdt >= 0
+                      ? isDisplayNonNegative(snapshot.copier_pnl_usdt, 2)
                         ? 'var(--color-Buy)'
                         : 'var(--color-Sell)'
                       : 'var(--color-SecondaryText)',
                 }}
               >
                 {!isPendingRangeSwitch && isFiniteNumber(snapshot.copier_pnl_usdt)
-                  ? `${snapshot.copier_pnl_usdt >= 0 ? '+' : ''}${formatUsd(snapshot.copier_pnl_usdt)} USDT`
+                  ? `${isDisplayNonNegative(snapshot.copier_pnl_usdt, 2) ? '+' : ''}${formatUsd(snapshot.copier_pnl_usdt)} USDT`
                   : '--'}
               </b>
             </div>
@@ -604,12 +607,8 @@ export function LeadTraderDetailView({
                 label="名义杠杆 (总仓位÷静态本金)"
                 tipText="全部持仓名义价值除以初始静态本金；若本金已被大幅提取只留浮盈持仓，可能显示为纯浮盈 (∞)。"
               />
-              <b style={{ color: 'var(--color-PrimaryYellow)', marginLeft: 'auto', textAlign: 'right' }}>
-                {isFiniteNumber(nomLev)
-                  ? `${levPrefix}${nomLev.toFixed(2)}x`
-                  : snapshot.positions.length > 0
-                    ? '纯浮盈 (∞)'
-                    : '0.00x'}
+              <b style={{ color: levDisplay.nominalColor, marginLeft: 'auto', textAlign: 'right' }}>
+                {levDisplay.nominalText}
               </b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
@@ -619,20 +618,12 @@ export function LeadTraderDetailView({
               />
               <b
                 style={{
-                  color:
-                    (!isFiniteNumber(effLev) && snapshot.positions.length > 0) ||
-                    (isFiniteNumber(effLev) && effLev >= 10)
-                      ? 'var(--color-Sell)'
-                      : 'var(--color-Buy)',
+                  color: levDisplay.effectiveColor,
                   marginLeft: 'auto',
                   textAlign: 'right',
                 }}
               >
-                {isFiniteNumber(effLev)
-                  ? `${levPrefix}${effLev.toFixed(2)}x`
-                  : snapshot.positions.length > 0
-                    ? '高危 (∞)'
-                    : '0.00x'}
+                {levDisplay.effectiveText}
               </b>
             </div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: 12 }}>
@@ -648,7 +639,7 @@ export function LeadTraderDetailView({
                 tipText="跟随该带单员所需投入的最低保证金门槛（USDT）。"
               />
               <b style={{ marginLeft: 'auto', textAlign: 'right' }}>
-                {isFiniteNumber(snapshot.min_copy_usdt) ? `${snapshot.min_copy_usdt.toFixed(0)} USDT` : '--'}
+                {isFiniteNumber(snapshot.min_copy_usdt) ? `${formatFixed(snapshot.min_copy_usdt, 0)} USDT` : '--'}
               </b>
             </div>
           </div>
@@ -815,14 +806,14 @@ export function LeadTraderDetailView({
                     </td>
                     <td style={{ color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
                       {pos.side === 'Long' ? '+' : '-'}
-                      {formatFixed(pos.qty, 3)}
+                      {formatSmartQty(pos.qty, pos.symbol)}
                     </td>
-                    <td>{formatUsd(pos.entry_price)}</td>
-                    <td>{formatUsd(pos.mark_price)}</td>
+                    <td>{formatSmartPrice(pos.entry_price, undefined, pos.symbol)}</td>
+                    <td>{formatSmartPrice(pos.mark_price, undefined, pos.symbol)}</td>
                     <td
                       style={{
                         color: isFiniteNumber(pos.unrealized_pnl)
-                          ? pos.unrealized_pnl >= 0
+                          ? isDisplayNonNegative(pos.unrealized_pnl, 2)
                             ? 'var(--color-Buy)'
                             : 'var(--color-Sell)'
                           : 'var(--color-SecondaryText)',
@@ -830,7 +821,7 @@ export function LeadTraderDetailView({
                       }}
                     >
                       {isFiniteNumber(pos.unrealized_pnl)
-                        ? `${pos.unrealized_pnl >= 0 ? '+' : ''}${formatUsd(pos.unrealized_pnl)} USDT`
+                        ? `${isDisplayNonNegative(pos.unrealized_pnl, 2) ? '+' : ''}${formatUsd(pos.unrealized_pnl)} USDT`
                         : '--'}{' '}
                       ({formatSignedPct(pos.roe_pct, 1)})
                     </td>
@@ -877,7 +868,8 @@ export function LeadTraderDetailView({
                     </span>
                     <b style={{ marginLeft: 8, fontSize: 14 }}>{node.symbol} 永续</b>
                     <div style={{ color: 'var(--color-SecondaryText)', marginTop: 5 }}>
-                      {timeStr} · 成交数量 {formatFixed(node.total_qty, 3)} @ 均价 {formatUsd(node.avg_price)}
+                      {timeStr} · 成交数量 {formatSmartQty(node.total_qty, node.symbol)} @ 均价{' '}
+                      {formatSmartPrice(node.avg_price, undefined, node.symbol)}
                     </div>
                   </div>
                   <div style={{ textAlign: 'right' }}>
@@ -885,19 +877,24 @@ export function LeadTraderDetailView({
                       <b
                         style={{
                           fontSize: 14,
-                          color: node.realized_pnl >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                          color: isDisplayNonNegative(node.realized_pnl, 2)
+                            ? 'var(--color-Buy)'
+                            : 'var(--color-Sell)',
                         }}
                       >
-                        已锁盈亏 {node.realized_pnl >= 0 ? '+' : ''}
+                        已锁盈亏 {isDisplayNonNegative(node.realized_pnl, 2) ? '+' : ''}
                         {formatUsd(node.realized_pnl)} USDT
                       </b>
                     ) : (
-                      <b>持仓 {formatFixed(node.qty_before, 3)} → {formatFixed(node.qty_after, 3)}</b>
+                      <b>
+                        持仓 {formatSmartQty(node.qty_before, node.symbol)} →{' '}
+                        {formatSmartQty(node.qty_after, node.symbol)}
+                      </b>
                     )}
                     <div style={{ color: 'var(--color-TertiaryText)', marginTop: 3 }}>
-                      动作后仓位 {formatFixed(node.qty_after, 3)}
+                      动作后仓位 {formatSmartQty(node.qty_after, node.symbol)}
                       {isFiniteNumber(node.avg_cost_after) && node.avg_cost_after > 0
-                        ? ` · 持仓均价 ${formatUsd(node.avg_cost_after)}`
+                        ? ` · 持仓均价 ${formatSmartPrice(node.avg_cost_after, undefined, node.symbol)}`
                         : ''}
                     </div>
                   </div>
@@ -930,19 +927,19 @@ export function LeadTraderDetailView({
                     <td><b>{ph.symbol}</b></td>
                     <td>{formatPositionSide(ph.side)}</td>
                     <td>{isFiniteNumber(ph.leverage) ? `${ph.leverage}x` : '--'}</td>
-                    <td>{formatUsd(ph.avg_cost)}</td>
-                    <td>{formatUsd(ph.avg_close_price)}</td>
+                    <td>{formatSmartPrice(ph.avg_cost, undefined, ph.symbol)}</td>
+                    <td>{formatSmartPrice(ph.avg_close_price, undefined, ph.symbol)}</td>
                     <td
                       style={{
                         color: isFiniteNumber(ph.closing_pnl)
-                          ? ph.closing_pnl >= 0
+                          ? isDisplayNonNegative(ph.closing_pnl, 2)
                             ? 'var(--color-Buy)'
                             : 'var(--color-Sell)'
                           : 'var(--color-SecondaryText)',
                       }}
                     >
                       {isFiniteNumber(ph.closing_pnl)
-                        ? `${ph.closing_pnl >= 0 ? '+' : ''}${formatUsd(ph.closing_pnl)} USDT`
+                        ? `${isDisplayNonNegative(ph.closing_pnl, 2) ? '+' : ''}${formatUsd(ph.closing_pnl)} USDT`
                         : '--'}
                     </td>
                     <td><span className="micro-badge">{formatPositionStatus(ph.status)}</span></td>
@@ -976,17 +973,19 @@ export function LeadTraderDetailView({
                     </td>
                     <td><b>{ord.symbol}</b></td>
                     <td>{formatOrderDirection(ord.side, ord.position_side)}</td>
-                    <td>{formatFixed(ord.executed_qty, 4)}</td>
-                    <td>{formatUsd(ord.avg_price)}</td>
+                    <td>{formatSmartQty(ord.executed_qty, ord.symbol)}</td>
+                    <td>{formatSmartPrice(ord.avg_price, undefined, ord.symbol)}</td>
                     <td
                       style={{
-                        color: isFiniteNumber(ord.total_pnl) && ord.total_pnl >= 0
-                          ? 'var(--color-Buy)'
-                          : 'var(--color-Sell)',
+                        color: isFiniteNumber(ord.total_pnl) && !isDisplayZero(ord.total_pnl, 2)
+                          ? isDisplayNonNegative(ord.total_pnl, 2)
+                            ? 'var(--color-Buy)'
+                            : 'var(--color-Sell)'
+                          : 'var(--color-SecondaryText)',
                       }}
                     >
-                      {isFiniteNumber(ord.total_pnl) && ord.total_pnl !== 0
-                        ? `${ord.total_pnl >= 0 ? '+' : ''}${formatUsd(ord.total_pnl)}`
+                      {isFiniteNumber(ord.total_pnl) && !isDisplayZero(ord.total_pnl, 2)
+                        ? `${isDisplayNonNegative(ord.total_pnl, 2) ? '+' : ''}${formatUsd(ord.total_pnl)}`
                         : '--'}
                     </td>
                   </tr>

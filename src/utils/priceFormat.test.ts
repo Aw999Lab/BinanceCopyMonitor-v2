@@ -2,13 +2,16 @@ import { describe, expect, it } from 'vitest';
 import {
   clampPrecision,
   formatByPrecision,
+  formatCompactDollar,
   formatCompactUsd,
   formatFixed,
   formatLocaleNumber,
   formatPct,
   formatSignedPct,
   formatSmartPrice,
+  formatSmartQty,
   formatSymbolPrice,
+  isDisplayNegative,
   isFiniteNumber,
   smartPriceDecimals,
   toFiniteNumber,
@@ -73,5 +76,31 @@ describe('priceFormat', () => {
     expect(formatLocaleNumber(1234.567, { minimumFractionDigits: 2, maximumFractionDigits: 2 })).toBe('1,234.57');
     expect(formatCompactUsd(Number.NaN)).toBe('--');
     expect(formatCompactUsd(1_500_000)).toBe('1.50M');
+  });
+
+  it('normalizes negative-zero across formatters and preserves sub-cent unknown symbol precision (#292)', () => {
+    expect(formatFixed(-0.0001, 2)).toBe('0.00');
+    expect(formatFixed(-0.4, 0)).toBe('0');
+    expect(formatPct(-0.004, 2)).toBe('0.00%');
+    expect(formatSignedPct(-0.004, 2)).toBe('+0.00%');
+    expect(formatSignedPct(-0.00004, 4)).toBe('+0.0000%');
+    expect(
+      formatLocaleNumber(-0.0001, { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+    ).toBe('0.00');
+    expect(formatByPrecision(-0.0001, 2)).toBe('0.00');
+    expect(formatCompactUsd(-0.1)).toBe('0');
+    expect(formatCompactDollar(-0.1)).toBe('$0');
+    expect(formatCompactDollar(-54_100_000)).toBe('-$54.10M');
+    expect(isDisplayNegative(-0.004, 2)).toBe(false);
+    expect(isDisplayNegative(-0.005, 2)).toBe(true);
+    expect(isDisplayNegative(-0.00004, 4)).toBe(false);
+
+    expect(formatSymbolPrice(0.0000123, 'MICROCOINUSDT')).toBe('0.00001230');
+    expect(formatSymbolPrice(0.0002512, 'NEIROUSDT')).toBe('0.0002512');
+    expect(formatSymbolPrice(0.00025, '1000SHIBUSDT')).toBe('0.0002500');
+    expect(formatSmartQty(0.0004, 'BTCUSDT')).toBe('0.0004');
+    expect(formatSmartQty(-0.0000001, 'BTCUSDT')).toBe('0.000000');
+    expect(formatSmartQty(0.004, 'MICROCOINUSDT', 1)).toBe('0.0040');
+    expect(formatSmartQty(125000, '1000PEPEUSDT')).toBe('125,000');
   });
 });

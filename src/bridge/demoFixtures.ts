@@ -1,4 +1,5 @@
 import { defaultSymbolTradeSpec } from '../features/futures/copySizing';
+import { smartPriceDecimals } from '../utils/priceFormat';
 import type {
   BacktestReport,
   DerivativesOverview,
@@ -402,10 +403,38 @@ export function buildDemoLobbyPage(): LobbyPage {
   };
 }
 
+const DEMO_SUBCENT_PRICES: Record<string, number> = {
+  '1000PEPEUSDT': 0.0085123,
+  '1000SHIBUSDT': 0.02456,
+  '1000BONKUSDT': 0.03215,
+  '1000FLOKIUSDT': 0.1742,
+  '1000LUNCUSDT': 0.1124,
+  NEIROUSDT: 0.0002512,
+  PEPEUSDT: 0.0000185,
+  BONKUSDT: 0.0000321,
+  SHIBUSDT: 0.0000246,
+  WIFUSDT: 2.345,
+};
+
+function resolveDemoReferencePrice(symbol: string): number {
+  const cleanSym = symbol.trim().toUpperCase() || 'BTCUSDT';
+  const tickMatch = DEMO_TICKS.find((t) => t.symbol === cleanSym);
+  if (tickMatch) return tickMatch.last_price;
+  return DEMO_SUBCENT_PRICES[cleanSym] ?? 96420.5;
+}
+
+function roundToPrecision(val: number, digits: number): number {
+  const d = Math.max(0, Math.min(10, Math.floor(digits)));
+  return Number(val.toFixed(d));
+}
+
 export function buildDemoDerivativesOverview(symbol: string, period = '5m'): DerivativesOverview {
   const cleanSym = symbol.trim().toUpperCase() || 'BTCUSDT';
-  const mark =
-    DEMO_TICKS.find((t) => t.symbol === cleanSym)?.last_price ?? 96420.5;
+  const mark = resolveDemoReferencePrice(cleanSym);
+  const priceDigits = Math.max(
+    defaultSymbolTradeSpec(cleanSym).price_precision,
+    smartPriceDecimals(mark, cleanSym),
+  );
 
   const oiSeries = Array.from({ length: 24 }, (_, idx) => {
     const oiUsdt = 18_400_000_000 + idx * 62_000_000 + Math.sin(idx * 0.7) * 95_000_000;
@@ -443,7 +472,7 @@ export function buildDemoDerivativesOverview(symbol: string, period = '5m'): Der
     symbol: cleanSym,
     period,
     mark_price: mark,
-    index_price: Number((mark * 0.9997).toFixed(1)),
+    index_price: roundToPrecision(mark * 0.9997, priceDigits),
     funding_rate_pct: 0.0185,
     funding_interval_hours: 8,
     annualized_pct: Number((0.0185 * 3 * 365).toFixed(2)),
@@ -468,7 +497,7 @@ export function buildDemoDerivativesOverview(symbol: string, period = '5m'): Der
         is_short_liquidation: true,
         band_low: mark * 1.007,
         band_high: mark * 1.0105,
-        center_price: Number((mark * 1.0088).toFixed(1)),
+        center_price: roundToPrecision(mark * 1.0088, priceDigits),
         intensity_usdt: 86_400_000,
         intensity_pct: 92,
         label: '100x 空头强平磁吸区',
@@ -478,7 +507,7 @@ export function buildDemoDerivativesOverview(symbol: string, period = '5m'): Der
         is_short_liquidation: true,
         band_low: mark * 1.016,
         band_high: mark * 1.021,
-        center_price: Number((mark * 1.0185).toFixed(1)),
+        center_price: roundToPrecision(mark * 1.0185, priceDigits),
         intensity_usdt: 124_800_000,
         intensity_pct: 100,
         label: '50x 空头强平磁吸区',
@@ -488,7 +517,7 @@ export function buildDemoDerivativesOverview(symbol: string, period = '5m'): Der
         is_short_liquidation: true,
         band_low: mark * 1.034,
         band_high: mark * 1.041,
-        center_price: Number((mark * 1.0375).toFixed(1)),
+        center_price: roundToPrecision(mark * 1.0375, priceDigits),
         intensity_usdt: 74_200_000,
         intensity_pct: 64,
         label: '25x 空头强平磁吸区',
@@ -498,7 +527,7 @@ export function buildDemoDerivativesOverview(symbol: string, period = '5m'): Der
         is_short_liquidation: true,
         band_low: mark * 1.088,
         band_high: mark * 1.098,
-        center_price: Number((mark * 1.093).toFixed(1)),
+        center_price: roundToPrecision(mark * 1.093, priceDigits),
         intensity_usdt: 41_500_000,
         intensity_pct: 38,
         label: '10x 空头强平磁吸区',
@@ -508,7 +537,7 @@ export function buildDemoDerivativesOverview(symbol: string, period = '5m'): Der
         is_short_liquidation: false,
         band_low: mark * 0.9895,
         band_high: mark * 0.993,
-        center_price: Number((mark * 0.9912).toFixed(1)),
+        center_price: roundToPrecision(mark * 0.9912, priceDigits),
         intensity_usdt: 94_600_000,
         intensity_pct: 84,
         label: '100x 多头强平磁吸区',
@@ -518,7 +547,7 @@ export function buildDemoDerivativesOverview(symbol: string, period = '5m'): Der
         is_short_liquidation: false,
         band_low: mark * 0.979,
         band_high: mark * 0.9835,
-        center_price: Number((mark * 0.9812).toFixed(1)),
+        center_price: roundToPrecision(mark * 0.9812, priceDigits),
         intensity_usdt: 118_200_000,
         intensity_pct: 96,
         label: '50x 多头强平磁吸区',
@@ -528,7 +557,7 @@ export function buildDemoDerivativesOverview(symbol: string, period = '5m'): Der
         is_short_liquidation: false,
         band_low: mark * 0.958,
         band_high: mark * 0.964,
-        center_price: Number((mark * 0.961).toFixed(1)),
+        center_price: roundToPrecision(mark * 0.961, priceDigits),
         intensity_usdt: 68_900_000,
         intensity_pct: 58,
         label: '25x 多头强平磁吸区',
@@ -538,7 +567,7 @@ export function buildDemoDerivativesOverview(symbol: string, period = '5m'): Der
         is_short_liquidation: false,
         band_low: mark * 0.902,
         band_high: mark * 0.912,
-        center_price: Number((mark * 0.907).toFixed(1)),
+        center_price: roundToPrecision(mark * 0.907, priceDigits),
         intensity_usdt: 36_400_000,
         intensity_pct: 31,
         label: '10x 多头强平磁吸区',
@@ -715,8 +744,11 @@ export const DEMO_ALERT_RECORDS: StoredAlertRecord[] = [
 
 export function buildDemoFuturesSnapshot(symbol: string, interval: string): FuturesMarketSnapshot {
   const cleanSym = symbol.trim().toUpperCase() || 'BTCUSDT';
-  const refTick = DEMO_TICKS.find((t) => t.symbol === cleanSym) ?? DEMO_TICKS[0];
-  const targetClose = refTick.last_price;
+  const spec = defaultSymbolTradeSpec(cleanSym);
+  const targetClose = resolveDemoReferencePrice(cleanSym);
+  const priceDigits = Math.max(spec.price_precision, smartPriceDecimals(targetClose, cleanSym));
+  const qtyDigits = spec.quantity_precision;
+  const qtyScale = targetClose < 1 ? Math.max(100, Math.round(500 / targetClose)) : 1;
   const stepMs =
     interval === '1m'
       ? 60_000
@@ -742,16 +774,19 @@ export function buildDemoFuturesSnapshot(symbol: string, interval: string): Futu
 
   const klines = relOffsets.map((rel, idx) => {
     const prevRel = idx === 0 ? rel - 0.002 : relOffsets[idx - 1];
-    const open = Number((targetClose * (1 + prevRel)).toFixed(2));
-    const close = Number((targetClose * (1 + rel)).toFixed(2));
+    const open = roundToPrecision(targetClose * (1 + prevRel), priceDigits);
+    const close = roundToPrecision(targetClose * (1 + rel), priceDigits);
     const bodyMax = Math.max(open, close);
     const bodyMin = Math.min(open, close);
     const wickUp = targetClose * (0.0015 + ((idx * 7) % 5) * 0.0007);
     const wickDn = targetClose * (0.0014 + ((idx * 11) % 5) * 0.0006);
-    const high = Number((bodyMax + wickUp).toFixed(2));
-    const low = Number((bodyMin - wickDn).toFixed(2));
+    const high = roundToPrecision(bodyMax + wickUp, priceDigits);
+    const low = Math.max(spec.tick_size, roundToPrecision(bodyMin - wickDn, priceDigits));
     const openTime = BASE_NOW - (relOffsets.length - idx) * stepMs;
-    const vol = Number((85 + ((idx * 29) % 190) + (Math.abs(rel - prevRel) * 28_000)).toFixed(2));
+    const vol = roundToPrecision(
+      (85 + ((idx * 29) % 190) + Math.abs(rel - prevRel) * 28_000) * qtyScale,
+      qtyDigits,
+    );
     return {
       open_time_ms: openTime,
       open,
@@ -765,13 +800,16 @@ export function buildDemoFuturesSnapshot(symbol: string, interval: string): Futu
     };
   });
 
-  const tickStep = targetClose >= 1000 ? 2.5 : 0.05;
+  const tickStep = Math.max(
+    spec.tick_size,
+    targetClose >= 1000 ? 2.5 : roundToPrecision(targetClose * 0.0005, priceDigits) || spec.tick_size,
+  );
   let askAcc = 0;
   const asks = Array.from({ length: 10 }, (_, idx) => {
-    const qty = Number((0.42 + ((idx * 3) % 7) * 0.68).toFixed(3));
-    askAcc = Number((askAcc + qty).toFixed(3));
+    const qty = roundToPrecision((0.42 + ((idx * 3) % 7) * 0.68) * qtyScale, qtyDigits);
+    askAcc = roundToPrecision(askAcc + qty, qtyDigits);
     return {
-      price: Number((targetClose + (idx + 1) * tickStep).toFixed(2)),
+      price: roundToPrecision(targetClose + (idx + 1) * tickStep, priceDigits),
       qty,
       total: askAcc,
     };
@@ -779,10 +817,13 @@ export function buildDemoFuturesSnapshot(symbol: string, interval: string): Futu
 
   let bidAcc = 0;
   const bids = Array.from({ length: 10 }, (_, idx) => {
-    const qty = Number((0.55 + ((idx * 5) % 8) * 0.72).toFixed(3));
-    bidAcc = Number((bidAcc + qty).toFixed(3));
+    const qty = roundToPrecision((0.55 + ((idx * 5) % 8) * 0.72) * qtyScale, qtyDigits);
+    bidAcc = roundToPrecision(bidAcc + qty, qtyDigits);
     return {
-      price: Number((targetClose - (idx + 1) * tickStep).toFixed(2)),
+      price: Math.max(
+        spec.tick_size,
+        roundToPrecision(targetClose - (idx + 1) * tickStep, priceDigits),
+      ),
       qty,
       total: bidAcc,
     };
@@ -791,8 +832,11 @@ export function buildDemoFuturesSnapshot(symbol: string, interval: string): Futu
   const recentTrades = Array.from({ length: 14 }, (_, idx) => ({
     id: 900_100 + idx,
     symbol: cleanSym,
-    price: Number((targetClose + ((idx % 3) - 1) * (tickStep * 0.4)).toFixed(2)),
-    qty: Number((0.18 + ((idx * 7) % 11) * 0.24).toFixed(3)),
+    price: Math.max(
+      spec.tick_size,
+      roundToPrecision(targetClose + ((idx % 3) - 1) * (tickStep * 0.4), priceDigits),
+    ),
+    qty: roundToPrecision((0.18 + ((idx * 7) % 11) * 0.24) * qtyScale, qtyDigits),
     is_buyer_maker: idx % 3 === 1,
     timestamp_ms: BASE_NOW - idx * 1_800,
   }));
@@ -800,7 +844,7 @@ export function buildDemoFuturesSnapshot(symbol: string, interval: string): Futu
   return {
     symbol: cleanSym,
     interval,
-    spec: defaultSymbolTradeSpec(cleanSym),
+    spec,
     klines,
     depth: {
       symbol: cleanSym,

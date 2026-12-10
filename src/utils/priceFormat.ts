@@ -1,4 +1,4 @@
-import { defaultSymbolTradeSpec } from '../features/futures/copySizing';
+import { defaultSymbolTradeSpec, isKnownSymbolTradeSpec } from '../features/futures/copySizing';
 
 /** Return true iff `val` is a finite JS number (excludes NaN, ±Infinity, null, undefined). */
 export function isFiniteNumber(val: unknown): val is number {
@@ -17,26 +17,56 @@ export function clampPrecision(precision: unknown, fallback = 2, max = 20): numb
   return Math.max(0, Math.min(safeMax, raw));
 }
 
-/** Format any numeric value with fixed decimals, returning `fallback` for null/undefined/NaN/Infinity. */
+/** Format `val` via `toFixed(d)` while normalizing `-0` / `-0.00` to positive zero. */
+function formatFixedNormalized(val: number, digits: number): string {
+  const d = clampPrecision(digits, 2, 20);
+  const raw = val.toFixed(d);
+  if (Number(raw) === 0) {
+    return (0).toFixed(d);
+  }
+  return raw;
+}
+
+/** Return true if `val` rounds to zero at the given display decimal precision. */
+export function isDisplayZero(val: unknown, digits = 2): boolean {
+  if (!isFiniteNumber(val)) return false;
+  return Number(val.toFixed(clampPrecision(digits, 2, 20))) === 0;
+}
+
+/** Return true if `val` is finite and displays as negative (`< 0` after rounding to `digits`). */
+export function isDisplayNegative(val: unknown, digits = 2): boolean {
+  if (!isFiniteNumber(val)) return false;
+  return val < 0 && !isDisplayZero(val, digits);
+}
+
+/** Return true if `val` is finite and displays as `>= 0` (including tiny negative values rounding to zero). */
+export function isDisplayNonNegative(val: unknown, digits = 2): boolean {
+  if (!isFiniteNumber(val)) return false;
+  return !isDisplayNegative(val, digits);
+}
+
+/** Format any numeric value with fixed decimals, normalizing `-0` and returning `fallback` for non-finite values. */
 export function formatFixed(val: unknown, digits = 2, fallback = '--'): string {
   if (!isFiniteNumber(val)) return fallback;
-  return val.toFixed(clampPrecision(digits, 2, 20));
+  return formatFixedNormalized(val, digits);
 }
 
-/** Format a percentage value with fixed decimals (e.g. `12.34%`), returning `fallback` if non-finite. */
+/** Format a percentage value with fixed decimals (e.g. `12.34%`), normalizing `-0.00%` to `0.00%`. */
 export function formatPct(val: unknown, digits = 2, fallback = '--'): string {
   if (!isFiniteNumber(val)) return fallback;
-  return `${val.toFixed(clampPrecision(digits, 2, 20))}%`;
+  return `${formatFixedNormalized(val, digits)}%`;
 }
 
-/** Format a signed percentage value (e.g. `+12.34%` / `-5.00%`), returning `fallback` if non-finite. */
+/** Format a signed percentage value (e.g. `+12.34%` / `-5.00%`), normalizing `-0.00%` to `+0.00%`. */
 export function formatSignedPct(val: unknown, digits = 2, fallback = '--'): string {
   if (!isFiniteNumber(val)) return fallback;
   const d = clampPrecision(digits, 2, 20);
-  return `${val >= 0 ? '+' : ''}${val.toFixed(d)}%`;
+  const body = formatFixedNormalized(val, d);
+  const prefix = isDisplayNonNegative(val, d) ? '+' : '';
+  return `${prefix}${body}%`;
 }
 
-/** Format a number with `en-US` locale grouping while guarding non-finite inputs and digit bounds. */
+/** Format a number with `en-US` locale grouping while guarding non-finite inputs, digit bounds, and `-0`. */
 export function formatLocaleNumber(
   val: unknown,
   options: Intl.NumberFormatOptions = {},
@@ -54,7 +84,9 @@ export function formatLocaleNumber(
       clampPrecision(safeOptions.maximumFractionDigits, minD, 20),
     );
   }
-  return val.toLocaleString('en-US', safeOptions);
+  const maxD = safeOptions.maximumFractionDigits ?? 3;
+  const normalizedVal = isDisplayZero(val, maxD) ? 0 : val;
+  return normalizedVal.toLocaleString('en-US', safeOptions);
 }
 
 /** Format a compact USD string... */
@@ -77,30 +109,48 @@ export function formatDateTimeZh(
   return d.toLocaleString('zh-CN', options);
 }
 
-/** Format USD notional compactly (e.g. `1.23B`, `4.56M`, `78.9K`), returning `fallback` if non-finite. */
+/** Format USD notional compactly without currency prefix (e.g. `1.23B`, `4.56M`, `78.9K`), normalizing `-0` to `0`. */
 export function formatCompactUsd(val: unknown, fallback = '--'): string {
   if (!isFiniteNumber(val)) return fallback;
   const abs = Math.abs(val);
+  if (abs < 0.5) return '0';
   if (abs >= 1_000_000_000) return `${(val / 1_000_000_000).toFixed(2)}B`;
   if (abs >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
   if (abs >= 1_000) return `${(val / 1_000).toFixed(1)}K`;
   return val.toFixed(0);
 }
 
-/** Format a numeric price to an exact fixed decimal precision with thousands separators. */
+/** Format USD notional compactly with `$` prefix and leading sign (`-$54.10M`, `$0`), never `$-0`. */
+export function formatCompactDollar(val: unknown, fallback = '--'): string {
+  if (!isFiniteNumber(val)) return fallback;
+  const abs = Math.abs(val);
+  if (abs < 0.5) return '$0';
+  const sign = val < 0 ? '-' : '';
+  return `${sign}$${formatCompactUsd(abs, fallback)}`;
+}
+
+/** Format a numeric price to an exact fixed decimal precision with thousands separators, normalizing `-0`. */
 export function formatByPrecision(val: number, precision: number): string {
   if (!isFiniteNumber(val)) return '--';
   const digits = clampPrecision(precision, 2, 10);
-  return val.toLocaleString('en-US', {
+  return formatLocaleNumber(val, {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   });
 }
 
-/** Format a price using the symbol's Binance Futures tick precision. */
+/** Format a price using the symbol's Binance Futures tick precision (auto-widening unknown or sub-tick prices). */
 export function formatSymbolPrice(val: number, symbol: string): string {
+  if (!isFiniteNumber(val)) return '--';
   const spec = defaultSymbolTradeSpec(symbol);
-  return formatByPrecision(val, spec.price_precision);
+  const cleanSym = symbol.trim();
+  const known = cleanSym.length > 0 && isKnownSymbolTradeSpec(cleanSym);
+  const belowTickFloor = val !== 0 && Math.abs(val) < 0.5 * 10 ** -spec.price_precision;
+  const digits =
+    !known || belowTickFloor
+      ? Math.max(spec.price_precision, smartPriceDecimals(val, cleanSym))
+      : spec.price_precision;
+  return formatByPrecision(val, digits);
 }
 
 /**
@@ -140,4 +190,58 @@ export function formatSmartPrice(
   const digits =
     decimalsOverride !== undefined ? decimalsOverride : smartPriceDecimals(val, symbol);
   return formatByPrecision(val, digits);
+}
+
+/** Derive display decimal precision for contract quantities so tiny positions (e.g. 0.0004 BTC) never truncate to 0.000. */
+export function smartQtyDecimals(qty: number, symbol?: string): number {
+  const cleanSym = symbol?.trim();
+  const specQty = cleanSym ? defaultSymbolTradeSpec(cleanSym).quantity_precision : 3;
+  if (!isFiniteNumber(qty) || qty === 0) {
+    return specQty;
+  }
+  const abs = Math.abs(qty);
+  if (abs >= 1000 && specQty === 0) {
+    return 0;
+  }
+  let magDecimals = 2;
+  if (abs >= 100) {
+    magDecimals = 2;
+  } else if (abs >= 0.01) {
+    magDecimals = 3;
+  } else if (abs >= 0.0001) {
+    magDecimals = 4;
+  } else if (abs >= 0.00001) {
+    magDecimals = 5;
+  } else {
+    magDecimals = 6;
+  }
+  return cleanSym && isKnownSymbolTradeSpec(cleanSym)
+    ? Math.max(specQty, magDecimals)
+    : Math.max(2, magDecimals);
+}
+
+/** Format contract quantity with adaptive precision while preserving tiny quantities and normalizing `-0`. */
+export function formatSmartQty(
+  qty: unknown,
+  symbol?: string,
+  precisionOverride?: number,
+  fallback = '--',
+): string {
+  if (!isFiniteNumber(qty)) return fallback;
+  let digits: number;
+  if (precisionOverride !== undefined) {
+    const baseDigits = clampPrecision(precisionOverride, 2, 10);
+    const belowFloor = qty !== 0 && Math.abs(qty) < 0.5 * 10 ** -baseDigits;
+    digits = belowFloor ? Math.max(baseDigits, smartQtyDecimals(qty, symbol)) : baseDigits;
+  } else {
+    digits = smartQtyDecimals(qty, symbol);
+  }
+  return formatLocaleNumber(
+    qty,
+    {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    },
+    fallback,
+  );
 }

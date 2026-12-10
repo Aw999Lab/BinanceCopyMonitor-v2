@@ -38,6 +38,8 @@ import {
   formatPct,
   formatSmartPrice,
   formatTimeZh,
+  isDisplayNegative,
+  isDisplayNonNegative,
   isFiniteNumber,
   smartPriceDecimals,
 } from '../../utils/priceFormat';
@@ -140,13 +142,11 @@ const LIQ_1H_HELP_TEXT =
 function FundingLeaderboardCard({
   title,
   items,
-  positive,
   onSelectSymbol,
   onJumpToFuturesChart,
 }: {
   title: string;
   items: DerivativesOverview['funding_top_positive'];
-  positive: boolean;
   onSelectSymbol: (symbol: string) => void;
   onJumpToFuturesChart?: (symbol: string) => void;
 }) {
@@ -213,10 +213,14 @@ function FundingLeaderboardCard({
                       fontWeight: 600,
                     }}
                   >
-                    {hasRate ? `${positive ? '+' : ''}${formatFixed(item.funding_rate_pct, 4)}%` : '--'}
+                    {hasRate
+                      ? `${isDisplayNonNegative(item.funding_rate_pct, 4) ? '+' : ''}${formatFixed(item.funding_rate_pct, 4)}%`
+                      : '--'}
                   </td>
                   <td>
-                    {isFiniteNumber(annualizedVal) ? `${positive ? '+' : ''}${annualized}%` : '--'}
+                    {isFiniteNumber(annualizedVal)
+                      ? `${isDisplayNonNegative(annualizedVal, 1) ? '+' : ''}${annualized}%`
+                      : '--'}
                   </td>
                   {onJumpToFuturesChart && (
                     <td>
@@ -642,10 +646,22 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
                 <div style={{ fontWeight: 600 }}>
                   持仓 {formatCompactUsd(hoveredPt.openInterestUsdt)}
                 </div>
-                <div style={{ color: hoveredPt.changePct >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                <div
+                  style={{
+                    color: isDisplayNonNegative(hoveredPt.changePct, 2)
+                      ? 'var(--color-Buy)'
+                      : 'var(--color-Sell)',
+                  }}
+                >
                   单期 {formatSignedPct(hoveredPt.changePct)}
                 </div>
-                <div style={{ color: hoveredPt.cumulativeDeltaUsd >= 0 ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                <div
+                  style={{
+                    color: !isDisplayNegative(hoveredPt.cumulativeDeltaUsd, 0)
+                      ? 'var(--color-Buy)'
+                      : 'var(--color-Sell)',
+                  }}
+                >
                   较起点 {formatSignedPct(hoveredPt.cumulativeDeltaPct)} ({formatSignedCompactUsd(hoveredPt.cumulativeDeltaUsd)})
                 </div>
               </div>
@@ -1356,7 +1372,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 <span
                   style={{
                     color: isFiniteNumber(overview?.oi_change_5m_pct)
-                      ? overview.oi_change_5m_pct >= 0
+                      ? isDisplayNonNegative(overview.oi_change_5m_pct, 2)
                         ? 'var(--color-Buy)'
                         : 'var(--color-Sell)'
                       : 'var(--color-SecondaryText)',
@@ -1364,13 +1380,13 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 >
                   5m{' '}
                   {isFiniteNumber(overview?.oi_change_5m_pct)
-                    ? `${overview.oi_change_5m_pct >= 0 ? '+' : ''}${formatFixed(overview.oi_change_5m_pct, 2)}%`
+                    ? `${isDisplayNonNegative(overview.oi_change_5m_pct, 2) ? '+' : ''}${formatFixed(overview.oi_change_5m_pct, 2)}%`
                     : '--'}
                 </span>
                 <span
                   style={{
                     color: isFiniteNumber(overview?.oi_change_1h_pct)
-                      ? overview.oi_change_1h_pct >= 0
+                      ? isDisplayNonNegative(overview.oi_change_1h_pct, 2)
                         ? 'var(--color-Buy)'
                         : 'var(--color-Sell)'
                       : 'var(--color-SecondaryText)',
@@ -1378,7 +1394,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 >
                   1h{' '}
                   {isFiniteNumber(overview?.oi_change_1h_pct)
-                    ? `${overview.oi_change_1h_pct >= 0 ? '+' : ''}${formatFixed(overview.oi_change_1h_pct, 2)}%`
+                    ? `${isDisplayNonNegative(overview.oi_change_1h_pct, 2) ? '+' : ''}${formatFixed(overview.oi_change_1h_pct, 2)}%`
                     : '--'}
                 </span>
               </div>
@@ -1403,7 +1419,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 }}
               >
                 {overview && isFiniteNumber(overview.funding_rate_pct)
-                  ? `${overview.funding_rate_pct >= 0 ? '+' : ''}${formatFixed(overview.funding_rate_pct, 4)}%`
+                  ? `${isDisplayNonNegative(overview.funding_rate_pct, 4) ? '+' : ''}${formatFixed(overview.funding_rate_pct, 4)}%`
                   : '--'}
               </b>
               <span style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
@@ -1662,14 +1678,12 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 <FundingLeaderboardCard
                   title="正向资金费率极值排行 (多头拥挤)"
                   items={fundingLeaderboards.positive}
-                  positive
                   onSelectSymbol={selectSymbol}
                   onJumpToFuturesChart={onJumpToFuturesChart}
                 />
                 <FundingLeaderboardCard
                   title="负向资金费率极值排行 (空头付费 / 防轧空)"
                   items={fundingLeaderboards.negative}
-                  positive={false}
                   onSelectSymbol={selectSymbol}
                   onJumpToFuturesChart={onJumpToFuturesChart}
                 />

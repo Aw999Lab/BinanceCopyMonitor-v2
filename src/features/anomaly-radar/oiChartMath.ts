@@ -1,4 +1,8 @@
 import type { OiSeriesPoint } from '../../bridge/types';
+import {
+  formatCompactDollar,
+  formatSignedPct as formatBaseSignedPct,
+} from '../../utils/priceFormat';
 
 export interface OiChartPoint {
   index: number;
@@ -34,24 +38,17 @@ export interface OiChartModel {
 }
 
 export function formatCompactUsd(val: number): string {
-  if (!Number.isFinite(val) || Math.abs(val) < 0.5) return '$0';
-  const sign = val < 0 ? '-' : '';
-  const abs = Math.abs(val);
-  if (abs >= 1_000_000_000) return `${sign}$${(abs / 1_000_000_000).toFixed(2)}B`;
-  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(2)}M`;
-  if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(1)}K`;
-  return `${sign}$${abs.toFixed(0)}`;
+  return formatCompactDollar(val, '$0');
 }
 
 export function formatSignedCompactUsd(val: number): string {
   if (!Number.isFinite(val) || Math.abs(val) < 0.5) return '$0';
   const prefix = val > 0 ? '+' : '-';
-  return `${prefix}${formatCompactUsd(Math.abs(val))}`;
+  return `${prefix}${formatCompactDollar(Math.abs(val), '$0')}`;
 }
 
 export function formatSignedPct(pct: number): string {
-  if (!Number.isFinite(pct) || Math.abs(pct) < 0.005) return '+0.00%';
-  return `${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`;
+  return formatBaseSignedPct(pct, 2, '+0.00%');
 }
 
 export function formatOiAxisLabels(

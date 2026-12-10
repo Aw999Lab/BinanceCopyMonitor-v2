@@ -299,4 +299,133 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     expect(await screen.findByText(/合约代码格式无效/)).toBeInTheDocument();
     expect(compareStrategyPresets).not.toHaveBeenCalled();
   });
+
+  it('preserves sub-cent entry/stop/exit prices and avoids -0.00% / -0.00U in AutoStrategyView (#292)', async () => {
+    const baseState = await defaultBridge.getStrategyState();
+    const baseReport = await defaultBridge.runStrategyBacktest('1000PEPEUSDT', '1h', 'TrendBreakout');
+    const zeroDdReport = {
+      ...baseReport,
+      max_drawdown_pct: 0,
+      total_return_pct: -0.001,
+      trades: [
+        {
+          id: 'bt-pepe-1',
+          symbol: '1000PEPEUSDT',
+          side: 'Long' as const,
+          entry_price: 0.0085123,
+          exit_price: 0.0089123,
+          qty: 12000,
+          leverage: 5,
+          pnl_usdt: -0.001,
+          pnl_pct: -0.001,
+          fee_usdt: 0.05,
+          close_reason: '止盈',
+          opened_at_ms: 1796420000000,
+          closed_at_ms: 1796425000000,
+        },
+      ],
+    };
+    const state = {
+      ...baseState,
+      portfolio: {
+        ...baseState.portfolio,
+        open_positions: [
+          {
+            symbol: '1000PEPEUSDT',
+            side: 'Long' as const,
+            entry_price: 0.0085123,
+            mark_price: 0.0085100,
+            stop_price: 0.0079123,
+            take_profit_price: 0.0095123,
+            liquidation_price: 0.0068,
+            qty: 12000,
+            leverage: 5,
+            margin_used_usdt: 20,
+            unrealized_pnl_usdt: -0.001,
+            opened_at_ms: 1796425000000,
+            partial_taken: false,
+            pyramid_count: 0,
+            atr_at_entry: 0.0002,
+          },
+        ],
+        closed_trades: [
+          {
+            id: 'cl-neiro-1',
+            symbol: 'NEIROUSDT',
+            side: 'Short' as const,
+            entry_price: 0.0002512,
+            exit_price: 0.0002401,
+            qty: 50000,
+            leverage: 5,
+            pnl_usdt: -0.001,
+            pnl_pct: -0.001,
+            fee_usdt: 0.02,
+            close_reason: '止盈',
+            opened_at_ms: 1796420000000,
+            closed_at_ms: 1796425000000,
+          },
+        ],
+      },
+    };
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(state),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+    };
+
+    const { container } = render(
+      <AutoStrategyView
+        bridge={bridge}
+        initialCache={{
+          state,
+          secretStatus: null,
+          reports: [zeroDdReport],
+          selectedReportPreset: 'TrendBreakout',
+          btSymbol: '1000PEPEUSDT',
+          btInterval: '1h',
+        }}
+      />,
+    );
+
+    expect(await screen.findByText(/0\.0085123/)).toBeInTheDocument();
+    expect(screen.getByText(/0\.0079123/)).toBeInTheDocument();
+    expect(screen.getByText(/0\.0002512/)).toBeInTheDocument();
+    expect(screen.getByText(/0\.0002401/)).toBeInTheDocument();
+    expect(container.textContent).not.toContain('-0.00%');
+    expect(container.textContent).not.toContain('-0.00U');
+    expect(container.textContent).not.toContain('---%');
+    const polyline = container.querySelector('svg[viewBox="0 0 320 84"] polyline');
+    expect(polyline?.getAttribute('stroke')).toBe('var(--color-Buy)');
+  });
+
+  it('renders -- instead of ---% when max_drawdown_pct is NaN (#292)', async () => {
+    const baseState = await defaultBridge.getStrategyState();
+    const baseReport = await defaultBridge.runStrategyBacktest('BTCUSDT', '1h', 'TrendBreakout');
+    const nanDdReport = {
+      ...baseReport,
+      max_drawdown_pct: Number.NaN,
+    };
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(baseState),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+    };
+
+    const { container } = render(
+      <AutoStrategyView
+        bridge={bridge}
+        initialCache={{
+          state: baseState,
+          secretStatus: null,
+          reports: [nanDdReport],
+          selectedReportPreset: 'TrendBreakout',
+          btSymbol: 'BTCUSDT',
+          btInterval: '1h',
+        }}
+      />,
+    );
+
+    expect(await screen.findByText(/历史回测横向对比/)).toBeInTheDocument();
+    expect(container.textContent).not.toContain('---%');
+  });
 });
