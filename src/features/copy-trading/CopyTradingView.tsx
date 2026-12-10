@@ -40,6 +40,7 @@ interface CopyTradingProps {
   onCacheLobby?: (page: LobbyPage, isLive?: boolean) => void;
   onRefreshWatched: (list: WatchedTraderRecord[]) => void;
   onCacheSnapshot: (snap: TraderFullSnapshot) => void;
+  onActiveTraderChange?: (portfolioId: string | null) => void;
   onSelectTraderForFutures: (portfolioId: string, symbol?: string) => void;
   proxyMode?: ProxyMode;
   onOpenNetworkSettings?: () => void;
@@ -100,6 +101,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   onCacheLobby,
   onRefreshWatched,
   onCacheSnapshot,
+  onActiveTraderChange,
   onSelectTraderForFutures,
   proxyMode,
   onOpenNetworkSettings,
@@ -209,6 +211,8 @@ export const CopyTradingView = memo(function CopyTradingView({
   cachedLobbyRef.current = cachedLobby;
   const cachedLobbyUpdatedAtMsRef = useRef(cachedLobbyUpdatedAtMs);
   cachedLobbyUpdatedAtMsRef.current = cachedLobbyUpdatedAtMs;
+  const onActiveTraderChangeRef = useRef(onActiveTraderChange);
+  onActiveTraderChangeRef.current = onActiveTraderChange;
   const prevLobbyQueryKeyRef = useRef<string | null>(null);
 
   const trimmedSearch = searchInput.trim().slice(0, 256);
@@ -397,6 +401,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   useEffect(() => {
     return () => {
       detailReqSeqRef.current += 1;
+      onActiveTraderChangeRef.current?.(null);
     };
   }, []);
 
@@ -406,6 +411,7 @@ export const CopyTradingView = memo(function CopyTradingView({
     pendingDetailScrollResetRef.current = false;
     pendingRestoreScrollYRef.current = lobbyScrollYRef.current;
     lobbyScrollYRef.current = 0;
+    onActiveTraderChangeRef.current?.(null);
     setSelectedId(null);
     setDetailRange('30D');
     setLoadingDetail(false);
@@ -421,6 +427,7 @@ export const CopyTradingView = memo(function CopyTradingView({
       pendingRestoreScrollYRef.current = null;
       pendingDetailScrollResetRef.current = true;
     }
+    onActiveTraderChangeRef.current?.(portfolioId);
     setWatchedActionError(null);
     setSelectedId(portfolioId);
     setDetailRange(range);

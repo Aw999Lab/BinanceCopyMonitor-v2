@@ -3,9 +3,60 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { defaultBridge } from '../bridge/client';
-import type { BcmBridge, SquarePost } from '../bridge/types';
+import type { BcmBridge, SquarePost, TraderFullSnapshot, WatchedTraderRecord } from '../bridge/types';
 import { FuturesWorkspaceView } from './futures/FuturesWorkspaceView';
 import { createTickerStore } from '../stores/tickerStore';
+
+function makeTraderSnapshotFixture(
+  portfolioId: string,
+  nickname: string,
+  fetchedAtMs: number,
+): TraderFullSnapshot {
+  return {
+    portfolio_id: portfolioId,
+    nickname,
+    avatar_url: null,
+    status: 'Active',
+    position_show: false,
+    time_range: '30D',
+    current_copy_count: 120,
+    max_copy_count: 300,
+    total_copy_count: 500,
+    close_lead_count: 1,
+    aum_usdt: 420000,
+    copy_aum_usdt: 260000,
+    margin_balance_usdt: 160000,
+    copier_pnl_usdt: 52000,
+    profit_sharing_rate: 10,
+    min_copy_usdt: 100,
+    roi_30d: 88.5,
+    pnl_30d: 45000,
+    mdd_30d: 12.3,
+    win_rate_30d: 72.5,
+    sharp_ratio: 2.1,
+    win_orders: 14,
+    total_orders: 19,
+    tags: [],
+    roi_curve: [
+      { timestamp_ms: 1796000000000, value: 0 },
+      { timestamp_ms: 1796425200000, value: 88.5 },
+    ],
+    coin_preferences: [{ asset: 'BTC', ratio_pct: 100 }],
+    leverage_summary: {
+      static_wallet_usdt: 120000,
+      dynamic_equity_usdt: 160000,
+      total_notional_usdt: 640000,
+      total_unrealized_pnl_usdt: 4000,
+      nominal_leverage: 5.33,
+      effective_leverage: 4.0,
+    },
+    positions: [],
+    timeline: [],
+    recent_orders: [],
+    position_history: [],
+    fetched_at_ms: fetchedAtMs,
+  };
+}
 
 function makeSquarePost(id: string): SquarePost {
   return {
@@ -331,4 +382,132 @@ describe('Performance coalescing, tab TTL reuse, background pause, and memory bo
       expect(querySquareFeed).toHaveBeenCalledTimes(3);
     });
   }, 30000);
+
+  it('keeps LeadTraderDetailView mounted and restores watch buttons after clicking 取消监控 (#393)', async () => {
+    const user = userEvent.setup();
+    let watchedState: WatchedTraderRecord[] = [];
+    const targetPid = '5108371059752839393';
+    const snap = makeTraderSnapshotFixture(targetPid, '稳健复利393', 1_796_500_000_000);
+
+    const removeWatchedTrader = vi.fn().mockImplementation(async (pid: string) => {
+      watchedState = watchedState.filter((w) => w.portfolio_id !== pid);
+      return [...watchedState];
+    });
+    const upsertWatchedTrader = vi.fn().mockImplementation(async (rec: WatchedTraderRecord) => {
+      watchedState = [...watchedState.filter((w) => w.portfolio_id !== rec.portfolio_id), rec];
+      return [...watchedState];
+    });
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      listWatchedTraders: vi.fn().mockImplementation(async () => [...watchedState]),
+      getCachedTraderSnapshots: vi.fn().mockResolvedValue([]),
+      queryCopyLobby: vi.fn().mockResolvedValue({
+        total: 1,
+        items: [
+          {
+            portfolio_id: targetPid,
+            nickname: '稳健复利393',
+            avatar_url: null,
+            current_copy_count: 120,
+            max_copy_count: 300,
+            roi: 88.5,
+            pnl: 45000,
+            aum: 420000,
+            mdd: 12.3,
+            win_rate: 72.5,
+            sharp_ratio: 2.1,
+            tags: [],
+            sparkline: [
+              { timestamp_ms: 1796000000000, value: 0 },
+              { timestamp_ms: 1796425200000, value: 88.5 },
+            ],
+          },
+        ],
+      }),
+      getTraderSnapshot: vi.fn().mockResolvedValue(snap),
+      upsertWatchedTrader,
+      removeWatchedTrader,
+    };
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '跟单交易' }));
+    await user.click(await screen.findByText('稳健复利393'));
+    expect(await screen.findByText('项目表现')).toBeInTheDocument();
+
+    // Watch as 观察池 -> button switches to 取消监控
+    await user.click(screen.getByRole('button', { name: '观察池' }));
+    const unwatchBtn = await screen.findByRole('button', { name: '取消监控' });
+
+    // Click 取消监控 while staying on LeadTraderDetailView -> must NOT evict snapshot or stick on loading text
+    await user.click(unwatchBtn);
+    await waitFor(() => {
+      expect(removeWatchedTrader).toHaveBeenCalledWith(targetPid);
+    });
+    expect(await screen.findByRole('button', { name: '观察池' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '加入重点监控 (1s)' })).toBeInTheDocument();
+    expect(screen.getByText('项目表现')).toBeInTheDocument();
+    expect(screen.queryByText(/正在穿透回放近 60 天成交与历史仓位记录/)).not.toBeInTheDocument();
+
+    // Detail page remains interactive: switch tab and re-watch
+    await user.click(screen.getByRole('tab', { name: /操作时间线/ }));
+    await user.click(screen.getByRole('button', { name: '观察池' }));
+    expect(await screen.findByRole('button', { name: '取消监控' })).toBeInTheDocument();
+  }, 20000);
+
+  it('exempts active LeadTraderDetailView selectedId from unwatched LRU eviction even above 8 unwatched entries (#393)', async () => {
+    const user = userEvent.setup();
+    const targetPid = '5108371059752839394';
+    const olderTargetSnap = makeTraderSnapshotFixture(targetPid, '老快照带单员', 1_000_000_000_000);
+    const newerUnwatchedSnaps = Array.from({ length: 9 }, (_, idx) =>
+      makeTraderSnapshotFixture(
+        `unwatched-newer-${idx}`,
+        `未监控新快照-${idx}`,
+        2_000_000_000_000 + idx * 1000,
+      ),
+    );
+    let watchedState: WatchedTraderRecord[] = [
+      {
+        portfolio_id: targetPid,
+        nickname: '老快照带单员',
+        avatar_url: null,
+        tier: 'StandardSilent',
+        alerts_enabled: true,
+        phone_call_enabled: false,
+        added_at_ms: 1_000_000_000_000,
+      },
+    ];
+
+    const removeWatchedTrader = vi.fn().mockImplementation(async (pid: string) => {
+      watchedState = watchedState.filter((w) => w.portfolio_id !== pid);
+      return [...watchedState];
+    });
+
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      listWatchedTraders: vi.fn().mockImplementation(async () => [...watchedState]),
+      getCachedTraderSnapshots: vi
+        .fn()
+        .mockResolvedValue([olderTargetSnap, ...newerUnwatchedSnaps]),
+      getTraderSnapshot: vi.fn().mockResolvedValue(olderTargetSnap),
+      removeWatchedTrader,
+    };
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '跟单交易' }));
+    await user.click(await screen.findByRole('tab', { name: /我的监控 \(1\)/ }));
+    await user.click(await screen.findByRole('button', { name: '穿透详情与时间线' }));
+    expect(await screen.findByText('项目表现')).toBeInTheDocument();
+
+    const unwatchBtn = await screen.findByRole('button', { name: '取消监控' });
+    await user.click(unwatchBtn);
+    await waitFor(() => {
+      expect(removeWatchedTrader).toHaveBeenCalledWith(targetPid);
+    });
+
+    // Even with 9 newer unwatched snapshots in cache, active selectedId must remain mounted!
+    expect(await screen.findByRole('button', { name: '观察池' })).toBeInTheDocument();
+    expect(screen.getByText('项目表现')).toBeInTheDocument();
+    expect(screen.queryByText(/正在穿透回放近 60 天成交与历史仓位记录/)).not.toBeInTheDocument();
+  }, 20000);
 });

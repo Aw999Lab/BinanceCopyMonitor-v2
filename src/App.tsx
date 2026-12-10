@@ -173,16 +173,20 @@ function pruneTraderSnapshots(
   map: Record<string, TraderFullSnapshot>,
   watchedList: WatchedTraderRecord[],
   benchmarkId: string | null,
-  evictIds?: Set<string>,
+  activeTraderId: string | null = null,
 ): Record<string, TraderFullSnapshot> {
   const watchedIds = new Set(watchedList.map((w) => w.portfolio_id));
   const kept: Record<string, TraderFullSnapshot> = {};
   const unwatched: Array<[string, TraderFullSnapshot]> = [];
 
   for (const [pid, snap] of Object.entries(map)) {
-    if (watchedIds.has(pid) || pid === benchmarkId) {
+    if (
+      watchedIds.has(pid) ||
+      pid === benchmarkId ||
+      (activeTraderId !== null && pid === activeTraderId)
+    ) {
       kept[pid] = snap;
-    } else if (!evictIds?.has(pid)) {
+    } else {
       unwatched.push([pid, snap]);
     }
   }
@@ -428,6 +432,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const traderSnapshotsRef = useRef<Record<string, TraderFullSnapshot>>({});
   const [benchmarkTraderId, setBenchmarkTraderId] = useState<string | null>(null);
   const benchmarkTraderIdRef = useRef<string | null>(null);
+  const activeCopyTraderIdRef = useRef<string | null>(null);
   const [elfAnomalies, setElfAnomalies] = useState<ElfAnomalyItem[]>([]);
   const [priceRules, setPriceRules] = useState<PriceAlertRule[]>([]);
   const [anomalyConfig, setAnomalyConfig] = useState<AnomalyRuleConfig>(DEFAULT_ANOMALY_CONFIG);
@@ -866,6 +871,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             mergeIncomingTraderSnapshot(prev, snap, true),
             watchedTradersRef.current,
             benchmarkTraderIdRef.current,
+            activeCopyTraderIdRef.current,
           ),
         );
       })
@@ -1458,17 +1464,31 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const handleRefreshWatched = useCallback((next: WatchedTraderRecord[]) => {
     const prevWatched = watchedTradersRef.current;
     const nextIds = new Set(next.map((w) => w.portfolio_id));
-    const removedIds = new Set(
-      prevWatched
-        .map((w) => w.portfolio_id)
-        .filter((pid) => !nextIds.has(pid)),
-    );
+    const hasRemoved = prevWatched.some((w) => !nextIds.has(w.portfolio_id));
     const curBench = benchmarkTraderIdRef.current;
     const nextBench = curBench && nextIds.has(curBench) ? curBench : (next[0]?.portfolio_id ?? null);
+    watchedTradersRef.current = next;
+    benchmarkTraderIdRef.current = nextBench;
     setWatchedTraders(next);
     setBenchmarkTraderId(nextBench);
-    if (removedIds.size > 0) {
-      setTraderSnapshots((prev) => pruneTraderSnapshots(prev, next, nextBench, removedIds));
+    if (hasRemoved) {
+      setTraderSnapshots((prev) =>
+        pruneTraderSnapshots(prev, next, nextBench, activeCopyTraderIdRef.current),
+      );
+    }
+  }, []);
+  const handleActiveCopyTraderChange = useCallback((pid: string | null) => {
+    const prevPid = activeCopyTraderIdRef.current;
+    activeCopyTraderIdRef.current = pid;
+    if (prevPid && pid !== prevPid) {
+      setTraderSnapshots((prev) =>
+        pruneTraderSnapshots(
+          prev,
+          watchedTradersRef.current,
+          benchmarkTraderIdRef.current,
+          pid,
+        ),
+      );
     }
   }, []);
   const handleCacheSnapshot = useCallback((snap: TraderFullSnapshot) => {
@@ -1477,6 +1497,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         mergeIncomingTraderSnapshot(prev, snap, false),
         watchedTradersRef.current,
         benchmarkTraderIdRef.current,
+        activeCopyTraderIdRef.current,
       ),
     );
   }, []);
@@ -1837,6 +1858,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onCacheLobby={handleCacheLobby}
               onRefreshWatched={handleRefreshWatched}
               onCacheSnapshot={handleCacheSnapshot}
+              onActiveTraderChange={handleActiveCopyTraderChange}
               onSelectTraderForFutures={handleSelectTraderForFutures}
               proxyMode={settings.proxy_mode}
               onOpenNetworkSettings={() => openDrawer('network')}
