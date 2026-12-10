@@ -2016,7 +2016,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       const bridge = createMockBridge();
       render(<App bridge={bridge} />);
 
-      // Navigate to Square via 5-tab mobile bar
+      // Navigate to Square via 6-tab mobile bar
       await user.click(await screen.findByRole('button', { name: '广场' }));
       expect(await screen.findByText(/93800 接多 \$SOL/)).toBeInTheDocument();
 
@@ -3969,7 +3969,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       has_wxpusher_app_token: true,
       wxpusher_app_token_masked: 'AT_****1234',
     });
-    await user.type(screen.getByPlaceholderText('AppToken'), 'AT_test_token_1234');
+    await user.type(screen.getByPlaceholderText('输入 WxPusher 应用令牌'), 'AT_test_token_1234');
     await user.click(screen.getByRole('button', { name: '保存 WxPusher 配置' }));
     expect(await screen.findByText(/请继续补充 UID 后即可测试/)).toBeInTheDocument();
     expect(wxTestBtn).toBeDisabled();
@@ -3981,7 +3981,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
       wxpusher_app_token_masked: 'AT_****1234',
       wxpusher_uid_masked: 'UID_****5678',
     });
-    await user.type(screen.getByPlaceholderText('WxPusher UID'), 'UID_test_5678');
+    await user.type(screen.getByPlaceholderText('输入 WxPusher 用户 UID'), 'UID_test_5678');
     await user.click(screen.getByRole('button', { name: '保存 WxPusher 配置' }));
     await waitFor(() => {
       expect(bridge.saveSecret).toHaveBeenCalledWith('wxpusher_app_token', 'AT_test_token_1234');
@@ -6038,8 +6038,8 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // 5) WxPusher inputs and action buttons are separated into two rows so UID placeholder is never truncated (#174)
     await user.click(within(drawer).getByRole('tab', { name: '通知与电话' }));
-    const wxTokenInput = within(drawer).getByPlaceholderText('AppToken');
-    const wxUidInput = within(drawer).getByPlaceholderText('WxPusher UID');
+    const wxTokenInput = within(drawer).getByPlaceholderText('输入 WxPusher 应用令牌');
+    const wxUidInput = within(drawer).getByPlaceholderText('输入 WxPusher 用户 UID');
     const wxTestBtn = within(drawer).getByRole('button', { name: '发送 WxPusher 测试' });
     const inputsRow = wxTokenInput.closest('.bn-wxpusher-inputs') as HTMLElement;
     const actionsRow = wxTestBtn.closest('.bn-wxpusher-actions') as HTMLElement;

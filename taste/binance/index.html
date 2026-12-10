@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Taste · Dark Crypto Terminal</title>
+<title>审美画布 · 暗黑加密终端</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
 <style>
   :root {
@@ -32,21 +32,21 @@
 </head>
 <body>
 <!--
-TASTE · DARK CRYPTO TERMINAL
-Source:   Logged-out official copy-trading & futures desktop captures (1440x900) · captured 2026-12-06
-          source.png is the reference: not committed, remove it before sharing
-Feels:    dense, institutional dark slate; restrained amber action highlights with razor-thin depth bars and tabular precision
-Rules:    - Primary ground #181A20 for content hubs, #0B0E11 gap ground for multi-pane terminals; cards #202630, pills #29313D
-          - Ink #EAECEF primary, #929AA5 secondary, #707A8A muted; yellow #FCD535 button carries #202630 dark text (never white)
-          - Borders strictly 1px #333B47 hairlines (card radius 16px, button radius 8px, micro-pill 4px) with #434C5A dotted hints
-          - Display 44px/1.18 w600, card KPI 24px/1.42 w600, tab 16px/1.50 w500, body 12px/1.50 w400 using tabular-nums
-          - Terminal uses 3-pane split (79% chart+book | 21% action rail) under 64px top bar; content hubs center at 1200-1248px
-          - Motion: crisp 150ms linear fill/color transitions only; semantic #2EBD85 (10% #102821) and #F6465D (10% #35141D)
-Swaps:    BinanceNova -> Inter (400/500/600/700): proprietary font files are never linked or bundled
-Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, serif faces, playful bouncy springs
+审美画布 · 暗黑加密终端
+参考源: 未登录态币安官网跟单与合约桌面端实测截取 (1440x900) · 采集于 2026-12-06
+        source.png 为本地视觉参考，不提交仓库，分享前移除
+体感:   高密度、机构级深石板灰；克制的亮黄主操作高亮，搭配利落的深度柱状条与等宽数字对齐
+规范:   - 内容大厅主底色 #181A20，多栏交易终端间距底布 #0B0E11；卡片 #202630，胶囊控件 #29313D
+        - 主文字 #EAECEF，次级文字 #929AA5，弱化提示 #707A8A；#FCD535 主按钮搭配 #202630 深色文字（严禁白字）
+        - 边框统一为 1px #333B47 细线（卡片圆角 16px，按钮圆角 8px，微胶囊 4px），指标释义配 #434C5A 虚线下划线
+        - 展示标题 44px/1.18 w600，卡片核心 KPI 24px/1.42 w600，标签页 16px/1.50 w500，正文 12px/1.50 w400，数字强制 tabular-nums
+        - 交易终端采用三栏切分（79% K线+盘口 | 21% 右侧操作栏）置于 64px 顶栏之下；内容大厅居中最大宽度 1200–1248px
+        - 动效：仅使用干脆的 150ms 线性填色/颜色过渡；语义原色 #2EBD85（10% 浅绿底 #102821）与 #F6465D（10% 浅红底 #35141D）
+字体替身: BinanceNova -> Inter (400/500/600/700)：专有字体文件不直接打包外链
+避坑:   暗黑模式禁用纯白 #FFFFFF 背景、禁用卡片阴影、禁用衬线体、禁用弹性回弹动画
 -->
 
-<template id="source" data-name="Source · official 1440×900 desktop screen" data-w="720">
+<template id="source" data-name="参考源 · 官网 1440×900 桌面实景" data-w="720">
   <style>
     :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 12px/18px var(--taste-sans); }
     .wrap { padding: 18px; }
@@ -54,12 +54,12 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
     .meta { display: flex; justify-content: space-between; margin-top: 10px; color: var(--taste-ink-muted); font-variant-numeric: tabular-nums; }
   </style>
   <div class="wrap">
-    <img src="source.png" alt="Captured official desktop layout reference">
-    <div class="meta"><span>1440 × 900 · logged-out public capture</span><span>not committed (.gitignore)</span></div>
+    <img src="source.png" alt="官方桌面端布局参考截图">
+    <div class="meta"><span>1440 × 900 · 未登录公开态实测截图</span><span>不入库（已加入 .gitignore）</span></div>
   </div>
 </template>
 
-<template id="palette" data-name="Palette · dark grounds, slate hairlines and semantic accents" data-w="680">
+<template id="palette" data-name="色板 · 深色底布、细线边框与语义原色" data-w="680">
   <style>
     :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 12px/18px var(--taste-sans); }
     .wrap { padding: 24px; }
@@ -81,19 +81,19 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
       <div style="flex:2;background:#F6465D"></div>
     </div>
     <div class="keys">
-      <div><i style="background:#181A20"></i><div class="hex">#181A20</div><div class="role">ground · content hubs</div></div>
-      <div><i style="background:#0B0E11"></i><div class="hex">#0B0E11</div><div class="role">terminal · pane gaps</div></div>
-      <div><i style="background:#202630"></i><div class="hex">#202630</div><div class="role">surface · cards, modals</div></div>
-      <div><i style="background:#29313D"></i><div class="hex">#29313D</div><div class="role">control · pills, inputs</div></div>
-      <div><i style="background:#EAECEF"></i><div class="hex">#EAECEF</div><div class="role">ink · primary text</div></div>
-      <div><i style="background:#FCD535"></i><div class="hex">#FCD535</div><div class="role">accent · CTA fill</div></div>
-      <div><i style="background:#2EBD85"></i><div class="hex">#2EBD85</div><div class="role">buy · positive ROI</div></div>
-      <div><i style="background:#F6465D"></i><div class="hex">#F6465D</div><div class="role">sell · drawdown risk</div></div>
+      <div><i style="background:#181A20"></i><div class="hex">#181A20</div><div class="role">主底色 · 内容大厅</div></div>
+      <div><i style="background:#0B0E11"></i><div class="hex">#0B0E11</div><div class="role">终端底 · 面板缝隙</div></div>
+      <div><i style="background:#202630"></i><div class="hex">#202630</div><div class="role">浮层面 · 卡片与弹窗</div></div>
+      <div><i style="background:#29313D"></i><div class="hex">#29313D</div><div class="role">控件底 · 胶囊与输入框</div></div>
+      <div><i style="background:#EAECEF"></i><div class="hex">#EAECEF</div><div class="role">主文本 · 高对比正文</div></div>
+      <div><i style="background:#FCD535"></i><div class="hex">#FCD535</div><div class="role">强调色 · 主行动按钮</div></div>
+      <div><i style="background:#2EBD85"></i><div class="hex">#2EBD85</div><div class="role">买入绿 · 正收益/做多</div></div>
+      <div><i style="background:#F6465D"></i><div class="hex">#F6465D</div><div class="role">卖出红 · 回撤/强平风险</div></div>
     </div>
   </div>
 </template>
 
-<template id="fonts" data-name="Fonts · geometric sans swap with tabular numerals" data-w="580">
+<template id="fonts" data-name="字体 · 几何无衬线替身与等宽数字" data-w="580">
   <style>
     :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
     .card { padding: 24px; display: grid; grid-template-columns: auto 1fr; gap: 6px 24px; align-items: end; }
@@ -108,15 +108,15 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
     <div class="aa">Aa</div>
     <div class="set">ABCDEFGHIJKLMNOPQRSTUVWXYZ<br>abcdefghijklmnopqrstuvwxyz · 0123456789 +96,420.50</div>
     <div class="weights">
-      <div style="font-weight:600">Perpetual Terminal <span>600 · display headings, big PnL</span></div>
-      <div style="font-weight:500">Portfolio Overview <span>500 · nav tabs, buttons, ROI</span></div>
-      <div style="font-weight:400">Open Interest Delta <span>400 · dense table metrics, labels</span></div>
+      <div style="font-weight:600">永续合约终端 <span>600 · 主标题、大额盈亏数值</span></div>
+      <div style="font-weight:500">组合总览与跟单 <span>500 · 导航标签、按钮、收益率</span></div>
+      <div style="font-weight:400">未平仓合约增量 <span>400 · 高密度表格指标与标签</span></div>
     </div>
-    <div class="swap">Proprietary face → Inter open-licence swap (tabular-nums enforced on numbers)</div>
+    <div class="swap">专有字体 → 开源 Inter 替代（所有金额与指标强制开启 tabular-nums）</div>
   </div>
 </template>
 
-<template id="type-scale" data-name="Type scale · display hero to dense micro badge" data-w="700">
+<template id="type-scale" data-name="字阶 · 从大厅展示标题到紧凑微标签" data-w="700">
   <style>
     :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); font-variant-numeric: tabular-nums; }
     .row { display: grid; grid-template-columns: 1fr 220px; align-items: baseline; gap: 20px; padding: 12px 24px; border-top: 1px solid var(--taste-line); }
@@ -124,15 +124,15 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
     .row:last-child { padding-bottom: 22px; }
     .label { font-size: 12px; line-height: 16px; color: var(--taste-ink-muted); text-align: right; }
   </style>
-  <div class="row"><span style="font:600 44px/1.18 var(--taste-sans)">Perpetual Copy Hub</span><span class="label">display · 600 · 44px / 1.18</span></div>
-  <div class="row"><span style="font:600 24px/1.42 var(--taste-sans);color:var(--taste-buy)">+657,439.84</span><span class="label">kpi-pnl · 600 · 24px / 1.42</span></div>
-  <div class="row"><span style="font:600 20px/1.40 var(--taste-sans)">Top Volume Leaders</span><span class="label">section · 600 · 20px / 1.40</span></div>
-  <div class="row"><span style="font:500 16px/1.50 var(--taste-sans)">Featured Strategies</span><span class="label">tab · 500 · 16px / 1.50</span></div>
-  <div class="row"><span style="font:500 14px/1.57 var(--taste-sans)">Inspect Penetration</span><span class="label">action · 500 · 14px / 1.57</span></div>
-  <div class="row"><span style="font:400 12px/1.50 var(--taste-sans);color:var(--taste-ink-soft)">30D Max Drawdown 12.40%</span><span class="label">metric · 400 · 12px / 1.50</span></div>
+  <div class="row"><span style="font:600 44px/1.18 var(--taste-sans)">永续跟单交易大厅</span><span class="label">主展示 · 600 · 44px / 1.18</span></div>
+  <div class="row"><span style="font:600 24px/1.42 var(--taste-sans);color:var(--taste-buy)">+657,439.84</span><span class="label">盈亏指标 · 600 · 24px / 1.42</span></div>
+  <div class="row"><span style="font:600 20px/1.40 var(--taste-sans)">高成交量带单排行</span><span class="label">分区标题 · 600 · 20px / 1.40</span></div>
+  <div class="row"><span style="font:500 16px/1.50 var(--taste-sans)">精选策略组合</span><span class="label">页签切换 · 500 · 16px / 1.50</span></div>
+  <div class="row"><span style="font:500 14px/1.57 var(--taste-sans)">穿透隐藏持仓</span><span class="label">行动按钮 · 500 · 14px / 1.57</span></div>
+  <div class="row"><span style="font:400 12px/1.50 var(--taste-sans);color:var(--taste-ink-soft)">30日最大回撤 12.40%</span><span class="label">辅助指标 · 400 · 12px / 1.50</span></div>
 </template>
 
-<template id="signature" data-name="Signature · futures depth and copy card pair" data-w="900">
+<template id="signature" data-name="招牌组合 · 合约盘口深度与跟单穿透卡片" data-w="900">
   <style>
     :host { display: block; background: var(--taste-terminal); color: var(--taste-ink); font-family: var(--taste-sans); font-variant-numeric: tabular-nums; }
     .stage { padding: 20px; display: grid; grid-template-columns: 1.55fr 0.85fr 1fr; gap: 4px; background: var(--taste-terminal); }
@@ -157,8 +157,8 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
   </style>
   <div class="stage">
     <div class="pane">
-      <div class="pane-head"><span>ETHUSDT Perpetual · 15m</span><span class="price-up">3,624.80</span></div>
-      <svg viewBox="0 0 360 156" width="100%" height="156" aria-label="Candlestick chart with liquidation cluster overlay">
+      <div class="pane-head"><span>ETHUSDT 永续 · 15m</span><span class="price-up">3,624.80</span></div>
+      <svg viewBox="0 0 360 156" width="100%" height="156" aria-label="叠带清算磁吸区的K线图表">
         <rect x="0" y="0" width="360" height="156" fill="#181A20"/>
         <line x1="0" y1="38" x2="360" y2="38" stroke="#333B47" stroke-dasharray="3 3"/>
         <line x1="0" y1="88" x2="360" y2="88" stroke="#333B47" stroke-dasharray="3 3"/>
@@ -170,7 +170,7 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
       </svg>
     </div>
     <div class="pane">
-      <div class="pane-head"><span>Order Book</span><span style="color:var(--taste-ink-muted);font-size:11px">0.1</span></div>
+      <div class="pane-head"><span>订单簿</span><span style="color:var(--taste-ink-muted);font-size:11px">0.1</span></div>
       <div class="depth-list">
         <div class="drow"><div class="dbar" style="width:74%;background:#35141D"></div><span class="sell-t">3,625.4</span><span>18.4</span></div>
         <div class="drow"><div class="dbar" style="width:48%;background:#35141D"></div><span class="sell-t">3,625.1</span><span>9.2</span></div>
@@ -185,23 +185,23 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
       <div class="trader-top">
         <div class="ring">K</div>
         <div>
-          <div style="font-weight:600;font-size:14px">Kinetix Alpha</div>
-          <div class="pills"><span class="pill">Trend</span><span class="pill">1s Monitor</span></div>
+          <div style="font-weight:600;font-size:14px">鎏渊交易台</div>
+          <div class="pills"><span class="pill">趋势</span><span class="pill">1s 重点监控</span></div>
         </div>
       </div>
       <div style="display:flex;justify-content:space-between;align-items:flex-end">
-        <div><div style="color:var(--taste-ink-muted);font-size:11px">30D PnL (USDT)</div><div class="price-up">+428,910.40</div></div>
-        <svg viewBox="0 0 92 36" width="92" height="36" aria-label="Dual-zone equity curve">
+        <div><div style="color:var(--taste-ink-muted);font-size:11px">30日盈亏 (USDT)</div><div class="price-up">+428,910.40</div></div>
+        <svg viewBox="0 0 92 36" width="92" height="36" aria-label="双区零轴分色收益曲线">
           <line x1="0" y1="24" x2="92" y2="24" stroke="#333B47" stroke-dasharray="2 2"/>
           <polyline fill="none" stroke="#2EBD85" stroke-width="2" points="2,28 18,24 34,26 52,15 72,11 90,4"/>
         </svg>
       </div>
-      <button class="cta" type="button">Track Positions</button>
+      <button class="cta" type="button">穿透持仓明细</button>
     </div>
   </div>
 </template>
 
-<template id="buttons" data-name="Button · primary amber and muted secondary states" data-w="580">
+<template id="buttons" data-name="按钮 · 亮黄主行动按钮与深灰次级态" data-w="580">
   <style>
     :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
     .grid { display: grid; grid-template-columns: repeat(4, auto); justify-content: start; gap: 14px 18px; padding: 24px; align-items: center; }
@@ -216,19 +216,19 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
     @media (prefers-reduced-motion: reduce) { button { transition: none; } }
   </style>
   <div class="grid">
-    <span class="lbl">rest</span><span class="lbl">hover</span><span class="lbl">press</span><span class="lbl">focus</span>
-    <button class="primary" type="button">Apply Rule</button>
-    <button class="primary is-hover" type="button">Apply Rule</button>
-    <button class="primary is-press" type="button">Apply Rule</button>
-    <button class="primary is-focus" type="button">Apply Rule</button>
-    <button class="secondary" type="button">Mock Run</button>
-    <button class="secondary is-hover" type="button">Mock Run</button>
-    <button class="secondary is-press" type="button">Mock Run</button>
-    <button class="secondary is-focus" type="button">Mock Run</button>
+    <span class="lbl">默认态</span><span class="lbl">悬停态</span><span class="lbl">按下态</span><span class="lbl">聚焦态</span>
+    <button class="primary" type="button">应用规则</button>
+    <button class="primary is-hover" type="button">应用规则</button>
+    <button class="primary is-press" type="button">应用规则</button>
+    <button class="primary is-focus" type="button">应用规则</button>
+    <button class="secondary" type="button">模拟演练</button>
+    <button class="secondary is-hover" type="button">模拟演练</button>
+    <button class="secondary is-press" type="button">模拟演练</button>
+    <button class="secondary is-focus" type="button">模拟演练</button>
   </div>
 </template>
 
-<template id="tabs" data-name="Tabs · underline hub switch and segmented pills" data-w="560">
+<template id="tabs" data-name="页签 · 底部黄线导航与分段胶囊切换" data-w="560">
   <style>
     :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
     .wrap { padding: 24px; display: grid; gap: 20px; }
@@ -245,9 +245,9 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
   </style>
   <div class="wrap">
     <div class="nav" role="tablist">
-      <button class="active" type="button">Featured</button>
-      <button type="button">All Strategies</button>
-      <button type="button">Watchlist</button>
+      <button class="active" type="button">精选带单</button>
+      <button type="button">全部项目</button>
+      <button type="button">重点监控</button>
     </div>
     <div class="pills">
       <button type="button">1m</button>
@@ -270,7 +270,7 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
   })
 </script>
 
-<template id="controls" data-name="Input · numeric field and five-stop ratio rail" data-w="420">
+<template id="controls" data-name="输入 · 数字输入框与五档菱形比例滑轨" data-w="420">
   <style>
     :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); font-variant-numeric: tabular-nums; }
     .wrap { padding: 24px; display: grid; gap: 16px; }
@@ -285,8 +285,8 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
     .stop:focus-visible { outline: 2px solid var(--taste-accent); outline-offset: 3px; }
   </style>
   <div class="wrap">
-    <div class="field"><input type="text" value="10000" aria-label="Position margin allocation"><span class="unit">USDT</span></div>
-    <div class="rail" aria-label="Allocation stops">
+    <div class="field"><input type="text" value="10000" aria-label="参考保证金金额"><span class="unit">USDT</span></div>
+    <div class="rail" aria-label="仓位比例档位">
       <button class="stop on" type="button" aria-label="0%"></button>
       <button class="stop on" type="button" aria-label="25%"></button>
       <button class="stop on" type="button" aria-label="50%"></button>
@@ -304,7 +304,7 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
   })
 </script>
 
-<template id="trader-card" data-name="Card · dashed metric hint and bottom action row" data-w="340">
+<template id="trader-card" data-name="卡片 · 虚线指标提示与底部双按钮" data-w="340">
   <style>
     :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); font-variant-numeric: tabular-nums; }
     .wrap { padding: 18px; }
@@ -321,21 +321,21 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
   <div class="wrap">
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center">
-        <strong style="font-size:15px">Meridian Desk</strong>
+        <strong style="font-size:15px">子午线量化台</strong>
         <span style="font-size:11px;color:var(--taste-ink-soft);background:var(--taste-control);padding:2px 6px;border-radius:4px">184 / 300</span>
       </div>
       <div style="font:600 22px/1.3 var(--taste-sans);color:var(--taste-buy)">+186.42%</div>
-      <div class="stat-row"><span class="hint">Max Drawdown</span><span>8.42%</span></div>
-      <div class="stat-row"><span class="hint">Follower Equity</span><span>286,400.00</span></div>
+      <div class="stat-row"><span class="hint">最大回撤</span><span>8.42%</span></div>
+      <div class="stat-row"><span class="hint">跟单者总资产</span><span>286,400.00</span></div>
       <div class="actions">
-        <button class="ghost" type="button">Inspect</button>
-        <button class="go" type="button">Watchlist</button>
+        <button class="ghost" type="button">穿透查看</button>
+        <button class="go" type="button">加入监控</button>
       </div>
     </div>
   </div>
 </template>
 
-<template id="layout" data-name="Layout · trading grid vs centered discovery container" data-w="860">
+<template id="layout" data-name="布局 · 合约三栏终端与居中内容大厅" data-w="860">
   <style>
     :host { display: block; background: var(--taste-terminal); color: var(--taste-ink); font-family: var(--taste-sans); font-size: 11px; font-variant-numeric: tabular-nums; }
     .grid { padding: 18px; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
@@ -348,29 +348,29 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
   </style>
   <div class="grid">
     <div class="frame">
-      <div style="font-weight:600;color:var(--taste-ink-soft)">A · Multi-Pane Terminal (#0B0E11 gaps)</div>
-      <div class="hdr">Top Navigation · 64px</div>
+      <div style="font-weight:600;color:var(--taste-ink-soft)">A · 多面板交易终端 (#0B0E11 缝隙底)</div>
+      <div class="hdr">顶部导航栏 · 64px</div>
       <div class="cols3">
-        <div class="box">Chart 60%</div>
-        <div class="box">Book 20%</div>
-        <div class="box">Rail 300px</div>
+        <div class="box">K线主区 60%</div>
+        <div class="box">盘口 20%</div>
+        <div class="box">算仓栏 300px</div>
       </div>
-      <div class="hdr" style="height:16px;font-size:10px">Connection Footer · 28px</div>
+      <div class="hdr" style="height:16px;font-size:10px">底部连接状态栏 · 28px</div>
     </div>
     <div class="frame">
-      <div style="font-weight:600;color:var(--taste-ink-soft)">B · Content Discovery Hub (#181A20 solid)</div>
-      <div class="hdr">Top Navigation · 64px (no ticker bar)</div>
+      <div style="font-weight:600;color:var(--taste-ink-soft)">B · 内容发现大厅 (#181A20 纯色底)</div>
+      <div class="hdr">顶部导航栏 · 64px（无滚动行情条）</div>
       <div class="center-shell">
-        <div class="box" style="height:36px">Hero + Strategy Banner · max 1248px</div>
+        <div class="box" style="height:36px">焦点横幅 + 策略入口 · 最大 1248px</div>
         <div class="cards4">
-          <div class="box">Card</div><div class="box">Card</div><div class="box">Card</div><div class="box">Card</div>
+          <div class="box">卡片</div><div class="box">卡片</div><div class="box">卡片</div><div class="box">卡片</div>
         </div>
       </div>
     </div>
   </div>
 </template>
 
-<template id="application" data-name="Application · threshold alert drawer rule" data-w="540">
+<template id="application" data-name="应用形态 · 阈值预警规则抽屉" data-w="540">
   <style>
     :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); font-variant-numeric: tabular-nums; }
     .wrap { padding: 24px; }
@@ -391,16 +391,16 @@ Avoid:    pure #FFFFFF backgrounds in dark mode, drop shadows on dark cards, ser
   <div class="wrap">
     <div class="panel">
       <div class="head">
-        <div><div style="font-size:15px;font-weight:600">Breakout Alert Trigger</div><div style="font-size:12px;color:var(--taste-ink-muted)">60s cascade + price cross dispatch</div></div>
-        <span class="badge">Voice Armed</span>
+        <div><div style="font-size:15px;font-weight:600">突破预警触发器</div><div style="font-size:12px;color:var(--taste-ink-muted)">60 秒连环爆仓 + 目标价突破联动</div></div>
+        <span class="badge">语音电话已就绪</span>
       </div>
       <div class="row">
-        <div class="box"><div class="k">Target Pair</div><div class="v">SOLUSDT >= 225.00</div></div>
-        <div class="box"><div class="k">Cooldown Window</div><div class="v">300s · One-shot</div></div>
+        <div class="box"><div class="k">监控合约</div><div class="v">SOLUSDT >= 225.00</div></div>
+        <div class="box"><div class="k">防轰炸冷却窗</div><div class="v">300s · 单次触发</div></div>
       </div>
       <div class="foot">
-        <button class="cancel" type="button">Pause Rule</button>
-        <button class="save" type="button">Save Threshold</button>
+        <button class="cancel" type="button">暂停规则</button>
+        <button class="save" type="button">保存阈值</button>
       </div>
     </div>
   </div>

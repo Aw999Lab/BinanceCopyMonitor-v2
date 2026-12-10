@@ -1,6 +1,11 @@
 /// <reference types="vite/client" />
 import { describe, expect, it } from 'vitest';
 import readmeMd from '../README.md?raw';
+import subsystemsReadmeMd from '../docs/subsystems/README.md?raw';
+import uiTokensMd from '../docs/ui-spec/binance-extracted-tokens.md?raw';
+import bugReportYml from '../.github/ISSUE_TEMPLATE/bug_report.yml?raw';
+import prTemplateMd from '../.github/pull_request_template.md?raw';
+import tasteIndexHtml from '../taste/binance/index.html?raw';
 import { defaultBridge } from './bridge/client';
 
 const EXPECTED_SCREENSHOTS = [
@@ -20,7 +25,7 @@ const diskScreenshots = Object.keys(import.meta.glob('../docs/screenshots/*.png'
   .map((p) => p.split('/').pop()!)
   .sort();
 
-describe('README screenshots, download matrix & AI strategy preview fixtures (#236)', () => {
+describe('README screenshots, download matrix, templates & subsystem docs sync (#236, #348)', () => {
   it('syncs all 10 expected docs/screenshots/*.png files with README.md without missing or orphan images', () => {
     expect(diskScreenshots).toEqual([...EXPECTED_SCREENSHOTS].sort());
 
@@ -32,13 +37,54 @@ describe('README screenshots, download matrix & AI strategy preview fixtures (#2
     expect(uniqueReferenced).toEqual([...EXPECTED_SCREENSHOTS].sort());
   });
 
-  it('includes the AI 策略 preview section and Windows arm64 artifacts in README.md', () => {
+  it('includes complete multi-platform download matrix, data dirs, and core feature highlights in README.md', () => {
     expect(readmeMd).toContain('./docs/screenshots/ai-strategy.png');
     expect(readmeMd).toMatch(/AI\s*策略/);
+
+    // Strategy count & core new features (#348)
+    expect(readmeMd).not.toMatch(/(?:4|四)\s*套(?:确定性)?策略/);
+    expect(readmeMd).toContain('5 套');
+    expect(readmeMd).toMatch(/链上\s*P\s*小将\s*·\s*枯坐抓金狗|链上金狗雷达/);
+    expect(readmeMd).toMatch(/个人只读\s*API\s*仓位对照|个人仓位对照/);
+    expect(readmeMd).toMatch(/端内签名(?:自动|在线)更新/);
+
+    // Windows / macOS / Linux / Android artifacts
     expect(readmeMd).toContain('*-windows-amd64-setup.exe');
     expect(readmeMd).toContain('*-windows-amd64.exe');
     expect(readmeMd).toContain('*-windows-arm64-setup.exe');
     expect(readmeMd).toContain('*-windows-arm64.exe');
+    expect(readmeMd).toContain('*-darwin-arm64.dmg');
+    expect(readmeMd).toContain('.zip');
+    expect(readmeMd).toContain('.app.tar.gz');
+    expect(readmeMd).toContain('*-linux-amd64.deb');
+    expect(readmeMd).toContain('`*-linux-amd64`');
+    expect(readmeMd).toContain('`*-linux-arm64`');
+    expect(readmeMd).toContain('*-android-arm64.apk');
+
+    // Multi-OS data directories
+    expect(readmeMd).toContain('~/Library/Application Support/com.bcm.terminal');
+    expect(readmeMd).toContain('~/.local/share/com.bcm.terminal');
+
+    // CI coverage wording does not overclaim linux-arm64 in ci.yml
+    expect(readmeMd).not.toContain('每次发版均通过 Windows / macOS / Linux / Android 四端 CI 质量门禁');
+  });
+
+  it('keeps docs/subsystems/README.md, UI tokens spec, GitHub templates, and taste canvas synchronized', () => {
+    expect(subsystemsReadmeMd).toContain('10 anomaly types');
+    expect(subsystemsReadmeMd).toContain('5 quant presets');
+    expect(subsystemsReadmeMd).toContain('6-tab');
+    expect(subsystemsReadmeMd).toContain('MemeRadarTab');
+
+    expect(uiTokensMd).toContain('6-Tab');
+    expect(uiTokensMd).not.toContain('5-Tab');
+
+    expect(bugReportYml).toContain('链上金狗雷达');
+    expect(bugReportYml).not.toContain('v0.5.15');
+    expect(prTemplateMd).toContain('Closes #');
+
+    expect(tasteIndexHtml).toContain('<html lang="zh-CN">');
+    expect(tasteIndexHtml).not.toContain('<title>Taste · Dark Crypto Terminal</title>');
+    expect(tasteIndexHtml).toContain('暗黑加密终端');
   });
 
   it('provides consistent, rich browser-preview fixtures for AI 策略 backtest and paper portfolio', async () => {
