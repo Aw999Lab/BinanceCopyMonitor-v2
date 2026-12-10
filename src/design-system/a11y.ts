@@ -322,7 +322,7 @@ export function trapFocusKeyDown(
   const last = focusables[focusables.length - 1];
   const active = container.ownerDocument.activeElement as HTMLElement | null;
 
-  if (!active || !containers.some((c) => c.contains(active))) {
+  if (!active || !containers.some((c) => c.contains(active)) || !focusables.includes(active)) {
     ev.preventDefault();
     (ev.shiftKey ? last : first).focus();
     return;

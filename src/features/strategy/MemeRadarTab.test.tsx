@@ -1,7 +1,8 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BcmBridge, MemeRadarDashboardState } from '../../bridge/types';
+import * as clipboardUtils from '../../utils/clipboard';
 import { MemeRadarTab } from './MemeRadarTab';
 
 function makeMemeState(overrides: Partial<MemeRadarDashboardState> = {}): MemeRadarDashboardState {
@@ -291,5 +292,79 @@ describe('MemeRadarTab', () => {
     await user.click(saveBtn);
     expect(bridge.saveMemeSniperConfig).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/扫链与风控配置已保存/)).not.toBeInTheDocument();
+  }, 15000);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('shows red role=alert and inline failure on CA copy failure, never swallowed by last_error, and clears copy error on success (#489)', async () => {
+    const user = userEvent.setup();
+    const copySpy = vi.spyOn(clipboardUtils, 'copyTextToClipboard');
+    const bridge = makeFakeBridge(makeMemeState({ last_error: 'DexScreener 限流 429' }));
+    render(<MemeRadarTab bridge={bridge} />);
+
+    await screen.findByText('GOLDDOG');
+    expect(await screen.findByRole('alert')).toHaveTextContent('DexScreener 限流 429');
+
+    // 1) Copy fails -> must display role="alert" (red Sell tone, NOT green role="status") and inline "复制失败", not swallowed by last_error
+    copySpy.mockResolvedValueOnce(false);
+    const copyButtons = screen.getAllByRole('button', { name: '复制 CA' });
+    await user.click(copyButtons[0]);
+
+    const failAlert = await screen.findByRole('alert');
+    expect(failAlert).toHaveTextContent(/自动复制失败，请手动复制 GOLDDOG 合约地址/);
+    expect(failAlert.style.color).toBe('var(--color-Sell)');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '复制失败' })).toBeInTheDocument();
+
+    // 2) Copy succeeds -> clears temporary copy error, shows green role="status" even while last_error exists, and inline "已复制"
+    copySpy.mockResolvedValueOnce(true);
+    await user.click(screen.getByRole('button', { name: '复制失败' }));
+
+    const successStatus = await screen.findByRole('status');
+    expect(successStatus).toHaveTextContent(/已复制 GOLDDOG 合约地址/);
+    expect(successStatus.style.color).toBe('var(--color-Buy)');
+    expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument();
+    const remainingAlert = screen.getByRole('alert');
+    expect(remainingAlert).toHaveTextContent('DexScreener 限流 429');
+  }, 15000);
+
+  it('preserves existing form errorMsg across CA copy failure/success and ignores stale slow copy failures (#489)', async () => {
+    const user = userEvent.setup();
+    const copySpy = vi.spyOn(clipboardUtils, 'copyTextToClipboard');
+    const bridge = makeFakeBridge(makeMemeState());
+    render(<MemeRadarTab bridge={bridge} />);
+
+    const budgetInput = await screen.findByLabelText('单笔模拟预算 (USDT)');
+    await user.clear(budgetInput);
+    await user.type(budgetInput, 'bad');
+    await user.tab();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/单笔模拟预算/);
+
+    // 1) Slow failing copy followed immediately by fast succeeding copy
+    let resolveSlowFail!: (v: boolean) => void;
+    copySpy.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSlowFail = resolve;
+        }),
+    );
+    copySpy.mockResolvedValueOnce(true);
+
+    const copyBtns = screen.getAllByRole('button', { name: '复制 CA' });
+    await user.click(copyBtns[0]);
+    await user.click(copyBtns[1]);
+
+    expect(await screen.findByRole('status')).toHaveTextContent(/已复制 HONEYTRAP 合约地址/);
+    expect(screen.getByRole('button', { name: '已复制' })).toBeInTheDocument();
+
+    // Late slow failure resolves -> must be ignored by copyCaSeqRef
+    resolveSlowFail(false);
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent(/已复制 HONEYTRAP 合约地址/);
+    });
+    // Underlying form validation errorMsg is preserved rather than wiped
+    expect(screen.getByRole('alert')).toHaveTextContent(/单笔模拟预算/);
   }, 15000);
 });

@@ -3,12 +3,14 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { defaultBridge } from '../bridge/client';
+import { DEMO_SQUARE_POSTS } from '../bridge/demoFixtures';
 import type {
   AppSettings,
   BcmBridge,
   DerivativesOverview,
   PositionComparisonReport,
   TraderFullSnapshot,
+  WatchedSquareCreatorRecord,
   WatchedTraderRecord,
 } from '../bridge/types';
 import { AnomalyRadarView } from '../features/anomaly-radar/AnomalyRadarView';
@@ -18,7 +20,7 @@ import { FuturesWorkspaceView } from '../features/futures/FuturesWorkspaceView';
 import { NotificationAndNetDrawer } from '../features/settings/NotificationAndNetDrawer';
 import { SquareView } from '../features/square/SquareView';
 import { AutoStrategyView } from '../features/strategy/AutoStrategyView';
-import { tryFocusSearchInput } from './a11y';
+import { trapFocusKeyDown, tryFocusSearchInput } from './a11y';
 import { HelpTip } from './HelpTip';
 import './tokens.css';
 
@@ -531,4 +533,400 @@ describe('Accessibility & keyboard navigation (#255)', () => {
       wrapper.remove();
     }
   });
+
+  it('traps Shift+Tab and Tab when focus rests on the modal container itself (#489)', () => {
+    const outer = document.createElement('button');
+    outer.textContent = '外部按钮';
+    const dialog = document.createElement('div');
+    dialog.tabIndex = -1;
+    const first = document.createElement('button');
+    first.textContent = '首个';
+    const last = document.createElement('button');
+    last.textContent = '末个';
+    dialog.append(first, last);
+    document.body.append(outer, dialog);
+    try {
+      dialog.focus();
+      expect(document.activeElement).toBe(dialog);
+
+      const shiftTab = new KeyboardEvent('keydown', {
+        key: 'Tab',
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      trapFocusKeyDown(shiftTab, dialog);
+      expect(shiftTab.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(last);
+
+      dialog.focus();
+      const fwdTab = new KeyboardEvent('keydown', {
+        key: 'Tab',
+        bubbles: true,
+        cancelable: true,
+      });
+      trapFocusKeyDown(fwdTab, dialog);
+      expect(fwdTab.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(first);
+    } finally {
+      outer.remove();
+      dialog.remove();
+    }
+  });
+
+  it('manages focus and Escape precedence for NotificationAndNetDrawer update confirmation alertdialog (#489)', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const onInstallUpdate = vi.fn().mockResolvedValue(undefined);
+    function UpdateDrawerHarness() {
+      const [open, setOpen] = useState(true);
+      return (
+        <NotificationAndNetDrawer
+          open={open}
+          initialTab="update"
+          onClose={() => {
+            onClose();
+            setOpen(false);
+          }}
+          settings={TEST_SETTINGS}
+          onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+          bridge={defaultBridge}
+          initialEndpoints={[]}
+          onEndpointsUpdated={vi.fn()}
+          updateInfo={{
+            supported: true,
+            current_version: '0.5.29',
+            latest_version: '0.5.30',
+            update_available: true,
+            release_notes: '修复焦点问题',
+            published_at: null,
+            release_url: 'https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.5.30',
+          }}
+          onInstallUpdate={onInstallUpdate}
+        />
+      );
+    }
+
+    render(<UpdateDrawerHarness />);
+    const drawer = await screen.findByRole('dialog', { name: '通知与网络配置抽屉' });
+    const installBtn = within(drawer).getByRole('button', { name: '立即在线更新并重启' });
+    installBtn.focus();
+    await user.click(installBtn);
+
+    const confirmBox = await within(drawer).findByRole('alertdialog', { name: '确认安装更新' });
+    expect(confirmBox.contains(document.activeElement)).toBe(true);
+
+    // Tab stays trapped inside the alertdialog while open
+    await user.tab();
+    expect(confirmBox.contains(document.activeElement)).toBe(true);
+    await user.tab({ shift: true });
+    expect(confirmBox.contains(document.activeElement)).toBe(true);
+
+    // First Escape closes only the confirm alertdialog, keeps drawer open, and restores focus
+    await user.keyboard('{Escape}');
+    expect(within(drawer).queryByRole('alertdialog', { name: '确认安装更新' })).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: '通知与网络配置抽屉' })).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(within(drawer).getByRole('button', { name: '立即在线更新并重启' })).toHaveFocus();
+
+    // Reopen and cancel -> restores focus to trigger button
+    await user.click(within(drawer).getByRole('button', { name: '立即在线更新并重启' }));
+    const confirmBox2 = await within(drawer).findByRole('alertdialog', { name: '确认安装更新' });
+    await user.click(within(confirmBox2).getByRole('button', { name: '取消' }));
+    expect(within(drawer).getByRole('button', { name: '立即在线更新并重启' })).toHaveFocus();
+
+    // Confirm install -> keeps focus inside drawer (not dropped to document.body)
+    await user.click(within(drawer).getByRole('button', { name: '立即在线更新并重启' }));
+    const confirmBox3 = await within(drawer).findByRole('alertdialog', { name: '确认安装更新' });
+    await user.click(within(confirmBox3).getByRole('button', { name: '确认下载并安装' }));
+    expect(onInstallUpdate).toHaveBeenCalledTimes(1);
+    expect(drawer.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Second Escape when no alertdialog is open closes the drawer
+    await user.keyboard('{Escape}');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  }, 15_000);
+
+  it('keeps focus in CopyTradingView after confirming unwatch and restores focus across list/detail transitions (#489)', async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot('5108371059752839168', '焦点测试带单员');
+    const lobbyItem = {
+      portfolio_id: snap.portfolio_id,
+      nickname: snap.nickname,
+      avatar_url: null,
+      current_copy_count: 100,
+      max_copy_count: 200,
+      roi: 35,
+      pnl: 12000,
+      aum: 100000,
+      mdd: 8.5,
+      sharp_ratio: 1.9,
+      win_rate: 72,
+      tags: [],
+      sparkline: [
+        { timestamp_ms: 1, value: 0 },
+        { timestamp_ms: 2, value: 35 },
+      ],
+    };
+    function CopyHarness() {
+      const [watched, setWatched] = useState<WatchedTraderRecord[]>([
+        {
+          portfolio_id: snap.portfolio_id,
+          nickname: snap.nickname,
+          avatar_url: null,
+          tier: 'StandardSilent',
+          alerts_enabled: true,
+          phone_call_enabled: false,
+          added_at_ms: 1,
+        },
+      ]);
+      const copyBridge = {
+        ...defaultBridge,
+        queryCopyLobby: vi.fn().mockResolvedValue({ total: 1, items: [lobbyItem] }),
+        getTraderSnapshot: vi.fn().mockResolvedValue(snap),
+        removeWatchedTrader: vi.fn().mockImplementation(async (pid: string) => {
+          const next = watched.filter((w) => w.portfolio_id !== pid);
+          setWatched(next);
+          return next;
+        }),
+      } as unknown as BcmBridge;
+      return (
+        <CopyTradingView
+          bridge={copyBridge}
+          watched={watched}
+          cachedSnapshots={{ [snap.portfolio_id]: snap }}
+          onRefreshWatched={setWatched}
+          onCacheSnapshot={vi.fn()}
+          onSelectTraderForFutures={vi.fn()}
+        />
+      );
+    }
+
+    render(<CopyHarness />);
+    const unwatchBtn = await screen.findByRole('button', {
+      name: `已监控 ${snap.nickname}，点击取消监控`,
+    });
+    await user.click(unwatchBtn);
+    const confirmRemoveBtn = await screen.findByRole('button', {
+      name: `确认移除 ${snap.nickname}`,
+    });
+    await user.click(confirmRemoveBtn);
+
+    const rejoinBtn = await screen.findByRole('button', { name: `加入监控 ${snap.nickname}` });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(rejoinBtn);
+    });
+
+    const detailBtn = screen.getByRole('button', { name: `穿透详情 ${snap.nickname}` });
+    await user.click(detailBtn);
+    const backBtn = await screen.findByTestId('ct-back-to-list');
+    await waitFor(() => {
+      expect(document.activeElement).toBe(backBtn);
+    });
+
+    await user.click(backBtn);
+    const restoredDetailBtn = await screen.findByRole('button', {
+      name: `穿透详情 ${snap.nickname}`,
+    });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(restoredDetailBtn);
+    });
+  }, 15_000);
+
+  it('moves focus to back button on SquareView post detail open and restores feed card focus on return (#489)', async () => {
+    const user = userEvent.setup();
+    const post = {
+      ...DEMO_SQUARE_POSTS[0],
+      id: 'sq-focus-489',
+      author_id: 'author-489',
+      author_name: '广场焦点博主',
+      author_avatar: null,
+      author_verified: true,
+      username: 'sqfocus',
+      title: '焦点返回测试帖',
+      body: '测试进入详情页后聚焦返回按钮，返回后聚焦帖子卡片。',
+      published_at_sec: 1796425200,
+      comment_count: 2,
+      like_count: 10,
+      quote_count: 1,
+      view_count: 100,
+      is_long_article: false,
+      images: [],
+    };
+    const sqBridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockResolvedValue({ posts: [post], has_more: false }),
+      getSquareComments: vi.fn().mockResolvedValue({ comments: [], has_more: false }),
+      listWatchedSquareCreators: vi.fn().mockResolvedValue([]),
+      listSquareBookmarks: vi.fn().mockResolvedValue([]),
+    };
+
+    render(
+      <SquareView
+        bridge={sqBridge}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+      />,
+    );
+
+    const card = await screen.findByRole('button', { name: `查看 ${post.author_name} 帖子详情` });
+    card.focus();
+    await user.keyboard('{Enter}');
+
+    const backBtn = await screen.findByRole('button', { name: '← 返回广场' });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(backBtn);
+    });
+
+    await user.click(backBtn);
+    const restoredCard = await screen.findByRole('button', {
+      name: `查看 ${post.author_name} 帖子详情`,
+    });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(restoredCard);
+    });
+  }, 15_000);
+
+  it('keeps focus inside sibling unwatch/remove controls across CopyTradingView watched table, LeadTraderDetailView, and SquareView sidebar (#489)', async () => {
+    const user = userEvent.setup();
+    const snap = makeSnapshot('5108371059752839168', '监控表格带单员');
+    function SiblingCopyHarness() {
+      const [watched, setWatched] = useState<WatchedTraderRecord[]>([
+        {
+          portfolio_id: snap.portfolio_id,
+          nickname: snap.nickname,
+          avatar_url: null,
+          tier: 'StandardSilent',
+          alerts_enabled: true,
+          phone_call_enabled: false,
+          added_at_ms: 1,
+        },
+      ]);
+      const bridge = {
+        ...defaultBridge,
+        queryCopyLobby: vi.fn().mockResolvedValue({ total: 0, items: [] }),
+        getTraderSnapshot: vi.fn().mockResolvedValue(snap),
+        upsertWatchedTrader: vi.fn().mockImplementation(async (rec: WatchedTraderRecord) => {
+          const next = [rec];
+          setWatched(next);
+          return next;
+        }),
+        removeWatchedTrader: vi.fn().mockImplementation(async (pid: string) => {
+          const next = watched.filter((w) => w.portfolio_id !== pid);
+          setWatched(next);
+          return next;
+        }),
+      } as unknown as BcmBridge;
+      return (
+        <CopyTradingView
+          bridge={bridge}
+          watched={watched}
+          cachedSnapshots={{ [snap.portfolio_id]: snap }}
+          onRefreshWatched={setWatched}
+          onCacheSnapshot={vi.fn()}
+          onSelectTraderForFutures={vi.fn()}
+        />
+      );
+    }
+
+    const { unmount: unmountCopy } = render(<SiblingCopyHarness />);
+    await user.click(screen.getByRole('tab', { name: '我的监控 (1)' }));
+    await user.click(await screen.findByRole('button', { name: `取消监控 ${snap.nickname}` }));
+    const goPickBtn = await screen.findByRole('button', { name: '去公域榜单挑选' });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(goPickBtn);
+    });
+    unmountCopy();
+
+    function DetailWatchHarness() {
+      const [rec, setRec] = useState<WatchedTraderRecord | undefined>(undefined);
+      return (
+        <LeadTraderDetailView
+          snapshot={snap}
+          timeRange="30D"
+          onChangeTimeRange={vi.fn()}
+          watchedRecord={rec}
+          onUpsertWatch={async (tier, phone) => {
+            setRec({
+              portfolio_id: snap.portfolio_id,
+              nickname: snap.nickname,
+              avatar_url: null,
+              tier,
+              alerts_enabled: true,
+              phone_call_enabled: phone,
+              added_at_ms: 1,
+            });
+          }}
+          onRemoveWatch={async () => {
+            setRec(undefined);
+          }}
+          onBack={vi.fn()}
+          onJumpToFuturesChart={vi.fn()}
+        />
+      );
+    }
+    const { unmount: unmountDetail } = render(<DetailWatchHarness />);
+    await user.click(screen.getByRole('button', { name: '加入重点监控 (1s)' }));
+    const tierBtn = await screen.findByRole('button', { name: '重点监控中 (1s)' });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(tierBtn);
+    });
+    await user.click(screen.getByRole('button', { name: '取消监控' }));
+    const rejoinBtn = await screen.findByRole('button', { name: '加入重点监控 (1s)' });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(rejoinBtn);
+    });
+    unmountDetail();
+
+    function SquareSidebarHarness() {
+      const [creators, setCreators] = useState<WatchedSquareCreatorRecord[]>([
+        {
+          author_id: 'sq-creator-1',
+          author_name: '作者一号',
+          username: '',
+          avatar_url: null,
+          alerts_enabled: true,
+          phone_call_enabled: false,
+          last_seen_post_id: null,
+          last_seen_post_ts: 0,
+          added_at_ms: 1,
+        },
+      ]);
+      const sqBridge: BcmBridge = {
+        ...defaultBridge,
+        querySquareFeed: vi.fn().mockResolvedValue({ posts: [], has_more: false }),
+        listWatchedSquareCreators: vi.fn().mockResolvedValue(creators),
+        listSquareBookmarks: vi.fn().mockResolvedValue([]),
+        removeWatchedSquareCreator: vi.fn().mockImplementation(async (aid: string) => {
+          const next = creators.filter((c) => c.author_id !== aid);
+          setCreators(next);
+          return next;
+        }),
+      };
+      return (
+        <SquareView
+          bridge={sqBridge}
+          watchedCreators={creators}
+          bookmarks={[]}
+          cachedPosts={[]}
+          liveNewPosts={[]}
+          onRefreshWatchedCreators={setCreators}
+          onRefreshBookmarks={vi.fn()}
+          onJumpToFuturesChart={vi.fn()}
+        />
+      );
+    }
+    render(<SquareSidebarHarness />);
+    await user.click(await screen.findByRole('button', { name: '移除' }));
+    const manualInput = await screen.findByLabelText('广场作者 ID 或用户名');
+    await waitFor(() => {
+      expect(document.activeElement).toBe(manualInput);
+    });
+  }, 15_000);
 });

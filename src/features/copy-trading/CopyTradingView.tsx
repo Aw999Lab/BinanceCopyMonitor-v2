@@ -63,10 +63,29 @@ interface CopyTradingProps {
   onOpenNetworkSettings?: () => void;
 }
 
-function LeadDetailLoadingSkeleton({ onBack }: { onBack: () => void }) {
+function LeadDetailLoadingSkeleton({
+  onBack,
+  focusOnMount = false,
+}: {
+  onBack: () => void;
+  focusOnMount?: boolean;
+}) {
+  const backBtnRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (focusOnMount) {
+      backBtnRef.current?.focus({ preventScroll: true });
+    }
+  }, [focusOnMount]);
+
   return (
     <div className="ct-container">
-      <button type="button" data-testid="ct-back-to-list" className="bn-btn-gray" onClick={onBack}>
+      <button
+        ref={backBtnRef}
+        type="button"
+        data-testid="ct-back-to-list"
+        className="bn-btn-gray"
+        onClick={onBack}
+      >
         ← 返回带单列表
       </button>
       <div
@@ -227,6 +246,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   const restoreUnwatchFocusPidRef = useRef<string | null>(null);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [detailFocusSeq, setDetailFocusSeq] = useState(0);
   const [detailRange, setDetailRange] = useState('30D');
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -237,6 +257,20 @@ export const CopyTradingView = memo(function CopyTradingView({
   const pendingRemoveRef = useRef<Set<string>>(new Set());
   const pendingUpdateRef = useRef<Set<string>>(new Set());
   const [watchedActionError, setWatchedActionError] = useState<string | null>(null);
+  const lobbyContainerRef = useRef<HTMLDivElement | null>(null);
+  const cardDetailBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const cardRootRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const presetBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const watchedDetailBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const quickUnwatchBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const goToAllLobbyBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pendingQuickUnwatchIdxRef = useRef<number | null>(null);
+  const detailErrorBackBtnRef = useRef<HTMLButtonElement | null>(null);
+  const returnToLobbyFocusRef = useRef<{
+    pid: string;
+    kind: 'card-detail' | 'card' | 'preset' | 'watched' | 'search';
+  } | null>(null);
+  const pendingRestoreLobbyFocusRef = useRef<boolean>(false);
 
   useEffect(() => {
     let active = true;
@@ -273,12 +307,36 @@ export const CopyTradingView = memo(function CopyTradingView({
   }, [bridge]);
 
   useEffect(() => {
+    if (lobbyTab !== 'watched' || pendingQuickUnwatchIdxRef.current === null) return;
+    const idx = pendingQuickUnwatchIdxRef.current;
+    pendingQuickUnwatchIdxRef.current = null;
+    if (watched.length > 0) {
+      const targetPid = watched[Math.min(idx, watched.length - 1)].portfolio_id;
+      const btn = quickUnwatchBtnRefs.current[targetPid];
+      if (btn?.isConnected) {
+        btn.focus({ preventScroll: true });
+        return;
+      }
+    }
+    if (goToAllLobbyBtnRef.current?.isConnected) {
+      goToAllLobbyBtnRef.current.focus({ preventScroll: true });
+    } else {
+      lobbyContainerRef.current?.focus({ preventScroll: true });
+    }
+  }, [watched, lobbyTab]);
+
+  useEffect(() => {
     if (confirmUnwatchPid && confirmUnwatchPid !== prevConfirmPidRef.current) {
-      confirmCancelBtnRef.current?.focus();
+      confirmCancelBtnRef.current?.focus({ preventScroll: true });
     } else if (!confirmUnwatchPid && restoreUnwatchFocusPidRef.current) {
       const targetPid = restoreUnwatchFocusPidRef.current;
       restoreUnwatchFocusPidRef.current = null;
-      unwatchTriggerRefs.current[targetPid]?.focus();
+      const triggerBtn = unwatchTriggerRefs.current[targetPid];
+      if (triggerBtn?.isConnected) {
+        triggerBtn.focus({ preventScroll: true });
+      } else {
+        lobbyContainerRef.current?.focus({ preventScroll: true });
+      }
     }
     prevConfirmPidRef.current = confirmUnwatchPid;
   }, [confirmUnwatchPid]);
@@ -545,6 +603,7 @@ export const CopyTradingView = memo(function CopyTradingView({
     pendingDetailScrollResetRef.current = false;
     pendingRestoreScrollYRef.current = lobbyScrollYRef.current;
     lobbyScrollYRef.current = 0;
+    pendingRestoreLobbyFocusRef.current = true;
     onActiveTraderChangeRef.current?.(null);
     setSelectedId(null);
     setDetailRange('30D');
@@ -590,12 +649,21 @@ export const CopyTradingView = memo(function CopyTradingView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const openTraderDetail = async (portfolioId: string, range = '30D') => {
+  const openTraderDetail = async (
+    portfolioId: string,
+    range = '30D',
+    focusKind: 'card-detail' | 'card' | 'preset' | 'watched' | 'search' = 'card-detail',
+  ) => {
     const seq = ++detailReqSeqRef.current;
     if (selectedIdRef.current !== portfolioId) {
       if (selectedIdRef.current === null) {
         lobbyScrollYRef.current = getWindowScrollTop();
+        returnToLobbyFocusRef.current = { pid: portfolioId, kind: focusKind };
+        pendingRestoreLobbyFocusRef.current = false;
+        restoreUnwatchFocusPidRef.current = null;
+        setConfirmUnwatchPid(null);
       }
+      setDetailFocusSeq((n) => n + 1);
       pendingRestoreScrollYRef.current = null;
       pendingDetailScrollResetRef.current = true;
     }
@@ -637,16 +705,48 @@ export const CopyTradingView = memo(function CopyTradingView({
 
   useLayoutEffect(() => {
     if (selectedId !== null) {
-      if (!pendingDetailScrollResetRef.current) return;
-      pendingDetailScrollResetRef.current = false;
-      resetWindowScrollTop();
+      if (pendingDetailScrollResetRef.current) {
+        pendingDetailScrollResetRef.current = false;
+        resetWindowScrollTop();
+      }
       return;
     }
     const savedY = pendingRestoreScrollYRef.current;
-    if (savedY === null) return;
-    pendingRestoreScrollYRef.current = null;
-    setWindowScrollTop(savedY);
+    if (savedY !== null) {
+      pendingRestoreScrollYRef.current = null;
+      setWindowScrollTop(savedY);
+    }
+    if (pendingRestoreLobbyFocusRef.current) {
+      pendingRestoreLobbyFocusRef.current = false;
+      const target = returnToLobbyFocusRef.current;
+      returnToLobbyFocusRef.current = null;
+      if (target) {
+        const el =
+          (target.kind === 'preset'
+            ? presetBtnRefs.current[target.pid]
+            : target.kind === 'watched'
+              ? watchedDetailBtnRefs.current[target.pid]
+              : target.kind === 'search'
+                ? searchInputRef.current
+                : target.kind === 'card'
+                  ? cardRootRefs.current[target.pid]
+                  : cardDetailBtnRefs.current[target.pid]) ??
+          cardDetailBtnRefs.current[target.pid] ??
+          cardRootRefs.current[target.pid] ??
+          presetBtnRefs.current[target.pid] ??
+          lobbyContainerRef.current;
+        if (el?.isConnected) {
+          el.focus({ preventScroll: true });
+        }
+      }
+    }
   }, [selectedId]);
+
+  useEffect(() => {
+    if (selectedId && detailError && !cachedSnapshots[selectedId] && detailFocusSeq > 0) {
+      detailErrorBackBtnRef.current?.focus({ preventScroll: true });
+    }
+  }, [selectedId, detailError, cachedSnapshots, detailFocusSeq]);
 
   const displayedItems = hasLiveLobbyResult
     ? lobbyState.items
@@ -673,13 +773,19 @@ export const CopyTradingView = memo(function CopyTradingView({
     const watchedRec = watched.find((w) => w.portfolio_id === selectedId);
 
     if (loadingDetail && !activeSnap) {
-      return <LeadDetailLoadingSkeleton onBack={handleBackToLobby} />;
+      return <LeadDetailLoadingSkeleton onBack={handleBackToLobby} focusOnMount={detailFocusSeq > 0} />;
     }
 
     if (detailError && !activeSnap) {
       return (
         <div className="ct-container">
-          <button type="button" data-testid="ct-back-to-list" className="bn-btn-gray" onClick={handleBackToLobby}>
+          <button
+            ref={detailErrorBackBtnRef}
+            type="button"
+            data-testid="ct-back-to-list"
+            className="bn-btn-gray"
+            onClick={handleBackToLobby}
+          >
             ← 返回带单列表
           </button>
           <div role="alert" style={{ marginTop: 24, color: 'var(--color-Sell)' }}>
@@ -711,7 +817,16 @@ export const CopyTradingView = memo(function CopyTradingView({
           )}
           <Suspense
             fallback={
-              <div className="ct-container" style={{ color: 'var(--color-SecondaryText)', fontSize: 13 }}>
+              <div
+                ref={(el) => {
+                  if (el && detailFocusSeq > 0) {
+                    el.focus({ preventScroll: true });
+                  }
+                }}
+                tabIndex={-1}
+                className="ct-container"
+                style={{ color: 'var(--color-SecondaryText)', fontSize: 13, outline: 'none' }}
+              >
                 正在加载带单员详情面板...
               </div>
             }
@@ -751,6 +866,7 @@ export const CopyTradingView = memo(function CopyTradingView({
               }}
               onBack={handleBackToLobby}
               onJumpToFuturesChart={(sym) => onSelectTraderForFutures(activeSnap.portfolio_id, sym)}
+              focusBackSeq={detailFocusSeq}
             />
           </Suspense>
         </>
@@ -758,7 +874,7 @@ export const CopyTradingView = memo(function CopyTradingView({
     }
 
     // Keep detail container mounted if selectedId is active without a cached snapshot yet.
-    return <LeadDetailLoadingSkeleton onBack={handleBackToLobby} />;
+    return <LeadDetailLoadingSkeleton onBack={handleBackToLobby} focusOnMount={detailFocusSeq > 0} />;
   }
 
   const handleConfirmUnwatch = async (portfolioId: string) => {
@@ -775,6 +891,7 @@ export const CopyTradingView = memo(function CopyTradingView({
     try {
       const nextList = await bridge.removeWatchedTrader(portfolioId);
       onRefreshWatched(nextList);
+      restoreUnwatchFocusPidRef.current = portfolioId;
       setConfirmUnwatchPid((prev) => (prev === portfolioId ? null : prev));
       setWatchFeedback((prev) => (prev?.card.portfolio_id === portfolioId ? null : prev));
     } catch (err) {
@@ -888,13 +1005,16 @@ export const CopyTradingView = memo(function CopyTradingView({
     ) {
       return;
     }
+    const removeIdx = watched.findIndex((w) => w.portfolio_id === portfolioId);
     pendingRemoveRef.current.add(portfolioId);
     setRemovingPids((prev) => ({ ...prev, [portfolioId]: true }));
     setWatchedActionError(null);
+    pendingQuickUnwatchIdxRef.current = removeIdx >= 0 ? removeIdx : 0;
     try {
       const nextList = await bridge.removeWatchedTrader(portfolioId);
       onRefreshWatched(nextList);
     } catch (err) {
+      pendingQuickUnwatchIdxRef.current = null;
       setWatchedActionError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
       pendingRemoveRef.current.delete(portfolioId);
@@ -919,9 +1039,16 @@ export const CopyTradingView = memo(function CopyTradingView({
     return (
       <div
         key={card.portfolio_id}
+        ref={(el) => {
+          if (el) {
+            cardRootRefs.current[card.portfolio_id] = el;
+          } else {
+            delete cardRootRefs.current[card.portfolio_id];
+          }
+        }}
         className="ct-card"
         {...interactiveCardProps(`查看带单员 ${card.nickname} 详情`, () =>
-          void openTraderDetail(card.portfolio_id),
+          void openTraderDetail(card.portfolio_id, '30D', 'card'),
         )}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
@@ -1037,7 +1164,7 @@ export const CopyTradingView = memo(function CopyTradingView({
               <div
                 style={{ display: 'flex', gap: 4 }}
                 onKeyDown={(e) => {
-                  if (isImeComposing(e)) return;
+                  if (pendingCardWatchPids[card.portfolio_id] || isImeComposing(e)) return;
                   if (e.key === 'Escape') {
                     e.stopPropagation();
                     restoreUnwatchFocusPidRef.current = card.portfolio_id;
@@ -1090,11 +1217,18 @@ export const CopyTradingView = memo(function CopyTradingView({
               </button>
             )}
             <button
+              ref={(el) => {
+                if (el) {
+                  cardDetailBtnRefs.current[card.portfolio_id] = el;
+                } else {
+                  delete cardDetailBtnRefs.current[card.portfolio_id];
+                }
+              }}
               type="button"
               className="bn-btn-yellow"
               aria-label={`穿透详情 ${card.nickname}`}
               style={{ height: 34 }}
-              onClick={() => void openTraderDetail(card.portfolio_id)}
+              onClick={() => void openTraderDetail(card.portfolio_id, '30D', 'card-detail')}
             >
               穿透详情
             </button>
@@ -1105,7 +1239,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   };
 
   return (
-    <div className="ct-container ct-lobby">
+    <div ref={lobbyContainerRef} tabIndex={-1} className="ct-container ct-lobby" style={{ outline: 'none' }}>
       <div className="ct-hero">
         <div>
           <div className="ct-hero-title">合约跟单交易</div>
@@ -1138,9 +1272,16 @@ export const CopyTradingView = memo(function CopyTradingView({
             {PRESET_TRADERS.map((p) => (
               <button
                 key={p.id}
+                ref={(el) => {
+                  if (el) {
+                    presetBtnRefs.current[p.id] = el;
+                  } else {
+                    delete presetBtnRefs.current[p.id];
+                  }
+                }}
                 type="button"
                 className="bn-tiny-btn"
-                onClick={() => void openTraderDetail(p.id)}
+                onClick={() => void openTraderDetail(p.id, '30D', 'preset')}
               >
                 {`直达: ${p.label}`}
               </button>
@@ -1177,6 +1318,8 @@ export const CopyTradingView = memo(function CopyTradingView({
           className={`bn-line-tab ${lobbyTab === 'watched' ? 'active' : ''}`}
           onClick={() => {
             setWatchedActionError(null);
+            restoreUnwatchFocusPidRef.current = null;
+            setConfirmUnwatchPid(null);
             setLobbyTab('watched');
           }}
         >
@@ -1240,7 +1383,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                       onClear: () => setSearchInput(''),
                       onEnter: () => {
                         if (directPortfolioId) {
-                          void openTraderDetail(directPortfolioId);
+                          void openTraderDetail(directPortfolioId, '30D', 'search');
                         }
                       },
                     })
@@ -1252,7 +1395,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                   type="button"
                   className="bn-btn-yellow"
                   style={{ height: 38 }}
-                  onClick={() => void openTraderDetail(directPortfolioId)}
+                  onClick={() => void openTraderDetail(directPortfolioId, '30D', 'search')}
                 >
                   直达穿透
                 </button>
@@ -1509,7 +1652,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                         <button
                           type="button"
                           className="ct-trader-link-btn"
-                          onClick={() => void openTraderDetail(w.portfolio_id)}
+                          onClick={() => void openTraderDetail(w.portfolio_id, '30D', 'watched')}
                         >
                           {w.nickname} →
                         </button>
@@ -1571,13 +1714,27 @@ export const CopyTradingView = memo(function CopyTradingView({
                       <td>
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                           <button
+                            ref={(el) => {
+                              if (el) {
+                                watchedDetailBtnRefs.current[w.portfolio_id] = el;
+                              } else {
+                                delete watchedDetailBtnRefs.current[w.portfolio_id];
+                              }
+                            }}
                             type="button"
                             className="bn-tiny-btn"
-                            onClick={() => void openTraderDetail(w.portfolio_id)}
+                            onClick={() => void openTraderDetail(w.portfolio_id, '30D', 'watched')}
                           >
                             穿透详情与时间线
                           </button>
                           <button
+                            ref={(el) => {
+                              if (el) {
+                                quickUnwatchBtnRefs.current[w.portfolio_id] = el;
+                              } else {
+                                delete quickUnwatchBtnRefs.current[w.portfolio_id];
+                              }
+                            }}
                             type="button"
                             className="bn-tiny-btn"
                             aria-label={unwatchLabel}
@@ -1600,6 +1757,7 @@ export const CopyTradingView = memo(function CopyTradingView({
                           尚未添加监控带单员，可在公域榜单点击任意交易员，或粘贴币安带单主页链接 / Portfolio ID 加入重点监控。
                         </span>
                         <button
+                          ref={goToAllLobbyBtnRef}
                           type="button"
                           className="bn-btn-yellow"
                           onClick={() => setLobbyTab('all')}

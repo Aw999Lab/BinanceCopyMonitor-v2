@@ -206,4 +206,71 @@ describe('SquareView image lightbox keyboard & focus management (#242)', () => {
     fireEvent.keyDown(card, { key: 'Enter' });
     expect(await screen.findByRole('button', { name: '← 返回广场' })).toBeInTheDocument();
   }, 15000);
+
+  it('prevents Shift+Tab escape when focus is on lightbox dialog container and marks background inert (#489)', async () => {
+    const user = userEvent.setup();
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts: [MULTI_IMAGE_POST],
+        has_more: false,
+      }),
+      getSquareComments: vi.fn().mockResolvedValue({
+        comments: [],
+        has_more: false,
+      }),
+    };
+
+    const { container } = render(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+        proxyMode={{ kind: 'direct_first_auto' }}
+      />,
+    );
+
+    const thumb1 = await screen.findByRole('button', { name: '查看大图 1' });
+    const sqGrid = container.querySelector('.sq-grid') as HTMLElement;
+    expect(sqGrid.hasAttribute('inert')).toBe(false);
+
+    await user.click(thumb1);
+    const dialog = await screen.findByRole('dialog', { name: '广场图片预览' });
+    expect(document.activeElement).toBe(dialog);
+    expect(sqGrid.hasAttribute('inert')).toBe(true);
+
+    // Immediately pressing Shift+Tab while focus is on dialog container must wrap to last button ("关闭")
+    const shiftTabEv = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(shiftTabEv);
+    expect(shiftTabEv.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '关闭' }));
+
+    // Refocus container and press Tab -> moves to first button ("上一张")
+    dialog.focus();
+    const fwdTabEv = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(fwdTabEv);
+    expect(fwdTabEv.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '上一张' }));
+
+    // Closing lightbox removes inert from background
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '广场图片预览' })).not.toBeInTheDocument();
+    });
+    expect(sqGrid.hasAttribute('inert')).toBe(false);
+  }, 15000);
 });

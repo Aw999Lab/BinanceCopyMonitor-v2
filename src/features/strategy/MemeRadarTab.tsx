@@ -162,6 +162,14 @@ export function MemeRadarTab({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [copyStatusMsg, setCopyStatusMsg] = useState<string | null>(null);
+  const [copyErrorMsg, setCopyErrorMsg] = useState<string | null>(null);
+  const [copyCaFeedback, setCopyCaFeedback] = useState<{
+    key: string;
+    status: 'copied' | 'failed';
+  } | null>(null);
+  const copyCaTimerRef = useRef<number | null>(null);
+  const copyCaSeqRef = useRef(0);
   const loadSeqRef = useRef(0);
   const scanSeqRef = useRef(0);
   const configSeqRef = useRef(0);
@@ -262,6 +270,10 @@ export function MemeRadarTab({
     return () => {
       mounted = false;
       mountedRef.current = false;
+      if (copyCaTimerRef.current !== null) {
+        window.clearTimeout(copyCaTimerRef.current);
+        copyCaTimerRef.current = null;
+      }
       unlisten?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -277,6 +289,8 @@ export function MemeRadarTab({
     setScanning(true);
     setErrorMsg(null);
     setStatusMsg(null);
+    setCopyErrorMsg(null);
+    setCopyStatusMsg(null);
     try {
       const next = await bridge.scanGoldenDogsNow();
       if (!mountedRef.current || seq !== scanSeqRef.current) return;
@@ -370,6 +384,8 @@ export function MemeRadarTab({
     if (!draftConfig || saving) return;
     setErrorMsg(null);
     setStatusMsg(null);
+    setCopyErrorMsg(null);
+    setCopyStatusMsg(null);
 
     const validated = validateMemeConfigDrafts(numDrafts);
     if (!validated.ok) return setErrorMsg(validated.error);
@@ -429,6 +445,8 @@ export function MemeRadarTab({
     setBusyKey(memeAddrKey(cand.chain, cand.token_address));
     setErrorMsg(null);
     setStatusMsg(null);
+    setCopyErrorMsg(null);
+    setCopyStatusMsg(null);
     try {
       const next = await bridge.paperSnipeGoldenDog(cand.token_address, cand.chain);
       if (!mountedRef.current || seq !== tradeSeqRef.current) return;
@@ -474,6 +492,8 @@ export function MemeRadarTab({
     setBusyKey(positionId);
     setErrorMsg(null);
     setStatusMsg(null);
+    setCopyErrorMsg(null);
+    setCopyStatusMsg(null);
     try {
       const next = await bridge.closePaperMemePosition(positionId);
       if (!mountedRef.current || seq !== tradeSeqRef.current) return;
@@ -503,6 +523,8 @@ export function MemeRadarTab({
     if (resetting) return;
     setErrorMsg(null);
     setStatusMsg(null);
+    setCopyErrorMsg(null);
+    setCopyStatusMsg(null);
     const parsedCap = parseMemeBoundedNumber(resetCapInput, MEME_RESET_CAP_SPEC);
     if (typeof parsedCap === 'string') {
       setErrorMsg(parsedCap);
@@ -543,11 +565,25 @@ export function MemeRadarTab({
   };
 
   const handleCopyCa = async (cand: GoldenDogCandidate) => {
+    const seq = ++copyCaSeqRef.current;
+    const key = memeAddrKey(cand.chain, cand.token_address);
     const ok = await copyTextToClipboard(cand.token_address);
+    if (!mountedRef.current || seq !== copyCaSeqRef.current) return;
+    if (copyCaTimerRef.current !== null) {
+      window.clearTimeout(copyCaTimerRef.current);
+    }
+    setCopyCaFeedback({ key, status: ok ? 'copied' : 'failed' });
+    copyCaTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) {
+        setCopyCaFeedback(null);
+      }
+    }, ok ? 1800 : 2600);
     if (ok) {
-      setStatusMsg(`已复制 ${cand.symbol} 合约地址: ${cand.token_address}`);
+      setCopyErrorMsg(null);
+      setCopyStatusMsg(`已复制 ${cand.symbol} 合约地址: ${cand.token_address}`);
     } else {
-      setStatusMsg(`自动复制失败，请手动复制 ${cand.symbol} 合约地址: ${cand.token_address}`);
+      setCopyStatusMsg(null);
+      setCopyErrorMsg(`自动复制失败，请手动复制 ${cand.symbol} 合约地址: ${cand.token_address}`);
     }
   };
 
@@ -592,10 +628,9 @@ export function MemeRadarTab({
         </button>
       </div>
 
-      {(statusMsg || errorMsg || radarState?.last_error) && (
+      {(copyErrorMsg || errorMsg || radarState?.last_error) && (
         <div
-          role={errorMsg || radarState?.last_error ? 'alert' : 'status'}
-          aria-live={errorMsg || radarState?.last_error ? undefined : 'polite'}
+          role="alert"
           style={{
             padding: '8px 12px',
             borderRadius: 6,
@@ -604,23 +639,15 @@ export function MemeRadarTab({
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: 10,
-            background:
-              errorMsg || radarState?.last_error
-                ? 'rgba(246, 70, 93, 0.12)'
-                : 'rgba(14, 203, 129, 0.12)',
-            color:
-              errorMsg || radarState?.last_error ? 'var(--color-Sell)' : 'var(--color-Buy)',
-            border: `1px solid ${
-              errorMsg || radarState?.last_error
-                ? 'rgba(246, 70, 93, 0.35)'
-                : 'rgba(14, 203, 129, 0.35)'
-            }`,
+            background: 'rgba(246, 70, 93, 0.12)',
+            color: 'var(--color-Sell)',
+            border: '1px solid rgba(246, 70, 93, 0.35)',
             overflowWrap: 'anywhere',
             flexWrap: 'wrap',
           }}
         >
-          <span>{errorMsg ?? radarState?.last_error ?? statusMsg}</span>
-          {((errorMsg && !draftConfig) || ((errorMsg || radarState?.last_error) && onOpenNetworkSettings)) && (
+          <span>{copyErrorMsg ?? errorMsg ?? radarState?.last_error}</span>
+          {((errorMsg && !draftConfig) || onOpenNetworkSettings) && (
             <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
               {errorMsg && !draftConfig && (
                 <button
@@ -631,7 +658,7 @@ export function MemeRadarTab({
                   重试加载
                 </button>
               )}
-              {(errorMsg || radarState?.last_error) && onOpenNetworkSettings && (
+              {onOpenNetworkSettings && (
                 <button
                   type="button"
                   className="bn-tiny-btn"
@@ -642,6 +669,29 @@ export function MemeRadarTab({
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {(copyStatusMsg || statusMsg) && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            padding: '8px 12px',
+            borderRadius: 6,
+            fontSize: 12,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            background: 'rgba(14, 203, 129, 0.12)',
+            color: 'var(--color-Buy)',
+            border: '1px solid rgba(14, 203, 129, 0.35)',
+            overflowWrap: 'anywhere',
+            flexWrap: 'wrap',
+          }}
+        >
+          <span>{copyStatusMsg ?? statusMsg}</span>
         </div>
       )}
 
@@ -1097,9 +1147,25 @@ export function MemeRadarTab({
                       <button
                         type="button"
                         className="bn-tiny-btn"
+                        title={
+                          copyCaFeedback?.key === candKey && copyCaFeedback.status === 'failed'
+                            ? '无法访问剪贴板，请手动选中复制'
+                            : `复制 ${cand.symbol} 合约地址`
+                        }
+                        style={
+                          copyCaFeedback?.key === candKey && copyCaFeedback.status === 'failed'
+                            ? { color: 'var(--color-Sell)', borderColor: 'var(--color-Sell)' }
+                            : copyCaFeedback?.key === candKey && copyCaFeedback.status === 'copied'
+                              ? { color: 'var(--color-Buy)', borderColor: 'var(--color-Buy)' }
+                              : undefined
+                        }
                         onClick={() => void handleCopyCa(cand)}
                       >
-                        复制 CA
+                        {copyCaFeedback?.key === candKey
+                          ? copyCaFeedback.status === 'copied'
+                            ? '已复制'
+                            : '复制失败'
+                          : '复制 CA'}
                       </button>
                       {safeUrl && (
                         <button

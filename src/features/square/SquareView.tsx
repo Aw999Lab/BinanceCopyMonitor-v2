@@ -427,8 +427,17 @@ export const SquareView = memo(function SquareView({
   const lightboxDialogRef = useRef<HTMLDivElement | null>(null);
   const lightboxTriggerRef = useRef<HTMLElement | null>(null);
   const wasLightboxOpenRef = useRef<boolean>(false);
-  const lightboxOpen = Boolean(lightboxImages && lightboxImages.length > 0);
-  const lightboxCount = lightboxImages?.length ?? 0;
+  const validLightboxImages = useMemo(
+    () =>
+      (lightboxImages ?? [])
+        .map((u) => normalizeSquareImageUrl(u))
+        .filter((u): u is string => Boolean(u)),
+    [lightboxImages],
+  );
+  const lightboxCount = validLightboxImages.length;
+  const safeLightboxIdx = lightboxCount > 0 ? Math.min(lightboxIdx, lightboxCount - 1) : 0;
+  const activeLightboxSrc = lightboxCount > 0 ? validLightboxImages[safeLightboxIdx] : null;
+  const lightboxOpen = Boolean(activeLightboxSrc);
 
   const [manualAuthorInput, setManualAuthorInput] = useState<string>('');
   const [manualNameInput, setManualNameInput] = useState<string>('');
@@ -466,6 +475,14 @@ export const SquareView = memo(function SquareView({
   const detailPostRef = useRef<SquarePost | null>(detailPost);
   detailPostRef.current = detailPost;
   const commentsSectionRef = useRef<HTMLElement | null>(null);
+  const detailBackBtnRef = useRef<HTMLButtonElement | null>(null);
+  const postCardRefs = useRef<Record<string, HTMLElement | null>>({});
+  const midColumnRef = useRef<HTMLElement | null>(null);
+  const sidebarRemoveBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const manualAuthorInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingSidebarRemoveIdxRef = useRef<number | null>(null);
+  const pendingDetailFocusRef = useRef<boolean>(false);
+  const pendingRestorePostIdRef = useRef<string | null>(null);
   const onCachePostsRef = useRef(onCachePosts);
   onCachePostsRef.current = onCachePosts;
   const onContextChangeRef = useRef(onContextChange);
@@ -571,7 +588,9 @@ export const SquareView = memo(function SquareView({
         const trigger = lightboxTriggerRef.current;
         lightboxTriggerRef.current = null;
         if (trigger?.isConnected) {
-          trigger.focus();
+          trigger.focus({ preventScroll: true });
+        } else {
+          midColumnRef.current?.focus({ preventScroll: true });
         }
       }
       return;
@@ -882,6 +901,8 @@ export const SquareView = memo(function SquareView({
     }
     pendingRestoreScrollYRef.current = null;
     pendingDetailScrollResetRef.current = true;
+    pendingRestorePostIdRef.current = null;
+    pendingDetailFocusRef.current = true;
     setDetailPost(post);
     setComments([]);
     setCommentPage(1);
@@ -889,7 +910,7 @@ export const SquareView = memo(function SquareView({
     void loadComments(post.id, 1, false);
   };
 
-  const closePostDetail = useCallback(() => {
+  const closePostDetail = useCallback((restoreFocus = false) => {
     commentSeqRef.current += 1;
     setLoadingComments(false);
     setCommentsError(null);
@@ -899,6 +920,9 @@ export const SquareView = memo(function SquareView({
     pendingDetailScrollResetRef.current = false;
     pendingRestoreScrollYRef.current = feedScrollYRef.current;
     feedScrollYRef.current = 0;
+    pendingDetailFocusRef.current = false;
+    pendingRestorePostIdRef.current =
+      restoreFocus && detailPostRef.current ? detailPostRef.current.id : null;
     setDetailPost(null);
   }, []);
 
@@ -910,11 +934,29 @@ export const SquareView = memo(function SquareView({
     lightboxTriggerRef.current = null;
     setLightboxImages(null);
     if (detailPostRef.current !== null) {
-      closePostDetail();
+      closePostDetail(false);
     } else {
       resetWindowScrollTop();
     }
   }, [resetToFeedSeq, closePostDetail]);
+
+  useEffect(() => {
+    if (detailPost && pendingDetailFocusRef.current) {
+      pendingDetailFocusRef.current = false;
+      detailBackBtnRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    if (!detailPost && pendingRestorePostIdRef.current) {
+      const targetPostId = pendingRestorePostIdRef.current;
+      pendingRestorePostIdRef.current = null;
+      const targetCard = postCardRefs.current[targetPostId];
+      if (targetCard?.isConnected) {
+        targetCard.focus({ preventScroll: true });
+      } else {
+        midColumnRef.current?.focus({ preventScroll: true });
+      }
+    }
+  }, [detailPost]);
 
   const navigateFeedList = (nextTab: SquareLeftTab, nextCoin?: string) => {
     const wasInDetail = detailPost !== null;
@@ -928,6 +970,8 @@ export const SquareView = memo(function SquareView({
     }
     pendingDetailScrollResetRef.current = false;
     pendingRestoreScrollYRef.current = null;
+    pendingDetailFocusRef.current = false;
+    pendingRestorePostIdRef.current = null;
     feedScrollYRef.current = 0;
     setDetailPost(null);
     setMobileFiltersOpen(false);
@@ -1093,18 +1137,26 @@ export const SquareView = memo(function SquareView({
   const handleSidebarCreatorMutation = async (
     authorId: string,
     op: () => Promise<WatchedSquareCreatorRecord[]>,
+    removeIdx?: number,
   ) => {
     if (pendingWatchRef.current.has(authorId)) return;
     pendingWatchRef.current.add(authorId);
     setPendingWatchKeys((prev) => ({ ...prev, [authorId]: true }));
     setCreatorErrorMsg(null);
     const seq = ++watchedCreatorsSeqRef.current;
+    if (removeIdx !== undefined) {
+      pendingSidebarRemoveIdxRef.current = removeIdx;
+    }
     try {
       const next = await op();
-      if (!squareMountedRef.current || seq !== watchedCreatorsSeqRef.current) return;
+      if (!squareMountedRef.current || seq !== watchedCreatorsSeqRef.current) {
+        if (removeIdx !== undefined) pendingSidebarRemoveIdxRef.current = null;
+        return;
+      }
       onRefreshWatchedCreators(next);
     } catch (err) {
       if (!squareMountedRef.current) return;
+      pendingSidebarRemoveIdxRef.current = null;
       setCreatorErrorMsg(`更新监控设置失败：${formatUserErrorZh(err, { proxyMode: proxyModeRef.current })}`);
     } finally {
       pendingWatchRef.current.delete(authorId);
@@ -1117,6 +1169,21 @@ export const SquareView = memo(function SquareView({
       }
     }
   };
+
+  useEffect(() => {
+    const idx = pendingSidebarRemoveIdxRef.current;
+    if (idx === null) return;
+    pendingSidebarRemoveIdxRef.current = null;
+    if (watchedCreators.length > 0) {
+      const targetId = watchedCreators[Math.min(idx, watchedCreators.length - 1)].author_id;
+      const btn = sidebarRemoveBtnRefs.current[targetId];
+      if (btn?.isConnected) {
+        btn.focus({ preventScroll: true });
+        return;
+      }
+    }
+    manualAuthorInputRef.current?.focus({ preventScroll: true });
+  }, [watchedCreators]);
 
   const visiblePosts = useMemo(() => {
     const activeCoin = selectedCoin !== '全部' ? selectedCoin : null;
@@ -1418,6 +1485,7 @@ export const SquareView = memo(function SquareView({
         className="sq-mobile-tabs"
         role="tablist"
         aria-label="币安广场手机端分区"
+        inert={lightboxOpen || undefined}
         onKeyDown={handleTablistKeyDown}
       >
         <button
@@ -1504,6 +1572,7 @@ export const SquareView = memo(function SquareView({
       <div
         id="sq-mobile-filters"
         className={`sq-mobile-filters ${mobileFiltersOpen ? 'open' : ''}`}
+        inert={lightboxOpen || undefined}
         onKeyDown={(ev) => {
           if (isImeComposing(ev)) return;
           if (ev.key === 'Escape' && mobileFiltersOpen) {
@@ -1526,7 +1595,7 @@ export const SquareView = memo(function SquareView({
         ))}
       </div>
 
-      <div className="sq-grid">
+      <div className="sq-grid" inert={lightboxOpen || undefined}>
         {/* Left Navigation Column (Strictly Read-Only: NO Compose Post Input/Button) */}
         <aside className="sq-left" aria-label="广场导航栏">
           <div style={{ padding: '4px 10px 8px', fontSize: 16, fontWeight: 700 }}>
@@ -1632,7 +1701,7 @@ export const SquareView = memo(function SquareView({
         </aside>
 
         {/* Middle Feed / In-App Detail + Comments Column */}
-        <main className="sq-mid">
+        <main ref={midColumnRef} tabIndex={-1} className="sq-mid" style={{ outline: 'none' }}>
           {detailPost ? (
             <div>
               <div
@@ -1651,9 +1720,10 @@ export const SquareView = memo(function SquareView({
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
                   <button
+                    ref={detailBackBtnRef}
                     type="button"
                     className="bn-tiny-btn"
-                    onClick={closePostDetail}
+                    onClick={() => closePostDetail(true)}
                   >
                     ← 返回广场
                   </button>
@@ -2036,6 +2106,13 @@ export const SquareView = memo(function SquareView({
                 return (
                   <article
                     key={post.id}
+                    ref={(el) => {
+                      if (el) {
+                        postCardRefs.current[post.id] = el;
+                      } else {
+                        delete postCardRefs.current[post.id];
+                      }
+                    }}
                     className="sq-post-card"
                     style={{ cursor: 'pointer' }}
                     {...interactiveCardProps(`查看 ${post.author_name} 帖子详情`, () => {
@@ -2166,6 +2243,7 @@ export const SquareView = memo(function SquareView({
             >
               <div className="bn-field" style={{ height: 34, padding: '0 10px' }}>
                 <input
+                  ref={manualAuthorInputRef}
                   type="text"
                   maxLength={SQUARE_AUTHOR_INPUT_MAX_LEN}
                   value={manualAuthorInput}
@@ -2229,7 +2307,7 @@ export const SquareView = memo(function SquareView({
                   尚未添加监控博主，可在左侧动态流直接点「+ 监控博主」。
                 </div>
               ) : (
-                watchedCreators.map((creator) => (
+                watchedCreators.map((creator, creatorIdx) => (
                   <div
                     key={creator.author_id}
                     style={{
@@ -2254,13 +2332,23 @@ export const SquareView = memo(function SquareView({
                         </div>
                       </div>
                       <button
+                        ref={(el) => {
+                          if (el) {
+                            sidebarRemoveBtnRefs.current[creator.author_id] = el;
+                          } else {
+                            delete sidebarRemoveBtnRefs.current[creator.author_id];
+                          }
+                        }}
                         type="button"
                         className="bn-tiny-btn"
+                        title={`移除监控博主 ${creator.author_name}`}
                         disabled={Boolean(pendingWatchKeys[creator.author_id])}
                         style={{ color: 'var(--color-Sell)' }}
                         onClick={() =>
-                          void handleSidebarCreatorMutation(creator.author_id, () =>
-                            bridge.removeWatchedSquareCreator(creator.author_id),
+                          void handleSidebarCreatorMutation(
+                            creator.author_id,
+                            () => bridge.removeWatchedSquareCreator(creator.author_id),
+                            creatorIdx,
                           )
                         }
                       >
@@ -2380,12 +2468,7 @@ export const SquareView = memo(function SquareView({
       </div>
 
       {/* In-App Multi-Image Lightbox */}
-      {lightboxImages && lightboxImages.length > 0 && (() => {
-        const activeLightboxSrc = normalizeSquareImageUrl(
-          lightboxImages[lightboxIdx] ?? lightboxImages[0],
-        );
-        if (!activeLightboxSrc) return null;
-        return (
+      {lightboxOpen && activeLightboxSrc && (
         <div
           ref={lightboxDialogRef}
           className="sq-lightbox-backdrop"
@@ -2425,7 +2508,7 @@ export const SquareView = memo(function SquareView({
             ) : (
               <img
                 src={activeLightboxSrc}
-                alt={`大图 ${lightboxIdx + 1}`}
+                alt={`大图 ${safeLightboxIdx + 1}`}
                 referrerPolicy="no-referrer"
                 onError={() =>
                   setFailedImgUrls((prev) => ({ ...prev, [activeLightboxSrc]: true }))
@@ -2439,25 +2522,25 @@ export const SquareView = memo(function SquareView({
               />
             )}
             <div style={{ display: 'flex', gap: 10, alignItems: 'center' }} className="num">
-              {lightboxImages.length > 1 && (
+              {lightboxCount > 1 && (
                 <button
                   type="button"
                   className="bn-btn-gray"
                   onClick={() =>
-                    setLightboxIdx((i) => (i - 1 + lightboxImages.length) % lightboxImages.length)
+                    setLightboxIdx((i) => (i - 1 + lightboxCount) % lightboxCount)
                   }
                 >
                   上一张
                 </button>
               )}
               <span style={{ color: '#EAECEF' }}>
-                {lightboxIdx + 1} / {lightboxImages.length}
+                {safeLightboxIdx + 1} / {lightboxCount}
               </span>
-              {lightboxImages.length > 1 && (
+              {lightboxCount > 1 && (
                 <button
                   type="button"
                   className="bn-btn-gray"
-                  onClick={() => setLightboxIdx((i) => (i + 1) % lightboxImages.length)}
+                  onClick={() => setLightboxIdx((i) => (i + 1) % lightboxCount)}
                 >
                   下一张
                 </button>
@@ -2472,8 +2555,7 @@ export const SquareView = memo(function SquareView({
             </div>
           </div>
         </div>
-        );
-      })()}
+      )}
     </div>
   );
 });

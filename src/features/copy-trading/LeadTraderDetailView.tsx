@@ -47,6 +47,7 @@ interface LeadDetailProps {
   onBack: () => void;
   onJumpToFuturesChart: (symbol?: string) => void;
   proxyMode?: import('../../bridge/types').ProxyMode;
+  focusBackSeq?: number;
 }
 
 const DONUT_COLORS = ['#1E80FF', 'var(--color-PrimaryYellow)', 'var(--color-Buy)', 'var(--color-Sell)', '#8C62FF', 'var(--color-EmphasizeText)'];
@@ -255,6 +256,7 @@ export function LeadTraderDetailView({
   onBack,
   onJumpToFuturesChart,
   proxyMode,
+  focusBackSeq = 0,
 }: LeadDetailProps) {
   // Only enter loading-placeholder mode while an actual time-range fetch is in flight;
   // once settled, display snapshot.time_range so cards never deadlock in loading state.
@@ -272,28 +274,68 @@ export function LeadTraderDetailView({
   const [copyPidState, setCopyPidState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const watchPendingRef = useRef(false);
   const copiedTimerRef = useRef<number | null>(null);
+  const copyPidSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const backBtnRef = useRef<HTMLButtonElement | null>(null);
+  const joinVipBtnRef = useRef<HTMLButtonElement | null>(null);
+  const tierToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pendingWatchFocusTargetRef = useRef<'joined' | 'removed' | null>(null);
 
-  useEffect(() => () => {
-    if (copiedTimerRef.current !== null) {
-      window.clearTimeout(copiedTimerRef.current);
-    }
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      copyPidSeqRef.current += 1;
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
   }, []);
 
+  useEffect(() => {
+    if (focusBackSeq > 0) {
+      backBtnRef.current?.focus({ preventScroll: true });
+    }
+  }, [focusBackSeq]);
+
+  useEffect(() => {
+    const target = pendingWatchFocusTargetRef.current;
+    if (!target || watchPending) return;
+    if (target === 'joined' && watchedRecord) {
+      pendingWatchFocusTargetRef.current = null;
+      tierToggleBtnRef.current?.focus({ preventScroll: true });
+    } else if (target === 'removed' && !watchedRecord) {
+      pendingWatchFocusTargetRef.current = null;
+      joinVipBtnRef.current?.focus({ preventScroll: true });
+    }
+  }, [watchedRecord, watchPending]);
+
   const handleCopyPid = async () => {
+    const seq = ++copyPidSeqRef.current;
     const ok = await copyTextToClipboard(snapshot.portfolio_id);
+    if (!mountedRef.current || seq !== copyPidSeqRef.current) return;
     setCopyPidState(ok ? 'copied' : 'failed');
     if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-    copiedTimerRef.current = window.setTimeout(() => setCopyPidState('idle'), ok ? 1800 : 2600);
+    copiedTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setCopyPidState('idle');
+    }, ok ? 1800 : 2600);
   };
 
-  const runWatchAction = async (op: () => Promise<void>) => {
+  const runWatchAction = async (
+    op: () => Promise<void>,
+    focusTransition?: 'joined' | 'removed',
+  ) => {
     if (watchPendingRef.current) return;
     watchPendingRef.current = true;
     setWatchPending(true);
     setWatchError(null);
+    if (focusTransition) {
+      pendingWatchFocusTargetRef.current = focusTransition;
+    }
     try {
       await op();
     } catch (err) {
+      pendingWatchFocusTargetRef.current = null;
       setWatchError(formatUserErrorZh(err, { proxyMode }));
     } finally {
       watchPendingRef.current = false;
@@ -315,6 +357,7 @@ export function LeadTraderDetailView({
   return (
     <div className="ct-container">
       <button
+        ref={backBtnRef}
         type="button"
         data-testid="ct-back-to-list"
         onClick={onBack}
@@ -428,11 +471,14 @@ export function LeadTraderDetailView({
           {!watchedRecord ? (
             <div style={{ display: 'flex', gap: 8 }}>
               <button
+                ref={joinVipBtnRef}
                 type="button"
                 className="bn-btn-yellow"
                 disabled={watchPending}
                 style={{ flex: 1 }}
-                onClick={() => void runWatchAction(() => onUpsertWatch('VipSubSecond', true))}
+                onClick={() =>
+                  void runWatchAction(() => onUpsertWatch('VipSubSecond', true), 'joined')
+                }
               >
                 加入重点监控 (1s)
               </button>
@@ -440,7 +486,9 @@ export function LeadTraderDetailView({
                 type="button"
                 className="bn-btn-gray"
                 disabled={watchPending}
-                onClick={() => void runWatchAction(() => onUpsertWatch('StandardSilent', false))}
+                onClick={() =>
+                  void runWatchAction(() => onUpsertWatch('StandardSilent', false), 'joined')
+                }
               >
                 观察池
               </button>
@@ -449,6 +497,7 @@ export function LeadTraderDetailView({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               <div style={{ display: 'flex', gap: 6 }}>
                 <button
+                  ref={tierToggleBtnRef}
                   type="button"
                   disabled={watchPending}
                   className={
@@ -470,7 +519,7 @@ export function LeadTraderDetailView({
                   type="button"
                   className="bn-btn-gray"
                   disabled={watchPending}
-                  onClick={() => void runWatchAction(onRemoveWatch)}
+                  onClick={() => void runWatchAction(onRemoveWatch, 'removed')}
                 >
                   取消监控
                 </button>

@@ -182,16 +182,45 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const [confirmingInstall, setConfirmingInstall] = useState(false);
   const [openReleaseError, setOpenReleaseError] = useState<string | null>(null);
   const openReleaseSeqRef = useRef(0);
+  const confirmInstallDialogRef = useRef<HTMLDivElement | null>(null);
+  const confirmInstallCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const installUpdateBtnRef = useRef<HTMLButtonElement | null>(null);
+  const restoreInstallTriggerFocusRef = useRef(false);
+  const prevConfirmingInstallRef = useRef(false);
+  const confirmingInstallOpen = Boolean(
+    confirmingInstall && updateInfo?.supported && updateInfo?.update_available && !installingUpdate,
+  );
+  const confirmingInstallOpenRef = useRef(confirmingInstallOpen);
+  confirmingInstallOpenRef.current = confirmingInstallOpen;
 
   useEffect(() => {
-    if (!open || activeTab !== 'update' || !updateInfo?.update_available || installingUpdate) {
+    if (!open || activeTab !== 'update' || !updateInfo?.supported || !updateInfo?.update_available || installingUpdate) {
+      restoreInstallTriggerFocusRef.current = false;
       setConfirmingInstall(false);
     }
     if (!open || activeTab !== 'update') {
       openReleaseSeqRef.current += 1;
       setOpenReleaseError(null);
     }
-  }, [open, activeTab, updateInfo?.update_available, installingUpdate]);
+  }, [open, activeTab, updateInfo?.supported, updateInfo?.update_available, installingUpdate]);
+
+  useEffect(() => {
+    if (confirmingInstallOpen && !prevConfirmingInstallRef.current) {
+      confirmInstallCancelBtnRef.current?.focus({ preventScroll: true });
+    } else if (
+      !confirmingInstallOpen &&
+      prevConfirmingInstallRef.current &&
+      restoreInstallTriggerFocusRef.current
+    ) {
+      restoreInstallTriggerFocusRef.current = false;
+      if (installUpdateBtnRef.current?.isConnected && !installUpdateBtnRef.current.disabled) {
+        installUpdateBtnRef.current.focus({ preventScroll: true });
+      } else {
+        drawerRef.current?.focus({ preventScroll: true });
+      }
+    }
+    prevConfirmingInstallRef.current = confirmingInstallOpen;
+  }, [confirmingInstallOpen]);
 
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [endpoints, setEndpoints] = useState<EndpointHealth[]>(() =>
@@ -357,10 +386,19 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
+        if (confirmingInstallOpenRef.current) {
+          restoreInstallTriggerFocusRef.current = true;
+          setConfirmingInstall(false);
+          return;
+        }
         onCloseRef.current();
         return;
       }
       if (ev.key === 'Tab' && drawerRef.current) {
+        if (confirmingInstallOpenRef.current && confirmInstallDialogRef.current) {
+          trapFocusKeyDown(ev, confirmInstallDialogRef.current);
+          return;
+        }
         const toastEls = Array.from(document.querySelectorAll<HTMLElement>('.bn-signal-toast'));
         trapFocusKeyDown(ev, drawerRef.current, toastEls);
       }
@@ -2442,6 +2480,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
               {confirmingInstall && updateInfo?.supported && updateInfo?.update_available && !installingUpdate && (
                 <div
+                  ref={confirmInstallDialogRef}
                   role="alertdialog"
                   aria-label="确认安装更新"
                   style={{
@@ -2459,9 +2498,13 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   </div>
                   <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                     <button
+                      ref={confirmInstallCancelBtnRef}
                       type="button"
                       className="bn-btn-gray"
-                      onClick={() => setConfirmingInstall(false)}
+                      onClick={() => {
+                        restoreInstallTriggerFocusRef.current = true;
+                        setConfirmingInstall(false);
+                      }}
                     >
                       取消
                     </button>
@@ -2469,7 +2512,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       type="button"
                       className="bn-btn-yellow"
                       onClick={() => {
+                        restoreInstallTriggerFocusRef.current = false;
                         setConfirmingInstall(false);
+                        drawerRef.current?.focus({ preventScroll: true });
                         void onInstallUpdate?.();
                       }}
                     >
@@ -2490,6 +2535,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 </button>
                 {updateInfo?.supported && updateInfo?.update_available && !confirmingInstall && (
                   <button
+                    ref={installUpdateBtnRef}
                     type="button"
                     className="bn-btn-yellow"
                     style={{ flex: 1, minWidth: 160 }}
