@@ -303,7 +303,18 @@ jobs:
             else
               SDKMGR=$(ls "$SDK_DIR"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)
               yes | "$SDKMGR" --licenses >/dev/null || true
-              "$SDKMGR" --install "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0"
+              for attempt in 1 2 3; do
+                if "$SDKMGR" --install "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0"; then
+                  break
+                fi
+                if [ "$attempt" -eq 3 ]; then
+                  echo "::error::sdkmanager --install failed after 3 attempts" >&2
+                  exit 1
+                fi
+                SLEEP_SEC=$((attempt * 15))
+                echo "sdkmanager --install attempt $attempt failed; retrying in ${SLEEP_SEC}s..."
+                sleep "$SLEEP_SEC"
+              done
               echo "NDK_HOME=$SDK_DIR/ndk/27.0.12077973" >> "$GITHUB_ENV"
             fi
           fi
@@ -354,7 +365,19 @@ jobs:
           fi
           VER="${RAW_REF#v}"
           CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1]}))' "$VER")
-          npx tauri android init --ci --skip-targets-install
+          bash scripts/configure-gradle-network.sh
+          for attempt in 1 2 3; do
+            if npx tauri android init --ci --skip-targets-install; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::tauri android init failed after 3 attempts" >&2
+              exit 1
+            fi
+            SLEEP_SEC=$((attempt * 15))
+            echo "tauri android init attempt $attempt failed; retrying in ${SLEEP_SEC}s..."
+            sleep "$SLEEP_SEC"
+          done
           for attempt in 1 2 3; do
             if npx tauri android build --apk --target aarch64 --ci -c "$CFG_JSON"; then
               break
@@ -380,6 +403,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      issues: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -449,3 +473,13 @@ jobs:
             release-assets/BinanceCopyMonitor-v2-*
             release-assets/SHA256SUMS
             release-assets/latest.json
+
+      - name: Summarize Pending Linked Issues for Release Follow-up
+        if: always() && steps.meta.outputs.tag != ''
+        env:
+          RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node scripts/collect-release-issues.mjs --tag "$RESOLVED_TAG" --query-gh --summary "$GITHUB_STEP_SUMMARY" --out release-assets/pending-issues.md || true

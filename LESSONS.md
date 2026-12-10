@@ -1,4 +1,4 @@
-<!-- reviewed-through: 3e241c4 (2026-12-10) -->
+<!-- reviewed-through: 9d58bcc (2026-12-10) -->
 # Lessons from Merged Work
 
 `BinanceCopyMonitor-v2`'s code is written, reviewed, merged, and released by agents. Each night (and after any user-reported regression), recent commits and issues are audited for three failure modes:

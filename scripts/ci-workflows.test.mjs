@@ -76,12 +76,23 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(releaseYml).toContain('needs: [build-windows, build-macos, build-linux, build-android]');
     expect(releaseYml).not.toContain('generate_release_notes: true');
     expect(releaseYml).toContain('scripts/generate-release-notes.mjs');
+    expect(releaseYml).toContain('scripts/collect-release-issues.mjs');
     expect(releaseYml).toContain('body_path: release-notes.md');
     expect(releaseYml).toContain('fetch-depth: 0');
     expect(releaseYml).toContain('tag_name:');
+    expect(releaseYml).toMatch(
+      /uses:\s*softprops\/action-gh-release@[0-9a-f]{40}[\s\S]*?release-assets\/SHA256SUMS\n\s+release-assets\/latest\.json\b/,
+    );
+    expect(releaseYml).toMatch(
+      /publish-release:\n[\s\S]*?\n\s+permissions:\n\s+contents:\s*write\n\s+issues:\s*read\b/,
+    );
+
+    expect(releaseYml).toContain('scripts/configure-gradle-network.sh');
+    expect(releaseYml).toMatch(/sdkmanager[\s\S]{0,200}--install[\s\S]{0,300}attempt/);
+    expect(releaseYml).toMatch(/for attempt in 1 2 3;[\s\S]{0,200}tauri android init/);
   });
 
-  it('skips redundant Rust builds on docs-only commits while gating Android aarch64 clippy in ci.yml', () => {
+  it('skips redundant Rust builds on docs-only commits while gating Linux amd64+arm64 and Android aarch64 in ci.yml', () => {
     const ciYml = fs.readFileSync(
       path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml'),
       'utf8',
@@ -101,12 +112,60 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(ciYml).toContain('verify-windows-scripts:');
     expect(ciYml).toContain("needs.detect-changes.outputs.run_windows_scripts == 'true'");
     expect(ciYml).toContain("needs.detect-changes.outputs.run_rust == 'true'");
+
+    const verifyLinuxBlock = ciYml.match(/verify-linux:[\s\S]*?(?=\n\s{2}verify-macos:)/)?.[0] || '';
+    expect(verifyLinuxBlock).toContain('ubuntu-22.04');
+    expect(verifyLinuxBlock).toContain('ubuntu-22.04-arm');
+    expect(verifyLinuxBlock).toContain('arch: arm64');
+
+    const verifyMacosBlock = ciYml.match(/verify-macos:[\s\S]*?(?=\n\s{2}verify-android:)/)?.[0] || '';
+    expect(verifyMacosBlock).not.toContain('ci-linux');
+    expect(verifyMacosBlock).not.toContain('matrix.arch');
+
     expect(ciYml).toContain('verify-android:');
     expect(ciYml).toContain('aarch64-linux-android');
     expect(ciYml).toContain(
       'cargo clippy --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --workspace --lib -- -D warnings',
     );
-    expect(ciYml).toContain('tauri android init');
+    expect(ciYml).toContain('scripts/configure-gradle-network.sh');
+    expect(ciYml).toMatch(/for attempt in 1 2 3;[\s\S]{0,200}tauri android init/);
+  });
+
+  it('configures Gradle network resilience timeouts, retries, worker cap, and Maven fallback mirror', async () => {
+    const scriptPath = path.join(REPO_ROOT, 'scripts', 'configure-gradle-network.sh');
+    const scriptText = fs.readFileSync(scriptPath, 'utf8');
+    expect(scriptText).toContain('org.gradle.internal.http.connectionTimeout=60000');
+    expect(scriptText).toContain('org.gradle.internal.http.socketTimeout=180000');
+    expect(scriptText).toContain('org.gradle.internal.repository.max.retries=5');
+    expect(scriptText).toContain('org.gradle.workers.max=4');
+    expect(scriptText).toContain('maven-central.storage-download.googleapis.com/maven2/');
+
+    if (process.platform !== 'win32') {
+      const os = await import('node:os');
+      const { execFileSync } = await import('node:child_process');
+      const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-gradle-resilience-'));
+      try {
+        execFileSync('bash', [scriptPath], {
+          env: { ...process.env, HOME: tmpHome, GRADLE_USER_HOME: path.join(tmpHome, '.gradle') },
+          stdio: 'pipe',
+        });
+        execFileSync('bash', [scriptPath], {
+          env: { ...process.env, HOME: tmpHome, GRADLE_USER_HOME: path.join(tmpHome, '.gradle') },
+          stdio: 'pipe',
+        });
+        const props = fs.readFileSync(path.join(tmpHome, '.gradle', 'gradle.properties'), 'utf8');
+        const initScript = fs.readFileSync(
+          path.join(tmpHome, '.gradle', 'init.d', 'network-resilience.gradle'),
+          'utf8',
+        );
+        expect(props.match(/BEGIN BCM GRADLE NETWORK RESILIENCE/g)).toHaveLength(1);
+        expect(props).toContain('systemProp.org.gradle.internal.repository.max.retries=5');
+        expect(initScript).toContain('gradlePluginPortal()');
+        expect(initScript).toContain('GoogleMavenCentralMirror');
+      } finally {
+        fs.rmSync(tmpHome, { recursive: true, force: true });
+      }
+    }
   });
 
   it('keeps package/Cargo/tauri metadata versions, BCM Terminal branding, and compatibility docs in sync (Issue #263)', async () => {

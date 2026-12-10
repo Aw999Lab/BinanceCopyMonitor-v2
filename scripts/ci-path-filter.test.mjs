@@ -104,6 +104,8 @@ describe('ci-path-filter', () => {
       'scripts/smoke-launch.ps1',
       'scripts/lib/check-env.ps1',
       'scripts/check.test.mjs',
+      'scripts/sign-android-apk.sh',
+      'scripts/configure-gradle-network.sh',
       'package.json',
       'src-tauri/Cargo.toml',
     ]) {

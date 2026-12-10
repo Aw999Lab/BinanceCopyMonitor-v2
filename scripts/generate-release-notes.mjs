@@ -110,7 +110,8 @@ export function collectCommitsSince(prevTag, currentTag = '', limit = 100) {
   }
 }
 
-const INTERNAL_COMMIT_SUBJECT_RE = /^(?:chore|ci|build|style|test)\s*(?:\([^)]*\))?\s*:|^(?:perf|docs|refactor)\s*\((?:audit|scripts|ci|dogfood|sidecar|workflows?)\)\s*:/i;
+const INTERNAL_COMMIT_SUBJECT_RE =
+  /^(?:(?:chore|ci|build|style|test|docs|refactor)(?:\s*\([^)]*\))?(?:\s*,\s*(?:chore|ci|build|style|test|docs|refactor|ui)(?:\s*\([^)]*\))?)*\s*:|perf\s*\((?:audit|scripts|ci|dogfood|sidecar|workflows?)\)\s*:)/i;
 const MAX_DISPLAY_COMMITS = 30;
 
 function isUserFacingCommit(commit) {

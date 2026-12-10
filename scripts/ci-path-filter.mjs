@@ -10,6 +10,7 @@ const RUST_OR_INFRA_PATTERNS = [
   /^scripts\/lib\/.*\.ps1$/,
   /^scripts\/check\.test\.mjs$/,
   /^scripts\/sign-android-apk\.sh$/,
+  /^scripts\/configure-gradle-network\.sh$/,
 ];
 
 const WINDOWS_SCRIPT_PATTERNS = [
