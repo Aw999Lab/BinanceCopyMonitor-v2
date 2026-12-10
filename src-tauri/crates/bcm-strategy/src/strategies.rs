@@ -33,6 +33,7 @@ pub struct StrategySignal {
     pub take_profit_price: Option<f64>,
     pub regime: MarketRegime,
     pub reason: String,
+    pub sub_mode: Option<StrategyPreset>,
 }
 
 fn hold(regime: MarketRegime, reason: impl Into<String>) -> StrategySignal {
@@ -42,6 +43,7 @@ fn hold(regime: MarketRegime, reason: impl Into<String>) -> StrategySignal {
         take_profit_price: None,
         regime,
         reason: reason.into(),
+        sub_mode: None,
     }
 }
 
@@ -88,6 +90,16 @@ impl PrecomputedIndicators {
     }
 }
 
+fn clamp_long_stop(close: f64, raw_stop: f64) -> f64 {
+    let floor = (close * 0.05).max(1e-8);
+    let clamped = raw_stop.max(floor);
+    if RiskGuard::validate_stop_loss(PositionSideLabel::Long, close, clamped).is_ok() {
+        clamped
+    } else {
+        (close * 0.99).max(1e-8)
+    }
+}
+
 fn clamp_short_take_profit(close: f64, raw_tp: f64) -> f64 {
     let floor = (close * 0.05).max(1e-8);
     let clamped = raw_tp.max(floor);
@@ -104,6 +116,30 @@ pub fn evaluate_signal_at_with_event(
     bars: &[KlineBar],
     end_idx: usize,
     open_side: Option<PositionSideLabel>,
+    unrealized_r: f64,
+    pyramid_count: u32,
+    event_cfg: Option<&EventCatalystConfig>,
+) -> StrategySignal {
+    evaluate_signal_at_with_mode(
+        preset,
+        bars,
+        end_idx,
+        open_side,
+        None,
+        unrealized_r,
+        pyramid_count,
+        event_cfg,
+    )
+}
+
+/// Evaluates the strategy while honoring the position's entry sub-mode (e.g. RegimeAdaptive).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_signal_at_with_mode(
+    preset: StrategyPreset,
+    bars: &[KlineBar],
+    end_idx: usize,
+    open_side: Option<PositionSideLabel>,
+    entry_sub_mode: Option<StrategyPreset>,
     unrealized_r: f64,
     pyramid_count: u32,
     event_cfg: Option<&EventCatalystConfig>,
@@ -136,6 +172,7 @@ pub fn evaluate_signal_at_with_event(
         bars,
         end_idx,
         open_side,
+        entry_sub_mode,
         unrealized_r,
         pyramid_count,
         event_cfg,
@@ -155,6 +192,32 @@ pub fn evaluate_signal_with_indicators(
     end_idx: usize,
     indicators: &PrecomputedIndicators,
     open_side: Option<PositionSideLabel>,
+    unrealized_r: f64,
+    pyramid_count: u32,
+    event_cfg: Option<&EventCatalystConfig>,
+) -> StrategySignal {
+    evaluate_signal_with_indicators_and_mode(
+        preset,
+        bars,
+        end_idx,
+        indicators,
+        open_side,
+        None,
+        unrealized_r,
+        pyramid_count,
+        event_cfg,
+    )
+}
+
+/// Evaluates the strategy with precomputed indicators while honoring the position's entry sub-mode.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_signal_with_indicators_and_mode(
+    preset: StrategyPreset,
+    bars: &[KlineBar],
+    end_idx: usize,
+    indicators: &PrecomputedIndicators,
+    open_side: Option<PositionSideLabel>,
+    entry_sub_mode: Option<StrategyPreset>,
     unrealized_r: f64,
     pyramid_count: u32,
     event_cfg: Option<&EventCatalystConfig>,
@@ -183,6 +246,7 @@ pub fn evaluate_signal_with_indicators(
         bars,
         end_idx,
         open_side,
+        entry_sub_mode,
         unrealized_r,
         pyramid_count,
         event_cfg,
@@ -200,6 +264,7 @@ fn evaluate_signal_from_values(
     bars: &[KlineBar],
     end_idx: usize,
     open_side: Option<PositionSideLabel>,
+    entry_sub_mode: Option<StrategyPreset>,
     unrealized_r: f64,
     pyramid_count: u32,
     event_cfg: Option<&EventCatalystConfig>,
@@ -250,7 +315,18 @@ fn evaluate_signal_from_values(
 
     let active_mode = match preset {
         StrategyPreset::RegimeAdaptive => {
-            if regime == MarketRegime::Trending {
+            if open_side.is_some() {
+                match entry_sub_mode {
+                    Some(m @ (StrategyPreset::TrendBreakout | StrategyPreset::MeanReversion)) => m,
+                    _ => {
+                        if regime == MarketRegime::Trending {
+                            StrategyPreset::TrendBreakout
+                        } else {
+                            StrategyPreset::MeanReversion
+                        }
+                    }
+                }
+            } else if regime == MarketRegime::Trending {
                 StrategyPreset::TrendBreakout
             } else {
                 StrategyPreset::MeanReversion
@@ -270,7 +346,9 @@ fn evaluate_signal_from_values(
                     };
                     if trend_ok {
                         let new_stop = match side {
-                            PositionSideLabel::Long => (bar.close - 1.5 * atr).max(ema20 * 0.995),
+                            PositionSideLabel::Long => {
+                                clamp_long_stop(bar.close, (bar.close - 1.5 * atr).max(ema20 * 0.995))
+                            }
                             PositionSideLabel::Short => (bar.close + 1.5 * atr).min(ema20 * 1.005),
                         };
                         return StrategySignal {
@@ -279,6 +357,7 @@ fn evaluate_signal_from_values(
                             take_profit_price: None,
                             regime,
                             reason: format!("浮盈 +{unrealized_r:.2}R 顺势滚仓加码并上移保护"),
+                            sub_mode: Some(active_mode),
                         };
                     }
                 }
@@ -293,6 +372,7 @@ fn evaluate_signal_from_values(
                         take_profit_price: None,
                         regime,
                         reason: "趋势均线拐头破坏，主动离场".into(),
+                        sub_mode: Some(active_mode),
                     };
                 }
                 return hold(regime, "顺势持仓跟踪中");
@@ -303,7 +383,7 @@ fn evaluate_signal_from_values(
             };
 
             if ema20 > ema50 && bar.close > prev_high && rsi < 82.0 {
-                let stop = bar.close - 2.0 * atr;
+                let stop = clamp_long_stop(bar.close, bar.close - 2.0 * atr);
                 // Keep fixed take-profit (~3R) strictly beyond 2R partial-breakeven (even after 0.03% entry slippage in ultra-low ATR)
                 let tp_dist = (6.0 * atr).max(4.0 * atr + bar.close * 0.0015);
                 let tp = bar.close + tp_dist;
@@ -313,6 +393,7 @@ fn evaluate_signal_from_values(
                     take_profit_price: Some(tp),
                     regime,
                     reason: format!("突破20周期高点 ({prev_high:.2}) 且 EMA20>EMA50，ATR止损"),
+                    sub_mode: Some(active_mode),
                 };
             }
             if ema20 < ema50 && bar.close < prev_low && rsi > 18.0 {
@@ -325,6 +406,7 @@ fn evaluate_signal_from_values(
                     take_profit_price: Some(tp),
                     regime,
                     reason: format!("跌破20周期低点 ({prev_low:.2}) 且 EMA20<EMA50，ATR止损"),
+                    sub_mode: Some(active_mode),
                 };
             }
             hold(regime, "等待结构突破")
@@ -347,6 +429,7 @@ fn evaluate_signal_from_values(
                         take_profit_price: None,
                         regime,
                         reason: "回归布林中轨止盈平仓".into(),
+                        sub_mode: Some(active_mode),
                     };
                 }
                 return hold(regime, "均值回归持仓等待中轨");
@@ -356,7 +439,7 @@ fn evaluate_signal_from_values(
             let touched_upper = prev_bar.high >= bb_hi || bar.high >= bb_hi;
 
             if touched_lower && rsi <= 34.0 && bar.close > bar.open && bar.close < bb_mid {
-                let stop = (bar.low.min(prev_bar.low)) - 0.8 * atr;
+                let stop = clamp_long_stop(bar.close, (bar.low.min(prev_bar.low)) - 0.8 * atr);
                 let risk_dist = (bar.close - stop).max(1e-8);
                 let min_tp_dist = (2.2 * risk_dist).max(2.0 * risk_dist + bar.close * 0.0015);
                 let tp = bb_mid.max(bar.close + min_tp_dist);
@@ -366,6 +449,7 @@ fn evaluate_signal_from_values(
                     take_profit_price: Some(tp),
                     regime,
                     reason: format!("RSI超卖 ({rsi:.1}) 触及布林下轨 ({bb_lo:.2}) 收阳拐头"),
+                    sub_mode: Some(active_mode),
                 };
             }
             if touched_upper && rsi >= 66.0 && bar.close < bar.open && bar.close > bb_mid {
@@ -379,6 +463,7 @@ fn evaluate_signal_from_values(
                     take_profit_price: Some(tp),
                     regime,
                     reason: format!("RSI超买 ({rsi:.1}) 触及布林上轨 ({bb_hi:.2}) 收阴拐头"),
+                    sub_mode: Some(active_mode),
                 };
             }
             hold(regime, "等待极端偏离拐点")
@@ -436,6 +521,7 @@ fn evaluate_signal_from_values(
                         take_profit_price: None,
                         regime,
                         reason: reason.into(),
+                        sub_mode: Some(active_mode),
                     };
                 }
                 return hold(regime, "事件驱动持仓跟踪中");
@@ -462,7 +548,7 @@ fn evaluate_signal_from_values(
             if setup_a_panic || setup_a_pre {
                 let raw_stop = bar.low.min(prev_bar.low) - 0.6 * atr;
                 let risk_dist = (bar.close - raw_stop).clamp(0.8 * atr, 3.0 * atr);
-                let stop = (bar.close - risk_dist).max(1e-8);
+                let stop = clamp_long_stop(bar.close, bar.close - risk_dist);
                 let tp_dist = (2.5 * risk_dist).max(2.0 * risk_dist + bar.close * 0.0015);
                 let tp = bar.close + tp_dist;
                 let tag = if setup_a_panic {
@@ -476,6 +562,7 @@ fn evaluate_signal_from_values(
                     take_profit_price: Some(tp),
                     regime,
                     reason: tag,
+                    sub_mode: Some(active_mode),
                 };
             }
 
@@ -506,6 +593,7 @@ fn evaluate_signal_from_values(
                     take_profit_price: Some(tp),
                     regime,
                     reason: tag,
+                    sub_mode: Some(active_mode),
                 };
             }
 
@@ -849,5 +937,61 @@ mod tests {
             );
             assert_eq!(sig.action, SignalAction::Hold, "zero ATR bars must Hold safely for {preset:?}");
         }
+    }
+
+    #[test]
+    fn test_trend_breakout_and_mean_reversion_clamp_extreme_atr_long_stop_355() {
+        // TrendBreakout OpenLong under huge ATR (> 0.5 * bar.close)
+        let mut tb_bars = Vec::new();
+        for i in 0..40 {
+            let wave = if i % 2 == 0 { -0.25 } else { 0.30 };
+            let p = 10.0 + (i as f64) * 0.05 + wave;
+            tb_bars.push(make_bar(i * 60_000, p, p + 0.3, p - 0.3, p));
+        }
+        // Massive downside shakeout wicks spike ATR14 (> 8.0, so 2*ATR > 16 > close) while keeping prev_high ~13.0 and RSI < 82
+        for i in 40..55 {
+            let p = 12.1 + ((i - 40) as f64) * 0.04;
+            tb_bars.push(make_bar(i * 60_000, p, p + 0.3, 0.1, p));
+        }
+        tb_bars.push(make_bar(55 * 60_000, 12.7, 13.6, 0.1, 13.4));
+        let tb_sig = evaluate_signal_at(
+            StrategyPreset::TrendBreakout,
+            &tb_bars,
+            tb_bars.len() - 1,
+            None,
+            0.0,
+            0,
+        );
+        assert_eq!(tb_sig.action, SignalAction::OpenLong, "got {tb_sig:?}");
+        let tb_stop = tb_sig.stop_price.expect("tb stop");
+        assert!(
+            tb_stop > 0.0 && RiskGuard::validate_stop_loss(PositionSideLabel::Long, 13.4, tb_stop).is_ok(),
+            "extreme ATR TrendBreakout Long stop must be clamped > 0 and < close, got {tb_stop}"
+        );
+
+        // MeanReversion OpenLong under huge ATR where min_low - 0.8*ATR <= 0
+        let mut mr_bars = Vec::new();
+        for i in 0..53 {
+            let p = 10.0;
+            mr_bars.push(make_bar(i * 60_000, p, p + 4.0, p - 4.0, p));
+        }
+        // Push RSI down and touch lower BB without breaking below 0
+        mr_bars.push(make_bar(53 * 60_000, 9.0, 9.5, 2.0, 3.0));
+        mr_bars.push(make_bar(54 * 60_000, 3.0, 4.0, 0.5, 2.5));
+        mr_bars.push(make_bar(55 * 60_000, 2.5, 3.5, 1.0, 3.2));
+        let mr_sig = evaluate_signal_at(
+            StrategyPreset::MeanReversion,
+            &mr_bars,
+            mr_bars.len() - 1,
+            None,
+            0.0,
+            0,
+        );
+        assert_eq!(mr_sig.action, SignalAction::OpenLong, "got {mr_sig:?}");
+        let mr_stop = mr_sig.stop_price.expect("mr stop");
+        assert!(
+            mr_stop > 0.0 && RiskGuard::validate_stop_loss(PositionSideLabel::Long, 3.2, mr_stop).is_ok(),
+            "extreme ATR MeanReversion Long stop must be clamped > 0 and < close, got {mr_stop}"
+        );
     }
 }

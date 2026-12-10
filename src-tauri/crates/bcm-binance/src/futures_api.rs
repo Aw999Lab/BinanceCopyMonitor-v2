@@ -100,9 +100,27 @@ pub fn parse_depth_levels(arr: Option<&Vec<Value>>, limit: usize) -> Vec<OrderBo
 
 fn decimals_from_step_str(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
-    let (_, frac) = trimmed.split_once('.')?;
-    let sig = frac.trim_end_matches('0');
-    Some(sig.len() as u32)
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|&x| x.is_finite() && x > 0.0)?;
+    let (mantissa, exp) = match trimmed.split_once(['e', 'E']) {
+        Some((m, e)) => (m.trim(), e.trim().parse::<i32>().ok()?),
+        None => (trimmed, 0),
+    };
+    let mantissa = mantissa.strip_prefix('+').unwrap_or(mantissa);
+    let (int_part, frac_sig) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f.trim_end_matches('0')),
+        None => (mantissa, ""),
+    };
+    let decimals = if !frac_sig.is_empty() {
+        (frac_sig.len() as i32 - exp).max(0) as u32
+    } else {
+        let int_trimmed = int_part.trim_end_matches('0');
+        let trailing_zeros = (int_part.len() - int_trimmed.len()) as i32;
+        (-exp - trailing_zeros).max(0) as u32
+    };
+    Some(decimals)
 }
 
 pub fn parse_24hr_tickers(root: &Value) -> Vec<TickerTick> {
@@ -701,5 +719,69 @@ mod tests {
             !bars[1].is_closed,
             "trailing bar with close_time_ms in the future must NOT be marked closed"
         );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_exchange_specs_parses_scientific_and_integer_steps_288() {
+        let lok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lok.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = lok.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await.unwrap_or(0);
+                    let body = r#"{
+                        "symbols": [
+                            {
+                                "symbol": "INTUSDT",
+                                "baseAsset": "INT",
+                                "quoteAsset": "USDT",
+                                "pricePrecision": 2,
+                                "quantityPrecision": 3,
+                                "filters": [
+                                    {"filterType": "PRICE_FILTER", "tickSize": "1"},
+                                    {"filterType": "LOT_SIZE", "stepSize": "1e-5", "minQty": "1e-5"},
+                                    {"filterType": "MIN_NOTIONAL", "notional": "5"}
+                                ]
+                            },
+                            {
+                                "symbol": "SCIUSDT",
+                                "baseAsset": "SCI",
+                                "quoteAsset": "USDT",
+                                "pricePrecision": 4,
+                                "quantityPrecision": 1,
+                                "filters": [
+                                    {"filterType": "PRICE_FILTER", "tickSize": "1.0e-7"},
+                                    {"filterType": "LOT_SIZE", "stepSize": "10", "minQty": "10"},
+                                    {"filterType": "MIN_NOTIONAL", "notional": "5"}
+                                ]
+                            }
+                        ]
+                    }"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = FuturesMarketClient::new(pool);
+        let map = client.fetch_exchange_specs().await.expect("specs");
+        let int_spec = map.get("INTUSDT").expect("INTUSDT");
+        assert_eq!(int_spec.price_precision, 0, "integer tickSize='1' must set price_precision=0");
+        assert_eq!(int_spec.quantity_precision, 5, "stepSize='1e-5' must set quantity_precision=5");
+        let sci_spec = map.get("SCIUSDT").expect("SCIUSDT");
+        assert_eq!(sci_spec.price_precision, 7, "tickSize='1.0e-7' must set price_precision=7");
+        assert_eq!(sci_spec.quantity_precision, 0, "integer stepSize='10' must set quantity_precision=0");
     }
 }

@@ -5,8 +5,10 @@ import {
   calculateCopySizing,
   computeSymbolEffectiveLeverage,
   defaultSymbolTradeSpec,
+  estimatePositionLiquidationPrice,
   evaluateEntryPriceDiff,
   loadCopySizerPrefs,
+  quantizeToStep,
   saveCopySizerPrefs,
 } from './copySizing';
 
@@ -237,5 +239,66 @@ describe('copySizerPrefs persistence (#133)', () => {
     // Tiny diff rounding to 0.00% -> flat
     const flat = evaluateEntryPriceDiff(100.004, 100, 'Long');
     expect(flat).toEqual({ raw_diff_pct: 0, verdict: 'flat', label: '持平均价' });
+  });
+
+  it('quantizes large ratios, non-power-of-10 steps, and exact liquidation prices consistently with Rust (#288)', () => {
+    expect(quantizeToStep(100_000_000, 0.001, 3)).toBe(100_000_000);
+    expect(quantizeToStep(1_000_000_000, 0.001, 3)).toBe(1_000_000_000);
+    expect(quantizeToStep(99_999_999.9999, 0.001, 3)).toBe(99_999_999.999);
+    expect(quantizeToStep(49_999_999_999.6, 1, 0)).toBe(49_999_999_999);
+    expect(quantizeToStep(2999.999, 0.001, 3)).toBe(2999.999);
+    expect(quantizeToStep(0.15, 0.05, 1)).toBe(0.15);
+    expect(quantizeToStep(0.5, 1e-5, 0)).toBe(0.5);
+
+    const long1x = estimatePositionLiquidationPrice(
+      {
+        symbol: 'BTCUSDT',
+        side: 'Long',
+        qty: 1,
+        entry_price: 90_000,
+        mark_price: 90_000,
+        unrealized_pnl: 0,
+        roe_pct: 0,
+        leverage: 1,
+        leverage_inferred: false,
+        is_hidden_penetrated: false,
+      },
+      1,
+    );
+    expect(long1x).toBe(0);
+
+    const short10x = estimatePositionLiquidationPrice(
+      {
+        symbol: 'ETHUSDT',
+        side: 'Short',
+        qty: 10,
+        entry_price: 3_500,
+        mark_price: 3_500,
+        unrealized_pnl: 0,
+        roe_pct: 0,
+        leverage: 10,
+        leverage_inferred: false,
+        is_hidden_penetrated: false,
+      },
+      10,
+    );
+    expect(short10x!).toBeCloseTo((3_500 * 1.1) / 1.004, 4);
+
+    const long200x = estimatePositionLiquidationPrice(
+      {
+        symbol: 'BTCUSDT',
+        side: 'Long',
+        qty: 1,
+        entry_price: 100_000,
+        mark_price: 100_000,
+        unrealized_pnl: 0,
+        roe_pct: 0,
+        leverage: null,
+        leverage_inferred: false,
+        is_hidden_penetrated: false,
+      },
+      200,
+    );
+    expect(long200x!).toBeCloseTo((100_000 * (1 - 1 / 200)) / (1 - 0.004), 4);
   });
 });

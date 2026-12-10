@@ -1,9 +1,9 @@
 use crate::backtest::{
     apply_fill_slippage, compute_2r_target, compute_partial_2r_split, compute_trade_settlement,
-    ratchet_breakeven_stop, SimulatedTrade,
+    ratchet_breakeven_stop, SimulatedTrade, FUNDING_INTERVAL_MS, FUNDING_RATE_8H,
 };
-use crate::risk::{RiskGuard, StrategyConfig, StrategyRiskConfig};
-use crate::strategies::{evaluate_signal_at_with_event, MarketRegime, SignalAction};
+use crate::risk::{RiskGuard, StrategyConfig, StrategyPreset, StrategyRiskConfig};
+use crate::strategies::{evaluate_signal_at_with_mode, MarketRegime, SignalAction};
 use crate::testnet::{TestnetBalanceInfo, TestnetPosition};
 use bcm_core::{
     default_symbol_trade_spec, effective_precision, quantize_to_step, KlineBar, PositionSideLabel,
@@ -47,6 +47,15 @@ pub struct AutoPosition {
     #[serde(default)]
     #[cfg_attr(feature = "ts-export", ts(skip))]
     pub opened_bar_open_time_ms: Option<i64>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
+    pub entry_mode: Option<StrategyPreset>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
+    pub last_funding_bucket: Option<i64>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
+    pub funding_fee_usdt: f64,
 }
 
 impl AutoPosition {
@@ -79,6 +88,9 @@ impl Default for AutoPosition {
             opened_at_ms: 0,
             entry_fee_usdt: 0.0,
             opened_bar_open_time_ms: None,
+            entry_mode: None,
+            last_funding_bucket: None,
+            funding_fee_usdt: 0.0,
         }
     }
 }
@@ -219,6 +231,8 @@ impl PaperPortfolio {
                 && p.unrealized_pnl_usdt.is_finite()
                 && p.entry_fee_usdt.is_finite()
                 && p.entry_fee_usdt >= 0.0
+                && p.funding_fee_usdt.is_finite()
+                && p.funding_fee_usdt >= 0.0
         });
         let closed_trades_ok = self.closed_trades.len() <= MAX_CLOSED_TRADES
             && self.closed_trades.iter().all(|t| {
@@ -329,6 +343,92 @@ impl PaperPortfolio {
         next_avail - raw_avail
     }
 
+    fn cross_collateral_for_symbol(&self, symbol: &str, pos_margin: f64) -> f64 {
+        let baked = if self.testnet_unpnl_in_avail.is_finite() {
+            self.testnet_unpnl_in_avail
+        } else {
+            0.0
+        };
+        let avail_ex_unpnl = self.available_margin_usdt - baked;
+        let other_equity_above_mmr: f64 = self
+            .open_positions
+            .iter()
+            .filter(|p| !p.symbol.eq_ignore_ascii_case(symbol))
+            .map(|p| {
+                let mmr = if p.mark_price.is_finite() && p.qty.is_finite() {
+                    0.004 * p.mark_price * p.qty
+                } else {
+                    0.0
+                };
+                p.margin_used_usdt + p.unrealized_pnl_usdt - mmr
+            })
+            .sum();
+        (avail_ex_unpnl + pos_margin + other_equity_above_mmr).max(pos_margin)
+    }
+
+    pub fn refresh_all_cross_liq_prices(&mut self) {
+        let liq_updates: Vec<(usize, f64)> = self
+            .open_positions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let col = self.cross_collateral_for_symbol(&p.symbol, p.margin_used_usdt);
+                RiskGuard::estimate_cross_liq_price(p.side, p.qty, p.entry_price, col)
+                    .map(|l| (i, l))
+            })
+            .collect();
+        for (i, l) in liq_updates {
+            self.open_positions[i].liquidation_price = l;
+        }
+    }
+
+    fn apply_funding_if_due(&mut self, symbol: &str, ts_ms: i64, ref_price: f64) {
+        if ts_ms <= 0 || self.testnet_balance_synced {
+            return;
+        }
+        let cur_bucket = ts_ms / FUNDING_INTERVAL_MS;
+        let Some(idx) = self
+            .open_positions
+            .iter()
+            .position(|p| p.symbol.eq_ignore_ascii_case(symbol))
+        else {
+            return;
+        };
+        let Some(prev_bucket) = self.open_positions[idx].last_funding_bucket else {
+            self.open_positions[idx].last_funding_bucket = Some(cur_bucket);
+            return;
+        };
+        if cur_bucket <= prev_bucket {
+            return;
+        }
+        let periods = (cur_bucket - prev_bucket).clamp(0, 90);
+        let px = if ref_price.is_finite() && ref_price > 0.0 {
+            ref_price
+        } else if self.open_positions[idx].mark_price.is_finite()
+            && self.open_positions[idx].mark_price > 0.0
+        {
+            self.open_positions[idx].mark_price
+        } else {
+            self.open_positions[idx].entry_price
+        };
+        let raw_funding = px * self.open_positions[idx].qty * FUNDING_RATE_8H * (periods as f64);
+        if raw_funding.is_finite() && raw_funding > 0.0 {
+            let mut paid_cash = 0.0;
+            if !self.testnet_cross_unpnl_tracked {
+                paid_cash = raw_funding.min(self.available_margin_usdt.max(0.0));
+                self.available_margin_usdt = (self.available_margin_usdt - paid_cash).max(0.0);
+            }
+            let rem = (raw_funding - paid_cash).max(0.0);
+            let paid_margin = rem.min(self.open_positions[idx].margin_used_usdt.max(0.0));
+            self.open_positions[idx].margin_used_usdt =
+                (self.open_positions[idx].margin_used_usdt - paid_margin).max(0.0);
+            self.open_positions[idx].funding_fee_usdt += paid_cash + paid_margin;
+        }
+        self.open_positions[idx].last_funding_bucket = Some(cur_bucket);
+        self.refresh_equity();
+        self.refresh_all_cross_liq_prices();
+    }
+
     pub fn update_mark_price(&mut self, symbol: &str, mark_price: f64) {
         if !mark_price.is_finite() || mark_price <= 0.0 {
             return;
@@ -343,6 +443,7 @@ impl PaperPortfolio {
             }
         }
         self.refresh_equity();
+        self.refresh_all_cross_liq_prices();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -378,13 +479,18 @@ impl PaperPortfolio {
         } else {
             0.0
         };
+        let half_funding_fee = if pos_snapshot.funding_fee_usdt.is_finite() && pos_snapshot.funding_fee_usdt >= 0.0 {
+            pos_snapshot.funding_fee_usdt * half_frac
+        } else {
+            0.0
+        };
         let exit_px = apply_fill_slippage(safe_raw_exit, pos_snapshot.side == PositionSideLabel::Short);
         let settlement = compute_trade_settlement(
             pos_snapshot.side,
             pos_snapshot.entry_price,
             exit_px,
             half_qty,
-            half_entry_fee,
+            half_entry_fee + half_funding_fee,
         );
         let safe_net_pnl = if settlement.net_pnl_usdt.is_finite() {
             settlement.net_pnl_usdt
@@ -406,16 +512,9 @@ impl PaperPortfolio {
             pos.qty = remaining_qty;
             pos.margin_used_usdt = (pos.margin_used_usdt - half_margin).max(0.0);
             pos.entry_fee_usdt = (pos.entry_fee_usdt - half_entry_fee).max(0.0);
+            pos.funding_fee_usdt = (pos.funding_fee_usdt - half_funding_fee).max(0.0);
             pos.partial_taken = true;
             pos.stop_price = ratchet_breakeven_stop(pos.side, pos.stop_price, pos.entry_price);
-            pos.liquidation_price = RiskGuard::estimate_liq_price(
-                &pos.symbol,
-                pos.side,
-                pos.qty,
-                pos.entry_price,
-                pos.leverage,
-            )
-            .unwrap_or(pos.liquidation_price);
             pos.unrealized_pnl_usdt = match pos.side {
                 PositionSideLabel::Long => (pos.mark_price - pos.entry_price) * pos.qty,
                 PositionSideLabel::Short => (pos.entry_price - pos.mark_price) * pos.qty,
@@ -424,6 +523,7 @@ impl PaperPortfolio {
         };
         let clamped_relief = self.apply_settled_margin_and_unpnl(half_margin, safe_cash_delta);
         let actual_net_pnl = safe_net_pnl + clamped_relief;
+        self.refresh_all_cross_liq_prices();
 
         let trade_id = self.alloc_trade_id(now_ms);
         let trade = SimulatedTrade {
@@ -581,6 +681,13 @@ impl PaperPortfolio {
 
     fn rollover_day_if_needed(&mut self, day_bucket: i64) {
         if day_bucket > self.last_day_bucket {
+            if self.circuit_breaker_reason.is_some()
+                && (!self.open_positions.is_empty() || !self.pending_testnet_closes.is_empty())
+            {
+                // Preserve active breaker across UTC midnight until all residual positions
+                // and pending Testnet closes are completely flattened.
+                return;
+            }
             self.last_day_bucket = day_bucket;
             self.refresh_equity();
             self.daily_anchor_equity_usdt = self.equity_usdt;
@@ -665,13 +772,23 @@ impl PaperPortfolio {
         if self.kill_switch_triggered {
             return None;
         }
+        self.update_mark_price(symbol, live_price);
+        let mut pre_breaker_msg: Option<String> = None;
+        if let Some(reason) = self.circuit_breaker_reason.clone() {
+            if self.close_all_open_positions_for_breaker(symbol, live_price, &reason, now_ms) {
+                pre_breaker_msg = Some(reason);
+            }
+        }
         if now_ms > 0 {
             self.rollover_day_if_needed(now_ms / 86_400_000);
         }
-        self.update_mark_price(symbol, live_price);
+        if pre_breaker_msg.is_some() {
+            return pre_breaker_msg;
+        }
         if !live_price.is_finite() || live_price <= 0.0 {
             return None;
         }
+        self.apply_funding_if_due(symbol, now_ms, live_price);
 
         let spec = authoritative_spec
             .cloned()
@@ -789,15 +906,36 @@ impl PaperPortfolio {
 
         let bar_day = last_bar.open_time_ms / 86_400_000;
         let effective_day = now_ms.max(last_bar.close_time_ms) / 86_400_000;
+        // Flatten any residual open positions from an active prior-day circuit breaker BEFORE rolling over.
+        let mut pre_breaker_msg: Option<String> = None;
+        if let Some(reason) = self.circuit_breaker_reason.clone() {
+            if self.close_all_open_positions_for_breaker(symbol, last_bar.close, &reason, now_ms) {
+                pre_breaker_msg = Some(reason);
+            }
+        }
         // If the closed candle itself already belongs to the new day, anchor before applying its close;
         // if the candle is the final bar of the previous day (crossing midnight at close), mark it first.
         if bar_day > self.last_day_bucket {
             self.rollover_day_if_needed(bar_day);
         }
+        if pre_breaker_msg.is_some() {
+            self.rollover_day_if_needed(effective_day);
+            return pre_breaker_msg;
+        }
 
         let spec = authoritative_spec
             .cloned()
             .unwrap_or_else(|| default_symbol_trade_spec(symbol));
+
+        // Apply 8h UTC funding cost for positions held across 00:00 / 08:00 / 16:00 boundaries
+        if self.open_positions.iter().any(|p| p.symbol.eq_ignore_ascii_case(symbol)) {
+            let funding_ref = if last_bar.open.is_finite() && last_bar.open > 0.0 {
+                last_bar.open
+            } else {
+                last_bar.close
+            };
+            self.apply_funding_if_due(symbol, last_bar.close_time_ms, funding_ref);
+        }
 
         // Check liquidation / SL / 2R partial TP / full TP triggers before daily breaker (consistent with backtest.rs)
         // and only for positions opened prior to this closed bar.
@@ -904,11 +1042,12 @@ impl PaperPortfolio {
             })
             .unwrap_or(0.0);
 
-        let sig = evaluate_signal_at_with_event(
+        let sig = evaluate_signal_at_with_mode(
             cfg.preset,
             bars,
             bars.len().saturating_sub(1),
             existing.as_ref().map(|p| p.side),
+            existing.as_ref().and_then(|p| p.entry_mode),
             unrealized_r,
             existing.as_ref().map(|p| p.pyramid_count).unwrap_or(0),
             Some(&cfg.event_catalyst),
@@ -946,17 +1085,22 @@ impl PaperPortfolio {
                         let open_fee = entry_px * qty * TAKER_FEE_RATE;
                         if self.available_margin_usdt >= margin_used + open_fee {
                             self.available_margin_usdt -= margin_used + open_fee;
-                            let liq_price = RiskGuard::estimate_liq_price(
-                                symbol,
+                            let cross_col = self.cross_collateral_for_symbol(symbol, margin_used);
+                            let liq_price = RiskGuard::estimate_cross_liq_price(
                                 side,
                                 qty,
                                 entry_px,
-                                cfg.risk.max_leverage,
+                                cross_col,
                             )
                             .unwrap_or(0.0);
                             let init_unr = match side {
                                 PositionSideLabel::Long => (last_bar.close - entry_px) * qty,
                                 PositionSideLabel::Short => (entry_px - last_bar.close) * qty,
+                            };
+                            let funding_ts = if now_ms > 0 {
+                                now_ms.max(last_bar.close_time_ms)
+                            } else {
+                                last_bar.close_time_ms
                             };
                             self.open_positions.push(AutoPosition {
                                 symbol: symbol.into(),
@@ -976,8 +1120,16 @@ impl PaperPortfolio {
                                 opened_at_ms: now_ms,
                                 entry_fee_usdt: open_fee,
                                 opened_bar_open_time_ms: Some(last_bar.open_time_ms),
+                                entry_mode: sig.sub_mode,
+                                last_funding_bucket: if funding_ts > 0 {
+                                    Some(funding_ts / FUNDING_INTERVAL_MS)
+                                } else {
+                                    None
+                                },
+                                funding_fee_usdt: 0.0,
                             });
                             self.refresh_equity();
+                            self.refresh_all_cross_liq_prices();
                             Some(format!(
                                 "{symbol} 模拟开{}: qty={qty} @ {entry_px:.2}, 止损 {stop_px:.2}",
                                 if side == PositionSideLabel::Long { "多" } else { "空" }
@@ -1049,17 +1201,10 @@ impl PaperPortfolio {
                                         PositionSideLabel::Short => p.stop_price.min(stop_px),
                                     };
                                     p.take_profit_price = sig.take_profit_price;
-                                    p.liquidation_price = RiskGuard::estimate_liq_price(
-                                        symbol,
-                                        p.side,
-                                        p.qty,
-                                        p.entry_price,
-                                        p.leverage,
-                                    )
-                                    .unwrap_or(p.liquidation_price);
                                     p.pyramid_count += 1;
                                 }
                                 self.refresh_equity();
+                                self.refresh_all_cross_liq_prices();
                                 Some(format!("{symbol} 浮盈滚仓加码 +{actual_add_qty} @ {entry_px:.2}"))
                             } else {
                                 None
@@ -1121,13 +1266,25 @@ impl PaperPortfolio {
         } else {
             0.0
         };
+        let safe_funding_fee = if pos.funding_fee_usdt.is_finite() && pos.funding_fee_usdt >= 0.0 {
+            pos.funding_fee_usdt
+        } else {
+            0.0
+        };
         let safe_margin = if pos.margin_used_usdt.is_finite() && pos.margin_used_usdt >= 0.0 {
             pos.margin_used_usdt
         } else {
             0.0
         };
-        let net_pnl = -(safe_margin + safe_entry_fee);
-        self.apply_settled_margin_and_unpnl(0.0, 0.0);
+        let raw_loss = match pos.side {
+            PositionSideLabel::Long => (pos.entry_price - safe_exit) * pos.qty,
+            PositionSideLabel::Short => (safe_exit - pos.entry_price) * pos.qty,
+        }
+        .max(0.0);
+        let clearance_fee = safe_exit * pos.qty * 0.004;
+        let cash_loss = (raw_loss + clearance_fee).max(safe_margin);
+        let clamped_relief = self.apply_settled_margin_and_unpnl(safe_margin, -cash_loss);
+        let net_pnl = -(cash_loss + safe_entry_fee + safe_funding_fee) + clamped_relief;
         let trade_id = self.alloc_trade_id(now_ms);
         let trade = SimulatedTrade {
             id: trade_id,
@@ -1139,12 +1296,13 @@ impl PaperPortfolio {
             leverage: pos.leverage,
             pnl_usdt: net_pnl,
             pnl_pct: (net_pnl / safe_margin.max(1e-6)) * 100.0,
-            fee_usdt: safe_entry_fee,
+            fee_usdt: safe_entry_fee + safe_funding_fee,
             close_reason: reason.into(),
             opened_at_ms: pos.opened_at_ms,
             closed_at_ms: now_ms,
         };
         self.record_closed_trade(trade);
+        self.refresh_all_cross_liq_prices();
     }
 
     pub fn close_symbol_position(
@@ -1177,12 +1335,17 @@ impl PaperPortfolio {
             pos.entry_price
         };
         let exit_px = apply_fill_slippage(safe_raw_exit, pos.side == PositionSideLabel::Short);
+        let safe_funding = if pos.funding_fee_usdt.is_finite() && pos.funding_fee_usdt >= 0.0 {
+            pos.funding_fee_usdt
+        } else {
+            0.0
+        };
         let settlement = compute_trade_settlement(
             pos.side,
             pos.entry_price,
             exit_px,
             pos.qty,
-            pos.entry_fee_usdt,
+            pos.entry_fee_usdt + safe_funding,
         );
         let safe_net_pnl = if settlement.net_pnl_usdt.is_finite() {
             settlement.net_pnl_usdt
@@ -1223,6 +1386,7 @@ impl PaperPortfolio {
             closed_at_ms: now_ms,
         };
         self.record_closed_trade(trade);
+        self.refresh_all_cross_liq_prices();
         Some(exit_px)
     }
 
@@ -1412,14 +1576,6 @@ impl PaperPortfolio {
                 pos.unrealized_pnl_usdt = tp.unrealized_pnl_usdt;
             }
             pos.margin_used_usdt = (pos.qty * pos.entry_price) / (pos.leverage as f64);
-            pos.liquidation_price = RiskGuard::estimate_liq_price(
-                &pos.symbol,
-                pos.side,
-                pos.qty,
-                pos.entry_price,
-                pos.leverage,
-            )
-            .unwrap_or(pos.liquidation_price);
         }
 
         let tn_avail_usdt = balance_info.available_balance;
@@ -1464,6 +1620,7 @@ impl PaperPortfolio {
                 changed = true;
             }
         }
+        self.refresh_all_cross_liq_prices();
         if now_ms > 0 {
             self.rollover_day_if_needed(now_ms / 86_400_000);
         }
@@ -1501,20 +1658,13 @@ impl PaperPortfolio {
                 PositionSideLabel::Long => (p.mark_price - p.entry_price) * p.qty,
                 PositionSideLabel::Short => (p.entry_price - p.mark_price) * p.qty,
             };
-            p.liquidation_price = RiskGuard::estimate_liq_price(
-                &p.symbol,
-                p.side,
-                p.qty,
-                p.entry_price,
-                p.leverage,
-            )
-            .unwrap_or(p.liquidation_price);
             delta_cash = prev_locked - (new_margin + new_fee);
         } else {
             return;
         }
         self.apply_settled_margin_and_unpnl(delta_cash, 0.0);
         self.refresh_equity();
+        self.refresh_all_cross_liq_prices();
     }
 
     /// Writes back actual Testnet pyramid add-on fill (`executed_add_qty`, `avg_fill_price`,
@@ -1549,18 +1699,23 @@ impl PaperPortfolio {
             let qty_prec = effective_precision(spec.step_size, spec.quantity_precision);
             let quantized_total =
                 quantize_to_step(raw_total, spec.step_size, qty_prec);
-            let new_qty = if quantized_total > 0.0 {
+            let new_qty = if quantized_total > prev_pos.qty {
                 quantized_total
             } else {
                 raw_total
             };
-            let new_entry = if raw_total > 0.0 {
-                (prev_pos.entry_price * prev_pos.qty + fill_px * add_qty) / raw_total
+            let actual_add = if prev_pos.qty > 0.0 && new_qty > prev_pos.qty {
+                new_qty - prev_pos.qty
+            } else {
+                add_qty
+            };
+            let new_entry = if new_qty > 0.0 {
+                (prev_pos.entry_price * prev_pos.qty + fill_px * actual_add) / new_qty
             } else {
                 p.entry_price
             };
             p.leverage = actual_leverage.max(1);
-            let add_fee = fill_px * add_qty * TAKER_FEE_RATE;
+            let add_fee = fill_px * actual_add * TAKER_FEE_RATE;
             p.qty = new_qty;
             p.entry_price = new_entry;
             let new_margin = (p.qty * p.entry_price) / (p.leverage as f64);
@@ -1570,14 +1725,6 @@ impl PaperPortfolio {
                 PositionSideLabel::Long => (p.mark_price - p.entry_price) * p.qty,
                 PositionSideLabel::Short => (p.entry_price - p.mark_price) * p.qty,
             };
-            p.liquidation_price = RiskGuard::estimate_liq_price(
-                &p.symbol,
-                p.side,
-                p.qty,
-                p.entry_price,
-                p.leverage,
-            )
-            .unwrap_or(p.liquidation_price);
             prev_pos.margin_used_usdt - new_margin - add_fee
         } else {
             return;
@@ -1589,6 +1736,144 @@ impl PaperPortfolio {
             self.apply_settled_margin_and_unpnl(total_margin_and_fee_delta, 0.0);
         }
         self.refresh_equity();
+        self.refresh_all_cross_liq_prices();
+    }
+
+    /// Writes back actual Testnet 2R partial-reduce fill (`executed_reduce_qty`, `avg_fill_price`)
+    /// onto `PaperPortfolio` and updates the corresponding `"2R 减半保本"` trade record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_testnet_2r_reduce_fill(
+        &mut self,
+        symbol: &str,
+        prev_pos: &AutoPosition,
+        prev_available_margin: f64,
+        prev_unpnl_in_avail: f64,
+        executed_reduce_qty: f64,
+        avg_fill_price: f64,
+        spec: &SymbolTradeSpec,
+        now_ms: i64,
+    ) {
+        let current_stop = self
+            .open_positions
+            .iter()
+            .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
+            .map(|p| p.stop_price)
+            .unwrap_or_else(|| {
+                ratchet_breakeven_stop(prev_pos.side, prev_pos.stop_price, prev_pos.entry_price)
+            });
+        let current_qty = self
+            .open_positions
+            .iter()
+            .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
+            .map(|p| p.qty)
+            .unwrap_or(prev_pos.qty * 0.5);
+        let actual_reduce_qty = if executed_reduce_qty.is_finite() && executed_reduce_qty > 0.0 {
+            executed_reduce_qty.min(prev_pos.qty)
+        } else {
+            (prev_pos.qty - current_qty).max(0.0)
+        };
+        if !actual_reduce_qty.is_finite() || actual_reduce_qty <= 0.0 {
+            return;
+        }
+        let fill_px = if avg_fill_price.is_finite() && avg_fill_price > 0.0 {
+            avg_fill_price
+        } else if prev_pos.mark_price.is_finite() && prev_pos.mark_price > 0.0 {
+            prev_pos.mark_price
+        } else {
+            prev_pos.entry_price
+        };
+
+        // Drop tentative paper 2R record created at `now_ms` before writing back authoritative fill
+        self.closed_trades.retain(|t| {
+            !(t.symbol.eq_ignore_ascii_case(&prev_pos.symbol)
+                && t.closed_at_ms == now_ms
+                && t.close_reason == "2R 减半保本")
+        });
+        if prev_unpnl_in_avail.is_finite() {
+            self.testnet_unpnl_in_avail = prev_unpnl_in_avail;
+        }
+        if prev_available_margin.is_finite() && prev_available_margin >= 0.0 {
+            self.available_margin_usdt = prev_available_margin;
+        }
+
+        let frac = (actual_reduce_qty / prev_pos.qty.max(1e-12)).clamp(0.0, 1.0);
+        let released_margin = if prev_pos.margin_used_usdt.is_finite() {
+            prev_pos.margin_used_usdt * frac
+        } else {
+            0.0
+        };
+        let entry_fee_share =
+            if prev_pos.entry_fee_usdt.is_finite() && prev_pos.entry_fee_usdt >= 0.0 {
+                prev_pos.entry_fee_usdt * frac
+            } else {
+                0.0
+            };
+        let funding_fee_share =
+            if prev_pos.funding_fee_usdt.is_finite() && prev_pos.funding_fee_usdt >= 0.0 {
+                prev_pos.funding_fee_usdt * frac
+            } else {
+                0.0
+            };
+        let settlement = compute_trade_settlement(
+            prev_pos.side,
+            prev_pos.entry_price,
+            fill_px,
+            actual_reduce_qty,
+            entry_fee_share + funding_fee_share,
+        );
+        let qty_prec = effective_precision(spec.step_size, spec.quantity_precision);
+        let raw_rem = (prev_pos.qty - actual_reduce_qty).max(0.0);
+        let q_rem = quantize_to_step(raw_rem, spec.step_size, qty_prec);
+        let remaining_qty = if q_rem > 0.0 { q_rem } else { raw_rem };
+
+        if remaining_qty > 1e-9 {
+            let mut updated = prev_pos.clone();
+            updated.qty = remaining_qty;
+            updated.margin_used_usdt = (prev_pos.margin_used_usdt - released_margin).max(0.0);
+            updated.entry_fee_usdt = (prev_pos.entry_fee_usdt - entry_fee_share).max(0.0);
+            updated.funding_fee_usdt = (prev_pos.funding_fee_usdt - funding_fee_share).max(0.0);
+            updated.partial_taken = true;
+            updated.stop_price = current_stop;
+            updated.unrealized_pnl_usdt = match updated.side {
+                PositionSideLabel::Long => (updated.mark_price - updated.entry_price) * updated.qty,
+                PositionSideLabel::Short => (updated.entry_price - updated.mark_price) * updated.qty,
+            };
+            if let Some(pos) = self
+                .open_positions
+                .iter_mut()
+                .find(|p| p.symbol.eq_ignore_ascii_case(symbol))
+            {
+                *pos = updated;
+            } else {
+                self.open_positions.push(updated);
+            }
+        } else {
+            self.open_positions
+                .retain(|p| !p.symbol.eq_ignore_ascii_case(symbol));
+        }
+
+        let clamped_relief =
+            self.apply_settled_margin_and_unpnl(released_margin, settlement.cash_delta_pnl_usdt);
+        let actual_net_pnl = settlement.net_pnl_usdt + clamped_relief;
+
+        let trade_id = self.alloc_trade_id(now_ms);
+        let trade = SimulatedTrade {
+            id: trade_id,
+            symbol: prev_pos.symbol.clone(),
+            side: prev_pos.side,
+            entry_price: prev_pos.entry_price,
+            exit_price: fill_px,
+            qty: actual_reduce_qty,
+            leverage: prev_pos.leverage,
+            pnl_usdt: actual_net_pnl,
+            pnl_pct: (actual_net_pnl / released_margin.max(1e-6)) * 100.0,
+            fee_usdt: settlement.total_fee_usdt,
+            close_reason: "2R 减半保本".into(),
+            opened_at_ms: prev_pos.opened_at_ms,
+            closed_at_ms: now_ms,
+        };
+        self.record_closed_trade(trade);
+        self.refresh_all_cross_liq_prices();
     }
 
     pub fn emergency_close_all(&mut self, reason: &str, now_ms: i64) -> usize {
@@ -1699,6 +1984,9 @@ mod tests {
             opened_at_ms: 0,
             entry_fee_usdt: 0.0,
             opened_bar_open_time_ms: None,
+            entry_mode: None,
+            last_funding_bucket: None,
+            funding_fee_usdt: 0.0,
         });
         p.close_symbol_position("BTCUSDT", f64::NAN, "异常K线", 1);
         assert!(p.available_margin_usdt.is_finite() && p.available_margin_usdt > 900.0);
@@ -1756,6 +2044,7 @@ mod tests {
             auto_enabled: true,
             preset: StrategyPreset::CompoundRollingExp,
             risk: StrategyRiskConfig {
+                risk_per_trade_pct: 5.0,
                 max_leverage: 10,
                 daily_max_drawdown_pct: 25.0,
                 ..Default::default()
@@ -2188,6 +2477,7 @@ mod tests {
                 opened_at_ms: i,
                 entry_fee_usdt: 0.25,
                 opened_bar_open_time_ms: None,
+                ..Default::default()
             });
             paper.close_symbol_position("BTCUSDT", 50_200.0, "平仓", 9_999);
         }
@@ -2249,6 +2539,7 @@ mod tests {
             opened_at_ms: 55 * 900_000,
             entry_fee_usdt: 0.12,
             opened_bar_open_time_ms: Some(55 * 900_000),
+            ..Default::default()
         });
         paper.available_margin_usdt = 950.0;
         bars.push(make_bar(56 * 900_000, 121.0, 121.2, 117.0, 118.5));
@@ -2300,6 +2591,7 @@ mod tests {
             opened_at_ms: 2_500,
             entry_fee_usdt: 1.25,
             opened_bar_open_time_ms: None,
+            ..Default::default()
         });
         paper.available_margin_usdt = 1_498.75;
         paper.apply_testnet_open_fill("BTCUSDT", 0.04, 50_500.0, 10);
@@ -2343,6 +2635,7 @@ mod tests {
             opened_at_ms: 3_500,
             entry_fee_usdt: 1.0,
             opened_bar_open_time_ms: None,
+            ..Default::default()
         });
         let _ = paper.sync_testnet_account_with_info(
             TestnetBalanceInfo {
@@ -2391,6 +2684,7 @@ mod tests {
             opened_at_ms: 1_000,
             entry_fee_usdt: 4.5,
             opened_bar_open_time_ms: None,
+            ..Default::default()
         });
         // Negative crossUnPnl (-300) exceeds free wallet (1000 - 900 = 100), so Binance floors availableBalance at 0.
         let tn_pos = TestnetPosition {
@@ -2447,6 +2741,7 @@ mod tests {
             opened_at_ms: 1_000,
             entry_fee_usdt: 1.0,
             opened_bar_open_time_ms: None,
+            ..Default::default()
         });
         let eth_tn = TestnetPosition {
             symbol: "ETHUSDT".into(),
@@ -2516,6 +2811,7 @@ mod tests {
             opened_at_ms: 0,
             entry_fee_usdt: 0.5,
             opened_bar_open_time_ms: Some(1_000),
+            ..Default::default()
         });
         paper.refresh_equity();
         paper.daily_anchor_equity_usdt = paper.equity_usdt;
@@ -2560,6 +2856,7 @@ mod tests {
             opened_at_ms: 1_000,
             entry_fee_usdt: 2.0,
             opened_bar_open_time_ms: None,
+            ..Default::default()
         });
         let tn_pos = TestnetPosition {
             symbol: "BTCUSDT".into(),
@@ -2752,6 +3049,7 @@ mod tests {
             opened_at_ms: 1_000,
             entry_fee_usdt: 0.05,
             opened_bar_open_time_ms: Some(1_000),
+            ..Default::default()
         });
         paper.refresh_equity();
         // Extreme gap to $1.0 loses $99 > $49.95 cash+margin, clamping available_margin to 0.0
@@ -2837,6 +3135,7 @@ mod tests {
             opened_at_ms: day0_base + 1_000,
             entry_fee_usdt: 0.5,
             opened_bar_open_time_ms: Some(day0_base),
+            ..Default::default()
         });
         paper.open_positions.push(AutoPosition {
             symbol: "ETHUSDT".into(),
@@ -2856,6 +3155,7 @@ mod tests {
             opened_at_ms: day0_base + 1_000,
             entry_fee_usdt: 0.5,
             opened_bar_open_time_ms: Some(day0_base),
+            ..Default::default()
         });
         paper.refresh_equity();
 
@@ -2922,6 +3222,9 @@ mod tests {
             opened_at_ms: 0,
             entry_fee_usdt: 0.0,
             opened_bar_open_time_ms: None,
+            entry_mode: None,
+            last_funding_bucket: None,
+            funding_fee_usdt: 0.0,
         });
         assert!(!bad_lev.is_sane(), "leverage=0 or NaN take_profit_price must fail is_sane");
 
@@ -2948,6 +3251,7 @@ mod tests {
             opened_at_ms: 1_000,
             entry_fee_usdt: 2.5,
             opened_bar_open_time_ms: None,
+            ..Default::default()
         });
         let tn_pos = TestnetPosition {
             symbol: "BTCUSDT".into(),
@@ -2995,6 +3299,7 @@ mod tests {
             opened_at_ms: 1_000,
             entry_fee_usdt: 2.5,
             opened_bar_open_time_ms: Some(0),
+            ..Default::default()
         });
         let spec = default_symbol_trade_spec("BTCUSDT");
         let outcome = paper.check_position_price_triggers(
@@ -3017,6 +3322,226 @@ mod tests {
             paper.closed_trades[0].exit_price < 48_050.0,
             "gap open below stop must fill near 48000, got {}",
             paper.closed_trades[0].exit_price
+        );
+    }
+
+    #[test]
+    fn test_midnight_rollover_preserves_breaker_and_flattens_residual_positions_355() {
+        let day0_ms = 20_000 * 86_400_000_i64 + 86_390_000;
+        let day1_ms = 20_001 * 86_400_000_i64 + 5_000;
+        let mut paper = PaperPortfolio::new(1_000.0, day0_ms);
+        paper.trigger_circuit_breaker("昨日回撤熔断未清仓".into());
+        paper.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 0.02,
+            entry_price: 50_000.0,
+            mark_price: 49_500.0,
+            initial_stop: 48_000.0,
+            stop_price: 48_000.0,
+            take_profit_price: None,
+            liquidation_price: 0.0,
+            leverage: 10,
+            margin_used_usdt: 100.0,
+            unrealized_pnl_usdt: -10.0,
+            pyramid_count: 0,
+            partial_taken: false,
+            opened_at_ms: day0_ms - 60_000,
+            entry_fee_usdt: 0.5,
+            opened_bar_open_time_ms: Some(day0_ms - 60_000),
+            ..Default::default()
+        });
+        paper.available_margin_usdt = 899.5;
+        paper.refresh_equity();
+
+        let cfg = StrategyConfig::default();
+        // Midnight crossover tick: must flatten residual breaker position BEFORE clearing breaker
+        let rt_msg = paper.check_realtime_risk("BTCUSDT", 49_500.0, &cfg, day1_ms);
+        assert!(
+            rt_msg.as_deref().is_some_and(|m| m.contains("熔断")),
+            "expected breaker close message on midnight rollover, got {rt_msg:?}"
+        );
+        assert!(
+            paper.open_positions.is_empty(),
+            "residual breaker position must be flattened instead of surviving midnight rollover"
+        );
+        assert_eq!(paper.closed_trades.len(), 1);
+
+        // Also when pending_testnet_closes is non-empty, rollover must keep circuit_breaker_reason locked
+        paper.last_day_bucket = 20_000;
+        paper.trigger_circuit_breaker("Testnet 待平仓".into());
+        paper.pending_testnet_closes.push("ETHUSDT".into());
+        let _ = paper.check_realtime_risk("ETHUSDT", 3_000.0, &cfg, day1_ms);
+        assert!(
+            paper.circuit_breaker_reason.is_some(),
+            "breaker must remain locked across midnight while pending_testnet_closes is non-empty"
+        );
+    }
+
+    #[test]
+    fn test_paper_8h_funding_and_testnet_pyramid_fill_alignment_355() {
+        let mut paper = PaperPortfolio::new(1_000.0, 1_000);
+        paper.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 0.1,
+            entry_price: 50_000.0,
+            mark_price: 50_000.0,
+            initial_stop: 49_000.0,
+            stop_price: 49_000.0,
+            take_profit_price: None,
+            liquidation_price: 40_000.0,
+            leverage: 10,
+            margin_used_usdt: 500.0,
+            unrealized_pnl_usdt: 0.0,
+            pyramid_count: 0,
+            partial_taken: false,
+            opened_at_ms: 1_000,
+            entry_fee_usdt: 2.5,
+            opened_bar_open_time_ms: Some(0),
+            entry_mode: None,
+            last_funding_bucket: Some(0),
+            funding_fee_usdt: 0.0,
+        });
+        paper.available_margin_usdt = 497.5;
+        paper.refresh_equity();
+
+        // Cross 3 UTC funding windows (24h = 86_400_000ms) -> 3 * 5000 * 0.0001 = 1.5 USDT
+        paper.apply_funding_if_due("BTCUSDT", 86_400_000 + 1_000, 50_000.0);
+        assert!((paper.open_positions[0].funding_fee_usdt - 1.5).abs() < 1e-6);
+        assert!((paper.available_margin_usdt - 496.0).abs() < 1e-6);
+
+        // Close position and verify equity_delta == trade.pnl_usdt
+        paper.close_symbol_position("BTCUSDT", 50_000.0, "平仓", 86_400_000 + 2_000);
+        let t = &paper.closed_trades[0];
+        assert!(t.fee_usdt > 2.5 + 1.5, "fee_usdt must include entry + funding + close fees");
+        assert!(
+            ((paper.equity_usdt - paper.initial_capital_usdt) - t.pnl_usdt).abs() < 1e-6,
+            "equity_delta ({}) must equal trade pnl_usdt ({})",
+            paper.equity_usdt - paper.initial_capital_usdt,
+            t.pnl_usdt
+        );
+
+        // apply_testnet_pyramid_fill numerator/denominator consistency when step truncates raw_total
+        let prev = AutoPosition {
+            symbol: "ETHUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 1.0,
+            entry_price: 100.0,
+            mark_price: 110.0,
+            initial_stop: 95.0,
+            stop_price: 95.0,
+            take_profit_price: None,
+            liquidation_price: 0.0,
+            leverage: 5,
+            margin_used_usdt: 20.0,
+            unrealized_pnl_usdt: 10.0,
+            pyramid_count: 0,
+            partial_taken: false,
+            opened_at_ms: 1_000,
+            entry_fee_usdt: 0.05,
+            opened_bar_open_time_ms: Some(0),
+            ..Default::default()
+        };
+        let mut p2 = PaperPortfolio::new(1_000.0, 1_000);
+        p2.open_positions.push(prev.clone());
+        let coarse_spec = SymbolTradeSpec {
+            symbol: "ETHUSDT".into(),
+            base_asset: "ETH".into(),
+            quote_asset: "USDT".into(),
+            tick_size: 0.01,
+            step_size: 1.0,
+            min_qty: 1.0,
+            min_notional: 5.0,
+            price_precision: 2,
+            quantity_precision: 0,
+        };
+        p2.apply_testnet_pyramid_fill("ETHUSDT", &prev, 980.0, 1.2, 110.0, 5, &coarse_spec);
+        // Quantized total_qty = 2.0 (actual_add = 1.0), so entry_price must be (100*1 + 110*1)/2 = 105.0, NOT (100*1 + 110*1.2)/2.2
+        assert!((p2.open_positions[0].qty - 2.0).abs() < 1e-9);
+        assert!(
+            (p2.open_positions[0].entry_price - 105.0).abs() < 1e-9,
+            "weighted entry must match quantized actual_add / total_qty, got {}",
+            p2.open_positions[0].entry_price
+        );
+
+        // Defect #4 check: when quantized_total <= prev_pos.qty (e.g. 1.0 + 0.2 -> 1.0), fallback to raw_total (1.2)
+        // so numerator (1.0 + 0.2) matches denominator (1.2) and entry_price is (100*1.0 + 110*0.2)/1.2
+        let mut p3 = PaperPortfolio::new(1_000.0, 1_000);
+        p3.open_positions.push(prev.clone());
+        p3.apply_testnet_pyramid_fill("ETHUSDT", &prev, 980.0, 0.2, 110.0, 5, &coarse_spec);
+        assert!((p3.open_positions[0].qty - 1.2).abs() < 1e-9);
+        assert!(
+            (p3.open_positions[0].entry_price - ((100.0 * 1.0 + 110.0 * 0.2) / 1.2)).abs() < 1e-9,
+            "sub-step add fallback must keep numerator/denominator consistent, got {}",
+            p3.open_positions[0].entry_price
+        );
+
+        // Defect #1 check: opening a position on a 07:45-08:00 UTC bar processed at 08:00:05 UTC
+        // must NOT charge funding immediately on check_realtime_risk at 08:00:06 UTC
+        let mut bars_boundary = Vec::new();
+        let bar55_open = 8 * 3_600_000 - 900_000; // 07:45 UTC
+        for i in 0..55_i64 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            let open_ms = bar55_open - (55 - i) * 900_000;
+            bars_boundary.push(make_bar(open_ms, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        bars_boundary.push(make_bar(bar55_open, 114.5, 121.5, 114.2, 121.0));
+        let mut cfg_b = StrategyConfig {
+            auto_enabled: true,
+            preset: StrategyPreset::TrendBreakout,
+            ..Default::default()
+        };
+        cfg_b.symbols = vec!["SOLUSDT".into()];
+        let open_now = 8 * 3_600_000 + 5_000; // 08:00:05 UTC
+        let mut pb = PaperPortfolio::new(1_000.0, open_now);
+        assert!(pb.step_bar("SOLUSDT", &bars_boundary, &cfg_b, 1.0, open_now).is_some());
+        let _ = pb.check_realtime_risk("SOLUSDT", 121.0, &cfg_b, open_now + 1_000);
+        assert!(
+            pb.open_positions[0].funding_fee_usdt.abs() < 1e-12,
+            "new position opened after 08:00 boundary must not be charged funding 0ms later, got {}",
+            pb.open_positions[0].funding_fee_usdt
+        );
+
+        // Defect #3 check: multi-position mark/close must refresh other open positions' cross liq_price
+        let mut pm = PaperPortfolio::new(1_000.0, 1_000);
+        pm.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 0.04,
+            entry_price: 50_000.0,
+            mark_price: 50_000.0,
+            initial_stop: 48_000.0,
+            stop_price: 48_000.0,
+            liquidation_price: 0.0,
+            leverage: 10,
+            margin_used_usdt: 200.0,
+            ..Default::default()
+        });
+        pm.open_positions.push(AutoPosition {
+            symbol: "ETHUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 0.5,
+            entry_price: 3_000.0,
+            mark_price: 3_000.0,
+            initial_stop: 2_800.0,
+            stop_price: 2_800.0,
+            liquidation_price: 0.0,
+            leverage: 10,
+            margin_used_usdt: 150.0,
+            ..Default::default()
+        });
+        pm.available_margin_usdt = 650.0;
+        pm.refresh_equity();
+        pm.refresh_all_cross_liq_prices();
+        let btc_liq_before = pm.open_positions[0].liquidation_price;
+        // ETH suffers heavy floating loss -> BTC cross-margin liq_price must rise
+        pm.update_mark_price("ETHUSDT", 1_500.0);
+        let btc_liq_after = pm.open_positions[0].liquidation_price;
+        assert!(
+            btc_liq_after > btc_liq_before,
+            "BTC cross liq_price must update upward when ETH suffers heavy loss: before={btc_liq_before}, after={btc_liq_after}"
         );
     }
 }

@@ -421,6 +421,35 @@ impl RiskGuard {
         };
         estimate_position_liquidation_price(&pos, Some(leverage as f64))
     }
+
+    /// Computes cross-margin liquidation price based on actual account collateral backing this position
+    /// (excluding phantom isolated-leverage liquidations inside a wide stop on well-funded accounts).
+    pub fn estimate_cross_liq_price(
+        side: PositionSideLabel,
+        qty: f64,
+        entry_price: f64,
+        cross_collateral_usdt: f64,
+    ) -> Option<f64> {
+        if !qty.is_finite()
+            || qty <= 0.0
+            || !entry_price.is_finite()
+            || entry_price <= 0.0
+            || !cross_collateral_usdt.is_finite()
+            || cross_collateral_usdt <= 0.0
+        {
+            return None;
+        }
+        let mmr = 0.004_f64;
+        let collateral_per_unit = cross_collateral_usdt / qty;
+        match side {
+            PositionSideLabel::Long => {
+                Some(((entry_price - collateral_per_unit) / (1.0 - mmr)).max(0.0))
+            }
+            PositionSideLabel::Short => {
+                Some(((entry_price + collateral_per_unit) / (1.0 + mmr)).max(0.0))
+            }
+        }
+    }
 }
 
 #[cfg(test)]

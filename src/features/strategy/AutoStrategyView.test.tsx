@@ -113,7 +113,7 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
       );
     });
 
-    expect(await screen.findByText(/未计入/)).toBeInTheDocument();
+    expect(await screen.findByText(/每 8 小时 0\.01% 默认资金费率成本/)).toBeInTheDocument();
     expect(screen.getByText(/样本区间/)).toBeInTheDocument();
     expect(screen.getByText(/不足 5 笔/)).toBeInTheDocument();
     expect(screen.getByText(/∞/)).toBeInTheDocument();

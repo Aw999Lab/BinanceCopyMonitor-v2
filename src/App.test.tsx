@@ -1698,7 +1698,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
 
     // 2) Trader entry + liquidation estimate overlay badge & CoinGlass 8-band legend visible
     expect((await screen.findAllByText(/93,800\.0/)).length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByText(/92,299\.2/)).toBeInTheDocument();
+    expect(screen.getByText(/92,293\.2/)).toBeInTheDocument();
     expect(screen.getAllByText(/50x 空单强平磁吸带/).length).toBeGreaterThan(0);
 
     // 3) Latest trades tab displays real recent_trades stream

@@ -316,7 +316,18 @@ pub fn decimals_from_step(step: f64) -> u32 {
     if !step.is_finite() || step <= 0.0 {
         return 0;
     }
-    let s = format!("{step:.8}");
+    if step < 1e-12 {
+        let exp_str = format!("{step:e}");
+        if let Some((mant, exp)) = exp_str.split_once('e') {
+            if let Ok(e) = exp.parse::<i32>() {
+                let frac_len = mant
+                    .split_once('.')
+                    .map_or(0, |(_, f)| f.trim_end_matches('0').len() as i32);
+                return (frac_len - e).max(0) as u32;
+            }
+        }
+    }
+    let s = format!("{step:.12}");
     let Some((_, frac)) = s.split_once('.') else {
         return 0;
     };
@@ -325,14 +336,15 @@ pub fn decimals_from_step(step: f64) -> u32 {
 
 /// Computes the effective decimal precision from both step/tick size and exchange-declared precision.
 pub fn effective_precision(step: f64, declared_precision: u32) -> u32 {
-    declared_precision.max(decimals_from_step(step)).min(8)
+    declared_precision.max(decimals_from_step(step)).min(10)
 }
 
 pub fn quantize_to_step(value: f64, step: f64, precision: u32) -> f64 {
     if !value.is_finite() || value <= 0.0 {
         return 0.0;
     }
-    let factor = 10_f64.powi(precision.min(10) as i32);
+    let eff_prec = precision.max(decimals_from_step(step)).min(10);
+    let factor = 10_f64.powi(eff_prec as i32);
     if !step.is_finite() || step <= 0.0 {
         let scaled = value * factor;
         return if scaled.is_finite() {
@@ -345,17 +357,26 @@ pub fn quantize_to_step(value: f64, step: f64, precision: u32) -> f64 {
     if !ratio.is_finite() {
         return 0.0;
     }
-    let steps = (ratio + (ratio * 1e-11).max(1e-12)).floor();
-    let quantized = steps * step;
-    if !quantized.is_finite() {
-        return 0.0;
+    let tol = (ratio * 1e-13).clamp(1e-12, 0.25);
+    let mut steps = (ratio + tol).floor();
+    let round_steps = |s: f64| -> f64 {
+        let q = s * step;
+        if !q.is_finite() {
+            return 0.0;
+        }
+        let scaled = q * factor;
+        if scaled.is_finite() {
+            scaled.round() / factor
+        } else {
+            q
+        }
+    };
+    let mut res = round_steps(steps);
+    if res > value && steps > 0.0 {
+        steps -= 1.0;
+        res = round_steps(steps);
     }
-    let scaled = quantized * factor;
-    if scaled.is_finite() {
-        scaled.round() / factor
-    } else {
-        quantized
-    }
+    res
 }
 
 pub fn calculate_copy_sizing(
@@ -484,10 +505,13 @@ pub fn estimate_position_liquidation_price(
         .filter(|&l| l.is_finite() && l > 0.0)
         .or_else(|| effective_leverage.filter(|l| l.is_finite() && *l > 0.0))?;
     let mmr = 0.004_f64;
-    let dist = (1.0 / lev - mmr).max(0.002);
     match pos.side {
-        PositionSideLabel::Long => Some((pos.entry_price * (1.0 - dist)).max(0.0)),
-        PositionSideLabel::Short => Some(pos.entry_price * (1.0 + dist)),
+        PositionSideLabel::Long => {
+            Some((pos.entry_price * ((1.0 - 1.0 / lev) / (1.0 - mmr))).max(0.0))
+        }
+        PositionSideLabel::Short => {
+            Some((pos.entry_price * ((1.0 + 1.0 / lev) / (1.0 + mmr))).max(0.0))
+        }
     }
 }
 
@@ -593,8 +617,8 @@ mod tests {
         };
         let liq_long =
             estimate_position_liquidation_price(&long_pos, Some(4.74)).expect("long liq");
-        // 50x -> 1/50 - 0.004 = 1.6% below entry -> 93800 * (1 - 0.016) = 92,299.2
-        assert!((liq_long - 92_299.2).abs() < 1.0);
+        // 50x isolated equation -> 93800 * (1 - 1/50) / (1 - 0.004) = 92,293.17
+        assert!((liq_long - 93_800.0 * (1.0 - 1.0 / 50.0) / (1.0 - 0.004)).abs() < 1e-4);
 
         let short_pos = TraderPosition {
             symbol: "ETHUSDT".into(),
@@ -608,10 +632,10 @@ mod tests {
             leverage_inferred: false,
             is_hidden_penetrated: false,
         };
-        // Falls back to effective_leverage = 10x -> 1/10 - 0.004 = 9.6% above entry -> 3836.0
+        // Falls back to effective_leverage = 10x -> 3500 * (1 + 1/10) / (1 + 0.004) = 3834.66
         let liq_short =
             estimate_position_liquidation_price(&short_pos, Some(10.0)).expect("short liq");
-        assert!((liq_short - 3_836.0).abs() < 1.0);
+        assert!((liq_short - 3_500.0 * (1.0 + 1.0 / 10.0) / (1.0 + 0.004)).abs() < 1e-4);
     }
 
     #[test]
@@ -703,5 +727,49 @@ mod tests {
         assert!((compute_futures_notional_usdt("BTCUSD_PERP", 49_767.4, 235.0) - 23_500.0).abs() < 1e-9);
         assert!((compute_futures_notional_usdt("ETHUSD_PERP", 1_484.84, 319.0) - 3_190.0).abs() < 1e-9);
         assert!((compute_futures_notional_usdt("BTCUSDT", 90_000.0, 2.5) - 225_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_quantize_to_step_and_liquidation_precision_invariants_288() {
+        assert!((quantize_to_step(100_000_000.0, 0.001, 3) - 100_000_000.0).abs() < 1e-9);
+        assert!((quantize_to_step(1_000_000_000.0, 0.001, 3) - 1_000_000_000.0).abs() < 1e-9);
+        assert!((quantize_to_step(99_999_999.999_9, 0.001, 3) - 99_999_999.999).abs() < 1e-9);
+        assert!((quantize_to_step(49_999_999_999.6, 1.0, 0) - 49_999_999_999.0).abs() < 1e-9);
+        assert!((quantize_to_step(2999.999, 0.001, 3) - 2999.999).abs() < 1e-9);
+        assert!((quantize_to_step(0.15, 0.05, 1) - 0.15).abs() < 1e-9);
+        assert!((quantize_to_step(0.5, 1e-5, 0) - 0.5).abs() < 1e-9);
+        assert_eq!(decimals_from_step(1e-9), 9);
+
+        let long_1x = TraderPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 1.0,
+            entry_price: 90_000.0,
+            mark_price: 90_000.0,
+            unrealized_pnl: 0.0,
+            roe_pct: 0.0,
+            leverage: Some(1),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        };
+        assert_eq!(estimate_position_liquidation_price(&long_1x, Some(1.0)), Some(0.0));
+
+        let mut short_10x = long_1x.clone();
+        short_10x.side = PositionSideLabel::Short;
+        short_10x.entry_price = 3_500.0;
+        short_10x.leverage = None;
+        let liq_short_10x =
+            estimate_position_liquidation_price(&short_10x, Some(10.0)).expect("short 10x");
+        assert!((liq_short_10x - 3_500.0 * 1.1 / 1.004).abs() < 1e-4);
+
+        let mut long_200x = long_1x;
+        long_200x.entry_price = 100_000.0;
+        long_200x.leverage = None;
+        let liq_long_200x =
+            estimate_position_liquidation_price(&long_200x, Some(200.0)).expect("long 200x");
+        assert!(
+            (liq_long_200x - 100_000.0 * (1.0 - 1.0 / 200.0) / (1.0 - 0.004)).abs() < 1e-4,
+            "200x long liq must not clamp to 0.2% floor, got {liq_long_200x}"
+        );
     }
 }

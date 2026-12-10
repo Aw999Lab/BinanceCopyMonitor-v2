@@ -2,7 +2,7 @@ use crate::commands::AppCoreState;
 use bcm_binance::FuturesMarketClient;
 use bcm_core::{KlineBar, SymbolTradeSpec};
 use bcm_strategy::{
-    compute_partial_2r_split, evaluate_signal_at_with_event, evaluate_with_ai_context_with_proxy,
+    compute_partial_2r_split, evaluate_signal_at_with_mode, evaluate_with_ai_context_with_proxy,
     fetch_token_prices_usd_with_base_url_and_proxy, fetch_token_prices_usd_with_proxy,
     scan_golden_dogs_with_base_urls_and_proxy, scan_golden_dogs_with_proxy, AiDecision,
     AutoPosition, ExecutionMode, SignalAction, StrategyConfig, TestnetExecutor, TestnetOrderError,
@@ -970,11 +970,12 @@ pub(crate) async fn process_symbol_bars_with_options(
                 }
             })
             .unwrap_or(0.0);
-        let sig = evaluate_signal_at_with_event(
+        let sig = evaluate_signal_at_with_mode(
             cfg.preset,
             closed_bars,
             closed_bars.len() - 1,
             existing_pos.as_ref().map(|p| p.side),
+            existing_pos.as_ref().and_then(|p| p.entry_mode),
             unrealized_r,
             existing_pos.as_ref().map(|p| p.pyramid_count).unwrap_or(0),
             Some(&cfg.event_catalyst),
@@ -1660,49 +1661,48 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                 .await
             {
                 Ok(r_2r) => {
+                    if epoch_stale(state, expected_epoch) {
+                        return;
+                    }
+                    let (post_2r_prev_opt, post_2r_avail, post_2r_unpnl) = {
+                        let mut paper = state.paper_portfolio.write().await;
+                        if epoch_stale(state, expected_epoch) {
+                            return;
+                        }
+                        paper.apply_testnet_2r_reduce_fill(
+                            sym,
+                            prev,
+                            prev_available_margin,
+                            prev_unpnl_in_avail,
+                            r_2r.executed_qty,
+                            r_2r.avg_price,
+                            spec,
+                            now_ms,
+                        );
+                        (
+                            paper
+                                .open_positions
+                                .iter()
+                                .find(|p| p.symbol.eq_ignore_ascii_case(sym))
+                                .cloned(),
+                            paper.available_margin_usdt,
+                            paper.testnet_unpnl_in_avail,
+                        )
+                    };
                     state
                         .append_strategy_log(
                             "INFO",
                             sym,
                             format!(
-                                "Testnet 同柱 2R 减半平仓成交: orderId={}, reduceQty={}",
-                                r_2r.entry_order_id, r_2r.executed_qty
+                                "Testnet 同柱 2R 减半平仓成交: orderId={}, reduceQty={}, avgPrice={:.4}",
+                                r_2r.entry_order_id, r_2r.executed_qty, r_2r.avg_price
                             ),
                         )
                         .await;
-                    let actual_rem = (prev.qty - r_2r.executed_qty).max(0.0);
-                    let closed_qty = r_2r.executed_qty.min(prev.qty).max(0.0);
-                    let frac = if prev.qty > 0.0 {
-                        (closed_qty / prev.qty).clamp(0.0, 1.0)
-                    } else {
-                        0.0
+                    let Some(post_2r_prev) = post_2r_prev_opt else {
+                        return;
                     };
-                    let released_margin = prev.margin_used_usdt * frac;
-                    let exit_px_2r = if r_2r.avg_price.is_finite() && r_2r.avg_price > 0.0 {
-                        r_2r.avg_price
-                    } else {
-                        after.mark_price
-                    };
-                    let gross_pnl_2r = match prev.side {
-                        bcm_core::PositionSideLabel::Long => {
-                            (exit_px_2r - prev.entry_price) * closed_qty
-                        }
-                        bcm_core::PositionSideLabel::Short => {
-                            (prev.entry_price - exit_px_2r) * closed_qty
-                        }
-                    };
-                    let exit_fee_2r = exit_px_2r * closed_qty * bcm_strategy::TAKER_FEE_RATE;
-                    let post_2r_avail =
-                        (prev_available_margin + released_margin + gross_pnl_2r - exit_fee_2r)
-                            .max(0.0);
-                    let mut post_2r_prev = prev.clone();
-                    post_2r_prev.qty = actual_rem;
-                    post_2r_prev.margin_used_usdt = (prev.margin_used_usdt - released_margin).max(0.0);
-                    post_2r_prev.entry_fee_usdt = prev.entry_fee_usdt * (1.0 - frac);
-                    post_2r_prev.partial_taken = true;
-                    post_2r_prev.stop_price = after.stop_price;
-                    post_2r_prev.take_profit_price = after.take_profit_price;
-
+                    let actual_rem = post_2r_prev.qty;
                     let add_qty = ((after.qty - actual_rem).max(0.0) * 1e10).round() / 1e10;
                     if add_qty > 1e-9 && !should_abort_testnet_sync(state, expected_epoch).await {
                         let target_lev = after.leverage.max(1);
@@ -1741,6 +1741,16 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                                             actual_lev,
                                             spec,
                                         );
+                                        if let Some(p) = paper
+                                            .open_positions
+                                            .iter_mut()
+                                            .find(|p| p.symbol.eq_ignore_ascii_case(sym))
+                                        {
+                                            p.pyramid_count = after.pyramid_count;
+                                            p.stop_price = after.stop_price;
+                                            p.take_profit_price = after.take_profit_price;
+                                        }
+                                        paper.refresh_all_cross_liq_prices();
                                     }
                                 }
                                 state
@@ -1762,7 +1772,7 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                                     err,
                                     Some(&post_2r_prev),
                                     post_2r_avail,
-                                    prev_unpnl_in_avail,
+                                    post_2r_unpnl,
                                     &after,
                                     bar_open_time_ms,
                                     now_ms,
@@ -1771,15 +1781,6 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                                 )
                                 .await;
                             }
-                        }
-                    } else if !epoch_stale(state, expected_epoch) {
-                        let mut paper = state.paper_portfolio.write().await;
-                        if !epoch_stale(state, expected_epoch) {
-                            paper.restore_position_snapshot_preserving_2r_with_unpnl(
-                                &post_2r_prev,
-                                post_2r_avail,
-                                prev_unpnl_in_avail,
-                            );
                         }
                     }
                 }
@@ -1926,13 +1927,28 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                 .await
             {
                 Ok(r) => {
+                    if !epoch_stale(state, expected_epoch) {
+                        let mut paper = state.paper_portfolio.write().await;
+                        if !epoch_stale(state, expected_epoch) {
+                            paper.apply_testnet_2r_reduce_fill(
+                                sym,
+                                prev,
+                                prev_available_margin,
+                                prev_unpnl_in_avail,
+                                r.executed_qty,
+                                r.avg_price,
+                                spec,
+                                now_ms,
+                            );
+                        }
+                    }
                     state
                         .append_strategy_log(
                             "INFO",
                             sym,
                             format!(
-                                "Testnet 2R 减半平仓并更新保本止损: orderId={}, stopId={}, reduceQty={}",
-                                r.entry_order_id, r.stop_order_id.map_or_else(|| "-".into(), |id| id.to_string()), r.executed_qty
+                                "Testnet 2R 减半平仓并更新保本止损: orderId={}, stopId={}, reduceQty={}, avgPrice={:.4}",
+                                r.entry_order_id, r.stop_order_id.map_or_else(|| "-".into(), |id| id.to_string()), r.executed_qty, r.avg_price
                             ),
                         )
                         .await;
@@ -2156,6 +2172,7 @@ mod tests {
             opened_at_ms: 1_000,
             entry_fee_usdt: 0.0,
             opened_bar_open_time_ms: None,
+            ..Default::default()
         }
     }
 
@@ -2795,6 +2812,7 @@ mod tests {
                 opened_at_ms: 57 * 900_000 + 1_000,
                 entry_fee_usdt: 0.48,
                 opened_bar_open_time_ms: Some(57 * 900_000),
+                ..Default::default()
             });
             paper.mark_bar_processed("SOLUSDT", 57 * 900_000);
             paper.refresh_equity();
@@ -3408,6 +3426,7 @@ mod tests {
                 opened_at_ms: 1_000,
                 entry_fee_usdt: 0.1,
                 opened_bar_open_time_ms: Some(1_000),
+                ..Default::default()
             });
             paper.refresh_equity();
         }
@@ -3762,6 +3781,121 @@ mod tests {
         assert!(
             recorded.iter().any(|l| l.contains("type=TAKE_PROFIT_MARKET")),
             "expected TAKE_PROFIT_MARKET order placement when take_profit_price is Some: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_testnet_2r_reduce_writes_back_actual_fill_to_paper_355() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+
+                    let body = if line.contains("GET /fapi/v1/positionSide/dual") {
+                        r#"{"dualSidePosition":false}"#
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        r#"{"code":200,"msg":"success"}"#
+                    } else if line.contains("type=STOP_MARKET") {
+                        r#"{"orderId":9202}"#
+                    } else if line.contains("type=TAKE_PROFIT_MARKET") {
+                        r#"{"orderId":9203}"#
+                    } else if line.contains("reduceOnly=true") {
+                        // Actual Testnet partial fill differs from tentative paper estimate (0.048 @ 112.5 vs 0.050 @ 110.0)
+                        r#"{"orderId":9201,"status":"FILLED","executedQty":"0.048","avgPrice":"112.5"}"#
+                    } else {
+                        r#"{"orderId":9204,"status":"FILLED","executedQty":"0.048","avgPrice":"112.5"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("in-memory"));
+        {
+            let mut cfg = state.strategy_config.write().await;
+            cfg.auto_enabled = true;
+            cfg.mode = ExecutionMode::BinanceTestnet;
+        }
+        let mut prev_pos = sample_position("BTCUSDT");
+        prev_pos.entry_price = 100.0;
+        prev_pos.mark_price = 110.0;
+        prev_pos.initial_stop = 95.0;
+        prev_pos.stop_price = 95.0;
+        prev_pos.qty = 0.100;
+        prev_pos.leverage = 5;
+        prev_pos.margin_used_usdt = 2.0;
+        prev_pos.entry_fee_usdt = 0.005;
+        prev_pos.partial_taken = false;
+
+        let mut after_pos = prev_pos.clone();
+        after_pos.qty = 0.050;
+        after_pos.margin_used_usdt = 1.0;
+        after_pos.entry_fee_usdt = 0.0025;
+        after_pos.partial_taken = true;
+        after_pos.stop_price = 100.1;
+
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.available_margin_usdt = 100.0;
+            paper.open_positions.push(after_pos);
+            paper.closed_trades.insert(
+                0,
+                bcm_strategy::SimulatedTrade {
+                    id: "paper-1".into(),
+                    symbol: "BTCUSDT".into(),
+                    side: bcm_core::PositionSideLabel::Long,
+                    entry_price: 100.0,
+                    exit_price: 110.0,
+                    qty: 0.050,
+                    leverage: 5,
+                    pnl_usdt: 0.49,
+                    pnl_pct: 49.0,
+                    fee_usdt: 0.005,
+                    close_reason: "2R 减半保本".into(),
+                    opened_at_ms: 1_000,
+                    closed_at_ms: 5_000,
+                },
+            );
+            paper.refresh_equity();
+        }
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let spec = default_symbol_trade_spec("BTCUSDT");
+
+        sync_paper_action_to_testnet(
+            &state,
+            &exec,
+            "k",
+            "s",
+            "BTCUSDT",
+            Some(&prev_pos),
+            102.0,
+            &spec,
+            900_000,
+            5_000,
+        )
+        .await;
+
+        let paper = state.paper_portfolio.read().await;
+        assert!(
+            (paper.open_positions[0].qty - 0.052).abs() < 1e-6,
+            "remaining qty must reflect actual Testnet executedQty 0.048 (0.100 - 0.048 = 0.052), got {}",
+            paper.open_positions[0].qty
+        );
+        assert!(
+            (paper.closed_trades[0].exit_price - 112.5).abs() < 1e-6
+                && (paper.closed_trades[0].qty - 0.048).abs() < 1e-6,
+            "2R closed trade must reflect actual Testnet fill 0.048 @ 112.5, got {:?}",
+            paper.closed_trades[0]
         );
     }
 }
