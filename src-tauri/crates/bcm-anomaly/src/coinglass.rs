@@ -126,6 +126,9 @@ pub struct DerivativesOverview {
     pub funding_top_negative: Vec<FundingRateRankItem>,
     pub recent_liquidations: Vec<LiquidationOrderTick>,
     pub coinglass_api_enhanced: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub coinglass_error: Option<String>,
     #[ts(type = "number")]
     pub fetched_at_ms: i64,
 }

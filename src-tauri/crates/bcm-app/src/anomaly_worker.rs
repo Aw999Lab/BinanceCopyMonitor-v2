@@ -159,18 +159,37 @@ impl AnomalyRuntimeCoordinator {
         storage: &Storage,
         batch: &[TickerTick],
     ) -> Vec<AnomalyEmission> {
-        let cfg = storage.get_anomaly_config().unwrap_or_default();
-        let mut rules = storage.list_price_alert_rules().unwrap_or_default();
-        let voice_enabled = storage
-            .load_settings()
-            .map(|s| s.voice_phone_enabled)
-            .unwrap_or(false);
+        let cfg = match storage.get_anomaly_config() {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("[bcm-app] anomaly_worker failed to load anomaly_config: {err}");
+                AnomalyRuleConfig::default()
+            }
+        };
+        let mut rules = match storage.list_price_alert_rules() {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("[bcm-app] anomaly_worker failed to load price_alert_rules: {err}");
+                Vec::new()
+            }
+        };
+        let voice_enabled = match storage.load_settings() {
+            Ok(s) => s.voice_phone_enabled,
+            Err(err) => {
+                eprintln!("[bcm-app] anomaly_worker failed to load settings: {err}");
+                false
+            }
+        };
         let (out, triggered_updates) =
             self.process_ticks_with_cfg(storage, &cfg, &mut rules, voice_enabled, batch);
 
         // UPDATE-only writeback so concurrently deleted rules are never resurrected
         for (rid, disable, ts) in triggered_updates {
-            let _ = storage.mark_price_alert_rule_triggered(&rid, disable, ts);
+            if let Err(err) = storage.mark_price_alert_rule_triggered(&rid, disable, ts) {
+                eprintln!(
+                    "[bcm-app] anomaly_worker failed to persist triggered rule '{rid}': {err}"
+                );
+            }
         }
 
         out
@@ -191,7 +210,11 @@ impl AnomalyRuntimeCoordinator {
             self.process_ticks_with_cfg(&state.storage, &cfg, &mut rules, voice_enabled, batch);
 
         if !triggered_updates.is_empty() {
-            let _ = state.mark_price_alert_rules_triggered_sync(&triggered_updates);
+            if let Err(err) = state.mark_price_alert_rules_triggered_sync(&triggered_updates) {
+                eprintln!(
+                    "[bcm-app] anomaly_worker failed to persist triggered price alert rules: {err}"
+                );
+            }
         }
 
         out
@@ -215,7 +238,9 @@ impl AnomalyRuntimeCoordinator {
             let emissions = self.engine.ingest_ticker(tick, cfg, rules);
             for mut em in emissions {
                 sanitize_phone_flag(voice_enabled, &mut em);
-                let _ = storage.append_elf_anomaly(&em.item);
+                if let Err(err) = storage.append_elf_anomaly(&em.item) {
+                    eprintln!("[bcm-app] failed to append elf_anomaly: {err}");
+                }
                 if let Some(ref rid) = em.triggered_rule_id {
                     let is_oneshot = rules
                         .iter()
@@ -236,11 +261,20 @@ impl AnomalyRuntimeCoordinator {
         storage: &Storage,
         ev: &AnomalyWsEvent,
     ) -> Option<AnomalyEmission> {
-        let cfg = storage.get_anomaly_config().unwrap_or_default();
-        let voice_enabled = storage
-            .load_settings()
-            .map(|s| s.voice_phone_enabled)
-            .unwrap_or(false);
+        let cfg = match storage.get_anomaly_config() {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("[bcm-app] anomaly_worker failed to load anomaly_config: {err}");
+                AnomalyRuleConfig::default()
+            }
+        };
+        let voice_enabled = match storage.load_settings() {
+            Ok(s) => s.voice_phone_enabled,
+            Err(err) => {
+                eprintln!("[bcm-app] anomaly_worker failed to load settings: {err}");
+                false
+            }
+        };
         self.process_ws_event_with_cfg(storage, &cfg, voice_enabled, ev)
     }
 
@@ -269,7 +303,9 @@ impl AnomalyRuntimeCoordinator {
             AnomalyWsEvent::WhaleAggTrade(tr) => self.engine.ingest_agg_trade(tr, cfg),
         }?;
         sanitize_phone_flag(voice_enabled, &mut em);
-        let _ = storage.append_elf_anomaly(&em.item);
+        if let Err(err) = storage.append_elf_anomaly(&em.item) {
+            eprintln!("[bcm-app] failed to append elf_anomaly: {err}");
+        }
         Some(em)
     }
 
@@ -285,11 +321,20 @@ impl AnomalyRuntimeCoordinator {
         current_oi_usdt: f64,
         now_ms: i64,
     ) -> Vec<AnomalyEmission> {
-        let cfg = storage.get_anomaly_config().unwrap_or_default();
-        let voice_enabled = storage
-            .load_settings()
-            .map(|s| s.voice_phone_enabled)
-            .unwrap_or(false);
+        let cfg = match storage.get_anomaly_config() {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("[bcm-app] anomaly_worker failed to load anomaly_config: {err}");
+                AnomalyRuleConfig::default()
+            }
+        };
+        let voice_enabled = match storage.load_settings() {
+            Ok(s) => s.voice_phone_enabled,
+            Err(err) => {
+                eprintln!("[bcm-app] anomaly_worker failed to load settings: {err}");
+                false
+            }
+        };
         self.process_funding_and_oi_with_cfg(
             storage,
             &cfg,
@@ -330,7 +375,9 @@ impl AnomalyRuntimeCoordinator {
         );
         for em in &mut emissions {
             sanitize_phone_flag(voice_enabled, em);
-            let _ = storage.append_elf_anomaly(&em.item);
+            if let Err(err) = storage.append_elf_anomaly(&em.item) {
+                eprintln!("[bcm-app] failed to append elf_anomaly: {err}");
+            }
         }
         emissions
     }
@@ -1113,5 +1160,68 @@ mod tests {
         let stored = storage.list_elf_anomalies(10).expect("stored");
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].timestamp_ms, now_ms);
+    }
+
+    #[test]
+    fn test_mark_price_alert_rules_triggered_sync_updates_cache_even_on_storage_error() {
+        use bcm_anomaly::{PriceAlertRule, PriceCondition};
+        use rusqlite::Connection;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("alert_db_err.sqlite3");
+        let state = AppCoreState::open_at(&db_path).expect("open state");
+        state
+            .upsert_price_alert_rule_sync(&PriceAlertRule {
+                id: "oneshot-btc".into(),
+                symbol: "BTCUSDT".into(),
+                condition: PriceCondition::CrossAbove,
+                target_price: 90_000.0,
+                note: "一次性".into(),
+                phone_call_enabled: false,
+                one_shot: true,
+                enabled: true,
+                triggered_at_ms: None,
+                created_at_ms: 1_000,
+            })
+            .expect("seed rule");
+
+        // Simulate write-side DB failure on price_alert_rules UPDATE
+        let raw_conn = Connection::open(&db_path).expect("raw sqlite");
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_rule_update BEFORE UPDATE ON price_alert_rules BEGIN SELECT RAISE(ABORT, 'disk write simulated error'); END;",
+            )
+            .expect("create trigger");
+
+        let mut coord = AnomalyRuntimeCoordinator::new();
+        let tick1 = TickerTick {
+            symbol: "BTCUSDT".into(),
+            last_price: 90_500.0,
+            open_price: 89_000.0,
+            high_price: 90_600.0,
+            low_price: 88_800.0,
+            quote_volume: 1_000_000.0,
+            event_time_ms: 2_000,
+        };
+        let em1 = coord.process_ticks_with_state(&state, &[tick1]);
+        assert!(
+            em1.iter().any(|e| e.triggered_rule_id.as_deref() == Some("oneshot-btc")),
+            "first tick should trigger rule"
+        );
+
+        let tick2 = TickerTick {
+            symbol: "BTCUSDT".into(),
+            last_price: 91_000.0,
+            open_price: 89_000.0,
+            high_price: 91_100.0,
+            low_price: 88_800.0,
+            quote_volume: 1_000_000.0,
+            event_time_ms: 3_000,
+        };
+        let em2 = coord.process_ticks_with_state(&state, &[tick2]);
+        assert!(
+            !em2.iter().any(|e| e.triggered_rule_id.as_deref() == Some("oneshot-btc")),
+            "even when DB persistence fails, in-memory cache must disable one-shot rule to prevent repeat alert storm"
+        );
     }
 }

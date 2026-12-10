@@ -277,6 +277,7 @@ dependencies = [
  "bcm-storage",
  "bcm-strategy",
  "reqwest 0.13.5",
+ "rusqlite",
  "serde",
  "serde_json",
  "tauri",

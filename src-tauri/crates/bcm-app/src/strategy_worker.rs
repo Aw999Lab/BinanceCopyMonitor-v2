@@ -54,7 +54,18 @@ pub fn spawn_meme_radar_worker(app: AppHandle, state: Arc<AppCoreState>) {
     });
 }
 
+async fn emit_strategy_state_if_present(app: Option<&AppHandle>, state: &Arc<AppCoreState>) {
+    if let Some(handle) = app {
+        let snapshot = state.get_strategy_dashboard_state().await;
+        let _ = handle.emit("strategy-state-updated", &snapshot);
+    }
+}
+
 async fn run_strategy_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
+    run_strategy_cycle_inner(Some(app), state).await;
+}
+
+pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Arc<AppCoreState>) {
     let _cycle_guard = state.strategy_cycle_lock.lock().await;
     let start_epoch = state.strategy_epoch.load(Ordering::SeqCst);
     let cfg = state.strategy_config.read().await.clone();
@@ -74,24 +85,39 @@ async fn run_strategy_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
                 "Kill Switch 已激活，自动托管已停止；请先重置模拟盘状态再重启".into(),
             )
             .await;
-        let _ = state.persist_strategy_state().await;
-        let snapshot = state.get_strategy_dashboard_state().await;
-        let _ = app.emit("strategy-state-updated", &snapshot);
+        if let Err(err) = state.persist_strategy_state().await {
+            eprintln!("[bcm-app] strategy_worker failed to persist kill-switch state: {err}");
+            state
+                .append_strategy_log(
+                    "ERROR",
+                    "SYSTEM",
+                    format!("策略 Kill Switch 状态落盘失败: {err}"),
+                )
+                .await;
+        }
+        emit_strategy_state_if_present(app, state).await;
         return;
     }
 
     let futures_client = state.futures_client().await;
-    let ai_key = state.storage.get_secret("ai_filter_api_key").ok().flatten();
-    let tn_key = state
-        .storage
-        .get_secret("binance_testnet_api_key")
-        .ok()
-        .flatten();
-    let tn_sec = state
-        .storage
-        .get_secret("binance_testnet_api_secret")
-        .ok()
-        .flatten();
+    let ai_key = match state.storage.get_secret("ai_filter_api_key") {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("[bcm-app] strategy_worker failed to decrypt ai_filter_api_key: {err}");
+            if cfg.ai_filter.enabled {
+                state
+                    .append_strategy_log(
+                        "WARN",
+                        "SYSTEM",
+                        format!("AI 过滤密钥无法解密，已降级跳过 AI 过滤（请重新保存）: {err}"),
+                    )
+                    .await;
+            }
+            None
+        }
+    };
+    let tn_key_res = state.storage.get_secret("binance_testnet_api_key");
+    let tn_sec_res = state.storage.get_secret("binance_testnet_api_secret");
 
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -100,57 +126,79 @@ async fn run_strategy_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
 
     let mut changed = false;
     let mut untracked_tn_syms = HashSet::new();
-    if cfg.mode == ExecutionMode::BinanceTestnet && !state.is_sandbox() {
-        let Some((k, s)) = tn_key.as_deref().zip(tn_sec.as_deref()) else {
-            state
-                .append_strategy_log(
-                    "WARN",
-                    "SYSTEM",
-                    "Testnet 模式已开启但尚未配置 API Key/Secret，跳过本轮自动托管".into(),
-                )
-                .await;
-            return;
-        };
-        match TestnetExecutor::new(None) {
-            Ok(exec) => match reconcile_testnet_portfolio_with_epoch(
-                state,
-                &exec,
-                k,
-                s,
-                now_ms,
-                Some(start_epoch),
-            )
-            .await
-            {
-                Ok((rec_changed, untracked)) => {
-                    if rec_changed {
-                        changed = true;
-                    }
-                    untracked_tn_syms = untracked;
+    let tn_creds: Option<(String, String)> =
+        if cfg.mode == ExecutionMode::BinanceTestnet && !state.is_sandbox() {
+            let (tn_key, tn_sec) = match (tn_key_res, tn_sec_res) {
+                (Ok(k), Ok(s)) => (k, s),
+                (Err(err), _) | (_, Err(err)) => {
+                    eprintln!("[bcm-app] strategy_worker failed to decrypt Testnet secrets: {err}");
+                    state
+                        .append_strategy_log(
+                            "ERROR",
+                            "TESTNET",
+                            format!("Testnet API 密钥无法解密（可能更换设备或主密钥已重建），本轮暂停自动托管，请重新保存密钥: {err}"),
+                        )
+                        .await;
+                    emit_strategy_state_if_present(app, state).await;
+                    return;
                 }
+            };
+            let Some((k, s)) = tn_key.zip(tn_sec) else {
+                state
+                    .append_strategy_log(
+                        "WARN",
+                        "SYSTEM",
+                        "Testnet 模式已开启但尚未配置 API Key/Secret，跳过本轮自动托管".into(),
+                    )
+                    .await;
+                emit_strategy_state_if_present(app, state).await;
+                return;
+            };
+            match TestnetExecutor::new(None) {
+                Ok(exec) => match reconcile_testnet_portfolio_with_epoch(
+                    state,
+                    &exec,
+                    &k,
+                    &s,
+                    now_ms,
+                    Some(start_epoch),
+                )
+                .await
+                {
+                    Ok((rec_changed, untracked)) => {
+                        if rec_changed {
+                            changed = true;
+                        }
+                        untracked_tn_syms = untracked;
+                    }
+                    Err(err) => {
+                        state
+                            .append_strategy_log(
+                                "ERROR",
+                                "TESTNET",
+                                format!("Testnet 账户/持仓对账失败，本轮跳过托管执行以防失步: {err}"),
+                            )
+                            .await;
+                        emit_strategy_state_if_present(app, state).await;
+                        return;
+                    }
+                },
                 Err(err) => {
                     state
                         .append_strategy_log(
                             "ERROR",
                             "TESTNET",
-                            format!("Testnet 账户/持仓对账失败，本轮跳过托管执行以防失步: {err}"),
+                            format!("Testnet 执行器初始化失败: {err}"),
                         )
                         .await;
+                    emit_strategy_state_if_present(app, state).await;
                     return;
                 }
-            },
-            Err(err) => {
-                state
-                    .append_strategy_log(
-                        "ERROR",
-                        "TESTNET",
-                        format!("Testnet 执行器初始化失败: {err}"),
-                    )
-                    .await;
-                return;
             }
-        }
-    }
+            Some((k, s))
+        } else {
+            None
+        };
 
     let open_syms: Vec<String> = {
         let paper = state.paper_portfolio.read().await;
@@ -183,8 +231,27 @@ async fn run_strategy_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
             }
         }
         // Fetch 501 candles so closed-bar slice has 500 closed bars, matching default backtest window
-        let Ok(bars) = futures_client.fetch_klines(sym, &cfg.interval, 501).await else {
-            continue;
+        let bars = match futures_client.fetch_klines(sym, &cfg.interval, 501).await {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("[bcm-app] strategy_worker fetch_klines failed for {sym}: {err}");
+                let recently_logged = {
+                    let logs = state.strategy_logs.read().await;
+                    logs.iter()
+                        .take(8)
+                        .any(|l| l.symbol == *sym && l.level == "WARN" && l.message.contains("K线获取失败"))
+                };
+                if !recently_logged {
+                    state
+                        .append_strategy_log(
+                            "WARN",
+                            sym,
+                            format!("K线获取失败，跳过本轮策略评估: {err}"),
+                        )
+                        .await;
+                }
+                continue;
+            }
         };
         if state.strategy_epoch.load(Ordering::SeqCst) != start_epoch {
             return;
@@ -196,7 +263,7 @@ async fn run_strategy_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
             &bars,
             &cfg,
             ai_key.as_deref(),
-            tn_key.as_deref().zip(tn_sec.as_deref()),
+            tn_creds.as_ref().map(|(k, s)| (k.as_str(), s.as_str())),
             None,
             now_ms,
             true,
@@ -216,10 +283,18 @@ async fn run_strategy_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
         return;
     }
     if changed {
-        let _ = state.persist_strategy_state().await;
+        if let Err(err) = state.persist_strategy_state().await {
+            eprintln!("[bcm-app] strategy_worker failed to persist strategy state: {err}");
+            state
+                .append_strategy_log(
+                    "ERROR",
+                    "SYSTEM",
+                    format!("策略状态写盘失败（重启后可能丢失最新状态）: {err}"),
+                )
+                .await;
+        }
     }
-    let snapshot = state.get_strategy_dashboard_state().await;
-    let _ = app.emit("strategy-state-updated", &snapshot);
+    emit_strategy_state_if_present(app, state).await;
 }
 
 fn epoch_stale(state: &Arc<AppCoreState>, expected_epoch: Option<u64>) -> bool {
@@ -1177,9 +1252,12 @@ pub async fn run_meme_radar_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
     if state.meme_epoch.load(Ordering::SeqCst) != start_epoch {
         return;
     }
-    let _ = state
+    if let Err(err) = state
         .apply_meme_scan_outcome(&cfg, scan_res, price_map, now_ms, Some(start_epoch))
-        .await;
+        .await
+    {
+        eprintln!("[bcm-app] meme_radar_cycle outcome error: {err}");
+    }
     let snapshot = state.get_meme_radar_dashboard_state().await;
     let _ = app.emit("meme-radar-updated", &snapshot);
 }
@@ -2241,6 +2319,53 @@ mod tests {
         assert!(
             requests.lock().unwrap().is_empty(),
             "worker resumed after kill switch must abort via incremented strategy_epoch"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_strategy_cycle_stops_and_logs_when_testnet_secret_decryption_fails() {
+        use bcm_storage::{SecretCipher, Storage, StorageError};
+
+        struct TestnetDecryptFailCipher;
+        impl SecretCipher for TestnetDecryptFailCipher {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, _ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+                Err(StorageError::SecretDecryptFailed)
+            }
+        }
+
+        let storage = Arc::new(
+            Storage::open_in_memory(Arc::new(TestnetDecryptFailCipher)).expect("in-memory"),
+        );
+        storage
+            .set_secret("binance_testnet_api_key", "tn-key")
+            .expect("seed key");
+        storage
+            .set_secret("binance_testnet_api_secret", "tn-sec")
+            .expect("seed sec");
+
+        let state = Arc::new(AppCoreState::from_storage(storage).expect("from_storage"));
+        {
+            let mut cfg = state.strategy_config.write().await;
+            cfg.auto_enabled = true;
+            cfg.mode = ExecutionMode::BinanceTestnet;
+        }
+
+        run_strategy_cycle_inner(None, &state).await;
+
+        let dash = state.get_strategy_dashboard_state().await;
+        assert!(
+            dash.logs
+                .iter()
+                .any(|l| l.level == "ERROR" && l.message.contains("无法解密")),
+            "expected ERROR log about Testnet secret decryption failure, got: {:?}",
+            dash.logs
+        );
+        assert!(
+            !dash.logs.iter().any(|l| l.message.contains("尚未配置")),
+            "must NOT misreport decrypt error as missing secret"
         );
     }
 }

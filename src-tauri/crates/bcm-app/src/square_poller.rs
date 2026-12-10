@@ -371,12 +371,50 @@ fn current_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn apply_square_seen_fallback(
+    creators: &mut [WatchedSquareCreatorRecord],
+    seen_fallback: &HashMap<String, (String, i64)>,
+) {
+    for c in creators.iter_mut() {
+        if let Some((fb_id, fb_ts)) = seen_fallback.get(&c.author_id) {
+            if fb_ts >= &c.last_seen_post_ts.unwrap_or(0) {
+                c.last_seen_post_id = Some(fb_id.clone());
+                c.last_seen_post_ts = Some(*fb_ts);
+            }
+        }
+    }
+}
+
+pub(crate) fn persist_square_seen_updates_with_fallback(
+    storage: &bcm_storage::Storage,
+    seen_fallback: &mut HashMap<String, (String, i64)>,
+    updates: &[(String, String, i64)],
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (author_id, post_id, post_ts) in updates {
+        match storage.update_watched_square_creator_seen(author_id, post_id, *post_ts) {
+            Ok(_) => {
+                seen_fallback.remove(author_id);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[bcm-app] square_poller failed to persist seen state for {author_id}: {err}"
+                );
+                seen_fallback.insert(author_id.clone(), (post_id.clone(), *post_ts));
+                errors.push(format!("{author_id}: {err}"));
+            }
+        }
+    }
+    errors
+}
+
 pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
     tauri::async_runtime::spawn(async move {
         let mut ticker = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(5),
             Duration::from_secs(30),
         );
+        let mut seen_fallback: HashMap<String, (String, i64)> = HashMap::new();
 
         loop {
             tokio::select! {
@@ -384,12 +422,18 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 _ = ticker.tick() => {}
             }
 
-            let Ok(creators) = state.storage.list_watched_square_creators() else {
-                continue;
+            let mut creators = match state.storage.list_watched_square_creators() {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("[bcm-app] square_poller failed to list watched creators: {err}");
+                    continue;
+                }
             };
             if creators.is_empty() {
+                seen_fallback.clear();
                 continue;
             }
+            apply_square_seen_fallback(&mut creators, &seen_fallback);
 
             let client = state.square_client().await;
             let p1_query = SquareFeedQuery {
@@ -458,15 +502,17 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 })
                 .collect();
             if !to_cache.is_empty() {
-                let _ = state.storage.upsert_square_cached_posts(&to_cache);
+                if let Err(err) = state.storage.upsert_square_cached_posts(&to_cache) {
+                    eprintln!("[bcm-app] square_poller failed to cache square posts: {err}");
+                }
             }
 
             let diff = detect_new_square_posts(&creators, &combined, current_epoch_ms());
-            for (author_id, post_id, post_ts) in diff.seen_updates {
-                let _ = state
-                    .storage
-                    .update_watched_square_creator_seen(&author_id, &post_id, post_ts);
-            }
+            let _ = persist_square_seen_updates_with_fallback(
+                &state.storage,
+                &mut seen_fallback,
+                &diff.seen_updates,
+            );
 
             for (ev, post) in diff.new_post_alerts {
                 let _ = app.emit("square-new-post", &post);
@@ -588,5 +634,67 @@ mod tests {
         post.body = "Watch {alpha}(560xaa036928c9c0df07d525b55ea8ee690bb5a628c1) and long {future}(EDENUSDT) now.\n\n{spot}(XRPUSDT)".into();
         let summary = summarize_post_for_alert(&post);
         assert_eq!(summary, "Watch and long $EDEN now.");
+    }
+
+    #[test]
+    fn test_square_poller_seen_write_failure_prevents_duplicate_alerts_on_next_tick() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("square_seen_err.sqlite3");
+        let storage = bcm_storage::Storage::open(
+            &db_path,
+            bcm_storage::platform_cipher_for_db(&db_path).expect("cipher"),
+        )
+        .expect("open storage");
+
+        let creator = WatchedSquareCreatorRecord {
+            author_id: "UID_CHIEF".into(),
+            username: "ChiefTrader".into(),
+            author_name: "首席操盘手".into(),
+            avatar_url: None,
+            alerts_enabled: true,
+            phone_call_enabled: true,
+            last_seen_post_id: Some("post-100".into()),
+            last_seen_post_ts: Some(1_796_000_100),
+            added_at_ms: 1_000,
+        };
+        storage
+            .upsert_watched_square_creator(&creator)
+            .expect("seed creator");
+
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_square_seen BEFORE UPDATE ON watched_square_creators BEGIN SELECT RAISE(ABORT, 'disk write simulated error'); END;",
+            )
+            .expect("create trigger");
+
+        let new_post = sample_post("post-200", "UID_CHIEF", 1_796_000_500);
+        let mut seen_fallback: HashMap<String, (String, i64)> = HashMap::new();
+
+        // Tick 1: emits 1 alert and attempts DB update, which fails -> recorded in seen_fallback
+        let mut creators_tick1 = storage.list_watched_square_creators().expect("list tick 1");
+        apply_square_seen_fallback(&mut creators_tick1, &seen_fallback);
+        let diff1 = detect_new_square_posts(
+            &creators_tick1,
+            std::slice::from_ref(&new_post),
+            1_796_000_600_000,
+        );
+        assert_eq!(diff1.new_post_alerts.len(), 1);
+        let errs = persist_square_seen_updates_with_fallback(
+            &storage,
+            &mut seen_fallback,
+            &diff1.seen_updates,
+        );
+        assert_eq!(errs.len(), 1, "DB write failure must be surfaced and logged");
+        assert!(seen_fallback.contains_key("UID_CHIEF"));
+
+        // Tick 2: DB still has stale post-100, but apply_square_seen_fallback prevents duplicate alert
+        let mut creators_tick2 = storage.list_watched_square_creators().expect("list tick 2");
+        apply_square_seen_fallback(&mut creators_tick2, &seen_fallback);
+        let diff2 = detect_new_square_posts(&creators_tick2, &[new_post], 1_796_000_630_000);
+        assert!(
+            diff2.new_post_alerts.is_empty(),
+            "in-memory seen fallback must block duplicate alerts when DB update failed"
+        );
     }
 }
