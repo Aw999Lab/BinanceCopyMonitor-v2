@@ -238,6 +238,36 @@ function Get-SandboxProcess {
     return $null
 }
 
+function Write-Utf8Atomic {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Content
+    )
+    $parent = Split-Path -Parent $Path
+    if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    $tmp = "{0}.tmp.{1}.{2}" -f $Path, $PID, ([Guid]::NewGuid().ToString("N").Substring(0, 8))
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    try {
+        [System.IO.File]::WriteAllText($tmp, $Content, $utf8NoBom)
+        $bytes = [System.IO.File]::ReadAllBytes($tmp)
+        if ($bytes.Length -eq 0 -or (@($bytes | Where-Object { $_ -eq 0 }).Count -gt 0)) {
+            throw "Refusing atomic write to ${Path}: empty or NUL bytes detected."
+        }
+        if ($Path -match '\.json$') {
+            try {
+                $null = ($Content | ConvertFrom-Json -ErrorAction Stop)
+            } catch {
+                throw "Refusing atomic JSON write to ${Path}: invalid JSON ($($_))"
+            }
+        }
+        Move-Item -LiteralPath $tmp -Destination $Path -Force
+    } finally {
+        if (Test-Path -LiteralPath $tmp) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Write-SandboxInstance {
     param(
         [string]$RepoRoot,
@@ -246,16 +276,13 @@ function Write-SandboxInstance {
         [string]$ExePath
     )
     $instPath = Get-SandboxInstancePath -RepoRoot $RepoRoot
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $instPath) | Out-Null
     $payload = [ordered]@{
         pid = $ProcessId
         port = $Port
         exe_path = $ExePath
         started_at = (Get-Date).ToUniversalTime().ToString("o")
     }
-    $instTmp = "$instPath.tmp.$PID"
-    $payload | ConvertTo-Json | Set-Content -LiteralPath $instTmp -Encoding UTF8
-    Move-Item -LiteralPath $instTmp -Destination $instPath -Force
+    Write-Utf8Atomic -Path $instPath -Content ($payload | ConvertTo-Json)
 }
 
 function Stop-SandboxProcess {
@@ -263,11 +290,19 @@ function Stop-SandboxProcess {
         [Parameter(Mandatory = $true)][string]$RepoRoot,
         [int]$Port = 9333,
         [int]$WaitSeconds = 15,
+        [int]$TargetPid = 0,
         [scriptblock]$CheckAliveOverride = $null
     )
     $targetPids = New-Object 'System.Collections.Generic.HashSet[int]'
+    if ($TargetPid -gt 0) {
+        $tpProc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+        if ($tpProc -and -not $tpProc.HasExited -and $tpProc.ProcessName -eq "binance-copy-monitor") {
+            [void]$targetPids.Add($TargetPid)
+            Stop-Process -Id $TargetPid -Force -ErrorAction SilentlyContinue
+        }
+    }
     $proc = Get-SandboxProcess -RepoRoot $RepoRoot
-    if ($proc) {
+    if ($proc -and ($Port -eq 9333 -or ($null -eq (Get-SandboxInstance -RepoRoot $RepoRoot)) -or ((Get-SandboxInstance -RepoRoot $RepoRoot).port -eq $Port))) {
         [void]$targetPids.Add([int]$proc.Id)
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     }
@@ -282,6 +317,13 @@ function Stop-SandboxProcess {
     $wvProcs = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match $wvPattern })
     foreach ($wv in $wvProcs) {
+        if ($Port -ne 9333 -and $wv.ParentProcessId) {
+            $parentCim = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f [int]$wv.ParentProcessId) -ErrorAction SilentlyContinue
+            if ($parentCim -and $parentCim.Name -eq "binance-copy-monitor.exe" -and (Test-SandboxExePath -ExecutablePath $parentCim.ExecutablePath -RepoRoot $RepoRoot)) {
+                [void]$targetPids.Add([int]$parentCim.ProcessId)
+                Stop-Process -Id ([int]$parentCim.ProcessId) -Force -ErrorAction SilentlyContinue
+            }
+        }
         [void]$targetPids.Add([int]$wv.ProcessId)
         Stop-Process -Id ([int]$wv.ProcessId) -Force -ErrorAction SilentlyContinue
     }
@@ -372,14 +414,30 @@ function Get-SandboxExeProcesses {
 function Test-AiUserLockActive {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRoot,
-        [int]$MaxAgeMinutes = 25
+        [int]$MaxAgeMinutes = 35
     )
     $lockPath = Join-Path $RepoRoot "dogfood-runs\ai-user\.ai-user.lock"
     if (-not (Test-Path -LiteralPath $lockPath)) {
         return $false
     }
+    $rawLockText = $null
+    $lastReadErr = $null
+    for ($readAttempt = 1; $readAttempt -le 3; $readAttempt++) {
+        try {
+            $rawLockText = [System.IO.File]::ReadAllText($lockPath, [System.Text.Encoding]::UTF8)
+            $lastReadErr = $null
+            break
+        } catch {
+            $lastReadErr = $_
+            if ($readAttempt -lt 3) { Start-Sleep -Milliseconds 100 }
+        }
+    }
+    if ($null -ne $lastReadErr) {
+        Write-Warning ("AI-USER-LOCK-READ-WARN (fail-closed): {0}" -f $lastReadErr)
+        return $true
+    }
     try {
-        $info = Get-Content -LiteralPath $lockPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        $info = $rawLockText | ConvertFrom-Json -ErrorAction Stop
         if (-not $info -or [string]::IsNullOrWhiteSpace([string]$info.conversationId) -or -not $info.acquiredAtUtc) {
             return $false
         }

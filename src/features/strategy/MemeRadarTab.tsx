@@ -115,9 +115,10 @@ export function MemeRadarTab({ bridge, proxyMode, onOpenNetworkSettings }: MemeR
           }
           unlisten = fn;
         },
-        () => {},
-      )
-      .catch(() => {});
+        (err) => {
+          console.warn('[bcm] onMemeRadarUpdated subscribe failed:', err);
+        },
+      );
 
     return () => {
       mounted = false;

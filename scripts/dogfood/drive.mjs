@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connectMainPage } from './lib/cdp.mjs';
+import { readJsonSafe, writeFileAtomic } from '../lib/atomic-fs.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..', '..');
@@ -61,8 +62,7 @@ async function applyPersistedViewport(page) {
 }
 
 function recordLastPerf(cmd, durationMs) {
-  fs.mkdirSync(AI_USER_DIR, { recursive: true });
-  fs.writeFileSync(
+  writeFileAtomic(
     PERF_FILE,
     JSON.stringify({ cmd, durationMs, at: new Date().toISOString() }, null, 2),
     'utf8',
@@ -241,7 +241,7 @@ try {
         deviceScaleFactor: 1,
         mobile: width <= 600,
       });
-      fs.writeFileSync(VIEWPORT_FILE, JSON.stringify({ width, height }), 'utf8');
+      writeFileAtomic(VIEWPORT_FILE, JSON.stringify({ width, height }), 'utf8');
       await page.waitForTimeout(200);
       console.log(JSON.stringify({ ok: true, width, height }));
     }
@@ -255,9 +255,7 @@ try {
         domInteractiveMs: Math.round(entry.domInteractive),
       };
     });
-    const lastAction = fs.existsSync(PERF_FILE)
-      ? JSON.parse(fs.readFileSync(PERF_FILE, 'utf8'))
-      : null;
+    const lastAction = readJsonSafe(PERF_FILE, null);
     console.log(JSON.stringify({ ok: true, navigation: nav, lastAction }));
   } else {
     throw new Error(`Unknown drive command: ${cmd}`);

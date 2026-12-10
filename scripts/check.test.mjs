@@ -336,7 +336,7 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
     }
   }, 60000);
 
-  it('resolves SCCACHE_BASEDIRS for linked worktrees and includes bcm-app when -Fast scopes leaf crates', () => {
+  it('resolves SCCACHE_BASEDIRS for linked worktrees and wires Resolve-RustAffectedCrates into -Fast', () => {
     const tmpBase = makeTmpBase('bcm-check-sccache-');
     try {
       const mainRepo = path.join(tmpBase, 'repo-main');
@@ -366,11 +366,38 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
       expect(parsed.preset).toBeNull();
 
       const checkPs1Text = fs.readFileSync(CHECK_PS1, 'utf8');
-      expect(checkPs1Text).toContain("crateSet.Add('bcm-app')");
-      expect(checkPs1Text).toContain("'bcm-anomaly'");
+      expect(checkPs1Text).toContain('Resolve-RustAffectedCrates');
       expect(checkPs1Text).toContain('Resolve-SccacheBaseDirs');
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   }, 30000);
+
+  it('computes transitive reverse crate dependencies for -Fast so non-leaf crates test downstream dependents (#347)', () => {
+    const psCmd = `
+      $ErrorActionPreference = 'Stop';
+      . '${escapePsSingleQuote(CHECK_ENV_PS1)}';
+      $repo = '${escapePsSingleQuote(path.resolve(SCRIPTS_DIR, '..'))}';
+      $anom = @(Resolve-RustAffectedCrates -RepoRoot $repo -ChangedCrates @('bcm-anomaly')) -join ',';
+      $strat = @(Resolve-RustAffectedCrates -RepoRoot $repo -ChangedCrates @('bcm-strategy')) -join ',';
+      $app = @(Resolve-RustAffectedCrates -RepoRoot $repo -ChangedCrates @('bcm-app')) -join ',';
+      "$anom|$strat|$app"
+    `;
+    const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+    expect(res.status, res.stderr || res.stdout).toBe(0);
+    const [anom, strat, app] = (res.stdout || '').trim().split('|');
+    expect(anom.split(',')).toEqual([
+      'bcm-anomaly',
+      'bcm-app',
+      'bcm-binance',
+      'bcm-notify',
+      'bcm-storage',
+      'bcm-strategy',
+    ]);
+    expect(strat.split(',')).toEqual(['bcm-app', 'bcm-strategy']);
+    expect(app.split(',')).toEqual(['bcm-app']);
+  });
 });

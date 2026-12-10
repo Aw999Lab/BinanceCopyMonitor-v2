@@ -73,6 +73,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
           Copy-Item "src-tauri/target/$($env:RUST_TARGET)/release/binance-copy-monitor.exe" "dist-release/BinanceCopyMonitor-v2-windows-$($env:TARGET_ARCH).exe"
           $setup = Get-ChildItem "src-tauri/target/$($env:RUST_TARGET)/release/bundle/nsis/*.exe" | Select-Object -First 1
+          if ($null -eq $setup) { throw "Missing NSIS setup installer (*.exe)" }
           Copy-Item $setup.FullName "dist-release/BinanceCopyMonitor-v2-windows-$($env:TARGET_ARCH)-setup.exe"
           $sig = Get-ChildItem "src-tauri/target/$($env:RUST_TARGET)/release/bundle/nsis/*.exe.sig" | Select-Object -First 1
           if ($null -eq $sig) { throw "Missing NSIS updater signature (.exe.sig)" }
@@ -85,12 +86,35 @@ jobs:
           ./scripts/smoke-launch.ps1 -Exe "dist-release/BinanceCopyMonitor-v2-windows-amd64.exe" -Seconds 15 -CheckSecondInstance
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Run Windows amd64 Sandbox CDP Smoke Check
+      - name: Run Windows amd64 Strict Sandbox CDP Smoke Check (Zero Blank-Screen Gate)
         if: matrix.arch == 'amd64'
         shell: pwsh
         run: |
-          ./scripts/dogfood/launch-smoke.ps1 -Sandbox -Exe "dist-release/BinanceCopyMonitor-v2-windows-amd64.exe" -Seconds 15 -CdpBestEffort -StopAfterSmoke -Port 9334
+          ./scripts/dogfood/launch-smoke.ps1 -Sandbox -Exe "dist-release/BinanceCopyMonitor-v2-windows-amd64.exe" -Seconds 15 -StopAfterSmoke -Port 9334
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Windows amd64 NSIS Installer Silent Install & Smoke Launch
+        if: matrix.arch == 'amd64'
+        shell: pwsh
+        run: |
+          $setupPath = (Resolve-Path -LiteralPath "dist-release/BinanceCopyMonitor-v2-windows-amd64-setup.exe").Path
+          $instProc = Start-Process -FilePath $setupPath -ArgumentList "/S" -Wait -PassThru
+          if ($instProc.ExitCode -ne 0) {
+            throw "NSIS silent install failed with exit code $($instProc.ExitCode)"
+          }
+          $installedExe = Join-Path $env:LOCALAPPDATA "BCM Terminal\binance-copy-monitor.exe"
+          if (-not (Test-Path -LiteralPath $installedExe)) {
+            throw "NSIS installed executable missing at $installedExe"
+          }
+          try {
+            ./scripts/dogfood/launch-smoke.ps1 -Sandbox -Exe $installedExe -Seconds 12 -StopAfterSmoke -Port 9335
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            $uninstaller = Join-Path $env:LOCALAPPDATA "BCM Terminal\uninstall.exe"
+            if (Test-Path -LiteralPath $uninstaller) {
+              Start-Process -FilePath $uninstaller -ArgumentList "/S" -Wait | Out-Null
+            }
+          }
 
       - name: Note Windows arm64 Smoke Scope
         if: matrix.arch == 'arm64'
@@ -134,7 +158,7 @@ jobs:
 
       - run: npm ci
 
-      - name: Build macOS DMG & App Archive
+      - name: Build, Sign & Package macOS App, DMG, Zip, and Updater Archive
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -150,21 +174,34 @@ jobs:
             exit 1
           fi
           VER="${RAW_REF#v}"
-          CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1], bundle: {createUpdaterArtifacts: true}}))' "$VER")
-          npx tauri build --target "$RUST_TARGET" --bundles dmg,app -c "$CFG_JSON"
+          CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1]}))' "$VER")
+          npx tauri build --target "$RUST_TARGET" --bundles app -c "$CFG_JSON"
           mkdir -p dist-release
-          DMG_FILE=$(ls "src-tauri/target/$RUST_TARGET/release/bundle/dmg/"*.dmg | head -n 1)
-          cp "$DMG_FILE" "dist-release/BinanceCopyMonitor-v2-darwin-$TARGET_ARCH.dmg"
-          TAR_FILE=$(ls "src-tauri/target/$RUST_TARGET/release/bundle/macos/"*.app.tar.gz | head -n 1)
-          SIG_FILE=$(ls "src-tauri/target/$RUST_TARGET/release/bundle/macos/"*.app.tar.gz.sig | head -n 1)
-          test -f "$TAR_FILE" && test -f "$SIG_FILE"
-          cp "$TAR_FILE" "dist-release/BinanceCopyMonitor-v2-darwin-$TARGET_ARCH.app.tar.gz"
-          cp "$SIG_FILE" "dist-release/BinanceCopyMonitor-v2-darwin-$TARGET_ARCH.app.tar.gz.sig"
+
+          MACOS_BUNDLE_DIR="src-tauri/target/$RUST_TARGET/release/bundle/macos"
+          APP_BUNDLE=$(ls -d "$MACOS_BUNDLE_DIR/"*.app | head -n 1)
+          test -d "$APP_BUNDLE"
+          APP_NAME=$(basename "$APP_BUNDLE")
+
+          # Ad-hoc sign BEFORE creating .dmg, .zip, and .app.tar.gz so every shipped bundle has valid signatures
+          codesign --force --deep --sign - "$APP_BUNDLE"
+          codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+
+          TAR_OUT="$GITHUB_WORKSPACE/dist-release/BinanceCopyMonitor-v2-darwin-$TARGET_ARCH.app.tar.gz"
+          tar -C "$MACOS_BUNDLE_DIR" -czf "$TAR_OUT" "$APP_NAME"
+          npx tauri signer sign --app-version "$VER" "$TAR_OUT"
+          test -s "$TAR_OUT.sig"
+
           (
-            cd "src-tauri/target/$RUST_TARGET/release/bundle/macos"
-            codesign --force --deep --sign - *.app || true
-            zip -qry "$GITHUB_WORKSPACE/dist-release/BinanceCopyMonitor-v2-darwin-$TARGET_ARCH.zip" *.app
+            cd "$MACOS_BUNDLE_DIR"
+            zip -qry "$GITHUB_WORKSPACE/dist-release/BinanceCopyMonitor-v2-darwin-$TARGET_ARCH.zip" "$APP_NAME"
           )
+
+          DMG_STAGE=$(mktemp -d)
+          cp -R "$APP_BUNDLE" "$DMG_STAGE/$APP_NAME"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "BCM Terminal" -srcfolder "$DMG_STAGE" -ov -format UDZO "$GITHUB_WORKSPACE/dist-release/BinanceCopyMonitor-v2-darwin-$TARGET_ARCH.dmg"
+          rm -rf "$DMG_STAGE"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -286,6 +323,16 @@ jobs:
           workspaces: "src-tauri -> target"
           key: android-arm64
 
+      - name: Cache Gradle caches & wrapper
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: release-gradle-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock', 'package-lock.json') }}
+          restore-keys: |
+            release-gradle-${{ runner.os }}-
+
       - run: npm ci
 
       - name: Initialize & Build Signed Android arm64 APK
@@ -294,7 +341,8 @@ jobs:
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
-          REQUIRE_ANDROID_KEYSTORE: ${{ vars.REQUIRE_ANDROID_KEYSTORE }}
+          REQUIRE_ANDROID_KEYSTORE: ${{ startsWith(github.ref, 'refs/tags/v') && (vars.REQUIRE_ANDROID_KEYSTORE != 'false' && 'true' || 'false') || (vars.REQUIRE_ANDROID_KEYSTORE || 'false') }}
+          GITHUB_REF: ${{ github.ref }}
           RAW_REF: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
@@ -307,10 +355,19 @@ jobs:
           VER="${RAW_REF#v}"
           CFG_JSON=$(node -e 'console.log(JSON.stringify({version: process.argv[1]}))' "$VER")
           npx tauri android init --ci --skip-targets-install
-          npx tauri android build --apk --target aarch64 --ci -c "$CFG_JSON"
-          RAW_APK=$(find src-tauri -type f -name "*-release*.apk" | head -n 1)
-          test -n "$RAW_APK"
-          bash scripts/sign-android-apk.sh "$RAW_APK" "dist-release/BinanceCopyMonitor-v2-android-arm64.apk" "dist-release/android-signing-mode.txt"
+          for attempt in 1 2 3; do
+            if npx tauri android build --apk --target aarch64 --ci -c "$CFG_JSON"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::tauri android build failed after 3 attempts" >&2
+              exit 1
+            fi
+            SLEEP_SEC=$((attempt * 15))
+            echo "tauri android build attempt $attempt failed; retrying in ${SLEEP_SEC}s..."
+            sleep "$SLEEP_SEC"
+          done
+          bash scripts/sign-android-apk.sh "" "dist-release/BinanceCopyMonitor-v2-android-arm64.apk" "dist-release/android-signing-mode.txt"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -332,13 +389,8 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Download all platform artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: Generate Updater Manifest (latest.json)
+      - name: Resolve Release Tag
+        id: meta
         env:
           RAW_REF: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
@@ -349,7 +401,20 @@ jobs:
             echo "Invalid release tag: $RAW_REF" >&2
             exit 1
           fi
-          node scripts/generate-updater-manifest.mjs --dir release-assets --tag "$RAW_REF" --out release-assets/latest.json
+          echo "tag=$RAW_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate Updater Manifest (latest.json)
+        env:
+          RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          node scripts/generate-updater-manifest.mjs --dir release-assets --tag "$RESOLVED_TAG" --out release-assets/latest.json
 
       - name: Generate SHA256SUMS
         run: |
@@ -365,22 +430,19 @@ jobs:
           path: release-assets/*
 
       - name: Generate Simplified Chinese Release Notes
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
-          RAW_REF: ${{ github.ref_name }}
+          RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          if [[ ! "$RAW_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Invalid release tag: $RAW_REF" >&2
-            exit 1
-          fi
-          node scripts/generate-release-notes.mjs --dir release-assets --tag "$RAW_REF" --out release-notes.md
+          node scripts/generate-release-notes.mjs --dir release-assets --tag "$RESOLVED_TAG" --out release-notes.md
           cat release-notes.md
 
-      - name: Publish GitHub Release (on tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ github.event_name == 'workflow_dispatch' }}
           body_path: release-notes.md
           generate_release_notes: false
           files: |

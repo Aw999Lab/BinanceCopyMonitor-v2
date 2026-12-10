@@ -394,7 +394,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       }
     } catch (err) {
       if (savedAny) {
-        await refreshSecrets().catch(() => {});
+        await refreshSecrets().catch((refreshErr) => {
+          console.warn('[bcm] refreshSecrets after WxPusher error failed:', refreshErr);
+        });
       }
       setFeedbackMsg(`保存 WxPusher 配置失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     }
@@ -436,7 +438,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
       setFeedbackMsg(`个人只读 Binance API 密钥已通过 ${backend} 加密保存${switchHint}`);
     } catch (err) {
       if (savedAny) {
-        await refreshSecrets().catch(() => {});
+        await refreshSecrets().catch((refreshErr) => {
+          console.warn('[bcm] refreshSecrets after readonly API error failed:', refreshErr);
+        });
       }
       setFeedbackMsg(`保存只读 API 密钥失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     }
@@ -456,7 +460,9 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
         setFeedbackMsg('已清除个人只读 API 密钥并关闭仓位对照开关');
       }
     } catch (err) {
-      await refreshSecrets().catch(() => {});
+      await refreshSecrets().catch((refreshErr) => {
+        console.warn('[bcm] refreshSecrets after clear readonly API error failed:', refreshErr);
+      });
       setFeedbackMsg(`清除个人 API 密钥失败：${formatUserErrorZh(err, { proxyMode: latestSettingsRef.current.proxy_mode })}`);
     }
   };

@@ -50,9 +50,7 @@ if (Test-Path -LiteralPath $lockFile) {
     }
 }
 
-$lockTmp = "$lockFile.tmp.$PID"
-Set-Content -LiteralPath $lockTmp -Value "$PID" -Encoding ASCII
-Move-Item -LiteralPath $lockTmp -Destination $lockFile -Force
+Write-Utf8Atomic -Path $lockFile -Content "$PID"
 $startedFresh = $false
 $sandboxUnsupported = $false
 try {
@@ -95,9 +93,13 @@ try {
     } elseif ([string]::IsNullOrWhiteSpace($exePath)) {
         $stateFile = Join-Path $RunsRoot ($(if ($useSandbox) { "sandbox.json" } else { "installed.json" }))
         if (Test-Path $stateFile) {
-            $st = Get-Content $stateFile -Raw | ConvertFrom-Json
-            if (-not $Tag -and $st.tag) { $targetTag = [string]$st.tag }
-            if ($st.exe_path -and (Test-Path $st.exe_path -PathType Leaf)) { $exePath = [string]$st.exe_path }
+            try {
+                $st = Get-Content $stateFile -Raw | ConvertFrom-Json
+                if (-not $Tag -and $st.tag) { $targetTag = [string]$st.tag }
+                if ($st.exe_path -and (Test-Path $st.exe_path -PathType Leaf)) { $exePath = [string]$st.exe_path }
+            } catch {
+                Write-Warning ("Corrupted state file {0}; ignoring cached path ({1})" -f $stateFile, $_)
+            }
         }
         if ([string]::IsNullOrWhiteSpace($exePath) -and -not $useSandbox) {
             foreach ($dirName in @("BCM Terminal", "Binance")) {
@@ -169,8 +171,8 @@ try {
             pageErrors = @()
             scenarios = @()
         }
-        $failReport | ConvertTo-Json -Depth 6 | Set-Content -Path $reportPath -Encoding UTF8
-        @(
+        Write-Utf8Atomic -Path $reportPath -Content ($failReport | ConvertTo-Json -Depth 6)
+        $failSummary = @(
             "# Dogfood Run ``$RunId``",
             "",
             "- **Version**: ``$targetTag``",
@@ -180,7 +182,8 @@ try {
             "``````text",
             $smokeOutput.Trim(),
             "``````"
-        ) -join "`n" | Set-Content -Path $summaryPath -Encoding UTF8
+        ) -join "`n"
+        Write-Utf8Atomic -Path $summaryPath -Content ($failSummary + "`n")
 
         if (-not $SkipFileIssues) {
             Write-Host "==> [4/4] Filing/updating GitHub Issue for launch failure..." -ForegroundColor Yellow
@@ -205,14 +208,15 @@ try {
                 pageErrors = @()
                 scenarios = @()
             }
-            $unsupReport | ConvertTo-Json -Depth 4 | Set-Content -Path $reportPath -Encoding UTF8
-            @(
+            Write-Utf8Atomic -Path $reportPath -Content ($unsupReport | ConvertTo-Json -Depth 4)
+            $unsupSummary = @(
                 "# Dogfood Run ``$RunId``",
                 "",
                 "- **Version**: ``$targetTag``",
                 "- **Status**: **SANDBOX-UNSUPPORTED**",
                 "- **Note**: Release lacks ``试用分身`` sandbox support; skipped scenarios without filing issues."
-            ) -join "`n" | Set-Content -Path $summaryPath -Encoding UTF8
+            ) -join "`n"
+            Write-Utf8Atomic -Path $summaryPath -Content ($unsupSummary + "`n")
             exit 0
         }
     }
@@ -241,9 +245,11 @@ try {
             consoleErrors = @()
         }
         $repObj.scenarios = @($repObj.scenarios) + @($aliveEntry)
-        $repObj | ConvertTo-Json -Depth 10 | Set-Content -Path $reportPath -Encoding UTF8
+        Write-Utf8Atomic -Path $reportPath -Content ($repObj | ConvertTo-Json -Depth 10)
         if (Test-Path $summaryPath) {
-            Add-Content -Path $summaryPath -Value "| app-alive-after-scenarios | failed | 0ms | **Sandbox process exited during/after scenarios** |" -Encoding UTF8
+            $existingSummary = Get-Content -LiteralPath $summaryPath -Raw -ErrorAction SilentlyContinue
+            $appendLine = "| app-alive-after-scenarios | failed | 0ms | **Sandbox process exited during/after scenarios** |`n"
+            Write-Utf8Atomic -Path $summaryPath -Content ("$existingSummary" + $appendLine)
         }
         $scExit = 1
     }
@@ -279,7 +285,7 @@ try {
                     $st = (Get-Content -LiteralPath $repFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json).status
                     $isPassed = ($st -eq "passed")
                 } catch {
-                    Write-Warning ("DOGFOOD-REPORT-PARSE-WARN ({0}): {1}" -f $repFile, $_)
+                    Write-Warning ("Failed to parse {0} during cleanup: {1}" -f $repFile, $_)
                 }
             }
             if ($isPassed) {
@@ -295,7 +301,7 @@ try {
             }
         }
     } catch {
-        Write-Warning ("DOGFOOD-PRUNE-WARN: {0}" -f $_)
+        Write-Warning ("Failed to prune expired dogfood-runs directories: {0}" -f $_)
     }
     if (Test-Path -LiteralPath $lockFile) {
         $owner = (Get-Content -LiteralPath $lockFile -Raw -ErrorAction SilentlyContinue)

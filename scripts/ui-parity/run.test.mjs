@@ -12,6 +12,18 @@ describe('ui-parity runner isolation and error classification (#316)', () => {
     const parsed = parseArgs(['--pages', 'futures', '--port', '49123']);
     expect(parsed.port).toBe(49123);
 
+    const parsedMulti = parseArgs(['--pages', 'futures,square', '--viewport', 'desktop', '--out', 'custom-out', '--port', '49124']);
+    expect(parsedMulti.pages).toEqual(['futures', 'square']);
+    expect(parsedMulti.viewport).toBe('desktop');
+    expect(parsedMulti.port).toBe(49124);
+    expect(parsedMulti.outDir.endsWith('custom-out')).toBe(true);
+
+    // Flag value resembling another flag token must be skipped after being consumed
+    const parsedStep = parseArgs(['--out', '--port', '--viewport', 'mobile']);
+    expect(parsedStep.outDir.endsWith('--port')).toBe(true);
+    expect(parsedStep.port).toBe(0);
+    expect(parsedStep.viewport).toBe('mobile');
+
     const parsedDefault = parseArgs(['--pages', 'futures']);
     expect(parsedDefault.port).toBe(0);
   });

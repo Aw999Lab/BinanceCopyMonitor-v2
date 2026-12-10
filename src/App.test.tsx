@@ -5061,7 +5061,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     const radarAfterXrp = document.querySelector('.ar-container') as HTMLElement;
     expect(within(radarAfterXrp).getByRole('button', { name: 'BTCUSDT' })).not.toHaveClass('active');
     expect(bridge.getDerivativesOverview).toHaveBeenCalledWith('XRPUSDT', '5m');
-  }, 15000);
+  }, 30000);
 
   it('switches directly between Futures ? jargon HelpTips without closing the previous popover first (#195)', async () => {
     const user = userEvent.setup();

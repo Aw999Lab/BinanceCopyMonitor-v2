@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { writeFileAtomic } from './lib/atomic-fs.mjs';
 
 export const DEFAULT_REPO = 'Aw999Lab/bcm-terminal';
 
@@ -59,7 +60,7 @@ export function buildUpdaterManifest({
 
   return {
     version,
-    notes: notes || `BinanceCopyMonitor-v2 ${tag} 线上更新发布（升级后本地配置与数据库完整保留）`,
+    notes: notes || `BCM Terminal ${tag} 线上更新发布（升级后本地配置与数据库完整保留）`,
     pub_date: pubDate,
     platforms,
   };
@@ -87,6 +88,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     rawTag,
     repo: args.repo || process.env.GITHUB_REPOSITORY || DEFAULT_REPO,
   });
-  fs.writeFileSync(outPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  writeFileAtomic(outPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   console.log(`Generated ${outPath} for ${manifest.version} (${Object.keys(manifest.platforms).join(', ')})`);
 }

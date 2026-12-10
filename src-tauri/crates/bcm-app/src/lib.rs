@@ -541,7 +541,7 @@ pub(crate) fn build_desktop_alert_overlay_window(
         "alert-overlay",
         tauri::WebviewUrl::App("index.html#alert-overlay".into()),
     )
-    .title("BCM Terminal Signal")
+    .title("BCM Terminal 信号弹窗")
     .inner_size(
         commands::ALERT_OVERLAY_LOGICAL_WIDTH,
         commands::ALERT_OVERLAY_LOGICAL_HEIGHT,

@@ -14,7 +14,8 @@ pub use square_api::*;
 
 pub use endpoints::{
     current_system_proxy_signature, validate_proxy_mode, EgressCooldownRegistry, EndpointPool,
-    ProxyHttpClients, SharedProxyHttpClient, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
+    ProxyHttpClients, SharedProxyHttpClient, CLIENT_USER_AGENT, DEFAULT_BAPI_ENDPOINTS,
+    DEFAULT_FAPI_ENDPOINTS, HTTP_BROWSER_USER_AGENT,
 };
 pub use ws_ticker::{
     build_futures_market_ws_urls, build_futures_public_ws_urls, parse_anomaly_ws_frame,

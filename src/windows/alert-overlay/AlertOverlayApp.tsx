@@ -27,7 +27,9 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
           s.theme === 'Light' ? 'light' : 'dark',
         );
       })
-      .catch(() => {});
+      .catch((err) => {
+        console.warn('[bcm] alert-overlay getSettings failed:', err);
+      });
 
     void bridge
       .onSettingsUpdated?.((s) => {
@@ -46,9 +48,10 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
             unlistenSettingsUpdated = fn;
           }
         },
-        () => {},
-      )
-      ?.catch(() => {});
+        (err) => {
+          console.warn('[bcm] alert-overlay onSettingsUpdated subscribe failed:', err);
+        },
+      );
 
     void bridge
       .onAlertEvent((ev) => {
@@ -62,9 +65,10 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
             unlistenAlerts = fn;
           }
         },
-        () => {},
-      )
-      .catch(() => {});
+        (err) => {
+          console.warn('[bcm] alert-overlay onAlertEvent subscribe failed:', err);
+        },
+      );
 
     void bridge
       .onAlertToastSilentUpdate((ev) => {
@@ -78,9 +82,10 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
             unlistenSilentAlerts = fn;
           }
         },
-        () => {},
-      )
-      .catch(() => {});
+        (err) => {
+          console.warn('[bcm] alert-overlay onAlertToastSilentUpdate subscribe failed:', err);
+        },
+      );
 
     return () => {
       mounted = false;
@@ -105,7 +110,11 @@ export function AlertOverlayApp({ bridge = defaultBridge }: { bridge?: BcmBridge
     <SignalToast
       event={fallbackAlert}
       standalone
-      onDismiss={() => void bridge.dismissOverlay().catch(() => {})}
+      onDismiss={() =>
+        void bridge.dismissOverlay().catch((err) => {
+          console.warn('[bcm] alert-overlay dismissOverlay failed:', err);
+        })
+      }
     />
   );
 }

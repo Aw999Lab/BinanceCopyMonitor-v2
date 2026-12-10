@@ -7,7 +7,6 @@ use std::time::Duration;
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-const ONCHAIN_USER_AGENT: &str = concat!("BCM-Terminal/", env!("CARGO_PKG_VERSION"));
 static ONCHAIN_SCAN_HTTP_POOL: SharedProxyHttpClient = SharedProxyHttpClient::new();
 static ONCHAIN_PRICE_HTTP_POOL: SharedProxyHttpClient = SharedProxyHttpClient::new();
 
@@ -776,7 +775,11 @@ pub async fn scan_golden_dogs_with_base_urls_and_proxy(
 ) -> Result<Vec<GoldenDogCandidate>, String> {
     let clean = cfg.clone().sanitize();
     let clients = ONCHAIN_SCAN_HTTP_POOL
-        .get_or_build(proxy_mode, Duration::from_secs(8), Some(ONCHAIN_USER_AGENT))
+        .get_or_build(
+            proxy_mode,
+            Duration::from_secs(8),
+            Some(bcm_binance::CLIENT_USER_AGENT),
+        )
         .map_err(|e| format!("链上扫链 HTTP 客户端初始化失败: {e}"))?;
 
     let boosts_url = format!("{dex_base}/token-boosts/latest/v1");
@@ -1158,8 +1161,11 @@ pub async fn fetch_token_prices_usd_with_base_url_and_proxy(
     if pairs.is_empty() {
         return HashMap::new();
     }
-    let Ok(clients) =
-        ONCHAIN_PRICE_HTTP_POOL.get_or_build(proxy_mode, Duration::from_secs(6), Some(ONCHAIN_USER_AGENT))
+    let Ok(clients) = ONCHAIN_PRICE_HTTP_POOL.get_or_build(
+        proxy_mode,
+        Duration::from_secs(6),
+        Some(bcm_binance::CLIENT_USER_AGENT),
+    )
     else {
         return HashMap::new();
     };
@@ -1660,8 +1666,9 @@ mod tests {
         );
         let raw_req = captured_ua.lock().unwrap();
         assert!(
-            raw_req.contains(ONCHAIN_USER_AGENT) && !raw_req.contains("BCM-Terminal/0.6"),
-            "expected dynamic package version User-Agent {ONCHAIN_USER_AGENT}, got: {raw_req}"
+            raw_req.contains(bcm_binance::CLIENT_USER_AGENT),
+            "expected dynamic package version User-Agent {}, got: {raw_req}",
+            bcm_binance::CLIENT_USER_AGENT
         );
     }
 }

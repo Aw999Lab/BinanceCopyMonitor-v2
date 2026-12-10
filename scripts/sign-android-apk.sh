@@ -6,7 +6,18 @@ OUT_APK="${2:-dist-release/BinanceCopyMonitor-v2-android-arm64.apk}"
 MODE_OUT="${3:-dist-release/android-signing-mode.txt}"
 
 if [ -z "$RAW_APK" ]; then
-  RAW_APK=$(find src-tauri -type f -name "*-release*.apk" | head -n 1 || true)
+  RAW_APK=$(
+    find src-tauri -type f -name "*-release*.apk" 2>/dev/null \
+      | LC_ALL=C sort \
+      | awk '
+          /arm64-v8a|aarch64/ { print "1 " $0; next }
+          /universal/ { print "2 " $0; next }
+          { print "3 " $0 }
+        ' \
+      | LC_ALL=C sort \
+      | head -n 1 \
+      | cut -d' ' -f2- || true
+  )
 fi
 if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
   echo "::error::未找到待签名的 Android release APK 文件。" >&2
@@ -38,7 +49,13 @@ HAS_B64="${ANDROID_KEYSTORE_BASE64:-}"
 HAS_KS_PASS="${ANDROID_KEYSTORE_PASS:-}"
 HAS_KEY_PASS="${ANDROID_KEY_PASS:-}"
 KEY_ALIAS="${ANDROID_KEY_ALIAS:-bcm}"
-REQUIRE_PERSISTENT="${REQUIRE_ANDROID_KEYSTORE:-false}"
+if [ -n "${REQUIRE_ANDROID_KEYSTORE:-}" ]; then
+  REQUIRE_PERSISTENT="${REQUIRE_ANDROID_KEYSTORE}"
+elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+  REQUIRE_PERSISTENT="true"
+else
+  REQUIRE_PERSISTENT="false"
+fi
 
 if [ -n "$HAS_B64" ]; then
   if [ -z "$HAS_KS_PASS" ]; then
@@ -85,7 +102,7 @@ else
     -validity 10000 \
     -storepass "$KS_PASS_VALUE" \
     -keypass "$KEY_PASS_VALUE" \
-    -dname "CN=BinanceCopyMonitor,O=Aw999Lab,C=US"
+    -dname "CN=BCM Terminal,O=Aw999Lab,C=US"
   SIGNING_MODE="ephemeral"
 fi
 

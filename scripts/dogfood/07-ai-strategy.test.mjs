@@ -12,6 +12,7 @@ function createFakePage({
     click: vi.fn(async () => {}),
   };
   const memeBtn = {
+    waitFor: vi.fn(async () => {}),
     isVisible: vi.fn(async () => true),
     click: vi.fn(async () => {
       subTab = 'meme';
@@ -22,15 +23,27 @@ function createFakePage({
       subTab = 'quant';
     }),
   };
+  const makeBtn = (opts = {}) => ({
+    waitFor: vi.fn(async () => {}),
+    isVisible: vi.fn(async () => true),
+    isDisabled: vi.fn(async () => Boolean(opts.disabled)),
+    click: vi.fn(async () => {}),
+    first() { return this; },
+  });
 
   return {
+    getByLabel: vi.fn(() => ({
+      isVisible: vi.fn(async () => true),
+      selectOption: vi.fn(async () => {}),
+    })),
     getByRole: vi.fn((_role, opts) => {
       const name = opts?.name;
-      if (name === 'AI 策略') return { click: vi.fn(async () => {}) };
+      if (name === 'AI 策略') return makeBtn();
       if (name instanceof RegExp && name.test('拉取币安实盘 K 线并对比 5 套策略')) return compareBtn;
       if (name instanceof RegExp && name.test('链上 P 小将 · 枯坐抓金狗')) return memeBtn;
       if (name instanceof RegExp && name.test('合约量化 & 事件驱动')) return quantBtn;
-      return { waitFor: vi.fn(async () => {}), click: vi.fn(async () => {}) };
+      if (name === '高危禁止冲') return makeBtn({ disabled: true });
+      return makeBtn();
     }),
     getByText: vi.fn(() => ({
       waitFor: vi.fn(async () => {}),
@@ -39,6 +52,9 @@ function createFakePage({
     locator: vi.fn((sel) => {
       if (sel === '.as-container') {
         return { waitFor: vi.fn(async () => {}) };
+      }
+      if (sel === '.as-container svg') {
+        return { count: vi.fn(async () => 1) };
       }
       if (sel === '.as-container [role="alert"]') {
         return {
@@ -86,8 +102,28 @@ describe('07-ai-strategy dogfood scenario', () => {
     const page = createFakePage({ rowCount: 5 });
     const ctx = { screenshot: vi.fn(async () => '07-ai-strategy.png') };
     const result = await runAiStrategyScenario(page, ctx);
-    expect(result).toEqual({ backtestRows: 5, overflowPx: 0 });
+    expect(result.backtestRows).toBe(5);
+    expect(result.overflowPx).toBe(0);
+    expect(result.memeVerified).toBe(true);
     expect(ctx.screenshot).toHaveBeenCalledWith('07-ai-strategy');
+  });
+
+  it('fails when MemeRadar sub-tab button is missing instead of silently skipping (#376)', async () => {
+    const page = createFakePage({ rowCount: 5 });
+    const origGetByRole = page.getByRole;
+    page.getByRole = vi.fn((role, opts) => {
+      if (opts?.name instanceof RegExp && opts.name.test('链上 P 小将')) {
+        return {
+          waitFor: vi.fn(async () => { throw new Error('MemeRadar tab missing'); }),
+          isVisible: vi.fn(async () => false),
+          click: vi.fn(async () => {}),
+        };
+      }
+      return origGetByRole(role, opts);
+    });
+    await expect(
+      runAiStrategyScenario(page, { screenshot: vi.fn() }),
+    ).rejects.toThrow(/MemeRadar/i);
   });
 
   it('fails when horizontal overflow exceeds threshold or an error alert is shown', async () => {

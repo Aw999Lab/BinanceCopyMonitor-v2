@@ -16,6 +16,8 @@ $hadCargoBuildJobs = Test-Path Env:CARGO_BUILD_JOBS
 $prevCargoBuildJobs = $env:CARGO_BUILD_JOBS
 $hadVitestMaxWorkers = Test-Path Env:BCM_VITEST_MAX_WORKERS
 $prevVitestMaxWorkers = $env:BCM_VITEST_MAX_WORKERS
+$hadSccacheBaseDirs = Test-Path Env:SCCACHE_BASEDIRS
+$prevSccacheBaseDirs = $env:SCCACHE_BASEDIRS
 $bgThrottle = ($env:BCM_BG_THROTTLE -eq "1") -or ($RepoRoot -match '[\\/]\.worktrees[\\/]')
 Push-Location $RepoRoot
 try {
@@ -25,6 +27,14 @@ try {
     if ($sharedTarget) {
         $env:CARGO_TARGET_DIR = $sharedTarget
         Write-Host ("==> [cache] Auto-reusing shared CARGO_TARGET_DIR: {0}" -f $sharedTarget) -ForegroundColor Cyan
+        if (-not $hadSccacheBaseDirs) {
+            $mainRootFromTarget = Split-Path -Parent (Split-Path -Parent $sharedTarget)
+            if ($mainRootFromTarget) {
+                $env:SCCACHE_BASEDIRS = $mainRootFromTarget
+            }
+        }
+    } elseif (-not $hadSccacheBaseDirs) {
+        $env:SCCACHE_BASEDIRS = $RepoRoot
     }
     $sccacheBase = Resolve-SccacheBaseDirs -RepoRoot $RepoRoot -CurrentBaseDirs $env:SCCACHE_BASEDIRS
     if ($sccacheBase) {
@@ -79,27 +89,25 @@ try {
                 Write-Host "==> [-Fast] No src-tauri/ changes detected; skipping redundant Rust test/clippy." -ForegroundColor Yellow
             } else {
                 $crateSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-                $onlyLeafCrates = $true
+                $onlyCrateFiles = $true
                 foreach ($cf in $changedFiles) {
                     if ($cf -match '^src-tauri/crates/([^/]+)/') {
-                        $cr = $matches[1]
-                        if ($cr -in @('bcm-core', 'bcm-binance', 'bcm-anomaly')) {
-                            $onlyLeafCrates = $false
-                            break
-                        }
-                        [void]$crateSet.Add($cr)
+                        [void]$crateSet.Add($matches[1])
                     } elseif ($cf -match '^src-tauri/|^Cargo\.toml$|^Cargo\.lock$') {
-                        $onlyLeafCrates = $false
+                        $onlyCrateFiles = $false
                         break
                     }
                 }
-                if ($onlyLeafCrates -and $crateSet.Count -gt 0) {
-                    [void]$crateSet.Add('bcm-app')
-                    $rustScopeArgs = @()
-                    foreach ($cr in ($crateSet | Sort-Object)) {
-                        $rustScopeArgs += @("-p", $cr)
+                if ($onlyCrateFiles -and $crateSet.Count -gt 0) {
+                    $affectedCrates = @(Resolve-RustAffectedCrates -RepoRoot $RepoRoot -ChangedCrates @($crateSet))
+                    $allWorkspaceCrates = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "src-tauri\crates") -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+                    if ($affectedCrates.Count -gt 0 -and ($allWorkspaceCrates.Count -eq 0 -or $affectedCrates.Count -lt $allWorkspaceCrates.Count)) {
+                        $rustScopeArgs = @()
+                        foreach ($cr in $affectedCrates) {
+                            $rustScopeArgs += @("-p", $cr)
+                        }
+                        Write-Host ("==> [-Fast] Transitive crate-scoped Rust checks: {0}" -f ($affectedCrates -join ', ')) -ForegroundColor Cyan
                     }
-                    Write-Host ("==> [-Fast] Crate-scoped Rust checks (+bcm-app): {0}" -f (($crateSet | Sort-Object) -join ', ')) -ForegroundColor Cyan
                 }
             }
         }
@@ -246,6 +254,11 @@ try {
         $env:BCM_VITEST_MAX_WORKERS = $prevVitestMaxWorkers
     } else {
         Remove-Item Env:BCM_VITEST_MAX_WORKERS -ErrorAction SilentlyContinue
+    }
+    if ($hadSccacheBaseDirs) {
+        $env:SCCACHE_BASEDIRS = $prevSccacheBaseDirs
+    } else {
+        Remove-Item Env:SCCACHE_BASEDIRS -ErrorAction SilentlyContinue
     }
     Pop-Location
 }

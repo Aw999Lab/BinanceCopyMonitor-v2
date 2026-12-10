@@ -60,4 +60,44 @@ describe('generate-release-notes', () => {
 
     expect(() => buildReleaseNotes({ tag: 'not-a-semver' })).toThrow();
   });
+
+  it('filters noisy internal audit/scripts commits, caps displayed bullets at 30, and groups assets by platform (#286, #345)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-release-notes-grp-'));
+    try {
+      for (const name of [
+        'BinanceCopyMonitor-v2-windows-amd64-setup.exe',
+        'BinanceCopyMonitor-v2-darwin-arm64.dmg',
+        'BinanceCopyMonitor-v2-linux-amd64.deb',
+        'BinanceCopyMonitor-v2-android-arm64.apk',
+      ]) {
+        fs.writeFileSync(path.join(tmpDir, name), 'bin');
+      }
+      const commits = [
+        { sha: '0000001', subject: 'chore(audit): 夜间自动体检记录' },
+        { sha: '0000002', subject: 'perf(scripts): 优化内部脚本' },
+        ...Array.from({ length: 33 }, (_, i) => ({
+          sha: `abc00${String(i).padStart(2, '0')}`,
+          subject: `fix(ui): 用户可见体验改进 #${i + 1}`,
+        })),
+      ];
+      const notes = buildReleaseNotes({
+        tag: 'v0.5.23',
+        prevTag: 'v0.5.22',
+        dir: tmpDir,
+        commits,
+      });
+
+      expect(notes).not.toContain('chore(audit):');
+      expect(notes).not.toContain('perf(scripts):');
+      expect(notes).toContain('用户可见体验改进 #30');
+      expect(notes).not.toContain('用户可见体验改进 #31');
+      expect(notes).toContain('另有 3 条提交未展开');
+      expect(notes).toContain('**Windows**：');
+      expect(notes).toContain('**macOS**：');
+      expect(notes).toContain('**Linux**：');
+      expect(notes).toContain('**Android**：');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

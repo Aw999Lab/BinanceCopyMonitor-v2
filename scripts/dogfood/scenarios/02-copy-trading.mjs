@@ -146,7 +146,9 @@ export async function run(page, ctx) {
               ? watchedTabRole.or(watchedBtnRole).first()
               : watchedBtnRole;
           if (await watchedTabBtn.isVisible().catch(() => false)) {
-            await watchedTabBtn.click({ noWaitAfter: true }).catch(() => {});
+            await watchedTabBtn.click({ noWaitAfter: true }).catch((cleanupErr) => {
+              console.warn(`[copy-trading] Cleanup switch to watched tab failed: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
+            });
           }
           watchedRowLink = page.locator('.ct-container table tbody tr', { hasText: targetNickname }).first();
         }

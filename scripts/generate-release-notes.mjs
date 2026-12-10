@@ -4,6 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { redactHomePaths } from './dogfood/lib/redact.mjs';
 import { DEFAULT_REPO, normalizeTagAndVersion } from './generate-updater-manifest.mjs';
+import { writeFileAtomic } from './lib/atomic-fs.mjs';
 
 export function readAndroidSigningMode(dir) {
   if (!dir) return 'unknown';
@@ -73,7 +74,7 @@ export function findPreviousTag(currentTag) {
   }
 }
 
-export function collectCommitsSince(prevTag, currentTag = '', limit = 30) {
+export function collectCommitsSince(prevTag, currentTag = '', limit = 100) {
   try {
     let endRef = 'HEAD';
     if (currentTag) {
@@ -109,10 +110,37 @@ export function collectCommitsSince(prevTag, currentTag = '', limit = 30) {
   }
 }
 
+const INTERNAL_COMMIT_SUBJECT_RE = /^(?:chore|ci|build|style|test)\s*(?:\([^)]*\))?\s*:|^(?:perf|docs|refactor)\s*\((?:audit|scripts|ci|dogfood|sidecar|workflows?)\)\s*:/i;
+const MAX_DISPLAY_COMMITS = 30;
+
+function isUserFacingCommit(commit) {
+  const subject = String(commit?.subject || '').trim();
+  if (!subject) return false;
+  return !INTERNAL_COMMIT_SUBJECT_RE.test(subject);
+}
+
 function formatCommitBullet({ sha, subject }) {
   const cleanSubject = redactHomePaths(String(subject || '').trim());
   const shortSha = String(sha || '').trim().slice(0, 7);
   return shortSha ? `- ${cleanSubject} (\`${shortSha}\`)` : `- ${cleanSubject}`;
+}
+
+function groupAssetsByPlatform(assets) {
+  const groups = {
+    Windows: [],
+    macOS: [],
+    Linux: [],
+    Android: [],
+    其他: [],
+  };
+  for (const name of assets) {
+    if (name.includes('-windows-')) groups.Windows.push(name);
+    else if (name.includes('-darwin-')) groups.macOS.push(name);
+    else if (name.includes('-linux-')) groups.Linux.push(name);
+    else if (name.includes('-android-')) groups.Android.push(name);
+    else groups.其他.push(name);
+  }
+  return Object.entries(groups).filter(([, list]) => list.length > 0);
 }
 
 export function buildReleaseNotes({
@@ -125,11 +153,17 @@ export function buildReleaseNotes({
 }) {
   const { tag } = normalizeTagAndVersion(rawTag);
   const assets = collectReleaseAssets(dir);
+  const userCommits = (Array.isArray(commits) ? commits : []).filter(isUserFacingCommit);
+  const visibleCommits = userCommits.slice(0, MAX_DISPLAY_COMMITS);
+  const omittedCount = Math.max(0, userCommits.length - visibleCommits.length);
 
   const lines = ['## 本版核心更新', ''];
-  if (Array.isArray(commits) && commits.length > 0) {
-    for (const commit of commits) {
+  if (visibleCommits.length > 0) {
+    for (const commit of visibleCommits) {
       lines.push(formatCommitBullet(commit));
+    }
+    if (omittedCount > 0) {
+      lines.push(`- ……另有 ${omittedCount} 条提交未展开，详见下方完整代码对比链接。`);
     }
   } else {
     lines.push('- 常规稳定性、性能与跨端体验优化。');
@@ -161,7 +195,10 @@ export function buildReleaseNotes({
   );
 
   if (assets.length > 0) {
-    lines.push(`- 本次随附构建产物（共 ${assets.length} 项）：${assets.map((a) => `\`${a}\``).join('、')}`);
+    lines.push(`- 本次随附构建产物（共 ${assets.length} 项）：`);
+    for (const [platform, list] of groupAssetsByPlatform(assets)) {
+      lines.push(`  - **${platform}**：${list.map((a) => `\`${a}\``).join('、')}`);
+    }
   } else {
     lines.push(
       '- 同步提供 Windows arm64、macOS（arm64 / amd64 `.dmg` / `.zip`）、Linux（amd64 / arm64 二进制与 `.deb`）。',
@@ -207,6 +244,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 
   const outPath = args.out || 'release-notes.md';
-  fs.writeFileSync(outPath, markdown, 'utf8');
+  writeFileAtomic(outPath, markdown, 'utf8');
   console.log(`Generated ${outPath} for ${tag} (prev=${prevTag || 'none'}, androidSigning=${androidSigningMode})`);
 }
