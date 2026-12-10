@@ -4,6 +4,7 @@ import type {
   SymbolTradeSpec,
   TraderPosition,
 } from '../../bridge/types';
+import { getProfileScopedStorageKey } from '../../utils/storageNamespace';
 
 const KNOWN_SYMBOL_SPEC_SYMBOLS = new Set([
   'BTCUSDT',
@@ -525,6 +526,10 @@ export function evaluateEntryPriceDiff(
 export const COPY_SIZER_STORAGE_KEY = 'bcm_futures_copy_sizer_v1';
 export const COPY_SIZER_STORAGE_VERSION = 1;
 
+export function getCopySizerStorageKey(profile?: string | null): string {
+  return getProfileScopedStorageKey(COPY_SIZER_STORAGE_KEY, profile);
+}
+
 export interface CopySizerPrefs {
   capitalInput: string;
   copyRatio: number;
@@ -602,29 +607,40 @@ export function parseCopySizerStorageRaw(raw: string | null): {
 }
 
 /** Load persisted proportional copy-sizer preferences from localStorage. */
-export function loadCopySizerPrefs(): CopySizerPrefs {
+export function loadCopySizerPrefs(profile?: string | null): CopySizerPrefs {
   if (typeof window === 'undefined' || !window.localStorage) {
     return { ...DEFAULT_COPY_SIZER_PREFS };
   }
   try {
-    return parseCopySizerStorageRaw(window.localStorage.getItem(COPY_SIZER_STORAGE_KEY)).prefs;
+    return parseCopySizerStorageRaw(window.localStorage.getItem(getCopySizerStorageKey(profile)))
+      .prefs;
   } catch {
     return { ...DEFAULT_COPY_SIZER_PREFS };
   }
 }
 
+export interface StorageSaveResult {
+  ok: boolean;
+}
+
 /** Persist valid copy-sizer fields to localStorage in versioned envelope without overwriting prior valid values with empty drafts. */
-export function saveCopySizerPrefs(prefs: Partial<CopySizerPrefs>): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
+export function saveCopySizerPrefs(
+  prefs: Partial<CopySizerPrefs>,
+  profile?: string | null,
+): StorageSaveResult {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return { ok: false };
+  }
   try {
-    const base = loadCopySizerPrefs();
+    const base = loadCopySizerPrefs(profile);
     const next = sanitizeCopySizerPrefs(prefs, base);
     const envelope: CopySizerStorageEnvelope = {
       version: COPY_SIZER_STORAGE_VERSION,
       prefs: next,
     };
-    window.localStorage.setItem(COPY_SIZER_STORAGE_KEY, JSON.stringify(envelope));
+    window.localStorage.setItem(getCopySizerStorageKey(profile), JSON.stringify(envelope));
+    return { ok: true };
   } catch {
-    // Ignore storage quota or restricted-context errors
+    return { ok: false };
   }
 }

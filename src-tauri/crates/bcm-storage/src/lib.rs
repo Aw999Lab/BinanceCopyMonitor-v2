@@ -1340,8 +1340,11 @@ impl Storage {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let conn = self.lock_conn()?;
-        let exists: Option<String> = conn
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let exists: Option<String> = tx
             .query_row(
                 "SELECT post_id FROM square_bookmarks WHERE post_id = ?1",
                 params![pid],
@@ -1350,26 +1353,30 @@ impl Storage {
             .optional()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
 
-        if exists.is_some() {
-            conn.execute("DELETE FROM square_bookmarks WHERE post_id = ?1", params![pid])
+        let added = if exists.is_some() {
+            tx.execute("DELETE FROM square_bookmarks WHERE post_id = ?1", params![pid])
                 .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-            Ok(false)
+            false
         } else {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO square_bookmarks (post_id, created_at_ms, post_json)
                  VALUES (?1, ?2, ?3)",
                 params![pid, now_ms, post_json],
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-            let _ = conn.execute(
+            tx.execute(
                 "DELETE FROM square_bookmarks
                  WHERE post_id NOT IN (
-                    SELECT post_id FROM square_bookmarks ORDER BY created_at_ms DESC LIMIT 500
+                    SELECT post_id FROM square_bookmarks ORDER BY created_at_ms DESC, rowid DESC LIMIT 500
                  )",
                 [],
-            );
-            Ok(true)
-        }
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            true
+        };
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(added)
     }
 
     pub fn is_square_bookmarked(&self, post_id: &str) -> Result<bool, StorageError> {
@@ -1424,13 +1431,14 @@ impl Storage {
                     .map_err(|e| StorageError::Sqlite(e.to_string()))?;
             }
         }
-        let _ = tx.execute(
+        tx.execute(
             "DELETE FROM square_cached_posts
              WHERE post_id NOT IN (
-                SELECT post_id FROM square_cached_posts ORDER BY published_at_sec DESC LIMIT 250
+                SELECT post_id FROM square_cached_posts ORDER BY published_at_sec DESC, rowid DESC LIMIT 250
              )",
             [],
-        );
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         tx.commit()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
@@ -1474,13 +1482,14 @@ impl Storage {
             params![cache_key, page_json, updated_at_ms],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        let _ = tx.execute(
+        tx.execute(
             "DELETE FROM copy_lobby_cache
              WHERE cache_key NOT IN (
-                SELECT cache_key FROM copy_lobby_cache ORDER BY updated_at_ms DESC LIMIT 16
+                SELECT cache_key FROM copy_lobby_cache ORDER BY updated_at_ms DESC, rowid DESC LIMIT 16
              )",
             [],
-        );
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         tx.commit()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
@@ -2330,6 +2339,46 @@ mod tests {
         }
         let rows = store.list_square_bookmark_jsons().expect("list bookmarks");
         assert_eq!(rows.len(), 500, "square bookmarks must prune cleanly to cap 500");
+    }
+
+    #[test]
+    fn test_toggle_square_bookmark_is_transactional_and_propagates_prune_error() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("bookmark_tx.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher).expect("open");
+
+        for i in 0..500 {
+            store
+                .toggle_square_bookmark(&format!("post-{i}"), &format!(r#"{{"id":"post-{i}"}}"#))
+                .expect("seed bookmark");
+        }
+
+        {
+            let conn = store.lock_conn().expect("lock");
+            conn.execute_batch(
+                "CREATE TRIGGER block_bookmark_prune
+                 BEFORE DELETE ON square_bookmarks
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated prune failure');
+                 END;",
+            )
+            .expect("create trigger");
+        }
+
+        let err = store
+            .toggle_square_bookmark("post-500", r#"{"id":"post-500"}"#)
+            .expect_err("prune failure must propagate from toggle_square_bookmark");
+        assert!(
+            err.to_string().contains("simulated prune failure"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !store
+                .is_square_bookmarked("post-500")
+                .expect("query bookmarked"),
+            "failed prune must roll back the inserted bookmark atomically"
+        );
     }
 
     #[test]

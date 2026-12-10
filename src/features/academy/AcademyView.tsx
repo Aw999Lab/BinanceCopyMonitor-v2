@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { handleTablistKeyDown } from '../../design-system/a11y';
 import { prefersReducedMotion, resetWindowScrollTop, scrollItemIntoContainerView } from '../../utils/scroll';
+import { getProfileScopedStorageKey } from '../../utils/storageNamespace';
 import {
   ACADEMY_LESSONS,
   ACADEMY_TRACK_LABELS,
@@ -21,10 +22,16 @@ interface AcademyViewProps {
   onNavigateTarget: (target: AcademyJumpTarget) => void;
   initialContext?: Partial<AcademyViewContext>;
   onContextChange?: (ctx: AcademyViewContext) => void;
+  storageProfile?: string | null;
+  storageProfileReady?: boolean;
 }
 
 const STORAGE_KEY = 'bcm_academy_completed_v1';
 const ACADEMY_STORAGE_VERSION = 1;
+
+export function getAcademyStorageKey(profile?: string | null): string {
+  return getProfileScopedStorageKey(STORAGE_KEY, profile);
+}
 const VALID_LESSON_IDS = new Set(ACADEMY_LESSONS.map((lesson) => lesson.id));
 const LESSON_BY_ID = new Map(ACADEMY_LESSONS.map((lesson) => [lesson.id, lesson]));
 const VALID_TRACKS = new Set<'all' | AcademyTrack>(['all', 'risk', 'leverage', 'orderbook']);
@@ -123,27 +130,28 @@ export function parseCompletedIdsRaw(raw: string | null): {
   }
 }
 
-function loadCompletedIdsState(): { ids: string[]; parseFailed: boolean } {
+function loadCompletedIdsState(profile?: string | null): { ids: string[]; parseFailed: boolean } {
   if (typeof window === 'undefined' || !window.localStorage) {
     return { ids: [], parseFailed: false };
   }
   try {
-    return parseCompletedIdsRaw(window.localStorage.getItem(STORAGE_KEY));
+    return parseCompletedIdsRaw(window.localStorage.getItem(getAcademyStorageKey(profile)));
   } catch {
     return { ids: [], parseFailed: true };
   }
 }
 
-function saveCompletedIds(ids: string[]) {
-  if (typeof window === 'undefined' || !window.localStorage) return;
+function saveCompletedIds(ids: string[], profile?: string | null): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return false;
   try {
     const payload: AcademyStorageEnvelope = {
       version: ACADEMY_STORAGE_VERSION,
       completedIds: sanitizeCompletedIds(ids),
     };
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    window.localStorage.setItem(getAcademyStorageKey(profile), JSON.stringify(payload));
+    return true;
   } catch {
-    // Ignore storage quota / sandbox restrictions
+    return false;
   }
 }
 
@@ -151,6 +159,8 @@ export const AcademyView = memo(function AcademyView({
   onNavigateTarget,
   initialContext,
   onContextChange,
+  storageProfile = null,
+  storageProfileReady = true,
 }: AcademyViewProps) {
   const [trackFilter, setTrackFilter] = useState<'all' | AcademyTrack>(() =>
     sanitizeTrackFilter(initialContext?.trackFilter),
@@ -163,9 +173,19 @@ export const AcademyView = memo(function AcademyView({
   );
   const initialStorageRef = useRef<{ ids: string[]; parseFailed: boolean } | null>(null);
   if (initialStorageRef.current === null) {
-    initialStorageRef.current = loadCompletedIdsState();
+    initialStorageRef.current = storageProfileReady
+      ? loadCompletedIdsState(storageProfile)
+      : { ids: [], parseFailed: false };
   }
   const [completedIds, setCompletedIds] = useState<string[]>(() => initialStorageRef.current!.ids);
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const hydratedAcademyKeyRef = useRef<string | null>(
+    storageProfileReady ? getAcademyStorageKey(storageProfile) : null,
+  );
+  const pendingToggleDeltaRef = useRef<{ added: Set<string>; removed: Set<string> }>({
+    added: new Set(),
+    removed: new Set(),
+  });
   const [quizSelection, setQuizSelection] = useState<Record<string, number>>(() =>
     sanitizeQuizSelection(initialContext?.quizSelection),
   );
@@ -215,23 +235,51 @@ export const AcademyView = memo(function AcademyView({
   }, []);
 
   useEffect(() => {
-    if (!userMutatedRef.current) {
+    if (!storageProfileReady) return;
+    const targetKey = getAcademyStorageKey(storageProfile);
+    if (hydratedAcademyKeyRef.current === targetKey) return;
+    hydratedAcademyKeyRef.current = targetKey;
+    const baseIds = loadCompletedIdsState(storageProfile).ids;
+    const { added, removed } = pendingToggleDeltaRef.current;
+    if (added.size === 0 && removed.size === 0) {
+      if (!userMutatedRef.current) {
+        setCompletedIds(baseIds);
+      }
       return;
     }
-    saveCompletedIds(completedIds);
-  }, [completedIds]);
+    const merged = sanitizeCompletedIds([
+      ...baseIds.filter((id) => !removed.has(id)),
+      ...added,
+    ]);
+    pendingToggleDeltaRef.current = { added: new Set(), removed: new Set() };
+    userMutatedRef.current = true;
+    setCompletedIds(merged);
+  }, [storageProfile, storageProfileReady]);
+
+  useEffect(() => {
+    if (!userMutatedRef.current || !storageProfileReady) {
+      return;
+    }
+    const ok = saveCompletedIds(completedIds, storageProfile);
+    setStorageWarning(
+      ok
+        ? null
+        : '本地学习进度保存失败（存储空间受限或已禁用），本次已完成课程仅在当前会话保留',
+    );
+  }, [completedIds, storageProfile, storageProfileReady]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    const targetKey = getAcademyStorageKey(storageProfile);
     const onStorage = (ev: StorageEvent) => {
-      if (ev.key !== STORAGE_KEY) return;
+      if (ev.key !== targetKey) return;
       const incoming = parseCompletedIdsRaw(ev.newValue);
       if (incoming.parseFailed) return;
       setCompletedIds((prev) => sanitizeCompletedIds([...prev, ...incoming.ids]));
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, []);
+  }, [storageProfile]);
 
   const filteredLessons = useMemo(
     () => filterAcademyLessons(trackFilter, searchQuery),
@@ -312,13 +360,33 @@ export const AcademyView = memo(function AcademyView({
 
   const toggleCompleted = (id: string) => {
     userMutatedRef.current = true;
-    setCompletedIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
-    );
+    const isUnawaitedHydration =
+      !storageProfileReady ||
+      hydratedAcademyKeyRef.current !== getAcademyStorageKey(storageProfile);
+    setCompletedIds((prev) => {
+      const removing = prev.includes(id);
+      if (isUnawaitedHydration) {
+        if (removing) {
+          pendingToggleDeltaRef.current.added.delete(id);
+          pendingToggleDeltaRef.current.removed.add(id);
+        } else {
+          pendingToggleDeltaRef.current.removed.delete(id);
+          pendingToggleDeltaRef.current.added.add(id);
+        }
+      }
+      return removing ? prev.filter((item) => item !== id) : [...prev, id];
+    });
   };
 
   const markCompletedAndNext = (currentId: string, nextId: string) => {
     userMutatedRef.current = true;
+    if (
+      !storageProfileReady ||
+      hydratedAcademyKeyRef.current !== getAcademyStorageKey(storageProfile)
+    ) {
+      pendingToggleDeltaRef.current.removed.delete(currentId);
+      pendingToggleDeltaRef.current.added.add(currentId);
+    }
     setCompletedIds((prev) => (prev.includes(currentId) ? prev : [...prev, currentId]));
     selectLesson(nextId);
   };
@@ -387,6 +455,24 @@ export const AcademyView = memo(function AcademyView({
           </div>
         </div>
       </section>
+
+      {storageWarning && (
+        <div
+          role="alert"
+          data-testid="academy-storage-warning"
+          style={{
+            padding: '8px 12px',
+            borderRadius: 8,
+            background: 'rgba(240, 185, 11, 0.12)',
+            border: '1px solid rgba(240, 185, 11, 0.35)',
+            color: 'var(--color-PrimaryYellow)',
+            fontSize: 12,
+            lineHeight: '18px',
+          }}
+        >
+          {storageWarning}
+        </div>
+      )}
 
       {/* Filter & Offline Search Bar */}
       <section className="ac-toolbar">

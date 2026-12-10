@@ -2,6 +2,7 @@ import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { defaultBridge } from './bridge/client';
 import { formatUserErrorZh } from './bridge/formatZh';
 import { createCoalescedBridge } from './bridge/requestCoalescer';
+import { summarizeUndecryptableKeys } from './bridge/secretFormat';
 import type {
   AlertEvent,
   AnomalyRuleConfig,
@@ -15,6 +16,7 @@ import type {
   LobbyPage,
   PriceAlertRule,
   RuntimeProfileInfo,
+  SecretStatus,
   SquarePost,
   StoredAlertRecord,
   TickerTick,
@@ -51,6 +53,10 @@ import { createTickerStore, type TickerStore, useTicker } from './stores/tickerS
 import { formatFixed, formatSymbolPrice, isDisplayNonNegative } from './utils/priceFormat';
 import { resetWindowScrollTop } from './utils/scroll';
 import { getLruMapEntry, setLruMapEntry } from './utils/lruCache';
+import {
+  getProfileScopedStorageKey,
+  setActiveRuntimeStorageProfile,
+} from './utils/storageNamespace';
 import { mapSymbolToUsdmChart, parseFuturesSymbolInput, resolveFuturesSymbolInput } from './utils/symbolInput';
 
 const CopyTradingView = lazyWithRetry(() =>
@@ -357,6 +363,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [partialLoadWarnings, setPartialLoadWarnings] = useState<string[]>([]);
   const [retryingDb, setRetryingDb] = useState(false);
   const [dismissedStartupBanner, setDismissedStartupBanner] = useState(false);
+  const [themePersistWarning, setThemePersistWarning] = useState<string | null>(null);
+  const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(null);
+  const secretStatusUpdatedAtMsRef = useRef(0);
   const [lazyResetSeq, setLazyResetSeq] = useState(0);
   const [resumeResyncSeq, setResumeResyncSeq] = useState(0);
   const lastResumeSyncAtRef = useRef(Date.now());
@@ -389,6 +398,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     app_version: '',
     db_degraded: false,
   });
+  const [runtimeProfileLoaded, setRuntimeProfileLoaded] = useState(false);
   const runtimeProfileRef = useRef<RuntimeProfileInfo>({
     profile: null,
     sandbox: false,
@@ -403,7 +413,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const [updateNotice, setUpdateNotice] = useState<string | null>(null);
   const [ignoredUpdateVersion, setIgnoredUpdateVersion] = useState<string | null>(() => {
     try {
-      const v = window.localStorage.getItem('bcm.ignored_update_version');
+      const v = window.localStorage.getItem(
+        getProfileScopedStorageKey('bcm.ignored_update_version', null),
+      );
       return v && v.trim() ? v.trim() : null;
     } catch {
       return null;
@@ -711,10 +723,28 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       const nextProf = await bridge.retryOpenPersistentDb();
       if (!isMountedRef.current) return;
       runtimeProfileRef.current = nextProf;
+      setActiveRuntimeStorageProfile(nextProf.profile);
       setRuntimeProfile(nextProf);
+      setRuntimeProfileLoaded(true);
       setDismissedStartupBanner(false);
       await loadSettingsFromBridge();
       await loadStartupPersistedLists();
+      void bridge
+        .getSecretStatus()
+        .then((st) => {
+          if (!isMountedRef.current) return;
+          const now = Date.now();
+          secretStatusUpdatedAtMsRef.current = now;
+          setSecretStatus(st);
+          strategyCacheRef.current = {
+            ...strategyCacheRef.current,
+            secretStatus: st,
+            secretStatusUpdatedAtMs: now,
+          };
+        })
+        .catch((err) => {
+          console.warn('[bcm] handleRetryOpenDb getSecretStatus failed:', err);
+        });
     } catch (err) {
       if (!isMountedRef.current) return;
       setPartialLoadWarnings((prev) =>
@@ -1053,7 +1083,16 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       .then((prof) => {
         if (!mounted) return;
         runtimeProfileRef.current = prof;
+        setActiveRuntimeStorageProfile(prof.profile);
         setRuntimeProfile(prof);
+        setRuntimeProfileLoaded(true);
+        try {
+          const scopedKey = getProfileScopedStorageKey('bcm.ignored_update_version', prof.profile);
+          const v = window.localStorage.getItem(scopedKey);
+          setIgnoredUpdateVersion(v && v.trim() ? v.trim() : null);
+        } catch {
+          // Ignore storage read errors
+        }
         if (!prof.sandbox) {
           const seq = ++updateCheckSeqRef.current;
           void bridge
@@ -1069,6 +1108,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       })
       .catch(() => {
         if (!mounted) return;
+        setActiveRuntimeStorageProfile(null);
+        setRuntimeProfileLoaded(true);
         const seq = ++updateCheckSeqRef.current;
         void bridge
           .checkAppUpdate()
@@ -1079,6 +1120,23 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           .catch((err) => {
             console.warn('[bcm] background checkAppUpdate fallback failed:', err);
           });
+      });
+
+    void bridge
+      .getSecretStatus()
+      .then((st) => {
+        if (!mounted) return;
+        const now = Date.now();
+        secretStatusUpdatedAtMsRef.current = now;
+        setSecretStatus(st);
+        strategyCacheRef.current = {
+          ...strategyCacheRef.current,
+          secretStatus: st,
+          secretStatusUpdatedAtMs: now,
+        };
+      })
+      .catch((err) => {
+        console.warn('[bcm] startup getSecretStatus failed:', err);
       });
 
     return () => {
@@ -1164,7 +1222,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     if (!clean) return;
     setIgnoredUpdateVersion(clean);
     try {
-      window.localStorage.setItem('bcm.ignored_update_version', clean);
+      window.localStorage.setItem(
+        getProfileScopedStorageKey('bcm.ignored_update_version', runtimeProfileRef.current.profile),
+        clean,
+      );
     } catch {
       // Ignore storage quota errors in restricted webviews.
     }
@@ -1173,7 +1234,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const handleClearIgnoredUpdateVersion = useCallback(() => {
     setIgnoredUpdateVersion(null);
     try {
-      window.localStorage.removeItem('bcm.ignored_update_version');
+      window.localStorage.removeItem(
+        getProfileScopedStorageKey('bcm.ignored_update_version', runtimeProfileRef.current.profile),
+      );
     } catch {
       // Ignore storage quota errors in restricted webviews.
     }
@@ -1214,20 +1277,21 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         settingsSaveInFlightRef.current += 1;
         await bridge.saveSettings(next);
         hasPersistedUserSaveRef.current = true;
+        setThemePersistWarning(null);
         if (seq > lastPersistedSeqRef.current) {
           lastPersistedSeqRef.current = seq;
           lastPersistedSettingsRef.current = next;
         }
+        setRuntimeProfile((prev) => {
+          if (!prev.startup_warnings?.length) return prev;
+          const filtered = prev.startup_warnings.filter(
+            (w) => !w.startsWith('自定义代理凭据') && !w.startsWith('自定义代理配置加载失败'),
+          );
+          return filtered.length === prev.startup_warnings.length
+            ? prev
+            : { ...prev, startup_warnings: filtered.length > 0 ? filtered : undefined };
+        });
         if (!isSameProxyMode(prevProxyMode, next.proxy_mode)) {
-          setRuntimeProfile((prev) => {
-            if (!prev.startup_warnings?.length) return prev;
-            const filtered = prev.startup_warnings.filter(
-              (w) => !w.startsWith('自定义代理凭据') && !w.startsWith('自定义代理配置加载失败'),
-            );
-            return filtered.length === prev.startup_warnings.length
-              ? prev
-              : { ...prev, startup_warnings: filtered.length > 0 ? filtered : undefined };
-          });
           setProxyCacheEpoch((n) => n + 1);
           futuresMarketCacheRef.current.clear();
           futuresDerivCacheRef.current.clear();
@@ -1299,6 +1363,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     try {
       await bridge.saveSettings(next);
       hasPersistedUserSaveRef.current = true;
+      setThemePersistWarning(null);
       if (seq > lastPersistedSeqRef.current) {
         lastPersistedSeqRef.current = seq;
         lastPersistedSettingsRef.current = next;
@@ -1311,6 +1376,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         try {
           await bridge.saveSettings(fallback);
           hasPersistedUserSaveRef.current = true;
+          setThemePersistWarning(null);
           if (seq > lastPersistedSeqRef.current) {
             lastPersistedSeqRef.current = seq;
             lastPersistedSettingsRef.current = fallback;
@@ -1321,8 +1387,12 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             applyThemeAttribute(nextTheme);
           }
         } catch (fallbackErr) {
-          // Keep immediate visual theme switch responsive even if backend persistence fails transiently.
+          // Keep immediate visual theme switch responsive even if backend persistence fails transiently,
+          // and surface a non-blocking warning so the user knows the theme may revert on restart.
           console.warn('[bcm] handleToggleTheme fallback saveSettings failed:', fallbackErr);
+          if (seq === settingsSaveSeqRef.current) {
+            setThemePersistWarning('主题切换已即时生效，但写入本地配置失败，重启后可能恢复原主题');
+          }
         }
       }
     }
@@ -1455,7 +1525,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       isLive ? { page, updatedAtMs: Date.now() } : (prev ?? { page, updatedAtMs: 0 }),
     );
   }, []);
-  const handleChangeViewPrefs = useCallback((prefs: FuturesViewPrefs) => {
+  const handleChangeViewPrefs = useCallback((prefs: Partial<FuturesViewPrefs>) => {
     futuresViewPrefsRef.current = prefs;
   }, []);
   const handleNavigateCopy = useCallback(() => setSection('copy'), []);
@@ -1541,6 +1611,17 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     }
     setSection(target);
   }, []);
+  const handleSecretStatusChange = useCallback((next: SecretStatus) => {
+    const now = Date.now();
+    secretStatusUpdatedAtMsRef.current = now;
+    setSecretStatus(next);
+    strategyCacheRef.current = {
+      ...strategyCacheRef.current,
+      secretStatus: next,
+      secretStatusUpdatedAtMs: now,
+    };
+  }, []);
+
   const handleCacheStrategyUpdate = useCallback((next: StrategyViewCache) => {
     strategyCacheRef.current = next;
   }, []);
@@ -1592,6 +1673,18 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   }, []);
 
   const handleDismissToast = useCallback(() => setActiveToast(null), []);
+
+  const undecryptableSummary = useMemo(
+    () => summarizeUndecryptableKeys(secretStatus?.undecryptable_keys),
+    [secretStatus?.undecryptable_keys],
+  );
+  const startupWarningsList = runtimeProfile.startup_warnings ?? [];
+  const hasProxyStartupWarning = startupWarningsList.some(
+    (w) => w.includes('自定义代理') || w.includes('代理'),
+  );
+  const showUndecryptableSummaryLine =
+    undecryptableSummary.hasAny &&
+    !(undecryptableSummary.hasOnlyCustomProxy && hasProxyStartupWarning);
 
   const netSummary = useMemo(
     () =>
@@ -1728,7 +1821,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
 
       {(runtimeProfile.db_degraded ||
         partialLoadWarnings.length > 0 ||
-        (!dismissedStartupBanner && (runtimeProfile.startup_warnings?.length ?? 0) > 0)) && (
+        (!dismissedStartupBanner &&
+          (startupWarningsList.length > 0 || undecryptableSummary.hasAny))) && (
         <div
           role="alert"
           data-testid="startup-recovery-banner"
@@ -1761,9 +1855,17 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             )}
             {!runtimeProfile.db_degraded &&
               !dismissedStartupBanner &&
-              runtimeProfile.startup_warnings?.map((w, idx) => <span key={idx}>{w}</span>)}
+              startupWarningsList.map((w, idx) => <span key={idx}>{w}</span>)}
+            {!runtimeProfile.db_degraded &&
+              !dismissedStartupBanner &&
+              showUndecryptableSummaryLine && (
+                <span>
+                  本地加密凭据解密失败（{undecryptableSummary.allLabels.join('、')}
+                  ），原密文记录已保护，请前往对应设置重新保存。
+                </span>
+              )}
           </div>
-          <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+          <div style={{ display: 'flex', gap: 8, flexShrink: 0, flexWrap: 'wrap' }}>
             {runtimeProfile.db_degraded && bridge.retryOpenPersistentDb && (
               <button
                 type="button"
@@ -1783,6 +1885,50 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 重试读取
               </button>
             )}
+            {!runtimeProfile.db_degraded &&
+              !dismissedStartupBanner &&
+              (undecryptableSummary.networkLabels.length > 0 || hasProxyStartupWarning) && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => openDrawer('network')}
+                >
+                  前往免梯网络
+                </button>
+              )}
+            {!runtimeProfile.db_degraded &&
+              !dismissedStartupBanner &&
+              undecryptableSummary.notifyLabels.length > 0 && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => openDrawer('notify')}
+                >
+                  前往通知与密钥设置
+                </button>
+              )}
+            {!runtimeProfile.db_degraded &&
+              !dismissedStartupBanner &&
+              undecryptableSummary.readonlyLabels.length > 0 && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => openDrawer('api')}
+                >
+                  前往只读 API 设置
+                </button>
+              )}
+            {!runtimeProfile.db_degraded &&
+              !dismissedStartupBanner &&
+              undecryptableSummary.strategyLabels.length > 0 && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => setSection('strategy')}
+                >
+                  前往策略密钥设置
+                </button>
+              )}
             {!runtimeProfile.db_degraded && partialLoadWarnings.length === 0 && (
               <button
                 type="button"
@@ -1793,6 +1939,34 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               </button>
             )}
           </div>
+        </div>
+      )}
+
+      {themePersistWarning && (
+        <div
+          role="alert"
+          data-testid="theme-persist-warning"
+          style={{
+            padding: '8px 16px',
+            background: 'rgba(240, 185, 11, 0.12)',
+            borderBottom: '1px solid var(--color-Line)',
+            color: 'var(--color-PrimaryYellow)',
+            fontSize: 12,
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <span>{themePersistWarning}</span>
+          <button
+            type="button"
+            className="bn-tiny-btn"
+            onClick={() => setThemePersistWarning(null)}
+          >
+            知道了
+          </button>
         </div>
       )}
 
@@ -1834,6 +2008,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             onChangeBottomTab={setBottomTab}
             scrollToBottomSeq={futuresBottomJumpSeq}
             resumeResyncSeq={resumeResyncSeq}
+            storageProfile={runtimeProfile.profile}
+            storageProfileReady={runtimeProfileLoaded}
             onNavigateCopy={handleNavigateCopy}
             onNavigateData={handleNavigateData}
             onOpenDrawer={handleOpenFuturesDrawer}
@@ -1947,6 +2123,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onNavigateTarget={handleNavigateFromAcademy}
               initialContext={academyContextRef.current}
               onContextChange={handleAcademyContextChange}
+              storageProfile={runtimeProfile.profile}
+              storageProfileReady={runtimeProfileLoaded}
             />
           </Suspense>
         </ErrorBoundary>
@@ -1970,6 +2148,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               backtestSyncSeq={strategyBacktestSyncSeq}
               proxyMode={settings.proxy_mode}
               onOpenNetworkSettings={() => openDrawer('network')}
+              onSecretStatusChange={handleSecretStatusChange}
             />
           </Suspense>
         </ErrorBoundary>
@@ -2176,6 +2355,9 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               onClearIgnoredUpdateVersion={handleClearIgnoredUpdateVersion}
               onCheckUpdate={handleCheckUpdate}
               onInstallUpdate={handleInstallUpdate}
+              initialSecretStatus={secretStatus}
+              initialSecretStatusUpdatedAtMs={secretStatusUpdatedAtMsRef.current}
+              onSecretStatusChange={handleSecretStatusChange}
             />
           </Suspense>
         </ErrorBoundary>

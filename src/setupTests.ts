@@ -2,6 +2,7 @@ import type {} from '@testing-library/jest-dom/vitest';
 import * as matchers from '@testing-library/jest-dom/matchers';
 import { afterEach, beforeEach, expect, vi } from 'vitest';
 import { cleanup, configure } from '@testing-library/react';
+import { setActiveRuntimeStorageProfile } from './utils/storageNamespace';
 
 // Extend the local Vitest instance explicitly so junction-linked .worktrees/* share the same expect registry.
 expect.extend(matchers);
@@ -20,6 +21,7 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  setActiveRuntimeStorageProfile(null);
   if (typeof document !== 'undefined') {
     document.documentElement.removeAttribute('data-theme');
     document.body.removeAttribute('data-section');

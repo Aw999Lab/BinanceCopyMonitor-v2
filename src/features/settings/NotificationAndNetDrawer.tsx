@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { formatUserErrorZh } from '../../bridge/formatZh';
-import { formatSecretStatusLabel } from '../../bridge/secretFormat';
+import { formatSecretStatusLabel, summarizeUndecryptableKeys } from '../../bridge/secretFormat';
 import {
   handleTablistKeyDown,
   hasModifierKey,
@@ -115,6 +115,9 @@ interface DrawerProps {
   onClearIgnoredUpdateVersion?: () => void;
   onCheckUpdate?: () => Promise<void>;
   onInstallUpdate?: () => Promise<void>;
+  initialSecretStatus?: SecretStatus | null;
+  initialSecretStatusUpdatedAtMs?: number;
+  onSecretStatusChange?: (next: SecretStatus) => void;
 }
 
 function formatBytesMb(bytes: number): string {
@@ -151,9 +154,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   onClearIgnoredUpdateVersion,
   onCheckUpdate,
   onInstallUpdate,
+  initialSecretStatus = null,
+  initialSecretStatusUpdatedAtMs = 0,
+  onSecretStatusChange,
 }: DrawerProps) {
   const [activeTab, setActiveTab] = useState<DrawerTabKind>(initialTab);
-  const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(null);
+  const [secretStatus, setSecretStatus] = useState<SecretStatus | null>(() => initialSecretStatus);
 
   const [pushplusInput, setPushplusInput] = useState('');
   const [feishuInput, setFeishuInput] = useState('');
@@ -257,11 +263,23 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
   useEffect(() => {
     if (!open) return;
+    const now = Date.now();
+    const hasFreshInitial =
+      initialSecretStatus !== null &&
+      initialSecretStatusUpdatedAtMs > 0 &&
+      now - initialSecretStatusUpdatedAtMs < 60_000;
+    if (hasFreshInitial) {
+      setSecretStatus(initialSecretStatus);
+      return;
+    }
     let cancelled = false;
     void bridge
       .getSecretStatus()
       .then((st) => {
-        if (!cancelled) setSecretStatus(st);
+        if (!cancelled) {
+          setSecretStatus(st);
+          onSecretStatusChange?.(st);
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -273,7 +291,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     return () => {
       cancelled = true;
     };
-  }, [open, bridge]);
+  }, [open, bridge, initialSecretStatus, initialSecretStatusUpdatedAtMs, onSecretStatusChange]);
 
   useEffect(() => {
     if (!open) return;
@@ -313,6 +331,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   const refreshSecrets = async (): Promise<SecretStatus> => {
     const st = await bridge.getSecretStatus();
     setSecretStatus(st);
+    onSecretStatusChange?.(st);
     return st;
   };
 
@@ -784,6 +803,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
     secretStatus?.has_binance_readonly_api_key && secretStatus?.has_binance_readonly_api_secret,
   );
   const readOnlyTestReady = settings.personal_readonly_api_enabled && readOnlyKeysConfigured;
+  const undecryptableSummary = summarizeUndecryptableKeys(secretStatus?.undecryptable_keys);
   const displayVersion = (updateInfo?.current_version || appVersion || '').trim();
   const safeReleaseUrl = normalizeTrustedReleaseUrl(updateInfo?.release_url);
   const isLatestVersionIgnored = Boolean(
@@ -983,6 +1003,23 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
         {activeTab === 'notify' && (
           <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 16 }}>
+            {undecryptableSummary.notifyLabels.length > 0 && (
+              <div
+                role="alert"
+                data-testid="notify-secrets-decrypt-warning"
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'rgba(246, 70, 93, 0.12)',
+                  border: '1px solid rgba(246, 70, 93, 0.35)',
+                  color: 'var(--color-Sell)',
+                  fontSize: 12,
+                  lineHeight: '18px',
+                }}
+              >
+                检测到以下本地加密凭据解密失败（{undecryptableSummary.notifyLabels.join('、')}），可能因跨机迁移或系统密钥变化导致；原密文记录已保留保护，请重新填写并保存，或点击「清除」重置。
+              </div>
+            )}
             <div
               style={{
                 background: 'var(--color-CardBg)',
@@ -1790,6 +1827,23 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
         {activeTab === 'api' && (
           <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14 }}>
+            {undecryptableSummary.readonlyLabels.length > 0 && (
+              <div
+                role="alert"
+                data-testid="readonly-secrets-decrypt-warning"
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'rgba(246, 70, 93, 0.12)',
+                  border: '1px solid rgba(246, 70, 93, 0.35)',
+                  color: 'var(--color-Sell)',
+                  fontSize: 12,
+                  lineHeight: '18px',
+                }}
+              >
+                检测到个人只读 API 密钥解密失败（{undecryptableSummary.readonlyLabels.join('、')}），原密文已保护；请重新填写并点击「保存只读 API 密钥」。
+              </div>
+            )}
             <div
               style={{
                 background: 'var(--color-CardBg)',
