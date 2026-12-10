@@ -1,6 +1,78 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
+
+
+function computePngMeanLuminance(filePath) {
+  const buf = fs.readFileSync(filePath);
+  if (buf.length < 33 || buf.readUInt32BE(0) !== 0x89504e47) return null;
+  let width = 0;
+  let height = 0;
+  let colorType = 0;
+  const idats = [];
+  let off = 8;
+  while (off + 12 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === 'IHDR' && data.length >= 13) {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      colorType = data[9];
+    } else if (type === 'IDAT') {
+      idats.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    off += 12 + len;
+  }
+  if (!width || !height || idats.length === 0) return null;
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
+  const raw = zlib.inflateSync(Buffer.concat(idats));
+  const stride = width * bpp;
+  const prev = Buffer.alloc(stride);
+  const curr = Buffer.alloc(stride);
+  let lumSum = 0;
+  let count = 0;
+  const stepY = Math.max(1, Math.floor(height / 32));
+  const stepX = Math.max(1, Math.floor(width / 32));
+  let pos = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = raw[pos++];
+    for (let i = 0; i < stride; i++) {
+      const x = raw[pos++];
+      const a = i >= bpp ? curr[i - bpp] : 0;
+      const b = prev[i];
+      const c = i >= bpp ? prev[i - bpp] : 0;
+      let v = x;
+      if (filter === 1) v = (x + a) & 255;
+      else if (filter === 2) v = (x + b) & 255;
+      else if (filter === 3) v = (x + ((a + b) >> 1)) & 255;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        v = (x + pr) & 255;
+      }
+      curr[i] = v;
+    }
+    if (y % stepY === 0) {
+      for (let x = 0; x < width; x += stepX) {
+        const idx = x * bpp;
+        const r = curr[idx];
+        const g = bpp >= 3 ? curr[idx + 1] : r;
+        const b = bpp >= 3 ? curr[idx + 2] : r;
+        lumSum += 0.299 * r + 0.587 * g + 0.114 * b;
+        count++;
+      }
+    }
+    curr.copy(prev);
+  }
+  return count > 0 ? lumSum / count : null;
+}
 
 function listFilesRec(dir, predicate, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -740,6 +812,57 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
+
+  // 9. README showcase screenshots must have a consistent visual theme (no partial light/dark <picture> split or mixed light/dark PNGs)
+  const rootReadme = path.join(repoRoot, 'README.md');
+  if (fs.existsSync(rootReadme)) {
+    const readmeText = fs.readFileSync(rootReadme, 'utf8');
+    const screenshotImgs = [];
+    const pictureBlocks = Array.from(readmeText.matchAll(/<picture>[\s\S]*?<\/picture>/gi));
+    const hasPictureColorScheme = pictureBlocks.some((m) =>
+      /prefers-color-scheme\s*:\s*(light|dark)/i.test(m[0]),
+    );
+    const allImgRe = /<img[^>]+src=["'](\.\/docs\/screenshots\/[^"']+\.png)["'][^>]*>/gi;
+    let imgMatch;
+    while ((imgMatch = allImgRe.exec(readmeText)) !== null) {
+      screenshotImgs.push({ src: imgMatch[1], index: imgMatch.index });
+    }
+    if (hasPictureColorScheme && pictureBlocks.length < screenshotImgs.length) {
+      violations.push({
+        rule: 'readme-screenshot-theme-consistency',
+        file: rel(repoRoot, rootReadme),
+        line: findLineNumber(readmeText, pictureBlocks[0].index),
+        message: `Partial prefers-color-scheme <picture> split detected (${pictureBlocks.length} of ${screenshotImgs.length} screenshots); either provide light+dark pairs for every screenshot or unify all screenshots to one theme.`,
+      });
+    }
+    const themes = [];
+    const seen = new Set();
+    for (const item of screenshotImgs) {
+      if (seen.has(item.src)) continue;
+      seen.add(item.src);
+      const absImg = path.join(repoRoot, item.src.replace(/^\.\//, ''));
+      if (!fs.existsSync(absImg)) continue;
+      const lum = computePngMeanLuminance(absImg);
+      if (lum == null) continue;
+      themes.push({ src: item.src, line: findLineNumber(readmeText, item.index), lum, polarity: lum >= 128 ? 'light' : 'dark' });
+    }
+    const polarities = new Set(themes.map((t) => t.polarity));
+    if (polarities.size > 1) {
+      const darkCount = themes.filter((t) => t.polarity === 'dark').length;
+      const majority = darkCount >= themes.length - darkCount ? 'dark' : 'light';
+      for (const t of themes) {
+        if (t.polarity !== majority) {
+          violations.push({
+            rule: 'readme-screenshot-theme-consistency',
+            file: rel(repoRoot, rootReadme),
+            line: t.line,
+            message: `Screenshot "${t.src}" is ${t.polarity} (mean luminance ${t.lum.toFixed(1)}) while the other README screenshots are ${majority}; unify all showcase screenshots to the same theme.`,
+          });
+        }
+      }
+    }
+  }
+
   return violations;
 }
 
@@ -752,7 +875,7 @@ export function runInvariantsCli(repoRoot = process.cwd()) {
     }
     return 1;
   }
-  console.log('check-invariants.mjs: all 8 static invariants passed');
+  console.log('check-invariants.mjs: all 9 static invariants passed');
   return 0;
 }
 

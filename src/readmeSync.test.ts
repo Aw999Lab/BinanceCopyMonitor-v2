@@ -10,7 +10,6 @@ import { defaultBridge } from './bridge/client';
 
 const EXPECTED_SCREENSHOTS = [
   'hero-futures-dark.png',
-  'hero-futures-light.png',
   'copy-penetration.png',
   'copy-lobby.png',
   'anomaly-radar.png',
@@ -26,7 +25,7 @@ const diskScreenshots = Object.keys(import.meta.glob('../docs/screenshots/*.png'
   .sort();
 
 describe('README screenshots, download matrix, templates & subsystem docs sync (#236, #348)', () => {
-  it('syncs all 10 expected docs/screenshots/*.png files with README.md without missing or orphan images', () => {
+  it('syncs all 9 unified dark docs/screenshots/*.png files with README.md without missing, orphan, or partial light-theme split images', () => {
     expect(diskScreenshots).toEqual([...EXPECTED_SCREENSHOTS].sort());
 
     const referenced = Array.from(
@@ -35,6 +34,7 @@ describe('README screenshots, download matrix, templates & subsystem docs sync (
     const uniqueReferenced = Array.from(new Set(referenced)).sort();
 
     expect(uniqueReferenced).toEqual([...EXPECTED_SCREENSHOTS].sort());
+    expect(readmeMd).not.toContain('prefers-color-scheme: light');
   });
 
   it('includes complete multi-platform download matrix, data dirs, and core feature highlights in README.md', () => {

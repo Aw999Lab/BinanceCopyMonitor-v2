@@ -25,13 +25,9 @@
 
 <br>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./docs/screenshots/hero-futures-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="./docs/screenshots/hero-futures-light.png">
-  <img src="./docs/screenshots/hero-futures-dark.png" width="100%" alt="BCM Terminal U本位合约主屏预览">
-</picture>
+<img src="./docs/screenshots/hero-futures-dark.png" width="100%" alt="BCM Terminal U本位合约主屏预览">
 
-<sub>▲ U 本位合约终端（自动适配 GitHub 深/浅色模式）：多周期实盘 K 线同屏叠加带单员开仓均价/强平线、8 档多空清算磁吸带与步长感知等比算仓器</sub>
+<sub>▲ U 本位合约终端（暗黑专业交易主题）：多周期实盘 K 线同屏叠加带单员开仓均价/强平线、8 档多空清算磁吸带与步长感知等比算仓器</sub>
 
 </div>
 
