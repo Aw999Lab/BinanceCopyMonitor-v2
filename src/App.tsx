@@ -48,11 +48,6 @@ import { formatFixed, formatSymbolPrice, isDisplayNonNegative } from './utils/pr
 import { resetWindowScrollTop } from './utils/scroll';
 import { mapSymbolToUsdmChart, parseFuturesSymbolInput, resolveFuturesSymbolInput } from './utils/symbolInput';
 
-const AlertOverlayApp = lazy(() =>
-  import('./windows/alert-overlay/AlertOverlayApp').then((m) => ({
-    default: m.AlertOverlayApp,
-  })),
-);
 const CopyTradingView = lazy(() =>
   import('./features/copy-trading/CopyTradingView').then((m) => ({
     default: m.CopyTradingView,
@@ -307,17 +302,6 @@ const FooterBtcTicker = memo(function FooterBtcTicker({ store }: { store: Ticker
 });
 
 export function App({ bridge = defaultBridge }: { bridge?: BcmBridge }) {
-  const isOverlayWindow =
-    typeof window !== 'undefined' && window.location.hash === '#alert-overlay';
-
-  if (isOverlayWindow) {
-    return (
-      <Suspense fallback={null}>
-        <AlertOverlayApp bridge={bridge} />
-      </Suspense>
-    );
-  }
-
   return <MainTerminalApp bridge={bridge} />;
 }
 

@@ -15,13 +15,25 @@ function Get-BcmAncestorProcessIds {
 function Test-DogfoodProcessCommandLine {
     param(
         [string]$CommandLine,
-        [int]$Port = 0
+        [int]$Port = 0,
+        [switch]$DefaultProfileOnly
     )
     if ([string]::IsNullOrWhiteSpace($CommandLine)) {
         return $false
     }
     if ($CommandLine -notmatch "dogfood[\\/](run|launch-smoke|ensure-sandbox)\.ps1|scripts[\\/](smoke-launch|release)\.ps1") {
         return $false
+    }
+    if ($DefaultProfileOnly) {
+        if ($CommandLine -match "dogfood[\\/]ensure-sandbox\.ps1") {
+            return $false
+        }
+        if (($CommandLine -match "dogfood[\\/]launch-smoke\.ps1") -and ($CommandLine -match "(?:^|\s)-Sandbox(?:\s|$)")) {
+            return $false
+        }
+        if (($CommandLine -match "dogfood[\\/]run\.ps1") -and ($CommandLine -notmatch "(?:^|\s)-Installer(?:\s|$)")) {
+            return $false
+        }
     }
     if ($Port -gt 0 -and ($CommandLine -match "dogfood[\\/](run|launch-smoke|ensure-sandbox)\.ps1") -and ($CommandLine -notmatch "scripts[\\/](smoke-launch|release)\.ps1")) {
         $otherPort = 9333
@@ -36,12 +48,15 @@ function Test-DogfoodProcessCommandLine {
 }
 
 function Get-ConcurrentDogfoodProcess {
-    param([int]$Port = 0)
+    param(
+        [int]$Port = 0,
+        [switch]$DefaultProfileOnly
+    )
     $ancestorIds = Get-BcmAncestorProcessIds -StartPid $PID
     return @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object {
             ($ancestorIds -notcontains [int]$_.ProcessId) -and
-            (Test-DogfoodProcessCommandLine -CommandLine $_.CommandLine -Port $Port)
+            (Test-DogfoodProcessCommandLine -CommandLine $_.CommandLine -Port $Port -DefaultProfileOnly:$DefaultProfileOnly)
         })
 }
 
@@ -245,7 +260,8 @@ function Stop-SandboxProcess {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRoot,
         [int]$Port = 9333,
-        [int]$WaitSeconds = 5
+        [int]$WaitSeconds = 15,
+        [scriptblock]$CheckAliveOverride = $null
     )
     $targetPids = New-Object 'System.Collections.Generic.HashSet[int]'
     $proc = Get-SandboxProcess -RepoRoot $RepoRoot
@@ -268,24 +284,63 @@ function Stop-SandboxProcess {
         Stop-Process -Id ([int]$wv.ProcessId) -Force -ErrorAction SilentlyContinue
     }
 
-    if ($targetPids.Count -eq 0) {
+    $inspectAlive = {
+        param([int]$CheckPort, [System.Collections.Generic.HashSet[int]]$KnownPids, [string]$Pattern)
+        if ($null -ne $CheckAliveOverride) {
+            return (& $CheckAliveOverride $CheckPort $KnownPids)
+        }
+        $apps = if ($KnownPids.Count -gt 0) {
+            @(Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue |
+                Where-Object { $KnownPids.Contains([int]$_.Id) })
+        } else { @() }
+        $wvs = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match $Pattern })
+        return [pscustomobject]@{
+            AliveApp = $apps
+            AliveWv = $wvs
+        }
+    }
+
+    $initial = & $inspectAlive $Port $targetPids $wvPattern
+    if ($targetPids.Count -eq 0 -and $initial.AliveApp.Count -eq 0 -and $initial.AliveWv.Count -eq 0) {
         return
     }
 
     # Wait until sandbox & WebView2 processes fully release EBWebView file locks before relaunching
     $deadline = (Get-Date).AddSeconds([Math]::Max(1, $WaitSeconds))
+    $state = $initial
     while ((Get-Date) -lt $deadline) {
-        $aliveApp = @(Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue |
-            Where-Object { $targetPids.Contains([int]$_.Id) })
-        $aliveWv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -match $wvPattern })
-        if ($aliveApp.Count -eq 0 -and $aliveWv.Count -eq 0) {
-            break
+        $state = & $inspectAlive $Port $targetPids $wvPattern
+        if ($state.AliveApp.Count -eq 0 -and $state.AliveWv.Count -eq 0) {
+            return
         }
-        foreach ($rem in $aliveWv) {
-            Stop-Process -Id ([int]$rem.ProcessId) -Force -ErrorAction SilentlyContinue
+        foreach ($remApp in $state.AliveApp) {
+            Stop-Process -Id ([int]$remApp.Id) -Force -ErrorAction SilentlyContinue
         }
-        Start-Sleep -Milliseconds 150
+        foreach ($remWv in $state.AliveWv) {
+            Stop-Process -Id ([int]$remWv.ProcessId) -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 200
+    }
+
+    # Final escalation pass with taskkill /T /F and strict post-timeout verification
+    $state = & $inspectAlive $Port $targetPids $wvPattern
+    if ($state.AliveApp.Count -gt 0 -or $state.AliveWv.Count -gt 0) {
+        if ($null -eq $CheckAliveOverride) {
+            foreach ($remApp in $state.AliveApp) {
+                & taskkill /PID ([int]$remApp.Id) /T /F 2>$null | Out-Null
+            }
+            foreach ($remWv in $state.AliveWv) {
+                & taskkill /PID ([int]$remWv.ProcessId) /T /F 2>$null | Out-Null
+            }
+            Start-Sleep -Milliseconds 500
+            $state = & $inspectAlive $Port $targetPids $wvPattern
+        }
+        if ($state.AliveApp.Count -gt 0 -or $state.AliveWv.Count -gt 0) {
+            $appIds = (@($state.AliveApp | ForEach-Object { $_.Id }) -join ',')
+            $wvIds = (@($state.AliveWv | ForEach-Object { $_.ProcessId }) -join ',')
+            throw "Stop-SandboxProcess timed out after ${WaitSeconds}s waiting for sandbox locks to release (app PIDs=[$appIds], msedgewebview2 PIDs=[$wvIds])"
+        }
     }
 }
 

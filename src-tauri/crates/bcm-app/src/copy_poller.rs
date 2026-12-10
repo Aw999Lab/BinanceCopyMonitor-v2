@@ -12,13 +12,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct TraderPositionsDelta {
     pub portfolio_id: String,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub fetched_at_ms: i64,
     pub margin_balance_usdt: f64,
     pub leverage_summary: ThreeTierLeverage,

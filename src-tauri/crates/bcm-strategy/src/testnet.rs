@@ -7,12 +7,14 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
 fn shared_testnet_http_client() -> Result<Client, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
+            bcm_binance::ensure_rustls_provider();
             Client::builder()
                 .timeout(Duration::from_secs(10))
                 .connect_timeout(Duration::from_secs(5))
@@ -25,8 +27,9 @@ fn shared_testnet_http_client() -> Result<Client, String> {
 
 pub const BINANCE_FUTURES_TESTNET_URL: &str = "https://testnet.binancefuture.com";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct TestnetPosition {
     pub symbol: String,
     pub side: PositionSideLabel,
@@ -37,14 +40,15 @@ pub struct TestnetPosition {
     pub leverage: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct TestnetOrderReceipt {
     pub symbol: String,
     pub client_order_id: String,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub entry_order_id: i64,
-    #[ts(type = "number | null")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
     pub stop_order_id: Option<i64>,
     pub executed_qty: f64,
     pub avg_price: f64,

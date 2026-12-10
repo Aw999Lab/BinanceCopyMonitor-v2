@@ -44,6 +44,7 @@ use tauri::LogicalSize;
 use tauri::PhysicalSize;
 use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
 pub const FAPI_HEALTH_PATH: &str = "/fapi/v1/time";
@@ -221,8 +222,9 @@ impl OverlayGeneration {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct SecretStatus {
     pub has_feishu_webhook: bool,
     pub has_pushplus_token: bool,
@@ -261,69 +263,76 @@ pub struct SecretStatus {
     #[serde(default)]
     pub secret_storage_backend: String,
     #[serde(default)]
-    #[ts(optional)]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
     pub undecryptable_keys: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct StrategyLogEntry {
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub timestamp_ms: i64,
     pub level: String,
     pub symbol: String,
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct StrategyDashboardState {
     pub config: StrategyConfig,
     pub portfolio: PaperPortfolio,
     pub logs: Vec<StrategyLogEntry>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct MemeRadarDashboardState {
     pub config: MemeSniperConfig,
     pub portfolio: MemeSniperPortfolio,
     pub candidates: Vec<GoldenDogCandidate>,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub last_scan_ms: i64,
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct TestChannelResult {
     pub ok: bool,
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct FuturesKlineUpdate {
     pub symbol: String,
     pub interval: String,
     pub bar: KlineBar,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct RuntimeProfileInfo {
     pub profile: Option<String>,
     pub sandbox: bool,
     pub has_alert_overlay: bool,
     pub app_version: String,
     #[serde(default)]
-    #[ts(optional)]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
     pub startup_warnings: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct AppUpdateInfo {
     pub supported: bool,
     pub update_available: bool,
@@ -334,12 +343,13 @@ pub struct AppUpdateInfo {
     pub release_url: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct AppUpdateProgress {
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub downloaded_bytes: u64,
-    #[ts(type = "number | null")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
     pub total_bytes: Option<u64>,
     pub percent: Option<u8>,
 }
@@ -3783,6 +3793,7 @@ fn build_desktop_updater_for_strategy<R: tauri::Runtime>(
 ) -> Result<tauri_plugin_updater::Updater, String> {
     use tauri_plugin_updater::UpdaterExt;
 
+    bcm_binance::ensure_rustls_provider();
     let mut builder = app.updater_builder().configure_client(|client| {
         client
             .connect_timeout(Duration::from_secs(5))

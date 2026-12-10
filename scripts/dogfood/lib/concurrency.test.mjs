@@ -397,4 +397,80 @@ exit 0
       }
     }
   }, 60000);
+
+  it('scopes Test-DogfoodProcessCommandLine -DefaultProfileOnly away from sandboxed dogfood runs (#316)', () => {
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const psCmd = `
+      . '${scriptPath}';
+      $hits = @(
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts/release.ps1 -Tag v0.5.16' -DefaultProfileOnly),
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts/smoke-launch.ps1 -Exe app.exe' -DefaultProfileOnly),
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\dogfood\\run.ps1 -Port 9333' -DefaultProfileOnly),
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\dogfood\\run.ps1 -Installer' -DefaultProfileOnly),
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\dogfood\\ensure-sandbox.ps1 -Port 9333' -DefaultProfileOnly),
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\dogfood\\launch-smoke.ps1 -Sandbox -Port 9333' -DefaultProfileOnly),
+        (Test-DogfoodProcessCommandLine 'pwsh -File scripts\\dogfood\\launch-smoke.ps1 -Exe app.exe' -DefaultProfileOnly)
+      );
+      $hits -join ','
+    `;
+    const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+
+    expect(res.status, res.stderr || res.stdout).toBe(0);
+    expect((res.stdout || '').trim()).toBe('True,True,False,True,False,False,True');
+  });
+
+  it('verifies Stop-SandboxProcess defaults WaitSeconds >= 15 and throws if processes stay locked after timeout (#308)', () => {
+    const scriptPath = path.join(LIB_DIR, 'concurrency.ps1');
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-stop-sandbox-'));
+    try {
+      const psCmd = `
+        $ErrorActionPreference = 'Stop';
+        . '${scriptPath}';
+        $fn = (Get-Command Stop-SandboxProcess);
+        $defaultWait = $fn.Parameters['WaitSeconds'].Attributes |
+          Where-Object { $_ -is [System.Management.Automation.ParameterAttribute] } |
+          Select-Object -First 1;
+        $defText = $fn.Definition;
+        if ($defText -notmatch '\\[int\\]\\$WaitSeconds\\s*=\\s*(\\d+)' -or [int]$matches[1] -lt 15) {
+          throw "Expected WaitSeconds default >= 15"
+        }
+        $stubCheck = {
+          param([int]$Port, [System.Collections.Generic.HashSet[int]]$TargetPids)
+          return [pscustomobject]@{
+            AliveApp = @([pscustomobject]@{ Id = 999991 })
+            AliveWv = @([pscustomobject]@{ ProcessId = 999992 })
+          }
+        };
+        try {
+          Stop-SandboxProcess -RepoRoot '${tmpRepo}' -Port 9333 -WaitSeconds 1 -CheckAliveOverride $stubCheck;
+          Write-Output 'NO_THROW'
+        } catch {
+          Write-Output ("THREW:" + $_.Exception.Message)
+        }
+      `;
+      const res = spawnSync(resolvePwsh(), ['-NoProfile', '-Command', psCmd], {
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+
+      expect(res.status, res.stderr || res.stdout).toBe(0);
+      expect((res.stdout || '').trim()).toMatch(/^THREW:.*999992|msedgewebview2/i);
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('verifies smoke-launch.ps1 loads concurrency.ps1 before Test-SandboxExePath and never masks stderr panics as BLOCKED (#316)', () => {
+    const smokePs1 = fs.readFileSync(path.resolve(DOGFOOD_DIR, '..', 'smoke-launch.ps1'), 'utf8');
+    const dotSourceIdx = smokePs1.indexOf('. $concurrencyLib');
+    const firstTestSandboxIdx = smokePs1.indexOf('Test-SandboxExePath');
+    expect(dotSourceIdx).toBeGreaterThan(-1);
+    expect(firstTestSandboxIdx).toBeGreaterThan(dotSourceIdx);
+    expect(smokePs1).toContain('-DefaultProfileOnly');
+    expect(smokePs1).toContain('-IsPanic:$hasPanic');
+    expect(smokePs1).toContain('AddSeconds(15)');
+  });
 });

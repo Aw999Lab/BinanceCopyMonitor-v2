@@ -5,12 +5,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
 use std::time::Duration;
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
 fn shared_ai_http_client() -> Result<&'static Client, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
+            bcm_binance::ensure_rustls_provider();
             Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .pool_max_idle_per_host(4)
@@ -21,16 +23,18 @@ fn shared_ai_http_client() -> Result<&'static Client, String> {
         .map_err(Clone::clone)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub enum AiDecision {
     Allow,
     ReduceHalf,
     Reject,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct AiVerdict {
     pub decision: AiDecision,
     pub confidence: f64,

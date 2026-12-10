@@ -269,4 +269,70 @@ describe.skipIf(!isWindows)('scripts/check.ps1 shared CARGO_TARGET_DIR resolutio
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
   }, 60000);
+
+  it('deduplicates tsc --noEmit by preferring build:vite in check.ps1 and propagates step failures (#308)', () => {
+    const tmpBase = makeTmpBase('bcm-check-dedup-');
+    try {
+      const markerDir = path.join(tmpBase, 'markers');
+      fs.mkdirSync(markerDir, { recursive: true });
+      const pkg = {
+        name: 'bcm-check-dedup',
+        private: true,
+        scripts: {
+          typecheck: `node -e "require('fs').appendFileSync('${markerDir.replace(/\\/g, '\\\\')}/runs.txt', 'typecheck\\n')"`,
+          test: `node -e "require('fs').appendFileSync('${markerDir.replace(/\\/g, '\\\\')}/runs.txt', 'test\\n')"`,
+          build: `node -e "require('fs').appendFileSync('${markerDir.replace(/\\/g, '\\\\')}/runs.txt', 'build-with-tsc\\n')"`,
+          'build:vite': `node -e "require('fs').appendFileSync('${markerDir.replace(/\\/g, '\\\\')}/runs.txt', 'build:vite\\n')"`,
+        },
+      };
+      const mainRepo = path.join(tmpBase, 'repo');
+      initGitRepoWithCommit(mainRepo, {
+        ...createCheckStubFiles(),
+        'package.json': JSON.stringify(pkg, null, 2),
+      });
+
+      const res = spawnSync(
+        resolvePwsh(),
+        ['-NoProfile', '-File', path.join(mainRepo, 'scripts', 'check.ps1'), '-SkipRust'],
+        { encoding: 'utf8', timeout: 45000 },
+      );
+      const out = `${res.stdout || ''}\n${res.stderr || ''}`;
+      expect(res.status, out).toBe(0);
+      const ran = fs.readFileSync(path.join(markerDir, 'runs.txt'), 'utf8').trim().split(/\r?\n/).sort();
+      expect(ran).toEqual(['build:vite', 'test', 'typecheck']);
+
+      // Failure in typecheck must still fail check.ps1 even when test & build:vite succeed
+      const origTypecheck = pkg.scripts.typecheck;
+      pkg.scripts.typecheck = 'node -e "process.exit(3)"';
+      fs.writeFileSync(path.join(mainRepo, 'package.json'), JSON.stringify(pkg, null, 2), 'utf8');
+      const failRes = spawnSync(
+        resolvePwsh(),
+        ['-NoProfile', '-File', path.join(mainRepo, 'scripts', 'check.ps1'), '-SkipRust'],
+        { encoding: 'utf8', timeout: 45000 },
+      );
+      expect(failRes.status).toBe(3);
+
+      // Failure in build:vite while typecheck succeeds must fail under both pwsh and Windows PowerShell 5.1
+      pkg.scripts.typecheck = origTypecheck;
+      pkg.scripts['build:vite'] = 'node -e "process.exit(4)"';
+      fs.writeFileSync(path.join(mainRepo, 'package.json'), JSON.stringify(pkg, null, 2), 'utf8');
+      const buildFailRes = spawnSync(
+        resolvePwsh(),
+        ['-NoProfile', '-File', path.join(mainRepo, 'scripts', 'check.ps1'), '-SkipRust'],
+        { encoding: 'utf8', timeout: 45000 },
+      );
+      expect(buildFailRes.status).toBe(4);
+
+      const winPsBuildFail = spawnSync(
+        'powershell.exe',
+        ['-NoProfile', '-File', path.join(mainRepo, 'scripts', 'check.ps1'), '-SkipRust'],
+        { encoding: 'utf8', timeout: 45000 },
+      );
+      if (!winPsBuildFail.error) {
+        expect(winPsBuildFail.status).toBe(4);
+      }
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }, 60000);
 });

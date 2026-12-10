@@ -40,23 +40,24 @@ const DEFAULT_WS_IDLE_ROTATE: Duration = Duration::from_secs(20);
 static WS_PREFER_FALLBACK_PROXY: AtomicBool = AtomicBool::new(false);
 
 /// Connection and packet-reception telemetry for the full-market anomaly & liquidation WS stream.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct AnomalyWsStatus {
     pub connected: bool,
     pub active_endpoint: String,
     pub using_proxy: bool,
     pub last_error: Option<String>,
-    #[ts(type = "number | null")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
     pub connected_at_ms: Option<i64>,
-    #[ts(type = "number | null")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
     pub last_frame_at_ms: Option<i64>,
-    #[ts(type = "number | null")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
     pub last_liq_at_ms: Option<i64>,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub total_frames: u64,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub total_liq_events: u64,
 }
 

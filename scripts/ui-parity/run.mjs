@@ -1,8 +1,9 @@
 import { execSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
 import {
   bandDiff,
@@ -18,11 +19,12 @@ import { BRAND_TOKENS, PAGES, VIEWPORTS } from './pages.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = {
     pages: PAGES.map((p) => p.id),
     viewport: 'all',
     outDir: '',
+    port: 0,
   };
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--pages' && argv[i + 1]) {
@@ -34,6 +36,12 @@ function parseArgs(argv) {
     if (argv[i] === '--out' && argv[i + 1]) {
       opts.outDir = argv[i + 1].trim();
     }
+    if (argv[i] === '--port' && argv[i + 1]) {
+      const p = Number(argv[i + 1].trim());
+      if (Number.isInteger(p) && p > 0 && p <= 65535) {
+        opts.port = p;
+      }
+    }
   }
   if (!opts.outDir) {
     const d = new Date();
@@ -44,6 +52,41 @@ function parseArgs(argv) {
     opts.outDir = path.resolve(REPO_ROOT, opts.outDir);
   }
   return opts;
+}
+
+export function allocateFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((closeErr) => {
+        if (closeErr) reject(closeErr);
+        else resolve(port);
+      });
+    });
+  });
+}
+
+export function classifyOfficialCaptureError(err) {
+  const msg = String(err?.message || err || '');
+  if (
+    /Target page, context or browser has been closed|Browser closed|Executable doesn't exist|Failed to launch|browserType\.launch|Protocol error/i.test(
+      msg,
+    )
+  ) {
+    return 'ENV_ERROR';
+  }
+  if (
+    /Timeout|timed out|net::ERR_|Navigation failed|NS_ERROR_|ECONNRESET|ECONNREFUSED|ENOTFOUND|ERR_ABORTED/i.test(
+      msg,
+    )
+  ) {
+    return 'BLOCKED';
+  }
+  return 'ENV_ERROR';
 }
 
 function waitForHttp200(url, timeoutMs = 20000) {
@@ -86,7 +129,7 @@ function newestMtimeMs(dirPath) {
   return newest;
 }
 
-function startPreviewServer() {
+function startPreviewServer(port) {
   const distIndex = path.join(REPO_ROOT, 'dist', 'index.html');
   let latestSourceMtime = newestMtimeMs(path.join(REPO_ROOT, 'src'));
   for (const extra of ['index.html', 'vite.config.ts']) {
@@ -100,7 +143,7 @@ function startPreviewServer() {
     execSync('npm run build', { cwd: REPO_ROOT, stdio: 'inherit' });
   }
   const cmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-  const child = spawn(cmd, ['vite', 'preview', '--port', '4173', '--strictPort', '--host', '127.0.0.1'], {
+  const child = spawn(cmd, ['vite', 'preview', '--port', String(port), '--strictPort', '--host', '127.0.0.1'], {
     cwd: REPO_ROOT,
     stdio: 'ignore',
     shell: process.platform === 'win32',
@@ -342,10 +385,12 @@ async function run() {
     throw new Error('No matching pages or viewports selected.');
   }
 
-  const previewProc = startPreviewServer();
+  const previewPort = opts.port > 0 ? opts.port : await allocateFreePort();
+  const previewBaseUrl = `http://127.0.0.1:${previewPort}/`;
+  const previewProc = startPreviewServer(previewPort);
   let browser;
   try {
-    await waitForHttp200('http://127.0.0.1:4173/');
+    await waitForHttp200(previewBaseUrl);
     browser = await chromium.launch({ channel: 'msedge', headless: true });
 
     const results = [];
@@ -401,7 +446,12 @@ async function run() {
             }
           }
         } catch (err) {
-          officialStatus = 'BLOCKED';
+          if (classifyOfficialCaptureError(err) === 'BLOCKED') {
+            console.warn(`WARN: Official capture blocked for ${pg.id} (${vp.name}): ${String(err?.message || err)}`);
+            officialStatus = 'BLOCKED';
+          } else {
+            throw err;
+          }
         } finally {
           await offCtx.close();
         }
@@ -414,7 +464,7 @@ async function run() {
         let oursProbe = null;
         try {
           const ourPage = await ourCtx.newPage();
-          await ourPage.goto('http://127.0.0.1:4173/', { waitUntil: 'domcontentloaded', timeout: 15000 });
+          await ourPage.goto(previewBaseUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
           await ourPage.waitForFunction(
             () => {
               const r = document.getElementById('root');
@@ -561,7 +611,13 @@ async function run() {
   }
 }
 
-run().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isMain =
+  Boolean(process.argv[1]) &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isMain) {
+  run().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

@@ -1,10 +1,12 @@
 use crate::{PositionSideLabel, TraderPosition};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct PersonalPosition {
     pub symbol: String,
     pub side: PositionSideLabel,
@@ -18,8 +20,9 @@ pub struct PersonalPosition {
     pub isolated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct PersonalAccountSnapshot {
     pub wallet_balance_usdt: f64,
     pub margin_balance_usdt: f64,
@@ -28,12 +31,13 @@ pub struct PersonalAccountSnapshot {
     pub total_notional_usdt: f64,
     pub effective_leverage: Option<f64>,
     pub positions: Vec<PersonalPosition>,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub fetched_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub enum DeviationStatus {
     Matched,
     UnderAllocated,
@@ -43,8 +47,9 @@ pub enum DeviationStatus {
     DirectionConflict,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct PositionDeviationRow {
     pub symbol: String,
     pub side: PositionSideLabel,
@@ -62,8 +67,9 @@ pub struct PositionDeviationRow {
     pub summary: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct PositionComparisonReport {
     pub trader_portfolio_id: String,
     pub trader_nickname: String,
@@ -72,12 +78,12 @@ pub struct PositionComparisonReport {
     pub trader_margin_balance_usdt: f64,
     pub personal_effective_leverage: Option<f64>,
     pub trader_effective_leverage: Option<f64>,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub matched_count: usize,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub warning_count: usize,
     pub rows: Vec<PositionDeviationRow>,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub computed_at_ms: i64,
 }
 

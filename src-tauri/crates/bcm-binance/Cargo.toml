@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+ts-export = ["dep:ts-rs", "bcm-anomaly/ts-export", "bcm-core/ts-export"]
+
 [dependencies]
 bcm-anomaly.workspace = true
 bcm-core.workspace = true
@@ -19,10 +22,13 @@ tokio.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
-ts-rs.workspace = true
+ts-rs = { workspace = true, optional = true }
 url = "2"
-webpki-roots = "0.26"
+webpki-roots = "1"
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[dev-dependencies]
+bcm-binance = { path = ".", features = ["ts-export"] }

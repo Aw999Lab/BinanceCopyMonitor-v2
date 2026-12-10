@@ -15,6 +15,15 @@ path = "src/main.rs"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
+ts-export = [
+    "dep:ts-rs",
+    "bcm-anomaly/ts-export",
+    "bcm-binance/ts-export",
+    "bcm-core/ts-export",
+    "bcm-notify/ts-export",
+    "bcm-storage/ts-export",
+    "bcm-strategy/ts-export",
+]
 
 [build-dependencies]
 tauri-build = { version = "2.0", features = [] }
@@ -31,15 +40,15 @@ serde_json.workspace = true
 tauri = { version = "2.2", features = ["tray-icon"] }
 tokio.workspace = true
 tokio-util.workspace = true
-ts-rs.workspace = true
+ts-rs = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["socks"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 
 [dev-dependencies]
+bcm-app = { path = ".", features = ["ts-export"] }
 rusqlite.workspace = true
 tauri = { version = "2.2", features = ["test"] }
 tempfile.workspace = true

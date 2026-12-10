@@ -8,14 +8,16 @@ use crate::testnet::{TestnetBalanceInfo, TestnetPosition};
 use bcm_core::{default_symbol_trade_spec, quantize_to_step, KlineBar, PositionSideLabel, SymbolTradeSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
 const TAKER_FEE_RATE: f64 = 0.0005;
 const MAX_CLOSED_TRADES: usize = 200;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct AutoPosition {
     pub symbol: String,
     pub side: PositionSideLabel,
@@ -23,7 +25,7 @@ pub struct AutoPosition {
     pub entry_price: f64,
     pub mark_price: f64,
     #[serde(default)]
-    #[ts(skip)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
     pub initial_stop: f64,
     pub stop_price: f64,
     pub take_profit_price: Option<f64>,
@@ -34,13 +36,13 @@ pub struct AutoPosition {
     pub pyramid_count: u32,
     #[serde(default)]
     pub partial_taken: bool,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub opened_at_ms: i64,
     #[serde(default)]
-    #[ts(skip)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
     pub entry_fee_usdt: f64,
     #[serde(default)]
-    #[ts(skip)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
     pub opened_bar_open_time_ms: Option<i64>,
 }
 
@@ -78,15 +80,16 @@ impl Default for AutoPosition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct PaperPortfolio {
     pub initial_capital_usdt: f64,
     pub available_margin_usdt: f64,
     pub equity_usdt: f64,
     pub daily_anchor_equity_usdt: f64,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub last_day_bucket: i64,
     pub circuit_breaker_reason: Option<String>,
     pub kill_switch_triggered: bool,
@@ -94,19 +97,19 @@ pub struct PaperPortfolio {
     pub closed_trades: Vec<SimulatedTrade>,
     pub last_regime: MarketRegime,
     #[serde(default)]
-    #[ts(skip)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
     pub last_bar_open_time_ms: HashMap<String, i64>,
     #[serde(default)]
-    #[ts(skip)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
     pub next_trade_seq: u64,
     #[serde(default)]
-    #[ts(skip)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
     pub testnet_balance_synced: bool,
     #[serde(default)]
-    #[ts(skip)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
     pub testnet_unpnl_in_avail: f64,
     #[serde(default)]
-    #[ts(skip)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
     pub testnet_cross_unpnl_tracked: bool,
 }
 

@@ -4,8 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+ts-export = ["dep:ts-rs", "bcm-core/ts-export"]
+
 [dependencies]
 bcm-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-ts-rs.workspace = true
+ts-rs = { workspace = true, optional = true }
+
+[dev-dependencies]
+bcm-anomaly = { path = ".", features = ["ts-export"] }

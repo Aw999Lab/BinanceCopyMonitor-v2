@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { defaultBridge } from '../../bridge/client';
 import type { AlertEvent, BcmBridge } from '../../bridge/types';
+import '../../design-system/base-tokens.css';
 import { SignalToast } from './SignalToast';
 
 /**

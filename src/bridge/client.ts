@@ -1,7 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { formatChannelLabelZh } from './formatZh';
-import { postMatchesSquareCoin } from '../features/square/squareCoinFilter';
 import type {
   AlertEvent,
   AnomalyRuleConfig,
@@ -525,6 +524,7 @@ export const defaultBridge: BcmBridge = {
     const { buildDemoSquareFeed } = await loadDemoFixtures();
     const page = buildDemoSquareFeed();
     if (query.tab === 'Discover' && query.coin) {
+      const { postMatchesSquareCoin } = await import('../features/square/squareCoinFilter');
       return {
         ...page,
         posts: page.posts.filter((p) => postMatchesSquareCoin(p, query.coin!)),

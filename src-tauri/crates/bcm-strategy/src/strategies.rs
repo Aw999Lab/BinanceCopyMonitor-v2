@@ -4,10 +4,12 @@ use crate::indicators::{
 use crate::risk::{EventCatalystBias, EventCatalystConfig, RiskGuard, StrategyPreset};
 use bcm_core::{KlineBar, PositionSideLabel};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub enum MarketRegime {
     Trending,
     Ranging,

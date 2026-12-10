@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Once, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
 static RUSTLS_INIT: Once = Once::new();
@@ -29,8 +30,9 @@ pub enum NotifyError {
     HttpFailed(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub enum ChannelKind {
     FeishuWebhook,
     WechatPushPlus,
@@ -82,8 +84,9 @@ impl Default for NotifyEndpointOverrides {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct DispatchOutcome {
     pub delivered: Vec<ChannelKind>,
     pub skipped_cooldown: Vec<ChannelKind>,
@@ -341,6 +344,11 @@ mod tests {
         }
     }
 
+    fn test_no_proxy_client() -> reqwest::Client {
+        ensure_rustls_provider();
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
     #[tokio::test]
     async fn test_feishu_and_pushplus_wechat_payload_format() {
         let (feishu_url, feishu_hits, feishu_bodies) =
@@ -351,7 +359,7 @@ mod tests {
             spawn_capture_server("200 OK", r#"{"code":200,"msg":"ok"}"#, Duration::ZERO).await;
 
         let bus = NotificationBus::new_with_endpoints(
-            reqwest::Client::builder().no_proxy().build().unwrap(),
+            test_no_proxy_client(),
             NotifyEndpointOverrides {
                 pushplus_wechat_url: format!("{pp_url}/send"),
                 pushplus_voice_url: format!("{voice_url}/voice"),
@@ -411,7 +419,7 @@ mod tests {
         .await;
 
         let bus = NotificationBus::new_with_endpoints(
-            reqwest::Client::builder().no_proxy().build().unwrap(),
+            test_no_proxy_client(),
             NotifyEndpointOverrides {
                 pushplus_wechat_url: "http://127.0.0.1:9/unused".into(),
                 pushplus_voice_url: format!("{voice_url}/voice"),
@@ -467,7 +475,7 @@ mod tests {
         .await;
 
         let bus = NotificationBus::new_with_endpoints(
-            reqwest::Client::builder().no_proxy().build().unwrap(),
+            test_no_proxy_client(),
             NotifyEndpointOverrides {
                 pushplus_wechat_url: "http://127.0.0.1:9/unused".into(),
                 pushplus_voice_url: format!("{fail_url}/voice"),
@@ -507,7 +515,7 @@ mod tests {
             spawn_capture_server("200 OK", r#"{"code":200,"msg":"ok"}"#, Duration::ZERO).await;
 
         let bus = NotificationBus::new_with_endpoints(
-            reqwest::Client::builder().no_proxy().build().unwrap(),
+            test_no_proxy_client(),
             NotifyEndpointOverrides {
                 pushplus_wechat_url: "http://127.0.0.1:9/unused".into(),
                 pushplus_voice_url: format!("{voice_url}/voice"),
@@ -558,7 +566,7 @@ mod tests {
                 .await;
 
         let bus = NotificationBus::new_with_endpoints(
-            reqwest::Client::builder().no_proxy().build().unwrap(),
+            test_no_proxy_client(),
             NotifyEndpointOverrides {
                 pushplus_wechat_url: format!("{bad_code_url}/wechat"),
                 pushplus_voice_url: format!("{pp_voice_url}/voice"),

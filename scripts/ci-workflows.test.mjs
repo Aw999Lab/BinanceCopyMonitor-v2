@@ -173,3 +173,61 @@ describe('CI & Release workflow security hardening (Issue #270)', () => {
     expect(bashRegexMatches.length).toBeGreaterThanOrEqual(4);
   });
 });
+
+describe('Rust release optimization & single-stack reqwest/ts-rs gating (#280)', () => {
+  it('configures [profile.release], unifies reqwest on 0.13 without 0.12 in Cargo.lock, and gates ts-rs behind ts-export feature', () => {
+    const workspaceToml = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'Cargo.toml'), 'utf8');
+    const appToml = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'crates', 'bcm-app', 'Cargo.toml'), 'utf8');
+    const cargoLock = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'Cargo.lock'), 'utf8');
+
+    expect(workspaceToml).toMatch(/\[profile\.release\]/);
+    expect(workspaceToml).toMatch(/lto\s*=\s*"thin"/);
+    expect(workspaceToml).toMatch(/codegen-units\s*=\s*1\b/);
+    expect(workspaceToml).toMatch(/opt-level\s*=\s*3\b/);
+    expect(workspaceToml).toMatch(/strip\s*=\s*"(?:debuginfo|symbols)"/);
+
+    expect(workspaceToml).toMatch(/reqwest\s*=\s*\{[^}]*version\s*=\s*"0\.13"/);
+    expect(appToml).not.toMatch(/^reqwest\s*=/m);
+
+    const reqwestVersions = [...cargoLock.matchAll(/\[\[package\]\]\s+name = "reqwest"\s+version = "([^"]+)"/g)].map(
+      (m) => m[1],
+    );
+    expect(reqwestVersions.length).toBe(1);
+    expect(reqwestVersions[0]).toMatch(/^0\.13\./);
+
+    for (const crateName of [
+      'bcm-core',
+      'bcm-anomaly',
+      'bcm-storage',
+      'bcm-binance',
+      'bcm-notify',
+      'bcm-strategy',
+      'bcm-app',
+    ]) {
+      const crateToml = fs.readFileSync(
+        path.join(REPO_ROOT, 'src-tauri', 'crates', crateName, 'Cargo.toml'),
+        'utf8',
+      );
+      expect(crateToml, `${crateName}/Cargo.toml must gate ts-rs as optional`).toMatch(
+        /ts-rs\s*=\s*\{[^}]*optional\s*=\s*true/,
+      );
+      expect(crateToml, `${crateName}/Cargo.toml must declare ts-export feature`).toMatch(/\[features\][\s\S]*?ts-export\s*=/);
+    }
+
+    // Ensure no Rust source file uses ungated #[ts(...)] or #[derive(..., TS)]
+    const walkRs = (dir) => {
+      const out = [];
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) out.push(...walkRs(full));
+        else if (ent.isFile() && ent.name.endsWith('.rs')) out.push(full);
+      }
+      return out;
+    };
+    for (const rsFile of walkRs(path.join(REPO_ROOT, 'src-tauri', 'crates'))) {
+      const text = fs.readFileSync(rsFile, 'utf8');
+      expect(text, `${path.relative(REPO_ROOT, rsFile)} must gate #[ts(...)] under ts-export`).not.toMatch(/^\s*#\[ts\(/m);
+      expect(text, `${path.relative(REPO_ROOT, rsFile)} must gate derive(TS) under ts-export`).not.toMatch(/^\s*#\[derive\([^)]*,\s*(?:ts_rs::)?TS\s*\)\]/m);
+    }
+  });
+});

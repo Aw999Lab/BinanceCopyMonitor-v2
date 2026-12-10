@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 use zeroize::Zeroizing;
 
@@ -37,15 +38,17 @@ pub trait SecretCipher: Send + Sync {
     fn open(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, StorageError>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct StoredAlertRecord {
     pub event: AlertEvent,
     pub delivered_channels: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct WatchedTraderRecord {
     pub portfolio_id: String,
     pub nickname: String,
@@ -53,12 +56,13 @@ pub struct WatchedTraderRecord {
     pub tier: WatchTier,
     pub alerts_enabled: bool,
     pub phone_call_enabled: bool,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub added_at_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct WatchedSquareCreatorRecord {
     pub author_id: String,
     pub username: String,
@@ -67,9 +71,9 @@ pub struct WatchedSquareCreatorRecord {
     pub alerts_enabled: bool,
     pub phone_call_enabled: bool,
     pub last_seen_post_id: Option<String>,
-    #[ts(type = "number | null")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
     pub last_seen_post_ts: Option<i64>,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub added_at_ms: i64,
 }
 
