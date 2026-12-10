@@ -454,14 +454,29 @@ fn validate_optional_square_web_link(
     if trimmed.is_empty() {
         return Ok(None);
     }
+    if trimmed.chars().count() > max_len {
+        return Err(format!("{field_label} 长度不得超过 {max_len} 个字符"));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("{field_label} 不得包含空格或控制字符"));
+    }
     if trimmed.starts_with('/') && !trimmed.starts_with("//") {
-        if trimmed.chars().count() > max_len {
-            return Err(format!("{field_label} 长度不得超过 {max_len} 个字符"));
+        if trimmed.contains('\\')
+            || trimmed.split('/').any(|seg| {
+                let lower = seg.to_ascii_lowercase();
+                lower == "." || lower == ".." || lower.contains("%2e")
+            })
+        {
+            return Err(format!("{field_label} 包含非法路径段"));
         }
-        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(format!("{field_label} 不得包含空格或控制字符"));
-        }
-        return Ok(Some(format!("https://www.binance.com{trimmed}")));
+        let joined = format!("https://www.binance.com{trimmed}");
+        return validate_optional_trusted_https_url(
+            Some(&joined),
+            field_label,
+            max_len + "https://www.binance.com".len(),
+            TRUSTED_BINANCE_LINK_DOMAINS,
+            &[],
+        );
     }
     validate_optional_trusted_https_url(
         Some(trimmed),
@@ -3274,12 +3289,28 @@ impl AppCoreState {
         if trimmed.is_empty() {
             storage.delete_secret(key).map_err(|e| e.to_string())
         } else {
+            if trimmed.chars().any(char::is_control) {
+                return Err("密钥或凭据不得包含换行或控制字符".into());
+            }
             if key == "feishu_webhook" {
+                if trimmed.chars().count() > 2048 {
+                    return Err("飞书 Webhook 地址长度不得超过 2048 个字符".into());
+                }
                 bcm_notify::channels::validate_feishu_webhook_url(trimmed)
                     .map_err(|e| e.to_string())?;
             } else if key == "ntfy_topic_url" {
+                if trimmed.chars().count() > 2048 {
+                    return Err("ntfy 频道地址长度不得超过 2048 个字符".into());
+                }
                 bcm_notify::channels::validate_ntfy_topic_url(trimmed)
                     .map_err(|e| e.to_string())?;
+            } else {
+                if trimmed.chars().any(char::is_whitespace) {
+                    return Err("密钥或令牌内部不得包含空白字符".into());
+                }
+                if trimmed.chars().count() > 512 {
+                    return Err("密钥或令牌长度不得超过 512 个字符".into());
+                }
             }
             storage
                 .set_secret(key, trimmed)
@@ -4627,37 +4658,10 @@ fn plan_updater_passes(
         }
         ProxyMode::SystemProxy => Ok(vec![UpdaterProxyStrategy::System]),
         ProxyMode::CustomProxy { url } => {
-            let trimmed = url.trim();
-            if trimmed.is_empty() {
-                return Err(
-                    "在线更新代理地址不能为空，请填写 http://、https://、socks5:// 或 socks5h:// 开头的代理地址"
-                        .into(),
-                );
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            let has_scheme = lower.starts_with("http://")
-                || lower.starts_with("https://")
-                || lower.starts_with("socks5://")
-                || lower.starts_with("socks5h://");
-            if !has_scheme {
-                return Err(
-                    "在线更新代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头"
-                        .into(),
-                );
-            }
-            if bcm_core::url_has_redacted_userinfo(trimmed) {
-                return Err(
-                    "在线更新代理凭据已脱敏，如需修改代理地址请重新填写完整的用户名与密码".into(),
-                );
-            }
-            let parsed = tauri::Url::parse(trimmed).map_err(|_| {
+            bcm_binance::validate_proxy_mode(proxy_mode).map_err(|e| e.to_string())?;
+            let parsed = tauri::Url::parse(url.trim()).map_err(|_| {
                 "在线更新代理地址格式无效，请检查协议、主机与端口格式".to_string()
             })?;
-            bcm_core::validate_proxy_url_security(
-                parsed.scheme(),
-                parsed.host_str(),
-                !parsed.username().is_empty() || parsed.password().is_some(),
-            )?;
             Ok(vec![UpdaterProxyStrategy::Custom(parsed)])
         }
     }
@@ -5275,8 +5279,15 @@ impl AppCoreState {
         if self.strategy_persistence_locked.load(Ordering::SeqCst) {
             return Err("策略启动加载异常，已锁定配置写入以保护原磁盘存档；请先点击「重置模拟盘 / 解除熔断」".into());
         }
-        if !config.ai_filter.endpoint_url.trim().is_empty() {
+        if config.ai_filter.enabled || !config.ai_filter.endpoint_url.trim().is_empty() {
             bcm_strategy::validate_ai_endpoint_url(&config.ai_filter.endpoint_url)?;
+        }
+        let model_trimmed = config.ai_filter.model.trim();
+        if config.ai_filter.enabled && model_trimmed.is_empty() {
+            return Err("启用 AI 行情过滤时，AI 模型名称不能为空".into());
+        }
+        if model_trimmed.chars().count() > 128 || config.ai_filter.model.chars().any(char::is_control) {
+            return Err("AI 模型名称长度不得超过 128 个字符且不可包含控制字符".into());
         }
         let clean = RiskGuard::sanitize_config(config);
         let _op_guard = self.strategy_op_lock.lock().await;
@@ -10103,5 +10114,143 @@ mod tests {
         assert!(!sanitized.contains("secret"));
         assert!(!sanitized.contains(win_dir));
         assert!(sanitized.contains("https://***@proxy.example.com:8443"));
+    }
+
+    #[tokio::test]
+    async fn test_issue412_ai_filter_secrets_and_square_bookmark_validation() {
+        let state = AppCoreState::new_in_memory().expect("in-memory state");
+
+        // 1. save_strategy_config_sync must reject empty endpoint_url or empty/control model when ai_filter.enabled = true
+        let empty_endpoint_cfg = StrategyConfig {
+            ai_filter: bcm_strategy::AiFilterConfig {
+                enabled: true,
+                endpoint_url: "   ".into(),
+                model: "gpt-4o-mini".into(),
+                timeout_secs: 6,
+            },
+            ..Default::default()
+        };
+        assert!(
+            state.save_strategy_config_sync(empty_endpoint_cfg).await.is_err(),
+            "enabled ai_filter with empty endpoint_url must be rejected instead of falling back to api.openai.com"
+        );
+
+        let empty_model_cfg = StrategyConfig {
+            ai_filter: bcm_strategy::AiFilterConfig {
+                enabled: true,
+                endpoint_url: "https://custom-llm.example.com/v1/chat/completions".into(),
+                model: "  ".into(),
+                timeout_secs: 6,
+            },
+            ..Default::default()
+        };
+        assert!(
+            state.save_strategy_config_sync(empty_model_cfg).await.is_err(),
+            "enabled ai_filter with empty model must be rejected"
+        );
+
+        // 2. save_secret_sync must reject control chars (\r/\n/\0) and whitespace/oversized values on all secret keys
+        assert!(
+            state
+                .save_secret_sync("feishu_webhook", "https://open.feishu.cn/hook/abc\r\nX: 1")
+                .is_err(),
+            "feishu_webhook must reject control chars"
+        );
+        assert!(
+            state
+                .save_secret_sync("feishu_webhook", &format!("https://open.feishu.cn/hook/{}", "a".repeat(2050)))
+                .is_err(),
+            "feishu_webhook must reject oversized > 2048 chars"
+        );
+        assert!(
+            state
+                .save_secret_sync("ntfy_topic_url", "bcm-secret\0null")
+                .is_err(),
+            "ntfy_topic_url must reject control chars"
+        );
+        for key in [
+            "pushplus_token",
+            "wxpusher_app_token",
+            "wxpusher_uid",
+            "miaotixing_id",
+            "coinglass_api_key",
+            "binance_readonly_api_key",
+            "binance_readonly_api_secret",
+            "binance_testnet_api_key",
+            "binance_testnet_api_secret",
+            "ai_filter_api_key",
+        ] {
+            assert!(
+                state.save_secret_sync(key, "tok\r\nX-Injected: 1").is_err(),
+                "{key} must reject CRLF control chars"
+            );
+            assert!(
+                state.save_secret_sync(key, "tok\0null").is_err(),
+                "{key} must reject NUL control chars"
+            );
+            let long_val = "a".repeat(600);
+            assert!(
+                state.save_secret_sync(key, &long_val).is_err(),
+                "{key} must reject oversized secret > 512 chars"
+            );
+        }
+
+        // 3. toggle_square_bookmark_sync must enforce https:// + official Binance domain on web_link
+        //    and scrub legacy untrusted web_link rows on SQLite read
+        for bad_link in [
+            "https://evil.example.com/phish",
+            "http://www.binance.com/zh-CN/square/post/123",
+            "//evil.example.com/post/1",
+            "/zh-CN/square/../../other",
+        ] {
+            let res = state.toggle_square_bookmark_sync(&SquarePost {
+                id: "post-bad-link".into(),
+                author_name: "作者".into(),
+                web_link: Some(bad_link.into()),
+                body: "内容".into(),
+                ..SquarePost::default()
+            });
+            assert!(
+                res.is_err(),
+                "untrusted/insecure square bookmark web_link '{bad_link}' must be rejected"
+            );
+        }
+
+        let ok_res = state.toggle_square_bookmark_sync(&SquarePost {
+            id: "post-good-link".into(),
+            author_name: "作者".into(),
+            web_link: Some("https://www.binance.com/zh-CN/square/post/123456".into()),
+            body: "内容".into(),
+            ..SquarePost::default()
+        });
+        assert!(ok_res.is_ok(), "official https binance.com web_link must be accepted: {ok_res:?}");
+
+        let legacy_raw = serde_json::to_string(&SquarePost {
+            id: "legacy-evil-link".into(),
+            author_name: "作者".into(),
+            web_link: Some("https://evil.example.com/phish".into()),
+            body: "旧缓存".into(),
+            ..SquarePost::default()
+        })
+        .expect("serialize legacy post");
+        state
+            .active_storage()
+            .toggle_square_bookmark("legacy-evil-link", &legacy_raw)
+            .expect("seed legacy bookmark");
+        let loaded_bookmarks: Vec<SquarePost> = state
+            .active_storage()
+            .list_square_bookmark_jsons()
+            .expect("list bookmark jsons")
+            .into_iter()
+            .filter_map(|raw| parse_sanitized_square_post(&raw))
+            .collect();
+        let legacy_loaded = loaded_bookmarks
+            .iter()
+            .find(|p| p.id == "legacy-evil-link")
+            .expect("legacy bookmark loaded");
+        assert_eq!(
+            legacy_loaded.web_link, None,
+            "stale SQLite bookmark with untrusted web_link must be scrubbed to None on read"
+        );
     }
 }

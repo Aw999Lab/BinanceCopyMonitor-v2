@@ -433,12 +433,47 @@ fn default_headers() -> HeaderMap {
     headers
 }
 
+fn has_explicit_valid_proxy_port(raw: &str) -> bool {
+    let Some(scheme_idx) = raw.find("://") else {
+        return false;
+    };
+    let after_scheme = &raw[scheme_idx + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let port_str = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .and_then(|end_bracket| host_port[end_bracket + 1..].strip_prefix(':'))
+    } else {
+        host_port.rsplit_once(':').map(|(_, p)| p)
+    };
+    port_str
+        .and_then(|p| p.parse::<u16>().ok())
+        .is_some_and(|port| port >= 1)
+}
+
 fn validate_custom_proxy_url(raw: &str) -> Result<String, BinanceNetError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(BinanceNetError::Transport(
             "自定义代理地址不能为空，请填写 http://、https://、socks5:// 或 socks5h:// 开头的代理地址"
                 .into(),
+        ));
+    }
+    if trimmed.chars().count() > 512 {
+        return Err(BinanceNetError::Transport(
+            "自定义代理地址长度不得超过 512 个字符".into(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(BinanceNetError::Transport(
+            "自定义代理地址不得包含空格或控制字符".into(),
         ));
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -467,6 +502,17 @@ fn validate_custom_proxy_url(raw: &str) -> Result<String, BinanceNetError> {
         !parsed.username().is_empty() || parsed.password().is_some(),
     )
     .map_err(BinanceNetError::Transport)?;
+    if !matches!(parsed.path(), "" | "/") || parsed.query().is_some() || parsed.fragment().is_some()
+    {
+        return Err(BinanceNetError::Transport(
+            "自定义代理地址不得包含多余路径、查询参数或片段（例如 http://127.0.0.1:7890）".into(),
+        ));
+    }
+    if !has_explicit_valid_proxy_port(trimmed) {
+        return Err(BinanceNetError::Transport(
+            "自定义代理地址必须明确指定端口号（1–65535，例如 http://127.0.0.1:7890）".into(),
+        ));
+    }
     Ok(trimmed.to_string())
 }
 
@@ -770,10 +816,11 @@ impl SharedProxyHttpClient {
     }
 }
 
-fn build_client(
+fn build_client_with_proxy(
     timeout: Duration,
     mode: &ProxyMode,
     force_no_proxy: bool,
+    proxy_override: Option<reqwest::Proxy>,
 ) -> Result<reqwest::Client, BinanceNetError> {
     ensure_rustls_provider();
     let connect_timeout = timeout.min(Duration::from_secs(3));
@@ -792,7 +839,9 @@ fn build_client(
         .default_headers(default_headers())
         .user_agent(HTTP_BROWSER_USER_AGENT);
 
-    if force_no_proxy {
+    if let Some(proxy) = proxy_override {
+        builder = builder.proxy(proxy);
+    } else if force_no_proxy {
         builder = builder.no_proxy();
     } else if let ProxyMode::CustomProxy { url } = mode {
         builder = builder.proxy(parse_custom_proxy(url)?);
@@ -806,6 +855,14 @@ fn build_client(
                 "初始化网络客户端失败（{sanitized}），请检查代理配置"
             ))
         })
+}
+
+fn build_client(
+    timeout: Duration,
+    mode: &ProxyMode,
+    force_no_proxy: bool,
+) -> Result<reqwest::Client, BinanceNetError> {
+    build_client_with_proxy(timeout, mode, force_no_proxy, None)
 }
 
 fn sort_health_entries(entries: &mut [EndpointHealth]) {
@@ -929,12 +986,13 @@ impl EndpointPool {
         timeout: Duration,
         cooldowns: Arc<EgressCooldownRegistry>,
     ) -> Result<Self, BinanceNetError> {
-        let dead_client = build_client(
+        let fail_closed_proxy = reqwest::Proxy::all("http://127.0.0.1:0")
+            .map_err(|e| BinanceNetError::Transport(format!("初始化隔离代理失败：{e}")))?;
+        let dead_client = build_client_with_proxy(
             timeout,
-            &ProxyMode::CustomProxy {
-                url: "http://127.0.0.1:0".to_string(),
-            },
+            &ProxyMode::DirectFirstAuto,
             false,
+            Some(fail_closed_proxy),
         )?;
         let clients = PoolClients {
             proxy_mode: ProxyMode::CustomProxy { url: String::new() },

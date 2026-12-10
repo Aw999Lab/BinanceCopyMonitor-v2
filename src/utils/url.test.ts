@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeSafeHttpUrl, normalizeSquareImageUrl } from './url';
+import {
+  normalizeSafeHttpUrl,
+  normalizeSquareImageUrl,
+  normalizeTrustedReleaseUrl,
+  validateAiEndpointUrl,
+  validateCustomProxyUrl,
+  validateSecretInput,
+} from './url';
 
 describe('URL sanitization utilities (#273)', () => {
   it('accepts valid https URLs and normalizes protocol-relative // URLs', () => {
@@ -49,6 +56,81 @@ describe('URL sanitization utilities (#273)', () => {
     ).toBe('data:image/png;base64,iVBORw0KGgo=');
     expect(
       normalizeSafeHttpUrl('data:image/svg+xml;base64,PHN2Zz4=', { allowDataImage: true }),
+    ).toBeNull();
+  });
+});
+
+describe('Issue #412 URL & secret validation utilities', () => {
+  it('strictly validates official release URLs against prefix spoofing and path traversal', () => {
+    expect(normalizeTrustedReleaseUrl('https://github.com/Aw999Lab/bcm-terminal/releases')).toBe(
+      'https://github.com/Aw999Lab/bcm-terminal/releases',
+    );
+    expect(
+      normalizeTrustedReleaseUrl('https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.5.27'),
+    ).toBe('https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.5.27');
+
+    for (const bad of [
+      'https://github.com/Aw999Lab/bcm-terminal/releases-fake/tag/v1',
+      'https://github.com/Aw999Lab/bcm-terminal/releases/../../other/repo',
+      'https://github.com/Aw999Lab/bcm-terminal/releases/%2e%2e/other',
+      'https://user:pass@github.com/Aw999Lab/bcm-terminal/releases/latest',
+      'http://github.com/Aw999Lab/bcm-terminal/releases/latest',
+    ]) {
+      expect(normalizeTrustedReleaseUrl(bad), bad).toBeNull();
+    }
+  });
+
+  it('validates AI endpoint URLs with https remotely and http on loopback only', () => {
+    expect(validateAiEndpointUrl('https://api.openai.com/v1/chat/completions').ok).toBe(true);
+    expect(validateAiEndpointUrl('http://127.0.0.1:11434/v1/chat/completions').ok).toBe(true);
+    expect(validateAiEndpointUrl('http://localhost:11434/v1/chat/completions').ok).toBe(true);
+    expect(validateAiEndpointUrl('http://[::1]:11434/v1/chat/completions').ok).toBe(true);
+
+    for (const bad of [
+      '',
+      '   ',
+      'http://remote.example.com/v1/chat/completions',
+      'http://localhost.evil.com/v1/chat/completions',
+      'https://user:pw@api.openai.com/v1/chat/completions',
+      'ftp://127.0.0.1:8080/v1',
+      'not-a-url',
+    ]) {
+      expect(validateAiEndpointUrl(bad).ok, bad).toBe(false);
+    }
+  });
+
+  it('validates custom proxy URLs requiring explicit port and rejecting path/query/hash', () => {
+    expect(validateCustomProxyUrl('http://127.0.0.1:7890').ok).toBe(true);
+    expect(validateCustomProxyUrl('http://[::1]:7890').ok).toBe(true);
+    expect(validateCustomProxyUrl('https://proxy.example.com:443').ok).toBe(true);
+    expect(validateCustomProxyUrl('socks5h://alice:pw@127.0.0.1:1080').ok).toBe(true);
+    expect(validateCustomProxyUrl('socks5h://alice:p@ss:123@[::1]:1080').ok).toBe(true);
+
+    for (const bad of [
+      'http://127.0.0.1',
+      'http://[::1]',
+      'https://proxy.example.com',
+      'http://127.0.0.1:0',
+      'http://127.0.0.1:70000',
+      'http://127.0.0.1:7890/extra',
+      'http://127.0.0.1:7890?a=1',
+      'http://127.0.0.1:7890#frag',
+      'http://alice:pw@proxy.example.com:8080',
+    ]) {
+      expect(validateCustomProxyUrl(bad).ok, bad).toBe(false);
+    }
+  });
+
+  it('rejects control chars, whitespace in tokens, and oversized secret values', () => {
+    expect(validateSecretInput('tok_valid_1234', { label: 'PushPlus Token' })).toBeNull();
+    expect(validateSecretInput('tok\r\nbad', { label: 'PushPlus Token' })).not.toBeNull();
+    expect(validateSecretInput('tok with space', { label: 'PushPlus Token' })).not.toBeNull();
+    expect(validateSecretInput('a'.repeat(513), { label: 'PushPlus Token' })).not.toBeNull();
+    expect(
+      validateSecretInput('https://open.feishu.cn/hook/abc', {
+        label: '飞书 Webhook',
+        isUrlSecret: true,
+      }),
     ).toBeNull();
   });
 });

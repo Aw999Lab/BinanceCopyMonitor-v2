@@ -196,6 +196,12 @@ pub fn validate_ai_endpoint_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("AI 接口地址不能为空".into());
     }
+    if trimmed.chars().count() > 512 {
+        return Err("AI 接口地址长度不得超过 512 个字符".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("AI 接口地址不得包含空格或控制字符".into());
+    }
     let parsed = reqwest::Url::parse(trimmed)
         .map_err(|e| format!("AI 接口地址格式无效: {e}"))?;
     bcm_core::validate_https_or_loopback_parts(
@@ -250,15 +256,27 @@ impl RiskGuard {
         cfg.ai_filter.timeout_secs = cfg.ai_filter.timeout_secs.clamp(2, 15);
         let trimmed_endpoint = cfg.ai_filter.endpoint_url.trim();
         cfg.ai_filter.endpoint_url = if trimmed_endpoint.is_empty() {
+            // Never silently keep ai_filter enabled when falling back to api.openai.com,
+            // or the user's Bearer key could be sent to OpenAI unexpectedly.
+            cfg.ai_filter.enabled = false;
             AiFilterConfig::default().endpoint_url
         } else {
             match validate_ai_endpoint_url(trimmed_endpoint) {
                 Ok(valid) => valid,
-                Err(_) => AiFilterConfig::default().endpoint_url,
+                Err(_) => {
+                    cfg.ai_filter.enabled = false;
+                    AiFilterConfig::default().endpoint_url
+                }
             }
         };
-        if cfg.ai_filter.model.trim().is_empty() {
+        let trimmed_model = cfg.ai_filter.model.trim();
+        if trimmed_model.is_empty()
+            || trimmed_model.chars().count() > 128
+            || cfg.ai_filter.model.chars().any(char::is_control)
+        {
             cfg.ai_filter.model = AiFilterConfig::default().model;
+        } else {
+            cfg.ai_filter.model = trimmed_model.to_string();
         }
         cfg.event_catalyst.catalyst_note = cfg
             .event_catalyst
@@ -724,5 +742,28 @@ mod tests {
             half_qty <= full_qty * 0.55,
             "ReduceHalf must halve margin-capped qty too: full={full_qty}, half={half_qty}"
         );
+    }
+
+    #[test]
+    fn test_risk_guard_sanitize_disables_ai_filter_when_endpoint_invalid_or_empty() {
+        for bad in [
+            "http://192.168.1.50:11434/v1/chat/completions",
+            "not-a-url",
+            "",
+            "   ",
+        ] {
+            let clean = RiskGuard::sanitize_config(StrategyConfig {
+                ai_filter: AiFilterConfig {
+                    enabled: true,
+                    endpoint_url: bad.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            assert!(
+                !clean.ai_filter.enabled,
+                "sanitize_config must disable ai_filter when endpoint '{bad}' falls back to default OpenAI URL so API keys are never exfiltrated"
+            );
+        }
     }
 }

@@ -58,9 +58,14 @@ fn parse_trusted_https_url(
         .flatten()
 }
 
-/// Sanitizes all cached media URLs inside a `SquarePost` so stale SQLite rows cannot trigger WebView2 CSP errors.
+/// Sanitizes all cached media URLs and permalinks inside a `SquarePost` so stale SQLite rows
+/// cannot trigger WebView2 CSP errors or open untrusted external links.
 pub fn sanitize_square_post_media(post: &mut SquarePost) {
     post.author_avatar = sanitize_trusted_media_url_opt(post.author_avatar.as_deref());
+    post.web_link = post
+        .web_link
+        .as_deref()
+        .and_then(sanitize_trusted_square_web_link);
     post.images = post
         .images
         .iter()
@@ -72,6 +77,19 @@ pub fn sanitize_square_post_media(post: &mut SquarePost) {
     if let Some(ref mut quote) = post.quote_post {
         quote.author_avatar = sanitize_trusted_media_url_opt(quote.author_avatar.as_deref());
     }
+}
+
+/// Validates Binance Square post permalinks (`https://` + official Binance domains).
+pub fn sanitize_trusted_square_web_link(raw: &str) -> Option<String> {
+    validate_optional_trusted_https_url(
+        Some(raw),
+        "链接",
+        usize::MAX,
+        TRUSTED_BINANCE_LINK_DOMAINS,
+        &[],
+    )
+    .ok()
+    .flatten()
 }
 
 /// Validates and normalizes Binance Square remote image / icon URLs (`https://` + trusted CDN allowlist).
@@ -1953,5 +1971,35 @@ mod tests {
             crate::endpoints::parse_retry_after_header_secs(&h_past, now_unix),
             Some(0)
         );
+    }
+
+    #[test]
+    fn test_custom_proxy_validation_rejects_missing_port_and_extra_path_query_hash() {
+        for bad in [
+            "http://127.0.0.1",
+            "http://[::1]",
+            "https://proxy.example.com",
+            "http://127.0.0.1:7890/extra",
+            "http://127.0.0.1:7890?a=1",
+            "http://127.0.0.1:7890#frag",
+            "socks5://127.0.0.1:1080/path",
+        ] {
+            assert!(
+                validate_proxy_mode(&ProxyMode::CustomProxy { url: bad.into() }).is_err(),
+                "custom proxy '{bad}' must be rejected"
+            );
+        }
+        for ok in [
+            "http://127.0.0.1:7890",
+            "http://[::1]:7890",
+            "https://proxy.example.com:443",
+            "socks5h://alice:pw@127.0.0.1:1080",
+            "socks5h://alice:p@ss:123@[::1]:1080",
+        ] {
+            assert!(
+                validate_proxy_mode(&ProxyMode::CustomProxy { url: ok.into() }).is_ok(),
+                "valid custom proxy '{ok}' must be accepted"
+            );
+        }
     }
 }
