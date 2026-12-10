@@ -32,6 +32,7 @@ import {
   formatPositionStatus,
   formatTimeRangeZh,
   formatTraderTagEntries,
+  snapshotPositionsFetchedAt,
   traderTagColor,
 } from './traderDisplay';
 
@@ -891,11 +892,14 @@ export function LeadTraderDetailView({
           </button>
         </div>
 
-        {bottomTab === 'positions' && (
+        {bottomTab === 'positions' && (() => {
+          const positionsFetchedAt = snapshotPositionsFetchedAt(snapshot);
+          const staleAgeMs = Date.now() - positionsFetchedAt;
+          return (
           <div>
-            {Number.isFinite(snapshot.fetched_at_ms) &&
-              snapshot.fetched_at_ms > 0 &&
-              Date.now() - snapshot.fetched_at_ms > 120_000 && (
+            {Number.isFinite(positionsFetchedAt) &&
+              positionsFetchedAt > 0 &&
+              staleAgeMs > 120_000 && (
                 <div
                   role="status"
                   style={{
@@ -906,7 +910,7 @@ export function LeadTraderDetailView({
                     borderBottom: '1px solid var(--color-Line)',
                   }}
                 >
-                  当前仓位数据更新于 {Math.max(2, Math.floor((Date.now() - snapshot.fetched_at_ms) / 60_000))} 分钟前（非最新实时快照，请检查网络连通或稍后刷新）
+                  当前仓位数据更新于 {Math.max(2, Math.floor(staleAgeMs / 60_000))} 分钟前（非最新实时快照，请检查网络连通或稍后刷新）
                 </div>
               )}
           <div className="bn-table-scroll">
@@ -982,7 +986,8 @@ export function LeadTraderDetailView({
             </table>
           </div>
           </div>
-        )}
+          );
+        })()}
 
         {bottomTab === 'timeline' && (
           <div className="num" style={{ padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: 12 }}>

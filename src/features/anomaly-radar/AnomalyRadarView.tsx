@@ -359,7 +359,7 @@ function getPriceRuleStatusMeta(rule: PriceAlertRule): {
   };
 }
 
-function kindBadgeLabel(kind: AnomalyKind): string {
+function kindBadgeLabel(kind: AnomalyKind, bullish?: boolean): string {
   switch (kind) {
     case 'RapidPump':
       return '急速拉升';
@@ -370,6 +370,8 @@ function kindBadgeLabel(kind: AnomalyKind): string {
     case 'StageExtreme':
       return '阶段极值';
     case 'WhaleTrade':
+      if (bullish === true) return '大单买入';
+      if (bullish === false) return '大单卖出';
       return '主力大单';
     case 'VolumeSurge':
       return '短时放量';
@@ -2228,7 +2230,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                             color: bullish ? 'var(--color-Buy)' : 'var(--color-Sell)',
                           }}
                         >
-                          {kindBadgeLabel(item.kind)}
+                          {kindBadgeLabel(item.kind, bullish)}
                         </span>
                         <button
                           type="button"

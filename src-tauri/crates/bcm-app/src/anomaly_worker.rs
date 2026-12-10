@@ -413,35 +413,97 @@ impl AnomalyRuntimeCoordinator {
 }
 
 fn persist_anomaly_outcomes(storage: &Storage, emissions: &[AnomalyEmission]) {
-    for em in emissions {
-        if let Err(err) = storage.append_elf_anomaly(&em.item) {
-            eprintln!("[bcm-app] failed to append elf_anomaly: {err}");
-        }
+    if emissions.is_empty() {
+        return;
+    }
+    let items: Vec<ElfAnomalyItem> = emissions.iter().map(|em| em.item.clone()).collect();
+    if let Err(err) = storage.append_elf_anomalies_batch(&items) {
+        eprintln!("[bcm-app] failed to append elf_anomalies batch: {err}");
     }
 }
 
-async fn persist_anomaly_batch_blocking(
-    state: &Arc<AppCoreState>,
-    emissions: Vec<AnomalyEmission>,
-    triggered_updates: Vec<(String, bool, i64)>,
-) -> Vec<AnomalyEmission> {
-    if emissions.is_empty() && triggered_updates.is_empty() {
-        return emissions;
-    }
-    let st = state.clone();
-    tokio::task::spawn_blocking(move || {
-        persist_anomaly_outcomes(&st.active_storage(), &emissions);
-        if !triggered_updates.is_empty() {
-            if let Err(err) = st.mark_price_alert_rules_triggered_sync(&triggered_updates) {
-                eprintln!(
-                    "[bcm-app] anomaly_worker failed to persist triggered price alert rules: {err}"
-                );
+pub(crate) struct PersistAnomalyBatch {
+    pub items: Vec<ElfAnomalyItem>,
+    pub triggered_updates: Vec<(String, bool, i64)>,
+}
+
+const ANOMALY_PERSIST_QUEUE_CAP: usize = 256;
+const ANOMALY_PERSIST_DRAIN_MAX_BATCHES: usize = 64;
+
+pub(crate) async fn run_anomaly_persist_writer(
+    state: Arc<AppCoreState>,
+    mut rx: mpsc::Receiver<PersistAnomalyBatch>,
+) {
+    while let Some(first) = rx.recv().await {
+        let mut items = first.items;
+        let mut triggered_updates = first.triggered_updates;
+        let mut drained = 1usize;
+        while drained < ANOMALY_PERSIST_DRAIN_MAX_BATCHES {
+            match rx.try_recv() {
+                Ok(more) => {
+                    items.extend(more.items);
+                    triggered_updates.extend(more.triggered_updates);
+                    drained += 1;
+                }
+                Err(_) => break,
             }
         }
-        emissions
-    })
-    .await
-    .unwrap_or_default()
+        if items.is_empty() && triggered_updates.is_empty() {
+            continue;
+        }
+        let st = state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if !items.is_empty() {
+                if let Err(err) = st.active_storage().append_elf_anomalies_batch(&items) {
+                    eprintln!("[bcm-app] failed to persist elf_anomalies batch: {err}");
+                }
+            }
+            if !triggered_updates.is_empty() {
+                if let Err(err) = st.persist_price_alert_rules_triggered_to_storage(&triggered_updates)
+                {
+                    eprintln!(
+                        "[bcm-app] anomaly_worker failed to persist triggered price alert rules: {err}"
+                    );
+                }
+            }
+        })
+        .await;
+    }
+}
+
+fn enqueue_anomaly_persist(
+    state: &Arc<AppCoreState>,
+    persist_tx: &mpsc::Sender<PersistAnomalyBatch>,
+    emissions: &[AnomalyEmission],
+    triggered_updates: Vec<(String, bool, i64)>,
+) {
+    if !triggered_updates.is_empty() {
+        // Immediately update in-memory price_alert_rules_cache so the next fast tick
+        // sees disabled one-shot rules without waiting on SQLite write lock.
+        state.mark_price_alert_rules_triggered_in_memory(&triggered_updates);
+    }
+    if emissions.is_empty() && triggered_updates.is_empty() {
+        return;
+    }
+    let items: Vec<ElfAnomalyItem> = emissions.iter().map(|em| em.item.clone()).collect();
+    if let Err(err) = persist_tx.try_send(PersistAnomalyBatch {
+        items,
+        triggered_updates,
+    }) {
+        let batch = err.into_inner();
+        eprintln!("[bcm-app] anomaly persist queue full/closed, spilling triggered_updates fallback");
+        if !batch.triggered_updates.is_empty() {
+            let st = state.clone();
+            let updates = batch.triggered_updates;
+            drop(tokio::task::spawn_blocking(move || {
+                if let Err(db_err) = st.persist_price_alert_rules_triggered_to_storage(&updates) {
+                    eprintln!(
+                        "[bcm-app] anomaly_worker fallback failed to persist triggered price alert rules: {db_err}"
+                    );
+                }
+            }));
+        }
+    }
 }
 
 fn should_route_to_host_alert(item: &ElfAnomalyItem) -> bool {
@@ -483,6 +545,14 @@ pub fn rate_limit_backoff_duration(err: &BinanceNetError) -> Duration {
     }
 }
 
+pub(crate) fn derivatives_poll_wait_duration(hit_backoff: Duration) -> Duration {
+    if hit_backoff.is_zero() {
+        Duration::from_secs(45)
+    } else {
+        hit_backoff
+    }
+}
+
 pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
     let Some(mut ws_rx) = state
         .anomaly_ws_rx
@@ -495,45 +565,58 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
 
     let mut tick_rx = state.ticker_tx.subscribe();
     let (deriv_tx, mut deriv_rx) = mpsc::channel::<PolledDerivativesBatch>(4);
+    let (persist_tx, persist_rx) = mpsc::channel::<PersistAnomalyBatch>(ANOMALY_PERSIST_QUEUE_CAP);
+
+    let state_persist = state.clone();
+    tauri::async_runtime::spawn(run_anomaly_persist_writer(state_persist, persist_rx));
 
     // Separate paced 45s HTTP poller task so hot-path ticker/WS loop never blocks on network I/O
     // and startup App/Futures fetches do not collide into a rate-limit burst.
     let state_poll = state.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::select! {
-            _ = state_poll.shutdown.cancelled() => return,
-            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+        let startup_epoch = state_poll.network_epoch();
+        if state_poll
+            .sleep_until_timeout_or_network_epoch(Duration::from_secs(3), startup_epoch)
+            .await
+        {
+            // Proxy changed during initial delay; proceed right away.
+        }
+        if state_poll.shutdown.is_cancelled() {
+            return;
         }
 
-        let mut deriv_timer = tokio::time::interval(Duration::from_secs(45));
-        deriv_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
         loop {
-            tokio::select! {
-                _ = state_poll.shutdown.cancelled() => break,
-                _ = deriv_timer.tick() => {}
+            if state_poll.shutdown.is_cancelled() {
+                break;
             }
 
+            let poll_epoch = state_poll.network_epoch();
             let client = state_poll.derivatives_client().await;
             let rates = match client.fetch_perpetual_funding_rates().await {
                 Ok(rates) => rates,
                 Err(err) => {
-                    let backoff = rate_limit_backoff_duration(&err);
-                    if !backoff.is_zero() {
-                        tokio::select! {
-                            _ = state_poll.shutdown.cancelled() => return,
-                            _ = tokio::time::sleep(backoff) => {}
-                        }
+                    if state_poll.network_epoch() != poll_epoch {
+                        continue;
                     }
+                    let wait = derivatives_poll_wait_duration(rate_limit_backoff_duration(&err));
+                    let _ = state_poll
+                        .sleep_until_timeout_or_network_epoch(wait, poll_epoch)
+                        .await;
                     continue;
                 }
             };
+            if state_poll.network_epoch() != poll_epoch {
+                continue;
+            }
             {
                 let fetched_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
                 let mut guard = state_poll.funding_cache.write().await;
+                if state_poll.network_epoch() != poll_epoch {
+                    continue;
+                }
                 *guard = rates.clone();
                 state_poll
                     .funding_cache_updated_at_ms
@@ -542,15 +625,32 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
 
             let mut overviews = Vec::with_capacity(3);
             let mut hit_backoff = Duration::ZERO;
+            let mut epoch_changed = false;
             for (idx, focus_sym) in ["BTCUSDT", "ETHUSDT", "SOLUSDT"].iter().enumerate() {
                 if state_poll.shutdown.is_cancelled() {
                     return;
                 }
-                if idx > 0 {
-                    tokio::select! {
-                        _ = state_poll.shutdown.cancelled() => return,
-                        _ = tokio::time::sleep(Duration::from_millis(1_500)) => {}
-                    }
+                if state_poll.network_epoch() != poll_epoch {
+                    epoch_changed = true;
+                    break;
+                }
+                if idx > 0
+                    && state_poll
+                        .sleep_until_timeout_or_network_epoch(
+                            Duration::from_millis(1_500),
+                            poll_epoch,
+                        )
+                        .await
+                {
+                    epoch_changed = true;
+                    break;
+                }
+                if state_poll.shutdown.is_cancelled() {
+                    return;
+                }
+                if state_poll.network_epoch() != poll_epoch {
+                    epoch_changed = true;
+                    break;
                 }
                 let sym_client = state_poll.derivatives_client().await;
                 match state_poll
@@ -564,6 +664,10 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                 {
                     Ok(ov) => overviews.push(ov),
                     Err(err) => {
+                        if state_poll.network_epoch() != poll_epoch {
+                            epoch_changed = true;
+                            break;
+                        }
                         let backoff = rate_limit_backoff_duration(&err);
                         if !backoff.is_zero() {
                             hit_backoff = backoff;
@@ -571,6 +675,10 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                         }
                     }
                 }
+            }
+
+            if epoch_changed || state_poll.network_epoch() != poll_epoch {
+                continue;
             }
 
             let fetched_at_ms = SystemTime::now()
@@ -585,12 +693,10 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                 })
                 .await;
 
-            if !hit_backoff.is_zero() {
-                tokio::select! {
-                    _ = state_poll.shutdown.cancelled() => return,
-                    _ = tokio::time::sleep(hit_backoff) => {}
-                }
-            }
+            let wait = derivatives_poll_wait_duration(hit_backoff);
+            let _ = state_poll
+                .sleep_until_timeout_or_network_epoch(wait, poll_epoch)
+                .await;
         }
     });
 
@@ -675,14 +781,14 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                                 coord.compute_ticks_with_cfg(&cfg, &mut [], voice_enabled, &batch)
                             };
                             if !emissions.is_empty() || !triggered_updates.is_empty() {
-                                let persisted = persist_anomaly_batch_blocking(
+                                enqueue_anomaly_persist(
                                     &state,
-                                    emissions,
+                                    &persist_tx,
+                                    &emissions,
                                     triggered_updates,
-                                )
-                                .await;
-                                if !persisted.is_empty() {
-                                    emit_and_dispatch_nonblocking(&app, &state, persisted);
+                                );
+                                if !emissions.is_empty() {
+                                    emit_and_dispatch_nonblocking(&app, &state, emissions);
                                 }
                             }
                         }
@@ -727,10 +833,9 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                         .map(|s| s.voice_phone_enabled)
                         .unwrap_or(false);
                     if let Some(em) = coord.compute_ws_event_with_cfg(&cfg, voice_enabled, &effective_ev) {
-                        let persisted = persist_anomaly_batch_blocking(&state, vec![em], Vec::new()).await;
-                        if !persisted.is_empty() {
-                            emit_and_dispatch_nonblocking(&app, &state, persisted);
-                        }
+                        let batch = vec![em];
+                        enqueue_anomaly_persist(&state, &persist_tx, &batch, Vec::new());
+                        emit_and_dispatch_nonblocking(&app, &state, batch);
                     }
                 }
                 Some(batch) = deriv_rx.recv() => {
@@ -771,10 +876,8 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
                         let _ = app.emit("derivatives-overview-updated", &ov);
                     }
                     if !all_emissions.is_empty() {
-                        let persisted = persist_anomaly_batch_blocking(&state, all_emissions, Vec::new()).await;
-                        if !persisted.is_empty() {
-                            emit_and_dispatch_nonblocking(&app, &state, persisted);
-                        }
+                        enqueue_anomaly_persist(&state, &persist_tx, &all_emissions, Vec::new());
+                        emit_and_dispatch_nonblocking(&app, &state, all_emissions);
                     }
                 }
             }
@@ -1369,6 +1472,85 @@ mod tests {
         assert!(
             !em2.iter().any(|e| e.triggered_rule_id.as_deref() == Some("oneshot-btc")),
             "even when DB persistence fails, in-memory cache must disable one-shot rule to prevent repeat alert storm"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_async_persist_writer_drains_batches_nonblocking_and_updates_rules() {
+        use bcm_anomaly::{PriceAlertRule, PriceCondition};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("async_persist.sqlite3");
+        let state = Arc::new(AppCoreState::open_at(&db_path).expect("open state"));
+        state
+            .upsert_price_alert_rule_sync(&PriceAlertRule {
+                id: "oneshot-async".into(),
+                symbol: "BTCUSDT".into(),
+                condition: PriceCondition::CrossAbove,
+                target_price: 90_000.0,
+                note: "异步落盘".into(),
+                phone_call_enabled: false,
+                one_shot: true,
+                enabled: true,
+                triggered_at_ms: None,
+                created_at_ms: 1_000,
+            })
+            .expect("seed rule");
+
+        let (persist_tx, persist_rx) =
+            mpsc::channel::<PersistAnomalyBatch>(ANOMALY_PERSIST_QUEUE_CAP);
+        let writer_handle =
+            tokio::spawn(run_anomaly_persist_writer(state.clone(), persist_rx));
+
+        let mut coord = AnomalyRuntimeCoordinator::new();
+        let cfg = state.get_anomaly_config_cached();
+        let mut rules = state.list_price_alert_rules_cached();
+        let batch = vec![TickerTick {
+            symbol: "BTCUSDT".into(),
+            last_price: 90_500.0,
+            open_price: 89_000.0,
+            high_price: 90_600.0,
+            low_price: 88_800.0,
+            quote_volume: 1_000_000.0,
+            event_time_ms: 5_000,
+        }];
+        let (emissions, triggered_updates) =
+            coord.compute_ticks_with_cfg(&cfg, &mut rules, false, &batch);
+        assert!(!emissions.is_empty());
+        assert_eq!(triggered_updates.len(), 1);
+
+        enqueue_anomaly_persist(&state, &persist_tx, &emissions, triggered_updates);
+        // Immediately after non-blocking enqueue, in-memory rule cache must already be disabled
+        let mem_rules = state.list_price_alert_rules_cached();
+        assert!(!mem_rules[0].enabled);
+        assert_eq!(mem_rules[0].triggered_at_ms, Some(5_000));
+
+        // Drop sender and await writer completion to ensure full drain
+        drop(persist_tx);
+        writer_handle.await.expect("writer join");
+
+        let stored_items = state
+            .active_storage()
+            .list_elf_anomalies(10)
+            .expect("list elf anomalies");
+        assert_eq!(stored_items.len(), emissions.len());
+        let db_rules = state
+            .active_storage()
+            .list_price_alert_rules()
+            .expect("list db rules");
+        assert!(!db_rules[0].enabled);
+        assert_eq!(db_rules[0].triggered_at_ms, Some(5_000));
+    }
+
+    #[test]
+    fn test_derivatives_poll_wait_duration_does_not_stack_base_45s_with_backoff() {
+        assert_eq!(
+            derivatives_poll_wait_duration(Duration::ZERO),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            derivatives_poll_wait_duration(Duration::from_secs(90)),
+            Duration::from_secs(90)
         );
     }
 }

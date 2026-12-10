@@ -37,6 +37,7 @@ import {
   formatLobbyAum,
   formatTimeRangeZh,
   formatTraderTagEntries,
+  snapshotPositionsFetchedAt,
   traderTagColor,
 } from './traderDisplay';
 import { getLobbySectionTitle, sortLobbyCards } from './lobbySort';
@@ -563,7 +564,7 @@ export const CopyTradingView = memo(function CopyTradingView({
       onCacheSnapshot(snap);
       if (
         existingBeforeMerge &&
-        snap.fetched_at_ms < existingBeforeMerge.fetched_at_ms &&
+        snapshotPositionsFetchedAt(snap) < snapshotPositionsFetchedAt(existingBeforeMerge) &&
         (snap.status === 'Closed' || existingBeforeMerge.status === 'Closed')
       ) {
         if (existingBeforeMerge.time_range) {

@@ -1210,17 +1210,35 @@ impl Storage {
     }
 
     pub fn append_elf_anomaly(&self, item: &ElfAnomalyItem) -> Result<(), StorageError> {
-        let raw = serde_json::to_string(item).map_err(|e| StorageError::Json(e.to_string()))?;
+        self.append_elf_anomalies_batch(std::slice::from_ref(item))
+    }
+
+    pub fn append_elf_anomalies_batch(&self, items: &[ElfAnomalyItem]) -> Result<(), StorageError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut serialized: Vec<(&str, i64, String)> = Vec::with_capacity(items.len());
+        for item in items {
+            let raw =
+                serde_json::to_string(item).map_err(|e| StorageError::Json(e.to_string()))?;
+            serialized.push((item.id.as_str(), item.timestamp_ms, raw));
+        }
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO elf_anomalies (id, timestamp_ms, item_json)
-             VALUES (?1, ?2, ?3)",
-            params![item.id, item.timestamp_ms, raw],
-        )
-        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO elf_anomalies (id, timestamp_ms, item_json)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            for (id, ts_ms, raw) in &serialized {
+                stmt.execute(params![id, ts_ms, raw])
+                    .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            }
+        }
         tx.execute(
             "DELETE FROM elf_anomalies
              WHERE id NOT IN (

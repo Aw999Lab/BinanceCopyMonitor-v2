@@ -419,9 +419,9 @@ pub(crate) fn persist_square_seen_updates_with_fallback(
 
 pub fn square_poller_throttle_backoff(ip_banned: bool, rate_limited: bool) -> Option<Duration> {
     if ip_banned {
-        Some(Duration::from_secs(30))
+        Some(Duration::from_secs(90))
     } else if rate_limited {
-        Some(Duration::from_secs(15))
+        Some(Duration::from_secs(45))
     } else {
         None
     }
@@ -450,22 +450,42 @@ pub(crate) fn build_square_poller_queries() -> [SquareFeedQuery; 3] {
     ]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SquarePollHealth {
+    pub live_ok_count: usize,
+    pub all_live_failed: bool,
+}
+
+pub(crate) fn evaluate_square_poll_health(
+    p1: (bool, bool),
+    p2: (bool, bool),
+    news: (bool, bool),
+) -> SquarePollHealth {
+    let live_ok_count = [p1, p2, news]
+        .into_iter()
+        .filter(|&(ok, from_cache)| ok && !from_cache)
+        .count();
+    SquarePollHealth {
+        live_ok_count,
+        all_live_failed: live_ok_count == 0,
+    }
+}
+
 pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
     tauri::async_runtime::spawn(async move {
-        let mut ticker = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(5),
-            Duration::from_secs(30),
-        );
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let startup_epoch = state.network_epoch();
+        let _ = state
+            .sleep_until_timeout_or_network_epoch(Duration::from_secs(5), startup_epoch)
+            .await;
         let mut seen_fallback: HashMap<String, (String, i64)> = HashMap::new();
         let mut last_poll_failed = false;
 
         loop {
-            tokio::select! {
-                _ = state.shutdown.cancelled() => break,
-                _ = ticker.tick() => {}
+            if state.shutdown.is_cancelled() {
+                break;
             }
 
+            let poll_epoch = state.network_epoch();
             let storage_for_list = state.active_storage();
             let creators_res = tokio::task::spawn_blocking(move || {
                 storage_for_list.list_watched_square_creators()
@@ -475,10 +495,16 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 Ok(Ok(c)) => c,
                 Ok(Err(err)) => {
                     eprintln!("[bcm-app] square_poller failed to list watched creators: {err}");
+                    let _ = state
+                        .sleep_until_timeout_or_network_epoch(Duration::from_secs(30), poll_epoch)
+                        .await;
                     continue;
                 }
                 Err(err) => {
                     eprintln!("[bcm-app] square_poller list creators task panicked: {err}");
+                    let _ = state
+                        .sleep_until_timeout_or_network_epoch(Duration::from_secs(30), poll_epoch)
+                        .await;
                     continue;
                 }
             };
@@ -496,17 +522,46 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                         },
                     );
                 }
+                let _ = state
+                    .sleep_until_timeout_or_network_epoch(Duration::from_secs(30), poll_epoch)
+                    .await;
                 continue;
             }
             apply_square_seen_fallback(&mut creators, &seen_fallback);
 
+            let poll_epoch = state.network_epoch();
             let client = state.square_client().await;
             let [p1_query, p2_query, news_query] = build_square_poller_queries();
-            let (p1, p2, news) = tokio::join!(
-                state.get_or_fetch_square_feed_with_client(&client, &p1_query, 15_000),
-                state.get_or_fetch_square_feed_with_client(&client, &p2_query, 15_000),
-                state.get_or_fetch_square_feed_with_client(&client, &news_query, 15_000),
+            let feed_max_age_ms = if last_poll_failed { 0 } else { 15_000 };
+            let (p1_res, p2_res, news_res) = tokio::join!(
+                state.get_or_fetch_square_feed_with_client_and_source(
+                    &client,
+                    &p1_query,
+                    feed_max_age_ms
+                ),
+                state.get_or_fetch_square_feed_with_client_and_source(
+                    &client,
+                    &p2_query,
+                    feed_max_age_ms
+                ),
+                state.get_or_fetch_square_feed_with_client_and_source(
+                    &client,
+                    &news_query,
+                    feed_max_age_ms
+                ),
             );
+
+            if state.network_epoch() != poll_epoch {
+                continue;
+            }
+
+            let unpack = |res: Result<(bcm_binance::SquareFeedPage, bool), bcm_binance::BinanceNetError>| match res {
+                Ok((page, from_cache)) => (from_cache, Ok(page)),
+                Err(err) => (false, Err(err)),
+            };
+            let (p1_from_cache, p1) = unpack(p1_res);
+            let (p2_from_cache, p2) = unpack(p2_res);
+            let (news_from_cache, news) = unpack(news_res);
 
             let mut ip_banned = false;
             let mut rate_limited = false;
@@ -524,13 +579,19 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 }
             }
 
+            let health = evaluate_square_poll_health(
+                (p1.is_ok(), p1_from_cache),
+                (p2.is_ok(), p2_from_cache),
+                (news.is_ok(), news_from_cache),
+            );
+
             let mut dedup: HashMap<String, SquarePost> = HashMap::new();
             for page in [p1, p2, news].into_iter().flatten() {
                 for post in page.posts {
                     dedup.entry(post.id.clone()).or_insert(post);
                 }
             }
-            if dedup.is_empty() {
+            if dedup.is_empty() || health.all_live_failed {
                 if let Some(err_msg) = first_err {
                     if !last_poll_failed {
                         eprintln!("[bcm-app] square_poller feed fetch failed: {err_msg}");
@@ -546,12 +607,11 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                         },
                     );
                 }
-                if let Some(backoff) = square_poller_throttle_backoff(ip_banned, rate_limited) {
-                    tokio::select! {
-                        _ = state.shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(backoff) => {}
-                    }
-                }
+                let wait = square_poller_throttle_backoff(ip_banned, rate_limited)
+                    .unwrap_or(Duration::from_secs(30));
+                let _ = state
+                    .sleep_until_timeout_or_network_epoch(wait, poll_epoch)
+                    .await;
                 continue;
             }
             if last_poll_failed {
@@ -567,6 +627,10 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 );
             }
             let combined: Vec<SquarePost> = dedup.into_values().collect();
+
+            if state.network_epoch() != poll_epoch {
+                continue;
+            }
 
             let watched_ids: HashSet<String> = creators.iter().map(|c| c.author_id.clone()).collect();
             let to_cache: Vec<(String, String, i64, String)> = combined
@@ -616,13 +680,11 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
                 state.spawn_alert_dispatch(ev);
             }
 
-            // Even if p1 hit TTL cache (non-empty dedup), honor 418/429 backoff when sibling queries were throttled.
-            if let Some(backoff) = square_poller_throttle_backoff(ip_banned, rate_limited) {
-                tokio::select! {
-                    _ = state.shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(backoff) => {}
-                }
-            }
+            let wait = square_poller_throttle_backoff(ip_banned, rate_limited)
+                .unwrap_or(Duration::from_secs(30));
+            let _ = state
+                .sleep_until_timeout_or_network_epoch(wait, poll_epoch)
+                .await;
         }
     });
 }
@@ -803,11 +865,11 @@ mod tests {
     fn test_square_poller_throttle_backoff_prioritizes_ip_ban_over_rate_limit() {
         assert_eq!(
             square_poller_throttle_backoff(true, true),
-            Some(Duration::from_secs(30))
+            Some(Duration::from_secs(90))
         );
         assert_eq!(
             square_poller_throttle_backoff(false, true),
-            Some(Duration::from_secs(15))
+            Some(Duration::from_secs(45))
         );
         assert_eq!(square_poller_throttle_backoff(false, false), None);
     }
@@ -827,5 +889,24 @@ mod tests {
         assert_eq!(news.tab, SquareFeedTab::News);
         assert_eq!(news.page_index, 1);
         assert_eq!(news.page_size, 12);
+    }
+
+    #[test]
+    fn test_evaluate_square_poll_health_does_not_mask_outage_when_p1_hits_cache() {
+        let cached_only = evaluate_square_poll_health((true, true), (false, false), (false, false));
+        assert_eq!(cached_only.live_ok_count, 0);
+        assert!(cached_only.all_live_failed);
+
+        let all_cached = evaluate_square_poll_health((true, true), (true, true), (false, false));
+        assert_eq!(all_cached.live_ok_count, 0);
+        assert!(all_cached.all_live_failed);
+
+        let partial_live = evaluate_square_poll_health((true, true), (true, false), (false, false));
+        assert_eq!(partial_live.live_ok_count, 1);
+        assert!(!partial_live.all_live_failed);
+
+        let live_p1_only = evaluate_square_poll_health((true, false), (false, false), (false, false));
+        assert_eq!(live_p1_only.live_ok_count, 1);
+        assert!(!live_p1_only.all_live_failed);
     }
 }
