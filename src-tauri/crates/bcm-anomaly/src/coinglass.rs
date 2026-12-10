@@ -1,16 +1,18 @@
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct LiquidationOrderTick {
     pub symbol: String,
     pub side: String,
     pub price: f64,
     pub qty: f64,
     pub notional_usdt: f64,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub timestamp_ms: i64,
 }
 
@@ -36,8 +38,9 @@ pub fn compute_annualized_funding_pct(funding_rate_pct: f64, funding_interval_ho
     funding_rate_pct * (24.0 / hours) * 365.0
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct FundingRateRankItem {
     pub symbol: String,
     pub mark_price: f64,
@@ -46,42 +49,46 @@ pub struct FundingRateRankItem {
     pub annualized_pct: f64,
     #[serde(default = "default_funding_interval_hours")]
     pub funding_interval_hours: u32,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub next_funding_time_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct OiSeriesPoint {
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub timestamp_ms: i64,
     pub open_interest_qty: f64,
     pub open_interest_usdt: f64,
     pub change_pct: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct LongShortRatioPoint {
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub timestamp_ms: i64,
     pub long_account_pct: f64,
     pub short_account_pct: f64,
     pub long_short_ratio: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct TakerVolumePoint {
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub timestamp_ms: i64,
     pub buy_vol: f64,
     pub sell_vol: f64,
     pub buy_sell_ratio: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct LiquidationClusterBand {
     pub leverage_tier: u32,
     pub is_short_liquidation: bool,
@@ -93,8 +100,9 @@ pub struct LiquidationClusterBand {
     pub label: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct DerivativesOverview {
     pub symbol: String,
     pub period: String,
@@ -105,7 +113,7 @@ pub struct DerivativesOverview {
     pub funding_interval_hours: u32,
     #[serde(default)]
     pub annualized_pct: f64,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub next_funding_time_ms: i64,
     pub current_oi_usdt: f64,
     pub oi_change_5m_pct: f64,
@@ -127,9 +135,9 @@ pub struct DerivativesOverview {
     pub recent_liquidations: Vec<LiquidationOrderTick>,
     pub coinglass_api_enhanced: bool,
     #[serde(default)]
-    #[ts(optional)]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
     pub coinglass_error: Option<String>,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub fetched_at_ms: i64,
 }
 

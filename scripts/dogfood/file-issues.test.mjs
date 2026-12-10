@@ -236,4 +236,66 @@ describe('dogfood file-issues deduplication', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('converges same-cause failures across versions, strips integers/quoted nicknames, blocks short English leakage, and falls back to git tag (#316)', () => {
+    // 1. Cross-version signature convergence
+    const normA = normalizeError("locator.click: Timeout 8000ms waiting for getByText('带单员甲') with 12 cards (HTTP 502)");
+    const normB = normalizeError("locator.click: Timeout 9200ms waiting for getByText('带单员乙') with 18 cards (HTTP 503)");
+    expect(normA).toBe(normB);
+    expect(normA).not.toContain('带单员甲');
+    expect(normA).not.toContain('502');
+    expect(computeSignature('copy-trading', normA, 'v0.5.15')).toBe(
+      computeSignature('copy-trading', normB, 'v0.5.16'),
+    );
+
+    // 2. Short English words (<=4 chars like CDP, API, fail) must not pass into Chinese title
+    expect(summarizeErrorZh('接口 fail 异常')).toBe('自动化巡检场景执行失败（详见正文）');
+    expect(summarizeErrorZh('页面 API 返回错误')).toBe('自动化巡检场景执行失败（详见正文）');
+
+    // 3. Cross-version comment on existing open issue + git tag fallback when gh release list fails
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bcm-file-issues-xver-'));
+    const reportPath = path.join(tmpDir, 'report.json');
+    const calls = [];
+    const fakeGh = (args) => {
+      if (args[0] === 'release' && args[1] === 'list') {
+        throw new Error('gh network rate limit');
+      }
+      if (args[0] === 'issue' && args[1] === 'list') {
+        return JSON.stringify([{ number: 888, title: '[自动巡检] 币安广场异常 (v0.5.15)', comments: [] }]);
+      }
+      const bodyFileIdx = args.indexOf('--body-file');
+      const capturedContent =
+        bodyFileIdx >= 0 && args[bodyFileIdx + 1] ? fs.readFileSync(args[bodyFileIdx + 1], 'utf8') : null;
+      calls.push({ args: [...args], capturedContent });
+      return 'https://github.com/Aw999Lab/bcm-terminal/issues/888#issuecomment-1';
+    };
+    const fakeGitTag = () => 'v0.5.15';
+
+    try {
+      fs.writeFileSync(
+        reportPath,
+        JSON.stringify({
+          runId: '20261209-020000',
+          version: 'v0.5.16',
+          status: 'failed',
+          scenarios: [
+            { name: 'square', status: 'failed', error: 'locator.waitFor: Timeout 8000ms exceeded.', consoleErrors: [] },
+          ],
+        }),
+        'utf8',
+      );
+      const logs = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((msg) => logs.push(String(msg)));
+      try {
+        runCli(['--report', reportPath], { ghRunner: fakeGh, gitTagRunner: fakeGitTag });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(calls).toHaveLength(1);
+      expect(calls[0].args.slice(0, 3)).toEqual(['issue', 'comment', '888']);
+      expect(calls[0].capturedContent).toContain('v0.5.16');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

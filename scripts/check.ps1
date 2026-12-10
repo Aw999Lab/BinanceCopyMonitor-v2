@@ -98,16 +98,90 @@ try {
         }
     }
 
-    Write-Host "==> [1/6] npm run typecheck" -ForegroundColor Cyan
-    npm run typecheck
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $pkgJsonPath = Join-Path $RepoRoot "package.json"
+    $hasBuildVite = $false
+    if (Test-Path -LiteralPath $pkgJsonPath) {
+        try {
+            $pkgMeta = Get-Content -LiteralPath $pkgJsonPath -Raw | ConvertFrom-Json
+            if ($pkgMeta.scripts -and ($pkgMeta.scripts.PSObject.Properties.Name -contains "build:vite")) {
+                $hasBuildVite = $true
+            }
+        } catch {
+            $hasBuildVite = $false
+        }
+    }
+    $buildScriptName = if ($hasBuildVite) { "build:vite" } else { "build" }
+
+    $feSteps = @(
+        @{ Label = "[1/6] npm run typecheck"; Script = "typecheck" },
+        @{ Label = "[3/6] npm run $buildScriptName"; Script = $buildScriptName }
+    )
+    Write-Host ("==> [1&3/6] Running typecheck & bundle build in parallel ({0})..." -f (($feSteps | ForEach-Object { $_.Script }) -join ', ')) -ForegroundColor Cyan
+
+    $feJobs = @()
+    $isWinHost = ($PSVersionTable.PSVersion.Major -lt 6) -or $IsWindows
+    try {
+        for ($i = 0; $i -lt $feSteps.Count; $i++) {
+            $step = $feSteps[$i]
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            if ($isWinHost) {
+                $psi.FileName = "cmd.exe"
+                $psi.Arguments = "/c npm run $($step.Script)"
+            } else {
+                $psi.FileName = "npm"
+                $psi.Arguments = "run $($step.Script)"
+            }
+            $psi.WorkingDirectory = $RepoRoot
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            $feJobs += [pscustomobject]@{
+                Label = $step.Label
+                Proc = $proc
+                OutTask = $outTask
+                ErrTask = $errTask
+            }
+        }
+
+        $firstFailExit = 0
+        foreach ($job in $feJobs) {
+            $job.Proc.WaitForExit()
+            $outText = $job.OutTask.GetAwaiter().GetResult()
+            $errText = $job.ErrTask.GetAwaiter().GetResult()
+            $exitCode = if ($null -eq $job.Proc.ExitCode) { 1 } else { [int]$job.Proc.ExitCode }
+
+            Write-Host ("==> {0}" -f $job.Label) -ForegroundColor Cyan
+            if (-not [string]::IsNullOrEmpty($outText)) { Write-Host $outText.TrimEnd("`r", "`n") }
+            if (-not [string]::IsNullOrEmpty($errText)) { Write-Host $errText.TrimEnd("`r", "`n") -ForegroundColor Yellow }
+            if ($exitCode -ne 0 -and $firstFailExit -eq 0) {
+                $firstFailExit = $exitCode
+            }
+        }
+        if ($firstFailExit -ne 0) {
+            exit $firstFailExit
+        }
+    } finally {
+        foreach ($job in $feJobs) {
+            if ($job.Proc) {
+                try {
+                    if (-not $job.Proc.HasExited) {
+                        $job.Proc.Kill()
+                    }
+                } catch {
+                    # Ignore already-exited race
+                }
+                $job.Proc.Dispose()
+            }
+        }
+    }
 
     Write-Host "==> [2/6] npm test" -ForegroundColor Cyan
     npm test
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-    Write-Host "==> [3/6] npm run build" -ForegroundColor Cyan
-    npm run build
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     if ($SkipRust) {

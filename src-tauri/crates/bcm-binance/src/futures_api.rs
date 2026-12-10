@@ -9,10 +9,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct FuturesMarketSnapshot {
     pub symbol: String,
     pub interval: String,
@@ -20,7 +22,7 @@ pub struct FuturesMarketSnapshot {
     pub klines: Vec<KlineBar>,
     pub depth: OrderBookSnapshot,
     pub recent_trades: Vec<PublicTradeTick>,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub fetched_at_ms: i64,
 }
 

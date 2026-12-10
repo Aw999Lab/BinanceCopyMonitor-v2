@@ -6,10 +6,12 @@ use bcm_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub enum AnomalyKind {
     RapidPump,
     RapidDump,
@@ -23,16 +25,18 @@ pub enum AnomalyKind {
     PriceTargetHit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub enum PriceCondition {
     CrossAbove,
     CrossBelow,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct PriceAlertRule {
     pub id: String,
     pub symbol: String,
@@ -42,9 +46,9 @@ pub struct PriceAlertRule {
     pub phone_call_enabled: bool,
     pub one_shot: bool,
     pub enabled: bool,
-    #[ts(type = "number | null")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
     pub triggered_at_ms: Option<i64>,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub created_at_ms: i64,
 }
 
@@ -65,9 +69,10 @@ impl Default for PriceAlertRule {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct AnomalyRuleConfig {
     pub rapid_move_1m_pct: f64,
     pub rapid_move_5m_pct: f64,
@@ -77,7 +82,7 @@ pub struct AnomalyRuleConfig {
     pub cascade_liq_60s_usdt: f64,
     pub extreme_funding_pct: f64,
     pub oi_surge_5m_pct: f64,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub symbol_cooldown_secs: u64,
     pub phone_on_rapid_move: bool,
     pub phone_on_liquidation_cascade: bool,
@@ -103,9 +108,10 @@ impl Default for AnomalyRuleConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct ElfAnomalyItem {
     pub id: String,
     pub kind: AnomalyKind,
@@ -117,7 +123,7 @@ pub struct ElfAnomalyItem {
     pub delta_pct: Option<f64>,
     pub notional_usdt: Option<f64>,
     pub phone_triggered: bool,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub timestamp_ms: i64,
 }
 
@@ -139,14 +145,15 @@ impl Default for ElfAnomalyItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct AggTradeSample {
     pub symbol: String,
     pub price: f64,
     pub qty: f64,
     pub is_buyer_maker: bool,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub timestamp_ms: i64,
 }
 

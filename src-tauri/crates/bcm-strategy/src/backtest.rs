@@ -4,23 +4,26 @@ use crate::strategies::{
 };
 use bcm_core::{default_symbol_trade_spec, quantize_to_step, KlineBar, PositionSideLabel, SymbolTradeSpec};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
 const TAKER_FEE_RATE: f64 = 0.0005;
 const SLIPPAGE_RATE: f64 = 0.0003;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct EquityPoint {
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub timestamp_ms: i64,
     pub equity_usdt: f64,
     pub drawdown_pct: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct SimulatedTrade {
     pub id: String,
     pub symbol: String,
@@ -33,9 +36,9 @@ pub struct SimulatedTrade {
     pub pnl_pct: f64,
     pub fee_usdt: f64,
     pub close_reason: String,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub opened_at_ms: i64,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub closed_at_ms: i64,
 }
 
@@ -59,15 +62,16 @@ impl Default for SimulatedTrade {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct BacktestReport {
     pub symbol: String,
     pub interval: String,
     pub preset: StrategyPreset,
     pub preset_label: String,
     pub high_risk: bool,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub bar_count: usize,
     pub initial_capital_usdt: f64,
     pub final_equity_usdt: f64,
@@ -76,9 +80,9 @@ pub struct BacktestReport {
     pub win_rate_pct: f64,
     pub profit_factor: f64,
     pub sharpe_ratio: f64,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub total_trades: usize,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub liquidation_count: usize,
     pub equity_curve: Vec<EquityPoint>,
     pub trades: Vec<SimulatedTrade>,

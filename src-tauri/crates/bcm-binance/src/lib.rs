@@ -32,7 +32,7 @@ use thiserror::Error;
 
 static RUSTLS_INIT: Once = Once::new();
 
-pub(crate) fn ensure_rustls_provider() {
+pub fn ensure_rustls_provider() {
     RUSTLS_INIT.call_once(|| {
         // `ring` compiles purely with MSVC/NDK without requiring external CMake/NASM on Windows/Android.
         #[allow(deprecated)]

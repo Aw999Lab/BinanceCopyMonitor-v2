@@ -1,0 +1,170 @@
+@font-face {
+  font-family: 'BinanceNova';
+  src: url('https://bin.bnbstatic.com/static/fonts/bn/v2/BinanceNova-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'BinanceNova';
+  src: url('https://bin.bnbstatic.com/static/fonts/bn/v2/BinanceNova-Medium.woff2') format('woff2');
+  font-weight: 500;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'BinanceNova';
+  src: url('https://bin.bnbstatic.com/static/fonts/bn/v2/BinanceNova-SemiBold.woff2') format('woff2');
+  font-weight: 600;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'BinanceNova';
+  src: url('https://bin.bnbstatic.com/static/fonts/bn/v2/BinanceNova-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-display: swap;
+}
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --color-BasicBg: #181a20;
+  --color-SecondaryBg: #0b0e11;
+  --color-TradeBg: #0b0e11;
+  --color-CardBg: #202630;
+  --color-Input: #29313d;
+  --color-Line: #333b47;
+  --color-LineSubtle: rgba(193, 204, 219, 0.08);
+  --color-InputLine: #434c5a;
+  --color-PrimaryText: #eaecef;
+  --color-SecondaryText: #929aa5;
+  --color-TertiaryText: #96a0ad;
+  --color-IconNormal: #96a0ad;
+  --color-BtnBg: #fcd535;
+  --color-TextOnYellow: #202630;
+  --color-PrimaryYellow: #f0b90b;
+  --color-Buy: #2ebd85;
+  --color-DepthBuyBg: #102821;
+  --color-Sell: #f6465d;
+  --color-DepthSellBg: #35141d;
+  --color-EmphasizeText: #ff693d;
+  --color-ScrollThumb: #333b47;
+  --color-ScrollThumbHover: #475262;
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --color-BasicBg: #ffffff;
+  --color-SecondaryBg: #f5f5f5;
+  --color-TradeBg: #eaecef;
+  --color-CardBg: #fafafa;
+  --color-Input: #eaecef;
+  --color-Line: #e6e8ea;
+  --color-LineSubtle: rgba(0, 0, 0, 0.06);
+  --color-InputLine: #b7bdc6;
+  --color-PrimaryText: #1e2329;
+  --color-SecondaryText: #474d57;
+  --color-TertiaryText: #5e6673;
+  --color-IconNormal: #5e6673;
+  --color-BtnBg: #fcd535;
+  --color-TextOnYellow: #1e2329;
+  --color-PrimaryYellow: #c99400;
+  --color-Buy: #2ebd85;
+  --color-DepthBuyBg: #e6f9f1;
+  --color-Sell: #f6465d;
+  --color-DepthSellBg: #feecef;
+  --color-EmphasizeText: #e05224;
+  --color-ScrollThumb: #d0d5dd;
+  --color-ScrollThumbHover: #b7bdc6;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-ScrollThumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--color-ScrollThumb);
+  border-radius: 3px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--color-ScrollThumbHover);
+}
+
+html,
+body {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-ScrollThumb) transparent;
+}
+
+html::-webkit-scrollbar,
+body::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+html::-webkit-scrollbar-track,
+body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+html::-webkit-scrollbar-thumb,
+body::-webkit-scrollbar-thumb {
+  background: var(--color-ScrollThumb);
+  border-radius: 999px;
+}
+
+html::-webkit-scrollbar-thumb:hover,
+body::-webkit-scrollbar-thumb:hover {
+  background: var(--color-ScrollThumbHover);
+}
+
+body {
+  background: var(--color-SecondaryBg);
+  color: var(--color-PrimaryText);
+  font-family: BinanceNova, -apple-system, BlinkMacSystemFont, 'Microsoft YaHei UI', Arial, sans-serif;
+  font-size: 12px;
+  line-height: 18px;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+button,
+input,
+select {
+  font-family: inherit;
+}
+
+.micro-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 3px;
+  background: var(--color-Input);
+  color: var(--color-PrimaryText);
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}

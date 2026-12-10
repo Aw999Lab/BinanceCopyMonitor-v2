@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import baseTokensCss from './base-tokens.css?raw';
 import tokensCss from './tokens.css?raw';
+const combinedTokensCss = `${baseTokensCss}\n${tokensCss}`;
 import appTsx from '../App.tsx?raw';
 import drawerTsx from '../features/settings/NotificationAndNetDrawer.tsx?raw';
 import copyLobbyTsx from '../features/copy-trading/CopyTradingView.tsx?raw';
@@ -38,7 +40,7 @@ function extractCssVar(block: string, varName: string): string {
 
 describe('Correct-by-Construction UI Invariants', () => {
   it('enforces WCAG AA (>= 4.5:1) contrast for light-theme neutral body text tokens on #ffffff', () => {
-    const lightBlockMatch = tokensCss.match(/\[data-theme='light'\]\s*\{([\s\S]*?)\}/);
+    const lightBlockMatch = combinedTokensCss.match(/\[data-theme='light'\]\s*\{([\s\S]*?)\}/);
     expect(lightBlockMatch).not.toBeNull();
     const lightBlock = lightBlockMatch![1];
     const bg = extractCssVar(lightBlock, '--color-BasicBg');
@@ -58,8 +60,8 @@ describe('Correct-by-Construction UI Invariants', () => {
   it('locks official Binance dark & light brand colors against WCAG over-darkening (Anti-Overcorrection Gate)', () => {
     // Never darken Binance official Buy (#2EBD85), Sell (#F6465D), or Gold (#C99400 / #F0B90B)
     // to chase generic 4.5:1 contrast on #ffffff; L1 Binance brand fidelity outranks generic WCAG heuristics.
-    const darkBlockMatch = tokensCss.match(/\[data-theme='dark'\]\s*\{([\s\S]*?)\}/);
-    const lightBlockMatch = tokensCss.match(/\[data-theme='light'\]\s*\{([\s\S]*?)\}/);
+    const darkBlockMatch = combinedTokensCss.match(/\[data-theme='dark'\]\s*\{([\s\S]*?)\}/);
+    const lightBlockMatch = combinedTokensCss.match(/\[data-theme='light'\]\s*\{([\s\S]*?)\}/);
     expect(darkBlockMatch).not.toBeNull();
     expect(lightBlockMatch).not.toBeNull();
 
@@ -80,10 +82,10 @@ describe('Correct-by-Construction UI Invariants', () => {
   });
 
   it('enforces global slim themed scrollbars for both light and dark modes (#188)', () => {
-    expect(tokensCss).toMatch(/html,\s*body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--color-ScrollThumb\)\s+transparent;/s);
-    expect(tokensCss).toMatch(/html::-webkit-scrollbar,\s*body::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/s);
-    expect(tokensCss).toMatch(/html::-webkit-scrollbar-thumb,\s*body::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-ScrollThumb\);/s);
-    expect(tokensCss).toMatch(/html::-webkit-scrollbar-thumb:hover,\s*body::-webkit-scrollbar-thumb:hover\s*\{[^}]*background:\s*var\(--color-ScrollThumbHover\);/s);
+    expect(combinedTokensCss).toMatch(/html,\s*body\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:\s*var\(--color-ScrollThumb\)\s+transparent;/s);
+    expect(combinedTokensCss).toMatch(/html::-webkit-scrollbar,\s*body::-webkit-scrollbar\s*\{[^}]*width:\s*6px;/s);
+    expect(combinedTokensCss).toMatch(/html::-webkit-scrollbar-thumb,\s*body::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*var\(--color-ScrollThumb\);/s);
+    expect(combinedTokensCss).toMatch(/html::-webkit-scrollbar-thumb:hover,\s*body::-webkit-scrollbar-thumb:hover\s*\{[^}]*background:\s*var\(--color-ScrollThumbHover\);/s);
   });
 
   it('forbids leaking raw untranslated placeholder/system tokens in UI components', () => {

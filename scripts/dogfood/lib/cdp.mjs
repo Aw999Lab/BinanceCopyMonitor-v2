@@ -84,6 +84,8 @@ async function getOrCreateViewportCdpSession(page) {
 
 async function restoreDesktopViewport(page) {
   let cdp = null;
+  let applied = false;
+  let lastErr = null;
   try {
     cdp = await getOrCreateViewportCdpSession(page);
     if (cdp) {
@@ -94,16 +96,48 @@ async function restoreDesktopViewport(page) {
         deviceScaleFactor: 1,
         mobile: false,
       });
-      return;
+      applied = true;
     }
-  } catch {
+  } catch (err) {
+    lastErr = err;
     desktopViewportSessions.delete(page);
     if (cdp && typeof cdp.detach === 'function') {
       await cdp.detach().catch(() => {});
     }
   }
-  if (typeof page.setViewportSize === 'function') {
-    await page.setViewportSize(DEFAULT_DESKTOP_VIEWPORT).catch(() => {});
+
+  if (!applied && typeof page.setViewportSize === 'function') {
+    try {
+      await page.setViewportSize(DEFAULT_DESKTOP_VIEWPORT);
+      applied = true;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  if (!applied && lastErr !== null) {
+    throw new Error(
+      `Failed to restore desktop viewport (${DEFAULT_DESKTOP_VIEWPORT.width}x${DEFAULT_DESKTOP_VIEWPORT.height}): ${String(lastErr)}`,
+    );
+  }
+
+  if (applied && typeof page.evaluate === 'function') {
+    let width = await page
+      .evaluate(() => (typeof window !== 'undefined' ? window.innerWidth : undefined))
+      .catch(() => undefined);
+    if (typeof width === 'number' && width < 1200) {
+      if (typeof page.setViewportSize === 'function') {
+        await page.setViewportSize(DEFAULT_DESKTOP_VIEWPORT).catch(() => {});
+        width = await page
+          .evaluate(() => (typeof window !== 'undefined' ? window.innerWidth : undefined))
+          .catch(() => width);
+      }
+      if (typeof width === 'number' && width < 1200) {
+        throw new Error(
+          `Desktop viewport restoration check failed: expected innerWidth >= 1200, got ${width}`,
+        );
+      }
+    }
   }
 }
 

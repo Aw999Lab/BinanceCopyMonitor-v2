@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+#[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
 const DEFAULT_DEXSCREENER_BASE: &str = "https://api.dexscreener.com";
@@ -13,8 +14,9 @@ const PAPER_SWAP_SLIPPAGE: f64 = 0.015;
 const PAPER_SWAP_GAS_USDT: f64 = 0.25;
 const MAX_CLOSED_MEME_TRADES: usize = 100;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub enum OnchainChain {
     #[default]
     All,
@@ -35,9 +37,10 @@ impl OnchainChain {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct MemeSecurityAudit {
     pub provider: String,
     pub is_honeypot: bool,
@@ -77,9 +80,10 @@ fn unavailable_audit(provider: &str, reason: &str) -> MemeSecurityAudit {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct GoldenDogCandidate {
     pub chain: String,
     pub token_address: String,
@@ -103,7 +107,7 @@ pub struct GoldenDogCandidate {
     pub reasons: Vec<String>,
     pub audit: MemeSecurityAudit,
     pub dex_url: String,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub scanned_at_ms: i64,
 }
 
@@ -137,9 +141,10 @@ impl Default for GoldenDogCandidate {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct MemeSniperConfig {
     pub auto_scan_enabled: bool,
     pub auto_paper_snipe: bool,
@@ -212,9 +217,10 @@ impl MemeSniperConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct PaperMemePosition {
     pub id: String,
     pub chain: String,
@@ -231,7 +237,7 @@ pub struct PaperMemePosition {
     pub unrealized_pnl_usdt: f64,
     pub unrealized_pnl_pct: f64,
     pub dex_url: String,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub opened_at_ms: i64,
 }
 
@@ -258,9 +264,10 @@ impl Default for PaperMemePosition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct ClosedMemeTrade {
     pub id: String,
     pub chain: String,
@@ -271,9 +278,9 @@ pub struct ClosedMemeTrade {
     pub pnl_usdt: f64,
     pub pnl_pct: f64,
     pub close_reason: String,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub opened_at_ms: i64,
-    #[ts(type = "number")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub closed_at_ms: i64,
 }
 
@@ -295,9 +302,10 @@ impl Default for ClosedMemeTrade {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(TS))]
 #[serde(default)]
-#[ts(export)]
+#[cfg_attr(feature = "ts-export", ts(export))]
 pub struct MemeSniperPortfolio {
     pub initial_capital_usdt: f64,
     pub cash_usdt: f64,
@@ -730,6 +738,7 @@ pub async fn scan_golden_dogs_with_base_urls(
     rugcheck_base: &str,
     goplus_base: &str,
 ) -> Result<Vec<GoldenDogCandidate>, String> {
+    bcm_binance::ensure_rustls_provider();
     let clean = cfg.clone().sanitize();
     let client = Client::builder()
         .timeout(Duration::from_secs(8))
@@ -1097,6 +1106,7 @@ pub async fn fetch_token_prices_usd_with_base_url(
     if pairs.is_empty() {
         return HashMap::new();
     }
+    bcm_binance::ensure_rustls_provider();
     let Ok(client) = Client::builder()
         .timeout(Duration::from_secs(6))
         .user_agent("BCM-Terminal/0.6")

@@ -1,7 +1,6 @@
 import { lazy, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ErrorBoundary } from './design-system/ErrorBoundary';
-import './design-system/tokens.css';
 
 const isOverlayWindow =
   typeof window !== 'undefined' && window.location.hash === '#alert-overlay';
@@ -12,7 +11,11 @@ const RootEntry = isOverlayWindow
         default: m.AlertOverlayApp,
       })),
     )
-  : lazy(() => import('./App').then((m) => ({ default: m.App })));
+  : lazy(() =>
+      Promise.all([import('./design-system/tokens.css'), import('./App')]).then(([, m]) => ({
+        default: m.App,
+      })),
+    );
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

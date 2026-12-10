@@ -121,4 +121,39 @@ describe('dogfood cdp scenario preparation', () => {
 
     expect(setViewportSize).toHaveBeenCalledWith({ width: 1440, height: 900 });
   });
+
+  it('throws explicitly when both CDP override and setViewportSize fail instead of silently leaving mobile viewport (#308)', async () => {
+    const cdpDetach = vi.fn().mockResolvedValue(undefined);
+    const cdpSend = vi.fn().mockRejectedValue(new Error('CDP failed'));
+    const newCDPSession = vi.fn().mockResolvedValue({ send: cdpSend, detach: cdpDetach });
+    const page = {
+      bringToFront: vi.fn().mockResolvedValue(undefined),
+      context: vi.fn().mockReturnValue({ newCDPSession }),
+      setViewportSize: vi.fn().mockRejectedValue(new Error('setViewportSize failed')),
+      locator: vi.fn().mockReturnValue({ isVisible: vi.fn().mockResolvedValue(false) }),
+      keyboard: { press: vi.fn().mockResolvedValue(undefined) },
+      evaluate: vi.fn().mockResolvedValue(undefined),
+    };
+
+    await expect(cdp.prepareScenarioPage(page)).rejects.toThrow(/desktop viewport/i);
+  });
+
+  it('throws when innerWidth remains below 1200 after viewport restoration (#308)', async () => {
+    const cdpSend = vi.fn().mockResolvedValue(undefined);
+    const newCDPSession = vi.fn().mockResolvedValue({ send: cdpSend, detach: vi.fn().mockResolvedValue(undefined) });
+    const page = {
+      bringToFront: vi.fn().mockResolvedValue(undefined),
+      context: vi.fn().mockReturnValue({ newCDPSession }),
+      setViewportSize: vi.fn().mockResolvedValue(undefined),
+      locator: vi.fn().mockReturnValue({ isVisible: vi.fn().mockResolvedValue(false) }),
+      keyboard: { press: vi.fn().mockResolvedValue(undefined) },
+      evaluate: vi.fn().mockImplementation((fn) => {
+        const src = String(fn);
+        if (src.includes('innerWidth')) return Promise.resolve(390);
+        return Promise.resolve(undefined);
+      }),
+    };
+
+    await expect(cdp.prepareScenarioPage(page)).rejects.toThrow(/390/);
+  });
 });

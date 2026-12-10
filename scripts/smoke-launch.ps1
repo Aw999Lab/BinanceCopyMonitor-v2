@@ -11,9 +11,16 @@ if (-not (Test-Path -LiteralPath $Exe)) {
     throw "Executable not found: $Exe"
 }
 
-$activeApp = Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue
-if ($activeApp) {
-    Write-Host ("BLOCKED: Active binance-copy-monitor process detected (PID={0}). Wait for quiet window and retry." -f ($activeApp.Id -join ",")) -ForegroundColor Yellow
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$concurrencyLib = Join-Path $PSScriptRoot "dogfood\lib\concurrency.ps1"
+if (Test-Path -LiteralPath $concurrencyLib) {
+    . $concurrencyLib
+}
+
+$activeApp = @(Get-CimInstance Win32_Process -Filter "Name='binance-copy-monitor.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { -not (Get-Command Test-SandboxExePath -ErrorAction SilentlyContinue) -or -not (Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot) })
+if ($activeApp.Count -gt 0) {
+    Write-Host ("BLOCKED: Active binance-copy-monitor process detected (PID={0}). Wait for quiet window and retry." -f ($activeApp.ProcessId -join ",")) -ForegroundColor Yellow
     exit 2
 }
 
@@ -24,19 +31,14 @@ if ($activeWv) {
     exit 2
 }
 
-$concurrencyLib = Join-Path $PSScriptRoot "dogfood\lib\concurrency.ps1"
-if (Test-Path -LiteralPath $concurrencyLib) {
-    . $concurrencyLib
-}
-
 $activeHarness = if (Get-Command Get-ConcurrentDogfoodProcess -ErrorAction SilentlyContinue) {
-    Get-ConcurrentDogfoodProcess
+    Get-ConcurrentDogfoodProcess -DefaultProfileOnly
 } else {
     Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match "dogfood[\\/](launch-smoke|run|ensure-sandbox)\.ps1|scripts[\\/](smoke-launch|release)\.ps1" }
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match "scripts[\\/](smoke-launch|release)\.ps1|dogfood[\\/]run\.ps1.*-Installer" }
 }
 if ($activeHarness) {
-    Write-Host ("BLOCKED: Active dogfood harness script detected (PID={0}). Wait for quiet window and retry." -f ($activeHarness.ProcessId -join ",")) -ForegroundColor Yellow
+    Write-Host ("BLOCKED: Active default-profile harness script detected (PID={0}). Wait for quiet window and retry." -f ($activeHarness.ProcessId -join ",")) -ForegroundColor Yellow
     exit 2
 }
 
@@ -54,26 +56,35 @@ $proc2 = $null
 function Test-Interference {
     param([datetime]$Since, [int[]]$OwnedIds)
     $harness = if (Get-Command Get-ConcurrentDogfoodProcess -ErrorAction SilentlyContinue) {
-        Get-ConcurrentDogfoodProcess
+        Get-ConcurrentDogfoodProcess -DefaultProfileOnly
     } else {
         Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match "dogfood[\\/](launch-smoke|run|ensure-sandbox)\.ps1|scripts[\\/](smoke-launch|release)\.ps1" }
+            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match "scripts[\\/](smoke-launch|release)\.ps1|dogfood[\\/]run\.ps1.*-Installer" }
     }
     if ($harness) { return $true }
 
-    $foreignApp = Get-Process -Name "binance-copy-monitor" -ErrorAction SilentlyContinue |
-        Where-Object { ($OwnedIds -notcontains $_.Id) -and ($_.StartTime -ge $Since.AddSeconds(-1)) }
-    if ($foreignApp) { return $true }
+    $foreignApp = @(Get-CimInstance Win32_Process -Filter "Name='binance-copy-monitor.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            ($OwnedIds -notcontains [int]$_.ProcessId) -and
+            (-not (Get-Command Test-SandboxExePath -ErrorAction SilentlyContinue) -or -not (Test-SandboxExePath -ExecutablePath $_.ExecutablePath -RepoRoot $RepoRoot))
+        })
+    if ($foreignApp.Count -gt 0) {
+        foreach ($fa in $foreignApp) {
+            $p = Get-Process -Id ([int]$fa.ProcessId) -ErrorAction SilentlyContinue
+            if ($p -and $p.StartTime -ge $Since.AddSeconds(-1)) { return $true }
+        }
+    }
     return $false
 }
 
 function Exit-FailOrBlocked {
-    param([string]$Message, [bool]$ForceBlocked = $false)
+    param([string]$Message, [bool]$ForceBlocked = $false, [bool]$IsPanic = $false)
+    $isExplicitPanic = $IsPanic -or ($Message -match 'Detected panic|panicked at|there is no reactor running|fatal runtime error')
     $owned = @()
     if ($proc) { $owned += $proc.Id }
     if ($proc2) { $owned += $proc2.Id }
-    if ($ForceBlocked -or (Test-Interference -Since $startTime -OwnedIds $owned)) {
-        Write-Host "BLOCKED: external interference (dogfood harness / foreign instance) during run" -ForegroundColor Yellow
+    if (-not $isExplicitPanic -and ($ForceBlocked -or (Test-Interference -Since $startTime -OwnedIds $owned))) {
+        Write-Host "BLOCKED: external interference (default-profile harness / foreign instance) during run" -ForegroundColor Yellow
         exit 2
     }
     Write-Host $Message -ForegroundColor Red
@@ -84,14 +95,15 @@ try {
     Start-Sleep -Seconds $Seconds
     $proc.Refresh()
     $stderrText = if (Test-Path $errLog) { Get-Content -Raw -Path $errLog } else { "" }
+    $hasPanic = [bool]($stderrText -match "panicked at|there is no reactor running|fatal runtime error")
 
     if ($proc.HasExited) {
         if ($stderrText) { Write-Host $stderrText }
-        Exit-FailOrBlocked -Message ("FAIL: Process exited within {0}s (ExitCode={1})" -f $Seconds, $proc.ExitCode)
+        Exit-FailOrBlocked -Message ("FAIL: Process exited within {0}s (ExitCode={1})" -f $Seconds, $proc.ExitCode) -IsPanic:$hasPanic
     }
-    if ($stderrText -match "panicked at|there is no reactor running|fatal runtime error") {
+    if ($hasPanic) {
         Write-Host $stderrText
-        Exit-FailOrBlocked -Message "FAIL: Detected panic in stderr while running."
+        Exit-FailOrBlocked -Message "FAIL: Detected panic in stderr while running." -IsPanic:$true
     }
     Write-Host "PASS: $resolvedExe stayed alive for ${Seconds}s without panic (PID=$($proc.Id))." -ForegroundColor Green
 
@@ -104,17 +116,18 @@ try {
         }
         $proc.Refresh()
         $stderr2Text = if (Test-Path $err2Log) { Get-Content -Raw -Path $err2Log } else { "" }
+        $hasPanic2 = [bool]($stderr2Text -match "panicked at|there is no reactor running|fatal runtime error")
 
         if (-not $proc2.HasExited) {
-            Exit-FailOrBlocked -Message "FAIL: Second instance did not hand over and exit within 10s (PID=$($proc2.Id))."
+            Exit-FailOrBlocked -Message "FAIL: Second instance did not hand over and exit within 10s (PID=$($proc2.Id))." -IsPanic:$hasPanic2
         }
         if ($proc2.ExitCode -ne 0) {
             if ($stderr2Text) { Write-Host $stderr2Text }
-            Exit-FailOrBlocked -Message "FAIL: Second instance exited with non-zero ExitCode=$($proc2.ExitCode)."
+            Exit-FailOrBlocked -Message "FAIL: Second instance exited with non-zero ExitCode=$($proc2.ExitCode)." -IsPanic:$hasPanic2
         }
-        if ($stderr2Text -match "panicked at|there is no reactor running|fatal runtime error") {
+        if ($hasPanic2) {
             Write-Host $stderr2Text
-            Exit-FailOrBlocked -Message "FAIL: Detected panic in second instance stderr."
+            Exit-FailOrBlocked -Message "FAIL: Detected panic in second instance stderr." -IsPanic:$true
         }
         if ($proc.HasExited) {
             Exit-FailOrBlocked -Message "FAIL: First instance exited unexpectedly after second launch (ExitCode=$($proc.ExitCode))."
@@ -132,12 +145,28 @@ try {
     Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    $waitEnd = (Get-Date).AddSeconds(5)
+    $waitEnd = (Get-Date).AddSeconds(15)
     while ((Get-Date) -lt $waitEnd) {
-        $leftWv = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" }
-        if (-not $leftWv) { break }
+        $leftWv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" })
+        if ($leftWv.Count -eq 0) { break }
+        foreach ($rem in $leftWv) {
+            Stop-Process -Id ([int]$rem.ProcessId) -Force -ErrorAction SilentlyContinue
+        }
         Start-Sleep -Milliseconds 250
+    }
+    $stillWv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" })
+    if ($stillWv.Count -gt 0) {
+        foreach ($rem in $stillWv) {
+            & taskkill /PID ([int]$rem.ProcessId) /T /F 2>$null | Out-Null
+        }
+        Start-Sleep -Milliseconds 500
+        $finalWv = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match "com\.bcm\.terminal\\EBWebView" })
+        if ($finalWv.Count -gt 0) {
+            Write-Warning ("msedgewebview2.exe still holding com.bcm.terminal\EBWebView after 15s cleanup (PID={0})" -f ($finalWv.ProcessId -join ","))
+        }
     }
     Remove-Item $outLog, $errLog, $out2Log, $err2Log -Force -ErrorAction SilentlyContinue
 }

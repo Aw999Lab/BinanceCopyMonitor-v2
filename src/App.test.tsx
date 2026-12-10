@@ -6,6 +6,7 @@ import { App } from './App';
 import { buildDemoMemeRadarState } from './bridge/demoFixtures';
 import type { BcmBridge, DerivativesOverview } from './bridge/types';
 import { SquareView } from './features/square/SquareView';
+import { AlertOverlayApp } from './windows/alert-overlay/AlertOverlayApp';
 
 function createMockBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
   let memeState = buildDemoMemeRadarState();
@@ -1054,7 +1055,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     window.location.hash = '#alert-overlay';
     try {
       const bridge = createMockBridge();
-      render(<App bridge={bridge} />);
+      render(<AlertOverlayApp bridge={bridge} />);
       expect(await screen.findByRole('alert')).toBeInTheDocument();
       expect(bridge.probeEndpoints).not.toHaveBeenCalled();
       expect(bridge.getInitialTicks).not.toHaveBeenCalled();
@@ -3746,7 +3747,7 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
         }),
       });
       document.documentElement.setAttribute('data-theme', 'dark');
-      render(<App bridge={bridge} />);
+      render(<AlertOverlayApp bridge={bridge} />);
 
       await waitFor(() => {
         expect(settingsCb).toBeDefined();

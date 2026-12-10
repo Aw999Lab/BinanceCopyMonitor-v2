@@ -34,7 +34,8 @@ export function summarizeErrorZh(norm) {
   if (/exited during\/after scenarios|process exited/i.test(s)) return '沙箱进程在运行期间意外退出';
   if (/unreachable|#root empty|cdp/i.test(s)) return '调试端口不可达或界面未渲染';
   if (/panicked at/i.test(s)) return '后端进程发生异常崩溃';
-  if (/[\u4e00-\u9fa5]/.test(s) && !/[a-z]{5,}/i.test(s)) return s.slice(0, 48);
+  const withoutTokens = s.replace(/<(?:n|num|ts|str|snapshot)>/gi, '');
+  if (/[\u4e00-\u9fa5]/.test(withoutTokens) && !/[a-z]{2,}/i.test(withoutTokens)) return s.slice(0, 48);
   return '自动化巡检场景执行失败（详见正文）';
 }
 
@@ -67,14 +68,45 @@ export function compareSemverTags(a, b) {
   return 0;
 }
 
-function getLatestReleaseTag(ghRunner = defaultGh) {
+function defaultGitTag() {
+  try {
+    const described = execFileSync('git', ['describe', '--tags', '--abbrev=0', 'origin/main'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (described) return described;
+  } catch {
+    // fallback to local sorted tags
+  }
+  const sorted = execFileSync('git', ['tag', '-l', 'v*', '--sort=-v:refname'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+  return sorted.split(/\r?\n/)[0]?.trim() || '';
+}
+
+function getLatestReleaseTag(ghRunner = defaultGh, gitTagRunner = defaultGitTag) {
+  let ghErr = null;
   try {
     const raw = ghRunner(['release', 'list', '--repo', REPO, '--limit', '1', '--json', 'tagName']);
     const list = JSON.parse(raw || '[]');
-    return String(list[0]?.tagName || '').trim();
-  } catch {
-    return '';
+    const tag = String(list[0]?.tagName || '').trim();
+    if (tag) return tag;
+  } catch (err) {
+    ghErr = err;
   }
+  try {
+    const gitTag = String(gitTagRunner() || '').trim();
+    if (gitTag) return gitTag;
+  } catch (gitErr) {
+    throw new Error(
+      `Failed to resolve latest release tag (gh: ${ghErr ? String(ghErr) : 'empty'}; git: ${String(gitErr)})`,
+    );
+  }
+  if (ghErr) {
+    throw new Error(`Failed to resolve latest release tag from gh or git: ${String(ghErr)}`);
+  }
+  return '';
 }
 
 function defaultGh(args) {
@@ -122,20 +154,28 @@ export function normalizeError(err) {
     .replace(/\b(https?:\/\/[^/\s'"]+)\/[^\s'"]*/gi, '$1/<path>')
     .replace(/\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b/g, '<num>')
     .replace(/\b\d+\.\d+\b/g, '<num>')
+    .replace(/'[^'\r\n]{1,64}'/g, "'<str>'")
+    .replace(/"[^"\r\n]{1,64}"/g, '"<str>"')
+    .replace(/\b\d+\b/g, '<n>')
     .trim()
     .slice(0, 160);
 }
 
-export function computeSignature(scenario, assertion, version) {
+export function computeSignature(scenario, assertion, _version) {
   return crypto
     .createHash('sha1')
-    .update(`${scenario}:${assertion}:${version}`)
+    .update(`${scenario}:${assertion}`)
     .digest('hex')
     .slice(0, 12);
 }
 
-function findMatchingIssue(sig, scenario, version, ghRunner = defaultGh) {
-  // 1. Check exact signature in open dogfood issues
+function extractErrorDetailBlock(body) {
+  const m = /####\s*(?:失败详情|错误摘要)\s*\r?\n```text\r?\n([\s\S]*?)\r?\n```/.exec(String(body || ''));
+  return m ? m[1] : '';
+}
+
+function findMatchingIssue(sig, scenario, version, ghRunner = defaultGh, norm = '') {
+  // 1. Check cross-version signature in open dogfood issues
   const bySigRaw = ghRunner([
     'issue', 'list',
     '--repo', REPO,
@@ -147,6 +187,29 @@ function findMatchingIssue(sig, scenario, version, ghRunner = defaultGh) {
   const bySig = JSON.parse(bySigRaw || '[]');
   if (bySig.length > 0) {
     return bySig[0];
+  }
+
+  // 2. Fallback: converge open dogfood issues filed under older versioned signatures with matching scenario + normalized error
+  if (norm) {
+    const openDogfoodRaw = ghRunner([
+      'issue', 'list',
+      '--repo', REPO,
+      '--state', 'open',
+      '--label', 'dogfood',
+      '--limit', '50',
+      '--json', 'number,title,body,comments',
+    ]);
+    const openDogfood = JSON.parse(openDogfoodRaw || '[]');
+    const matchedOpen = openDogfood.find((it) => {
+      const body = String(it.body || '');
+      const hasScenario = body.includes(`(${scenario})`) || body.includes(`（${scenario}）`);
+      if (!hasScenario) return false;
+      const detail = extractErrorDetailBlock(body);
+      return Boolean(detail && normalizeError(detail) === norm);
+    });
+    if (matchedOpen) {
+      return matchedOpen;
+    }
   }
 
   // 2. For launch-smoke failures, check existing bug (open or closed) matching the exact release version (e.g. #15 for v0.4.0)
@@ -175,6 +238,7 @@ function findMatchingIssue(sig, scenario, version, ghRunner = defaultGh) {
 
 export function runCli(argv = process.argv.slice(2), options = {}) {
 const ghRunner = options.ghRunner || defaultGh;
+const gitTagRunner = options.gitTagRunner || defaultGitTag;
 const { reportPath, dryRun, latestTagOverride, skipReleaseCheck } = parseArgs(argv);
 const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
 const version = report.version || 'unknown';
@@ -227,7 +291,7 @@ if (realFailures.length === 0) {
 const isSemverVersion = /^v?\d+\.\d+\.\d+/.test(version);
 const latestReleaseTag = !isSemverVersion || skipReleaseCheck
   ? ''
-  : (latestTagOverride || (dryRun ? '' : getLatestReleaseTag(ghRunner)));
+  : (latestTagOverride || (dryRun ? '' : getLatestReleaseTag(ghRunner, gitTagRunner)));
 if (latestReleaseTag && compareSemverTags(version, latestReleaseTag) < 0) {
   for (const fail of realFailures) {
     actions.push({
@@ -244,7 +308,7 @@ if (latestReleaseTag && compareSemverTags(version, latestReleaseTag) < 0) {
 for (const fail of realFailures) {
   const norm = normalizeError(fail.error);
   const sig = computeSignature(fail.name, norm, version);
-  const existing = findMatchingIssue(sig, fail.name, version, ghRunner);
+  const existing = findMatchingIssue(sig, fail.name, version, ghRunner, norm);
 
   const consoleSnippet = (fail.consoleErrors || [])
     .slice(0, 8)
