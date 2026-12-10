@@ -184,7 +184,7 @@ describe('AnomalyRadarView OI trend scales & 1H liquidation scope (#139)', () =>
     });
     renderRadar(enhanced);
     expect(await screen.findAllByText('CG增强')).toHaveLength(2);
-    expect(screen.getAllByText(/全网 1H 汇总/)).toHaveLength(2);
+    expect(screen.getAllByText(/当前币种跨所 1H 汇总/)).toHaveLength(2);
   });
 });
 
@@ -931,5 +931,100 @@ describe('AnomalyRadarView invalid symbol resilience, leaderboard preservation, 
     expect(ruleHeaders[1]).toHaveClass('num-col');
     const ruleCells = Array.from(ruleTable.querySelectorAll('tbody tr:first-child td'));
     expect(ruleCells[1]).toHaveClass('num-col');
+  }, 15000);
+});
+
+describe('AnomalyRadarView symbol-prefixed 1H liq KPIs, dust <$1 tape, single-row elf tabs & custom symbol pill (#322, #333)', () => {
+  it('prefixes 1H liquidation KPI titles with active symbol, avoids misleading 全网 copy, and formats dust <$1 liquidations (#322)', async () => {
+    const user = userEvent.setup();
+    const overview = makeOverview({
+      symbol: 'ETHUSDT',
+      liq_long_1h_usdt: 12_840_000,
+      liq_short_1h_usdt: 266_300,
+      recent_liquidations: [
+        {
+          symbol: 'BUSDT',
+          side: 'SELL',
+          price: 0.0012,
+          qty: 300,
+          notional_usdt: 0.36,
+          timestamp_ms: Date.now(),
+        },
+        {
+          symbol: 'ETHUSDT',
+          side: 'BUY',
+          price: 3_000,
+          qty: 500,
+          notional_usdt: 1_500_000,
+          timestamp_ms: Date.now() - 1000,
+        },
+      ],
+    });
+    renderRadar(overview);
+
+    expect(await screen.findByText('ETHUSDT 1H 多单强平爆仓')).toBeInTheDocument();
+    expect(screen.getByText('ETHUSDT 1H 空单强平爆仓')).toBeInTheDocument();
+
+    const longTipBtn = screen.getByRole('button', { name: '解释：1H 多单强平爆仓' });
+    await user.click(longTipBtn);
+    const tip = await screen.findByRole('tooltip');
+    expect(tip).toHaveTextContent('当前选中合约');
+    expect(tip).not.toHaveTextContent('全网');
+
+    expect(screen.getByText('< $1')).toBeInTheDocument();
+    expect(screen.getByText('$1.50M')).toBeInTheDocument();
+    const tapeCard = screen.getByText('全市场实时强平爆仓流水').closest('.ar-card') as HTMLElement;
+    expect(within(tapeCard).queryByText('$0')).not.toBeInTheDocument();
+  });
+
+  it('shows active pill for custom symbol, closes open HelpTip on input focus or symbol switch, and marks elf tabs with stable single-row class (#333)', async () => {
+    const user = userEvent.setup();
+    const btcOverview = makeOverview({ symbol: 'BTCUSDT' });
+    const xrpOverview = makeOverview({ symbol: 'XRPUSDT', mark_price: 2.48 });
+    const getDerivativesOverview = vi.fn().mockImplementation(async (sym: string) => {
+      if (sym === 'XRPUSDT') return xrpOverview;
+      return btcOverview;
+    });
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getDerivativesOverview,
+      onDerivativesOverviewUpdated: vi.fn().mockResolvedValue(() => {}),
+    };
+
+    render(
+      <AnomalyRadarView
+        bridge={bridge}
+        elfItems={[]}
+        liveLiqs={[]}
+        rules={[]}
+        ruleConfig={DEFAULT_RULE_CONFIG}
+        voicePhoneEnabled={false}
+        onOpenSettingsDrawer={vi.fn()}
+        onRefreshRules={vi.fn()}
+        onRefreshConfig={vi.fn()}
+        initialBtcOverview={btcOverview}
+      />,
+    );
+
+    await screen.findByText('BTCUSDT 合约持仓量 (OI)');
+
+    const elfTablist = screen.getByRole('tablist', { name: '短线精灵异动筛选' });
+    expect(elfTablist).toHaveClass('ar-elf-filter-tabs');
+
+    // Open a HelpTip tooltip first
+    await user.click(screen.getByRole('button', { name: '解释：合约持仓量 (OI)' }));
+    expect(await screen.findByRole('tooltip')).toBeInTheDocument();
+
+    // Clicking/focusing custom symbol input must automatically dismiss the open HelpTip
+    const customInput = screen.getByPlaceholderText('合约如 XRPUSDT');
+    await user.click(customInput);
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    await user.type(customInput, 'XRPUSDT{enter}');
+
+    // Custom symbol pill must remain visible and highlighted in top bar
+    const customPill = await screen.findByRole('button', { name: '当前自定义合约 XRPUSDT' });
+    expect(customPill).toHaveAttribute('aria-pressed', 'true');
+    expect(customPill).toHaveTextContent('XRPUSDT');
   }, 15000);
 });

@@ -308,6 +308,23 @@ fn format_anomaly_qty(qty: f64, symbol: &str) -> String {
     format_by_precision(qty, decimals)
 }
 
+fn format_compact_usd_dollar(usd: f64) -> String {
+    if !usd.is_finite() || usd <= 0.0 {
+        return "$0".to_string();
+    }
+    if usd >= 1_000_000_000.0 {
+        format!("${:.2}B", usd / 1_000_000_000.0)
+    } else if usd >= 1_000_000.0 {
+        format!("${:.2}M", usd / 1_000_000.0)
+    } else if usd >= 1_000.0 {
+        format!("${:.1}K", usd / 1_000.0)
+    } else if usd < 1.0 {
+        "< $1".to_string()
+    } else {
+        format!("${:.0}", usd)
+    }
+}
+
 fn cooldown_ms(symbol_cooldown_secs: u64) -> i64 {
     i64::try_from(symbol_cooldown_secs.clamp(5, 86_400))
         .unwrap_or(86_400)
@@ -1121,8 +1138,8 @@ impl ShortTermElfEngine {
                         is_bull,
                         format!("[短线精灵] {sym} 短时放量激增 {mult:.1}x"),
                         format!(
-                            "当前1m成交额 ${:.2}M · 最新价 {}",
-                            cur_min_vol / 1_000_000.0,
+                            "当前1m成交额 {} · 最新价 {}",
+                            format_compact_usd_dollar(cur_min_vol),
                             format_smart_price(price, None, Some(&sym)),
                         ),
                         price,
@@ -1177,8 +1194,8 @@ impl ShortTermElfEngine {
             &sym,
             is_taker_buy,
             format!(
-                "[短线精灵] {sym} {act} ${:.1}K",
-                notional / 1_000.0
+                "[短线精灵] {sym} {act} {}",
+                format_compact_usd_dollar(notional)
             ),
             format!(
                 "成交价 {} · 数量 {}",
@@ -1244,13 +1261,13 @@ impl ShortTermElfEngine {
                     &sym,
                     is_bullish,
                     format!(
-                        "[连环爆仓] {sym} 60s {side_cn}连环爆仓 ${:.1}K",
-                        sum_60s / 1_000.0
+                        "[连环爆仓] {sym} 60s {side_cn}连环爆仓 {}",
+                        format_compact_usd_dollar(sum_60s)
                     ),
                     format!(
-                        "最新强平价 {} · 单笔 ${:.1}K",
+                        "最新强平价 {} · 单笔 {}",
                         format_smart_price(liq.price, None, Some(&sym)),
-                        liq.notional_usdt / 1_000.0
+                        format_compact_usd_dollar(liq.notional_usdt)
                     ),
                     liq.price,
                     None,
@@ -1271,8 +1288,8 @@ impl ShortTermElfEngine {
                     &sym,
                     is_bullish,
                     format!(
-                        "[大额爆仓] {sym} {side_cn}爆仓 ${:.1}K",
-                        liq.notional_usdt / 1_000.0
+                        "[大额爆仓] {sym} {side_cn}爆仓 {}",
+                        format_compact_usd_dollar(liq.notional_usdt)
                     ),
                     format!(
                         "强平执行价 {} · 数量 {}",
@@ -1396,8 +1413,8 @@ impl ShortTermElfEngine {
                     is_surge,
                     format!("[OI异动] {sym} {lbl} {:+.2}%", oi_change_5m_pct),
                     format!(
-                        "当前总持仓 ${:.2}M · 标记价 {}",
-                        current_oi_usdt / 1_000_000.0,
+                        "当前总持仓 {} · 标记价 {}",
+                        format_compact_usd_dollar(current_oi_usdt),
                         format_smart_price(mark_price, None, Some(&sym))
                     ),
                     mark_price,
@@ -2937,6 +2954,102 @@ mod tests {
             engine.windows_len() <= MAX_ELF_WINDOWS,
             "windows must remain capped at {MAX_ELF_WINDOWS} even when maybe_prune is called with non-positive timestamp, got {}",
             engine.windows_len()
+        );
+    }
+
+    #[test]
+    fn test_elf_formats_million_and_billion_usd_with_m_and_b_units() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+
+        // 1) Whale trade of $10,331,300 -> must format as $10.33M (never $10331.3K)
+        let whale = engine
+            .ingest_agg_trade(
+                &AggTradeSample {
+                    symbol: "ETHUSDT".into(),
+                    price: 3_000.0,
+                    qty: 10_331_300.0 / 3_000.0,
+                    is_buyer_maker: false,
+                    timestamp_ms: 100_000,
+                },
+                &cfg,
+            )
+            .expect("whale trade must emit");
+        assert!(
+            whale.item.headline.contains("$10.33M"),
+            "expected $10.33M in whale headline, got: {}",
+            whale.item.headline
+        );
+        assert!(!whale.item.headline.contains("10331"));
+
+        // 2) Single liquidation of $1,428,200 -> cascade also triggers ($1.43M), both must use M
+        let cascade1 = engine
+            .ingest_liquidation(
+                &LiquidationOrderTick {
+                    symbol: "ETHUSDT".into(),
+                    side: "SELL".into(),
+                    price: 3_000.0,
+                    qty: 1_428_200.0 / 3_000.0,
+                    notional_usdt: 1_428_200.0,
+                    timestamp_ms: 200_000,
+                },
+                &cfg,
+            )
+            .expect("cascade liquidation must emit");
+        assert!(
+            cascade1.item.headline.contains("$1.43M"),
+            "expected $1.43M in cascade headline, got: {}",
+            cascade1.item.headline
+        );
+        assert!(
+            cascade1.item.detail.contains("$1.43M"),
+            "expected $1.43M in cascade detail, got: {}",
+            cascade1.item.detail
+        );
+
+        // 3) Single liquidation above single_liq_usdt when cascade is set higher: $1,254,900 -> $1.25M
+        let cfg_high_cascade = AnomalyRuleConfig {
+            cascade_liq_60s_usdt: 50_000_000.0,
+            ..cfg
+        };
+        let single = engine
+            .ingest_liquidation(
+                &LiquidationOrderTick {
+                    symbol: "BTCUSDT".into(),
+                    side: "BUY".into(),
+                    price: 90_000.0,
+                    qty: 1_254_900.0 / 90_000.0,
+                    notional_usdt: 1_254_900.0,
+                    timestamp_ms: 300_000,
+                },
+                &cfg_high_cascade,
+            )
+            .expect("single large liquidation must emit");
+        assert!(
+            single.item.headline.contains("$1.25M"),
+            "expected $1.25M in single liq headline, got: {}",
+            single.item.headline
+        );
+
+        // 4) OI surge with $1.234B OI -> $1.23B (not $1234.00M)
+        let oi_items = engine.ingest_funding_and_oi(
+            "BTCUSDT",
+            90_000.0,
+            0.01,
+            8,
+            4.5,
+            1_234_000_000.0,
+            400_000,
+            &cfg,
+        );
+        let oi_ev = oi_items
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::OiSurge)
+            .expect("OI surge must emit");
+        assert!(
+            oi_ev.item.detail.contains("$1.23B"),
+            "expected $1.23B in OI surge detail, got: {}",
+            oi_ev.item.detail
         );
     }
 }

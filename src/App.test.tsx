@@ -2465,7 +2465,10 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText('4h结算')).toBeInTheDocument();
     expect(screen.getByText(/折合年化 -3205\.7%/)).toBeInTheDocument();
     const aceRow = screen.getByText('ACEUSDT').closest('tr');
-    const nmrRow = screen.getByText('NMRUSDT').closest('tr');
+    const nmrRow = screen
+      .getAllByText('NMRUSDT')
+      .map((el) => el.closest('tr'))
+      .find(Boolean) ?? null;
     const lynRow = screen.getByText('LYNUSDT').closest('tr');
     expect(aceRow?.textContent).toContain('1h');
     expect(nmrRow?.textContent).toContain('4h');
@@ -6889,6 +6892,32 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     expect(await screen.findByText(/已启动安装程序/)).toBeInTheDocument();
     expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '立即在线更新并重启' })).not.toBeDisabled();
+  }, 15000);
+
+  it('shows release download CTA without in-app install button when update_available is true but supported is false (#337)', async () => {
+    const user = userEvent.setup();
+    const bridge = createMockBridge({
+      checkAppUpdate: vi.fn().mockResolvedValue({
+        supported: false,
+        update_available: true,
+        current_version: '0.5.23',
+        latest_version: '0.5.99',
+        release_notes: '跨平台便携版与移动端版本感知',
+        published_at: '2026-12-10T01:00:00Z',
+        release_url: 'https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.5.99',
+      }),
+    });
+
+    render(<App bridge={bridge} />);
+    await user.click(await screen.findByRole('button', { name: '更新 v0.5.99' }));
+
+    expect(await screen.findByText('发现新版本 v0.5.99')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '立即在线更新并重启' })).not.toBeInTheDocument();
+    const downloadBtn = screen.getByRole('button', { name: '前往 GitHub Releases 下载' });
+    await user.click(downloadBtn);
+    expect(bridge.openExternalUrl).toHaveBeenCalledWith(
+      'https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.5.99',
+    );
   }, 15000);
 
   it('configures EventDrivenAoying catalyst & operates on-chain meme radar paper sniper (#315)', async () => {

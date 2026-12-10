@@ -10,9 +10,10 @@ use bcm_binance::{
     validate_futures_symbol, AnomalyWsEvent, AnomalyWsStatus, BinanceNetError, CopyTradeClient,
     DerivativesClient, DerivativesHttpPool, EgressCooldownRegistry, EndpointPool,
     FuturesMarketClient, FuturesMarketSnapshot, FuturesWsEvent, FuturesWsStatus, LobbyPage,
-    LobbyQuery, PersonalAccountClient, SquareClient, SquareCommentsPage, SquareFeedPage,
-    SquareFeedQuery, SquareFeedTab, SquarePost, TraderFullSnapshot, DEFAULT_ANOMALY_WS_URLS,
-    DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS, DEFAULT_FSTREAM_WS_URLS,
+    LobbyQuery, PersonalAccountClient, ProxyHttpClients, SquareClient, SquareCommentsPage,
+    SquareFeedPage, SquareFeedQuery, SquareFeedTab, SquarePost, TraderFullSnapshot,
+    DEFAULT_ANOMALY_WS_URLS, DEFAULT_BAPI_ENDPOINTS, DEFAULT_FAPI_ENDPOINTS,
+    DEFAULT_FSTREAM_WS_URLS,
 };
 use bcm_core::{
     compare_personal_vs_trader, redact_secret, AlertCategory, AlertEvent, AlertSeverity,
@@ -364,6 +365,8 @@ pub struct AppUpdateProgress {
 
 const GITHUB_RELEASES_LATEST_URL: &str =
     "https://github.com/Aw999Lab/bcm-terminal/releases/latest";
+const GITHUB_UPDATER_MANIFEST_URL: &str =
+    "https://github.com/Aw999Lab/bcm-terminal/releases/latest/download/latest.json";
 
 type InflightLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 type SquareFeedCacheKey = (u8, u32, u32, Option<String>);
@@ -591,6 +594,7 @@ pub struct AppCoreState {
     pub overlay_gen: Arc<OverlayGeneration>,
     pub last_popup_at_ms: Mutex<i64>,
     pub shutdown: CancellationToken,
+    pub update_install_in_flight: AtomicBool,
     pub sandbox: AtomicBool,
     pub runtime_profile: Mutex<Option<String>>,
     pub strategy_config: RwLock<StrategyConfig>,
@@ -1103,6 +1107,7 @@ impl AppCoreState {
             overlay_gen: Arc::new(OverlayGeneration::default()),
             last_popup_at_ms: Mutex::new(0),
             shutdown: CancellationToken::new(),
+            update_install_in_flight: AtomicBool::new(false),
             sandbox: AtomicBool::new(false),
             runtime_profile: Mutex::new(None),
             strategy_config: RwLock::new(hydrated_cfg),
@@ -4461,6 +4466,234 @@ fn is_retryable_updater_error(err: &tauri_plugin_updater::Error) -> bool {
     )
 }
 
+#[cfg(any(test, all(desktop, not(target_os = "linux"))))]
+fn is_retryable_download_error(err: &tauri_plugin_updater::Error, finished_download: bool) -> bool {
+    if finished_download {
+        return false;
+    }
+    is_retryable_updater_error(err)
+        || matches!(
+            err,
+            tauri_plugin_updater::Error::Io(_) | tauri_plugin_updater::Error::Http(_)
+        )
+}
+
+#[cfg(any(test, all(desktop, not(target_os = "linux"))))]
+struct UpdateInstallGuard<'a>(&'a AtomicBool);
+
+#[cfg(any(test, all(desktop, not(target_os = "linux"))))]
+impl Drop for UpdateInstallGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(test, all(desktop, not(target_os = "linux"))))]
+fn try_begin_update_install(flag: &AtomicBool) -> Result<UpdateInstallGuard<'_>, String> {
+    if flag
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("在线更新安装正在进行中，请勿重复点击".into());
+    }
+    Ok(UpdateInstallGuard(flag))
+}
+
+#[cfg(any(test, desktop))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppUpdaterCapability {
+    InAppInstall,
+    ReadOnlyReleaseNotify,
+}
+
+#[cfg(any(test, desktop))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetPlatformKind {
+    Windows,
+    MacOs,
+    Linux,
+    Other,
+}
+
+#[cfg(any(test, desktop))]
+impl TargetPlatformKind {
+    const fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[cfg(any(test, desktop))]
+fn resolve_updater_capability(
+    is_desktop: bool,
+    platform: TargetPlatformKind,
+    bundle: Option<tauri::utils::config::BundleType>,
+    is_sandbox: bool,
+) -> AppUpdaterCapability {
+    if !is_desktop || is_sandbox {
+        return AppUpdaterCapability::ReadOnlyReleaseNotify;
+    }
+    match platform {
+        TargetPlatformKind::Windows => match bundle {
+            Some(tauri::utils::config::BundleType::Nsis)
+            | Some(tauri::utils::config::BundleType::Msi) => AppUpdaterCapability::InAppInstall,
+            _ => AppUpdaterCapability::ReadOnlyReleaseNotify,
+        },
+        TargetPlatformKind::MacOs => match bundle {
+            Some(tauri::utils::config::BundleType::App) | None => {
+                AppUpdaterCapability::InAppInstall
+            }
+            _ => AppUpdaterCapability::ReadOnlyReleaseNotify,
+        },
+        TargetPlatformKind::Linux | TargetPlatformKind::Other => {
+            AppUpdaterCapability::ReadOnlyReleaseNotify
+        }
+    }
+}
+
+#[cfg(any(test, desktop))]
+fn current_updater_capability(is_sandbox: bool) -> AppUpdaterCapability {
+    resolve_updater_capability(
+        cfg!(desktop),
+        TargetPlatformKind::current(),
+        tauri::utils::platform::bundle_type(),
+        is_sandbox,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdaterManifestMeta {
+    version: String,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    pub_date: Option<String>,
+}
+
+fn parse_semver_key(raw: &str) -> Result<(u64, u64, u64, bool, String), String> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = clean.split('+').next().unwrap_or(clean);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(|| format!("无效版本号: {raw}"))?;
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(|| format!("无效版本号: {raw}"))?;
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(|| format!("无效版本号: {raw}"))?;
+    if parts.next().is_some() {
+        return Err(format!("无效版本号: {raw}"));
+    }
+    Ok((
+        major,
+        minor,
+        patch,
+        pre.is_none(),
+        pre.unwrap_or_default().to_string(),
+    ))
+}
+
+fn is_newer_semver(current: &str, candidate: &str) -> Result<bool, String> {
+    let cur = parse_semver_key(current)?;
+    let cand = parse_semver_key(candidate)?;
+    if (cand.0, cand.1, cand.2) != (cur.0, cur.1, cur.2) {
+        return Ok((cand.0, cand.1, cand.2) > (cur.0, cur.1, cur.2));
+    }
+    if cand.3 != cur.3 {
+        // Stable release (true) > prerelease (false)
+        return Ok(cand.3 && !cur.3);
+    }
+    Ok(!cand.3 && cand.4 > cur.4)
+}
+
+async fn check_readonly_release_manifest_with_clients(
+    current_version: &str,
+    manifest_url: &str,
+    clients: &ProxyHttpClients,
+) -> Result<AppUpdateInfo, String> {
+    let body = clients
+        .get_text_with_fallback(manifest_url)
+        .await
+        .map_err(|e| format!("检查版本更新失败：{e}"))?;
+    let meta: UpdaterManifestMeta = serde_json::from_str(&body)
+        .map_err(|_| "检查版本更新失败：未能解析到有效的版本更新清单，请稍后重试".to_string())?;
+    let latest_clean = meta.version.trim().trim_start_matches(['v', 'V']).to_string();
+    let update_available = is_newer_semver(current_version, &latest_clean)
+        .map_err(|_| "检查版本更新失败：远端版本清单中的版本号格式无效".to_string())?;
+    if update_available {
+        Ok(AppUpdateInfo {
+            supported: false,
+            update_available: true,
+            current_version: current_version.to_string(),
+            latest_version: Some(latest_clean.clone()),
+            release_notes: meta.notes,
+            published_at: meta.pub_date,
+            release_url: format!(
+                "https://github.com/Aw999Lab/bcm-terminal/releases/tag/v{latest_clean}"
+            ),
+        })
+    } else {
+        Ok(AppUpdateInfo {
+            supported: false,
+            update_available: false,
+            current_version: current_version.to_string(),
+            latest_version: None,
+            release_notes: None,
+            published_at: None,
+            release_url: GITHUB_RELEASES_LATEST_URL.to_string(),
+        })
+    }
+}
+
+async fn check_readonly_release_manifest(
+    current_version: &str,
+    proxy_mode: &ProxyMode,
+    manifest_url_override: Option<&str>,
+) -> Result<AppUpdateInfo, String> {
+    let clients = ProxyHttpClients::build_for(
+        proxy_mode,
+        Duration::from_secs(12),
+        Some(bcm_binance::CLIENT_USER_AGENT),
+    )
+    .map_err(|e| format!("检查版本更新失败：{e}"))?;
+    let url = manifest_url_override.unwrap_or(GITHUB_UPDATER_MANIFEST_URL);
+    check_readonly_release_manifest_with_clients(current_version, url, &clients).await
+}
+
+#[cfg(windows)]
+fn perform_windows_update_before_exit<R: tauri::Runtime>(
+    app_handle: &AppHandle<R>,
+    shutdown: &tokio_util::sync::CancellationToken,
+) {
+    shutdown.cancel();
+    if let Some(state) = app_handle.try_state::<Arc<AppCoreState>>() {
+        let storage = state.active_storage();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = storage.wal_checkpoint_truncate();
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(Duration::from_millis(800));
+    }
+    app_handle.cleanup_before_exit();
+}
+
 #[cfg(desktop)]
 fn build_desktop_updater_for_strategy<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -4479,8 +4712,9 @@ fn build_desktop_updater_for_strategy<R: tauri::Runtime>(
     if let Some(shutdown) = on_before_exit {
         #[cfg(windows)]
         {
+            let app_handle = app.clone();
             builder = builder.on_before_exit(move || {
-                shutdown.cancel();
+                perform_windows_update_before_exit(&app_handle, &shutdown);
             });
         }
         #[cfg(not(windows))]
@@ -4564,26 +4798,23 @@ pub async fn check_app_update(
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<AppUpdateInfo, String> {
     let current_version = app.package_info().version.to_string();
+    let proxy_mode = state
+        .get_settings_sync()
+        .map(|s| s.proxy_mode)
+        .unwrap_or_default();
+
     #[cfg(not(desktop))]
     {
-        let _ = state;
-        Ok(AppUpdateInfo {
-            supported: false,
-            update_available: false,
-            current_version,
-            latest_version: None,
-            release_notes: None,
-            published_at: None,
-            release_url: GITHUB_RELEASES_LATEST_URL.to_string(),
-        })
+        check_readonly_release_manifest(&current_version, &proxy_mode, None).await
     }
 
     #[cfg(desktop)]
     {
-        let proxy_mode = state
-            .get_settings_sync()
-            .map(|s| s.proxy_mode)
-            .unwrap_or_default();
+        if current_updater_capability(state.is_sandbox())
+            == AppUpdaterCapability::ReadOnlyReleaseNotify
+        {
+            return check_readonly_release_manifest(&current_version, &proxy_mode, None).await;
+        }
         let has_sys_proxy = tokio::task::spawn_blocking(has_effective_system_proxy)
             .await
             .unwrap_or(false);
@@ -4623,7 +4854,7 @@ pub async fn check_app_update(
     }
 }
 
-#[cfg(desktop)]
+#[cfg(all(desktop, not(target_os = "linux")))]
 async fn run_desktop_download_and_install(
     update: tauri_plugin_updater::Update,
     app: &AppHandle,
@@ -4669,14 +4900,37 @@ pub async fn install_app_update(
     app: AppHandle,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<bool, String> {
+    if state.is_sandbox() {
+        return Err(
+            "试用分身沙盒模式下已禁止端内在线更新，避免覆盖正式版安装目录，请退出分身或前往 GitHub Releases 手动下载"
+                .into(),
+        );
+    }
+
     #[cfg(not(desktop))]
     {
-        let _ = (app, state);
+        let _ = app;
         Err("移动端请前往 GitHub Releases 下载最新 APK 覆盖安装（本地配置将完整保留）".into())
     }
 
-    #[cfg(desktop)]
+    #[cfg(target_os = "linux")]
     {
+        let _ = app;
+        Err("Linux 版暂不支持端内静默安装，请前往 GitHub Releases 下载最新 .deb 安装包或独立二进制覆盖升级（本地配置将完整保留）".into())
+    }
+
+    #[cfg(all(desktop, not(target_os = "linux")))]
+    {
+        #[cfg(target_os = "windows")]
+        if !matches!(
+            tauri::utils::platform::bundle_type(),
+            Some(tauri::utils::config::BundleType::Nsis)
+                | Some(tauri::utils::config::BundleType::Msi)
+        ) {
+            return Err("当前运行的是 Windows 独立便携单文件版（.exe），端内安装会额外安装到系统目录造成双版本并存；请前往 GitHub Releases 下载新版便携 .exe 直接替换当前文件（本地配置与数据库完整保留）".into());
+        }
+
+        let _install_guard = try_begin_update_install(&state.update_install_in_flight)?;
         let proxy_mode = state
             .get_settings_sync()
             .map(|s| s.proxy_mode)
@@ -4701,8 +4955,7 @@ pub async fn install_app_update(
         {
             let can_fallback = used_strategy == UpdaterProxyStrategy::Direct
                 && has_sys_proxy
-                && !finished_download
-                && is_retryable_updater_error(&err);
+                && is_retryable_download_error(&err, finished_download);
             if !can_fallback {
                 return Err(format_updater_error_zh("下载并安装更新失败", &err));
             }
@@ -9143,5 +9396,180 @@ mod tests {
             (reopened_state.portfolio.open_positions[0].current_price_usd - safe_cand.price_usd * 1.30).abs() < 1e-9,
             "MTM price must survive restart"
         );
+    }
+
+    #[cfg(windows)]
+    struct DummyTestResource;
+    #[cfg(windows)]
+    impl tauri::Resource for DummyTestResource {}
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_update_before_exit_runs_native_cleanup_cancels_shutdown_and_truncates_wal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("updater_wal_exit.sqlite3");
+        let state = Arc::new(AppCoreState::open_at(&db_path).expect("open db"));
+        state
+            .active_storage()
+            .save_settings(&AppSettings {
+                tts_enabled: false,
+                ..AppSettings::default()
+            })
+            .expect("write wal");
+        let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+        assert!(
+            wal_path.exists() && std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0,
+            "expected non-empty SQLite WAL before exit cleanup"
+        );
+
+        let app = build_mock_updater_app();
+        app.manage(state.clone());
+        let rid = app.resources_table().add(DummyTestResource);
+        assert!(app.resources_table().has(rid));
+
+        let shutdown = state.shutdown.clone();
+        assert!(!shutdown.is_cancelled());
+        perform_windows_update_before_exit(app.handle(), &shutdown);
+
+        assert!(shutdown.is_cancelled(), "shutdown token must be cancelled");
+        assert!(
+            !app.resources_table().has(rid),
+            "app_handle.cleanup_before_exit() must clear resource table (and tray/windows)"
+        );
+        let wal_len_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_len_after, 0,
+            "on_before_exit must checkpoint and truncate SQLite WAL before NSIS exit"
+        );
+    }
+
+    #[test]
+    fn test_update_install_mutex_and_sandbox_and_retryable_download_errors() {
+        let lock_flag = AtomicBool::new(false);
+        {
+            let _guard = try_begin_update_install(&lock_flag).expect("first acquire must succeed");
+            let dup_err = try_begin_update_install(&lock_flag)
+                .err()
+                .expect("concurrent second acquire must fail");
+            assert!(dup_err.contains("正在进行中"));
+        }
+        // Dropping guard must release the lock automatically
+        let _guard2 =
+            try_begin_update_install(&lock_flag).expect("re-acquire after drop must succeed");
+
+        // Sandbox runtime profile check uses injected runtime version cleanly
+        let state = AppCoreState::new_in_memory().expect("in-memory");
+        state.set_runtime_profile(Some("dogfood".to_string()));
+        assert!(state.is_sandbox());
+        assert_eq!(
+            state.get_runtime_profile_info_with_version("9.9.9").app_version,
+            "9.9.9"
+        );
+        assert_eq!(
+            current_updater_capability(true),
+            AppUpdaterCapability::ReadOnlyReleaseNotify
+        );
+
+        #[cfg(desktop)]
+        {
+            let io_err = tauri_plugin_updater::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "stream closed mid-download",
+            ));
+            assert!(is_retryable_download_error(&io_err, false));
+            assert!(!is_retryable_download_error(&io_err, true));
+
+            let sig_err = tauri_plugin_updater::Error::SignatureUtf8("bad sig".into());
+            assert!(!is_retryable_download_error(&sig_err, false));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_updater_capability_matrix_and_readonly_manifest_for_portable_linux_android() {
+        use tauri::utils::config::BundleType;
+
+        // Capability matrix across Windows NSIS, Windows Portable (None), macOS, Linux, Android, Sandbox
+        assert_eq!(
+            resolve_updater_capability(true, TargetPlatformKind::Windows, Some(BundleType::Nsis), false),
+            AppUpdaterCapability::InAppInstall
+        );
+        assert_eq!(
+            resolve_updater_capability(true, TargetPlatformKind::Windows, None, false),
+            AppUpdaterCapability::ReadOnlyReleaseNotify
+        );
+        assert_eq!(
+            resolve_updater_capability(true, TargetPlatformKind::MacOs, Some(BundleType::App), false),
+            AppUpdaterCapability::InAppInstall
+        );
+        assert_eq!(
+            resolve_updater_capability(true, TargetPlatformKind::Linux, Some(BundleType::Deb), false),
+            AppUpdaterCapability::ReadOnlyReleaseNotify
+        );
+        assert_eq!(
+            resolve_updater_capability(false, TargetPlatformKind::Other, None, false),
+            AppUpdaterCapability::ReadOnlyReleaseNotify
+        );
+        assert_eq!(
+            resolve_updater_capability(true, TargetPlatformKind::Windows, Some(BundleType::Nsis), true),
+            AppUpdaterCapability::ReadOnlyReleaseNotify
+        );
+
+        // Semver comparison
+        assert!(is_newer_semver("0.5.23", "0.5.24").unwrap());
+        assert!(is_newer_semver("0.5.24-rc.1", "0.5.24").unwrap());
+        assert!(!is_newer_semver("0.5.24", "0.5.24").unwrap());
+        assert!(!is_newer_semver("0.5.25", "0.5.24").unwrap());
+
+        // Mock HTTP server returning latest.json (no `linux`/`android` platform keys -> must still detect version!)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = serde_json::json!({
+                    "version": "0.6.0",
+                    "notes": "BCM Terminal v0.6.0 跨平台更新",
+                    "pub_date": "2026-12-10T00:00:00.000Z",
+                    "platforms": {
+                        "windows-x86_64": { "signature": "sig", "url": "https://example.com/setup.exe" }
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let url = format!("http://{addr}/latest.json");
+        let clients = ProxyHttpClients::build_for(&ProxyMode::DirectFirstAuto, Duration::from_secs(5), None)
+            .expect("clients");
+        let newer_info = check_readonly_release_manifest_with_clients("0.5.23", &url, &clients)
+            .await
+            .expect("manifest check");
+        assert!(!newer_info.supported);
+        assert!(newer_info.update_available);
+        assert_eq!(newer_info.latest_version.as_deref(), Some("0.6.0"));
+        assert_eq!(
+            newer_info.release_url,
+            "https://github.com/Aw999Lab/bcm-terminal/releases/tag/v0.6.0"
+        );
+
+        let same_info = check_readonly_release_manifest_with_clients("0.6.0", &url, &clients)
+            .await
+            .expect("up-to-date check");
+        assert!(!same_info.supported);
+        assert!(!same_info.update_available);
+        assert_eq!(same_info.latest_version, None);
     }
 }

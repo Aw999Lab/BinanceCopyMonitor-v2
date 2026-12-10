@@ -37,7 +37,14 @@ export interface OiChartModel {
   spanLabel: string;
 }
 
-export function formatCompactUsd(val: number): string {
+export function formatCompactUsd(val: unknown): string {
+  return formatCompactDollar(val, '$0');
+}
+
+/** Format live liquidation tape notional, showing `< $1` for positive sub-dollar dust instead of `$0`. */
+export function formatLiqTapeNotionalUsd(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return '$0';
+  if (val < 1) return '< $1';
   return formatCompactDollar(val, '$0');
 }
 
