@@ -216,6 +216,9 @@ pub struct SecretStatus {
     pub ai_filter_api_key_masked: String,
     #[serde(default)]
     pub secret_storage_backend: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub undecryptable_keys: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -270,6 +273,9 @@ pub struct RuntimeProfileInfo {
     pub sandbox: bool,
     pub has_alert_overlay: bool,
     pub app_version: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub startup_warnings: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -308,6 +314,112 @@ pub const BAPI_POOL_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_COPY_LOBBY_CACHE_KEY: &str = "default";
 const MAX_DERIVATIVES_CACHE_ENTRIES: usize = 32;
 const MAX_LATEST_TRADER_SNAPSHOTS: usize = 64;
+const MAX_WATCHED_TRADERS: usize = 50;
+const MAX_PRICE_ALERT_RULES: usize = 200;
+const MAX_WATCHED_SQUARE_CREATORS: usize = 50;
+const MAX_SQUARE_BOOKMARK_JSON_BYTES: usize = 262_144;
+const DECRYPT_FAILED_MASK: &str = "<decrypt_failed>";
+
+fn validate_optional_http_url(
+    raw: Option<&str>,
+    field_label: &str,
+    max_len: usize,
+) -> Result<Option<String>, String> {
+    let Some(raw_str) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > max_len {
+        return Err(format!("{field_label} 长度不得超过 {max_len} 个字符"));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("{field_label} 不得包含空格或控制字符"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let normalized = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let norm_lower = normalized.to_ascii_lowercase();
+    let rest = if let Some(r) = norm_lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = norm_lower.strip_prefix("http://") {
+        r
+    } else {
+        let _ = lower;
+        return Err(format!("{field_label} 仅支持 http:// 或 https:// 协议"));
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.contains('@') {
+        return Err(format!("{field_label} 缺少有效主机名"));
+    }
+    Ok(Some(normalized))
+}
+
+fn validate_optional_square_web_link(
+    raw: Option<&str>,
+    field_label: &str,
+    max_len: usize,
+) -> Result<Option<String>, String> {
+    let Some(raw_str) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        if trimmed.chars().count() > max_len {
+            return Err(format!("{field_label} 长度不得超过 {max_len} 个字符"));
+        }
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(format!("{field_label} 不得包含空格或控制字符"));
+        }
+        return Ok(Some(format!("https://www.binance.com{trimmed}")));
+    }
+    validate_optional_http_url(Some(trimmed), field_label, max_len)
+}
+
+pub fn validate_lobby_query(query: &LobbyQuery) -> Result<LobbyQuery, String> {
+    if query.page_number == 0 || query.page_number > 1_000 {
+        return Err("分页页码须在 1 至 1000 之间".into());
+    }
+    if query.page_size == 0 || query.page_size > 50 {
+        return Err("每页条数须在 1 至 50 之间".into());
+    }
+    let tr = if query.time_range.trim().is_empty() {
+        "30D".to_string()
+    } else {
+        query.time_range.trim().to_ascii_uppercase()
+    };
+    if !matches!(tr.as_str(), "7D" | "30D" | "90D" | "180D") {
+        return Err("时间范围仅支持 7D、30D、90D 或 180D".into());
+    }
+    let dt = if query.data_type.trim().is_empty() {
+        "PNL".to_string()
+    } else {
+        query.data_type.trim().to_ascii_uppercase()
+    };
+    if !matches!(dt.as_str(), "PNL" | "ROI" | "MDD" | "AUM") {
+        return Err("排序维度仅支持 PNL、ROI、MDD 或 AUM".into());
+    }
+    let nick = query.nickname.trim();
+    if nick.chars().count() > 64 || nick.chars().any(char::is_control) {
+        return Err("搜索昵称长度不得超过 64 个字符且不可包含控制字符".into());
+    }
+    Ok(LobbyQuery {
+        page_number: query.page_number,
+        page_size: query.page_size,
+        time_range: tr,
+        data_type: dt,
+        nickname: nick.to_string(),
+        hide_full: query.hide_full,
+    })
+}
 
 pub(crate) async fn acquire_inflight_lock<K>(
     inflight: &tokio::sync::Mutex<HashMap<K, Arc<tokio::sync::Mutex<()>>>>,
@@ -414,9 +526,15 @@ pub struct AppCoreState {
     pub price_alert_rules_cache: StdRwLock<Vec<PriceAlertRule>>,
     pub watched_traders_cache: StdRwLock<Vec<WatchedTraderRecord>>,
     pub watched_traders_notify: Arc<Notify>,
+    pub watched_square_creators_lock: Mutex<()>,
     pub latest_trader_snapshots: RwLock<HashMap<String, Option<TraderFullSnapshot>>>,
     pub derivatives_http_pool: RwLock<DerivativesHttpPool>,
     pub last_system_proxy_sig: StdRwLock<Option<String>>,
+    pub startup_warnings: StdRwLock<Vec<String>>,
+    pub settings_persistence_locked: AtomicBool,
+    pub anomaly_cfg_persistence_locked: AtomicBool,
+    pub strategy_persistence_locked: AtomicBool,
+    pub meme_persistence_locked: AtomicBool,
 }
 
 impl AppCoreState {
@@ -453,11 +571,104 @@ impl AppCoreState {
         .map_err(|e| e.to_string())
     }
 
-    fn from_storage(storage: Arc<Storage>) -> Result<Self, String> {
-        let settings = storage.load_settings().unwrap_or_default();
-        let initial_anomaly_cfg = storage.get_anomaly_config().unwrap_or_default();
-        let initial_price_rules = storage.list_price_alert_rules().unwrap_or_default();
-        let initial_watched_traders = storage.list_watched_traders().unwrap_or_default();
+    pub(crate) fn from_storage(storage: Arc<Storage>) -> Result<Self, String> {
+        let mut startup_warnings: Vec<String> = Vec::new();
+        let mut settings_persistence_locked = false;
+        let mut anomaly_cfg_persistence_locked = false;
+        let mut strategy_persistence_locked = false;
+        let mut meme_persistence_locked = false;
+        let mut initial_strategy_logs: VecDeque<StrategyLogEntry> = VecDeque::new();
+        let mut initial_meme_error: Option<String> = None;
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let settings = match storage.load_settings() {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = format!("启动读取基础配置失败（已回退内存默认值并保护原磁盘数据）: {err}");
+                eprintln!("[bcm-app] {msg}");
+                startup_warnings.push(msg);
+                if matches!(err, bcm_storage::StorageError::Json(_)) {
+                    let backed_up = match storage.load_raw_settings_json() {
+                        Ok(Some(raw)) => match storage.save_corrupt_backup("kv_settings", &raw) {
+                            Ok(()) => true,
+                            Err(be) => {
+                                eprintln!("[bcm-app] failed to backup corrupt kv_settings: {be}");
+                                false
+                            }
+                        },
+                        Ok(None) => true,
+                        Err(re) => {
+                            eprintln!("[bcm-app] failed to read raw kv_settings for backup: {re}");
+                            false
+                        }
+                    };
+                    if !backed_up {
+                        settings_persistence_locked = true;
+                    }
+                } else {
+                    settings_persistence_locked = true;
+                }
+                AppSettings::default()
+            }
+        };
+        let initial_anomaly_cfg = match storage.get_anomaly_config() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let msg = format!("启动读取异动规则配置失败（已回退内存默认值并保护原磁盘数据）: {err}");
+                eprintln!("[bcm-app] {msg}");
+                startup_warnings.push(msg);
+                if matches!(err, bcm_storage::StorageError::Json(_)) {
+                    let backed_up = match storage.load_raw_anomaly_config_json() {
+                        Ok(Some(raw)) => {
+                            match storage.save_corrupt_backup("kv_anomaly_config", &raw) {
+                                Ok(()) => true,
+                                Err(be) => {
+                                    eprintln!(
+                                        "[bcm-app] failed to backup corrupt kv_anomaly_config: {be}"
+                                    );
+                                    false
+                                }
+                            }
+                        }
+                        Ok(None) => true,
+                        Err(re) => {
+                            eprintln!(
+                                "[bcm-app] failed to read raw kv_anomaly_config for backup: {re}"
+                            );
+                            false
+                        }
+                    };
+                    if !backed_up {
+                        anomaly_cfg_persistence_locked = true;
+                    }
+                } else {
+                    anomaly_cfg_persistence_locked = true;
+                }
+                AnomalyRuleConfig::default()
+            }
+        };
+        let initial_price_rules = match storage.list_price_alert_rules() {
+            Ok(rules) => rules,
+            Err(err) => {
+                let msg = format!("启动读取价格预警规则失败: {err}");
+                eprintln!("[bcm-app] {msg}");
+                startup_warnings.push(msg);
+                Vec::new()
+            }
+        };
+        let initial_watched_traders = match storage.list_watched_traders() {
+            Ok(traders) => traders,
+            Err(err) => {
+                let msg = format!("启动读取监控带单员列表失败: {err}");
+                eprintln!("[bcm-app] {msg}");
+                startup_warnings.push(msg);
+                Vec::new()
+            }
+        };
         let initial_sys_sig = bcm_binance::current_system_proxy_signature();
         let initial_deriv_pool = DerivativesHttpPool::new(&settings.proxy_mode);
         // Preserve on-disk DB even if persisted CustomProxy URL was malformed; fall back pool safely.
@@ -473,22 +684,62 @@ impl AppCoreState {
         let (anomaly_ws_tx, anomaly_ws_rx) = mpsc::channel(256);
         let (anomaly_ws_status_tx, _) = watch::channel(AnomalyWsStatus::default());
 
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
         let (hydrated_cfg, hydrated_portfolio) = match storage.load_strategy_state() {
             Ok(Some((cfg_raw, port_raw))) => {
-                let c = serde_json::from_str::<StrategyConfig>(&cfg_raw)
-                    .map(RiskGuard::sanitize_config)
-                    .unwrap_or_default();
-                let p = serde_json::from_str::<PaperPortfolio>(&port_raw)
-                    .ok()
-                    .filter(PaperPortfolio::is_sane)
-                    .unwrap_or_else(|| PaperPortfolio::new(c.risk.initial_capital_usdt, now_ms));
+                let cfg_res = serde_json::from_str::<StrategyConfig>(&cfg_raw)
+                    .map(RiskGuard::sanitize_config);
+                let port_res = serde_json::from_str::<PaperPortfolio>(&port_raw);
+                match (cfg_res, port_res) {
+                    (Ok(c), Ok(p)) if PaperPortfolio::is_sane(&p) => (c, p),
+                    (cfg_r, port_r) => {
+                        let reason = match (&cfg_r, &port_r) {
+                            (Err(e), _) => format!("策略配置 JSON 损坏: {e}"),
+                            (_, Err(e)) => format!("模拟盘持仓 JSON 损坏: {e}"),
+                            (_, Ok(_)) => "模拟盘资金/持仓数据存在非有限数值".to_string(),
+                        };
+                        let msg = format!(
+                            "启动读取策略持久化状态异常（{reason}）；已暂停自动托管并锁定磁盘写回以保护原存档，请先重置模拟盘再启用"
+                        );
+                        eprintln!("[bcm-app] {msg}");
+                        startup_warnings.push(msg.clone());
+                        initial_strategy_logs.push_front(StrategyLogEntry {
+                            timestamp_ms: now_ms,
+                            level: "ERROR".to_string(),
+                            symbol: "SYSTEM".to_string(),
+                            message: msg,
+                        });
+                        if let Ok(backup_json) = serde_json::to_string(&serde_json::json!({
+                            "config_raw": cfg_raw,
+                            "portfolio_raw": port_raw,
+                        })) {
+                            let _ = storage.save_corrupt_backup("strategy_state", &backup_json);
+                        }
+                        strategy_persistence_locked = true;
+                        let mut c = cfg_r.unwrap_or_default();
+                        c.auto_enabled = false;
+                        let p = PaperPortfolio::new(c.risk.initial_capital_usdt, now_ms);
+                        (c, p)
+                    }
+                }
+            }
+            Ok(None) => {
+                let c = StrategyConfig::default();
+                let p = PaperPortfolio::new(c.risk.initial_capital_usdt, now_ms);
                 (c, p)
             }
-            _ => {
+            Err(err) => {
+                let msg = format!(
+                    "启动读取策略数据库失败（{err}）；已暂停自动托管并锁定磁盘写回以保护原存档"
+                );
+                eprintln!("[bcm-app] {msg}");
+                startup_warnings.push(msg.clone());
+                initial_strategy_logs.push_front(StrategyLogEntry {
+                    timestamp_ms: now_ms,
+                    level: "ERROR".to_string(),
+                    symbol: "SYSTEM".to_string(),
+                    message: msg,
+                });
+                strategy_persistence_locked = true;
                 let c = StrategyConfig::default();
                 let p = PaperPortfolio::new(c.risk.initial_capital_usdt, now_ms);
                 (c, p)
@@ -497,14 +748,51 @@ impl AppCoreState {
         let (hydrated_meme_cfg, mut hydrated_meme_portfolio) =
             match storage.load_meme_sniper_state() {
                 Ok(Some((cfg_json, port_json))) => {
-                    let c = serde_json::from_str::<MemeSniperConfig>(&cfg_json)
-                        .unwrap_or_default()
-                        .sanitize();
-                    let p = serde_json::from_str::<MemeSniperPortfolio>(&port_json)
-                        .unwrap_or_else(|_| MemeSniperPortfolio::new(c.initial_capital_usdt));
+                    let cfg_res =
+                        serde_json::from_str::<MemeSniperConfig>(&cfg_json).map(MemeSniperConfig::sanitize);
+                    let port_res = serde_json::from_str::<MemeSniperPortfolio>(&port_json);
+                    match (cfg_res, port_res) {
+                        (Ok(c), Ok(p)) => (c, p),
+                        (cfg_r, port_r) => {
+                            let reason = match (&cfg_r, &port_r) {
+                                (Err(e), _) => format!("金狗配置 JSON 损坏: {e}"),
+                                (_, Err(e)) => format!("金狗持仓 JSON 损坏: {e}"),
+                                _ => "未知解析错误".to_string(),
+                            };
+                            let msg = format!(
+                                "启动读取金狗狙击状态异常（{reason}）；已暂停自动扫链并锁定磁盘写回以保护原存档"
+                            );
+                            eprintln!("[bcm-app] {msg}");
+                            startup_warnings.push(msg.clone());
+                            initial_meme_error = Some(msg);
+                            if let Ok(backup_json) = serde_json::to_string(&serde_json::json!({
+                                "config_raw": cfg_json,
+                                "portfolio_raw": port_json,
+                            })) {
+                                let _ = storage.save_corrupt_backup("meme_sniper_state", &backup_json);
+                            }
+                            meme_persistence_locked = true;
+                            let mut c = cfg_r.unwrap_or_default();
+                            c.auto_scan_enabled = false;
+                            c.auto_paper_snipe = false;
+                            let p = MemeSniperPortfolio::new(c.initial_capital_usdt);
+                            (c, p)
+                        }
+                    }
+                }
+                Ok(None) => {
+                    let c = MemeSniperConfig::default();
+                    let p = MemeSniperPortfolio::new(c.initial_capital_usdt);
                     (c, p)
                 }
-                _ => {
+                Err(err) => {
+                    let msg = format!(
+                        "启动读取金狗狙击数据库失败（{err}）；已暂停自动扫链并锁定磁盘写回以保护原存档"
+                    );
+                    eprintln!("[bcm-app] {msg}");
+                    startup_warnings.push(msg.clone());
+                    initial_meme_error = Some(msg);
+                    meme_persistence_locked = true;
                     let c = MemeSniperConfig::default();
                     let p = MemeSniperPortfolio::new(c.initial_capital_usdt);
                     (c, p)
@@ -552,7 +840,7 @@ impl AppCoreState {
             runtime_profile: Mutex::new(None),
             strategy_config: RwLock::new(hydrated_cfg),
             paper_portfolio: RwLock::new(hydrated_portfolio),
-            strategy_logs: RwLock::new(VecDeque::new()),
+            strategy_logs: RwLock::new(initial_strategy_logs),
             testnet_failed_bar_guard: RwLock::new(HashMap::new()),
             strategy_epoch: AtomicU64::new(0),
             strategy_cycle_lock: tokio::sync::Mutex::new(()),
@@ -561,7 +849,7 @@ impl AppCoreState {
             meme_sniper_portfolio: RwLock::new(hydrated_meme_portfolio),
             meme_candidates: RwLock::new(Vec::new()),
             meme_last_scan_ms: RwLock::new(0),
-            meme_last_error: RwLock::new(None),
+            meme_last_error: RwLock::new(initial_meme_error),
             meme_epoch: AtomicU64::new(0),
             meme_cycle_lock: tokio::sync::Mutex::new(()),
             meme_op_lock: tokio::sync::Mutex::new(()),
@@ -571,9 +859,15 @@ impl AppCoreState {
             price_alert_rules_cache: StdRwLock::new(initial_price_rules),
             watched_traders_cache: StdRwLock::new(initial_watched_traders),
             watched_traders_notify: Arc::new(Notify::new()),
+            watched_square_creators_lock: Mutex::new(()),
             latest_trader_snapshots: RwLock::new(HashMap::new()),
             derivatives_http_pool: RwLock::new(initial_deriv_pool),
             last_system_proxy_sig: StdRwLock::new(initial_sys_sig),
+            startup_warnings: StdRwLock::new(startup_warnings),
+            settings_persistence_locked: AtomicBool::new(settings_persistence_locked),
+            anomaly_cfg_persistence_locked: AtomicBool::new(anomaly_cfg_persistence_locked),
+            strategy_persistence_locked: AtomicBool::new(strategy_persistence_locked),
+            meme_persistence_locked: AtomicBool::new(meme_persistence_locked),
         })
     }
 
@@ -602,11 +896,17 @@ impl AppCoreState {
             .map(|g| g.clone())
             .unwrap_or(None);
         let sandbox = self.is_sandbox();
+        let warnings = self
+            .startup_warnings
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         RuntimeProfileInfo {
             sandbox,
             profile,
             has_alert_overlay: cfg!(desktop) && !sandbox,
             app_version: app_version.into(),
+            startup_warnings: (!warnings.is_empty()).then_some(warnings),
         }
     }
 
@@ -858,7 +1158,9 @@ impl AppCoreState {
             })
             .collect();
         if !to_cache.is_empty() {
-            let _ = self.storage.upsert_square_cached_posts(&to_cache);
+            if let Err(err) = self.storage.upsert_square_cached_posts(&to_cache) {
+                eprintln!("[bcm-app] failed to cache square feed posts: {err}");
+            }
         }
         {
             let mut w = self.square_feed_cache.write().await;
@@ -938,10 +1240,19 @@ impl AppCoreState {
             .iter()
             .cloned()
             .collect();
-        let cg_key = self.storage.get_secret("coinglass_api_key").ok().flatten();
-        let ov = client
+        let (cg_key, cg_key_err) = match self.storage.get_secret("coinglass_api_key") {
+            Ok(v) => (v, None),
+            Err(err) => {
+                eprintln!("[bcm-app] failed to decrypt secret 'coinglass_api_key': {err}");
+                (None, Some("已保存的 CoinGlass API Key 无法解密，请重新保存".to_string()))
+            }
+        };
+        let mut ov = client
             .fetch_derivatives_overview(&key.0, &key.1, &rates, &liqs, cg_key.as_deref())
             .await?;
+        if ov.coinglass_error.is_none() {
+            ov.coinglass_error = cg_key_err;
+        }
         {
             let mut w = self.derivatives_cache.write().await;
             if w.len() >= MAX_DERIVATIVES_CACHE_ENTRIES && !w.contains_key(&key) {
@@ -1562,6 +1873,13 @@ impl AppCoreState {
     }
 
     pub fn save_settings_sync(&self, settings: AppSettings) -> Result<(), String> {
+        if !(60..=86_400).contains(&settings.phone_cooldown_secs) {
+            return Err("同标的防轰炸冷却秒数须在 60 至 86400 秒之间".into());
+        }
+        bcm_binance::validate_proxy_mode(&settings.proxy_mode).map_err(|e| e.to_string())?;
+        if self.settings_persistence_locked.load(Ordering::SeqCst) {
+            return Err("启动读取基础配置时发生数据库异常，已锁定磁盘写回以保护原配置".into());
+        }
         let mut cache = self
             .settings_cache
             .write()
@@ -1581,6 +1899,9 @@ impl AppCoreState {
     }
 
     pub fn save_anomaly_config_sync(&self, config: &AnomalyRuleConfig) -> Result<(), String> {
+        if self.anomaly_cfg_persistence_locked.load(Ordering::SeqCst) {
+            return Err("启动读取异动规则时发生数据库异常，已锁定磁盘写回以保护原配置".into());
+        }
         let mut cache = self
             .anomaly_config_cache
             .write()
@@ -1617,8 +1938,8 @@ impl AppCoreState {
         {
             return Err("请输入合法的合约代码与 0 至 10,000,000 之间的预警目标价".into());
         }
-        if rule.note.trim().chars().count() > 200 {
-            return Err("预警备注请控制在 200 个字符以内".into());
+        if rule.note.trim().chars().count() > 200 || rule.note.chars().any(char::is_control) {
+            return Err("预警备注请控制在 200 个字符以内且不可包含控制字符".into());
         }
         let mut clean = rule.clone();
         clean.id = trimmed_id.to_string();
@@ -1629,6 +1950,10 @@ impl AppCoreState {
             .price_alert_rules_cache
             .write()
             .unwrap_or_else(|p| p.into_inner());
+        let is_existing = cache.iter().any(|r| r.id == clean.id);
+        if !is_existing && cache.len() >= MAX_PRICE_ALERT_RULES {
+            return Err(format!("最多可配置 {MAX_PRICE_ALERT_RULES} 条价格预警规则"));
+        }
         self.storage
             .upsert_price_alert_rule(&clean)
             .map_err(|e| e.to_string())?;
@@ -1645,10 +1970,67 @@ impl AppCoreState {
         post: &SquarePost,
     ) -> Result<Vec<SquarePost>, String> {
         let pid = post.id.trim();
-        if pid.is_empty() || pid.len() > 128 {
-            return Err("广场帖子 ID 不能为空且长度不得超过 128 个字符".into());
+        if pid.is_empty()
+            || pid.len() > 128
+            || pid.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("广场帖子 ID 不能为空、不可含空白字符且长度不得超过 128 个字符".into());
         }
-        let raw = serde_json::to_string(post).map_err(|e| e.to_string())?;
+        if self.storage.is_square_bookmarked(pid).map_err(|e| e.to_string())? {
+            self.storage
+                .toggle_square_bookmark(pid, "{}")
+                .map_err(|e| e.to_string())?;
+            let rows = self
+                .storage
+                .list_square_bookmark_jsons()
+                .map_err(|e| e.to_string())?;
+            return Ok(rows
+                .into_iter()
+                .filter_map(|r| serde_json::from_str::<SquarePost>(&r).ok())
+                .collect());
+        }
+        let author_name = post.author_name.trim();
+        if author_name.chars().count() > 256 || author_name.chars().any(char::is_control) {
+            return Err("帖子作者名称长度不得超过 256 个字符且不可包含控制字符".into());
+        }
+        if let Some(ref title) = post.title {
+            if title.trim().chars().count() > 512 || title.chars().any(char::is_control) {
+                return Err("帖子标题长度不得超过 512 个字符且不可包含控制字符".into());
+            }
+        }
+        if post.body.chars().count() > 100_000 {
+            return Err("帖子正文过长，不得超过 100000 个字符".into());
+        }
+        if post.images.len() > 50 || post.coin_tags.len() > 50 || post.hashtags.len() > 50 {
+            return Err("帖子附带图片或标签数量超出上限".into());
+        }
+        let clean_avatar = validate_optional_http_url(
+            post.author_avatar.as_deref(),
+            "作者头像链接",
+            512,
+        )?;
+        let clean_web_link = validate_optional_square_web_link(
+            post.web_link.as_deref(),
+            "帖子原文链接",
+            1024,
+        )?;
+        let mut clean_images = Vec::with_capacity(post.images.len());
+        for img in &post.images {
+            if let Some(valid_url) = validate_optional_http_url(Some(img.as_str()), "帖子图片链接", 1024)? {
+                clean_images.push(valid_url);
+            }
+        }
+        let mut clean_post = post.clone();
+        clean_post.id = pid.to_string();
+        clean_post.author_name = author_name.to_string();
+        clean_post.author_avatar = clean_avatar;
+        clean_post.web_link = clean_web_link;
+        clean_post.images = clean_images;
+
+        let raw = serde_json::to_string(&clean_post).map_err(|e| e.to_string())?;
+        if raw.len() > MAX_SQUARE_BOOKMARK_JSON_BYTES {
+            return Err("收藏帖子序列化体积超出 256KB 上限".into());
+        }
         self.storage
             .toggle_square_bookmark(pid, &raw)
             .map_err(|e| e.to_string())?;
@@ -1686,13 +2068,25 @@ impl AppCoreState {
             .price_alert_rules_cache
             .write()
             .unwrap_or_else(|p| p.into_inner());
+        let mut errors: Vec<String> = Vec::new();
         for (rid, disable, ts) in updates {
-            let updated = self
+            let trimmed = rid.trim();
+            let should_update_cache = match self
                 .storage
                 .mark_price_alert_rule_triggered(rid, *disable, *ts)
-                .map_err(|e| e.to_string())?;
-            if updated {
-                let trimmed = rid.trim();
+            {
+                Ok(updated) => updated,
+                Err(err) => {
+                    eprintln!(
+                        "[bcm-app] failed to persist triggered price alert rule '{trimmed}': {err}"
+                    );
+                    errors.push(format!("{trimmed}: {err}"));
+                    // Disable/mark in-memory cache even when DB write fails so the 1s tick loop
+                    // never storms repeat phone calls on transient SQLite write failures.
+                    true
+                }
+            };
+            if should_update_cache {
                 if let Some(rule) = cache.iter_mut().find(|r| r.id == trimmed) {
                     if *disable {
                         rule.enabled = false;
@@ -1701,7 +2095,11 @@ impl AppCoreState {
                 }
             }
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("部分价格预警触发状态落盘失败: {}", errors.join("; ")))
+        }
     }
 
     pub fn list_watched_traders_cached(&self) -> Vec<WatchedTraderRecord> {
@@ -1724,17 +2122,25 @@ impl AppCoreState {
         {
             return Err("带单员 Portfolio ID 格式无效，请填写字母数字组合".into());
         }
-        if record.nickname.trim().chars().count() > 128 {
-            return Err("带单员昵称过长，请控制在 128 个字符以内".into());
+        let nick = record.nickname.trim();
+        if nick.chars().count() > 128 || nick.chars().any(char::is_control) {
+            return Err("带单员昵称过长或包含非法控制字符，请控制在 128 个字符以内".into());
         }
+        let clean_avatar =
+            validate_optional_http_url(record.avatar_url.as_deref(), "带单员头像链接", 512)?;
         let mut clean = record.clone();
         clean.portfolio_id = pid.to_string();
-        clean.nickname = record.nickname.trim().to_string();
+        clean.nickname = nick.to_string();
+        clean.avatar_url = clean_avatar;
         let next = {
             let mut cache = self
                 .watched_traders_cache
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
+            let is_existing = cache.iter().any(|w| w.portfolio_id == clean.portfolio_id);
+            if !is_existing && cache.len() >= MAX_WATCHED_TRADERS {
+                return Err(format!("最多可同时监控 {MAX_WATCHED_TRADERS} 位带单员"));
+            }
             self.storage
                 .upsert_watched_trader(&clean)
                 .map_err(|e| e.to_string())?;
@@ -1747,6 +2153,77 @@ impl AppCoreState {
         };
         self.watched_traders_notify.notify_one();
         Ok(next)
+    }
+
+    pub fn upsert_watched_square_creator_sync(
+        &self,
+        record: &WatchedSquareCreatorRecord,
+    ) -> Result<Vec<WatchedSquareCreatorRecord>, String> {
+        let aid = record.author_id.trim();
+        if aid.is_empty()
+            || aid.len() > 64
+            || aid.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("作者 ID 不能为空、不可含空白字符且长度不得超过 64 个字符".into());
+        }
+        let author_name = record.author_name.trim();
+        if author_name.is_empty()
+            || author_name.chars().count() > 128
+            || author_name.chars().any(char::is_control)
+        {
+            return Err("作者名称不能为空且长度不得超过 128 个字符".into());
+        }
+        let username = record.username.trim();
+        if username.chars().count() > 128 || username.chars().any(char::is_control) {
+            return Err("作者用户名长度不得超过 128 个字符且不可包含控制字符".into());
+        }
+        let clean_avatar =
+            validate_optional_http_url(record.avatar_url.as_deref(), "作者头像链接", 512)?;
+        let clean_last_seen = record
+            .last_seen_post_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.len() > 128 || s.chars().any(char::is_control) {
+                    Err("last_seen_post_id 格式无效".to_string())
+                } else {
+                    Ok(s.to_string())
+                }
+            })
+            .transpose()?;
+
+        let _guard = self
+            .watched_square_creators_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let existing = self
+            .storage
+            .list_watched_square_creators()
+            .map_err(|e| e.to_string())?;
+        if !existing.iter().any(|c| c.author_id == aid)
+            && existing.len() >= MAX_WATCHED_SQUARE_CREATORS
+        {
+            return Err(format!("最多可同时订阅 {MAX_WATCHED_SQUARE_CREATORS} 位广场作者"));
+        }
+
+        let clean = WatchedSquareCreatorRecord {
+            author_id: aid.to_string(),
+            username: username.to_string(),
+            author_name: author_name.to_string(),
+            avatar_url: clean_avatar,
+            alerts_enabled: record.alerts_enabled,
+            phone_call_enabled: record.phone_call_enabled,
+            last_seen_post_id: clean_last_seen,
+            last_seen_post_ts: record.last_seen_post_ts,
+            added_at_ms: record.added_at_ms,
+        };
+        self.storage
+            .upsert_watched_square_creator(&clean)
+            .map_err(|e| e.to_string())?;
+        self.storage
+            .list_watched_square_creators()
+            .map_err(|e| e.to_string())
     }
 
     pub fn remove_watched_trader_sync(
@@ -1844,6 +2321,9 @@ impl AppCoreState {
         if !(60..=86_400).contains(&settings.phone_cooldown_secs) {
             return Err("同标的防轰炸冷却秒数须在 60 至 86400 秒之间".into());
         }
+        if self.settings_persistence_locked.load(Ordering::SeqCst) {
+            return Err("启动读取基础配置时发生数据库异常，已锁定磁盘写回以保护原配置".into());
+        }
         let prev_proxy = self.get_settings_sync().map(|s| s.proxy_mode).ok();
         let proxy_changed = prev_proxy.as_ref() != Some(&settings.proxy_mode);
 
@@ -1930,41 +2410,68 @@ impl AppCoreState {
         }
     }
 
-    fn get_secret_lossy(&self, key: &str) -> Option<String> {
+    fn read_secret_checked(
+        &self,
+        key: &str,
+        decrypt_errors: &mut Vec<(String, String)>,
+    ) -> Option<String> {
         match self.storage.get_secret(key) {
             Ok(val) => val,
             Err(err) => {
                 eprintln!("[bcm-app] failed to decrypt secret '{key}': {err}");
+                decrypt_errors.push((key.to_string(), err.to_string()));
                 None
             }
         }
     }
 
+    pub fn load_channel_secrets_with_errors(
+        &self,
+    ) -> Result<(ChannelSecrets, Vec<(String, String)>), String> {
+        let mut errors = Vec::new();
+        let secrets = ChannelSecrets {
+            feishu_webhook_url: self.read_secret_checked("feishu_webhook", &mut errors),
+            pushplus_token: self.read_secret_checked("pushplus_token", &mut errors),
+            wxpusher_app_token: self.read_secret_checked("wxpusher_app_token", &mut errors),
+            wxpusher_uid: self.read_secret_checked("wxpusher_uid", &mut errors),
+            miaotixing_id: self.read_secret_checked("miaotixing_id", &mut errors),
+        };
+        Ok((secrets, errors))
+    }
+
     pub fn load_channel_secrets_sync(&self) -> Result<ChannelSecrets, String> {
-        Ok(ChannelSecrets {
-            feishu_webhook_url: self.get_secret_lossy("feishu_webhook"),
-            pushplus_token: self.get_secret_lossy("pushplus_token"),
-            wxpusher_app_token: self.get_secret_lossy("wxpusher_app_token"),
-            wxpusher_uid: self.get_secret_lossy("wxpusher_uid"),
-            miaotixing_id: self.get_secret_lossy("miaotixing_id"),
-        })
+        let (secrets, _) = self.load_channel_secrets_with_errors()?;
+        Ok(secrets)
     }
 
     pub fn get_secret_status_sync(&self) -> Result<SecretStatus, String> {
-        let secrets = self.load_channel_secrets_sync()?;
-        let mask_opt = |opt: &Option<String>| -> (bool, String) {
+        let (secrets, mut decrypt_errors) = self.load_channel_secrets_with_errors()?;
+        let mask_opt = |key: &str, opt: &Option<String>, errs: &[(String, String)]| -> (bool, String) {
+            if errs.iter().any(|(k, _)| k == key) {
+                return (false, DECRYPT_FAILED_MASK.to_string());
+            }
             match opt.as_deref() {
                 Some(raw) if !raw.trim().is_empty() => (true, redact_secret(raw)),
                 _ => (false, "<empty>".to_string()),
             }
         };
-        let mask_key = |k: &str| -> (bool, String) { mask_opt(&self.get_secret_lossy(k)) };
-        let (has_feishu_webhook, feishu_webhook_masked) = mask_opt(&secrets.feishu_webhook_url);
-        let (has_pushplus_token, pushplus_token_masked) = mask_opt(&secrets.pushplus_token);
-        let (has_wxpusher_app_token, wxpusher_app_token_masked) =
-            mask_opt(&secrets.wxpusher_app_token);
-        let (has_wxpusher_uid, wxpusher_uid_masked) = mask_opt(&secrets.wxpusher_uid);
-        let (has_miaotixing_id, miaotixing_id_masked) = mask_opt(&secrets.miaotixing_id);
+        let (has_feishu_webhook, feishu_webhook_masked) =
+            mask_opt("feishu_webhook", &secrets.feishu_webhook_url, &decrypt_errors);
+        let (has_pushplus_token, pushplus_token_masked) =
+            mask_opt("pushplus_token", &secrets.pushplus_token, &decrypt_errors);
+        let (has_wxpusher_app_token, wxpusher_app_token_masked) = mask_opt(
+            "wxpusher_app_token",
+            &secrets.wxpusher_app_token,
+            &decrypt_errors,
+        );
+        let (has_wxpusher_uid, wxpusher_uid_masked) =
+            mask_opt("wxpusher_uid", &secrets.wxpusher_uid, &decrypt_errors);
+        let (has_miaotixing_id, miaotixing_id_masked) =
+            mask_opt("miaotixing_id", &secrets.miaotixing_id, &decrypt_errors);
+        let mut mask_key = |k: &str| -> (bool, String) {
+            let val = self.read_secret_checked(k, &mut decrypt_errors);
+            mask_opt(k, &val, &decrypt_errors)
+        };
         let (has_coinglass_api_key, coinglass_api_key_masked) = mask_key("coinglass_api_key");
         let (has_binance_readonly_api_key, binance_readonly_api_key_masked) =
             mask_key("binance_readonly_api_key");
@@ -1975,6 +2482,7 @@ impl AppCoreState {
         let (has_binance_testnet_api_secret, binance_testnet_api_secret_masked) =
             mask_key("binance_testnet_api_secret");
         let (has_ai_filter_api_key, ai_filter_api_key_masked) = mask_key("ai_filter_api_key");
+        let failed_keys: Vec<String> = decrypt_errors.into_iter().map(|(k, _)| k).collect();
 
         Ok(SecretStatus {
             has_feishu_webhook,
@@ -2000,6 +2508,7 @@ impl AppCoreState {
             binance_testnet_api_secret_masked,
             ai_filter_api_key_masked,
             secret_storage_backend: secret_storage_backend_name().to_string(),
+            undecryptable_keys: (!failed_keys.is_empty()).then_some(failed_keys),
         })
     }
 
@@ -2112,8 +2621,52 @@ impl AppCoreState {
             self.notify_bus
                 .sync_system_proxy(bcm_binance::current_system_proxy_signature());
             let settings = self.get_settings_sync()?;
-            let secrets = self.load_channel_secrets_sync()?;
-            self.notify_bus.dispatch(event, &settings, &secrets).await
+            let (secrets, decrypt_errors) = self.load_channel_secrets_with_errors()?;
+            let mut res = self.notify_bus.dispatch(event, &settings, &secrets).await;
+            for (failed_key, err) in decrypt_errors {
+                let kind = match failed_key.as_str() {
+                    "pushplus_token" => {
+                        if settings.wechat_pushplus_enabled {
+                            res.errors.retain(|(c, _)| *c != ChannelKind::WechatPushPlus);
+                            res.errors.push((
+                                ChannelKind::WechatPushPlus,
+                                format!("已保存的密钥 ({failed_key}) 无法解密，请重新保存：{err}"),
+                            ));
+                        }
+                        if settings.voice_phone_enabled
+                            && settings.voice_phone_provider
+                                == bcm_core::VoicePhoneProvider::PushPlusVoice
+                        {
+                            res.errors.retain(|(c, _)| *c != ChannelKind::VoicePhonePushPlus);
+                            res.errors.push((
+                                ChannelKind::VoicePhonePushPlus,
+                                format!("已保存的密钥 ({failed_key}) 无法解密，请重新保存：{err}"),
+                            ));
+                        }
+                        continue;
+                    }
+                    "feishu_webhook" if settings.feishu_enabled => Some(ChannelKind::FeishuWebhook),
+                    "wxpusher_app_token" | "wxpusher_uid" if settings.wxpusher_enabled => {
+                        Some(ChannelKind::WechatWxPusher)
+                    }
+                    "miaotixing_id"
+                        if settings.voice_phone_enabled
+                            && settings.voice_phone_provider
+                                == bcm_core::VoicePhoneProvider::Miaotixing =>
+                    {
+                        Some(ChannelKind::VoicePhoneMiaotixing)
+                    }
+                    _ => None,
+                };
+                if let Some(ch) = kind {
+                    res.errors.retain(|(c, _)| *c != ch);
+                    res.errors.push((
+                        ch,
+                        format!("已保存的密钥 ({failed_key}) 无法解密，请重新保存：{err}"),
+                    ));
+                }
+            }
+            res
         };
         let delivered_names: Vec<String> = outcome
             .delivered
@@ -2156,8 +2709,25 @@ impl AppCoreState {
         }
         self.notify_bus
             .sync_system_proxy(bcm_binance::current_system_proxy_signature());
-        let secrets = self.load_channel_secrets_sync()?;
+        let (secrets, decrypt_errors) = self.load_channel_secrets_with_errors()?;
         let label = kind.label_zh();
+        let required_keys: &[&str] = match kind {
+            ChannelKind::FeishuWebhook => &["feishu_webhook"],
+            ChannelKind::WechatPushPlus | ChannelKind::VoicePhonePushPlus => &["pushplus_token"],
+            ChannelKind::WechatWxPusher => &["wxpusher_app_token", "wxpusher_uid"],
+            ChannelKind::VoicePhoneMiaotixing => &["miaotixing_id"],
+        };
+        if let Some((failed_key, err)) = decrypt_errors
+            .iter()
+            .find(|(k, _)| required_keys.contains(&k.as_str()))
+        {
+            return Ok(TestChannelResult {
+                ok: false,
+                message: format!(
+                    "{label} 已保存的密钥 ({failed_key}) 无法解密（可能更换设备或主密钥已重建），请重新保存：{err}"
+                ),
+            });
+        }
         match self.notify_bus.send_test(kind, &secrets).await {
             Ok(()) => Ok(TestChannelResult {
                 ok: true,
@@ -2524,13 +3094,14 @@ pub async fn query_copy_lobby(
     force: Option<bool>,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<LobbyPage, String> {
+    let clean_query = validate_lobby_query(&query)?;
     let max_age_ms = if force.unwrap_or(false) {
         0
     } else {
         AppCoreState::COPY_LOBBY_CACHE_TTL_MS
     };
     state
-        .get_or_fetch_copy_lobby(&query, max_age_ms)
+        .get_or_fetch_copy_lobby(&clean_query, max_age_ms)
         .await
         .map_err(|e| e.to_string())
 }
@@ -2782,17 +3353,7 @@ pub async fn upsert_watched_square_creator(
     record: WatchedSquareCreatorRecord,
     state: State<'_, Arc<AppCoreState>>,
 ) -> Result<Vec<WatchedSquareCreatorRecord>, String> {
-    if record.author_id.trim().is_empty() || record.author_name.trim().is_empty() {
-        return Err("作者 ID 与名称不能为空".into());
-    }
-    state
-        .storage
-        .upsert_watched_square_creator(&record)
-        .map_err(|e| e.to_string())?;
-    state
-        .storage
-        .list_watched_square_creators()
-        .map_err(|e| e.to_string())
+    state.upsert_watched_square_creator_sync(&record)
 }
 
 #[tauri::command]
@@ -3295,6 +3856,9 @@ impl AppCoreState {
     }
 
     pub async fn persist_strategy_state(&self) -> Result<(), String> {
+        if self.strategy_persistence_locked.load(Ordering::SeqCst) {
+            return Err("策略启动加载异常，已锁定磁盘写回以保护原存档不被默认值覆盖；请先重置模拟盘".into());
+        }
         let cfg = self.strategy_config.read().await.clone();
         let port = self.paper_portfolio.read().await.clone();
         let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
@@ -3325,6 +3889,9 @@ impl AppCoreState {
         &self,
         config: StrategyConfig,
     ) -> Result<StrategyDashboardState, String> {
+        if self.strategy_persistence_locked.load(Ordering::SeqCst) {
+            return Err("策略启动加载异常，已锁定配置写入以保护原磁盘存档；请先点击「重置模拟盘 / 解除熔断」".into());
+        }
         if !config.ai_filter.endpoint_url.trim().is_empty() {
             bcm_strategy::validate_ai_endpoint_url(&config.ai_filter.endpoint_url)?;
         }
@@ -3427,6 +3994,7 @@ impl AppCoreState {
             format!("已重置模拟盘账户至 {cap:.2} USDT 并解除 Kill Switch 熔断"),
         )
         .await;
+        self.strategy_persistence_locked.store(false, Ordering::SeqCst);
         self.persist_strategy_state().await?;
         Ok(self.get_strategy_dashboard_state().await)
     }
@@ -3580,6 +4148,9 @@ impl AppCoreState {
     }
 
     pub async fn persist_meme_sniper_state(&self) -> Result<(), String> {
+        if self.meme_persistence_locked.load(Ordering::SeqCst) {
+            return Err("金狗狙击启动加载异常，已锁定磁盘写回以保护原存档不被默认值覆盖；请先重置金狗模拟盘".into());
+        }
         let cfg = self.meme_sniper_config.read().await.clone();
         let port = self.meme_sniper_portfolio.read().await.clone();
         let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
@@ -3611,6 +4182,9 @@ impl AppCoreState {
         &self,
         config: MemeSniperConfig,
     ) -> Result<MemeRadarDashboardState, String> {
+        if self.meme_persistence_locked.load(Ordering::SeqCst) {
+            return Err("金狗狙击启动加载异常，已锁定配置写入以保护原磁盘存档；请先重置金狗模拟盘".into());
+        }
         let clean = config.sanitize();
         self.meme_epoch.fetch_add(1, Ordering::SeqCst);
         let _op_guard = self.meme_op_lock.lock().await;
@@ -3788,6 +4362,9 @@ impl AppCoreState {
         &self,
         token_address: &str,
     ) -> Result<MemeRadarDashboardState, String> {
+        if self.meme_persistence_locked.load(Ordering::SeqCst) {
+            return Err("金狗狙击启动加载异常，已锁定模拟盘写回以保护原磁盘存档；请先重置金狗模拟盘".into());
+        }
         let _op_guard = self.meme_op_lock.lock().await;
         let target = token_address.trim();
         let cand = {
@@ -3824,6 +4401,9 @@ impl AppCoreState {
         &self,
         position_id: &str,
     ) -> Result<MemeRadarDashboardState, String> {
+        if self.meme_persistence_locked.load(Ordering::SeqCst) {
+            return Err("金狗狙击启动加载异常，已锁定模拟盘写回以保护原磁盘存档；请先重置金狗模拟盘".into());
+        }
         let _op_guard = self.meme_op_lock.lock().await;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -3867,6 +4447,7 @@ impl AppCoreState {
             format!("重置链上金狗模拟盘本金至 {:.2}U", applied_cap),
         )
         .await;
+        self.meme_persistence_locked.store(false, Ordering::SeqCst);
         self.persist_meme_sniper_state().await?;
         Ok(self.get_meme_radar_dashboard_state().await)
     }
@@ -6518,5 +7099,297 @@ mod tests {
             .await
             .expect("sanitize non-finite meme reset");
         assert!((after_inf_reset.portfolio.cash_usdt - 500.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn test_from_storage_guards_corrupt_strategy_state_from_default_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("corrupt_strategy.sqlite3");
+        let state = AppCoreState::open_at(&db_path).expect("init db");
+        state
+            .storage
+            .save_strategy_state("{bad-json", "{bad-port")
+            .expect("seed corrupt strategy_state");
+        drop(state);
+
+        let reopened = AppCoreState::open_at(&db_path).expect("reopen must not panic");
+        let err = reopened
+            .persist_strategy_state()
+            .await
+            .expect_err("persist_strategy_state must refuse to overwrite corrupt strategy_state with defaults");
+        assert!(err.contains("覆盖") || err.contains("保护"), "got: {err}");
+
+        let (stored_cfg, stored_port) = reopened
+            .storage
+            .load_strategy_state()
+            .expect("load raw")
+            .expect("row still exists");
+        assert_eq!(stored_cfg, "{bad-json");
+        assert_eq!(stored_port, "{bad-port");
+    }
+
+    #[tokio::test]
+    async fn test_run_test_channel_surfaces_decrypt_error_instead_of_missing() {
+        use bcm_storage::{SecretCipher, StorageError};
+
+        struct FeishuFailCipher;
+        impl SecretCipher for FeishuFailCipher {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, ciphertext: &[u8]) -> Result<Vec<u8>, StorageError> {
+                if ciphertext.windows(b"feishu".len()).any(|w| w == b"feishu") {
+                    return Err(StorageError::SecretDecryptFailed);
+                }
+                Ok(ciphertext.to_vec())
+            }
+        }
+
+        let storage = Arc::new(
+            Storage::open_in_memory(Arc::new(FeishuFailCipher)).expect("in-memory storage"),
+        );
+        storage
+            .set_secret("feishu_webhook", "https://open.feishu.cn/open-apis/bot/v2/hook/abc123")
+            .expect("seed feishu");
+
+        let state = AppCoreState::from_storage(storage).expect("from_storage");
+        let status = state.get_secret_status_sync().expect("status");
+        assert!(!status.has_feishu_webhook);
+        assert_eq!(status.feishu_webhook_masked, "<decrypt_failed>");
+
+        let res = state
+            .run_test_channel(ChannelKind::FeishuWebhook)
+            .await
+            .expect("run_test_channel");
+        assert!(!res.ok);
+        assert!(
+            res.message.contains("无法解密"),
+            "test_channel must report decryption failure instead of '未配置', got: {}",
+            res.message
+        );
+    }
+
+    #[test]
+    fn test_command_input_validations_for_trader_bookmark_rules_and_settings() {
+        let state = AppCoreState::new_in_memory().expect("in-memory state");
+
+        let bad_trader_url = state.upsert_watched_trader_sync(&WatchedTraderRecord {
+            portfolio_id: "5108371059752839168".into(),
+            nickname: "正常昵称".into(),
+            avatar_url: Some("javascript:alert(1)".into()),
+            tier: bcm_core::WatchTier::VipSubSecond,
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            added_at_ms: 1_000,
+        });
+        assert!(bad_trader_url.is_err(), "javascript: avatar_url must be rejected");
+
+        let bad_bookmark = state.toggle_square_bookmark_sync(&SquarePost {
+            id: "post-1".into(),
+            author_name: "作者".into(),
+            author_avatar: Some("javascript:alert(1)".into()),
+            body: "内容".into(),
+            ..SquarePost::default()
+        });
+        assert!(bad_bookmark.is_err(), "javascript: author_avatar must be rejected");
+
+        let bad_settings = state.save_settings_sync(AppSettings {
+            phone_cooldown_secs: 0,
+            ..AppSettings::default()
+        });
+        assert!(bad_settings.is_err(), "save_settings_sync must reject phone_cooldown_secs = 0");
+
+        // validate_lobby_query whitelist & bounds
+        assert!(validate_lobby_query(&LobbyQuery {
+            page_number: 0,
+            page_size: 20,
+            time_range: "30D".into(),
+            data_type: "PNL".into(),
+            nickname: "".into(),
+            hide_full: false,
+        })
+        .is_err());
+        assert!(validate_lobby_query(&LobbyQuery {
+            page_number: 1,
+            page_size: 20,
+            time_range: "1D".into(),
+            data_type: "PNL".into(),
+            nickname: "".into(),
+            hide_full: false,
+        })
+        .is_err());
+        assert!(validate_lobby_query(&LobbyQuery {
+            page_number: 1,
+            page_size: 20,
+            time_range: "30D".into(),
+            data_type: "INVALID".into(),
+            nickname: "".into(),
+            hide_full: false,
+        })
+        .is_err());
+        assert!(validate_lobby_query(&LobbyQuery {
+            page_number: 1,
+            page_size: 20,
+            time_range: "30D".into(),
+            data_type: "PNL".into(),
+            nickname: "a".repeat(65),
+            hide_full: false,
+        })
+        .is_err());
+
+        // upsert_watched_square_creator_sync validation & collection cap
+        assert!(state
+            .upsert_watched_square_creator_sync(&WatchedSquareCreatorRecord {
+                author_id: "bad id".into(),
+                username: "u".into(),
+                author_name: "作者".into(),
+                avatar_url: None,
+                alerts_enabled: true,
+                phone_call_enabled: false,
+                last_seen_post_id: None,
+                last_seen_post_ts: None,
+                added_at_ms: 1_000,
+            })
+            .is_err());
+        assert!(state
+            .upsert_watched_square_creator_sync(&WatchedSquareCreatorRecord {
+                author_id: "uid_1".into(),
+                username: "u".into(),
+                author_name: "作者".into(),
+                avatar_url: Some("ftp://bad.example/a.png".into()),
+                alerts_enabled: true,
+                phone_call_enabled: false,
+                last_seen_post_id: None,
+                last_seen_post_ts: None,
+                added_at_ms: 1_000,
+            })
+            .is_err());
+        for i in 0..MAX_WATCHED_SQUARE_CREATORS {
+            state
+                .upsert_watched_square_creator_sync(&WatchedSquareCreatorRecord {
+                    author_id: format!("uid_{i}"),
+                    username: format!("u_{i}"),
+                    author_name: format!("作者{i}"),
+                    avatar_url: None,
+                    alerts_enabled: true,
+                    phone_call_enabled: false,
+                    last_seen_post_id: None,
+                    last_seen_post_ts: None,
+                    added_at_ms: 1_000 + i as i64,
+                })
+                .expect("within creator limit");
+        }
+        assert!(state
+            .upsert_watched_square_creator_sync(&WatchedSquareCreatorRecord {
+                author_id: "uid_overflow".into(),
+                username: "u_over".into(),
+                author_name: "超限作者".into(),
+                avatar_url: None,
+                alerts_enabled: true,
+                phone_call_enabled: false,
+                last_seen_post_id: None,
+                last_seen_post_ts: None,
+                added_at_ms: 9_999,
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn test_from_storage_backs_up_corrupt_settings_and_surfaces_startup_warnings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("corrupt_settings.sqlite3");
+        let store = Storage::open(
+            &db_path,
+            platform_cipher_for_db(&db_path).expect("cipher"),
+        )
+        .expect("open storage");
+        drop(store);
+
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+        raw_conn
+            .execute(
+                "INSERT INTO kv_settings (id, json) VALUES (1, '{corrupt-settings-json')",
+                [],
+            )
+            .expect("seed corrupt kv_settings");
+        drop(raw_conn);
+
+        let state = AppCoreState::open_at(&db_path).expect("reopen must survive corrupt kv_settings");
+        let info = state.get_runtime_profile_info();
+        let warnings = info.startup_warnings.expect("startup_warnings must be populated");
+        assert!(warnings.iter().any(|w| w.contains("基础配置")));
+        let backup = state
+            .storage
+            .load_corrupt_backup("kv_settings")
+            .expect("load backup")
+            .expect("backup exists");
+        assert_eq!(backup, "{corrupt-settings-json");
+    }
+
+    #[tokio::test]
+    async fn test_meme_persistence_lock_blocks_manual_snipe_and_close_before_mutating_memory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("corrupt_meme.sqlite3");
+        let state = AppCoreState::open_at(&db_path).expect("init db");
+        state
+            .storage
+            .save_meme_sniper_state("{bad-meme-cfg", "{bad-meme-port")
+            .expect("seed corrupt meme state");
+        drop(state);
+
+        let reopened = AppCoreState::open_at(&db_path).expect("reopen must survive");
+        assert!(reopened.meme_persistence_locked.load(Ordering::SeqCst));
+        let err_snipe = reopened
+            .paper_snipe_golden_dog_sync("0x1234")
+            .await
+            .expect_err("locked meme state must block snipe");
+        assert!(err_snipe.contains("锁定"), "got: {err_snipe}");
+
+        let err_close = reopened
+            .close_paper_meme_position_sync("pos-1")
+            .await
+            .expect_err("locked meme state must block close");
+        assert!(err_close.contains("锁定"), "got: {err_close}");
+
+        let logs = reopened.strategy_logs.read().await;
+        assert!(
+            !logs.iter().any(|l| l.level == "INFO"),
+            "must not emit INFO trade logs before lock check"
+        );
+    }
+
+    #[test]
+    fn test_toggle_square_bookmark_allows_protocol_relative_urls_and_unbookmark() {
+        let state = AppCoreState::new_in_memory().expect("in-memory");
+        let list = state
+            .toggle_square_bookmark_sync(&SquarePost {
+                id: "post-rel-1".into(),
+                author_name: "作者".into(),
+                author_avatar: Some("//public.bnbstatic.com/avatar.png".into()),
+                web_link: Some("/en/square/post/12345".into()),
+                images: vec!["//public.bnbstatic.com/pic.jpg".into()],
+                body: "内容".into(),
+                ..SquarePost::default()
+            })
+            .expect("protocol-relative and binance path links must normalize and succeed");
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list[0].author_avatar.as_deref(),
+            Some("https://public.bnbstatic.com/avatar.png")
+        );
+        assert_eq!(
+            list[0].web_link.as_deref(),
+            Some("https://www.binance.com/en/square/post/12345")
+        );
+        assert_eq!(list[0].images, vec!["https://public.bnbstatic.com/pic.jpg"]);
+
+        // Unbookmarking must succeed even if caller passes minimal post
+        let after_remove = state
+            .toggle_square_bookmark_sync(&SquarePost {
+                id: "post-rel-1".into(),
+                ..SquarePost::default()
+            })
+            .expect("unbookmark must always succeed");
+        assert!(after_remove.is_empty());
     }
 }

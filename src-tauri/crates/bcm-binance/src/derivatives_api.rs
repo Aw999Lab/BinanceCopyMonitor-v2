@@ -445,12 +445,13 @@ impl DerivativesClient {
         Ok(items)
     }
 
-    async fn try_fetch_coinglass_1h_liq(
+    async fn try_fetch_coinglass_1h_liq_with_base(
         &self,
+        base_url: &str,
         symbol: &str,
         api_key: &str,
         now_ms: i64,
-    ) -> Option<(f64, f64)> {
+    ) -> Result<Option<(f64, f64)>, String> {
         let base_coin = symbol
             .strip_suffix("USDT")
             .or_else(|| symbol.strip_suffix("USDC"))
@@ -460,26 +461,44 @@ impl DerivativesClient {
             let guard = self.cg_cache.read().await;
             if let Some((cached_at, map)) = guard.as_ref() {
                 if now_ms.saturating_sub(*cached_at) <= 25_000 {
-                    return map.get(base_coin).copied();
+                    return Ok(map.get(base_coin).copied());
                 }
             }
         }
 
+        let url = format!("{}/api/futures/liquidation/v2/coin-list", base_url.trim_end_matches('/'));
         let resp = self
             .cg_client
-            .get("https://open-api-v3.coinglass.com/api/futures/liquidation/v2/coin-list")
+            .get(&url)
             .header("CG-API-KEY", api_key.trim())
             .send()
             .await
-            .ok()?;
+            .map_err(|e| {
+                eprintln!("[bcm-binance] CoinGlass request failed: {e}");
+                format!("CoinGlass 请求失败: {e}")
+            })?;
         if !resp.status().is_success() {
-            return None;
+            let status = resp.status();
+            eprintln!("[bcm-binance] CoinGlass HTTP status error: {status}");
+            return Err(format!("CoinGlass 接口返回 HTTP {status}"));
         }
-        let json: Value = resp.json().await.ok()?;
-        if json.get("code").and_then(|v| v.as_str()) != Some("0") {
-            return None;
+        let json: Value = resp.json().await.map_err(|e| {
+            eprintln!("[bcm-binance] CoinGlass JSON parse failed: {e}");
+            format!("CoinGlass 响应解析失败: {e}")
+        })?;
+        let code = json.get("code").and_then(|v| v.as_str());
+        if code != Some("0") {
+            let msg = json.get("msg").and_then(|v| v.as_str()).unwrap_or("unknown");
+            eprintln!("[bcm-binance] CoinGlass business error code={code:?}: {msg}");
+            return Err(format!(
+                "CoinGlass 接口返回异常 (code={}): {msg}",
+                code.unwrap_or("<missing>")
+            ));
         }
-        let list = json.get("data")?.as_array()?;
+        let Some(list) = json.get("data").and_then(|v| v.as_array()) else {
+            eprintln!("[bcm-binance] CoinGlass response missing data array");
+            return Err("CoinGlass 响应缺少 data 数组".to_string());
+        };
         let mut fresh_map = HashMap::with_capacity(list.len());
         for r in list {
             if let Some(coin) = r.get("symbol").and_then(|s| s.as_str()) {
@@ -493,7 +512,22 @@ impl DerivativesClient {
             let mut w = self.cg_cache.write().await;
             *w = Some((now_ms, fresh_map));
         }
-        found
+        Ok(found)
+    }
+
+    async fn try_fetch_coinglass_1h_liq(
+        &self,
+        symbol: &str,
+        api_key: &str,
+        now_ms: i64,
+    ) -> Result<Option<(f64, f64)>, String> {
+        self.try_fetch_coinglass_1h_liq_with_base(
+            "https://open-api-v3.coinglass.com",
+            symbol,
+            api_key,
+            now_ms,
+        )
+        .await
     }
 
     pub async fn fetch_derivatives_overview(
@@ -522,21 +556,21 @@ impl DerivativesClient {
 
         let cg_fut = async {
             match coinglass_api_key.filter(|k| !k.trim().is_empty()) {
-                Some(k) => self.try_fetch_coinglass_1h_liq(&sym, k, now_ms).await,
+                Some(k) => Some(self.try_fetch_coinglass_1h_liq(&sym, k, now_ms).await),
                 None => None,
             }
         };
         let oi_5m_fut = async {
             if per == "5m" {
-                None
+                Ok(None)
             } else {
-                self.pool.get_json(&oi_5m_path).await.ok()
+                self.pool.get_json(&oi_5m_path).await.map(Some)
             }
         };
 
         let interval_fut = self.resolve_overview_funding_interval_hours(&sym, funding_snapshot, now_ms);
 
-        let (prem_res, rt_oi_res, oi_res, oi_5m_opt, ls_res, tk_res, cg_liq_opt, funding_interval_hours) = tokio::join!(
+        let (prem_res, rt_oi_res, oi_res, oi_5m_res, ls_res, tk_res, cg_res, funding_interval_hours) = tokio::join!(
             self.pool.get_json(&prem_path),
             self.pool.get_json(&rt_oi_path),
             self.pool.get_json(&oi_path),
@@ -548,7 +582,33 @@ impl DerivativesClient {
         );
 
         let prem = prem_res?;
+        let rt_oi_val = rt_oi_res?;
         let oi_root = oi_res?;
+        let oi_5m_opt = oi_5m_res?;
+        let ls_root = ls_res?;
+        let tk_root = tk_res?;
+
+        if !oi_root.is_array() {
+            return Err(BinanceNetError::InvalidPayload(format!(
+                "expected array from openInterestHist for {sym}"
+            )));
+        }
+        if oi_5m_opt.as_ref().is_some_and(|v| !v.is_array()) {
+            return Err(BinanceNetError::InvalidPayload(format!(
+                "expected array from 5m openInterestHist for {sym}"
+            )));
+        }
+        let ls_arr = ls_root.as_array().ok_or_else(|| {
+            BinanceNetError::InvalidPayload(format!(
+                "expected array from topLongShortPositionRatio for {sym}"
+            ))
+        })?;
+        let tk_arr = tk_root.as_array().ok_or_else(|| {
+            BinanceNetError::InvalidPayload(format!(
+                "expected array from takerlongshortRatio for {sym}"
+            ))
+        })?;
+
         let mark_price = parse_f64(prem.get("markPrice"));
         let index_price = parse_f64(prem.get("indexPrice"));
         let funding_rate_pct = parse_f64(prem.get("lastFundingRate")) * 100.0;
@@ -566,12 +626,10 @@ impl DerivativesClient {
                 .unwrap_or_default()
         };
 
-        let rt_oi_qty = rt_oi_res
-            .ok()
-            .and_then(|v| {
-                let qty = parse_f64(v.get("openInterest"));
-                (qty > 0.0).then_some(qty)
-            });
+        let rt_oi_qty = {
+            let qty = parse_f64(rt_oi_val.get("openInterest"));
+            (qty > 0.0).then_some(qty)
+        };
         let current_oi_usdt = match (rt_oi_qty, mark_price > 0.0) {
             (Some(qty), true) => qty * mark_price,
             _ => oi_series
@@ -593,10 +651,7 @@ impl DerivativesClient {
             0.0
         };
 
-        let top_ls_series: Vec<LongShortRatioPoint> = ls_res
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
+        let top_ls_series: Vec<LongShortRatioPoint> = ls_arr
             .iter()
             .map(|r| LongShortRatioPoint {
                 timestamp_ms: parse_i64(r.get("timestamp")),
@@ -611,10 +666,7 @@ impl DerivativesClient {
             .map(|p| (p.long_account_pct, p.short_account_pct, p.long_short_ratio))
             .unwrap_or((50.0, 50.0, 1.0));
 
-        let taker_vol_series: Vec<TakerVolumePoint> = tk_res
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
+        let taker_vol_series: Vec<TakerVolumePoint> = tk_arr
             .iter()
             .map(|r| TakerVolumePoint {
                 timestamp_ms: parse_i64(r.get("timestamp")),
@@ -660,10 +712,18 @@ impl DerivativesClient {
             .sum();
 
         let mut coinglass_api_enhanced = false;
-        if let Some((cg_long, cg_short)) = cg_liq_opt {
-            liq_long_1h_usdt = liq_long_1h_usdt.max(cg_long);
-            liq_short_1h_usdt = liq_short_1h_usdt.max(cg_short);
-            coinglass_api_enhanced = true;
+        let mut coinglass_error = None;
+        match cg_res {
+            Some(Ok(Some((cg_long, cg_short)))) => {
+                liq_long_1h_usdt = liq_long_1h_usdt.max(cg_long);
+                liq_short_1h_usdt = liq_short_1h_usdt.max(cg_short);
+                coinglass_api_enhanced = true;
+            }
+            Some(Ok(None)) => {}
+            Some(Err(err)) => {
+                coinglass_error = Some(err);
+            }
+            None => {}
         }
 
         let liquidation_bands = estimate_liquidation_bands(
@@ -711,6 +771,7 @@ impl DerivativesClient {
             funding_top_negative,
             recent_liquidations: sym_recent,
             coinglass_api_enhanced,
+            coinglass_error,
             fetched_at_ms: now_ms,
         })
     }
@@ -1008,5 +1069,156 @@ mod tests {
             neg[0].funding_interval_hours,
             neg[0].annualized_pct
         );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_derivatives_overview_propagates_sub_endpoint_error_instead_of_50_pct() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let fut_next = now_ms + 3_600_000;
+                    if first.contains("/futures/data/topLongShortPositionRatio") {
+                        let body = r#"{"code":-1003,"msg":"too many requests"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let body = if first.contains("/fapi/v1/premiumIndex") {
+                        format!(
+                            r#"{{"symbol":"BTCUSDT","markPrice":"45100.0","indexPrice":"45110.0","lastFundingRate":"0.0001","nextFundingTime":{fut_next}}}"#
+                        )
+                    } else if first.contains("/fapi/v1/openInterest") {
+                        r#"{"symbol":"BTCUSDT","openInterest":"120000.0","time":1796453400000}"#.to_string()
+                    } else if first.contains("/futures/data/openInterestHist") {
+                        r#"[{"symbol":"BTCUSDT","sumOpenInterest":"110000.0","sumOpenInterestValue":"4950000000.0","timestamp":1796453100000}]"#.to_string()
+                    } else if first.contains("/futures/data/takerlongshortRatio") {
+                        r#"[{"buySellRatio":"1.27","buyVol":"495.7","sellVol":"389.5","timestamp":1796453400000}]"#.to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = DerivativesClient::new(pool);
+        let err = client
+            .fetch_derivatives_overview("BTCUSDT", "5m", &[], &[], None)
+            .await
+            .expect_err("sub-endpoint error on topLongShortPositionRatio must return Err instead of synthetic 50%/50%/1.0");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_fetch_derivatives_overview_records_coinglass_error_and_propagates_5m_oi_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let fut_next = now_ms + 3_600_000;
+                    if first.contains("/api/futures/liquidation/v2/coin-list") {
+                        let body = r#"{"code":"401","msg":"invalid api key"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if first.contains("/futures/data/openInterestHist?symbol=BTCUSDT&period=5m") {
+                        let body = r#"{"code":-1003,"msg":"5m oi unavailable"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    let body = if first.contains("/fapi/v1/premiumIndex") {
+                        format!(
+                            r#"{{"symbol":"BTCUSDT","markPrice":"45100.0","indexPrice":"45110.0","lastFundingRate":"0.0001","nextFundingTime":{fut_next}}}"#
+                        )
+                    } else if first.contains("/fapi/v1/openInterest") {
+                        r#"{"symbol":"BTCUSDT","openInterest":"120000.0","time":1796453400000}"#.to_string()
+                    } else if first.contains("/futures/data/openInterestHist") {
+                        r#"[{"symbol":"BTCUSDT","sumOpenInterest":"110000.0","sumOpenInterestValue":"4950000000.0","timestamp":1796453100000}]"#.to_string()
+                    } else if first.contains("/futures/data/topLongShortPositionRatio") {
+                        r#"[{"symbol":"BTCUSDT","longAccount":"0.60","shortAccount":"0.40","longShortRatio":"1.50","timestamp":1796453400000}]"#.to_string()
+                    } else if first.contains("/futures/data/takerlongshortRatio") {
+                        r#"[{"buySellRatio":"1.27","buyVol":"495.7","sellVol":"389.5","timestamp":1796453400000}]"#.to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let client = DerivativesClient::new(pool);
+
+        // 1) CoinGlass helper returns Err instead of silently returning Ok(None)
+        let cg_err = client
+            .try_fetch_coinglass_1h_liq_with_base(
+                &format!("http://{addr}"),
+                "BTCUSDT",
+                "bad-cg-key",
+                1_796_453_400_000,
+            )
+            .await
+            .expect_err("CoinGlass HTTP 401 must surface error");
+        assert!(cg_err.contains("401"), "got: {cg_err}");
+
+        // 2) 4h overview must propagate 5m OI sub-endpoint error instead of returning 0.0 deltas
+        let oi_err = client
+            .fetch_derivatives_overview("BTCUSDT", "4h", &[], &[], None)
+            .await
+            .expect_err("5m OI sub-endpoint error during 4h overview must propagate Err");
+        assert!(!oi_err.to_string().is_empty());
     }
 }

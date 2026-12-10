@@ -551,38 +551,47 @@ impl CopyTradeClient {
         chart_res: Result<Value, BinanceNetError>,
         coin_res: Result<Value, BinanceNetError>,
         fetched_at_ms: i64,
-    ) -> TraderRangeStats {
-        let perf_data = perf_res
-            .ok()
-            .and_then(|v| v.get("data").cloned())
-            .unwrap_or(Value::Null);
+    ) -> Result<TraderRangeStats, BinanceNetError> {
+        let perf_root = perf_res?;
+        ensure_bapi_ok(&perf_root, "lead-portfolio/performance")?;
+        let chart_root = chart_res?;
+        ensure_bapi_ok(&chart_root, "lead-portfolio/chart-data")?;
+        let coin_root = coin_res?;
+        ensure_bapi_ok(&coin_root, "lead-portfolio/performance/coin")?;
 
-        let roi_curve: Vec<SparklinePoint> = chart_res
-            .ok()
-            .and_then(|v| v.get("data")?.as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .map(|pt| SparklinePoint {
-                timestamp_ms: num_i64(pt.get("dateTime")),
-                value: num_f64(pt.get("value")),
+        let perf_data = perf_root.get("data").unwrap_or(&Value::Null);
+
+        let roi_curve: Vec<SparklinePoint> = chart_root
+            .get("data")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|pt| SparklinePoint {
+                        timestamp_ms: num_i64(pt.get("dateTime")),
+                        value: num_f64(pt.get("value")),
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
 
-        let coin_preferences: Vec<CoinPreferenceItem> = coin_res
-            .ok()
-            .and_then(|v| v.get("data")?.get("data")?.as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|item| {
-                let asset = item.get("asset")?.as_str()?.to_string();
-                Some(CoinPreferenceItem {
-                    asset,
-                    ratio_pct: num_f64(item.get("volume")),
-                })
+        let coin_preferences: Vec<CoinPreferenceItem> = coin_root
+            .get("data")
+            .and_then(|v| v.get("data"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let asset = item.get("asset")?.as_str()?.to_string();
+                        Some(CoinPreferenceItem {
+                            asset,
+                            ratio_pct: num_f64(item.get("volume")),
+                        })
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
 
-        TraderRangeStats {
+        Ok(TraderRangeStats {
             time_range: range.to_string(),
             roi_30d: num_f64(perf_data.get("roi")),
             pnl_30d: num_f64(perf_data.get("pnl")),
@@ -595,7 +604,7 @@ impl CopyTradeClient {
             roi_curve,
             coin_preferences,
             fetched_at_ms,
-        }
+        })
     }
 
     /// Refreshes only time-range-dependent performance, ROI curve, and coin preferences
@@ -622,21 +631,15 @@ impl CopyTradeClient {
             self.pool.get_json(&chart_path),
             self.pool.get_json(&coin_path),
         );
-        let perf_root = perf_res?;
-        ensure_bapi_ok(&perf_root, "lead-portfolio/performance")?;
-        let chart_root = chart_res?;
-        ensure_bapi_ok(&chart_root, "lead-portfolio/chart-data")?;
-        let coin_root = coin_res?;
-        ensure_bapi_ok(&coin_root, "lead-portfolio/performance/coin")?;
 
-        Ok(Self::parse_range_stats_results(
+        Self::parse_range_stats_results(
             range,
             None,
-            Ok(perf_root),
-            Ok(chart_root),
-            Ok(coin_root),
+            perf_res,
+            chart_res,
+            coin_res,
             now_ms,
-        ))
+        )
     }
 
     pub async fn fetch_trader_snapshot(
@@ -742,7 +745,7 @@ impl CopyTradeClient {
                 chart_res,
                 coin_res,
                 now_ms,
-            );
+            )?;
             (pub_positions, orders, hist, stats)
         } else {
             let page1_fut = self.fetch_orders_page(pid, start_60d_ms, end_ms);
@@ -779,7 +782,7 @@ impl CopyTradeClient {
                 chart_res,
                 coin_res,
                 now_ms,
-            );
+            )?;
             (penetrated, orders, hist, stats)
         };
 
@@ -2297,5 +2300,52 @@ mod tests {
         assert!((parsed[0].mark_price - 3100.0).abs() < 1e-6);
         // Initial margin at entry = (2 * 3000) / 10 = 600; PnL = 200 -> ROE = 33.3333%
         assert!((parsed[0].roe_pct - (200.0 / 600.0 * 100.0)).abs() < 1e-3);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_trader_snapshot_propagates_sub_endpoint_error_instead_of_zeroing_stats() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("lead-portfolio/detail?") {
+                        r#"{"code":"000000","data":{"leadPortfolioId":"5108371059752839168","nickname":"鎏渊","status":"ACTIVE","marginBalance":"100000.0","positionShow":false},"success":true}"#
+                    } else if first_line.contains("lead-portfolio/performance?") {
+                        r#"{"code":"500001","message":"performance unavailable","success":false}"#
+                    } else if first_line.contains("lead-portfolio/chart-data?") {
+                        r#"{"code":"000000","data":[],"success":true}"#
+                    } else if first_line.contains("lead-portfolio/performance/coin?") {
+                        r#"{"code":"000000","data":{"data":[]},"success":true}"#
+                    } else {
+                        r#"{"code":"000000","data":{"total":0,"list":[]},"success":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+        let err = client
+            .fetch_trader_snapshot("5108371059752839168", "30D", &HashMap::new())
+            .await
+            .expect_err("performance sub-endpoint failure in fetch_trader_snapshot must return Err, not 0.0 stats");
+        assert!(err.to_string().contains("500001"), "unexpected error: {err}");
     }
 }

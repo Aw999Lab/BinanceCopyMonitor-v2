@@ -361,6 +361,12 @@ impl Storage {
                 page_json TEXT NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS corrupt_state_backups (
+                key TEXT PRIMARY KEY,
+                raw_json TEXT NOT NULL,
+                backed_up_at_ms INTEGER NOT NULL
+            );
             ",
         ) {
             return classify_sqlite_error(e);
@@ -432,6 +438,49 @@ impl Storage {
         self.conn
             .lock()
             .map_err(|_| StorageError::Sqlite("storage mutex poisoned".into()))
+    }
+
+    pub fn save_corrupt_backup(&self, key: &str, raw_json: &str) -> Result<(), StorageError> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO corrupt_state_backups (key, raw_json, backed_up_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                 raw_json = excluded.raw_json,
+                 backed_up_at_ms = excluded.backed_up_at_ms",
+            params![key, raw_json, now_ms],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_corrupt_backup(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT raw_json FROM corrupt_state_backups WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| StorageError::Sqlite(e.to_string()))
+    }
+
+    pub fn load_raw_settings_json(&self) -> Result<Option<String>, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row("SELECT json FROM kv_settings WHERE id = 1", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))
+    }
+
+    pub fn load_raw_anomaly_config_json(&self) -> Result<Option<String>, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row("SELECT json FROM kv_anomaly_config WHERE id = 1", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))
     }
 
     pub fn load_settings(&self) -> Result<AppSettings, StorageError> {
@@ -629,8 +678,13 @@ impl Storage {
                 eprintln!("[bcm-storage] skipping malformed alert_logs row");
                 continue;
             };
-            let delivered_channels: Vec<String> =
-                serde_json::from_str(&ch_raw).unwrap_or_default();
+            let delivered_channels: Vec<String> = match serde_json::from_str(&ch_raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("[bcm-storage] malformed delivered_channels in alert_logs: {err}");
+                    Vec::new()
+                }
+            };
             out.push(StoredAlertRecord {
                 event,
                 delivered_channels,
@@ -693,7 +747,15 @@ impl Storage {
         let rows = stmt
             .query_map([], |row| {
                 let tier_raw: String = row.get(3)?;
-                let tier: WatchTier = serde_json::from_str(&tier_raw).unwrap_or_default();
+                let tier: WatchTier = match serde_json::from_str(&tier_raw) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        eprintln!(
+                            "[bcm-storage] malformed watch tier '{tier_raw}'; falling back to StandardSilent: {err}"
+                        );
+                        WatchTier::StandardSilent
+                    }
+                };
                 let alerts_int: i32 = row.get(4)?;
                 let phone_int: i32 = row.get(5)?;
                 Ok(WatchedTraderRecord {
@@ -1050,6 +1112,20 @@ impl Storage {
             );
             Ok(true)
         }
+    }
+
+    pub fn is_square_bookmarked(&self, post_id: &str) -> Result<bool, StorageError> {
+        let pid = post_id.trim();
+        let conn = self.lock_conn()?;
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT post_id FROM square_bookmarks WHERE post_id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(exists.is_some())
     }
 
     pub fn list_square_bookmark_jsons(&self) -> Result<Vec<String>, StorageError> {
@@ -1995,5 +2071,43 @@ mod tests {
         }
         let rows = store.list_square_bookmark_jsons().expect("list bookmarks");
         assert_eq!(rows.len(), 500, "square bookmarks must prune cleanly to cap 500");
+    }
+
+    #[test]
+    fn test_list_watched_traders_corrupted_tier_defaults_to_standard_silent() {
+        use bcm_core::WatchTier;
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("tier_corrupt.sqlite3");
+        let cipher = platform_cipher_for_db(&db_path).expect("cipher");
+        let store = Storage::open(&db_path, cipher).expect("open");
+
+        store
+            .upsert_watched_trader(&WatchedTraderRecord {
+                portfolio_id: "5108371059752839168".into(),
+                nickname: "测试交易员".into(),
+                avatar_url: None,
+                tier: WatchTier::StandardSilent,
+                alerts_enabled: false,
+                phone_call_enabled: false,
+                added_at_ms: 1_000,
+            })
+            .expect("insert trader");
+
+        let raw_conn = Connection::open(&db_path).expect("raw sqlite");
+        raw_conn
+            .execute(
+                "UPDATE watched_traders SET tier = '\"CorruptedTier\"' WHERE portfolio_id = '5108371059752839168'",
+                [],
+            )
+            .expect("corrupt tier");
+
+        let traders = store.list_watched_traders().expect("list_watched_traders");
+        assert_eq!(traders.len(), 1);
+        assert_eq!(
+            traders[0].tier,
+            WatchTier::StandardSilent,
+            "corrupted tier must fail safely to StandardSilent instead of promoting to VipSubSecond"
+        );
     }
 }
