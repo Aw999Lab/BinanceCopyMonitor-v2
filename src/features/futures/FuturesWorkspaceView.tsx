@@ -37,13 +37,13 @@ import {
   DrawBarIcons,
 } from '../../design-system/icons';
 import {
+  type BenchmarkSymbolPositionSummary,
   type CopySizerPrefs,
   type EntryPriceDiffEvaluation,
   MAX_COPY_CAPITAL_USDT,
   MAX_STOP_LOSS_PCT,
   calculateCopySizing,
   coinMContractSizeUsd,
-  computeFuturesNotionalUsdt,
   computeSymbolEffectiveLeverage,
   COPY_SIZER_STORAGE_KEY,
   defaultSymbolTradeSpec,
@@ -53,6 +53,7 @@ import {
   loadCopySizerPrefs,
   parseCopySizerStorageRaw,
   saveCopySizerPrefs,
+  summarizeBenchmarkSymbolPositions,
 } from './copySizing';
 import {
   computeChartPlotGeometry,
@@ -1053,6 +1054,7 @@ interface CopySizerColumnProps {
   isBenchWatched: boolean;
   onChangeBenchmarkTrader: (pid: string) => void;
   activeBenchSymPos: TraderPosition | undefined;
+  activeBenchSymSummary: BenchmarkSymbolPositionSummary;
   isBenchInfiniteLev: boolean;
   rawBenchEffLev: number | null | undefined;
   benchmarkEffLev: number;
@@ -1067,7 +1069,7 @@ interface CopySizerColumnProps {
   onChangeStopLossPctInput: (val: string) => void;
   stopLossValidationError: string | null;
   sizingResult: ReturnType<typeof calculateCopySizing>;
-  entryDiffEval: EntryPriceDiffEvaluation | null;
+  entryDiffList: { pos: TraderPosition; eval: EntryPriceDiffEvaluation }[];
   watchedCount: number;
   onNavigateCopy: () => void;
   onOpenDrawer: (tab?: 'notify' | 'network' | 'api') => void;
@@ -1082,6 +1084,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
   isBenchWatched,
   onChangeBenchmarkTrader,
   activeBenchSymPos,
+  activeBenchSymSummary,
   isBenchInfiniteLev,
   rawBenchEffLev,
   benchmarkEffLev,
@@ -1096,7 +1099,7 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
   onChangeStopLossPctInput,
   stopLossValidationError,
   sizingResult,
-  entryDiffEval,
+  entryDiffList,
   watchedCount,
   onNavigateCopy,
   onOpenDrawer,
@@ -1140,14 +1143,18 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
           className="micro-badge num"
           style={{ height: 22, padding: '0 8px' }}
           title={
-            activeBenchSymPos?.leverage
-              ? '带单员该币种面板杠杆（仅决定初始保证金占用，不等于真实账户风控杠杆）'
-              : '带单员当前无该币种固定面板杠杆，按动态净值比例估算'
+            activeBenchSymSummary.legs.length > 1
+              ? '该币种存在多/空双向持仓，算仓已合并所有持仓腿名义敞口'
+              : activeBenchSymPos?.leverage
+                ? '带单员该币种面板杠杆（仅决定初始保证金占用，不等于真实账户风控杠杆）'
+                : '带单员当前无该币种固定面板杠杆，按动态净值比例估算'
           }
         >
-          {activeBenchSymPos?.leverage
-            ? `面板 ${activeBenchSymPos.leverage_inferred ? '~' : ''}${activeBenchSymPos.leverage}x`
-            : '动态'}
+          {activeBenchSymSummary.legs.length > 1
+            ? `双向持仓 (${activeBenchSymSummary.legs.length}腿)`
+            : activeBenchSymPos?.leverage
+              ? `面板 ${activeBenchSymPos.leverage_inferred ? '~' : ''}${activeBenchSymPos.leverage}x`
+              : '动态'}
         </span>
         <span
           className="micro-badge"
@@ -1354,6 +1361,54 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
             </span>
           </div>
         )}
+        {activeBenchSymPos &&
+          symbolEffLev === null &&
+          activeBenchSnap &&
+          activeBenchSnap.margin_balance_usdt > 0 &&
+          activeBenchSnap.margin_balance_usdt <= 1.0 && (
+            <div
+              style={{
+                fontSize: 11,
+                lineHeight: '16px',
+                color: 'var(--color-Sell)',
+                background: 'var(--color-BasicBg)',
+                border: '1px solid var(--color-Line)',
+                borderRadius: 6,
+                padding: '6px 8px',
+              }}
+            >
+              该带单员持仓中但保证金余额 ≤ 1.00 USDT（纯浮盈/零净值高危 ∞ 状态），算仓已按 1.00x 保守估算，请谨慎核对爆仓风险
+            </div>
+          )}
+        {activeBenchSymSummary.isHedge && (
+          <div
+            style={{
+              fontSize: 11,
+              lineHeight: '16px',
+              color: 'var(--color-PrimaryYellow)',
+              background: 'var(--color-BasicBg)',
+              border: '1px solid var(--color-Line)',
+              borderRadius: 6,
+              padding: '6px 8px',
+            }}
+          >
+            {activeSymbolNorm} 存在双向持仓：总名义敞口{' '}
+            {isFiniteNumber(activeBenchSymSummary.grossNotionalUsdt)
+              ? `${formatLocaleNumber(activeBenchSymSummary.grossNotionalUsdt, { maximumFractionDigits: 2 })} USDT`
+              : '--'}
+            {' · '}净敞口{' '}
+            {isFiniteNumber(activeBenchSymSummary.netNotionalUsdt)
+              ? `${formatLocaleNumber(activeBenchSymSummary.netNotionalUsdt, { maximumFractionDigits: 2 })} USDT`
+              : '--'}
+            （
+            {activeBenchSymSummary.netSide === 'Flat'
+              ? '完全对冲'
+              : activeBenchSymSummary.netSide === 'Long'
+                ? '净偏多'
+                : '净偏空'}
+            ）
+          </div>
+        )}
         {activeBenchSnap && !activeBenchSymPos && (
           <div
             style={{
@@ -1456,30 +1511,30 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
             );
           })()}
         </div>
-        {entryDiffEval && activeBenchSymPos && (
-          <div className="f-sizer-row" style={{ gap: '4px 8px' }}>
+        {entryDiffList.map(({ pos, eval: diff }, idx) => (
+          <div className="f-sizer-row" key={`${pos.symbol}-${pos.side}-${idx}`} style={{ gap: '4px 8px' }}>
             <span className="f-sizer-label">
-              距带单均价 ({activeBenchSymPos.side === 'Long' ? '多' : '空'}{' '}
-              {formatByPrecision(activeBenchSymPos.entry_price, symbolSpec.price_precision)})
+              距带单均价 ({pos.side === 'Long' ? '多' : '空'}{' '}
+              {formatByPrecision(pos.entry_price, symbolSpec.price_precision)})
             </span>
             <span
               style={{
                 color:
-                  entryDiffEval.verdict === 'favorable'
+                  diff.verdict === 'favorable'
                     ? 'var(--color-Buy)'
-                    : entryDiffEval.verdict === 'chase'
+                    : diff.verdict === 'chase'
                       ? 'var(--color-Sell)'
                       : 'var(--color-SecondaryText)',
                 marginLeft: 'auto',
                 textAlign: 'right',
               }}
             >
-              {entryDiffEval.verdict === 'flat'
+              {diff.verdict === 'flat'
                 ? '持平均价 0.00%'
-                : `${entryDiffEval.label} ${formatSignedPct(entryDiffEval.raw_diff_pct, 2)}`}
+                : `${diff.label} ${formatSignedPct(diff.raw_diff_pct, 2)}`}
             </span>
           </div>
-        )}
+        ))}
         <div style={{ fontSize: 11, color: 'var(--color-TertiaryText)' }}>
           合约精度: 步长 {symbolSpec.step_size} {qtyUnitLabel} · 最小额 {symbolSpec.min_notional} {minNotionalUnitLabel}
         </div>
@@ -1768,7 +1823,7 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                       <span>未实现盈亏 (保证金回报率)</span>
                       <HelpTip
                         label="未实现盈亏 (保证金回报率)"
-                        text="按当前标记价格估算的浮动盈亏金额；括号内百分比按面板杠杆占用保证金计算，面板杠杆越高百分比越放大，不代表真实账户总收益率。"
+                        text="按当前标记价格估算的浮动盈亏金额；括号内百分比按面板杠杆占用保证金计算（未返回面板杠杆的全仓持仓按默认 10x 估算），面板杠杆越高百分比越放大，不代表真实账户总收益率。"
                       />
                     </span>
                   </th>
@@ -1808,9 +1863,13 @@ const MemoFuturesBottomPanel = memo(function MemoFuturesBottomPanel({
                         }}
                       >
                         {row.pos.side === 'Long' ? '做多' : '做空'}{' '}
-                        {row.pos.leverage
-                          ? `${row.pos.leverage_inferred ? '~' : ''}${row.pos.leverage}x`
-                          : '全仓'}
+                        {row.pos.leverage ? (
+                          `${row.pos.leverage_inferred ? '~' : ''}${row.pos.leverage}x`
+                        ) : (
+                          <span title="全仓模式未返回面板杠杆，回报率 (ROE) 按默认 10x 估算">
+                            全仓 (按10x估ROE)
+                          </span>
+                        )}
                       </td>
                       <td
                         className="num-col"
@@ -4596,10 +4655,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     devicePixelRatio,
   ]);
 
-  // Benchmark trader & symbol-aware proportional copy sizing
-  const activeBenchSymPos = activeBenchSnap?.positions.find(
-    (p) => p.symbol.toUpperCase() === activeSymbolNorm,
+  // Benchmark trader & symbol-aware proportional copy sizing (aggregates Hedge Long+Short legs)
+  const activeBenchSymSummary = summarizeBenchmarkSymbolPositions(
+    activeBenchSnap?.positions,
+    activeSymbolNorm,
+    refPrice,
   );
+  const activeBenchSymPos = activeBenchSymSummary.primaryPos;
   const rawBenchEffLev = activeBenchSnap?.leverage_summary.effective_leverage;
   const isBenchInfiniteLev = Boolean(
     activeBenchSnap &&
@@ -4631,14 +4693,12 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const stopLossPctNum = stopLossValidationError
     ? 0
     : Math.min(MAX_STOP_LOSS_PCT, Math.max(0, rawStopLossParsed || 0));
-  const traderPosNotional =
-    activeBenchSymPos && refPrice > 0
-      ? computeFuturesNotionalUsdt(activeSymbolNorm, refPrice, activeBenchSymPos.qty)
-      : null;
+  const traderPosNotional = activeBenchSymSummary.grossNotionalUsdt;
   const symbolEffLev = computeSymbolEffectiveLeverage(
     traderPosNotional,
     activeBenchSnap?.margin_balance_usdt ?? 0,
   );
+  const hasSelectedBenchmark = Boolean(activeBenchSnap);
 
   const sizingResult = useMemo(
     () =>
@@ -4651,6 +4711,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           copy_ratio: copyRatio,
           ref_price: refPrice,
           stop_loss_pct: stopLossPctNum,
+          has_selected_benchmark: hasSelectedBenchmark,
         },
         symbolSpec,
       ),
@@ -4662,13 +4723,17 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       copyRatio,
       refPrice,
       stopLossPctNum,
+      hasSelectedBenchmark,
       symbolSpec,
     ],
   );
 
-  const entryDiffEval = activeBenchSymPos
-    ? evaluateEntryPriceDiff(refPrice, activeBenchSymPos.entry_price, activeBenchSymPos.side)
-    : null;
+  const entryDiffList = activeBenchSymSummary.legs
+    .map((pos) => {
+      const evalRes = evaluateEntryPriceDiff(refPrice, pos.entry_price, pos.side);
+      return evalRes ? { pos, eval: evalRes } : null;
+    })
+    .filter((item): item is { pos: TraderPosition; eval: EntryPriceDiffEvaluation } => item !== null);
 
   useEffect(() => {
     dismissHelpTips();
@@ -4985,13 +5050,19 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   title={
                     activeDerivError && !isFiniteNumber(activeFundingRatePct)
                       ? `资金费率拉取异常：${activeDerivError}`
-                      : getFundingRateVisualMeta(activeFundingRatePct).label || undefined
+                      : getFundingRateVisualMeta(
+                          activeFundingRatePct,
+                          derivatives?.funding_interval_hours,
+                        ).label || undefined
                   }
                   style={{
                     color:
                       activeDerivError && !isFiniteNumber(activeFundingRatePct)
                         ? 'var(--color-Sell)'
-                        : getFundingRateVisualMeta(activeFundingRatePct).color,
+                        : getFundingRateVisualMeta(
+                            activeFundingRatePct,
+                            derivatives?.funding_interval_hours,
+                          ).color,
                   }}
                 >
                   {isFiniteNumber(activeFundingRatePct)
@@ -5741,6 +5812,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         isBenchWatched={isBenchWatched}
         onChangeBenchmarkTrader={onChangeBenchmarkTrader}
         activeBenchSymPos={activeBenchSymPos}
+        activeBenchSymSummary={activeBenchSymSummary}
         isBenchInfiniteLev={isBenchInfiniteLev}
         rawBenchEffLev={rawBenchEffLev}
         benchmarkEffLev={benchmarkEffLev}
@@ -5755,7 +5827,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
         onChangeStopLossPctInput={setStopLossPctInput}
         stopLossValidationError={stopLossValidationError}
         sizingResult={sizingResult}
-        entryDiffEval={entryDiffEval}
+        entryDiffList={entryDiffList}
         watchedCount={watchedTraders.length}
         onNavigateCopy={onNavigateCopy}
         onOpenDrawer={onOpenDrawer}

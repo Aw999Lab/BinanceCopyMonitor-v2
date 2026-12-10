@@ -184,12 +184,12 @@ describe('copySizerPrefs persistence (#133)', () => {
     expect(flatTrader.below_min_notional).toBe(false);
     expect(flatTrader.warning).toContain('空仓');
 
-    // 3) Extreme tiny trader margin causing Infinity rawQty must warn about overflow instead of min_notional
+    // 3) Extreme leverage/notional causing Infinity rawQty must warn about overflow instead of min_notional
     const overflow = calculateCopySizing(
       {
         user_capital_usdt: 10_000,
-        trader_margin_balance_usdt: 1e-305,
-        trader_position_notional_usdt: 1e20,
+        trader_margin_balance_usdt: 2,
+        trader_position_notional_usdt: 1e308,
         trader_effective_leverage: 2,
         copy_ratio: 1,
         ref_price: 0.0001,
@@ -335,5 +335,46 @@ describe('copySizerPrefs persistence (#133)', () => {
     );
     expect(ethRes.suggested_qty).toBe(100);
     expect(ethRes.suggested_notional_usdt).toBeCloseTo(1_000, 6);
+  });
+
+  it('guards ultra-low <=1 USDT equity cliff and zero-margin flat benchmark trader (#430)', () => {
+    const btcSpec = defaultSymbolTradeSpec('BTCUSDT');
+
+    // 1) Align with Rust dynamic_equity_usdt > 1.0: <= 1.0 USDT margin returns null symbol leverage
+    expect(computeSymbolEffectiveLeverage(1_000, 0.01)).toBeNull();
+    expect(computeSymbolEffectiveLeverage(1_000, 1.0)).toBeNull();
+
+    // 2) Holding a symbol with 0.01 USDT margin must conservatively fall back to 1.0x instead of 100,000x
+    const houseMoneyRes = calculateCopySizing(
+      {
+        user_capital_usdt: 1_000,
+        trader_margin_balance_usdt: 0.01,
+        trader_position_notional_usdt: 1_000,
+        trader_effective_leverage: 1,
+        copy_ratio: 0.5,
+        ref_price: 100_000,
+        stop_loss_pct: 5,
+      },
+      btcSpec,
+    );
+    expect(houseMoneyRes.effective_ratio_leverage).toBeCloseTo(0.5, 2);
+    expect(houseMoneyRes.suggested_notional_usdt).toBeLessThanOrEqual(500);
+
+    // 3) Selected benchmark trader with 0 margin & 0 positions must return flat-trader warning, not 1.0x
+    const zeroMarginFlat = calculateCopySizing(
+      {
+        user_capital_usdt: 10_000,
+        trader_margin_balance_usdt: 0,
+        trader_position_notional_usdt: null,
+        trader_effective_leverage: 0,
+        copy_ratio: 1,
+        ref_price: 100_000,
+        stop_loss_pct: 2,
+        has_selected_benchmark: true,
+      } as Parameters<typeof calculateCopySizing>[0] & { has_selected_benchmark: boolean },
+      btcSpec,
+    );
+    expect(zeroMarginFlat.suggested_qty).toBe(0);
+    expect(zeroMarginFlat.warning).toContain('空仓');
   });
 });

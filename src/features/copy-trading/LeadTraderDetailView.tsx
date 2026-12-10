@@ -943,9 +943,16 @@ export function LeadTraderDetailView({
                       {pos.side === 'Long' ? '做多' : '做空'}
                     </td>
                     <td className="num-col">
-                      {isFiniteNumber(pos.leverage)
-                        ? `${pos.leverage_inferred ? '~' : ''}${pos.leverage}x`
-                        : '--'}
+                      {isFiniteNumber(pos.leverage) ? (
+                        `${pos.leverage_inferred ? '~' : ''}${pos.leverage}x`
+                      ) : (
+                        <span
+                          style={{ color: 'var(--color-SecondaryText)' }}
+                          title="全仓模式未返回面板杠杆，回报率 (ROE) 按默认 10x 估算"
+                        >
+                          全仓 (按10x估ROE)
+                        </span>
+                      )}
                     </td>
                     <td className="num-col" style={{ color: pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
                       {pos.side === 'Long' ? '+' : '-'}
@@ -967,7 +974,7 @@ export function LeadTraderDetailView({
                       {isFiniteNumber(pos.unrealized_pnl)
                         ? `${isDisplayNonNegative(pos.unrealized_pnl, 2) ? '+' : ''}${formatUsd(pos.unrealized_pnl)} USDT`
                         : '--'}{' '}
-                      ({formatSignedPct(pos.roe_pct, 1)})
+                      ({formatSignedPct(pos.roe_pct, 2)})
                     </td>
                   </tr>
                 ))}

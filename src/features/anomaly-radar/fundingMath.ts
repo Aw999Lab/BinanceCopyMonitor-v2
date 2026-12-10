@@ -7,32 +7,37 @@ export interface FundingRateVisualMeta {
 }
 
 /**
- * Classify funding rate into trader-semantic color & concise caption:
- * - [-0.01%, +0.02%]: normal neutral range -> primary text (avoid false red/bear alarm)
- * - (+0.02%, +0.05%): elevated long crowding -> amber hint
- * - >= +0.05%: extreme long crowding -> emphasize warning
- * - < -0.01%: negative short-pays-long -> buy/bullish green
+ * Classify funding rate into trader-semantic color & concise caption, normalized
+ * to an 8h-equivalent settlement rate so 1h/4h high-frequency contracts use the
+ * same annualized crowding thresholds:
+ * - [-0.01%, +0.02%] (8h equiv): normal neutral range -> primary text
+ * - (+0.02%, +0.05%) (8h equiv): elevated long crowding -> amber hint
+ * - >= +0.05% (8h equiv): extreme long crowding -> emphasize warning
+ * - < -0.01% (8h equiv): negative short-pays-long -> buy/bullish green
  */
 export function getFundingRateVisualMeta(
   fundingRatePct?: number | null,
+  fundingIntervalHours?: number | null,
 ): FundingRateVisualMeta {
   if (typeof fundingRatePct !== 'number' || !Number.isFinite(fundingRatePct)) {
     return { color: 'var(--color-PrimaryText)', label: '', isExtreme: false };
   }
-  if (fundingRatePct >= 0.05) {
+  const hours = sanitizeFundingIntervalHours(fundingIntervalHours);
+  const equiv8hRatePct = fundingRatePct * (DEFAULT_FUNDING_INTERVAL_HOURS / hours);
+  if (equiv8hRatePct >= 0.05) {
     return { color: 'var(--color-EmphasizeText)', label: '极端多头拥挤', isExtreme: true };
   }
-  if (fundingRatePct > 0.02) {
+  if (equiv8hRatePct > 0.02) {
     return { color: 'var(--color-PrimaryYellow)', label: '多头偏拥挤', isExtreme: false };
   }
-  if (fundingRatePct < -0.01) {
-    return { color: 'var(--color-Buy)', label: '空头付费', isExtreme: fundingRatePct <= -0.05 };
+  if (equiv8hRatePct < -0.01) {
+    return { color: 'var(--color-Buy)', label: '空头付费', isExtreme: equiv8hRatePct <= -0.05 };
   }
   return { color: 'var(--color-PrimaryText)', label: '常规中性', isExtreme: false };
 }
 
 export function sanitizeFundingIntervalHours(hours?: number | null): number {
-  if (typeof hours !== 'number' || !Number.isFinite(hours) || hours <= 0 || hours > 24) {
+  if (typeof hours !== 'number' || !Number.isFinite(hours) || hours < 1 || hours > 24) {
     return DEFAULT_FUNDING_INTERVAL_HOURS;
   }
   return Math.floor(hours);

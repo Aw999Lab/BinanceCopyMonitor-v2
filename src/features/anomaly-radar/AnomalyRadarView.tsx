@@ -44,6 +44,7 @@ import {
 import {
   formatFixed,
   formatPct,
+  formatSignedPct as formatBaseSignedPct,
   formatSmartPrice,
   formatTimeZh,
   isDisplayNegative,
@@ -199,7 +200,6 @@ function FundingLeaderboardCard({
               const annualizedVal = hasRate
                 ? computeAnnualizedFundingPct(item.funding_rate_pct, item.funding_interval_hours)
                 : Number.NaN;
-              const annualized = formatFixed(annualizedVal, 1);
               return (
                 <tr
                   key={item.symbol}
@@ -227,7 +227,7 @@ function FundingLeaderboardCard({
                   <td
                     className="num-col"
                     style={{
-                      color: getFundingRateVisualMeta(item.funding_rate_pct).color,
+                      color: getFundingRateVisualMeta(item.funding_rate_pct, item.funding_interval_hours).color,
                       fontWeight: 600,
                     }}
                   >
@@ -237,7 +237,7 @@ function FundingLeaderboardCard({
                   </td>
                   <td className="num-col">
                     {isFiniteNumber(annualizedVal)
-                      ? `${isDisplayNonNegative(annualizedVal, 1) ? '+' : ''}${annualized}%`
+                      ? formatBaseSignedPct(annualizedVal, 1)
                       : '--'}
                   </td>
                   {onJumpToFuturesChart && (
@@ -1190,8 +1190,8 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
     [overview],
   );
   const fundingMeta = useMemo(
-    () => getFundingRateVisualMeta(overview?.funding_rate_pct),
-    [overview?.funding_rate_pct],
+    () => getFundingRateVisualMeta(overview?.funding_rate_pct, overview?.funding_interval_hours),
+    [overview?.funding_rate_pct, overview?.funding_interval_hours],
   );
   const liqBandDecimals = useMemo(() => {
     const anchorRef =
@@ -1631,7 +1631,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
               <span style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
                 折合年化{' '}
                 {overview && isFiniteNumber(overview.funding_rate_pct)
-                  ? formatPct(
+                  ? formatBaseSignedPct(
                       computeAnnualizedFundingPct(
                         overview.funding_rate_pct,
                         overview.funding_interval_hours,

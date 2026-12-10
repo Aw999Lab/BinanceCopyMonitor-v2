@@ -252,10 +252,80 @@ export function quantizeToStep(value: number, step: number, precision: number): 
   return res;
 }
 
+export interface FrontendCopySizingInput extends CopySizingInput {
+  /** Distinguishes a selected 0-margin flat benchmark trader from having no benchmark selected. */
+  has_selected_benchmark?: boolean;
+}
+
+export interface BenchmarkSymbolPositionSummary {
+  legs: TraderPosition[];
+  primaryPos: TraderPosition | undefined;
+  isHedge: boolean;
+  grossNotionalUsdt: number | null;
+  netNotionalUsdt: number | null;
+  netSide: 'Long' | 'Short' | 'Flat' | null;
+}
+
+/**
+ * Aggregates one or more positions (including Hedge-mode Long+Short legs) for
+ * a single symbol into gross/net notional exposure and dominant leg metadata.
+ */
+export function summarizeBenchmarkSymbolPositions(
+  positions: readonly TraderPosition[] | undefined,
+  symbol: string,
+  refPrice: number,
+): BenchmarkSymbolPositionSummary {
+  const symUpper = symbol.trim().toUpperCase();
+  const legs = (positions ?? []).filter((p) => p.symbol.trim().toUpperCase() === symUpper);
+  if (legs.length === 0) {
+    return {
+      legs: [],
+      primaryPos: undefined,
+      isHedge: false,
+      grossNotionalUsdt: null,
+      netNotionalUsdt: null,
+      netSide: null,
+    };
+  }
+  const hasRef = Number.isFinite(refPrice) && refPrice > 0;
+  let primaryPos = legs[0];
+  let bestNotional = -1;
+  let grossNotional = 0;
+  let signedQty = 0;
+  for (const leg of legs) {
+    const absQty = Number.isFinite(leg.qty) ? Math.abs(leg.qty) : 0;
+    const legPrice = hasRef ? refPrice : Number.isFinite(leg.mark_price) && leg.mark_price > 0 ? leg.mark_price : 0;
+    const legNotional = legPrice > 0 ? computeFuturesNotionalUsdt(symUpper, legPrice, absQty) : absQty;
+    if (legNotional > bestNotional) {
+      bestNotional = legNotional;
+      primaryPos = leg;
+    }
+    if (hasRef) {
+      grossNotional += computeFuturesNotionalUsdt(symUpper, refPrice, absQty);
+    }
+    signedQty += leg.side === 'Long' ? absQty : -absQty;
+  }
+  const isHedge =
+    legs.length > 1 &&
+    legs.some((l) => l.side === 'Long') &&
+    legs.some((l) => l.side === 'Short');
+  const netSide: 'Long' | 'Short' | 'Flat' =
+    Math.abs(signedQty) <= 1e-12 ? 'Flat' : signedQty > 0 ? 'Long' : 'Short';
+  return {
+    legs,
+    primaryPos,
+    isHedge: isHedge || legs.length > 1,
+    grossNotionalUsdt: hasRef && grossNotional > 0 ? grossNotional : null,
+    netNotionalUsdt: hasRef ? computeFuturesNotionalUsdt(symUpper, refPrice, Math.abs(signedQty)) : null,
+    netSide,
+  };
+}
+
 /**
  * Computes the benchmark trader's effective leverage for a single symbol
  * (`position_notional / margin_balance`), returning `null` when position notional
- * or margin balance is unavailable or non-positive.
+ * is unavailable/non-positive or margin balance is `<= 1.0` USDT (aligning with
+ * Rust `compute_three_tier_leverage` house-money `∞` protection).
  */
 export function computeSymbolEffectiveLeverage(
   positionNotionalUsdt: number | null,
@@ -266,7 +336,7 @@ export function computeSymbolEffectiveLeverage(
     !Number.isFinite(positionNotionalUsdt) ||
     positionNotionalUsdt <= 0 ||
     !Number.isFinite(marginBalanceUsdt) ||
-    marginBalanceUsdt <= 0
+    marginBalanceUsdt <= 1.0
   ) {
     return null;
   }
@@ -274,7 +344,7 @@ export function computeSymbolEffectiveLeverage(
 }
 
 export function calculateCopySizing(
-  input: CopySizingInput,
+  input: FrontendCopySizingInput,
   spec: SymbolTradeSpec,
 ): CopySizingResult {
   const invalidResult = (warning: string): CopySizingResult => ({
@@ -311,6 +381,7 @@ export function calculateCopySizing(
 
   const hasValidTraderMargin =
     Number.isFinite(input.trader_margin_balance_usdt) && input.trader_margin_balance_usdt > 0;
+  const hasUltraLowEquityMargin = hasValidTraderMargin && input.trader_margin_balance_usdt <= 1.0;
   const symbolEffLev = computeSymbolEffectiveLeverage(
     input.trader_position_notional_usdt,
     input.trader_margin_balance_usdt,
@@ -321,10 +392,13 @@ export function calculateCopySizing(
   } else if (
     input.trader_position_notional_usdt !== null &&
     Number.isFinite(input.trader_position_notional_usdt) &&
-    input.trader_position_notional_usdt > 0 &&
-    !hasValidTraderMargin
+    input.trader_position_notional_usdt > 0
   ) {
-    return invalidResult('对标带单员保证金余额无效，无法计算本币等效杠杆');
+    if (!hasValidTraderMargin) {
+      return invalidResult('对标带单员保证金余额无效，无法计算本币等效杠杆');
+    }
+    // House-money / ultra-low equity (0 < margin <= 1.0): align with Rust `∞` conservative 1.00x cap.
+    targetLeverage = hasUltraLowEquityMargin ? 1 : input.trader_effective_leverage;
   } else if (
     !Number.isFinite(input.trader_effective_leverage) ||
     input.trader_effective_leverage < 0
@@ -332,7 +406,7 @@ export function calculateCopySizing(
     return invalidResult('对标带单员有效杠杆无效，请刷新带单员快照后重试');
   } else if (input.trader_effective_leverage > 0) {
     targetLeverage = input.trader_effective_leverage;
-  } else if (hasValidTraderMargin) {
+  } else if (hasValidTraderMargin || input.has_selected_benchmark) {
     return invalidResult('对标带单员当前空仓（有效杠杆 0.00x），暂不建议跟随开仓');
   } else {
     targetLeverage = 1;
