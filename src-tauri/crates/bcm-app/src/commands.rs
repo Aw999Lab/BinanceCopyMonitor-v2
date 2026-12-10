@@ -6019,7 +6019,9 @@ impl AppCoreState {
                             }
                             if !cand.audit.passed
                                 || cand.score < live_cfg.min_score
+                                || !cand.liquidity_usd.is_finite()
                                 || cand.liquidity_usd < live_cfg.min_liquidity_usd
+                                || !cand.fdv_usd.is_finite()
                                 || cand.fdv_usd < live_cfg.min_fdv_usd
                                 || cand.fdv_usd > live_cfg.max_fdv_usd
                             {
