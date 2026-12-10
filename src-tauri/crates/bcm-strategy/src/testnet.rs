@@ -1302,31 +1302,67 @@ pub fn sanitize_client_order_id(raw: &str) -> String {
     clean.chars().take(36).collect()
 }
 
-fn quantize_tp_price(tp_price: f64, side: PositionSideLabel, spec: &SymbolTradeSpec) -> f64 {
-    if !tp_price.is_finite() || tp_price <= 0.0 {
+fn quantize_directional_price(
+    price: f64,
+    side: PositionSideLabel,
+    spec: &SymbolTradeSpec,
+) -> f64 {
+    if !price.is_finite() || price <= 0.0 {
         return 0.0;
     }
     let prec = effective_precision(spec.tick_size, spec.price_precision);
     let factor = 10_f64.powi(prec as i32);
     if !spec.tick_size.is_finite() || spec.tick_size <= 0.0 {
         return match side {
-            PositionSideLabel::Long => (tp_price * factor).floor() / factor,
-            PositionSideLabel::Short => (tp_price * factor).ceil() / factor,
+            PositionSideLabel::Long => (price * factor).floor() / factor,
+            PositionSideLabel::Short => (price * factor).ceil() / factor,
         };
     }
-    let steps = match side {
-        PositionSideLabel::Long => ((tp_price / spec.tick_size) + 1e-12).floor(),
-        PositionSideLabel::Short => ((tp_price / spec.tick_size) - 1e-12).ceil(),
+    let ratio = price / spec.tick_size;
+    if !ratio.is_finite() {
+        return 0.0;
+    }
+    let tol = (ratio * 1e-13).clamp(1e-12, 0.25);
+    let mut steps = match side {
+        PositionSideLabel::Long => (ratio + tol).floor(),
+        PositionSideLabel::Short => (ratio - tol).ceil(),
     };
-    let quantized = steps * spec.tick_size;
-    (quantized * factor).round() / factor
+    let round_steps = |s: f64| -> f64 {
+        let q = s * spec.tick_size;
+        if !q.is_finite() {
+            return 0.0;
+        }
+        let scaled = q * factor;
+        if scaled.is_finite() {
+            scaled.round() / factor
+        } else {
+            q
+        }
+    };
+    let mut res = round_steps(steps);
+    match side {
+        PositionSideLabel::Long if res > price && steps > 0.0 => {
+            steps -= 1.0;
+            res = round_steps(steps);
+        }
+        PositionSideLabel::Short if res < price => {
+            steps += 1.0;
+            res = round_steps(steps);
+        }
+        _ => {}
+    }
+    res
+}
+
+fn quantize_tp_price(tp_price: f64, side: PositionSideLabel, spec: &SymbolTradeSpec) -> f64 {
+    quantize_directional_price(tp_price, side, spec)
 }
 
 fn format_with_precision(val: f64, precision: u32) -> String {
     if !val.is_finite() {
         return "0".to_string();
     }
-    format!("{val:.prec$}", prec = precision.min(8) as usize)
+    format!("{val:.prec$}", prec = precision.min(10) as usize)
 }
 
 fn format_raw_trimmed(val: f64) -> String {
@@ -1355,23 +1391,7 @@ fn format_close_qty(raw_qty: f64, known_spec: Option<&SymbolTradeSpec>) -> Strin
 }
 
 fn quantize_stop_price(stop_price: f64, side: PositionSideLabel, spec: &SymbolTradeSpec) -> f64 {
-    if !stop_price.is_finite() || stop_price <= 0.0 {
-        return 0.0;
-    }
-    let prec = effective_precision(spec.tick_size, spec.price_precision);
-    let factor = 10_f64.powi(prec as i32);
-    if !spec.tick_size.is_finite() || spec.tick_size <= 0.0 {
-        return match side {
-            PositionSideLabel::Long => (stop_price * factor).floor() / factor,
-            PositionSideLabel::Short => (stop_price * factor).ceil() / factor,
-        };
-    }
-    let steps = match side {
-        PositionSideLabel::Long => ((stop_price / spec.tick_size) + 1e-12).floor(),
-        PositionSideLabel::Short => ((stop_price / spec.tick_size) - 1e-12).ceil(),
-    };
-    let quantized = steps * spec.tick_size;
-    (quantized * factor).round() / factor
+    quantize_directional_price(stop_price, side, spec)
 }
 
 fn parse_num(v: &Value) -> Option<f64> {
@@ -2269,6 +2289,21 @@ mod tests {
         assert!(
             recorded.iter().filter(|l| l.contains("POST /fapi/v1/order")).all(|l| l.contains("positionSide=LONG") && !l.contains("reduceOnly=")),
             "Hedge Mode orders must send positionSide=LONG and never reduceOnly=true: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn test_quantize_stop_and_tp_price_scale_tolerance_288() {
+        let btc = default_symbol_trade_spec("BTCUSDT");
+        let long_stop = quantize_stop_price(96420.2, PositionSideLabel::Long, &btc);
+        assert!(
+            (long_stop - 96420.2).abs() < 1e-9,
+            "96420.2 on 0.1 tick must not slip down 1 tick, got {long_stop}"
+        );
+        let short_stop = quantize_stop_price(96420.3, PositionSideLabel::Short, &btc);
+        assert!(
+            (short_stop - 96420.3).abs() < 1e-9,
+            "96420.3 on 0.1 tick must not slip up 1 tick, got {short_stop}"
         );
     }
 }

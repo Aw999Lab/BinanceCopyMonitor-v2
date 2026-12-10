@@ -8146,6 +8146,7 @@ mod tests {
                 opened_at_ms: 1_000,
                 entry_fee_usdt: 0.5,
                 opened_bar_open_time_ms: None,
+                ..Default::default()
             });
         }
 
@@ -8280,6 +8281,7 @@ mod tests {
                 opened_at_ms: 1_000,
                 entry_fee_usdt: 0.5,
                 opened_bar_open_time_ms: None,
+                ..Default::default()
             });
         }
         state

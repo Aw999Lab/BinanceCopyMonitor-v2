@@ -1,6 +1,6 @@
 use crate::risk::{EventCatalystConfig, RiskGuard, StrategyPreset, StrategyRiskConfig};
 use crate::strategies::{
-    evaluate_signal_with_indicators, PrecomputedIndicators, SignalAction,
+    evaluate_signal_with_indicators_and_mode, PrecomputedIndicators, SignalAction,
 };
 use bcm_core::{
     default_symbol_trade_spec, effective_precision, quantize_to_step, KlineBar, PositionSideLabel,
@@ -12,6 +12,8 @@ use ts_rs::TS;
 
 const TAKER_FEE_RATE: f64 = 0.0005;
 const SLIPPAGE_RATE: f64 = 0.0003;
+pub const FUNDING_RATE_8H: f64 = 0.0001;
+pub const FUNDING_INTERVAL_MS: i64 = 28_800_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
@@ -101,10 +103,13 @@ struct OpenBacktestPos {
     qty: f64,
     margin_used: f64,
     entry_fee_usdt: f64,
+    funding_fee_usdt: f64,
+    last_funding_bucket: i64,
     liq_price: f64,
     partial_taken: bool,
     pyramid_count: u32,
     opened_at_ms: i64,
+    entry_mode: Option<StrategyPreset>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -222,11 +227,14 @@ fn compute_pyramid_fill_totals(
     if !total_qty.is_finite() || total_qty <= 0.0 {
         return None;
     }
-    let actual_add_qty = if prev_qty > 0.0 && total_qty > prev_qty {
+    let actual_add_qty = if prev_qty > 0.0 {
         total_qty - prev_qty
     } else {
-        add_qty
+        total_qty
     };
+    if !actual_add_qty.is_finite() || actual_add_qty <= 0.0 {
+        return None;
+    }
     let next_entry = (prev_entry * prev_qty + add_price * actual_add_qty) / total_qty;
     if !next_entry.is_finite() || next_entry <= 0.0 {
         return None;
@@ -258,7 +266,12 @@ fn settle_backtest_trade(
         } else {
             0.0
         };
-        (-(margin_released + safe_entry_fee), -margin_released, safe_entry_fee)
+        let collateral_wiped = (*cash + margin_released).max(margin_released);
+        (
+            -(collateral_wiped + safe_entry_fee),
+            -collateral_wiped,
+            safe_entry_fee,
+        )
     } else {
         let s = compute_trade_settlement(side, entry_price, exit_price, qty, entry_fee_usdt);
         (s.net_pnl_usdt, s.cash_delta_pnl_usdt, s.total_fee_usdt)
@@ -365,9 +378,35 @@ pub fn run_backtest_with_spec_and_event(
             circuit_locked_day = None;
         }
 
-        // 1. Check exits conservatively on current bar (Liquidation -> Stop-Loss -> Partial 2R TP / Full TP)
+        // 1. Apply 8h UTC funding cost (00:00 / 08:00 / 16:00 UTC) and check exits conservatively
         let mut exited_this_bar = false;
         if let Some(mut pos) = open_pos.take() {
+            let cur_funding_bucket = bar.close_time_ms / FUNDING_INTERVAL_MS;
+            if bar.close_time_ms > 0 && cur_funding_bucket > pos.last_funding_bucket {
+                let periods = (cur_funding_bucket - pos.last_funding_bucket).clamp(0, 90);
+                let ref_px = if bar.open.is_finite() && bar.open > 0.0 {
+                    bar.open
+                } else {
+                    bar.close
+                };
+                let raw_funding = ref_px * pos.qty * FUNDING_RATE_8H * (periods as f64);
+                if raw_funding.is_finite() && raw_funding > 0.0 {
+                    let paid_cash = raw_funding.min(cash.max(0.0));
+                    cash = (cash - paid_cash).max(0.0);
+                    let rem = (raw_funding - paid_cash).max(0.0);
+                    let paid_margin = rem.min(pos.margin_used.max(0.0));
+                    pos.margin_used = (pos.margin_used - paid_margin).max(0.0);
+                    pos.funding_fee_usdt += paid_cash + paid_margin;
+                }
+                pos.last_funding_bucket = cur_funding_bucket;
+                pos.liq_price = RiskGuard::estimate_cross_liq_price(
+                    pos.side,
+                    pos.qty,
+                    pos.entry_price,
+                    cash + pos.margin_used,
+                )
+                .unwrap_or(pos.liq_price);
+            }
             let mut closed_reason: Option<(f64, &str, bool)> = None;
             let hit_liq = pos.liq_price.is_finite()
                 && pos.liq_price > 0.0
@@ -420,6 +459,7 @@ pub fn run_backtest_with_spec_and_event(
                             let half_frac = (half_qty / pos.qty).clamp(0.0, 1.0);
                             let half_margin = pos.margin_used * half_frac;
                             let half_entry_fee = pos.entry_fee_usdt * half_frac;
+                            let half_funding_fee = pos.funding_fee_usdt * half_frac;
                             let fill_2r = match pos.side {
                                 PositionSideLabel::Long => {
                                     if bar.open.is_finite() && bar.open >= target_2r {
@@ -451,7 +491,7 @@ pub fn run_backtest_with_spec_and_event(
                                 exit_px,
                                 half_qty,
                                 half_margin,
-                                half_entry_fee,
+                                half_entry_fee + half_funding_fee,
                                 pos.opened_at_ms,
                                 bar.close_time_ms,
                                 "2R 减半保本",
@@ -460,15 +500,15 @@ pub fn run_backtest_with_spec_and_event(
                             pos.qty = remaining_qty;
                             pos.margin_used -= half_margin;
                             pos.entry_fee_usdt -= half_entry_fee;
+                            pos.funding_fee_usdt -= half_funding_fee;
                             pos.partial_taken = true;
                             pos.stop_price =
                                 ratchet_breakeven_stop(pos.side, pos.stop_price, pos.entry_price);
-                            pos.liq_price = RiskGuard::estimate_liq_price(
-                                &sym,
+                            pos.liq_price = RiskGuard::estimate_cross_liq_price(
                                 pos.side,
                                 pos.qty,
                                 pos.entry_price,
-                                risk.max_leverage,
+                                cash + pos.margin_used,
                             )
                             .unwrap_or(pos.liq_price);
                         }
@@ -516,7 +556,7 @@ pub fn run_backtest_with_spec_and_event(
                     exit_px,
                     pos.qty,
                     pos.margin_used,
-                    pos.entry_fee_usdt,
+                    pos.entry_fee_usdt + pos.funding_fee_usdt,
                     pos.opened_at_ms,
                     bar.close_time_ms,
                     reason,
@@ -553,7 +593,7 @@ pub fn run_backtest_with_spec_and_event(
                     exit_px,
                     pos.qty,
                     pos.margin_used,
-                    pos.entry_fee_usdt,
+                    pos.entry_fee_usdt + pos.funding_fee_usdt,
                     pos.opened_at_ms,
                     bar.close_time_ms,
                     "日内回撤熔断平仓",
@@ -575,12 +615,13 @@ pub fn run_backtest_with_spec_and_event(
                 })
                 .unwrap_or(0.0);
 
-            let sig = evaluate_signal_with_indicators(
+            let sig = evaluate_signal_with_indicators_and_mode(
                 preset,
                 bars,
                 i,
                 &precomputed,
                 open_pos.as_ref().map(|p| p.side),
+                open_pos.as_ref().and_then(|p| p.entry_mode),
                 unrealized_r,
                 open_pos.as_ref().map(|p| p.pyramid_count).unwrap_or(0),
                 event_cfg,
@@ -602,7 +643,7 @@ pub fn run_backtest_with_spec_and_event(
                             exit_px,
                             pos.qty,
                             pos.margin_used,
-                            pos.entry_fee_usdt,
+                            pos.entry_fee_usdt + pos.funding_fee_usdt,
                             pos.opened_at_ms,
                             bar.close_time_ms,
                             sig.reason,
@@ -641,6 +682,7 @@ pub fn run_backtest_with_spec_and_event(
                                         let actual_add_margin =
                                             (actual_add_qty * entry_px) / (risk.max_leverage.max(1) as f64);
                                         if cash >= actual_add_margin + open_fee {
+                                            cash -= actual_add_margin + open_fee;
                                             pos.entry_price = next_entry;
                                             pos.qty = total_qty;
                                             pos.margin_used += actual_add_margin;
@@ -651,16 +693,14 @@ pub fn run_backtest_with_spec_and_event(
                                             };
                                             // Clear/update fixed take-profit cap on pyramid add-on so compounded trend runs via trailing stop / MA exit
                                             pos.take_profit = sig.take_profit_price;
-                                            pos.liq_price = RiskGuard::estimate_liq_price(
-                                                &sym,
+                                            pos.liq_price = RiskGuard::estimate_cross_liq_price(
                                                 pos.side,
                                                 pos.qty,
                                                 pos.entry_price,
-                                                risk.max_leverage,
+                                                cash + pos.margin_used,
                                             )
                                             .unwrap_or(pos.liq_price);
                                             pos.pyramid_count += 1;
-                                            cash -= actual_add_margin + open_fee;
                                         }
                                     }
                                 }
@@ -691,12 +731,11 @@ pub fn run_backtest_with_spec_and_event(
                                 let open_fee = entry_px * qty * TAKER_FEE_RATE;
                                 if cash >= margin_used + open_fee {
                                     cash -= margin_used + open_fee;
-                                    let liq_price = RiskGuard::estimate_liq_price(
-                                        &sym,
+                                    let liq_price = RiskGuard::estimate_cross_liq_price(
                                         side,
                                         qty,
                                         entry_px,
-                                        risk.max_leverage,
+                                        cash + margin_used,
                                     )
                                     .unwrap_or(0.0);
                                     open_pos = Some(OpenBacktestPos {
@@ -708,10 +747,17 @@ pub fn run_backtest_with_spec_and_event(
                                         qty,
                                         margin_used,
                                         entry_fee_usdt: open_fee,
+                                        funding_fee_usdt: 0.0,
+                                        last_funding_bucket: if bar.close_time_ms > 0 {
+                                            bar.close_time_ms / FUNDING_INTERVAL_MS
+                                        } else {
+                                            0
+                                        },
                                         liq_price,
                                         partial_taken: false,
                                         pyramid_count: 0,
                                         opened_at_ms: bar.close_time_ms,
+                                        entry_mode: sig.sub_mode,
                                     });
                                 }
                             }
@@ -775,7 +821,7 @@ pub fn run_backtest_with_spec_and_event(
             exit_px,
             pos.qty,
             pos.margin_used,
-            pos.entry_fee_usdt,
+            pos.entry_fee_usdt + pos.funding_fee_usdt,
             pos.opened_at_ms,
             last_bar.close_time_ms,
             "回测期末结算",
@@ -1516,6 +1562,103 @@ mod tests {
             rep.trades[0].exit_price <= 112.0,
             "gap open below stop must fill near bar.open (112.0), got {}",
             rep.trades[0].exit_price
+        );
+    }
+
+    #[test]
+    fn test_regime_adaptive_submode_and_cross_margin_and_funding_355() {
+        // 1) compute_pyramid_fill_totals must return None when quantized delta <= 0
+        assert_eq!(
+            compute_pyramid_fill_totals(100.0, 1.0, 110.0, 0.2, 1.0, 0),
+            None,
+            "zero quantized add delta must return None instead of inflating entry price"
+        );
+
+        // 2) RegimeAdaptive: open in Trending -> next bar ExtremeVolatility (>4% ATR) above bb_mid
+        //    must NOT falsely exit via MeanReversion "回归布林中轨止盈平仓"
+        let mut bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            bars.push(make_bar(i * 3_600_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        // Bar 55: breakout Long @ 121.0 (Trending)
+        bars.push(make_bar(55 * 3_600_000, 114.5, 121.5, 114.2, 121.0));
+        // Bar 56: wide high/low bar (>4% ATR -> ExtremeVolatility) staying safely above stop (~117) and above bb_mid (~110)
+        bars.push(make_bar(56 * 3_600_000, 121.0, 124.0, 119.0, 121.5));
+        let rep_ra = run_backtest(
+            "BTCUSDT",
+            "1h",
+            StrategyPreset::RegimeAdaptive,
+            &bars,
+            &StrategyRiskConfig::default(),
+        );
+        assert!(
+            !rep_ra.trades.iter().any(|t| t.close_reason.contains("回归布林中轨")),
+            "RegimeAdaptive breakout Long must not immediately exit via MeanReversion bb_mid rule on regime flip: {:?}",
+            rep_ra.trades
+        );
+
+        // 3) Cross-margin wide-stop altcoin (20x max_leverage, 1% risk, 1000U equity) must NOT phantom-liquidate before stop-loss
+        let mut wide_bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 2 == 0 { -0.6 } else { 0.8 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            wide_bars.push(make_bar(i * 3_600_000, p, p + 6.0, p - 6.0, p));
+        }
+        // Breakout at 132.0 with ATR ~7.0 -> stop ~118.0 (-10.6%), whereas 20x isolated liq would be ~125.9 (-4.6%)
+        wide_bars.push(make_bar(55 * 3_600_000, 116.0, 133.0, 115.5, 132.0));
+        // Dip to 123.0 (below 20x isolated liq ~125.9, well above stop ~108.0) then hit stop at 106.0
+        wide_bars.push(make_bar(56 * 3_600_000, 132.0, 132.5, 123.0, 124.0));
+        wide_bars.push(make_bar(57 * 3_600_000, 124.0, 124.5, 106.0, 107.0));
+        let wide_risk = StrategyRiskConfig {
+            risk_per_trade_pct: 1.0,
+            max_leverage: 20,
+            daily_max_drawdown_pct: 25.0,
+            initial_capital_usdt: 1_000.0,
+            ..Default::default()
+        };
+        let rep_wide = run_backtest("SOLUSDT", "1h", StrategyPreset::TrendBreakout, &wide_bars, &wide_risk);
+        assert_eq!(rep_wide.liquidation_count, 0, "cross-margin funded account must not phantom-liquidate before wide stop: {:?}", rep_wide.trades);
+        assert!(
+            rep_wide.trades.iter().any(|t| t.close_reason.contains("止损")),
+            "expected stop-loss exit instead of liquidation: {:?}",
+            rep_wide.trades
+        );
+
+        // 4) 8h UTC funding cost (00:00 / 08:00 / 16:00) is charged across multi-day TrendBreakout hold
+        let mut fund_bars = Vec::new();
+        for i in 0..55 {
+            let wave = if i % 3 == 0 { -0.7 } else { 0.35 };
+            let p = 100.0 + (i as f64) * 0.25 + wave;
+            fund_bars.push(make_bar(i * 3_600_000, p - 0.3, p + 0.6, p - 0.6, p));
+        }
+        // Bar 55 (55h UTC): opens Long, then holds 48 hours (6 funding boundaries) flat above entry/stop
+        fund_bars.push(make_bar(55 * 3_600_000, 114.5, 121.5, 114.2, 121.0));
+        for k in 56..104 {
+            fund_bars.push(make_bar(k * 3_600_000, 121.0, 121.2, 120.8, 121.0));
+        }
+        let rep_fund = run_backtest(
+            "BTCUSDT",
+            "1h",
+            StrategyPreset::TrendBreakout,
+            &fund_bars,
+            &StrategyRiskConfig::default(),
+        );
+        assert_eq!(rep_fund.trades.len(), 1);
+        let t = &rep_fund.trades[0];
+        let rt_trade_fee = (t.entry_price + t.exit_price) * t.qty * TAKER_FEE_RATE;
+        assert!(
+            t.fee_usdt > rt_trade_fee + 0.05,
+            "multi-day hold must include 8h funding fees on top of round-trip taker fees ({} vs rt={})",
+            t.fee_usdt,
+            rt_trade_fee
+        );
+        let eq_delta = rep_fund.final_equity_usdt - rep_fund.initial_capital_usdt;
+        assert!(
+            (eq_delta - t.pnl_usdt).abs() <= 0.05,
+            "equity delta ({eq_delta}) must reconcile with pnl_usdt ({})",
+            t.pnl_usdt
         );
     }
 }

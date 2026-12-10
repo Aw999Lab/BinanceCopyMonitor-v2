@@ -329,6 +329,7 @@ mod tests {
             take_profit_price: Some(110.0),
             regime: MarketRegime::Trending,
             reason: "breakout".into(),
+            sub_mode: Some(StrategyPreset::TrendBreakout),
         };
         let verdict = evaluate_with_ai(&cfg, Some("sk-test"), "BTCUSDT", StrategyPreset::RegimeAdaptive, &sig, 100.0).await;
         assert_eq!(verdict.decision, AiDecision::ReduceHalf);
@@ -348,6 +349,7 @@ mod tests {
             take_profit_price: Some(110.0),
             regime: MarketRegime::Trending,
             reason: "breakout".into(),
+            sub_mode: Some(StrategyPreset::TrendBreakout),
         };
 
         // 1. Non-loopback plaintext HTTP endpoint must be blocked before sending bearer token

@@ -1070,7 +1070,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
             <div>
               <h2 style={{ fontSize: 15, fontWeight: 700, margin: 0 }}>1. 五套策略历史回测横向对比（实盘 K 线 · 含双边手续费与滑点）</h2>
             <div style={{ fontSize: 12, color: 'var(--color-TertiaryText)', marginTop: 2 }}>
-              真实扣除双边 0.05% 吃单费与 0.03% 滑点（未计入永续合约资金费率），优先模拟强平/止损与 2R 减半保本，直观对比高收益滚仓实验与低回撤稳健方案的真实胜率与爆仓率。
+              真实扣除双边 0.05% 吃单费、0.03% 滑点与每 8 小时 0.01% 默认资金费率成本，优先模拟强平/止损与 2R 减半保本，直观对比高收益滚仓实验与低回撤稳健方案的真实胜率与爆仓率。
             </div>
             {(lastBacktestRisk ?? draftConfig?.risk ?? state?.config.risk) && (() => {
               const refRisk = lastBacktestRisk ?? draftConfig?.risk ?? state!.config.risk;

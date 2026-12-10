@@ -158,20 +158,54 @@ export const MAX_COPY_CAPITAL_USDT = 1_000_000_000;
 export const MAX_COPY_RATIO = 100;
 export const MAX_STOP_LOSS_PCT = 100;
 
+export function decimalsFromStep(step: number): number {
+  if (!Number.isFinite(step) || step <= 0) return 0;
+  if (step < 1e-12) {
+    const expStr = step.toExponential(6);
+    const parts = expStr.split('e');
+    if (parts.length === 2) {
+      const exp = Number.parseInt(parts[1], 10);
+      if (Number.isFinite(exp)) {
+        const dotIdx = parts[0].indexOf('.');
+        const fracLen =
+          dotIdx === -1 ? 0 : parts[0].slice(dotIdx + 1).replace(/0+$/, '').length;
+        return Math.max(0, fracLen - exp);
+      }
+    }
+  }
+  const s = step.toFixed(12);
+  const dotIdx = s.indexOf('.');
+  if (dotIdx === -1) return 0;
+  return s.slice(dotIdx + 1).replace(/0+$/, '').length;
+}
+
 export function quantizeToStep(value: number, step: number, precision: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
-  const factor = 10 ** Math.min(10, Math.max(0, precision));
+  const effPrec = Math.min(
+    10,
+    Math.max(0, Math.floor(Number.isFinite(precision) ? precision : 0), decimalsFromStep(step)),
+  );
+  const factor = 10 ** effPrec;
   if (!Number.isFinite(step) || step <= 0) {
     const scaled = value * factor;
     return Number.isFinite(scaled) ? Math.floor(scaled) / factor : Math.floor(value);
   }
   const ratio = value / step;
   if (!Number.isFinite(ratio)) return 0;
-  const steps = Math.floor(ratio + 1e-12);
-  const quantized = steps * step;
-  if (!Number.isFinite(quantized)) return 0;
-  const scaled = quantized * factor;
-  return Number.isFinite(scaled) ? Math.round(scaled) / factor : quantized;
+  const tol = Math.min(0.25, Math.max(1e-12, ratio * 1e-13));
+  let steps = Math.floor(ratio + tol);
+  const roundSteps = (s: number): number => {
+    const q = s * step;
+    if (!Number.isFinite(q)) return 0;
+    const scaled = q * factor;
+    return Number.isFinite(scaled) ? Math.round(scaled) / factor : q;
+  };
+  let res = roundSteps(steps);
+  if (res > value && steps > 0) {
+    steps -= 1;
+    res = roundSteps(steps);
+  }
+  return res;
 }
 
 /**
@@ -323,11 +357,10 @@ export function estimatePositionLiquidationPrice(
         : null;
   if (lev === null) return null;
   const mmr = 0.004;
-  const dist = Math.max(1 / lev - mmr, 0.002);
   if (pos.side === 'Long') {
-    return Math.max(0, pos.entry_price * (1 - dist));
+    return Math.max(0, pos.entry_price * ((1 - 1 / lev) / (1 - mmr)));
   }
-  return pos.entry_price * (1 + dist);
+  return Math.max(0, pos.entry_price * ((1 + 1 / lev) / (1 + mmr)));
 }
 
 export interface EntryPriceDiffEvaluation {

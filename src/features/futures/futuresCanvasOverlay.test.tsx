@@ -819,7 +819,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
       // Before fit: directional out-of-viewport indicator must appear at top edge with one-click fit button
       await waitFor(() => {
         expect(
-          screen.getByText(/↑\s*鎏渊\s+均价\s*4,600\.00\s*\/\s*强平\s*4,686\.\d+（当前视口外）/),
+          screen.getByText(/↑\s*鎏渊\s+均价\s*4,600\.00\s*\/\s*强平\s*4,685\.\d+（当前视口外）/),
         ).toBeInTheDocument();
       });
       const fitButton = screen.getByRole('button', { name: '缩放适配带单价' });
@@ -918,7 +918,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
 
       await waitFor(() => {
         expect(
-          screen.getByText(/↓\s*鎏渊\s+均价\s*2,500\.00\s*\/\s*强平\s*2,260\.00（当前视口外）/),
+          screen.getByText(/↓\s*鎏渊\s+均价\s*2,500\.00\s*\/\s*强平\s*2,259\.04（当前视口外）/),
         ).toBeInTheDocument();
       });
 
