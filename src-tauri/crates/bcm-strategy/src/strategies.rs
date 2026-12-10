@@ -392,7 +392,10 @@ fn evaluate_signal_from_values(
                     stop_price: Some(stop),
                     take_profit_price: Some(tp),
                     regime,
-                    reason: format!("突破20周期高点 ({prev_high:.2}) 且 EMA20>EMA50，ATR止损"),
+                    reason: format!(
+                        "突破20周期高点 ({}) 且 EMA20>EMA50，ATR止损",
+                        bcm_core::format_smart_price(prev_high, None, None)
+                    ),
                     sub_mode: Some(active_mode),
                 };
             }
@@ -405,7 +408,10 @@ fn evaluate_signal_from_values(
                     stop_price: Some(stop),
                     take_profit_price: Some(tp),
                     regime,
-                    reason: format!("跌破20周期低点 ({prev_low:.2}) 且 EMA20<EMA50，ATR止损"),
+                    reason: format!(
+                        "跌破20周期低点 ({}) 且 EMA20<EMA50，ATR止损",
+                        bcm_core::format_smart_price(prev_low, None, None)
+                    ),
                     sub_mode: Some(active_mode),
                 };
             }
@@ -448,7 +454,10 @@ fn evaluate_signal_from_values(
                     stop_price: Some(stop),
                     take_profit_price: Some(tp),
                     regime,
-                    reason: format!("RSI超卖 ({rsi:.1}) 触及布林下轨 ({bb_lo:.2}) 收阳拐头"),
+                    reason: format!(
+                        "RSI超卖 ({rsi:.1}) 触及布林下轨 ({}) 收阳拐头",
+                        bcm_core::format_smart_price(bb_lo, None, None)
+                    ),
                     sub_mode: Some(active_mode),
                 };
             }
@@ -462,7 +471,10 @@ fn evaluate_signal_from_values(
                     stop_price: Some(stop),
                     take_profit_price: Some(tp),
                     regime,
-                    reason: format!("RSI超买 ({rsi:.1}) 触及布林上轨 ({bb_hi:.2}) 收阴拐头"),
+                    reason: format!(
+                        "RSI超买 ({rsi:.1}) 触及布林上轨 ({}) 收阴拐头",
+                        bcm_core::format_smart_price(bb_hi, None, None)
+                    ),
                     sub_mode: Some(active_mode),
                 };
             }
@@ -992,6 +1004,41 @@ mod tests {
         assert!(
             mr_stop > 0.0 && RiskGuard::validate_stop_loss(PositionSideLabel::Long, 3.2, mr_stop).is_ok(),
             "extreme ATR MeanReversion Long stop must be clamped > 0 and < close, got {mr_stop}"
+        );
+    }
+
+    #[test]
+    fn test_issue_428_strategies_preserve_sub_cent_price_precision() {
+        // Sub-cent 1000PEPEUSDT-level bars (~0.003685) breaking 20-bar high must not display (0.00)
+        let mut bars = Vec::new();
+        for i in 0..40 {
+            let wave = if i % 2 == 0 { -0.00005 } else { 0.00006 };
+            let p = 0.0028 + (i as f64) * 0.000015 + wave;
+            bars.push(make_bar(i * 60_000, p, p + 0.00004, p - 0.00004, p));
+        }
+        for i in 40..55 {
+            let p = 0.0035 + ((i - 40) as f64) * 0.00001;
+            bars.push(make_bar(i * 60_000, p, p + 0.00004, p - 0.00004, p));
+        }
+        bars.push(make_bar(55 * 60_000, 0.00365, 0.00375, 0.00363, 0.00373));
+        let sig = evaluate_signal_at(
+            StrategyPreset::TrendBreakout,
+            &bars,
+            bars.len() - 1,
+            None,
+            0.0,
+            0,
+        );
+        assert_eq!(sig.action, SignalAction::OpenLong, "got {sig:?}");
+        assert!(
+            !sig.reason.contains("(0.00)"),
+            "sub-cent signal reason must not truncate price to 0.00: {}",
+            sig.reason
+        );
+        assert!(
+            sig.reason.contains("0.0036"),
+            "sub-cent signal reason must keep smart precision: {}",
+            sig.reason
         );
     }
 }

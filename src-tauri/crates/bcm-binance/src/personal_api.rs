@@ -202,7 +202,7 @@ impl PersonalAccountClient {
         let total_notional_usdt: f64 = positions.iter().map(|p| p.notional_usdt).sum();
         let effective_leverage = if total_notional_usdt <= 1e-8 {
             Some(0.0)
-        } else if margin_balance_usdt > 1.0 {
+        } else if margin_balance_usdt.is_finite() && margin_balance_usdt > 0.01 {
             let lev = total_notional_usdt / margin_balance_usdt;
             lev.is_finite().then_some(lev)
         } else {
@@ -434,5 +434,44 @@ mod tests {
         assert!(snap.effective_leverage.is_none());
         assert_eq!(snap.positions.len(), 1);
         assert_eq!(snap.positions[0].leverage, 20);
+    }
+
+    #[tokio::test]
+    async fn test_issue_428_personal_micro_account_effective_leverage() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/fapi/v2/positionRisk") {
+                        r#"[{"symbol":"DOGEUSDT","positionAmt":"25.0","positionSide":"LONG","markPrice":"0.20","liquidationPrice":"0"}]"#
+                    } else {
+                        r#"{"totalWalletBalance":"0.80","totalMarginBalance":"0.80","availableBalance":"0.30","totalUnrealizedProfit":"0.0","positions":[{"symbol":"DOGEUSDT","positionAmt":"25.0","positionSide":"LONG","entryPrice":"0.20","unrealizedProfit":"0.0","leverage":"10","isolated":false}]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = PersonalAccountClient::new(pool);
+        let snap = client.fetch_personal_account("k", "s").await.expect("snap");
+        assert!(
+            (snap.effective_leverage.expect("0.80 USDT margin must compute 6.25x") - 6.25).abs() < 1e-6
+        );
     }
 }

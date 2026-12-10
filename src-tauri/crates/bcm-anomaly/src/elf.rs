@@ -253,15 +253,25 @@ fn major_integer_step(symbol: &str, price: f64) -> Option<f64> {
     }
 }
 
-fn crossed_tier_boundary(symbol: &str, anchor_p: f64, price: f64) -> Option<f64> {
+fn tier_boundaries(symbol: &str) -> &'static [f64] {
     let sym = symbol.trim().to_ascii_uppercase();
-    let boundaries: &[f64] = if sym.starts_with("BTC") || sym.starts_with("ETH") {
+    if sym.starts_with("BTC") || sym.starts_with("ETH") {
         &[]
     } else if sym.starts_with("SOL") || sym.starts_with("BNB") {
         &[100.0]
     } else {
         &[10_000.0, 1_000.0, 100.0]
-    };
+    }
+}
+
+fn is_on_tier_boundary_fence(symbol: &str, price: f64) -> bool {
+    tier_boundaries(symbol)
+        .iter()
+        .any(|&b| (price - b).abs() < b * INTEGER_BREAKOUT_CONFIRM_RATIO)
+}
+
+fn crossed_tier_boundary(symbol: &str, anchor_p: f64, price: f64) -> Option<f64> {
+    let boundaries = tier_boundaries(symbol);
     if price > anchor_p {
         boundaries
             .iter()
@@ -813,8 +823,10 @@ impl ShortTermElfEngine {
                 win.samples.push_back((ts, price));
                 win.prev_price = Some(price);
                 if win.int_last_price.is_none() {
-                    let on_fence = major_integer_step(&sym, price)
-                        .is_some_and(|step| is_on_integer_fence(price, step));
+                    let on_fence = match major_integer_step(&sym, price) {
+                        Some(step) => is_on_integer_fence(price, step),
+                        None => is_on_tier_boundary_fence(&sym, price),
+                    };
                     if !on_fence {
                         win.int_last_price = Some(price);
                     }
@@ -955,90 +967,92 @@ impl ShortTermElfEngine {
             }
         }
 
-        if let Some(step) = major_integer_step(&sym, price) {
-            let on_boundary_fence = is_on_integer_fence(price, step);
+        let step_opt = major_integer_step(&sym, price);
+        let on_boundary_fence = match step_opt {
+            Some(step) => is_on_integer_fence(price, step),
+            None => is_on_tier_boundary_fence(&sym, price),
+        };
 
-            if !on_boundary_fence {
-                let anchor_opt = {
-                    let win = self.windows.entry(sym.clone()).or_default();
-                    let prev_anchor = win.int_last_price;
-                    win.int_last_price = Some(price);
-                    prev_anchor
-                };
+        if !on_boundary_fence {
+            let anchor_opt = {
+                let win = self.windows.entry(sym.clone()).or_default();
+                let prev_anchor = win.int_last_price;
+                win.int_last_price = Some(price);
+                prev_anchor
+            };
 
-                if let Some(anchor_p) = anchor_opt {
-                    let is_up = price > anchor_p;
-                    let crossed_opt =
-                        if let Some(tier_lvl) = crossed_tier_boundary(&sym, anchor_p, price) {
-                            Some(tier_lvl)
+            if let Some(anchor_p) = anchor_opt {
+                let is_up = price > anchor_p;
+                let crossed_opt =
+                    if let Some(tier_lvl) = crossed_tier_boundary(&sym, anchor_p, price) {
+                        Some(tier_lvl)
+                    } else if let Some(step) = step_opt {
+                        let prev_idx = (anchor_p / step).floor() as i64;
+                        let curr_idx = (price / step).floor() as i64;
+                        if curr_idx != prev_idx {
+                            Some(if is_up {
+                                (curr_idx as f64) * step
+                            } else {
+                                (prev_idx as f64) * step
+                            })
                         } else {
-                            let prev_idx = (anchor_p / step).floor() as i64;
-                            let curr_idx = (price / step).floor() as i64;
-                            if curr_idx != prev_idx {
-                                Some(if is_up {
-                                    (curr_idx as f64) * step
-                                } else {
-                                    (prev_idx as f64) * step
-                                })
-                            } else {
-                                None
-                            }
-                        };
-                    if let Some(crossed_level) = crossed_opt {
-                        let lvl_i64 = crossed_level.round() as i64;
-                        let int_cd_ms = cd_ms.max(INTEGER_BREAKOUT_MIN_COOLDOWN_MS);
-                        let can_emit_hysteresis = match self
-                            .integer_states
-                            .get(&sym)
-                            .and_then(|levels| levels.get(&lvl_i64))
-                        {
-                            Some(st) => {
-                                st.left_band
-                                    && ts.saturating_sub(st.last_emitted_ms) >= int_cd_ms
-                            }
-                            None => true,
-                        };
-                        let key = format!("elf:{sym}:int:{lvl_i64}");
-                        if can_emit_hysteresis && self.try_claim_cooldown(&key, ts, int_cd_ms) {
-                            self.integer_states.entry(sym.clone()).or_default().insert(
-                                lvl_i64,
-                                IntegerLevelState {
-                                    last_emitted_ms: ts,
-                                    last_seen_ms: ts,
-                                    left_band: false,
-                                },
-                            );
-                            let act = if is_up {
-                                "向上突破整数关口"
-                            } else {
-                                "向下失守整数关口"
-                            };
-                            out.push(self.build_emission(
-                                AnomalyKind::IntegerBreakout,
-                                &sym,
-                                is_up,
-                                format!(
-                                    "[短线精灵] {sym} {act} {}",
-                                    format_by_precision(crossed_level, 0)
-                                ),
-                                format!(
-                                    "最新成交价 {}",
-                                    format_smart_price(price, None, Some(&sym))
-                                ),
-                                price,
-                                None,
-                                None,
-                                false,
-                                key,
-                                ts,
-                                None,
-                            ));
+                            None
                         }
+                    } else {
+                        None
+                    };
+                if let Some(crossed_level) = crossed_opt {
+                    let lvl_i64 = crossed_level.round() as i64;
+                    let int_cd_ms = cd_ms.max(INTEGER_BREAKOUT_MIN_COOLDOWN_MS);
+                    let can_emit_hysteresis = match self
+                        .integer_states
+                        .get(&sym)
+                        .and_then(|levels| levels.get(&lvl_i64))
+                    {
+                        Some(st) => {
+                            st.left_band
+                                && ts.saturating_sub(st.last_emitted_ms) >= int_cd_ms
+                        }
+                        None => true,
+                    };
+                    let key = format!("elf:{sym}:int:{lvl_i64}");
+                    if can_emit_hysteresis && self.try_claim_cooldown(&key, ts, int_cd_ms) {
+                        self.integer_states.entry(sym.clone()).or_default().insert(
+                            lvl_i64,
+                            IntegerLevelState {
+                                last_emitted_ms: ts,
+                                last_seen_ms: ts,
+                                left_band: false,
+                            },
+                        );
+                        let act = if is_up {
+                            "向上突破整数关口"
+                        } else {
+                            "向下失守整数关口"
+                        };
+                        out.push(self.build_emission(
+                            AnomalyKind::IntegerBreakout,
+                            &sym,
+                            is_up,
+                            format!(
+                                "[短线精灵] {sym} {act} {}",
+                                format_by_precision(crossed_level, 0)
+                            ),
+                            format!(
+                                "最新成交价 {}",
+                                format_smart_price(price, None, Some(&sym))
+                            ),
+                            price,
+                            None,
+                            None,
+                            false,
+                            key,
+                            ts,
+                            None,
+                        ));
                     }
                 }
             }
-        } else if let Some(win) = self.windows.get_mut(&sym) {
-            win.int_last_price = Some(price);
         }
 
         // 4) StageExtreme (rolling 24h High / 24h Low breakout with >= 1bps confirmation)
@@ -2290,8 +2304,8 @@ mod tests {
         let cfg = AnomalyRuleConfig::default();
         let mut rules = vec![];
 
-        // 1) LTCUSDT drops from 110.5 below $100 (99.5), then rebounds to 101.0:
-        //    must NOT emit false bearish 110; must emit bullish 100.
+        // 1) LTCUSDT drops from 110.5 below $100 (99.5), then rebounds to 101.0 after 20m cooldown:
+        //    must NOT emit false bearish 110; must symmetrically emit bearish 100 then bullish 100.
         assert!(engine
             .ingest_ticker(
                 &mk_tick("LTCUSDT", 110.5, 112.0, 99.0, 1e8, 10_000),
@@ -2304,21 +2318,22 @@ mod tests {
             &cfg,
             &mut rules,
         );
-        assert!(
-            !below_100
-                .iter()
-                .any(|e| e.item.kind == AnomalyKind::IntegerBreakout),
-            "Below-$100 step=None price must not emit IntegerBreakout"
-        );
+        let down_100 = below_100
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::IntegerBreakout)
+            .expect("110.5 -> 99.5 must emit bearish IntegerBreakout at 100 (not 110)");
+        assert!(!down_100.item.is_bullish);
+        assert!(down_100.item.headline.contains("向下失守整数关口 100"));
+
         let rebound = engine.ingest_ticker(
-            &mk_tick("LTCUSDT", 101.0, 112.0, 99.0, 1.02e8, 30_000),
+            &mk_tick("LTCUSDT", 101.0, 112.0, 99.0, 1.02e8, 1_300_000),
             &cfg,
             &mut rules,
         );
         let up_100 = rebound
             .iter()
             .find(|e| e.item.kind == AnomalyKind::IntegerBreakout)
-            .expect("99.5 -> 101.0 rebound must emit bullish IntegerBreakout at 100");
+            .expect("99.5 -> 101.0 rebound after 20m cooldown must emit bullish IntegerBreakout at 100");
         assert!(up_100.item.is_bullish);
         assert!(up_100.item.headline.contains("向上突破整数关口 100"));
 
@@ -2362,6 +2377,48 @@ mod tests {
                     && e.item.is_bullish
                     && e.item.headline.contains("向上突破整数关口 100")),
             "Sub-$100 excursion must re-arm level 100 hysteresis after 20m cooldown"
+        );
+    }
+
+    #[test]
+    fn test_issue_428_aave_downward_cross_100_symmetry() {
+        let mut engine = ShortTermElfEngine::new();
+        let cfg = AnomalyRuleConfig::default();
+        let mut rules = vec![];
+
+        assert!(engine
+            .ingest_ticker(
+                &mk_tick("AAVEUSDT", 101.0, 102.0, 98.0, 1e8, 10_000),
+                &cfg,
+                &mut rules,
+            )
+            .is_empty());
+
+        // On fence just below 100 (99.995) must wait without firing or losing 101.0 anchor
+        let fence = engine.ingest_ticker(
+            &mk_tick("AAVEUSDT", 99.995, 102.0, 98.0, 1.005e8, 15_000),
+            &cfg,
+            &mut rules,
+        );
+        assert!(
+            !fence.iter().any(|e| e.item.kind == AnomalyKind::IntegerBreakout),
+            "on-fence 99.995 must not prematurely trigger"
+        );
+
+        let down = engine.ingest_ticker(
+            &mk_tick("AAVEUSDT", 98.5, 102.0, 98.0, 1.01e8, 20_000),
+            &cfg,
+            &mut rules,
+        );
+        let down_ev = down
+            .iter()
+            .find(|e| e.item.kind == AnomalyKind::IntegerBreakout)
+            .expect("AAVEUSDT 101.0 -> 98.5 must emit downward 100 IntegerBreakout");
+        assert!(!down_ev.item.is_bullish);
+        assert!(
+            down_ev.item.headline.contains("向下失守整数关口 100"),
+            "unexpected headline: {}",
+            down_ev.item.headline
         );
     }
 

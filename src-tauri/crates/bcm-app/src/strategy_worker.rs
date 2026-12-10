@@ -1655,8 +1655,12 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                             "INFO",
                             sym,
                             format!(
-                                "Testnet 实盘模拟单成交: orderId={}, stopId={}, qty={}, avgPrice={:.4}, lev={}x",
-                                r.entry_order_id, r.stop_order_id.map_or_else(|| "-".into(), |id| id.to_string()), r.executed_qty, r.avg_price, actual_lev
+                                "Testnet 实盘模拟单成交: orderId={}, stopId={}, qty={}, avgPrice={}, lev={}x",
+                                r.entry_order_id,
+                                r.stop_order_id.map_or_else(|| "-".into(), |id| id.to_string()),
+                                r.executed_qty,
+                                bcm_core::format_smart_price(r.avg_price, None, Some(sym)),
+                                actual_lev
                             ),
                         )
                         .await;
@@ -1738,8 +1742,10 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                             "INFO",
                             sym,
                             format!(
-                                "Testnet 同柱 2R 减半平仓成交: orderId={}, reduceQty={}, avgPrice={:.4}",
-                                r_2r.entry_order_id, r_2r.executed_qty, r_2r.avg_price
+                                "Testnet 同柱 2R 减半平仓成交: orderId={}, reduceQty={}, avgPrice={}",
+                                r_2r.entry_order_id,
+                                r_2r.executed_qty,
+                                bcm_core::format_smart_price(r_2r.avg_price, None, Some(sym))
                             ),
                         )
                         .await;
@@ -1803,8 +1809,10 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                                         "INFO",
                                         sym,
                                         format!(
-                                            "Testnet 同柱加码成交: orderId={}, addQty={}, avgPrice={:.4}",
-                                            r_pyr.entry_order_id, r_pyr.executed_qty, r_pyr.avg_price
+                                            "Testnet 同柱加码成交: orderId={}, addQty={}, avgPrice={}",
+                                            r_pyr.entry_order_id,
+                                            r_pyr.executed_qty,
+                                            bcm_core::format_smart_price(r_pyr.avg_price, None, Some(sym))
                                         ),
                                     )
                                     .await;
@@ -1928,8 +1936,12 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                             "INFO",
                             sym,
                             format!(
-                                "Testnet 加码成交并更新硬止损: orderId={}, stopId={}, addQty={}, avgPrice={:.4}, lev={}x",
-                                r.entry_order_id, r.stop_order_id.map_or_else(|| "-".into(), |id| id.to_string()), r.executed_qty, r.avg_price, actual_lev
+                                "Testnet 加码成交并更新硬止损: orderId={}, stopId={}, addQty={}, avgPrice={}, lev={}x",
+                                r.entry_order_id,
+                                r.stop_order_id.map_or_else(|| "-".into(), |id| id.to_string()),
+                                r.executed_qty,
+                                bcm_core::format_smart_price(r.avg_price, None, Some(sym)),
+                                actual_lev
                             ),
                         )
                         .await;
@@ -1994,8 +2006,11 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                             "INFO",
                             sym,
                             format!(
-                                "Testnet 2R 减半平仓并更新保本止损: orderId={}, stopId={}, reduceQty={}, avgPrice={:.4}",
-                                r.entry_order_id, r.stop_order_id.map_or_else(|| "-".into(), |id| id.to_string()), r.executed_qty, r.avg_price
+                                "Testnet 2R 减半平仓并更新保本止损: orderId={}, stopId={}, reduceQty={}, avgPrice={}",
+                                r.entry_order_id,
+                                r.stop_order_id.map_or_else(|| "-".into(), |id| id.to_string()),
+                                r.executed_qty,
+                                bcm_core::format_smart_price(r.avg_price, None, Some(sym))
                             ),
                         )
                         .await;
@@ -2043,9 +2058,9 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                             "INFO",
                             sym,
                             format!(
-                                "Testnet 保护止损已更新: stopId={}, stopPrice={:.2}",
+                                "Testnet 保护止损已更新: stopId={}, stopPrice={}",
                                 r.stop_order_id.map_or_else(|| "-".into(), |id| id.to_string()),
-                                after.stop_price
+                                bcm_core::format_smart_price(after.stop_price, None, Some(sym))
                             ),
                         )
                         .await;
@@ -4106,6 +4121,81 @@ mod tests {
             }),
             "stop-replacement rejected TAKE_PROFIT_MARKET must record WARN strategy log, got: {:?}",
             logs.iter().map(|l| (&l.level, &l.message)).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_428_testnet_log_preserves_sub_cent_price() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("/fapi/v1/openAlgoOrders")
+                        || first.contains("/fapi/v1/openOrders")
+                    {
+                        "[]".to_string()
+                    } else if first.contains("DELETE ") {
+                        r#"{"orderId":1}"#.to_string()
+                    } else {
+                        r#"{"orderId":9505,"algoId":9505,"status":"FILLED","executedQty":"10000","avgPrice":"0.0036852"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
+        {
+            let mut cfg = state.strategy_config.write().await;
+            cfg.mode = ExecutionMode::BinanceTestnet;
+        }
+        let mut prev_pos = sample_position("1000PEPEUSDT");
+        prev_pos.entry_price = 0.0035;
+        prev_pos.mark_price = 0.0037;
+        prev_pos.stop_price = 0.0033;
+        prev_pos.take_profit_price = None;
+        prev_pos.qty = 10_000.0;
+
+        let mut after_pos = prev_pos.clone();
+        after_pos.stop_price = 0.0036852;
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.available_margin_usdt = 100.0;
+            paper.open_positions.push(after_pos);
+            paper.refresh_equity();
+        }
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let spec = default_symbol_trade_spec("1000PEPEUSDT");
+        sync_paper_action_to_testnet(
+            &state,
+            &exec,
+            "k",
+            "s",
+            "1000PEPEUSDT",
+            Some(&prev_pos),
+            100.0,
+            &spec,
+            900_000,
+            5_000,
+        )
+        .await;
+
+        let logs = state.strategy_logs.read().await;
+        assert!(
+            logs.iter()
+                .any(|entry| entry.message.contains("stopPrice=0.0036852")),
+            "1000PEPEUSDT Testnet stopPrice log must preserve 7-decimal precision, got: {:?}",
+            logs.iter().map(|l| &l.message).collect::<Vec<_>>()
         );
     }
 }

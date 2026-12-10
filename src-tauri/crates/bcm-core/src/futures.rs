@@ -133,7 +133,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             price_precision: 1,
             quantity_precision: 3,
         },
-        "ETHUSDT" | "ETHUSDC" => SymbolTradeSpec {
+        "ETHUSDT" | "ETHUSDC" | "BCHUSDT" | "LTCUSDT" => SymbolTradeSpec {
             symbol: sym,
             base_asset,
             quote_asset,
@@ -143,6 +143,17 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             min_notional: 20.0,
             price_precision: 2,
             quantity_precision: 3,
+        },
+        "ETCUSDT" | "LINKUSDT" => SymbolTradeSpec {
+            symbol: sym,
+            base_asset,
+            quote_asset,
+            tick_size: 0.001,
+            step_size: 0.01,
+            min_qty: 0.01,
+            min_notional: 20.0,
+            price_precision: 3,
+            quantity_precision: 2,
         },
         "SOLUSDT" | "BNBUSDT" | "CLUSDT" | "MUUSDT" | "SNDKUSDT" => SymbolTradeSpec {
             symbol: sym,
@@ -155,7 +166,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             price_precision: 2,
             quantity_precision: 2,
         },
-        "DOGEUSDT" => SymbolTradeSpec {
+        "DOGEUSDT" | "1000FLOKIUSDT" | "1000LUNCUSDT" => SymbolTradeSpec {
             symbol: sym,
             base_asset,
             quote_asset,
@@ -166,7 +177,7 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             price_precision: 5,
             quantity_precision: 0,
         },
-        "XRPUSDT" | "SUIUSDT" => SymbolTradeSpec {
+        "XRPUSDT" | "SUIUSDT" | "WIFUSDT" => SymbolTradeSpec {
             symbol: sym,
             base_asset,
             quote_asset,
@@ -177,7 +188,18 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             price_precision: 4,
             quantity_precision: 1,
         },
-        "1000PEPEUSDT" => SymbolTradeSpec {
+        "1000SHIBUSDT" | "1000BONKUSDT" => SymbolTradeSpec {
+            symbol: sym,
+            base_asset,
+            quote_asset,
+            tick_size: 0.000001,
+            step_size: 1.0,
+            min_qty: 1.0,
+            min_notional: 5.0,
+            price_precision: 6,
+            quantity_precision: 0,
+        },
+        "1000PEPEUSDT" | "NEIROUSDT" => SymbolTradeSpec {
             symbol: sym,
             base_asset,
             quote_asset,
@@ -186,6 +208,17 @@ pub fn default_symbol_trade_spec(symbol: &str) -> SymbolTradeSpec {
             min_qty: 1.0,
             min_notional: 5.0,
             price_precision: 7,
+            quantity_precision: 0,
+        },
+        "PEPEUSDT" | "BONKUSDT" | "SHIBUSDT" => SymbolTradeSpec {
+            symbol: sym,
+            base_asset,
+            quote_asset,
+            tick_size: 0.00000001,
+            step_size: 1.0,
+            min_qty: 1.0,
+            min_notional: 5.0,
+            price_precision: 8,
             quantity_precision: 0,
         },
         _ => {
@@ -440,12 +473,19 @@ pub fn calculate_copy_sizing(
 
     let has_valid_trader_margin =
         input.trader_margin_balance_usdt.is_finite() && input.trader_margin_balance_usdt > 0.0;
+    let has_ultra_low_equity_margin =
+        has_valid_trader_margin && input.trader_margin_balance_usdt <= 0.01;
     let target_leverage = match input.trader_position_notional_usdt {
         Some(pos_notional) if pos_notional.is_finite() && pos_notional > 0.0 => {
             if !has_valid_trader_margin {
                 return invalid_result("对标带单员保证金余额无效，无法计算本币等效杠杆");
             }
-            pos_notional / input.trader_margin_balance_usdt
+            if has_ultra_low_equity_margin {
+                // House-money / ultra-low equity (0 < margin <= 0.01): conservative 1.00x cap.
+                1.0
+            } else {
+                pos_notional / input.trader_margin_balance_usdt
+            }
         }
         _ => {
             if !input.trader_effective_leverage.is_finite() || input.trader_effective_leverage < 0.0 {
@@ -853,5 +893,58 @@ mod tests {
             eth_res.suggested_qty
         );
         assert!((eth_res.suggested_notional_usdt - 1_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_issue_428_exchange_info_spec_sync() {
+        let shib = default_symbol_trade_spec("1000SHIBUSDT");
+        assert!((shib.tick_size - 0.000001).abs() < 1e-12);
+        assert_eq!(shib.price_precision, 6);
+        assert!((shib.step_size - 1.0).abs() < 1e-12);
+        assert_eq!(shib.quantity_precision, 0);
+
+        let bonk = default_symbol_trade_spec("1000BONKUSDT");
+        assert!((bonk.tick_size - 0.000001).abs() < 1e-12);
+        assert_eq!(bonk.price_precision, 6);
+        assert!((bonk.step_size - 1.0).abs() < 1e-12);
+        assert_eq!(bonk.quantity_precision, 0);
+
+        for sym in ["BCHUSDT", "LTCUSDT"] {
+            let s = default_symbol_trade_spec(sym);
+            assert!((s.min_notional - 20.0).abs() < 1e-9, "{sym} min_notional");
+            assert!((s.tick_size - 0.01).abs() < 1e-9, "{sym} tick_size");
+            assert_eq!(s.price_precision, 2, "{sym} price_precision");
+            assert!((s.step_size - 0.001).abs() < 1e-9, "{sym} step_size");
+            assert_eq!(s.quantity_precision, 3, "{sym} quantity_precision");
+        }
+
+        for sym in ["ETCUSDT", "LINKUSDT"] {
+            let s = default_symbol_trade_spec(sym);
+            assert!((s.min_notional - 20.0).abs() < 1e-9, "{sym} min_notional");
+            assert!((s.tick_size - 0.001).abs() < 1e-9, "{sym} tick_size");
+            assert_eq!(s.price_precision, 3, "{sym} price_precision");
+            assert!((s.step_size - 0.01).abs() < 1e-9, "{sym} step_size");
+            assert_eq!(s.quantity_precision, 2, "{sym} quantity_precision");
+        }
+
+        // Ultra-low <= 0.01 USDT equity uses conservative 1.0x cap instead of 100,000x
+        let btc = default_symbol_trade_spec("BTCUSDT");
+        let house = calculate_copy_sizing(
+            &CopySizingInput {
+                user_capital_usdt: 1_000.0,
+                trader_margin_balance_usdt: 0.01,
+                trader_position_notional_usdt: Some(1_000.0),
+                trader_effective_leverage: 1.0,
+                copy_ratio: 0.5,
+                ref_price: 100_000.0,
+                stop_loss_pct: 5.0,
+            },
+            &btc,
+        );
+        assert!(
+            house.suggested_notional_usdt <= 500.0 + 1e-6 && house.effective_ratio_leverage <= 0.5 + 1e-6,
+            "<=0.01 equity must conservatively cap at 1x, got {:?}",
+            house
+        );
     }
 }

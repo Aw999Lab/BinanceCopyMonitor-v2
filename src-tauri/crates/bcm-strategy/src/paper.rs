@@ -589,8 +589,8 @@ impl PaperPortfolio {
         if hit_liq {
             self.liquidate_symbol_position(symbol, pos.liquidation_price, liq_reason, now_ms);
             return PriceTriggerOutcome::Closed(format!(
-                "{symbol} {liq_reason} @ {:.2}",
-                pos.liquidation_price
+                "{symbol} {liq_reason} @ {}",
+                bcm_core::format_smart_price(pos.liquidation_price, None, Some(symbol))
             ));
         }
 
@@ -614,7 +614,10 @@ impl PaperPortfolio {
             let actual_px = self
                 .close_symbol_position_internal(symbol, sl_fill, sl_reason, now_ms)
                 .unwrap_or(sl_fill);
-            return PriceTriggerOutcome::Closed(format!("{symbol} {sl_reason} @ {actual_px:.2}"));
+            return PriceTriggerOutcome::Closed(format!(
+                "{symbol} {sl_reason} @ {}",
+                bcm_core::format_smart_price(actual_px, None, Some(symbol))
+            ));
         }
 
         let mut partial_msg: Option<String> = None;
@@ -650,7 +653,9 @@ impl PaperPortfolio {
                     now_ms,
                 ) {
                     let pmsg = format!(
-                        "{symbol} 2R 减半保本: 平仓 {half_qty} @ {exit_px:.2}, 止损移至 {new_stop:.2}"
+                        "{symbol} 2R 减半保本: 平仓 {half_qty} @ {}, 止损移至 {}",
+                        bcm_core::format_smart_price(exit_px, None, Some(symbol)),
+                        bcm_core::format_smart_price(new_stop, None, Some(symbol))
                     );
                     let Some(fresh_pos) = self
                         .open_positions
@@ -673,7 +678,8 @@ impl PaperPortfolio {
                             .close_symbol_position_internal(symbol, new_stop, sl_reason, now_ms)
                             .unwrap_or(new_stop);
                         return PriceTriggerOutcome::Closed(format!(
-                            "{pmsg}; {symbol} {sl_reason} @ {actual_px:.2}"
+                            "{pmsg}; {symbol} {sl_reason} @ {}",
+                            bcm_core::format_smart_price(actual_px, None, Some(symbol))
                         ));
                     }
                     active_pos = fresh_pos;
@@ -703,9 +709,10 @@ impl PaperPortfolio {
                 let actual_px = self
                     .close_symbol_position_internal(symbol, tp_fill, tp_reason, now_ms)
                     .unwrap_or(tp_fill);
+                let px_str = bcm_core::format_smart_price(actual_px, None, Some(symbol));
                 let msg = match partial_msg {
-                    Some(pmsg) => format!("{pmsg}; {symbol} {tp_reason} @ {actual_px:.2}"),
-                    None => format!("{symbol} {tp_reason} @ {actual_px:.2}"),
+                    Some(pmsg) => format!("{pmsg}; {symbol} {tp_reason} @ {px_str}"),
+                    None => format!("{symbol} {tp_reason} @ {px_str}"),
                 };
                 return PriceTriggerOutcome::Closed(msg);
             }
@@ -1171,8 +1178,10 @@ impl PaperPortfolio {
                             self.refresh_equity();
                             self.refresh_all_cross_liq_prices();
                             Some(format!(
-                                "{symbol} 模拟开{}: qty={qty} @ {entry_px:.2}, 止损 {stop_px:.2}",
-                                if side == PositionSideLabel::Long { "多" } else { "空" }
+                                "{symbol} 模拟开{}: qty={qty} @ {}, 止损 {}",
+                                if side == PositionSideLabel::Long { "多" } else { "空" },
+                                bcm_core::format_smart_price(entry_px, None, Some(symbol)),
+                                bcm_core::format_smart_price(stop_px, None, Some(symbol))
                             ))
                         } else {
                             None
@@ -1252,7 +1261,10 @@ impl PaperPortfolio {
                                 }
                                 self.refresh_equity();
                                 self.refresh_all_cross_liq_prices();
-                                Some(format!("{symbol} 浮盈滚仓加码 +{actual_add_qty} @ {entry_px:.2}"))
+                                Some(format!(
+                                    "{symbol} 浮盈滚仓加码 +{actual_add_qty} @ {}",
+                                    bcm_core::format_smart_price(entry_px, None, Some(symbol))
+                                ))
                             } else {
                                 None
                             }
@@ -3808,6 +3820,69 @@ mod tests {
             (p_dec.equity_usdt - expected_eq).abs() < 1e-6,
             "equity ({}) must conserve available + margin + unrealized ({expected_eq})",
             p_dec.equity_usdt
+        );
+    }
+
+    #[test]
+    fn test_issue_428_paper_logs_preserve_sub_cent_price_precision() {
+        let mut p = PaperPortfolio::new(1_000.0, 0);
+        let mut cfg = StrategyConfig {
+            auto_enabled: true,
+            preset: StrategyPreset::TrendBreakout,
+            ..Default::default()
+        };
+        cfg.symbols = vec!["1000PEPEUSDT".into()];
+        let mut bars = Vec::new();
+        for i in 0..40 {
+            let wave = if i % 2 == 0 { -0.00005 } else { 0.00006 };
+            let px = 0.0028 + (i as f64) * 0.000015 + wave;
+            bars.push(KlineBar {
+                open_time_ms: i * 900_000,
+                open: px,
+                high: px + 0.00004,
+                low: px - 0.00004,
+                close: px,
+                volume: 1_000_000.0,
+                close_time_ms: (i + 1) * 900_000 - 1,
+                quote_volume: 3_600.0,
+                is_closed: true,
+            });
+        }
+        for i in 40..55 {
+            let px = 0.0035 + ((i - 40) as f64) * 0.00001;
+            bars.push(KlineBar {
+                open_time_ms: i * 900_000,
+                open: px,
+                high: px + 0.00004,
+                low: px - 0.00004,
+                close: px,
+                volume: 1_000_000.0,
+                close_time_ms: (i + 1) * 900_000 - 1,
+                quote_volume: 3_600.0,
+                is_closed: true,
+            });
+        }
+        bars.push(KlineBar {
+            open_time_ms: 55 * 900_000,
+            open: 0.00365,
+            high: 0.00375,
+            low: 0.00363,
+            close: 0.00373,
+            volume: 1_500_000.0,
+            close_time_ms: 56 * 900_000 - 1,
+            quote_volume: 5_500.0,
+            is_closed: true,
+        });
+        let open_msg = p
+            .step_bar("1000PEPEUSDT", &bars, &cfg, 1.0, 56 * 900_000)
+            .expect("open 1000PEPEUSDT paper position");
+        assert!(
+            !open_msg.contains("@ 0.00,"),
+            "1000PEPEUSDT open log must not truncate entry to 0.00: {open_msg}"
+        );
+        assert!(
+            open_msg.contains("0.003"),
+            "1000PEPEUSDT open log must keep full smart price: {open_msg}"
         );
     }
 }
