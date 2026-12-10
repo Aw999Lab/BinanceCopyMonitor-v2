@@ -979,7 +979,7 @@ export const CopyTradingView = memo(function CopyTradingView({
             <svg width="36" height="36" viewBox="0 0 36 36" fill="none" aria-hidden="true">
               <rect x="2" y="2" width="32" height="32" rx="8" fill="var(--color-Input)" />
               <path d="M9 23L15 17L19 20L27 12" stroke="#FCD535" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-              <path d="M22 12H27V17" stroke="#2EBD85" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M22 12H27V17" stroke="#0ECB81" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
           </div>
           <div className="ct-presets-bar" style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>

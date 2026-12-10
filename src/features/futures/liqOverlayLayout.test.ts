@@ -331,7 +331,7 @@ describe('liqOverlayLayout', () => {
     }
   });
 
-  it('preserves official Binance bright hues (#2EBD85 / #F6465D) on opaque white pill backdrops in light mode', () => {
+  it('preserves official Binance bright hues (#0ECB81 / #F6465D) on opaque white pill backdrops in light mode', () => {
     const plotW = 688;
     const { candlePlotW } = computeChartPlotGeometry(plotW);
     const priceToY = (p: number) => 42 + ((49000 - p) / 4000) * 300;
@@ -355,7 +355,7 @@ describe('liqOverlayLayout', () => {
     expect(pills).toHaveLength(2);
     const shortPill = pills.find((p) => p.band.is_short_liquidation);
     const longPill = pills.find((p) => !p.band.is_short_liquidation);
-    expect(shortPill?.textColor).toBe('#2EBD85');
+    expect(shortPill?.textColor).toBe('#0ECB81');
     expect(longPill?.textColor).toBe('#F6465D');
     for (const pill of pills) {
       expect(pill.bgColor).toMatch(/^rgba\(255,\s*255,\s*255,\s*0\.9[06]\)$/);

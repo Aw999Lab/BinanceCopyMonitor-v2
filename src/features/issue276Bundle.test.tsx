@@ -392,7 +392,7 @@ describe('Bundle regression tests (#276, #294, #304, #268, #287, #323)', () => {
       const countCandleRects = () =>
         fillRectCalls.filter(
           (r) =>
-            (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D') &&
+            (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D') &&
             r.w >= 2 &&
             r.w <= 14 &&
             r.x < 688,

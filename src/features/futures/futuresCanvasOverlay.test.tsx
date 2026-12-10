@@ -162,10 +162,10 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
         expect(liqTexts.length).toBeGreaterThan(0);
       });
 
-      // Candlesticks are drawn with #2EBD85 or #F6465D fillRects inside the candle plot area
+      // Candlesticks are drawn with #0ECB81 or #F6465D fillRects inside the candle plot area
       const candleRects = recorder.fillRectCalls.filter(
         (r) =>
-          (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D') &&
+          (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D') &&
           r.w >= 2 &&
           r.w <= 14 &&
           r.x < 688,
@@ -540,7 +540,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
             r.x === 690 &&
             r.w === 68 &&
             r.h === 18 &&
-            (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D'),
+            (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D'),
         );
         expect(badge).toBeDefined();
       });
@@ -550,7 +550,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
           r.x === 690 &&
           r.w === 68 &&
           r.h === 18 &&
-          (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D'),
+          (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D'),
       )!;
       const axisTicks = recorder.getLatestFrameTextCalls().filter(
         (c) => c.x === 694 && (c.fillStyle === '#96A0AD' || c.fillStyle === '#5E6673'),
@@ -658,7 +658,7 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
             r.x === 690 &&
             r.w === 68 &&
             r.h === 18 &&
-            (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D'),
+            (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D'),
         );
         expect(traderTag).toBeDefined();
         expect(liveBadge).toBeDefined();
@@ -743,23 +743,23 @@ describe('FuturesWorkspaceView CoinGlass liquidation band overlay placement', ()
       expect(unchosenFallback).toHaveStyle({ fontSize: '11px' });
 
       await waitFor(() => {
-        expect(recorder.allStrokeStyles).toContain('#C99400');
-        expect(recorder.allStrokeStyles).not.toContain('#F0B90B');
+        expect(recorder.allStrokeStyles).toContain('#F0B90B');
+        expect(recorder.allStrokeStyles).not.toContain('#C99400');
         const lightMa7Stroke = recorder.strokeCalls.find(
-          (s) => s.strokeStyle === '#C99400' && s.lineWidth >= 1.5,
+          (s) => s.strokeStyle === '#F0B90B' && s.lineWidth >= 1.5,
         );
         expect(lightMa7Stroke).toBeDefined();
-        // Light-mode live price dashed line & right-axis badge preserve official bright #2EBD85 / #F6465D
+        // Light-mode live price dashed line & right-axis badge preserve official bright #0ECB81 / #F6465D
         const lightLiveBadge = recorder.fillRectCalls.find(
           (r) =>
             r.x === 690 &&
             r.w === 68 &&
             r.h === 18 &&
-            (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D'),
+            (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D'),
         );
         expect(lightLiveBadge).toBeDefined();
         expect(
-          recorder.allStrokeStyles.includes('#2EBD85') ||
+          recorder.allStrokeStyles.includes('#0ECB81') ||
             recorder.allStrokeStyles.includes('#F6465D'),
         ).toBe(true);
       });

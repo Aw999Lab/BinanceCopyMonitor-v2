@@ -123,7 +123,7 @@ describe('Futures K-line canvas allocation & hover/tick redraw isolation (#124)'
       const countCandleRects = () =>
         harness.fillRectCalls.filter(
           (r) =>
-            (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D') &&
+            (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D') &&
             r.w >= 2 &&
             r.w <= 14 &&
             r.x < 688,

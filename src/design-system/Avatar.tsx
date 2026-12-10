@@ -4,7 +4,7 @@ import { normalizeTrustedMediaUrl } from '../utils/url';
 
 const AVATAR_PALETTES = [
   { bg: 'linear-gradient(135deg, #2B3544 0%, #1E242E 100%)', fg: '#FCD535' },
-  { bg: 'linear-gradient(135deg, #16382E 0%, #182026 100%)', fg: '#2EBD85' },
+  { bg: 'linear-gradient(135deg, #16382E 0%, #182026 100%)', fg: '#0ECB81' },
   { bg: 'linear-gradient(135deg, #23304A 0%, #181D26 100%)', fg: '#78B6FF' },
   { bg: 'linear-gradient(135deg, #3A2A1A 0%, #1E1A18 100%)', fg: '#F0B90B' },
   { bg: 'linear-gradient(135deg, #36222E 0%, #1D1820 100%)', fg: '#F6788A' },

@@ -3985,7 +3985,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       for (let i = 0; i < drawBars.length; i += 1) {
         const b = drawBars[i];
         const bull = b.close >= b.open;
-        const color = bull ? '#2EBD85' : '#F6465D';
+        const color = bull ? '#0ECB81' : '#F6465D';
         const cx = i * slotW + slotW * 0.5;
         const cxStroke = snapStrokeToDevicePixel(cx, dpr, 1);
         const yHigh = snapToDevicePixel(priceToY(b.high), dpr);
@@ -4083,7 +4083,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           if (started) ctx.stroke();
           ctx.restore();
         };
-        drawMa(prefixMa7, curTailMa7, isLight ? '#C99400' : '#F0B90B');
+        drawMa(prefixMa7, curTailMa7, isLight ? '#F0B90B' : '#F0B90B');
         drawMa(prefixMa25, curTailMa25, isLight ? '#B81D8A' : '#EB40B5');
         drawMa(prefixMa99, curTailMa99, '#7358FF');
       }
@@ -4107,7 +4107,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             );
             const entryLineColor = line.isBenchmark
               ? isLight
-                ? '#C99400'
+                ? '#F0B90B'
                 : '#FCD535'
               : isLight
                 ? '#1565D8'
@@ -4337,7 +4337,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
             ctx.save();
             ctx.setLineDash([6, 4]);
             ctx.strokeStyle = line.isBenchmark
-              ? (isLight ? '#C99400' : '#FCD535')
+              ? (isLight ? '#F0B90B' : '#FCD535')
               : (isLight ? '#1565D8' : '#4DA1FF');
             ctx.lineWidth = 1.5;
             ctx.beginPath();
@@ -4370,7 +4370,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
 
       // Tail volume bar + candle (physical pixel aligned)
       const bull = tailBar.close >= tailBar.open;
-      const color = bull ? '#2EBD85' : '#F6465D';
+      const color = bull ? '#0ECB81' : '#F6465D';
       const vh = (tailBar.volume / Math.max(1e-9, baseMaxVol)) * (volH - 8);
       const bx = snapToDevicePixel(cx - bodyW / 2, dpr);
       const bw = Math.min(14, Math.max(2, snapToDevicePixel(cx + bodyW / 2, dpr) - bx));
@@ -4411,7 +4411,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           ctx!.stroke();
           ctx!.restore();
         };
-        drawTailMaSegment(prefixMa7, tailMa7, isLight ? '#C99400' : '#F0B90B');
+        drawTailMaSegment(prefixMa7, tailMa7, isLight ? '#F0B90B' : '#F0B90B');
         drawTailMaSegment(prefixMa25, tailMa25, isLight ? '#B81D8A' : '#EB40B5');
         drawTailMaSegment(prefixMa99, tailMa99, '#7358FF');
       }
@@ -4513,7 +4513,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       const livePriceY =
         refPrice > 0 ? Math.min(plotBot, Math.max(topPad, priceToY(refPrice))) : null;
       const isLiveBullish = Boolean(latestBar && latestBar.close >= latestBar.open);
-      const livePriceColor = isLiveBullish ? '#2EBD85' : '#F6465D';
+      const livePriceColor = isLiveBullish ? '#0ECB81' : '#F6465D';
 
       // Draw last price reference dashed line before right-gutter pills so pills cleanly mask it
       if (livePriceY !== null) {

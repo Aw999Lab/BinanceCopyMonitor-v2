@@ -435,14 +435,14 @@ describe('Binance design-system layout tokens', () => {
     // Dark mode official Binance brand tokens
     expect(darkVars['--color-BasicBg'].toLowerCase()).toBe('#181a20');
     expect(darkVars['--color-PrimaryYellow'].toLowerCase()).toBe('#f0b90b');
-    expect(darkVars['--color-Buy'].toLowerCase()).toBe('#2ebd85');
+    expect(darkVars['--color-Buy'].toLowerCase()).toBe('#0ecb81');
     expect(darkVars['--color-Sell'].toLowerCase()).toBe('#f6465d');
     expect(darkVars['--color-BtnBg'].toLowerCase()).toBe('#fcd535');
 
     // Light mode official Binance brand tokens (never over-darken to chase generic WCAG 4.5:1)
     expect(lightVars['--color-BasicBg'].toLowerCase()).toBe('#ffffff');
-    expect(lightVars['--color-PrimaryYellow'].toLowerCase()).toBe('#c99400');
-    expect(lightVars['--color-Buy'].toLowerCase()).toBe('#2ebd85');
+    expect(lightVars['--color-PrimaryYellow'].toLowerCase()).toBe('#f0b90b');
+    expect(lightVars['--color-Buy'].toLowerCase()).toBe('#0ecb81');
     expect(lightVars['--color-Sell'].toLowerCase()).toBe('#f6465d');
     expect(lightVars['--color-BtnBg'].toLowerCase()).toBe('#fcd535');
 

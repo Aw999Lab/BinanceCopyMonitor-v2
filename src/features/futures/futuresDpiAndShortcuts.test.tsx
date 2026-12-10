@@ -303,7 +303,7 @@ describe('FuturesWorkspaceView high-DPI Canvas & keyboard shortcuts (#242)', () 
         }
         const frame = lastClear >= 0 ? baseCtx.fillRectCalls.slice(lastClear) : baseCtx.fillRectCalls;
         return frame.filter(
-          (r) => (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D') && r.w >= 2 && r.w <= 14,
+          (r) => (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D') && r.w >= 2 && r.w <= 14,
         ).length;
       };
 
@@ -375,7 +375,7 @@ describe('FuturesWorkspaceView high-DPI Canvas & keyboard shortcuts (#242)', () 
         }
         const frame = lastClear >= 0 ? baseCtx.fillRectCalls.slice(lastClear) : baseCtx.fillRectCalls;
         return frame
-          .filter((r) => (r.fillStyle === '#2EBD85' || r.fillStyle === '#F6465D') && r.w >= 2)
+          .filter((r) => (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D') && r.w >= 2)
           .map((r) => `${r.fillStyle}:${r.y.toFixed(2)}:${r.h.toFixed(2)}`);
       };
       const initialSignature = getCandleSignature();

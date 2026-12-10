@@ -57,7 +57,7 @@ describe('Correct-by-Construction UI Invariants', () => {
   });
 
   it('locks official Binance dark & light brand colors against WCAG over-darkening (Anti-Overcorrection Gate)', () => {
-    // Never darken Binance official Buy (#2EBD85), Sell (#F6465D), or Gold (#C99400 / #F0B90B)
+    // Never darken Binance official Buy (#0ECB81), Sell (#F6465D), or Gold (#F0B90B / #F0B90B)
     // to chase generic 4.5:1 contrast on #ffffff; L1 Binance brand fidelity outranks generic WCAG heuristics.
     const darkBlockMatch = combinedTokensCss.match(/\[data-theme='dark'\]\s*\{([\s\S]*?)\}/);
     const lightBlockMatch = combinedTokensCss.match(/\[data-theme='light'\]\s*\{([\s\S]*?)\}/);
@@ -68,15 +68,15 @@ describe('Correct-by-Construction UI Invariants', () => {
     const lightBlock = lightBlockMatch![1];
 
     expect(extractCssVar(darkBlock, '--color-BasicBg').toLowerCase()).toBe('#181a20');
-    expect(extractCssVar(darkBlock, '--color-Buy').toLowerCase()).toBe('#2ebd85');
+    expect(extractCssVar(darkBlock, '--color-Buy').toLowerCase()).toBe('#0ecb81');
     expect(extractCssVar(darkBlock, '--color-Sell').toLowerCase()).toBe('#f6465d');
     expect(extractCssVar(darkBlock, '--color-PrimaryYellow').toLowerCase()).toBe('#f0b90b');
     expect(extractCssVar(darkBlock, '--color-BtnBg').toLowerCase()).toBe('#fcd535');
 
     expect(extractCssVar(lightBlock, '--color-BasicBg').toLowerCase()).toBe('#ffffff');
-    expect(extractCssVar(lightBlock, '--color-Buy').toLowerCase()).toBe('#2ebd85');
+    expect(extractCssVar(lightBlock, '--color-Buy').toLowerCase()).toBe('#0ecb81');
     expect(extractCssVar(lightBlock, '--color-Sell').toLowerCase()).toBe('#f6465d');
-    expect(extractCssVar(lightBlock, '--color-PrimaryYellow').toLowerCase()).toBe('#c99400');
+    expect(extractCssVar(lightBlock, '--color-PrimaryYellow').toLowerCase()).toBe('#f0b90b');
     expect(extractCssVar(lightBlock, '--color-BtnBg').toLowerCase()).toBe('#fcd535');
   });
 
