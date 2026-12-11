@@ -443,12 +443,21 @@ impl RiskGuard {
                 input.spec.symbol, input.spec.min_notional
             ));
         }
+        let eff_step = input.spec.effective_market_step_size();
+        let eff_min_qty = input.spec.effective_market_min_qty();
+        let eff_max_qty = input.spec.effective_market_max_qty();
+
         let raw_qty = target_notional / input.entry_price;
         if !raw_qty.is_finite() {
             return Err("下单数量计算超出数值安全上限".into());
         }
-        let qty_prec = effective_precision(input.spec.step_size, input.spec.quantity_precision);
-        let qty = quantize_to_step(raw_qty, input.spec.step_size, qty_prec);
+        let qty_prec = effective_precision(eff_step, input.spec.quantity_precision);
+        let mut qty = quantize_to_step(raw_qty, eff_step, qty_prec);
+        if let Some(max_q) = eff_max_qty {
+            if qty > max_q {
+                qty = quantize_to_step(max_q, eff_step, qty_prec);
+            }
+        }
         let actual_notional = qty * input.entry_price;
         let margin_used = actual_notional / (input.risk.max_leverage as f64);
         if !qty.is_finite()
@@ -459,7 +468,7 @@ impl RiskGuard {
         {
             return Err("取整后仓位或保证金超出数值安全上限或为零".into());
         }
-        if qty < input.spec.min_qty || actual_notional < input.spec.min_notional {
+        if qty < eff_min_qty || actual_notional < input.spec.min_notional {
             return Err(format!(
                 "取整后下单量 ({qty}) 低于 {} 最小限制",
                 input.spec.symbol
@@ -959,5 +968,85 @@ mod tests {
         assert!(picked.contains(&"NATGASUSDT".to_string()));
         assert!(picked.contains(&"ZECUSDT".to_string()));
         assert!(!picked.contains(&"LOWVOLUSDT".to_string()));
+    }
+
+    #[test]
+    fn test_issue_556_risk_guard_enforces_market_lot_size() {
+        // BTCUSDT has LOT_SIZE.maxQty=1000 but MARKET_LOT_SIZE.maxQty=120
+        let btc_spec = default_symbol_trade_spec("BTCUSDT");
+        let large_risk = StrategyRiskConfig {
+            initial_capital_usdt: 10_000_000.0,
+            risk_per_trade_pct: 5.0,
+            max_leverage: 10,
+            ..Default::default()
+        };
+        let (qty, margin) = RiskGuard::compute_order_qty(&OrderSizingInput {
+            equity_usdt: 10_000_000.0,
+            available_margin_usdt: 10_000_000.0,
+            entry_price: 50_000.0,
+            stop_price: 49_900.0,
+            side: PositionSideLabel::Long,
+            risk: &large_risk,
+            spec: &btc_spec,
+            risk_multiplier: 1.0,
+        })
+        .expect("oversized qty should clamp to MARKET_LOT_SIZE.maxQty");
+        assert!(
+            (qty - 120.0).abs() < 1e-9,
+            "BTCUSDT qty must cap at MARKET_LOT_SIZE.maxQty=120, got {qty}"
+        );
+        assert!((margin - (120.0 * 50_000.0 / 10.0)).abs() < 1e-6);
+
+        // Coarser MARKET_LOT_SIZE stepSize=0.1 and stricter minQty=0.5 than LOT_SIZE (0.001)
+        let strict_mkt_spec = SymbolTradeSpec {
+            symbol: "ETHUSDT".into(),
+            base_asset: "ETH".into(),
+            quote_asset: "USDT".into(),
+            tick_size: 0.01,
+            step_size: 0.001,
+            min_qty: 0.001,
+            max_qty: Some(10_000.0),
+            market_step_size: Some(0.1),
+            market_min_qty: Some(0.5),
+            market_max_qty: Some(100.0),
+            min_notional: 20.0,
+            price_precision: 2,
+            quantity_precision: 3,
+        };
+        // 1% of 1000 = 10U risk, 2% SL -> 500U notional -> 0.25 ETH < market_min_qty=0.5 -> rejected!
+        let small_risk = StrategyRiskConfig::default();
+        let err = RiskGuard::compute_order_qty(&OrderSizingInput {
+            equity_usdt: 1_000.0,
+            available_margin_usdt: 1_000.0,
+            entry_price: 2_000.0,
+            stop_price: 1_960.0,
+            side: PositionSideLabel::Long,
+            risk: &small_risk,
+            spec: &strict_mkt_spec,
+            risk_multiplier: 1.0,
+        })
+        .expect_err("qty below market_min_qty=0.5 must be rejected");
+        assert!(err.contains("最小限制"), "unexpected err: {err}");
+
+        // 1.5% of 2000 = 30U risk -> 1500U -> 0.75 ETH -> floors to market_step_size=0.1 -> 0.7 ETH
+        let med_risk = StrategyRiskConfig {
+            risk_per_trade_pct: 1.5,
+            ..Default::default()
+        };
+        let (step_qty, _) = RiskGuard::compute_order_qty(&OrderSizingInput {
+            equity_usdt: 2_000.0,
+            available_margin_usdt: 2_000.0,
+            entry_price: 2_000.0,
+            stop_price: 1_960.0,
+            side: PositionSideLabel::Long,
+            risk: &med_risk,
+            spec: &strict_mkt_spec,
+            risk_multiplier: 1.0,
+        })
+        .expect("0.7 ETH quantized to market_step_size=0.1");
+        assert!(
+            (step_qty - 0.7).abs() < 1e-9,
+            "qty must quantize to market_step_size=0.1 (0.7), got {step_qty}"
+        );
     }
 }

@@ -1,5 +1,5 @@
 use crate::backtest::{
-    apply_fill_slippage, compute_2r_target, compute_partial_2r_split,
+    apply_fill_slippage, compute_2r_target, compute_partial_2r_split, compute_roe_margin_basis,
     compute_trade_settlement_with_funding, did_breakeven_ratchet_stop_trigger_same_bar,
     funding_ts_for_bar, is_valid_pyramid_add, ratchet_breakeven_stop_with_funding,
     SimulatedTrade, FUNDING_INTERVAL_MS, FUNDING_RATE_8H,
@@ -693,6 +693,12 @@ impl PaperPortfolio {
         let actual_net_pnl = safe_net_pnl + clamped_relief;
         self.refresh_all_cross_liq_prices();
 
+        let roe_basis = compute_roe_margin_basis(
+            pos_snapshot.entry_price,
+            half_qty,
+            pos_snapshot.leverage,
+            half_margin,
+        );
         let trade_id = self.alloc_trade_id(now_ms);
         let trade = SimulatedTrade {
             id: trade_id,
@@ -703,7 +709,7 @@ impl PaperPortfolio {
             qty: half_qty,
             leverage: pos_snapshot.leverage,
             pnl_usdt: actual_net_pnl,
-            pnl_pct: (actual_net_pnl / half_margin.max(1e-6)) * 100.0,
+            pnl_pct: (actual_net_pnl / roe_basis) * 100.0,
             fee_usdt: safe_fee,
             close_reason: reason.into(),
             opened_at_ms: pos_snapshot.opened_at_ms,
@@ -1443,10 +1449,11 @@ impl PaperPortfolio {
                         risk_multiplier: risk_multiplier * 0.5,
                     }) {
                         let target_lev = cfg.risk.max_leverage.max(1);
-                        let qty_prec = effective_precision(spec.step_size, spec.quantity_precision);
+                        let eff_step = spec.effective_market_step_size();
+                        let qty_prec = effective_precision(eff_step, spec.quantity_precision);
                         let tot = quantize_to_step(
                             pos.qty + add_qty,
-                            spec.step_size,
+                            eff_step,
                             qty_prec,
                         );
                         let new_qty = if tot > 0.0 { tot } else { pos.qty + add_qty };
@@ -1576,9 +1583,18 @@ impl PaperPortfolio {
         }
         .max(0.0);
         let clearance_fee = safe_exit * pos.qty * 0.004;
-        let cash_loss = (raw_loss + clearance_fee).max(safe_margin);
+        let safe_clearance_fee = if clearance_fee.is_finite() && clearance_fee >= 0.0 {
+            clearance_fee
+        } else {
+            0.0
+        };
+        let cash_loss = (raw_loss + safe_clearance_fee).max(safe_margin);
         let clamped_relief = self.apply_settled_margin_and_unpnl(safe_margin, -cash_loss);
         let net_pnl = -(cash_loss + safe_entry_fee + safe_funding_fee) + clamped_relief;
+        let actual_cash_loss = (cash_loss - clamped_relief).max(0.0);
+        let effective_clearance_fee = (actual_cash_loss - raw_loss).clamp(0.0, safe_clearance_fee);
+        let roe_basis =
+            compute_roe_margin_basis(pos.entry_price, pos.qty, pos.leverage, safe_margin);
         let trade_id = self.alloc_trade_id(now_ms);
         let trade = SimulatedTrade {
             id: trade_id,
@@ -1589,8 +1605,8 @@ impl PaperPortfolio {
             qty: pos.qty,
             leverage: pos.leverage,
             pnl_usdt: net_pnl,
-            pnl_pct: (net_pnl / safe_margin.max(1e-6)) * 100.0,
-            fee_usdt: safe_entry_fee + safe_funding_fee.max(0.0),
+            pnl_pct: (net_pnl / roe_basis) * 100.0,
+            fee_usdt: safe_entry_fee + safe_funding_fee.max(0.0) + effective_clearance_fee,
             close_reason: reason.into(),
             opened_at_ms: pos.opened_at_ms,
             closed_at_ms: now_ms,
@@ -1695,6 +1711,8 @@ impl PaperPortfolio {
         };
         let clamped_relief = self.apply_settled_margin_and_unpnl(margin_released, safe_cash_delta);
         let actual_net_pnl = safe_net_pnl + clamped_relief;
+        let roe_basis =
+            compute_roe_margin_basis(pos.entry_price, pos.qty, pos.leverage, margin_released);
         let trade_id = self.alloc_trade_id(now_ms);
         let trade = SimulatedTrade {
             id: trade_id,
@@ -1705,7 +1723,7 @@ impl PaperPortfolio {
             qty: pos.qty,
             leverage: pos.leverage,
             pnl_usdt: actual_net_pnl,
-            pnl_pct: (actual_net_pnl / pos.margin_used_usdt.max(1e-6)) * 100.0,
+            pnl_pct: (actual_net_pnl / roe_basis) * 100.0,
             fee_usdt: safe_fee,
             close_reason: reason.into(),
             opened_at_ms: pos.opened_at_ms,
@@ -2303,6 +2321,12 @@ impl PaperPortfolio {
             self.apply_settled_margin_and_unpnl(released_margin, settlement.cash_delta_pnl_usdt);
         let actual_net_pnl = settlement.net_pnl_usdt + clamped_relief;
 
+        let roe_basis = compute_roe_margin_basis(
+            prev_pos.entry_price,
+            actual_reduce_qty,
+            prev_pos.leverage,
+            released_margin,
+        );
         let trade_id = self.alloc_trade_id(now_ms);
         let trade = SimulatedTrade {
             id: trade_id,
@@ -2313,7 +2337,7 @@ impl PaperPortfolio {
             qty: actual_reduce_qty,
             leverage: prev_pos.leverage,
             pnl_usdt: actual_net_pnl,
-            pnl_pct: (actual_net_pnl / released_margin.max(1e-6)) * 100.0,
+            pnl_pct: (actual_net_pnl / roe_basis) * 100.0,
             fee_usdt: settlement.total_fee_usdt,
             close_reason: "2R 减半保本".into(),
             opened_at_ms: prev_pos.opened_at_ms,
@@ -2669,6 +2693,7 @@ mod tests {
             min_notional: 5.0,
             price_precision: 2,
             quantity_precision: 0,
+            ..Default::default()
         };
 
         let mut paper = PaperPortfolio::new(1_000.0, 55 * 900_000);
@@ -3903,6 +3928,7 @@ mod tests {
             min_notional: 5.0,
             price_precision: 2,
             quantity_precision: 0,
+            ..Default::default()
         };
         p2.apply_testnet_pyramid_fill("ETHUSDT", &prev, 980.0, 1.2, 110.0, 5, &coarse_spec);
         // Executed Testnet fill must NEVER be truncated by local step_size: qty = 1.0 + 1.2 = 2.2
@@ -4534,6 +4560,146 @@ mod tests {
         assert_eq!(
             paper.last_breaker_day_bucket, None,
             "rollover_day_if_needed past b+1 must clear stale last_breaker_day_bucket"
+        );
+    }
+
+    #[test]
+    fn test_issue_556_funding_erosion_roe_stability_and_liquidation_clearance_fee() {
+        // 1) Long position with 100 USDT initial margin eroded by funding to 0.001 USDT (and 0.0):
+        //    close_symbol_position, partial_close_symbol_for_2r, and liquidate_symbol_position
+        //    must compute pnl_pct against nominal initial margin ((entry * qty) / leverage), never 1e-6!
+        let mut p_close = PaperPortfolio::new(100.0, 0);
+        p_close.available_margin_usdt = 0.0;
+        p_close.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 0.02,
+            entry_price: 50_000.0,
+            mark_price: 50_000.0,
+            initial_stop: 48_000.0,
+            stop_price: 48_000.0,
+            leverage: 10,
+            margin_used_usdt: 100.0,
+            entry_fee_usdt: 0.5,
+            last_funding_bucket: Some(0),
+            ..Default::default()
+        });
+        // 1000 * 0.0001 = 0.1 USDT per 8h -> 1000 periods drains margin_used_usdt down to 0.0
+        p_close.apply_funding_if_due("BTCUSDT", 90 * 28_800_000 + 1_000, 50_000.0);
+        p_close.apply_funding_if_due("BTCUSDT", 180 * 28_800_000 + 1_000, 50_000.0);
+        p_close.apply_funding_if_due("BTCUSDT", 270 * 28_800_000 + 1_000, 50_000.0);
+        p_close.apply_funding_if_due("BTCUSDT", 360 * 28_800_000 + 1_000, 50_000.0);
+        p_close.apply_funding_if_due("BTCUSDT", 450 * 28_800_000 + 1_000, 50_000.0);
+        p_close.apply_funding_if_due("BTCUSDT", 540 * 28_800_000 + 1_000, 50_000.0);
+        p_close.apply_funding_if_due("BTCUSDT", 630 * 28_800_000 + 1_000, 50_000.0);
+        p_close.apply_funding_if_due("BTCUSDT", 720 * 28_800_000 + 1_000, 50_000.0);
+        p_close.apply_funding_if_due("BTCUSDT", 810 * 28_800_000 + 1_000, 50_000.0);
+        p_close.apply_funding_if_due("BTCUSDT", 900 * 28_800_000 + 1_000, 50_000.0);
+        p_close.apply_funding_if_due("BTCUSDT", 990 * 28_800_000 + 1_000, 50_000.0);
+        p_close.open_positions[0].margin_used_usdt = 0.001;
+        p_close.close_symbol_position("BTCUSDT", 50_000.0, "平仓", 991 * 28_800_000);
+        let closed = &p_close.closed_trades[0];
+        assert!(
+            closed.pnl_pct.abs() < 500.0,
+            "close pnl_pct must NOT explode when funding erodes margin_used_usdt, got {}",
+            closed.pnl_pct
+        );
+
+        // 2) 2R partial close after margin_used_usdt eroded to 0.001
+        let mut p_2r = PaperPortfolio::new(100.0, 0);
+        p_2r.available_margin_usdt = 0.0;
+        p_2r.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 0.02,
+            entry_price: 50_000.0,
+            mark_price: 54_000.0,
+            initial_stop: 48_000.0,
+            stop_price: 48_000.0,
+            leverage: 10,
+            margin_used_usdt: 0.001,
+            entry_fee_usdt: 0.5,
+            funding_fee_usdt: 99.999,
+            ..Default::default()
+        });
+        let _ = p_2r.partial_close_symbol_for_2r("BTCUSDT", 54_000.0, 0.01, 0.01, "2R 减半保本", 10_000);
+        let t2r = &p_2r.closed_trades[0];
+        assert!(
+            t2r.pnl_pct.abs() < 500.0,
+            "2R partial close pnl_pct must NOT explode when margin_used_usdt is eroded, got {}",
+            t2r.pnl_pct
+        );
+
+        // 3) Liquidation clearance_fee must be recorded in SimulatedTrade.fee_usdt and ROE% must not explode
+        let mut p_liq = PaperPortfolio::new(1_500.0, 0);
+        p_liq.available_margin_usdt = 1_000.0;
+        p_liq.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 0.1,
+            entry_price: 50_000.0,
+            mark_price: 41_000.0,
+            initial_stop: 48_000.0,
+            stop_price: 48_000.0,
+            liquidation_price: 41_000.0,
+            leverage: 10,
+            margin_used_usdt: 0.001, // eroded by funding
+            entry_fee_usdt: 2.5,
+            funding_fee_usdt: 499.999,
+            ..Default::default()
+        });
+        p_liq.liquidate_symbol_position("BTCUSDT", 41_000.0, "强平", 20_000);
+        let liq_trade = &p_liq.closed_trades[0];
+        let expected_clearance_fee = 41_000.0 * 0.1 * 0.004; // 16.4 USDT
+        let expected_total_fee = 2.5 + 499.999 + expected_clearance_fee;
+        assert!(
+            (liq_trade.fee_usdt - expected_total_fee).abs() < 1e-6,
+            "liquidation fee_usdt ({}) must include clearance_fee ({expected_clearance_fee}), expected {expected_total_fee}",
+            liq_trade.fee_usdt
+        );
+        let expected_raw_loss = (50_000.0 - 41_000.0) * 0.1; // 900.0
+        assert!(
+            (liq_trade.pnl_usdt - (-(expected_raw_loss + liq_trade.fee_usdt))).abs() < 1e-6,
+            "unclamped liquidation net pnl ({}) must equal -(raw_loss + fee_usdt) ({})",
+            liq_trade.pnl_usdt,
+            -(expected_raw_loss + liq_trade.fee_usdt)
+        );
+        assert!(
+            liq_trade.pnl_pct.abs() < 500.0,
+            "liquidation pnl_pct must NOT explode when margin_used_usdt is eroded, got {}",
+            liq_trade.pnl_pct
+        );
+
+        // 4) Clamped liquidation (remaining cash 900.001 < raw_loss+clearance_fee 916.4) reconciles effective clearance_fee
+        let mut p_liq_clamped = PaperPortfolio::new(1_400.0, 0);
+        p_liq_clamped.available_margin_usdt = 900.0;
+        p_liq_clamped.open_positions.push(AutoPosition {
+            symbol: "BTCUSDT".into(),
+            side: PositionSideLabel::Long,
+            qty: 0.1,
+            entry_price: 50_000.0,
+            mark_price: 41_000.0,
+            initial_stop: 48_000.0,
+            stop_price: 48_000.0,
+            liquidation_price: 41_000.0,
+            leverage: 10,
+            margin_used_usdt: 0.001,
+            entry_fee_usdt: 2.5,
+            funding_fee_usdt: 499.999,
+            ..Default::default()
+        });
+        p_liq_clamped.liquidate_symbol_position("BTCUSDT", 41_000.0, "强平", 20_000);
+        let clamped_trade = &p_liq_clamped.closed_trades[0];
+        assert!(
+            (clamped_trade.fee_usdt - (2.5 + 499.999 + 0.001)).abs() < 1e-6,
+            "clamped liquidation fee_usdt must reconcile actual paid clearance fee (0.001), got {}",
+            clamped_trade.fee_usdt
+        );
+        assert!(
+            (clamped_trade.pnl_usdt - (-(expected_raw_loss + clamped_trade.fee_usdt))).abs() < 1e-6,
+            "clamped liquidation net pnl ({}) must reconcile -(raw_loss + fee_usdt) ({})",
+            clamped_trade.pnl_usdt,
+            -(expected_raw_loss + clamped_trade.fee_usdt)
         );
     }
 }

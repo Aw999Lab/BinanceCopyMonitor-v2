@@ -1,8 +1,8 @@
 use bcm_binance::personal_api::sign_hmac_sha256_hex;
 use bcm_binance::{ProxyHttpClients, SharedProxyHttpClient};
 use bcm_core::{
-    default_symbol_trade_spec, effective_precision, quantize_to_step, PositionSideLabel, ProxyMode,
-    SymbolTradeSpec,
+    decimals_from_step, default_symbol_trade_spec, effective_precision, quantize_to_step,
+    PositionSideLabel, ProxyMode, SymbolTradeSpec,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -829,12 +829,13 @@ impl TestnetExecutor {
     fn prepare_order_params<'a>(
         req: &'a TestnetOrderRequest<'a>,
     ) -> Result<PreparedOrderParams<'a>, TestnetOrderError> {
-        Self::prepare_order_params_for_kind(req, true)
+        Self::prepare_order_params_for_kind(req, true, true)
     }
 
     fn prepare_order_params_for_kind<'a>(
         req: &'a TestnetOrderRequest<'a>,
         enforce_min_notional: bool,
+        enforce_market_max_qty: bool,
     ) -> Result<PreparedOrderParams<'a>, TestnetOrderError> {
         let sym_upper = req.symbol.trim().to_ascii_uppercase();
         if sym_upper.is_empty() {
@@ -855,13 +856,25 @@ impl TestnetExecutor {
             .cloned()
             .unwrap_or_else(|| default_symbol_trade_spec(&sym_upper));
 
-        let qty_prec = effective_precision(spec.step_size, spec.quantity_precision);
-        let quantized_qty = quantize_to_step(req.qty, spec.step_size, qty_prec);
-        if !quantized_qty.is_finite() || quantized_qty <= 0.0 || quantized_qty < spec.min_qty {
+        let eff_step = spec.effective_market_step_size();
+        let eff_min_qty = spec.effective_market_min_qty();
+        let eff_max_qty = spec.effective_market_max_qty();
+
+        let qty_prec = effective_precision(eff_step, spec.quantity_precision);
+        let quantized_qty = quantize_to_step(req.qty, eff_step, qty_prec);
+        if !quantized_qty.is_finite() || quantized_qty <= 0.0 || quantized_qty < eff_min_qty {
             return Err(TestnetOrderError::InvalidInput(format!(
-                "{sym_upper} 规整后下单量 ({quantized_qty}) 低于最小限制 ({})",
-                spec.min_qty
+                "{sym_upper} 规整后下单量 ({quantized_qty}) 低于最小限制 ({eff_min_qty})"
             )));
+        }
+        if enforce_market_max_qty {
+            if let Some(max_q) = eff_max_qty {
+                if quantized_qty > max_q {
+                    return Err(TestnetOrderError::InvalidInput(format!(
+                        "{sym_upper} 规整后下单量 ({quantized_qty}) 超过市价最大限制 ({max_q})"
+                    )));
+                }
+            }
         }
         if enforce_min_notional && spec.min_notional > 0.0 {
             if let Some(ref_px) = req.reference_price {
@@ -879,7 +892,15 @@ impl TestnetExecutor {
                 }
             }
         }
-        let qty_str = format_with_precision(quantized_qty, qty_prec);
+        let fmt_prec = if spec
+            .market_step_size
+            .is_some_and(|m| m.is_finite() && m > spec.step_size)
+        {
+            decimals_from_step(eff_step)
+        } else {
+            qty_prec
+        };
+        let qty_str = format_with_precision(quantized_qty, fmt_prec);
 
         let quantized_stop = quantize_stop_price(req.stop_price, req.side, &spec);
         if !quantized_stop.is_finite() || quantized_stop <= 0.0 {
@@ -942,13 +963,36 @@ impl TestnetExecutor {
         kind: MarketOrderKind,
         client_order_id: &str,
     ) -> Result<(i64, f64, f64), TestnetOrderError> {
+        self.submit_market_order_slice(
+            api_key,
+            api_secret,
+            prep,
+            kind,
+            &prep.qty_str,
+            prep.quantized_qty,
+            client_order_id,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_market_order_slice(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        prep: &PreparedOrderParams<'_>,
+        kind: MarketOrderKind,
+        qty_str: &str,
+        slice_qty: f64,
+        client_order_id: &str,
+    ) -> Result<(i64, f64, f64), TestnetOrderError> {
         let is_hedge = self.fetch_is_hedge_mode(api_key, api_secret).await;
         let safe_cid = sanitize_client_order_id(client_order_id);
         let mut params = vec![
             ("symbol", prep.sym_upper.clone()),
             ("side", kind.order_side(prep).into()),
             ("type", "MARKET".into()),
-            ("quantity", prep.qty_str.clone()),
+            ("quantity", qty_str.to_string()),
             ("newOrderRespType", "RESULT".into()),
             ("newClientOrderId", safe_cid.clone()),
         ];
@@ -1056,7 +1100,7 @@ impl TestnetExecutor {
 
         let executed_qty = match exec_qty_opt {
             Some(q) if q > 0.0 => q,
-            None if status_str == "FILLED" => prep.quantized_qty,
+            None if status_str == "FILLED" => slice_qty,
             _ => {
                 return Err(TestnetOrderError::EntryRejected(format!(
                     "{} {}未成交 (status={status_str}, executedQty=0)",
@@ -1290,65 +1334,90 @@ impl TestnetExecutor {
         stop_error: String,
     ) -> TestnetOrderError {
         let is_hedge = self.fetch_is_hedge_mode(api_key, api_secret).await;
-        let close_qty_str = format_close_qty(close_qty, prep.authoritative_spec);
-        let cmp_cid = derive_child_client_order_id(&prep.client_order_id, "cmp");
-        let mut params = vec![
-            ("symbol", prep.sym_upper.clone()),
-            ("side", prep.stop_side.into()),
-            ("type", "MARKET".into()),
-            ("quantity", close_qty_str),
-            ("newClientOrderId", cmp_cid.clone()),
-        ];
-        if is_hedge {
-            params.push(("positionSide", prep.position_side_str().into()));
-        } else {
-            params.push(("reduceOnly", "true".into()));
-        }
-        match self
-            .submit_order_with_reconcile(
-                api_key,
-                api_secret,
-                &prep.sym_upper,
-                &cmp_cid,
-                &params,
-                false,
-            )
-            .await
-        {
-            Ok(close_val) => {
-                let status_str = close_val
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_uppercase();
-                if matches!(status_str.as_str(), "EXPIRED" | "CANCELED" | "REJECTED") {
+        let chunks = split_market_close_chunks(close_qty, prep.authoritative_spec);
+        let multi = chunks.len() > 1;
+        let mut last_close_order_id: Option<i64> = None;
+        let mut total_notional = 0.0_f64;
+        let mut total_qty = 0.0_f64;
+
+        for (cidx, (chunk_qty, close_qty_str)) in chunks.into_iter().enumerate() {
+            let cmp_cid = if multi {
+                derive_child_client_order_id(&prep.client_order_id, &format!("cmp{cidx}"))
+            } else {
+                derive_child_client_order_id(&prep.client_order_id, "cmp")
+            };
+            let mut params = vec![
+                ("symbol", prep.sym_upper.clone()),
+                ("side", prep.stop_side.into()),
+                ("type", "MARKET".into()),
+                ("quantity", close_qty_str),
+                ("newClientOrderId", cmp_cid.clone()),
+            ];
+            if is_hedge {
+                params.push(("positionSide", prep.position_side_str().into()));
+            } else {
+                params.push(("reduceOnly", "true".into()));
+            }
+            match self
+                .submit_order_with_reconcile(
+                    api_key,
+                    api_secret,
+                    &prep.sym_upper,
+                    &cmp_cid,
+                    &params,
+                    false,
+                )
+                .await
+            {
+                Ok(close_val) => {
+                    let status_str = close_val
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    if matches!(status_str.as_str(), "EXPIRED" | "CANCELED" | "REJECTED") {
+                        return TestnetOrderError::StopRejectedCompensationFailed {
+                            entry_order_id,
+                            stop_error,
+                            close_error: format!("补偿平仓单未成交 (status={status_str})"),
+                        };
+                    }
+                    if let Some(id) = close_val.get("orderId").and_then(|o| o.as_i64()).filter(|&id| id > 0) {
+                        last_close_order_id = Some(id);
+                    }
+                    let exec_q = close_val
+                        .get("executedQty")
+                        .and_then(parse_num)
+                        .filter(|&q| q.is_finite() && q > 0.0)
+                        .unwrap_or(chunk_qty);
+                    if let Some(px) = close_val
+                        .get("avgPrice")
+                        .and_then(parse_num)
+                        .filter(|&p| p.is_finite() && p > 0.0)
+                    {
+                        total_notional += exec_q * px;
+                        total_qty += exec_q;
+                    }
+                }
+                Err(close_error) => {
                     return TestnetOrderError::StopRejectedCompensationFailed {
                         entry_order_id,
                         stop_error,
-                        close_error: format!("补偿平仓单未成交 (status={status_str})"),
+                        close_error,
                     };
                 }
-                let close_order_id = close_val
-                    .get("orderId")
-                    .and_then(|o| o.as_i64())
-                    .filter(|&id| id > 0);
-                let close_avg_price = close_val
-                    .get("avgPrice")
-                    .and_then(parse_num)
-                    .filter(|&p| p.is_finite() && p > 0.0)
-                    .map(|p| p.to_string());
-                TestnetOrderError::StopRejectedCompensated {
-                    entry_order_id,
-                    stop_error,
-                    close_order_id,
-                    close_avg_price,
-                }
             }
-            Err(close_error) => TestnetOrderError::StopRejectedCompensationFailed {
-                entry_order_id,
-                stop_error,
-                close_error,
-            },
+        }
+        let close_avg_price = if total_qty > 0.0 && total_notional > 0.0 {
+            Some((total_notional / total_qty).to_string())
+        } else {
+            None
+        };
+        TestnetOrderError::StopRejectedCompensated {
+            entry_order_id,
+            stop_error,
+            close_order_id: last_close_order_id,
+            close_avg_price,
         }
     }
 
@@ -1474,16 +1543,49 @@ impl TestnetExecutor {
         req: &TestnetOrderRequest<'_>,
         remaining_qty: f64,
     ) -> Result<TestnetOrderReceipt, TestnetOrderError> {
-        let prep = Self::prepare_order_params_for_kind(req, false)?;
-        let (reduce_order_id, executed_reduce_qty, avg_price) = self
-            .submit_market_order(
+        let prep = Self::prepare_order_params_for_kind(req, false, false)?;
+        let chunks = split_market_close_chunks(prep.quantized_qty, Some(&prep.spec));
+        let (reduce_order_id, executed_reduce_qty, avg_price) = if chunks.len() <= 1 {
+            self.submit_market_order(
                 api_key,
                 api_secret,
                 &prep,
                 MarketOrderKind::ReduceOnly,
                 req.client_order_id,
             )
-            .await?;
+            .await?
+        } else {
+            let mut last_id = 0_i64;
+            let mut total_qty = 0.0_f64;
+            let mut total_notional = 0.0_f64;
+            for (cidx, (slice_qty, slice_qty_str)) in chunks.into_iter().enumerate() {
+                let cid = derive_child_client_order_id(req.client_order_id, &format!("r{cidx}"));
+                let (oid, eqty, apx) = self
+                    .submit_market_order_slice(
+                        api_key,
+                        api_secret,
+                        &prep,
+                        MarketOrderKind::ReduceOnly,
+                        &slice_qty_str,
+                        slice_qty,
+                        &cid,
+                    )
+                    .await?;
+                if oid > 0 {
+                    last_id = oid;
+                }
+                total_qty += eqty;
+                if apx.is_finite() && apx > 0.0 {
+                    total_notional += eqty * apx;
+                }
+            }
+            let weighted_px = if total_qty > 0.0 && total_notional > 0.0 {
+                total_notional / total_qty
+            } else {
+                0.0
+            };
+            (last_id, total_qty, weighted_px)
+        };
 
         let (stop_order_id, tp_order_id, tp_error) = self
             .replace_symbol_stop_or_compensate(
@@ -1515,7 +1617,7 @@ impl TestnetExecutor {
         api_secret: &str,
         req: &TestnetOrderRequest<'_>,
     ) -> Result<TestnetOrderReceipt, TestnetOrderError> {
-        let prep = Self::prepare_order_params_for_kind(req, false)?;
+        let prep = Self::prepare_order_params_for_kind(req, false, false)?;
         let (stop_id, tp_order_id, tp_error) = self
             .replace_symbol_stop_or_compensate(api_key, api_secret, &prep, 0, prep.quantized_qty)
             .await?;
@@ -1859,65 +1961,84 @@ impl TestnetExecutor {
                 PositionSideLabel::Long => "l",
                 PositionSideLabel::Short => "s",
             };
-            let close_cid = derive_child_client_order_id(
+            let base_close_cid = derive_child_client_order_id(
                 &format!("bcm_cls_{}_{}_{}", pos.symbol.to_lowercase(), side_tag, close_nonce_ms),
                 &idx.to_string(),
             );
-            let qty_str = format_close_qty(pos.qty, specs.get(&pos.symbol));
-            let mut close_params = vec![
-                ("symbol", pos.symbol.clone()),
-                ("side", close_side.into()),
-                ("type", "MARKET".into()),
-                ("quantity", qty_str.clone()),
-                ("newClientOrderId", close_cid.clone()),
-            ];
-            if is_hedge {
-                let pside = match pos.side {
-                    PositionSideLabel::Long => "LONG",
-                    PositionSideLabel::Short => "SHORT",
-                };
-                close_params.push(("positionSide", pside.into()));
-            } else {
-                close_params.push(("reduceOnly", "true".into()));
-            }
+            let chunks = split_market_close_chunks(pos.qty, specs.get(&pos.symbol));
+            let multi = chunks.len() > 1;
+            let mut closed_slices = Vec::with_capacity(chunks.len());
+            let mut symbol_failed = false;
 
-            match self
-                .submit_order_with_reconcile(
-                    api_key,
-                    api_secret,
-                    &pos.symbol,
-                    &close_cid,
-                    &close_params,
-                    false,
-                )
-                .await
-            {
-                Ok(close_val) => {
-                    let status_str = close_val
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_ascii_uppercase();
-                    if matches!(status_str.as_str(), "EXPIRED" | "CANCELED" | "REJECTED") {
+            for (cidx, (_, qty_str)) in chunks.into_iter().enumerate() {
+                let close_cid = if multi {
+                    derive_child_client_order_id(&base_close_cid, &format!("c{cidx}"))
+                } else {
+                    base_close_cid.clone()
+                };
+                let mut close_params = vec![
+                    ("symbol", pos.symbol.clone()),
+                    ("side", close_side.into()),
+                    ("type", "MARKET".into()),
+                    ("quantity", qty_str.clone()),
+                    ("newClientOrderId", close_cid.clone()),
+                ];
+                if is_hedge {
+                    let pside = match pos.side {
+                        PositionSideLabel::Long => "LONG",
+                        PositionSideLabel::Short => "SHORT",
+                    };
+                    close_params.push(("positionSide", pside.into()));
+                } else {
+                    close_params.push(("reduceOnly", "true".into()));
+                }
+
+                match self
+                    .submit_order_with_reconcile(
+                        api_key,
+                        api_secret,
+                        &pos.symbol,
+                        &close_cid,
+                        &close_params,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(close_val) => {
+                        let status_str = close_val
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_ascii_uppercase();
+                        if matches!(status_str.as_str(), "EXPIRED" | "CANCELED" | "REJECTED") {
+                            errors.push(format!(
+                                "{action_verb} {} (qty={qty_str}) 未成交 (status={status_str})",
+                                pos.symbol
+                            ));
+                            failed_set.insert(pos.symbol.clone());
+                            symbol_failed = true;
+                            break;
+                        }
+                        closed_slices.push(qty_str);
+                    }
+                    Err(err) => {
                         errors.push(format!(
-                            "{action_verb} {} (qty={qty_str}) 未成交 (status={status_str})",
+                            "{action_verb} {} (qty={qty_str}) 失败: {err}",
                             pos.symbol
                         ));
                         failed_set.insert(pos.symbol.clone());
-                    } else {
-                        actions.push(format!(
-                            "Testnet 已市价{action_verb} {} qty={qty_str}",
-                            pos.symbol
-                        ));
+                        symbol_failed = true;
+                        break;
                     }
                 }
-                Err(err) => {
-                    errors.push(format!(
-                        "{action_verb} {} (qty={qty_str}) 失败: {err}",
-                        pos.symbol
-                    ));
-                    failed_set.insert(pos.symbol.clone());
-                }
+            }
+
+            if !symbol_failed && !closed_slices.is_empty() {
+                let qty_summary = closed_slices.join("+");
+                actions.push(format!(
+                    "Testnet 已市价{action_verb} {} qty={qty_summary}",
+                    pos.symbol
+                ));
             }
         }
 
@@ -2067,21 +2188,71 @@ fn format_raw_trimmed(val: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-fn format_close_qty(raw_qty: f64, known_spec: Option<&SymbolTradeSpec>) -> String {
-    match known_spec {
-        Some(spec) => {
-            let prec = effective_precision(spec.step_size, spec.quantity_precision);
-            let q = quantize_to_step(raw_qty, spec.step_size, prec);
-            if q > 0.0 {
-                format_with_precision(q, prec)
-            } else {
-                format_raw_trimmed(raw_qty)
+fn split_market_close_chunks(
+    raw_qty: f64,
+    known_spec: Option<&SymbolTradeSpec>,
+) -> Vec<(f64, String)> {
+    if !raw_qty.is_finite() || raw_qty <= 0.0 {
+        return Vec::new();
+    }
+    let Some(spec) = known_spec else {
+        return vec![(raw_qty, format_raw_trimmed(raw_qty))];
+    };
+    let eff_step = spec.effective_market_step_size();
+    let prec = effective_precision(eff_step, spec.quantity_precision);
+    let fmt_prec = if spec
+        .market_step_size
+        .is_some_and(|m| m.is_finite() && m > spec.step_size)
+    {
+        decimals_from_step(eff_step)
+    } else {
+        prec
+    };
+    let q = quantize_to_step(raw_qty, eff_step, prec);
+    let total = if q > 0.0 { q } else { raw_qty };
+    let format_single = || {
+        if q > 0.0 {
+            vec![(total, format_with_precision(total, fmt_prec))]
+        } else {
+            vec![(raw_qty, format_raw_trimmed(raw_qty))]
+        }
+    };
+    let Some(max_q) = spec.effective_market_max_qty() else {
+        return format_single();
+    };
+    let chunk_cap = quantize_to_step(max_q, eff_step, prec);
+    if !chunk_cap.is_finite() || chunk_cap <= 0.0 || total <= chunk_cap + 1e-12 {
+        return format_single();
+    }
+    let eff_min_qty = spec.effective_market_min_qty().max(eff_step);
+    let factor = 10_f64.powi(prec.min(10) as i32);
+    let mut rem = total;
+    let mut out = Vec::new();
+    for _ in 0..64 {
+        if rem <= chunk_cap + 1e-12 {
+            if rem > 0.0 {
+                out.push((rem, format_with_precision(rem, fmt_prec)));
+            }
+            break;
+        }
+        let mut slice = chunk_cap;
+        let next_rem = ((rem - slice) * factor).round() / factor;
+        if next_rem > 0.0 && next_rem < eff_min_qty && chunk_cap > eff_min_qty {
+            let adjusted = quantize_to_step((rem - eff_min_qty).min(chunk_cap), eff_step, prec);
+            if adjusted >= eff_min_qty && adjusted <= chunk_cap {
+                slice = adjusted;
             }
         }
-        // Without an authoritative SymbolTradeSpec, never floor against a coarser fallback step_size
-        // (e.g. 1.25 would become 1.2 and leave dust open). Position amounts from Testnet already match exchange precision.
-        None => format_raw_trimmed(raw_qty),
+        out.push((slice, format_with_precision(slice, fmt_prec)));
+        rem = ((rem - slice).max(0.0) * factor).round() / factor;
+        if rem <= 1e-12 {
+            break;
+        }
     }
+    if out.is_empty() {
+        out.push((raw_qty, format_raw_trimmed(raw_qty)));
+    }
+    out
 }
 
 fn quantize_stop_price(stop_price: f64, side: PositionSideLabel, spec: &SymbolTradeSpec) -> f64 {
@@ -2229,6 +2400,7 @@ mod tests {
             min_notional: 5.0,
             price_precision: 4,
             quantity_precision: 0,
+            ..Default::default()
         };
 
         let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("mock exec");
@@ -3695,5 +3867,187 @@ mod tests {
         let msg_failed = failed.to_string();
         assert!(!msg_failed.contains("entryId="), "{msg_failed}");
         assert!(msg_failed.contains("3001"), "{msg_failed}");
+    }
+
+    #[test]
+    fn test_issue_556_testnet_enforces_market_lot_size_limits() {
+        let btc_spec = default_symbol_trade_spec("BTCUSDT");
+        // BTCUSDT: LOT_SIZE.maxQty=1000, MARKET_LOT_SIZE.maxQty=120
+        let oversized = TestnetOrderRequest {
+            symbol: "BTCUSDT",
+            side: PositionSideLabel::Long,
+            qty: 150.0,
+            stop_price: 49_000.0,
+            take_profit_price: None,
+            client_order_id: "bcm_556_max",
+            spec: Some(&btc_spec),
+            reference_price: Some(50_000.0),
+        };
+        let err = TestnetExecutor::prepare_order_params(&oversized)
+            .err()
+            .expect("order qty > MARKET_LOT_SIZE.maxQty=120 must be rejected");
+        assert!(
+            matches!(err, TestnetOrderError::InvalidInput(ref m) if m.contains("超过市价最大限制")),
+            "unexpected err: {err:?}"
+        );
+
+        // Coarser MARKET_LOT_SIZE stepSize & minQty
+        let strict_mkt = SymbolTradeSpec {
+            symbol: "ETHUSDT".into(),
+            base_asset: "ETH".into(),
+            quote_asset: "USDT".into(),
+            tick_size: 0.01,
+            step_size: 0.001,
+            min_qty: 0.001,
+            max_qty: Some(10_000.0),
+            market_step_size: Some(0.1),
+            market_min_qty: Some(0.5),
+            market_max_qty: Some(100.0),
+            min_notional: 20.0,
+            price_precision: 2,
+            quantity_precision: 3,
+        };
+        let below_mkt_min = TestnetOrderRequest {
+            symbol: "ETHUSDT",
+            side: PositionSideLabel::Long,
+            qty: 0.25,
+            stop_price: 1_950.0,
+            take_profit_price: None,
+            client_order_id: "bcm_556_min",
+            spec: Some(&strict_mkt),
+            reference_price: Some(2_000.0),
+        };
+        let err_min = TestnetExecutor::prepare_order_params(&below_mkt_min)
+            .err()
+            .expect("order qty < MARKET_LOT_SIZE.minQty=0.5 must be rejected");
+        assert!(
+            matches!(err_min, TestnetOrderError::InvalidInput(ref m) if m.contains("低于最小限制")),
+            "unexpected err: {err_min:?}"
+        );
+
+        let valid_mkt = TestnetOrderRequest {
+            symbol: "ETHUSDT",
+            side: PositionSideLabel::Long,
+            qty: 1.25,
+            stop_price: 1_950.0,
+            take_profit_price: None,
+            client_order_id: "bcm_556_step",
+            spec: Some(&strict_mkt),
+            reference_price: Some(2_000.0),
+        };
+        let prep = TestnetExecutor::prepare_order_params(&valid_mkt).expect("valid market order");
+        assert!((prep.quantized_qty - 1.2).abs() < 1e-9);
+        assert_eq!(prep.qty_str, "1.2");
+
+        // Stop replacement (closePosition=true) must NOT reject accumulated position > market_max_qty
+        let large_pos_stop = TestnetOrderRequest {
+            symbol: "BTCUSDT",
+            side: PositionSideLabel::Long,
+            qty: 150.0,
+            stop_price: 49_000.0,
+            take_profit_price: None,
+            client_order_id: "bcm_556_sl_only",
+            spec: Some(&btc_spec),
+            reference_price: None,
+        };
+        assert!(
+            TestnetExecutor::prepare_order_params_for_kind(&large_pos_stop, false, false).is_ok(),
+            "closePosition=true stop replacement must not fail on market_max_qty"
+        );
+
+        // Chunking helper must split > MARKET_LOT_SIZE.maxQty into compliant slices without sub-min dust
+        let chunks = split_market_close_chunks(250.0, Some(&btc_spec));
+        assert_eq!(
+            chunks.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
+            vec!["120.000", "120.000", "10.000"]
+        );
+        let dust_chunks = split_market_close_chunks(120.5, Some(&strict_mkt));
+        assert_eq!(
+            dust_chunks.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
+            vec!["100.0", "20.5"]
+        );
+        let tight_min_spec = SymbolTradeSpec {
+            market_step_size: Some(0.5),
+            market_min_qty: Some(1.0),
+            market_max_qty: Some(120.0),
+            ..strict_mkt.clone()
+        };
+        let dust_adjusted = split_market_close_chunks(120.5, Some(&tight_min_spec));
+        assert_eq!(
+            dust_adjusted.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
+            vec!["119.5", "1.0"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_556_emergency_close_and_reduce_split_orders_exceeding_market_max_qty() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let log = req_log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("").to_string();
+                    let req_body = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                    log.lock().unwrap().push(format!("{line} | {req_body}"));
+                    let body = if line.contains("/fapi/v1/positionSide/dual") {
+                        r#"{"dualSidePosition":false}"#.to_string()
+                    } else if line.contains("/fapi/v2/positionRisk") {
+                        r#"[{"symbol":"BTCUSDT","positionAmt":"250.000","entryPrice":"50000","markPrice":"50000","unRealizedProfit":"0","leverage":"10"}]"#.to_string()
+                    } else if line.contains("DELETE /fapi/v1/allOpenOrders") {
+                        r#"{"code":200,"msg":"success"}"#.to_string()
+                    } else {
+                        r#"{"orderId":7771,"status":"FILLED","executedQty":"120.000","avgPrice":"50000.0"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("mock exec");
+        let btc_spec = default_symbol_trade_spec("BTCUSDT");
+        let mut specs = HashMap::new();
+        specs.insert("BTCUSDT".to_string(), btc_spec.clone());
+
+        let actions = exec
+            .emergency_close_all("k", "s", &["BTCUSDT".into()], &specs)
+            .await
+            .expect("chunked emergency close must succeed");
+        assert!(
+            actions[0].contains("120.000+120.000+10.000"),
+            "expected chunked close summary, got {actions:?}"
+        );
+
+        requests.lock().unwrap().clear();
+        let reduce_req = TestnetOrderRequest {
+            symbol: "BTCUSDT",
+            side: PositionSideLabel::Long,
+            qty: 130.0,
+            stop_price: 50_000.0,
+            take_profit_price: None,
+            client_order_id: "bcm_556_red",
+            spec: Some(&btc_spec),
+            reference_price: None,
+        };
+        let red_receipt = exec
+            .reduce_position_with_stop("k", "s", &reduce_req, 120.0)
+            .await
+            .expect("chunked 2R reduce must succeed");
+        assert!(red_receipt.executed_qty > 0.0);
+        let recorded = requests.lock().unwrap();
+        let market_posts: Vec<&String> = recorded
+            .iter()
+            .filter(|r| r.contains("POST /fapi/v1/order") && r.contains("type=MARKET"))
+            .collect();
+        assert_eq!(market_posts.len(), 2, "130 BTC reduce must split into 2 MARKET slices (120 + 10): {market_posts:?}");
     }
 }
