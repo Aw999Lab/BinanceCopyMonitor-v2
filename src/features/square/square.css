@@ -213,6 +213,7 @@
 }
 
 @media (width > 767px) {
+  .sq-mobile-topbar,
   .sq-mobile-tabs,
   .sq-mobile-tools {
     display: none;
@@ -279,15 +280,23 @@
   .sq-detail-topbar {
     top: calc(52px + env(safe-area-inset-top));
   }
+  .sq-mobile-topbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 44px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--color-LineSubtle);
+    background: var(--color-BasicBg);
+  }
   .sq-mobile-tabs {
     display: flex;
     align-items: center;
     gap: 14px;
-    height: 44px;
-    padding: 0 12px;
-    border-bottom: 1px solid var(--color-LineSubtle);
+    height: 100%;
+    flex: 1 1 auto;
+    min-width: 0;
     overflow-x: auto;
-    background: var(--color-BasicBg);
   }
   .sq-mobile-tab {
     background: none;

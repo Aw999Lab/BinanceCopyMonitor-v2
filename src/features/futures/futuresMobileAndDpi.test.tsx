@@ -423,12 +423,13 @@ describe('Futures fractional DPI, input interactions & narrow mobile layout (#35
       expect(await screen.findByText('回到最新')).toBeInTheDocument();
       fireEvent.mouseUp(window);
 
-      // End key returns to latest edge (panOffset = 0), then '0' resets zoom
-      fireEvent.keyDown(window, { key: 'End' });
-      fireEvent.keyDown(window, { key: '0' });
+      // Focus chart and press End to return to latest edge (panOffset = 0), then '0' resets zoom
+      chartBox.focus();
+      fireEvent.keyDown(chartBox, { key: 'End' });
       await waitFor(() => {
         expect(screen.queryByText('回到最新')).not.toBeInTheDocument();
       });
+      fireEvent.keyDown(window, { key: '0' });
 
       // Touch pan + touchcancel cleans up without getting stuck
       fireEvent.touchStart(chartBox, { touches: [{ clientX: 100 }] });

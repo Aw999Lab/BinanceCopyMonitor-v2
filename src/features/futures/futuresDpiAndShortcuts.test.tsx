@@ -363,7 +363,7 @@ describe('FuturesWorkspaceView high-DPI Canvas & keyboard shortcuts (#242)', () 
         expect(countCandlesInLatestBaseFrame()).toBe(80);
       });
 
-      // 4) Press ArrowLeft -> pans to earlier bars; ArrowRight -> pans back to latest bar
+      // 4) Focus chart container -> Home jumps to earlier bars; End returns to latest bar
       const getCandleSignature = () => {
         let lastClear = -1;
         for (let i = baseCtx.fillRectCalls.length - 1; i >= 0; i -= 1) {
@@ -380,18 +380,22 @@ describe('FuturesWorkspaceView high-DPI Canvas & keyboard shortcuts (#242)', () 
       };
       const initialSignature = getCandleSignature();
 
-      fireEvent.keyDown(window, { key: 'ArrowLeft' });
+      const chartContainer = screen.getByRole('application', { name: /K 线图/ });
+      chartContainer.focus();
+      expect(chartContainer).toHaveFocus();
+
+      fireEvent.keyDown(chartContainer, { key: 'Home' });
       await waitFor(() => {
         expect(getCandleSignature()).not.toEqual(initialSignature);
       });
 
-      fireEvent.keyDown(window, { key: 'ArrowRight' });
+      fireEvent.keyDown(chartContainer, { key: 'End' });
       await waitFor(() => {
         expect(getCandleSignature()).toEqual(initialSignature);
       });
 
-      // 5) Pan left then zoom out clamps stale panOffset so subsequent zoom-in stays at latest edge
-      fireEvent.keyDown(window, { key: 'ArrowLeft' });
+      // 5) Pan left (Home) then zoom out clamps stale panOffset so subsequent zoom-in stays at latest edge
+      fireEvent.keyDown(chartContainer, { key: 'Home' });
       await waitFor(() => {
         expect(getCandleSignature()).not.toEqual(initialSignature);
       });
@@ -633,8 +637,10 @@ describe('FuturesWorkspaceView high-DPI Canvas & keyboard shortcuts (#242)', () 
       expect(chartLabel.tagName).toBe('SPAN');
 
       const initialSig = getCandleSignature();
-      // Pan left from blank area so panOffset > 0
-      fireEvent.keyDown(window, { key: 'ArrowLeft' });
+      // Focus chart container and jump left (Home) so panOffset > 0
+      const chartContainer = screen.getByRole('application', { name: /K 线图/ });
+      chartContainer.focus();
+      fireEvent.keyDown(chartContainer, { key: 'Home' });
       await waitFor(() => {
         expect(getCandleSignature()).not.toEqual(initialSig);
       });
@@ -814,6 +820,8 @@ describe('FuturesWorkspaceView high-DPI Canvas & keyboard shortcuts (#242)', () 
       await user.keyboard('{Escape}');
       expect(searchInput.value).toBe('');
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(searchInput).toHaveFocus();
+      await user.keyboard('{Escape}');
       expect(searchInput).not.toHaveFocus();
 
       // Symbol search input enforces maxLength=32 and truncates oversized pasted text (#535)
@@ -821,6 +829,144 @@ describe('FuturesWorkspaceView high-DPI Canvas & keyboard shortcuts (#242)', () 
       fireEvent.change(searchInput, { target: { value: `BTC${'X'.repeat(200)}` } });
       expect(searchInput.value).toBe(`BTC${'X'.repeat(29)}`);
       expect(searchInput.value.length).toBe(32);
+    } finally {
+      getContextSpy.mockRestore();
+    }
+  }, 15000);
+
+  it('does not hijack unfocused ArrowLeft/ArrowRight/Home/End, supports progressive Escape on datalist search, and exposes aria-keyshortcuts (#612)', async () => {
+    const user = userEvent.setup();
+    const baseCtx = createDpiSpyContext();
+    const overlayCtx = createDpiSpyContext();
+    let firstCanvas: HTMLCanvasElement | null = null;
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (this: HTMLCanvasElement, contextId: string) {
+        if (contextId !== '2d') return null;
+        if (!firstCanvas || firstCanvas === this) {
+          firstCanvas = this;
+          return baseCtx.ctx as unknown as CanvasRenderingContext2D;
+        }
+        return overlayCtx.ctx as unknown as CanvasRenderingContext2D;
+      });
+
+    try {
+      const bars = makeBars(120, 95000);
+      const baseSnap = await defaultBridge.getFuturesMarketSnapshot('BTCUSDT', '15m');
+      const [settings, initialTicks, derivatives] = await Promise.all([
+        defaultBridge.getSettings(),
+        defaultBridge.getInitialTicks(),
+        defaultBridge.getDerivativesOverview('BTCUSDT', '15m'),
+      ]);
+      const tickMap = Object.fromEntries(initialTicks.map((t) => [t.symbol, t]));
+      const bridge: BcmBridge = {
+        ...defaultBridge,
+        getFuturesMarketSnapshot: vi.fn().mockResolvedValue({
+          ...baseSnap,
+          klines: bars,
+        }),
+      };
+
+      const getCandleSignature = () => {
+        let lastClear = -1;
+        for (let i = baseCtx.fillRectCalls.length - 1; i >= 0; i -= 1) {
+          const r = baseCtx.fillRectCalls[i];
+          if (r.x === 0 && r.y === 0 && r.w >= 700 && r.h >= 400) {
+            lastClear = i;
+            break;
+          }
+        }
+        const frame = lastClear >= 0 ? baseCtx.fillRectCalls.slice(lastClear) : baseCtx.fillRectCalls;
+        return frame
+          .filter((r) => (r.fillStyle === '#0ECB81' || r.fillStyle === '#F6465D') && r.w >= 2)
+          .map((r) => `${r.fillStyle}:${r.y.toFixed(2)}:${r.h.toFixed(2)}`);
+      };
+
+      render(
+        <FuturesWorkspaceView
+          bridge={bridge}
+          settings={settings}
+          activeSymbol="BTCUSDT"
+          onChangeSymbol={vi.fn()}
+          tickMap={tickMap}
+          alertHistory={[]}
+          watchedTraders={[]}
+          traderSnapshots={{}}
+          benchmarkTraderId={null}
+          onChangeBenchmarkTrader={vi.fn()}
+          elfAnomalies={[]}
+          btcDerivatives={derivatives}
+          onBtcDerivativesLoaded={vi.fn()}
+          bottomTab="alerts"
+          onChangeBottomTab={vi.fn()}
+          onNavigateCopy={vi.fn()}
+          onNavigateData={vi.fn()}
+          onOpenDrawer={vi.fn()}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(getCandleSignature().length).toBe(80);
+      });
+      const latestSig = getCandleSignature();
+
+      // 1) Unfocused ArrowLeft / ArrowRight / Home / End must NOT call preventDefault() or pan chart
+      for (const key of ['ArrowLeft', 'ArrowRight', 'Home', 'End']) {
+        const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+        act(() => {
+          window.dispatchEvent(ev);
+        });
+        expect(ev.defaultPrevented).toBe(false);
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      expect(getCandleSignature()).toEqual(latestSig);
+
+      // 2) Focusing chart container enables Home/End/ArrowLeft/ArrowRight with preventDefault()
+      const chartContainer = screen.getByRole('application', { name: /K 线图/ });
+      chartContainer.focus();
+      expect(chartContainer).toHaveFocus();
+      const focusedHome = new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true });
+      act(() => {
+        chartContainer.dispatchEvent(focusedHome);
+      });
+      expect(focusedHome.defaultPrevented).toBe(true);
+      await waitFor(() => {
+        expect(getCandleSignature()).not.toEqual(latestSig);
+      });
+
+      const focusedEnd = new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true });
+      act(() => {
+        chartContainer.dispatchEvent(focusedEnd);
+      });
+      expect(focusedEnd.defaultPrevented).toBe(true);
+      await waitFor(() => {
+        expect(getCandleSignature()).toEqual(latestSig);
+      });
+
+      // 3) Progressive Escape on datalist search input: 1st Esc clears value/error & keeps focus; 2nd Esc blurs
+      const searchInput = screen.getByPlaceholderText('搜合约 SUIUSDT') as HTMLInputElement;
+      searchInput.focus();
+      await user.type(searchInput, 'INVALID!!{Enter}');
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+
+      await user.keyboard('{Escape}');
+      expect(searchInput.value).toBe('');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(searchInput).toHaveFocus();
+
+      await user.keyboard('{Escape}');
+      expect(searchInput).not.toHaveFocus();
+
+      // 4) aria-keyshortcuts on K-line timeframe tabs (1-6) and DrawBarIcons (C/M/+/-/0)
+      const tfIntervals = ['1m', '5m', '15m', '1h', '4h', '1d'];
+      tfIntervals.forEach((tf, idx) => {
+        expect(screen.getByRole('tab', { name: tf })).toHaveAttribute('aria-keyshortcuts', String(idx + 1));
+      });
+      expect(screen.getByRole('button', { name: '切换十字准星' })).toHaveAttribute('aria-keyshortcuts', 'c');
+      expect(screen.getByRole('button', { name: '切换均线显示' })).toHaveAttribute('aria-keyshortcuts', 'm');
+      expect(screen.getByRole('button', { name: '放大 K 线' })).toHaveAttribute('aria-keyshortcuts', '= Plus');
+      expect(screen.getByRole('button', { name: '缩小 K 线' })).toHaveAttribute('aria-keyshortcuts', '-');
+      expect(screen.getByRole('button', { name: '回到最新' })).toHaveAttribute('aria-keyshortcuts', '0');
     } finally {
       getContextSpy.mockRestore();
     }

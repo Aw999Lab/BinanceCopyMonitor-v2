@@ -133,24 +133,31 @@ function isElementVisibleForFocus(el: HTMLInputElement): boolean {
 /**
  * Focuses and selects a page search/filter input on Ctrl+K / Cmd+K or '/' (when not on an
  * interactive element), returning true if the event was handled.
+ * Accepts a single input ref or fallback list (e.g. desktop + mobile search inputs) and picks
+ * the first currently visible input.
  */
 export function tryFocusSearchInput(
   ev: KeyboardEvent,
-  inputEl: HTMLInputElement | null,
+  inputEl: HTMLInputElement | null | ReadonlyArray<HTMLInputElement | null>,
   options: { exemptContainer?: Element | null; allowSlash?: boolean } = {},
 ): boolean {
   if (ev.defaultPrevented || isImeComposing(ev) || hasBlockingOverlayOpen()) {
     return false;
   }
+  const findVisibleInput = (): HTMLInputElement | undefined => {
+    const candidates = Array.isArray(inputEl) ? inputEl : [inputEl];
+    return candidates.find((el): el is HTMLInputElement => Boolean(el && isElementVisibleForFocus(el)));
+  };
   const targetEl = ev.target as Element | null;
   if (isGlobalSearchShortcut(ev)) {
     if (!canTriggerGlobalSearchFromTarget(targetEl)) {
       return false;
     }
-    if (inputEl && isElementVisibleForFocus(inputEl)) {
+    const visibleInput = findVisibleInput();
+    if (visibleInput) {
       ev.preventDefault();
-      inputEl.focus();
-      inputEl.select();
+      visibleInput.focus();
+      visibleInput.select();
       return true;
     }
     return false;
@@ -162,10 +169,11 @@ export function tryFocusSearchInput(
     ) {
       return false;
     }
-    if (inputEl && isElementVisibleForFocus(inputEl)) {
+    const visibleInput = findVisibleInput();
+    if (visibleInput) {
       ev.preventDefault();
-      inputEl.focus();
-      inputEl.select();
+      visibleInput.focus();
+      visibleInput.select();
       return true;
     }
   }
@@ -173,7 +181,8 @@ export function tryFocusSearchInput(
 }
 
 /**
- * Shared keydown handler for search/filter inputs: Escape clears active query/error and blurs,
+ * Shared keydown handler for search/filter inputs: Escape clears active query/error and blurs
+ * (or clears first while preserving focus when `clearBeforeBlur` is set, e.g. `<datalist>` inputs),
  * and optional Enter triggers submit action.
  */
 export function handleSearchInputKeyDown(
@@ -182,14 +191,22 @@ export function handleSearchInputKeyDown(
     hasValue: boolean;
     onClear: () => void;
     onEnter?: () => void;
+    clearBeforeBlur?: boolean;
   },
 ): void {
   if (isImeComposing(ev)) return;
   if (ev.key === 'Escape') {
-    ev.preventDefault();
     ev.stopPropagation();
     if (options.hasValue) {
+      if (!options.clearBeforeBlur) {
+        ev.preventDefault();
+      }
       options.onClear();
+      if (options.clearBeforeBlur) {
+        return;
+      }
+    } else {
+      ev.preventDefault();
     }
     ev.currentTarget.blur();
     return;

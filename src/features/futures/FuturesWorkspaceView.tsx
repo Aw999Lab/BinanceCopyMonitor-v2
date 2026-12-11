@@ -4973,63 +4973,48 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       }
 
       if (ev.key === 'ArrowLeft') {
+        if (!isChartFocused) return;
         ev.preventDefault();
         const len = klinesLengthRef.current;
         const count = Math.min(len, sanitizeVisibleCount(visibleCountRef.current));
         const maxOff = Math.max(0, len - count);
-        if (isChartFocused) {
-          const bars = visibleBarsRef.current;
-          if (bars.length === 0) return;
-          hoverSourceRef.current = 'keyboard';
-          const cur = hoverIdxRef.current;
-          if (cur === null) {
-            const targetIdx = bars.length - 1;
-            setHoverIdx(targetIdx);
-            setHoverY(computeHoverYForBar(bars[targetIdx]));
-          } else if (cur > 0) {
-            const targetIdx = cur - 1;
-            setHoverIdx(targetIdx);
-            setHoverY(computeHoverYForBar(bars[targetIdx]));
-          } else if (panOffsetRef.current < maxOff) {
-            setPanOffset((prev) => Math.min(maxOff, prev + 1));
-            setHoverIdx(0);
-          }
-          return;
+        const bars = visibleBarsRef.current;
+        if (bars.length === 0) return;
+        hoverSourceRef.current = 'keyboard';
+        const cur = hoverIdxRef.current;
+        if (cur === null) {
+          const targetIdx = bars.length - 1;
+          setHoverIdx(targetIdx);
+          setHoverY(computeHoverYForBar(bars[targetIdx]));
+        } else if (cur > 0) {
+          const targetIdx = cur - 1;
+          setHoverIdx(targetIdx);
+          setHoverY(computeHoverYForBar(bars[targetIdx]));
+        } else if (panOffsetRef.current < maxOff) {
+          setPanOffset((prev) => Math.min(maxOff, prev + 1));
+          setHoverIdx(0);
         }
-        setPanOffset((prev) => {
-          const step = Math.max(2, Math.round(Math.max(12, count) / 10));
-          return Math.min(maxOff, prev + step);
-        });
         return;
       }
 
       if (ev.key === 'ArrowRight') {
+        if (!isChartFocused) return;
         ev.preventDefault();
-        const len = klinesLengthRef.current;
-        const count = Math.min(len, sanitizeVisibleCount(visibleCountRef.current));
-        const maxOff = Math.max(0, len - count);
-        if (isChartFocused) {
-          const bars = visibleBarsRef.current;
-          if (bars.length === 0) return;
-          hoverSourceRef.current = 'keyboard';
-          const cur = hoverIdxRef.current;
-          if (cur === null) {
-            setHoverIdx(0);
-            setHoverY(computeHoverYForBar(bars[0]));
-          } else if (cur < bars.length - 1) {
-            const targetIdx = cur + 1;
-            setHoverIdx(targetIdx);
-            setHoverY(computeHoverYForBar(bars[targetIdx]));
-          } else if (panOffsetRef.current > 0) {
-            setPanOffset((prev) => Math.max(0, prev - 1));
-            setHoverIdx(bars.length - 1);
-          }
-          return;
+        const bars = visibleBarsRef.current;
+        if (bars.length === 0) return;
+        hoverSourceRef.current = 'keyboard';
+        const cur = hoverIdxRef.current;
+        if (cur === null) {
+          setHoverIdx(0);
+          setHoverY(computeHoverYForBar(bars[0]));
+        } else if (cur < bars.length - 1) {
+          const targetIdx = cur + 1;
+          setHoverIdx(targetIdx);
+          setHoverY(computeHoverYForBar(bars[targetIdx]));
+        } else if (panOffsetRef.current > 0) {
+          setPanOffset((prev) => Math.max(0, prev - 1));
+          setHoverIdx(bars.length - 1);
         }
-        setPanOffset((prev) => {
-          const step = Math.max(2, Math.round(Math.max(12, count) / 10));
-          return Math.max(0, Math.min(maxOff, prev) - step);
-        });
         return;
       }
 
@@ -5046,12 +5031,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       }
 
       if (ev.key === 'Home') {
+        if (!isChartFocused) return;
         ev.preventDefault();
         const len = klinesLengthRef.current;
         const count = Math.min(len, sanitizeVisibleCount(visibleCountRef.current));
         const maxOff = Math.max(0, len - count);
         setPanOffset(maxOff);
-        if (isChartFocused && hoverIdxRef.current !== null && len > 0) {
+        if (hoverIdxRef.current !== null && len > 0) {
           hoverSourceRef.current = 'keyboard';
           setHoverIdx(0);
         }
@@ -5059,9 +5045,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       }
 
       if (ev.key === 'End') {
+        if (!isChartFocused) return;
         ev.preventDefault();
         setPanOffset(0);
-        if (isChartFocused && hoverIdxRef.current !== null) {
+        if (hoverIdxRef.current !== null) {
           hoverSourceRef.current = 'keyboard';
           const bars = visibleBarsRef.current;
           setHoverIdx(Math.max(0, bars.length - 1));
@@ -7003,7 +6990,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   list="futures-symbol-suggestions"
                   aria-label="输入合约代码"
                   aria-keyshortcuts="/ Control+k Meta+k"
-                  title="支持简称如 SUI / BTC；快捷键：Ctrl+K 或 / 聚焦搜索，Esc 清空并失焦；1-6 切周期，Home/End 最旧/最新，0 重置，←/→ 平移或步进十字准星，+/- 缩放，C 准星，M 均线，[/] 轮换合约"
+                  title="支持简称如 SUI / BTC；快捷键：Ctrl+K 或 / 聚焦搜索，Esc 先清空保留焦点再按失焦；1-6 切周期，聚焦 K 线后 ←/→ 步进准星或平移、Home/End 最旧/最新，0 重置，+/- 缩放，C 准星，M 均线，[/] 轮换合约"
                   placeholder="搜合约 SUIUSDT"
                   className="sym-header-search-input"
                   maxLength={FUTURES_SYMBOL_INPUT_MAX_LEN}
@@ -7031,6 +7018,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   onKeyDown={(e) =>
                     handleSearchInputKeyDown(e, {
                       hasValue: Boolean(customSymInput || symbolInputError),
+                      clearBeforeBlur: true,
                       onClear: () => {
                         setCustomSymInput('');
                         setSymbolInputError(null);
@@ -7312,12 +7300,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 onKeyDown={handleTablistKeyDown}
                 style={{ display: 'flex', alignItems: 'center', gap: 6 }}
               >
-                {FUTURES_INTERVALS.map((tf) => (
+                {FUTURES_INTERVALS.map((tf, idx) => (
                   <button
                     key={tf}
                     type="button"
                     role="tab"
                     aria-selected={interval === tf}
+                    aria-keyshortcuts={String(idx + 1)}
+                    title={`切换 ${tf} 周期 (快捷键 ${idx + 1})`}
                     tabIndex={interval === tf ? 0 : -1}
                     className={`tf-btn num ${interval === tf ? 'active' : ''}`}
                     onClick={() => setInterval(tf)}
@@ -7472,7 +7462,8 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               tabIndex={0}
               role="application"
               aria-roledescription="交互式 K 线图"
-              aria-label={`${activeSymbolNorm} ${interval} K 线图，支持方向键步进十字准星、Home/End 跳转、+/- 缩放、C 准星、M 均线`}
+              aria-label={`${activeSymbolNorm} ${interval} K 线图，聚焦后支持方向键步进十字准星、Home/End 跳转，支持 +/- 缩放、C 准星、M 均线`}
+              aria-keyshortcuts="ArrowLeft ArrowRight Home End Escape"
               className="futures-chart-interactive"
               onBlur={(e) => {
                 if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {

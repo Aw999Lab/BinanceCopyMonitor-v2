@@ -122,6 +122,7 @@ export function DrawBarIcons({
         title={crosshairEnabled ? '关闭十字准星 (C)' : '开启十字准星 (C)'}
         aria-label="切换十字准星"
         aria-pressed={crosshairEnabled}
+        aria-keyshortcuts="c"
         onClick={onToggleCrosshair}
       >
         <svg width="18" height="18" viewBox="0 0 25 25" fill="currentColor" aria-hidden="true">
@@ -137,6 +138,7 @@ export function DrawBarIcons({
         title={showMaLines ? '隐藏 MA(7/25/99) 均线 (M)' : '显示 MA(7/25/99) 均线 (M)'}
         aria-label="切换均线显示"
         aria-pressed={showMaLines}
+        aria-keyshortcuts="m"
         onClick={onToggleMaLines}
       >
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -149,6 +151,7 @@ export function DrawBarIcons({
         className="draw-icon"
         title="放大 K 线 (+)"
         aria-label="放大 K 线"
+        aria-keyshortcuts="= Plus"
         onClick={onZoomIn}
       >
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -161,6 +164,7 @@ export function DrawBarIcons({
         className="draw-icon"
         title="缩小 K 线 (-)"
         aria-label="缩小 K 线"
+        aria-keyshortcuts="-"
         onClick={onZoomOut}
       >
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -173,6 +177,7 @@ export function DrawBarIcons({
         className={`draw-icon ${canResetView ? 'active' : ''}`}
         title="回到最新 K 线并重置缩放 (0)"
         aria-label="回到最新"
+        aria-keyshortcuts="0"
         onClick={onResetView}
       >
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">

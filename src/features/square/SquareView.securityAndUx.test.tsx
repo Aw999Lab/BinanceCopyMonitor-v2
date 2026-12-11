@@ -670,4 +670,87 @@ describe('SquareView security, detail images, cross-tab coin filter, live ticker
       expect(btn).toHaveClass('micro-badge', 'num');
     }
   });
+
+  it('supports mobile / and Ctrl+K search focus fallback, Esc clear/blur, and isolates non-tab buttons outside role="tablist" (#612)', async () => {
+    const user = userEvent.setup();
+    const posts: SquarePost[] = [
+      {
+        ...DEMO_SQUARE_POSTS[0],
+        id: 'sq-612-btc',
+        title: '比特币突破测试帖',
+        body: 'BTC 行情解析',
+      },
+      {
+        ...DEMO_SQUARE_POSTS[0],
+        id: 'sq-612-eth',
+        title: '以太坊生态测试帖',
+        body: 'ETH 升级追踪',
+      },
+    ];
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      querySquareFeed: vi.fn().mockResolvedValue({
+        posts,
+        has_more: false,
+        fetched_at_ms: 1,
+      }),
+      listWatchedSquareCreators: vi.fn().mockResolvedValue([]),
+      listSquareBookmarks: vi.fn().mockResolvedValue([]),
+    };
+
+    const { container } = render(
+      <SquareView
+        bridge={bridge}
+        watchedCreators={[]}
+        bookmarks={[]}
+        cachedPosts={[]}
+        liveNewPosts={[]}
+        onRefreshWatchedCreators={vi.fn()}
+        onRefreshBookmarks={vi.fn()}
+        onJumpToFuturesChart={vi.fn()}
+        proxyMode={{ kind: 'direct_first_auto' }}
+      />,
+    );
+
+    await screen.findByText('比特币突破测试帖');
+
+    // 1) .sq-mobile-tabs role="tablist" must ONLY contain role="tab" elements; action buttons sit outside
+    const mobileTablist = container.querySelector('.sq-mobile-tabs') as HTMLElement;
+    expect(mobileTablist).toHaveAttribute('role', 'tablist');
+    const buttonsInsideTablist = Array.from(mobileTablist.querySelectorAll('button'));
+    expect(buttonsInsideTablist).toHaveLength(4);
+    for (const btn of buttonsInsideTablist) {
+      expect(btn).toHaveAttribute('role', 'tab');
+    }
+    const mobileFilterBtn = screen.getByRole('button', { name: '展开币种筛选' });
+    const mobileRefreshBtn = screen.getByRole('button', { name: '刷新广场动态' });
+    expect(mobileTablist.contains(mobileFilterBtn)).toBe(false);
+    expect(mobileTablist.contains(mobileRefreshBtn)).toBe(false);
+
+    // 2) Simulate <=767px mobile viewport where .sq-left is display:none and .sq-mobile-tools is visible
+    const desktopAside = container.querySelector('.sq-left') as HTMLElement;
+    desktopAside.style.display = 'none';
+
+    const mobileSearchInput = screen.getByLabelText('移动端筛选广场动态') as HTMLInputElement;
+    expect(mobileSearchInput).toHaveAttribute('aria-keyshortcuts', '/ Control+k Meta+k');
+
+    // '/' focuses mobile search input when desktop sidebar is hidden
+    await user.keyboard('/');
+    expect(mobileSearchInput).toHaveFocus();
+
+    // Typing filters posts; Esc clears filter and blurs mobile search input
+    await user.type(mobileSearchInput, '以太坊');
+    await waitFor(() => {
+      expect(screen.queryByText('比特币突破测试帖')).not.toBeInTheDocument();
+      expect(screen.getByText('以太坊生态测试帖')).toBeInTheDocument();
+    });
+    await user.keyboard('{Escape}');
+    expect(mobileSearchInput.value).toBe('');
+    expect(mobileSearchInput).not.toHaveFocus();
+    expect(await screen.findByText('比特币突破测试帖')).toBeInTheDocument();
+
+    // Ctrl+K also focuses mobile search input when desktop sidebar is hidden
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(mobileSearchInput).toHaveFocus();
+  }, 15000);
 });

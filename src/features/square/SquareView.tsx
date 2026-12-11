@@ -649,6 +649,7 @@ export const SquareView = memo(function SquareView({
   }, [lightboxOpen, lightboxCount]);
 
   const keywordFilterInputRef = useRef<HTMLInputElement | null>(null);
+  const mobileKeywordFilterInputRef = useRef<HTMLInputElement | null>(null);
   const lightboxOpenRef = useRef(lightboxOpen);
   lightboxOpenRef.current = lightboxOpen;
   const mobileFiltersOpenRef = useRef(mobileFiltersOpen);
@@ -681,7 +682,10 @@ export const SquareView = memo(function SquareView({
           return;
         }
       }
-      tryFocusSearchInput(ev, keywordFilterInputRef.current);
+      tryFocusSearchInput(ev, [
+        keywordFilterInputRef.current,
+        mobileKeywordFilterInputRef.current,
+      ]);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -1560,54 +1564,55 @@ export const SquareView = memo(function SquareView({
 
   return (
     <div className="sq-shell">
-      <div
-        className="sq-mobile-tabs"
-        role="tablist"
-        aria-label="币安广场手机端分区"
-        inert={lightboxOpen || undefined}
-        onKeyDown={handleTablistKeyDown}
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={leftTab === 'discover'}
-          tabIndex={leftTab === 'discover' ? 0 : -1}
-          className={`sq-mobile-tab ${leftTab === 'discover' ? 'active' : ''}`}
-          onClick={() => navigateFeedList('discover')}
+      <div className="sq-mobile-topbar" inert={lightboxOpen || undefined}>
+        <div
+          className="sq-mobile-tabs"
+          role="tablist"
+          aria-label="币安广场手机端分区"
+          onKeyDown={handleTablistKeyDown}
         >
-          发现
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={leftTab === 'watched'}
-          tabIndex={leftTab === 'watched' ? 0 : -1}
-          className={`sq-mobile-tab num ${leftTab === 'watched' ? 'active' : ''}`}
-          aria-label={`监控博主 (${watchedCreators.length})`}
-          onClick={() => navigateFeedList('watched')}
-        >
-          监控 ({watchedCreators.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={leftTab === 'news'}
-          tabIndex={leftTab === 'news' ? 0 : -1}
-          className={`sq-mobile-tab ${leftTab === 'news' ? 'active' : ''}`}
-          onClick={() => navigateFeedList('news')}
-        >
-          新闻
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={leftTab === 'bookmarks'}
-          tabIndex={leftTab === 'bookmarks' ? 0 : -1}
-          className={`sq-mobile-tab num ${leftTab === 'bookmarks' ? 'active' : ''}`}
-          onClick={() => navigateFeedList('bookmarks')}
-        >
-          书签 ({bookmarks.length})
-        </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={leftTab === 'discover'}
+            tabIndex={leftTab === 'discover' ? 0 : -1}
+            className={`sq-mobile-tab ${leftTab === 'discover' ? 'active' : ''}`}
+            onClick={() => navigateFeedList('discover')}
+          >
+            发现
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={leftTab === 'watched'}
+            tabIndex={leftTab === 'watched' ? 0 : -1}
+            className={`sq-mobile-tab num ${leftTab === 'watched' ? 'active' : ''}`}
+            aria-label={`监控博主 (${watchedCreators.length})`}
+            onClick={() => navigateFeedList('watched')}
+          >
+            监控 ({watchedCreators.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={leftTab === 'news'}
+            tabIndex={leftTab === 'news' ? 0 : -1}
+            className={`sq-mobile-tab ${leftTab === 'news' ? 'active' : ''}`}
+            onClick={() => navigateFeedList('news')}
+          >
+            新闻
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={leftTab === 'bookmarks'}
+            tabIndex={leftTab === 'bookmarks' ? 0 : -1}
+            className={`sq-mobile-tab num ${leftTab === 'bookmarks' ? 'active' : ''}`}
+            onClick={() => navigateFeedList('bookmarks')}
+          >
+            书签 ({bookmarks.length})
+          </button>
+        </div>
         <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
           <button
             ref={mobileFilterBtnRef}
@@ -1679,6 +1684,7 @@ export const SquareView = memo(function SquareView({
         <div className="sq-mobile-tools">
           <div className="bn-field" style={{ height: 32, padding: '0 10px', flex: 1, minWidth: 0 }}>
             <input
+              ref={mobileKeywordFilterInputRef}
               type="text"
               maxLength={SQUARE_KEYWORD_INPUT_MAX_LEN}
               value={keywordFilter}
@@ -1687,8 +1693,16 @@ export const SquareView = memo(function SquareView({
                   stripControlChars(e.target.value).slice(0, SQUARE_KEYWORD_INPUT_MAX_LEN),
                 )
               }
+              onKeyDown={(e) =>
+                handleSearchInputKeyDown(e, {
+                  hasValue: Boolean(keywordFilter),
+                  onClear: () => setKeywordFilter(''),
+                })
+              }
               placeholder="筛选博主/关键词/币种"
               aria-label="移动端筛选广场动态"
+              aria-keyshortcuts="/ Control+k Meta+k"
+              title="快捷键：Ctrl+K 或 / 聚焦筛选，Esc 清空并失焦"
               style={{ fontSize: 12 }}
             />
           </div>
