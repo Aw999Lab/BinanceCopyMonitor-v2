@@ -52,7 +52,15 @@ HAS_KS_PASS="${ANDROID_KEYSTORE_PASS:-}"
 HAS_KEY_PASS="${ANDROID_KEY_PASS:-}"
 KEY_ALIAS="${ANDROID_KEY_ALIAS:-bcm}"
 if [ -n "${REQUIRE_ANDROID_KEYSTORE:-}" ]; then
-  REQUIRE_PERSISTENT="${REQUIRE_ANDROID_KEYSTORE}"
+  case "${REQUIRE_ANDROID_KEYSTORE}" in
+    true|false)
+      REQUIRE_PERSISTENT="${REQUIRE_ANDROID_KEYSTORE}"
+      ;;
+    *)
+      echo "::error::REQUIRE_ANDROID_KEYSTORE 取值非法（仅允许 'true' 或 'false'，实际收到：'${REQUIRE_ANDROID_KEYSTORE}'）。" >&2
+      exit 1
+      ;;
+  esac
 elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
   REQUIRE_PERSISTENT="true"
 else
