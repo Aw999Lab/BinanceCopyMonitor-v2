@@ -593,7 +593,7 @@ jobs:
           RESOLVED_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          node scripts/generate-release-notes.mjs --dir release-assets --tag "$RESOLVED_TAG" --out release-notes.md --summary-out updater-notes.txt
+          node scripts/generate-release-notes.mjs --dir release-assets --tag "$RESOLVED_TAG" --out release-notes.md --summary-out updater-notes.txt --strict-zh
           cat release-notes.md
 
       - name: Generate Updater Manifest (latest.json)

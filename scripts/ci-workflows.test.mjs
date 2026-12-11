@@ -78,6 +78,7 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(releaseYml).toContain('pattern: assets-*');
     expect(releaseYml).not.toContain('generate_release_notes: true');
     expect(releaseYml).toContain('scripts/generate-release-notes.mjs');
+    expect(releaseYml).toMatch(/scripts\/generate-release-notes\.mjs[^\n]*--strict-zh/);
     expect(releaseYml).toContain('scripts/collect-release-issues.mjs');
     expect(releaseYml).toContain('--summary-out');
     expect(releaseYml).toContain('--notes-file');

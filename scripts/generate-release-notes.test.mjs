@@ -96,6 +96,8 @@ describe('generate-release-notes', () => {
         { sha: '0000009', subject: 'fix(ci): 内部 CI 脚本修复 (#501)' },
         { sha: '0000010', subject: 'fix(dogfood): 内部巡检脚本修复 (#502)' },
         { sha: '0000011', subject: 'fix(infra,scripts): 内部发布脚本加固 (#503)' },
+        { sha: '0000012', subject: 'fix(ci,release,ipc): 内部发版关单与契约门禁（关联 #471, #481） (#526)' },
+        { sha: '0000013', subject: 'fix(ci,scripts,docs): 内部门禁与文档脚本同步 (#519)' },
         ...Array.from({ length: 33 }, (_, i) => ({
           sha: `abc00${String(i).padStart(2, '0')}`,
           subject: `fix(ui): 用户可见体验改进 #${i + 1}`,
@@ -119,6 +121,8 @@ describe('generate-release-notes', () => {
       expect(notes).not.toContain('内部 CI 脚本修复');
       expect(notes).not.toContain('内部巡检脚本修复');
       expect(notes).not.toContain('内部发布脚本加固');
+      expect(notes).not.toContain('内部发版关单与契约门禁');
+      expect(notes).not.toContain('内部门禁与文档脚本同步');
       expect(notes).toContain('用户可见体验改进 #30');
       expect(notes).not.toContain('用户可见体验改进 #31');
       expect(notes).toContain('另有 3 条提交未展开');
@@ -195,7 +199,7 @@ describe('generate-release-notes', () => {
       { sha: '2222222', subject: 'fix(copy): 修复实时持仓均价显示' },
       { sha: '3333333', subject: 'fix(ui): 优化 WebView2 启动速度' },
       { sha: '4444444', subject: 'fix(copy): fix race condition in copy poller' },
-      { sha: '5555555', subject: 'feat: add new chart indicator' },
+      { sha: '5555555', subject: 'feat: add new chart indicator (关联 #999)' },
     ];
 
     const offenders = findNonChineseUserCommits(commits);
@@ -287,5 +291,35 @@ describe('generate-release-notes', () => {
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
+  });
+
+  it('strips multi-issue and 关联 suffixes before (#PR) in Release Notes and updater summary (#538)', () => {
+    const notes = buildReleaseNotes({
+      tag: 'v0.5.34',
+      commits: [
+        {
+          sha: '1111111',
+          subject: 'fix: 打包解决算仓精度与分页同步问题 (#427 #439 #448 #516) (#525)',
+        },
+        {
+          sha: '2222222',
+          subject: 'fix(security): 修复降级重连头像清洗（关联 #495） (#546)',
+        },
+        {
+          sha: '3333333',
+          subject: 'feat(strategy,ci): 新增事件驱动策略 (#315) (#318)',
+        },
+      ],
+    });
+
+    expect(notes).toContain('- 打包解决算仓精度与分页同步问题 (`1111111`)');
+    expect(notes).toContain('- 修复降级重连头像清洗 (`2222222`)');
+    expect(notes).toContain('- 新增事件驱动策略 (`3333333`)');
+    expect(notes).not.toContain('#427');
+    expect(notes).not.toContain('#525');
+    expect(notes).not.toContain('#495');
+    expect(notes).not.toContain('#546');
+    expect(notes).not.toContain('#315');
+    expect(notes).not.toContain('#318');
   });
 });

@@ -128,10 +128,11 @@ export function collectCommitsSince(prevTag, currentTag = '', limit = 300) {
 }
 
 const INTERNAL_COMMIT_SUBJECT_RE =
-  /^(?:(?:chore|ci|build|style|test|docs|refactor)(?:\s*\([^)]*\))?(?:\s*,\s*(?:chore|ci|build|style|test|docs|refactor|ui)(?:\s*\([^)]*\))?)*\s*:|(?:fix|perf)\s*\(\s*(?:audit|ci|infra|scripts?|dogfood|sidecar|workflows?|release|门禁)(?:\s*,\s*(?:audit|ci|infra|scripts?|dogfood|sidecar|workflows?|release|门禁))*\s*\)\s*:)/i;
+  /^(?:(?:chore|ci|build|style|test|docs|refactor)(?:\s*\([^)]*\))?(?:\s*,\s*(?:chore|ci|build|style|test|docs|refactor|ui)(?:\s*\([^)]*\))?)*\s*:|(?:fix|perf)\s*\(\s*(?:audit|ci|infra|scripts?|dogfood|sidecar|workflows?|release|门禁|ipc|docs?|tests?|build|lint|gates?|invariants?)(?:\s*,\s*(?:audit|ci|infra|scripts?|dogfood|sidecar|workflows?|release|门禁|ipc|docs?|tests?|build|lint|gates?|invariants?))*\s*\)\s*:)/i;
 const CONVENTIONAL_PREFIX_RE =
   /^[a-z]+(?:\s*\([^)]*\))?(?:\s*,\s*[a-z]+(?:\s*\([^)]*\))?)*!?:\s*/i;
-const TRAILING_PR_NUMBER_RE = /\s*\(\s*#[1-9]\d*\s*\)\s*$/;
+const TRAILING_ISSUE_OR_PR_SUFFIX_RE =
+  /(?:\s*[（(]\s*(?:(?:关联|修复|解决|关闭|closes?|fix(?:e[sd])?|resolve[sd]?|refs?)\s*:?\s*)?#[1-9]\d*(?:\s*(?:[,，、&]|\band\b|\b和\b|\b与\b|\s)\s*#[1-9]\d*)*\s*[)）]\s*)+$/i;
 const CHINESE_CHAR_RE = /[\u4e00-\u9fff]/;
 const MAX_DISPLAY_COMMITS = 30;
 const MAX_UPDATER_COMMITS = 20;
@@ -149,7 +150,10 @@ function isUserFacingCommit(commit) {
 export function findNonChineseUserCommits(commits) {
   return (Array.isArray(commits) ? commits : []).filter((commit) => {
     if (!isUserFacingCommit(commit)) return false;
-    const stripped = String(commit?.subject || '').trim().replace(CONVENTIONAL_PREFIX_RE, '');
+    const stripped = String(commit?.subject || '')
+      .trim()
+      .replace(CONVENTIONAL_PREFIX_RE, '')
+      .replace(TRAILING_ISSUE_OR_PR_SUFFIX_RE, '');
     return !hasChineseText(stripped);
   });
 }
@@ -182,7 +186,7 @@ export function formatUserFacingSubject(rawSubject) {
     String(rawSubject || '')
       .trim()
       .replace(CONVENTIONAL_PREFIX_RE, '')
-      .replace(TRAILING_PR_NUMBER_RE, '')
+      .replace(TRAILING_ISSUE_OR_PR_SUFFIX_RE, '')
       .trim(),
   );
 }

@@ -21,7 +21,7 @@ function Clear-DogfoodStaleArtifacts {
         Get-ChildItem -LiteralPath $tmpDir -Force -ErrorAction SilentlyContinue | ForEach-Object {
             try {
                 $isStaleTarget = ($_.PSIsContainer -and ($_.Name -like "portable-*" -or $_.Name -like "installer-*")) -or
-                    (-not $_.PSIsContainer -and ($_.Name -like "ensure-*.log" -or $_.Name -like "smoke-*.log"))
+                    (-not $_.PSIsContainer -and ($_.Name -like "ensure-*.log" -or $_.Name -like "smoke-*.log" -or $_.Name -like "install-*.lock"))
                 if ($isStaleTarget -and $_.LastWriteTimeUtc -le $tmpCutoffUtc) {
                     Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
                 }

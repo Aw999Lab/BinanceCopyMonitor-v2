@@ -49,8 +49,13 @@ function Invoke-WithDogfoodRunMutex {
         [Parameter(Mandatory = $true)][scriptblock]$Action,
         [int]$TimeoutMs = 5000
     )
+    $mutexName = if (-not [string]::IsNullOrWhiteSpace($env:BCM_DOGFOOD_RUN_MUTEX)) {
+        $env:BCM_DOGFOOD_RUN_MUTEX.Trim()
+    } else {
+        "Global\BCM_DOGFOOD_RUN_LOCK"
+    }
     $createdNew = $false
-    $runMutex = New-Object System.Threading.Mutex($false, "Global\BCM_DOGFOOD_RUN_LOCK", [ref]$createdNew)
+    $runMutex = New-Object System.Threading.Mutex($false, $mutexName, [ref]$createdNew)
     $acquired = $false
     try {
         try {
@@ -59,13 +64,13 @@ function Invoke-WithDogfoodRunMutex {
             $acquired = $true
         }
         if (-not $acquired) {
-            return [pscustomobject]@{ Acquired = $false; Result = $null }
+            return [pscustomobject]@{ Acquired = $false; Result = $null; MutexName = $mutexName }
         }
         $res = & $Action
-        return [pscustomobject]@{ Acquired = $true; Result = $res }
+        return [pscustomobject]@{ Acquired = $true; Result = $res; MutexName = $mutexName }
     } finally {
         if ($acquired) {
-            try { $runMutex.ReleaseMutex() } catch { Write-Warning ("Failed to release Global\BCM_DOGFOOD_RUN_LOCK: {0}" -f $_) }
+            try { $runMutex.ReleaseMutex() } catch { Write-Warning ("Failed to release {0}: {1}" -f $mutexName, $_) }
         }
         $runMutex.Dispose()
     }
@@ -89,7 +94,7 @@ $lockAcquire = Invoke-WithDogfoodRunMutex -Action {
     return [pscustomobject]@{ BlockedByPid = $null }
 }
 if (-not $lockAcquire.Acquired) {
-    Write-Host "BLOCKED: Unable to acquire Global\BCM_DOGFOOD_RUN_LOCK mutex. Skipping overlapping run." -ForegroundColor Yellow
+    Write-Host "BLOCKED: Unable to acquire $($lockAcquire.MutexName) mutex. Skipping overlapping run." -ForegroundColor Yellow
     exit 2
 }
 if ($null -ne $lockAcquire.Result -and $null -ne $lockAcquire.Result.BlockedByPid) {
@@ -109,8 +114,8 @@ try {
         Write-Host "BLOCKED: Dogfood harness dependency 'playwright-core' is missing and could not be restored. Skipping dogfood run." -ForegroundColor Yellow
         exit 2
     }
-    $existingSandbox = Get-SandboxProcess -RepoRoot $RepoRoot
-    $startedFresh = ($null -eq $existingSandbox)
+    $existingSandbox = if ($useSandbox) { Get-SandboxProcess -RepoRoot $RepoRoot } else { $null }
+    $startedFresh = $useSandbox -and ($null -eq $existingSandbox)
 
     $RunId = Get-Date -Format "yyyyMMdd-HHmmss"
     $RunDir = Join-Path $RunsRoot $RunId
@@ -307,37 +312,39 @@ try {
         Pop-Location
     }
 
-    $aliveProc = Get-SandboxProcess -RepoRoot $RepoRoot
-    if (-not $aliveProc -and (Test-Path $reportPath)) {
-        $exitDiag = Get-SandboxExitDiagnostics -RepoRoot $RepoRoot -Port $Port
-        $midAiUser = $useSandbox -and (Test-AiUserLockActive -RepoRoot $RepoRoot)
-        $midPeer = @(Get-ConcurrentDogfoodProcess -Port $Port -RepoRoot $RepoRoot)
-        if (-not $exitDiag.HasPanic -and -not $exitDiag.HasCrash -and ($midAiUser -or $midPeer.Count -gt 0)) {
-            Write-Host "BLOCKED: Concurrent AI User or dogfood/smoke interference detected while sandbox exited; skipping false failure report." -ForegroundColor Yellow
-            Remove-Item -LiteralPath $RunDir -Recurse -Force -ErrorAction SilentlyContinue
-            exit 2
+    if ($useSandbox) {
+        $aliveProc = Get-SandboxProcess -RepoRoot $RepoRoot
+        if (-not $aliveProc -and (Test-Path $reportPath)) {
+            $exitDiag = Get-SandboxExitDiagnostics -RepoRoot $RepoRoot -Port $Port
+            $midAiUser = Test-AiUserLockActive -RepoRoot $RepoRoot
+            $midPeer = @(Get-ConcurrentDogfoodProcess -Port $Port -RepoRoot $RepoRoot)
+            if (-not $exitDiag.HasPanic -and -not $exitDiag.HasCrash -and ($midAiUser -or $midPeer.Count -gt 0)) {
+                Write-Host "BLOCKED: Concurrent AI User or dogfood/smoke interference detected while sandbox exited; skipping false failure report." -ForegroundColor Yellow
+                Remove-Item -LiteralPath $RunDir -Recurse -Force -ErrorAction SilentlyContinue
+                exit 2
+            }
+            Write-Warning ("Sandbox process is no longer running after scenarios! {0}" -f $exitDiag.Summary)
+            $repObj = Get-Content $reportPath -Raw | ConvertFrom-Json
+            $repObj.status = "failed"
+            $aliveEntry = [PSCustomObject]@{
+                name = "app-alive-after-scenarios"
+                file = "runtime"
+                status = "failed"
+                durationMs = 0
+                error = $exitDiag.Summary
+                screenshot = $null
+                consoleErrors = @()
+            }
+            $repObj.scenarios = @($repObj.scenarios) + @($aliveEntry)
+            Write-Utf8Atomic -Path $reportPath -Content ($repObj | ConvertTo-Json -Depth 10)
+            if (Test-Path $summaryPath) {
+                $existingSummary = Get-Content -LiteralPath $summaryPath -Raw -ErrorAction SilentlyContinue
+                $escapedErr = ($exitDiag.Summary -replace '\|', '\|')
+                $appendLine = "| app-alive-after-scenarios | failed | 0ms | **$escapedErr** |`n"
+                Write-Utf8Atomic -Path $summaryPath -Content ("$existingSummary" + $appendLine)
+            }
+            $scExit = 1
         }
-        Write-Warning ("Sandbox process is no longer running after scenarios! {0}" -f $exitDiag.Summary)
-        $repObj = Get-Content $reportPath -Raw | ConvertFrom-Json
-        $repObj.status = "failed"
-        $aliveEntry = [PSCustomObject]@{
-            name = "app-alive-after-scenarios"
-            file = "runtime"
-            status = "failed"
-            durationMs = 0
-            error = $exitDiag.Summary
-            screenshot = $null
-            consoleErrors = @()
-        }
-        $repObj.scenarios = @($repObj.scenarios) + @($aliveEntry)
-        Write-Utf8Atomic -Path $reportPath -Content ($repObj | ConvertTo-Json -Depth 10)
-        if (Test-Path $summaryPath) {
-            $existingSummary = Get-Content -LiteralPath $summaryPath -Raw -ErrorAction SilentlyContinue
-            $escapedErr = ($exitDiag.Summary -replace '\|', '\|')
-            $appendLine = "| app-alive-after-scenarios | failed | 0ms | **$escapedErr** |`n"
-            Write-Utf8Atomic -Path $summaryPath -Content ("$existingSummary" + $appendLine)
-        }
-        $scExit = 1
     }
 
     if (-not $SkipFileIssues -and (Test-Path $reportPath)) {
@@ -354,7 +361,7 @@ try {
     if ($scExit -ne 0) { exit $scExit }
     exit 0
 } finally {
-    if ($StopAfterRun -and $startedFresh -and -not $sandboxUnsupported) {
+    if ($useSandbox -and $StopAfterRun -and $startedFresh -and -not $sandboxUnsupported) {
         Stop-SandboxProcess -RepoRoot $RepoRoot -Port $Port
     }
     try {

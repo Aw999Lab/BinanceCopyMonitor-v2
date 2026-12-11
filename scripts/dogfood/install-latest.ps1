@@ -60,6 +60,80 @@ function Assert-ReleaseAssetSha256 {
     }
     Write-Host "==> Verified SHA256 for $AssetName ($actualHash)" -ForegroundColor Green
 }
+function Invoke-WithInstallLock {
+    param(
+        [Parameter(Mandatory = $true)][string]$LockPath,
+        [Parameter(Mandatory = $true)][scriptblock]$Action,
+        [int]$TimeoutSeconds = 120
+    )
+    $parent = Split-Path -Parent $LockPath
+    if ($parent) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSeconds))
+    $lockStream = $null
+    while ($true) {
+        try {
+            $lockStream = [System.IO.File]::Open(
+                $LockPath,
+                [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite,
+                [System.IO.FileShare]::None
+            )
+            break
+        } catch [System.IO.IOException] {
+            if ((Get-Date) -ge $deadline) {
+                throw "Timed out after ${TimeoutSeconds}s waiting for install lock '$LockPath'"
+            }
+            Start-Sleep -Milliseconds 150
+        }
+    }
+    try {
+        # Refresh mtime via the held descriptor so Clear-DogfoodStaleArtifacts never treats an active lock as stale on Unix
+        $lockStream.SetLength(0)
+        $stampBytes = [System.Text.Encoding]::UTF8.GetBytes("$PID`n")
+        $lockStream.Write($stampBytes, 0, $stampBytes.Length)
+        $lockStream.Flush()
+        return (& $Action)
+    } finally {
+        if ($null -ne $lockStream) {
+            $lockStream.Dispose()
+        }
+    }
+}
+
+function Test-CachedInstallOutput {
+    param(
+        [Parameter(Mandatory = $true)][string]$StateFile,
+        [Parameter(Mandatory = $true)][string]$TargetTag,
+        [Parameter(Mandatory = $true)][string]$Mode,
+        [switch]$Force
+    )
+    if ($Force -or -not (Test-Path $StateFile)) {
+        return $null
+    }
+    try {
+        $prev = Get-Content $StateFile -Raw | ConvertFrom-Json
+        if ($prev.tag -eq $TargetTag -and $prev.exe_path -and (Test-Path $prev.exe_path -PathType Leaf)) {
+            $res = [ordered]@{
+                tag = $TargetTag
+                exe_path = [string]$prev.exe_path
+                mode = $Mode
+                skipped = $true
+            }
+            if ($Mode -eq "portable") {
+                $res["downloaded_at"] = $prev.downloaded_at
+            } else {
+                $res["installed_at"] = $prev.installed_at
+            }
+            return $res
+        }
+    } catch {
+        Write-Warning ("Corrupted {0} state file '{1}' will be ignored and re-installed: {2}" -f $Mode, $StateFile, $_)
+    }
+    return $null
+}
+
 $RunsDir = Join-Path $RepoRoot "dogfood-runs"
 $TmpDir = Join-Path $RunsDir "tmp"
 $BinDir = Join-Path $RunsDir "bin"
@@ -108,123 +182,119 @@ if ($usePortable) {
         $targetExe = Join-Path $targetBinDir "binance-copy-monitor"
     }
 
-    if (-not $Force -and (Test-Path $StateFile)) {
-        try {
-            $prev = Get-Content $StateFile -Raw | ConvertFrom-Json
-            if ($prev.tag -eq $targetTag -and $prev.exe_path -and (Test-Path $prev.exe_path -PathType Leaf)) {
-                $result = [ordered]@{
-                    tag = $targetTag
-                    exe_path = [string]$prev.exe_path
-                    mode = "portable"
-                    skipped = $true
-                    downloaded_at = $prev.downloaded_at
-                }
-                if ($Json) { $result | ConvertTo-Json -Compress } else { Write-Output $prev.exe_path }
-                exit 0
-            }
-        } catch {
-            Write-Warning ("Corrupted sandbox state file '{0}' will be ignored and re-downloaded: {1}" -f $StateFile, $_)
-        }
+    $cachedOut = Test-CachedInstallOutput -StateFile $StateFile -TargetTag $targetTag -Mode "portable" -Force:$Force
+    if ($null -ne $cachedOut) {
+        if ($Json) { $cachedOut | ConvertTo-Json -Compress } else { Write-Output $cachedOut.exe_path }
+        exit 0
     }
 
-    New-Item -ItemType Directory -Force -Path $targetBinDir | Out-Null
-    $dlDir = Join-Path $TmpDir "portable-$targetTag"
-    if (Test-Path $dlDir) { Remove-Item -Recurse -Force $dlDir }
-    New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
-
-    try {
-        Write-Host "==> Downloading $targetTag portable binary ($assetFileName)..." -ForegroundColor Cyan
-        gh release download $targetTag --repo $Repo --pattern $assetFileName --dir $dlDir
-        if ($LASTEXITCODE -ne 0) {
-            throw "gh release download failed for $targetTag portable binary ($assetFileName)"
+    $portableLockPath = Join-Path $TmpDir "install-portable.lock"
+    $out = Invoke-WithInstallLock -LockPath $portableLockPath -Action {
+        $lockedCached = Test-CachedInstallOutput -StateFile $StateFile -TargetTag $targetTag -Mode "portable" -Force:$Force
+        if ($null -ne $lockedCached) {
+            return $lockedCached
         }
 
-        $dlAsset = Get-ChildItem $dlDir -Filter $assetFileName | Select-Object -First 1
-        if (-not $dlAsset) {
-            throw "No $assetFileName found in $dlDir"
-        }
-        Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $dlAsset.FullName -AssetName $dlAsset.Name -AllowMissingChecksums:$AllowMissingChecksums
+        New-Item -ItemType Directory -Force -Path $targetBinDir | Out-Null
+        $dlNonce = [Guid]::NewGuid().ToString("N").Substring(0, 8)
+        $dlDir = Join-Path $TmpDir ("portable-{0}-{1}-{2}" -f $targetTag, $PID, $dlNonce)
+        if (Test-Path $dlDir) { Remove-Item -Recurse -Force $dlDir }
+        New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
 
-        if ($IsMacOS -and $assetFileName.EndsWith(".zip")) {
-            $existingAppBundle = Join-Path $targetBinDir "BCM Terminal.app"
-            if (Test-Path -LiteralPath $existingAppBundle) {
-                Remove-Item -LiteralPath $existingAppBundle -Recurse -Force
-            }
-            if (Get-Command ditto -ErrorAction SilentlyContinue) {
-                & ditto -x -k $dlAsset.FullName $targetBinDir
-            } else {
-                & unzip -oq $dlAsset.FullName -d $targetBinDir
-            }
+        try {
+            Write-Host "==> Downloading $targetTag portable binary ($assetFileName)..." -ForegroundColor Cyan
+            gh release download $targetTag --repo $Repo --pattern $assetFileName --dir $dlDir | Out-Null
             if ($LASTEXITCODE -ne 0) {
-                throw "Failed to extract $assetFileName into $targetBinDir"
+                throw "gh release download failed for $targetTag portable binary ($assetFileName)"
             }
-            if (-not (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
-                throw "Extracted macOS app binary missing at $targetExe"
-            }
-            & chmod +x $targetExe
-        } else {
-            Move-Item -LiteralPath $dlAsset.FullName -Destination $targetExe -Force
-            if (-not $isWinHost) {
-                & chmod +x $targetExe
-            }
-        }
-    } finally {
-        if (Test-Path -LiteralPath $dlDir) {
-            Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
 
-    $preserveTags = [System.Collections.Generic.List[string]]::new()
-    $preserveTags.Add($targetTag)
-    $runningProc = Get-SandboxProcess -RepoRoot $RepoRoot
-    if ($runningProc) {
-        $runningInst = Get-SandboxInstance -RepoRoot $RepoRoot
-        if ($runningInst -and $runningInst.exe_path) {
-            $instDir = Split-Path -Parent ([string]$runningInst.exe_path)
-            if ($IsMacOS -and $instDir -match '\.app[\\/]Contents[\\/]MacOS$') {
-                $instDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $instDir))
+            $dlAsset = Get-ChildItem $dlDir -Filter $assetFileName | Select-Object -First 1
+            if (-not $dlAsset) {
+                throw "No $assetFileName found in $dlDir"
             }
-            $runningTagDir = Split-Path -Leaf $instDir
-            if ($runningTagDir) { $preserveTags.Add($runningTagDir) }
-        }
-    }
-    if (Get-Command Get-SandboxExeProcesses -ErrorAction SilentlyContinue) {
-        try {
-            foreach ($sp in (Get-SandboxExeProcesses -RepoRoot $RepoRoot)) {
-                if ($sp.ExecutablePath) {
-                    $spDir = Split-Path -Parent ([string]$sp.ExecutablePath)
-                    if ($IsMacOS -and $spDir -match '\.app[\\/]Contents[\\/]MacOS$') {
-                        $spDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $spDir))
-                    }
-                    $spTagDir = Split-Path -Leaf $spDir
-                    if ($spTagDir) { $preserveTags.Add($spTagDir) }
+            Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $dlAsset.FullName -AssetName $dlAsset.Name -AllowMissingChecksums:$AllowMissingChecksums
+
+            if ($IsMacOS -and $assetFileName.EndsWith(".zip")) {
+                $existingAppBundle = Join-Path $targetBinDir "BCM Terminal.app"
+                if (Test-Path -LiteralPath $existingAppBundle) {
+                    Remove-Item -LiteralPath $existingAppBundle -Recurse -Force
+                }
+                if (Get-Command ditto -ErrorAction SilentlyContinue) {
+                    & ditto -x -k $dlAsset.FullName $targetBinDir | Out-Null
+                } else {
+                    & unzip -oq $dlAsset.FullName -d $targetBinDir | Out-Null
+                }
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to extract $assetFileName into $targetBinDir"
+                }
+                if (-not (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
+                    throw "Extracted macOS app binary missing at $targetExe"
+                }
+                & chmod +x $targetExe | Out-Null
+            } else {
+                Move-Item -LiteralPath $dlAsset.FullName -Destination $targetExe -Force
+                if (-not $isWinHost) {
+                    & chmod +x $targetExe | Out-Null
                 }
             }
-        } catch {
-            # Ignore process enumeration failure during cleanup
+        } finally {
+            if (Test-Path -LiteralPath $dlDir) {
+                Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        $preserveTags = [System.Collections.Generic.List[string]]::new()
+        $preserveTags.Add($targetTag)
+        $runningProc = Get-SandboxProcess -RepoRoot $RepoRoot
+        if ($runningProc) {
+            $runningInst = Get-SandboxInstance -RepoRoot $RepoRoot
+            if ($runningInst -and $runningInst.exe_path) {
+                $instDir = Split-Path -Parent ([string]$runningInst.exe_path)
+                if ($IsMacOS -and $instDir -match '\.app[\\/]Contents[\\/]MacOS$') {
+                    $instDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $instDir))
+                }
+                $runningTagDir = Split-Path -Leaf $instDir
+                if ($runningTagDir) { $preserveTags.Add($runningTagDir) }
+            }
+        }
+        if (Get-Command Get-SandboxExeProcesses -ErrorAction SilentlyContinue) {
+            try {
+                foreach ($sp in (Get-SandboxExeProcesses -RepoRoot $RepoRoot)) {
+                    if ($sp.ExecutablePath) {
+                        $spDir = Split-Path -Parent ([string]$sp.ExecutablePath)
+                        if ($IsMacOS -and $spDir -match '\.app[\\/]Contents[\\/]MacOS$') {
+                            $spDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $spDir))
+                        }
+                        $spTagDir = Split-Path -Leaf $spDir
+                        if ($spTagDir) { $preserveTags.Add($spTagDir) }
+                    }
+                }
+            } catch {
+                # Ignore process enumeration failure during cleanup
+            }
+        }
+        if (Get-Command Clear-DogfoodStaleArtifacts -ErrorAction SilentlyContinue) {
+            Clear-DogfoodStaleArtifacts -RunsRoot $RunsDir -PreserveBinTags $preserveTags.ToArray() -PruneUnusedBins
+        }
+
+        $state = [ordered]@{
+            tag = $targetTag
+            exe_path = $targetExe
+            asset = $assetFileName
+            mode = "portable"
+            downloaded_at = (Get-Date).ToUniversalTime().ToString("o")
+        }
+        Write-Utf8Atomic -Path $StateFile -Content ($state | ConvertTo-Json)
+
+        return [ordered]@{
+            tag = $targetTag
+            exe_path = $targetExe
+            mode = "portable"
+            skipped = $false
+            downloaded_at = $state.downloaded_at
         }
     }
-    if (Get-Command Clear-DogfoodStaleArtifacts -ErrorAction SilentlyContinue) {
-        Clear-DogfoodStaleArtifacts -RunsRoot $RunsDir -PreserveBinTags $preserveTags.ToArray() -PruneUnusedBins
-    }
-
-    $state = [ordered]@{
-        tag = $targetTag
-        exe_path = $targetExe
-        asset = $assetFileName
-        mode = "portable"
-        downloaded_at = (Get-Date).ToUniversalTime().ToString("o")
-    }
-    Write-Utf8Atomic -Path $StateFile -Content ($state | ConvertTo-Json)
-
-    $out = [ordered]@{
-        tag = $targetTag
-        exe_path = $targetExe
-        mode = "portable"
-        skipped = $false
-        downloaded_at = $state.downloaded_at
-    }
-    if ($Json) { $out | ConvertTo-Json -Compress } else { Write-Output $targetExe }
+    if ($Json) { $out | ConvertTo-Json -Compress } else { Write-Output $out.exe_path }
     exit 0
 }
 
@@ -259,77 +329,73 @@ function Resolve-InstalledExe {
     return $null
 }
 
-if (-not $Force -and (Test-Path $StateFile)) {
+$cachedInstallerOut = Test-CachedInstallOutput -StateFile $StateFile -TargetTag $targetTag -Mode "installer" -Force:$Force
+if ($null -ne $cachedInstallerOut) {
+    if ($Json) { $cachedInstallerOut | ConvertTo-Json -Compress } else { Write-Output $cachedInstallerOut.exe_path }
+    exit 0
+}
+
+$installerLockPath = Join-Path $TmpDir "install-installer.lock"
+$out = Invoke-WithInstallLock -LockPath $installerLockPath -Action {
+    $lockedCached = Test-CachedInstallOutput -StateFile $StateFile -TargetTag $targetTag -Mode "installer" -Force:$Force
+    if ($null -ne $lockedCached) {
+        return $lockedCached
+    }
+
+    $dlNonce = [Guid]::NewGuid().ToString("N").Substring(0, 8)
+    $dlDir = Join-Path $TmpDir ("installer-{0}-{1}-{2}" -f $targetTag, $PID, $dlNonce)
+    if (Test-Path $dlDir) { Remove-Item -Recurse -Force $dlDir }
+    New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+
+    $setupName = ""
     try {
-        $prev = Get-Content $StateFile -Raw | ConvertFrom-Json
-        if ($prev.tag -eq $targetTag -and $prev.exe_path -and (Test-Path $prev.exe_path -PathType Leaf)) {
-            $result = [ordered]@{
-                tag = $targetTag
-                exe_path = $prev.exe_path
-                mode = "installer"
-                skipped = $true
-                installed_at = $prev.installed_at
-            }
-            if ($Json) { $result | ConvertTo-Json -Compress } else { Write-Output $prev.exe_path }
-            exit 0
+        Write-Host "==> Downloading $targetTag Windows amd64 NSIS setup..." -ForegroundColor Cyan
+        gh release download $targetTag --repo $Repo --pattern "*windows-amd64-setup.exe" --dir $dlDir | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "gh release download failed for $targetTag"
         }
-    } catch {
-        Write-Warning ("Corrupted installed state file '{0}' will be ignored and re-installed: {1}" -f $StateFile, $_)
+
+        $setup = Get-ChildItem $dlDir -Filter "*windows-amd64-setup.exe" | Select-Object -First 1
+        if (-not $setup) {
+            throw "No *windows-amd64-setup.exe found in $dlDir"
+        }
+        $setupName = $setup.Name
+        Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $setup.FullName -AssetName $setup.Name -AllowMissingChecksums:$AllowMissingChecksums
+
+        Write-Host "==> Installing $($setup.Name) silently (/S)..." -ForegroundColor Cyan
+        $proc = Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait -PassThru
+        if ($proc.ExitCode -ne 0) {
+            throw "NSIS silent install failed with exit code $($proc.ExitCode)"
+        }
+    } finally {
+        if (Test-Path -LiteralPath $dlDir) {
+            Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $exePath = Resolve-InstalledExe -Product $productName
+    if (Get-Command Clear-DogfoodStaleArtifacts -ErrorAction SilentlyContinue) {
+        Clear-DogfoodStaleArtifacts -RunsRoot $RunsDir
+    }
+    if (-not $exePath) {
+        throw "Installed binary binance-copy-monitor.exe not found under LOCALAPPDATA or ProgramFiles for product '$productName'"
+    }
+
+    $state = [ordered]@{
+        tag = $targetTag
+        exe_path = $exePath
+        setup_file = $setupName
+        mode = "installer"
+        installed_at = (Get-Date).ToUniversalTime().ToString("o")
+    }
+    Write-Utf8Atomic -Path $StateFile -Content ($state | ConvertTo-Json)
+
+    return [ordered]@{
+        tag = $targetTag
+        exe_path = $exePath
+        mode = "installer"
+        skipped = $false
+        installed_at = $state.installed_at
     }
 }
-
-$dlDir = Join-Path $TmpDir "installer-$targetTag"
-if (Test-Path $dlDir) { Remove-Item -Recurse -Force $dlDir }
-New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
-
-$setupName = ""
-try {
-    Write-Host "==> Downloading $targetTag Windows amd64 NSIS setup..." -ForegroundColor Cyan
-    gh release download $targetTag --repo $Repo --pattern "*windows-amd64-setup.exe" --dir $dlDir
-    if ($LASTEXITCODE -ne 0) {
-        throw "gh release download failed for $targetTag"
-    }
-
-    $setup = Get-ChildItem $dlDir -Filter "*windows-amd64-setup.exe" | Select-Object -First 1
-    if (-not $setup) {
-        throw "No *windows-amd64-setup.exe found in $dlDir"
-    }
-    $setupName = $setup.Name
-    Assert-ReleaseAssetSha256 -Repo $Repo -Tag $targetTag -DownloadDir $dlDir -AssetPath $setup.FullName -AssetName $setup.Name -AllowMissingChecksums:$AllowMissingChecksums
-
-    Write-Host "==> Installing $($setup.Name) silently (/S)..." -ForegroundColor Cyan
-    $proc = Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait -PassThru
-    if ($proc.ExitCode -ne 0) {
-        throw "NSIS silent install failed with exit code $($proc.ExitCode)"
-    }
-} finally {
-    if (Test-Path -LiteralPath $dlDir) {
-        Remove-Item -LiteralPath $dlDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
-
-$exePath = Resolve-InstalledExe -Product $productName
-if (Get-Command Clear-DogfoodStaleArtifacts -ErrorAction SilentlyContinue) {
-    Clear-DogfoodStaleArtifacts -RunsRoot $RunsDir
-}
-if (-not $exePath) {
-    throw "Installed binary binance-copy-monitor.exe not found under LOCALAPPDATA or ProgramFiles for product '$productName'"
-}
-
-$state = [ordered]@{
-    tag = $targetTag
-    exe_path = $exePath
-    setup_file = $setupName
-    mode = "installer"
-    installed_at = (Get-Date).ToUniversalTime().ToString("o")
-}
-Write-Utf8Atomic -Path $StateFile -Content ($state | ConvertTo-Json)
-
-$out = [ordered]@{
-    tag = $targetTag
-    exe_path = $exePath
-    mode = "installer"
-    skipped = $false
-    installed_at = $state.installed_at
-}
-if ($Json) { $out | ConvertTo-Json -Compress } else { Write-Output $exePath }
+if ($Json) { $out | ConvertTo-Json -Compress } else { Write-Output $out.exe_path }
