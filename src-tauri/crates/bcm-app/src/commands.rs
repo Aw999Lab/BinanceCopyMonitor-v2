@@ -6282,8 +6282,20 @@ impl AppCoreState {
                             paper.circuit_breaker_reason = paper
                                 .testnet_saved_breaker
                                 .as_ref()
-                                .filter(|(d, _)| *d >= now_day)
+                                .filter(|(d, r)| {
+                                    *d >= now_day
+                                        || paper.testnet_saved_breaker_persistent
+                                        || PaperPortfolio::is_persistent_system_breaker_reason(r)
+                                })
                                 .map(|(_, r)| r.clone());
+                            paper.persistent_breaker_lock = paper.circuit_breaker_reason.is_some()
+                                && (paper.testnet_saved_breaker_persistent
+                                    || paper
+                                        .circuit_breaker_reason
+                                        .as_deref()
+                                        .is_some_and(
+                                            PaperPortfolio::is_persistent_system_breaker_reason,
+                                        ));
                             paper.last_breaker_day_bucket =
                                 paper.circuit_breaker_reason.as_ref().map(|_| now_day);
                         }
@@ -6292,11 +6304,14 @@ impl AppCoreState {
                     {
                         if !paper.kill_switch_triggered {
                             if let Some(reason) = paper.circuit_breaker_reason.clone() {
+                                paper.testnet_saved_breaker_persistent = paper.has_persistent_breaker_lock();
                                 paper.testnet_saved_breaker =
                                     Some((paper.last_day_bucket, reason));
                             } else {
                                 paper.testnet_saved_breaker = None;
+                                paper.testnet_saved_breaker_persistent = false;
                             }
+                            paper.persistent_breaker_lock = false;
                         }
                         if let Some(saved) = paper.paper_saved_ledger.clone() {
                             paper.available_margin_usdt = saved.available_margin_usdt;
@@ -6483,7 +6498,7 @@ impl AppCoreState {
             if let Some(ref err) = testnet_close_err {
                 {
                     let mut paper = self.paper_portfolio.write().await;
-                    paper.trigger_circuit_breaker(format!(
+                    paper.trigger_persistent_circuit_breaker(format!(
                         "Testnet Kill Switch 清仓报错，请立即人工核查测试网持仓: {err}"
                     ));
                 }

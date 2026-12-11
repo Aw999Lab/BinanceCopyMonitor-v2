@@ -144,7 +144,13 @@ pub struct PaperPortfolio {
     pub testnet_saved_breaker: Option<(i64, String)>,
     #[serde(default)]
     #[cfg_attr(feature = "ts-export", ts(skip))]
+    pub testnet_saved_breaker_persistent: bool,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
     pub last_breaker_day_bucket: Option<i64>,
+    #[serde(default)]
+    #[cfg_attr(feature = "ts-export", ts(skip))]
+    pub persistent_breaker_lock: bool,
     #[serde(default)]
     #[cfg_attr(feature = "ts-export", ts(skip))]
     pub pending_testnet_closes: Vec<String>,
@@ -183,14 +189,75 @@ impl PaperPortfolio {
             testnet_cross_unpnl_tracked: false,
             paper_saved_ledger: None,
             testnet_saved_breaker: None,
+            testnet_saved_breaker_persistent: false,
             last_breaker_day_bucket: None,
+            persistent_breaker_lock: false,
             pending_testnet_closes: Vec::new(),
         }
     }
 
     pub fn trigger_circuit_breaker(&mut self, reason: String) {
+        if self.circuit_breaker_reason.is_some() && self.has_persistent_breaker_lock() {
+            return;
+        }
         self.circuit_breaker_reason = Some(reason);
         self.last_breaker_day_bucket = Some(self.last_day_bucket);
+    }
+
+    /// Triggers a system/reconciliation fault circuit breaker that must stay locked
+    /// across UTC midnight until explicitly reset after manual verification.
+    pub fn trigger_persistent_circuit_breaker(&mut self, reason: String) {
+        self.persistent_breaker_lock = true;
+        self.trigger_circuit_breaker(reason);
+    }
+
+    pub fn is_persistent_system_breaker_reason(reason: &str) -> bool {
+        reason.contains("同步失败")
+            || reason.contains("对账")
+            || reason.contains("Kill Switch")
+            || reason.contains("人工核")
+            || reason.contains("补偿平仓均失败")
+    }
+
+    pub fn has_persistent_breaker_lock(&self) -> bool {
+        self.kill_switch_triggered
+            || self.persistent_breaker_lock
+            || self
+                .circuit_breaker_reason
+                .as_deref()
+                .is_some_and(Self::is_persistent_system_breaker_reason)
+    }
+
+    pub fn queue_pending_testnet_closes<I, S>(&mut self, symbols: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for raw in symbols {
+            let upper = raw.as_ref().trim().to_ascii_uppercase();
+            if !upper.is_empty() && !self.pending_testnet_closes.contains(&upper) {
+                self.pending_testnet_closes.push(upper);
+            }
+        }
+    }
+
+    pub fn remove_pending_testnet_closes<I, S>(&mut self, symbols: I) -> bool
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let remove_set: HashSet<String> = symbols
+            .into_iter()
+            .map(|s| s.as_ref().trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if remove_set.is_empty() {
+            return false;
+        }
+        let before = self.pending_testnet_closes.len();
+        self.pending_testnet_closes
+            .retain(|s| !remove_set.contains(&s.to_ascii_uppercase()));
+        self.pending_testnet_closes.len() != before
     }
 
     fn alloc_trade_id(&mut self, now_ms: i64) -> String {
@@ -727,10 +794,12 @@ impl PaperPortfolio {
     fn rollover_day_if_needed(&mut self, day_bucket: i64) {
         if day_bucket > self.last_day_bucket {
             if self.circuit_breaker_reason.is_some()
-                && (!self.open_positions.is_empty() || !self.pending_testnet_closes.is_empty())
+                && (!self.open_positions.is_empty()
+                    || !self.pending_testnet_closes.is_empty()
+                    || self.has_persistent_breaker_lock())
             {
-                // Preserve active breaker across UTC midnight until all residual positions
-                // and pending Testnet closes are completely flattened.
+                // Preserve active breaker across UTC midnight until all residual positions,
+                // pending Testnet closes, and system/reconciliation fault locks are cleared.
                 return;
             }
             self.last_day_bucket = day_bucket;
@@ -742,12 +811,13 @@ impl PaperPortfolio {
                     saved.circuit_breaker_reason = None;
                 }
             }
-            if self
-                .testnet_saved_breaker
-                .as_ref()
-                .is_some_and(|(d, _)| *d < day_bucket)
-            {
+            if self.testnet_saved_breaker.as_ref().is_some_and(|(d, reason)| {
+                *d < day_bucket
+                    && !self.testnet_saved_breaker_persistent
+                    && !Self::is_persistent_system_breaker_reason(reason)
+            }) {
                 self.testnet_saved_breaker = None;
+                self.testnet_saved_breaker_persistent = false;
             }
         }
     }
@@ -853,16 +923,22 @@ impl PaperPortfolio {
             now_ms,
         ) {
             PriceTriggerOutcome::Closed(msg) => {
-                if let Some(reason) = RiskGuard::check_daily_breaker(
-                    self.equity_usdt,
-                    self.daily_anchor_equity_usdt,
-                    &cfg.risk,
-                ) {
-                    self.trigger_circuit_breaker(reason.clone());
-                    let closed_others =
-                        self.close_all_open_positions_for_breaker(symbol, live_price, &reason, now_ms);
-                    if closed_others {
-                        return Some(format!("{msg}; {reason}"));
+                if self.circuit_breaker_reason.is_none() {
+                    if let Some(reason) = RiskGuard::check_daily_breaker(
+                        self.equity_usdt,
+                        self.daily_anchor_equity_usdt,
+                        &cfg.risk,
+                    ) {
+                        self.trigger_circuit_breaker(reason.clone());
+                        let closed_others = self.close_all_open_positions_for_breaker(
+                            symbol,
+                            live_price,
+                            &reason,
+                            now_ms,
+                        );
+                        if closed_others {
+                            return Some(format!("{msg}; {reason}"));
+                        }
                     }
                 }
                 return Some(msg);
@@ -871,12 +947,7 @@ impl PaperPortfolio {
             PriceTriggerOutcome::None => None,
         };
 
-        if let Some(reason) = RiskGuard::check_daily_breaker(
-            self.equity_usdt,
-            self.daily_anchor_equity_usdt,
-            &cfg.risk,
-        ) {
-            self.trigger_circuit_breaker(reason.clone());
+        if let Some(reason) = self.circuit_breaker_reason.clone() {
             if self.close_all_open_positions_for_breaker(symbol, live_price, &reason, now_ms) {
                 return Some(match partial_msg {
                     Some(p) => format!("{p}; {reason}"),
@@ -885,7 +956,12 @@ impl PaperPortfolio {
             }
             return partial_msg;
         }
-        if let Some(reason) = self.circuit_breaker_reason.clone() {
+        if let Some(reason) = RiskGuard::check_daily_breaker(
+            self.equity_usdt,
+            self.daily_anchor_equity_usdt,
+            &cfg.risk,
+        ) {
+            self.trigger_circuit_breaker(reason.clone());
             if self.close_all_open_positions_for_breaker(symbol, live_price, &reason, now_ms) {
                 return Some(match partial_msg {
                     Some(p) => format!("{p}; {reason}"),
@@ -1010,19 +1086,21 @@ impl PaperPortfolio {
             ) {
                 PriceTriggerOutcome::Closed(msg) => {
                     let mut full_msg = msg;
-                    if let Some(reason) = RiskGuard::check_daily_breaker(
-                        self.equity_usdt,
-                        self.daily_anchor_equity_usdt,
-                        &cfg.risk,
-                    ) {
-                        self.trigger_circuit_breaker(reason.clone());
-                        if self.close_all_open_positions_for_breaker(
-                            symbol,
-                            last_bar.close,
-                            &reason,
-                            now_ms,
+                    if self.circuit_breaker_reason.is_none() {
+                        if let Some(reason) = RiskGuard::check_daily_breaker(
+                            self.equity_usdt,
+                            self.daily_anchor_equity_usdt,
+                            &cfg.risk,
                         ) {
-                            full_msg = format!("{full_msg}; {reason}");
+                            self.trigger_circuit_breaker(reason.clone());
+                            if self.close_all_open_positions_for_breaker(
+                                symbol,
+                                last_bar.close,
+                                &reason,
+                                now_ms,
+                            ) {
+                                full_msg = format!("{full_msg}; {reason}");
+                            }
                         }
                     }
                     self.rollover_day_if_needed(effective_day);
@@ -1037,12 +1115,7 @@ impl PaperPortfolio {
 
         self.update_mark_price(symbol, last_bar.close);
 
-        if let Some(reason) = RiskGuard::check_daily_breaker(
-            self.equity_usdt,
-            self.daily_anchor_equity_usdt,
-            &cfg.risk,
-        ) {
-            self.trigger_circuit_breaker(reason.clone());
+        if let Some(reason) = self.circuit_breaker_reason.clone() {
             let closed_any =
                 self.close_all_open_positions_for_breaker(symbol, last_bar.close, &reason, now_ms);
             self.rollover_day_if_needed(effective_day);
@@ -1054,7 +1127,12 @@ impl PaperPortfolio {
             }
             return partial_msg;
         }
-        if let Some(reason) = self.circuit_breaker_reason.clone() {
+        if let Some(reason) = RiskGuard::check_daily_breaker(
+            self.equity_usdt,
+            self.daily_anchor_equity_usdt,
+            &cfg.risk,
+        ) {
+            self.trigger_circuit_breaker(reason.clone());
             let closed_any =
                 self.close_all_open_positions_for_breaker(symbol, last_bar.close, &reason, now_ms);
             self.rollover_day_if_needed(effective_day);
@@ -3883,6 +3961,34 @@ mod tests {
         assert!(
             open_msg.contains("0.003"),
             "1000PEPEUSDT open log must keep full smart price: {open_msg}"
+        );
+    }
+
+    #[test]
+    fn test_midnight_rollover_preserves_system_sync_failure_breaker_even_without_positions_483() {
+        let day0_ms = 20_000 * 86_400_000_i64 + 86_390_000;
+        let day1_ms = 20_001 * 86_400_000_i64 + 5_000;
+        let mut paper = PaperPortfolio::new(1_000.0, day0_ms);
+        // Also simulate equity below daily drawdown anchor so check_daily_breaker would trigger
+        paper.available_margin_usdt = 700.0;
+        paper.refresh_equity();
+        let fault_reason = "Testnet 组合平仓同步失败，请核对测试网持仓: mock timeout";
+        paper.trigger_persistent_circuit_breaker(fault_reason.into());
+
+        let cfg = StrategyConfig::default();
+        // Same-day check must NOT overwrite persistent fault reason with daily drawdown reason
+        let _ = paper.check_realtime_risk("BTCUSDT", 50_000.0, &cfg, day0_ms + 1_000);
+        assert_eq!(
+            paper.circuit_breaker_reason.as_deref(),
+            Some(fault_reason),
+            "daily drawdown check must NOT overwrite active persistent fault reason"
+        );
+
+        let _ = paper.check_realtime_risk("BTCUSDT", 50_000.0, &cfg, day1_ms);
+        assert_eq!(
+            paper.circuit_breaker_reason.as_deref(),
+            Some(fault_reason),
+            "system sync-failure breaker must NOT be cleared or overwritten across UTC midnight even if open_positions and pending_testnet_closes are empty"
         );
     }
 }

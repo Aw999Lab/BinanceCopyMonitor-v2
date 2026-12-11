@@ -1278,11 +1278,32 @@ impl TestnetExecutor {
         symbols: &[String],
         specs: &HashMap<String, SymbolTradeSpec>,
     ) -> Result<Vec<String>, String> {
+        self.close_symbols_detailed(api_key, api_secret, symbols, specs)
+            .await
+            .map_err(|err| err.message)
+    }
+
+    /// Cancels open orders and closes active Testnet positions strictly for `symbols`,
+    /// preserving partial `actions` and exact `failed_symbols` on partial or full errors.
+    pub async fn close_symbols_detailed(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+        symbols: &[String],
+        specs: &HashMap<String, SymbolTradeSpec>,
+    ) -> Result<Vec<String>, CloseSymbolsError> {
         if symbols.is_empty() {
             return Ok(Vec::new());
         }
-        self.close_positions_internal(api_key, api_secret, Some(symbols), &[], specs, "平仓")
-            .await
+        self.close_positions_internal_detailed(
+            api_key,
+            api_secret,
+            Some(symbols),
+            &[],
+            specs,
+            "平仓",
+        )
+        .await
     }
 
     /// Emergency Kill Switch: cancels open orders and market-closes ALL active Testnet positions.
@@ -1293,11 +1314,12 @@ impl TestnetExecutor {
         symbols: &[String],
         specs: &HashMap<String, SymbolTradeSpec>,
     ) -> Result<Vec<String>, String> {
-        self.close_positions_internal(api_key, api_secret, None, symbols, specs, "强平")
+        self.close_positions_internal_detailed(api_key, api_secret, None, symbols, specs, "强平")
             .await
+            .map_err(|err| err.message)
     }
 
-    async fn close_positions_internal(
+    async fn close_positions_internal_detailed(
         &self,
         api_key: &str,
         api_secret: &str,
@@ -1305,20 +1327,32 @@ impl TestnetExecutor {
         extra_cancel_symbols: &[String],
         specs: &HashMap<String, SymbolTradeSpec>,
         action_verb: &str,
-    ) -> Result<Vec<String>, String> {
-        let positions = self.fetch_open_positions(api_key, api_secret).await?;
-
-        let target_set: Option<HashSet<String>> = target_symbols.map(|syms| {
-            syms.iter()
-                .map(|s| s.trim().to_ascii_uppercase())
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
-        if let Some(ref set) = target_set {
-            if set.is_empty() {
+    ) -> Result<Vec<String>, CloseSymbolsError> {
+        let mut seen_target = HashSet::new();
+        let mut normalized_targets = Vec::new();
+        if let Some(syms) = target_symbols {
+            for raw in syms {
+                let sym = raw.trim().to_ascii_uppercase();
+                if !sym.is_empty() && seen_target.insert(sym.clone()) {
+                    normalized_targets.push(sym);
+                }
+            }
+            if normalized_targets.is_empty() {
                 return Ok(Vec::new());
             }
         }
+
+        let positions = self
+            .fetch_open_positions(api_key, api_secret)
+            .await
+            .map_err(|err| CloseSymbolsError {
+                actions: Vec::new(),
+                failed_symbols: normalized_targets.clone(),
+                message: err,
+            })?;
+
+        let target_set: Option<HashSet<String>> =
+            target_symbols.map(|_| normalized_targets.iter().cloned().collect());
 
         let positions_to_close: Vec<TestnetPosition> = match target_set {
             Some(ref set) => positions
@@ -1331,7 +1365,7 @@ impl TestnetExecutor {
         let mut seen_cancel = HashSet::new();
         let mut cancel_set = Vec::new();
         let cancel_source: Vec<String> = match target_symbols {
-            Some(syms) => syms.to_vec(),
+            Some(_) => normalized_targets.clone(),
             None => extra_cancel_symbols
                 .iter()
                 .cloned()
@@ -1347,8 +1381,9 @@ impl TestnetExecutor {
 
         let mut actions = Vec::new();
         let mut errors = Vec::new();
+        let mut failed_set = HashSet::new();
 
-        for sym in cancel_set {
+        for sym in &cancel_set {
             if let Err(err) = self
                 .signed_request(
                     reqwest::Method::DELETE,
@@ -1360,6 +1395,7 @@ impl TestnetExecutor {
                 .await
             {
                 errors.push(format!("撤销 {sym} 挂单失败: {err}"));
+                failed_set.insert(sym.clone());
             }
         }
 
@@ -1404,24 +1440,47 @@ impl TestnetExecutor {
                     "Testnet 已市价{action_verb} {} qty={qty_str}",
                     pos.symbol
                 )),
-                Err(err) => errors.push(format!(
-                    "{action_verb} {} (qty={qty_str}) 失败: {err}",
-                    pos.symbol
-                )),
+                Err(err) => {
+                    errors.push(format!(
+                        "{action_verb} {} (qty={qty_str}) 失败: {err}",
+                        pos.symbol
+                    ));
+                    failed_set.insert(pos.symbol.clone());
+                }
             }
         }
 
         if errors.is_empty() {
             Ok(actions)
         } else {
+            let mut failed_symbols = Vec::new();
+            for sym in &cancel_set {
+                if failed_set.remove(sym) {
+                    failed_symbols.push(sym.clone());
+                }
+            }
+            let mut remaining: Vec<String> = failed_set.into_iter().collect();
+            remaining.sort();
+            failed_symbols.extend(remaining);
             let done_summary = if actions.is_empty() {
                 "无".to_string()
             } else {
                 actions.join("; ")
             };
-            Err(format!("{} (已执行: {done_summary})", errors.join("; ")))
+            Err(CloseSymbolsError {
+                actions,
+                failed_symbols,
+                message: format!("{} (已执行: {done_summary})", errors.join("; ")),
+            })
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseSymbolsError {
+    pub actions: Vec<String>,
+    pub failed_symbols: Vec<String>,
+    pub message: String,
 }
 
 /// Clamps `newClientOrderId` to Binance Futures' 36-char ASCII limit while preserving uniqueness suffix.
