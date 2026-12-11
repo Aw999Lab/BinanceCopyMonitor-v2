@@ -4700,6 +4700,8 @@ mod tests {
                 cost_usdt: 20.0,
                 realized_usdt: 0.0,
                 doubled_principal_out: false,
+                quad_take_profit_done: false,
+                peak_price_usd: 0.001,
                 stop_loss_price_usd: 0.0008,
                 buy_tax_pct: 0.0,
                 sell_tax_pct: 0.0,
