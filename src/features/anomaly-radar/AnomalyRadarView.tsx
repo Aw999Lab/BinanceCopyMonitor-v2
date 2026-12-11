@@ -622,8 +622,17 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
   const lastTouchEndAtRef = useRef<number>(0);
+  const chartElRef = useRef<HTMLDivElement | null>(null);
+  const cleanupWindowPointerRef = useRef<(() => void) | null>(null);
+  const lastHandledPointerMoveRef = useRef<Event | null>(null);
+
+  useEffect(() => () => cleanupWindowPointerRef.current?.(), []);
 
   useEffect(() => {
+    if (!model) {
+      cleanupWindowPointerRef.current?.();
+      activePointerIdRef.current = null;
+    }
     setHoverIdx((prev) => {
       if (!model || model.points.length === 0 || prev === null) return null;
       return Math.min(prev, model.points.length - 1);
@@ -665,11 +674,30 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
     const idx = pickNearestOiPointIndex(clientX, rect.left, rect.width, model.points.length);
     setHoverIdx(idx);
   };
-  const releaseOiPointer = (el: HTMLDivElement, pointerId: number | null) => {
+  const clearOiHoverIfOutside = (
+    el: HTMLDivElement,
+    clientX: number,
+    clientY: number,
+  ) => {
+    const rect = el.getBoundingClientRect();
+    if (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom)
+    ) {
+      setHoverIdx(null);
+    }
+  };
+  const releaseOiPointer = (el: HTMLDivElement | null, pointerId: number | null) => {
     if (pointerId === null) return;
+    if (activePointerIdRef.current !== null && activePointerIdRef.current !== pointerId) {
+      return;
+    }
+    cleanupWindowPointerRef.current?.();
     if (activePointerIdRef.current === pointerId) {
       activePointerIdRef.current = null;
     }
+    if (!el) return;
     try {
       if (el.hasPointerCapture?.(pointerId)) {
         el.releasePointerCapture?.(pointerId);
@@ -677,6 +705,47 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
     } catch {
       // Ignore pointer capture release errors when already detached
     }
+  };
+  const attachOiWindowFallback = (el: HTMLDivElement, pointerId: number) => {
+    cleanupWindowPointerRef.current?.();
+    const onWinPointerMove = (ev: PointerEvent) => {
+      if (activePointerIdRef.current !== pointerId || ev.pointerId !== pointerId) return;
+      if (lastHandledPointerMoveRef.current === ev) return;
+      if (ev.pointerType === 'touch') {
+        lastTouchEndAtRef.current = 0;
+      }
+      updateHoverByClientX(ev.clientX, el);
+    };
+    const onWinPointerEnd = (ev: PointerEvent) => {
+      if (activePointerIdRef.current !== pointerId || ev.pointerId !== pointerId) return;
+      releaseOiPointer(el, pointerId);
+      if (ev.pointerType === 'touch' || ev.type === 'pointercancel') {
+        if (ev.pointerType === 'touch') {
+          lastTouchEndAtRef.current = Date.now();
+        }
+        setHoverIdx(null);
+        return;
+      }
+      clearOiHoverIfOutside(el, ev.clientX, ev.clientY);
+    };
+    const onWinBlur = () => {
+      releaseOiPointer(el, activePointerIdRef.current);
+      setHoverIdx(null);
+    };
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onWinPointerMove);
+      window.removeEventListener('pointerup', onWinPointerEnd);
+      window.removeEventListener('pointercancel', onWinPointerEnd);
+      window.removeEventListener('blur', onWinBlur);
+      if (cleanupWindowPointerRef.current === cleanup) {
+        cleanupWindowPointerRef.current = null;
+      }
+    };
+    cleanupWindowPointerRef.current = cleanup;
+    window.addEventListener('pointermove', onWinPointerMove);
+    window.addEventListener('pointerup', onWinPointerEnd);
+    window.addEventListener('pointercancel', onWinPointerEnd);
+    window.addEventListener('blur', onWinBlur);
   };
 
   return (
@@ -702,6 +771,7 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
 
       <div style={{ flex: 1, minWidth: 0 }}>
         <div
+          ref={chartElRef}
           tabIndex={0}
           className="ar-oi-chart-interactive"
           aria-label="合约持仓量 (OI) 趋势图"
@@ -719,10 +789,12 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
               } catch {
                 // Ignore environments without pointer capture support
               }
+              attachOiWindowFallback(e.currentTarget, pid);
             }
             updateHoverByClientX(e.clientX, e.currentTarget);
           }}
           onPointerMove={(e) => {
+            lastHandledPointerMoveRef.current = e.nativeEvent;
             const pid = typeof e.pointerId === 'number' ? e.pointerId : null;
             if (e.pointerType === 'touch') {
               if (
@@ -741,15 +813,23 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
             if (e.pointerType === 'touch') {
               lastTouchEndAtRef.current = Date.now();
               setHoverIdx(null);
+            } else {
+              clearOiHoverIfOutside(e.currentTarget, e.clientX, e.clientY);
             }
           }}
           onPointerCancel={(e) => {
             const pid = typeof e.pointerId === 'number' ? e.pointerId : null;
+            const isActiveOrNone =
+              pid === null ||
+              activePointerIdRef.current === null ||
+              activePointerIdRef.current === pid;
             releaseOiPointer(e.currentTarget, pid);
             if (e.pointerType === 'touch') {
               lastTouchEndAtRef.current = Date.now();
             }
-            setHoverIdx(null);
+            if (isActiveOrNone) {
+              setHoverIdx(null);
+            }
           }}
           onLostPointerCapture={(e) => {
             const rawPid = (e as unknown as { pointerId?: number }).pointerId;
@@ -758,6 +838,7 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
               activePointerIdRef.current !== null &&
               (pid === undefined || activePointerIdRef.current === pid)
             ) {
+              cleanupWindowPointerRef.current?.();
               activePointerIdRef.current = null;
               setHoverIdx(null);
             }
@@ -778,6 +859,7 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
             }
           }}
           onBlur={() => {
+            releaseOiPointer(chartElRef.current, activePointerIdRef.current);
             activePointerIdRef.current = null;
             setHoverIdx(null);
           }}

@@ -1,4 +1,5 @@
 import { memo, Suspense, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { subscribeWindowScaleChanged } from '../../bridge/client';
 import { formatDeliveredChannelsZh, formatUserErrorZh } from '../../bridge/formatZh';
 import type {
   AppSettings,
@@ -3081,7 +3082,10 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     Array<{ text: string; x: number; y: number; tw: number; color: string }>
   >([]);
   const wheelAccumRef = useRef<number>(0);
-  const cleanupDragRef = useRef<(() => void) | null>(null);
+  const cleanupDragRef = useRef<((ev?: { clientX?: number; clientY?: number; type?: string }) => void) | null>(null);
+  const cleanupTouchWindowRef = useRef<(() => void) | null>(null);
+  const lastHandledPointerMoveRef = useRef<Event | null>(null);
+  const lastHandledTouchMoveRef = useRef<Event | null>(null);
   const baseCanvasDrawnTailRef = useRef<KlineBar | null>(null);
   const touchDragRef = useRef<{
     active: boolean;
@@ -4866,24 +4870,54 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       }
     };
 
-    const syncDpr = () => {
-      const next = getClampedDevicePixelRatio();
-      setDevicePixelRatio((prev) => (prev === next ? prev : next));
+    const syncDpr = (hintScaleFactor?: number) => {
       const rawDpr = readRawDpr();
-      if (subscribedRawDpr === null || Math.abs(rawDpr - subscribedRawDpr) > 1e-6) {
+      const dprChanged = subscribedRawDpr === null || Math.abs(rawDpr - subscribedRawDpr) > 1e-6;
+      const clampedFromWindow = getClampedDevicePixelRatio();
+      const next =
+        !dprChanged &&
+        typeof hintScaleFactor === 'number' &&
+        Number.isFinite(hintScaleFactor) &&
+        hintScaleFactor > 0
+          ? Math.min(3, Math.max(1, hintScaleFactor))
+          : clampedFromWindow;
+      setDevicePixelRatio((prev) => (prev === next ? prev : next));
+      if (dprChanged) {
         subscribeCurrentDpr();
       }
     };
 
+    const onWindowSyncDpr = () => syncDpr();
     subscribeCurrentDpr();
-    window.addEventListener('resize', syncDpr);
-    window.addEventListener('focus', syncDpr);
-    window.visualViewport?.addEventListener('resize', syncDpr);
+    window.addEventListener('resize', onWindowSyncDpr);
+    window.addEventListener('focus', onWindowSyncDpr);
+    window.visualViewport?.addEventListener('resize', onWindowSyncDpr);
+    let disposed = false;
+    let unlistenScale: (() => void) | null = null;
+    let scaleRafId: number | null = null;
+    void subscribeWindowScaleChanged((scaleFactor) => {
+      if (disposed) return;
+      syncDpr(scaleFactor);
+      if (scaleRafId !== null) window.cancelAnimationFrame(scaleRafId);
+      scaleRafId = window.requestAnimationFrame(() => {
+        scaleRafId = null;
+        if (!disposed) syncDpr(scaleFactor);
+      });
+    }).then((unlisten) => {
+      if (disposed) {
+        unlisten();
+      } else {
+        unlistenScale = unlisten;
+      }
+    });
     return () => {
+      disposed = true;
+      unlistenScale?.();
+      if (scaleRafId !== null) window.cancelAnimationFrame(scaleRafId);
       for (const cleanup of removeMediaListeners) cleanup();
-      window.removeEventListener('resize', syncDpr);
-      window.removeEventListener('focus', syncDpr);
-      window.visualViewport?.removeEventListener('resize', syncDpr);
+      window.removeEventListener('resize', onWindowSyncDpr);
+      window.removeEventListener('focus', onWindowSyncDpr);
+      window.visualViewport?.removeEventListener('resize', onWindowSyncDpr);
     };
   }, []);
 
@@ -5576,6 +5610,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     settings.theme,
     showTraderOverlay,
     fitTraderOverlay,
+    showLiqOverlay,
     activeTraderOverlayLines,
     chartScale,
     baseMaxVol,
@@ -6568,6 +6603,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     return () => {
       el.removeEventListener('wheel', onWheel);
       cleanupDragRef.current?.();
+      cleanupTouchWindowRef.current?.();
     };
   }, []);
 
@@ -6642,15 +6678,26 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       startYScale: priceScaleFactorRef.current,
       pointerId,
     };
-    const handleWinMove = (ev: MouseEvent) => {
+    const handleWinMouseMove = (ev: MouseEvent) => {
+      applyChartDragMove(ev.clientX, ev.clientY);
+    };
+    const handleWinPointerMove = (ev: PointerEvent) => {
+      if (!dragRef.current.dragging || dragRef.current.pointerId !== pointerId) return;
+      if (lastHandledPointerMoveRef.current === ev) return;
       applyChartDragMove(ev.clientX, ev.clientY);
     };
     const handleWinPointerUp = (ev: PointerEvent) => {
       if (pointerId === null || ev.pointerId === pointerId) {
-        stopDrag();
+        stopDrag(ev);
       }
     };
-    const stopDrag = () => {
+    const handleWinMouseUp = (ev: MouseEvent) => {
+      stopDrag(ev);
+    };
+    const handleWinBlur = () => {
+      stopDrag();
+    };
+    const stopDrag = (ev?: { clientX?: number; clientY?: number; type?: string }) => {
       dragRef.current.dragging = false;
       dragRef.current.pointerId = null;
       if (pointerId !== null) {
@@ -6662,26 +6709,116 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           // Ignore release errors when pointer already detached
         }
       }
-      window.removeEventListener('mousemove', handleWinMove);
-      window.removeEventListener('mouseup', stopDrag);
+      window.removeEventListener('mousemove', handleWinMouseMove);
+      window.removeEventListener('mouseup', handleWinMouseUp);
+      window.removeEventListener('pointermove', handleWinPointerMove);
       window.removeEventListener('pointerup', handleWinPointerUp);
       window.removeEventListener('pointercancel', handleWinPointerUp);
-      window.removeEventListener('blur', stopDrag);
-      window.removeEventListener('contextmenu', stopDrag);
+      window.removeEventListener('blur', handleWinBlur);
+      window.removeEventListener('contextmenu', handleWinBlur);
       if (cleanupDragRef.current === stopDrag) {
         cleanupDragRef.current = null;
+      }
+      if (ev && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)) {
+        const rect = targetEl.getBoundingClientRect();
+        if (
+          rect.width > 0 &&
+          rect.height > 0 &&
+          ((ev.clientX as number) < rect.left ||
+            (ev.clientX as number) > rect.right ||
+            (ev.clientY as number) < rect.top ||
+            (ev.clientY as number) > rect.bottom)
+        ) {
+          setHoverIdx(null);
+          setHoverY(null);
+          setHoveringPriceAxis(false);
+        }
       }
     };
     cleanupDragRef.current = stopDrag;
     if (pointerId === null) {
-      window.addEventListener('mousemove', handleWinMove);
-      window.addEventListener('mouseup', stopDrag);
+      window.addEventListener('mousemove', handleWinMouseMove);
+      window.addEventListener('mouseup', handleWinMouseUp);
     } else {
+      window.addEventListener('pointermove', handleWinPointerMove);
       window.addEventListener('pointerup', handleWinPointerUp);
       window.addEventListener('pointercancel', handleWinPointerUp);
     }
-    window.addEventListener('blur', stopDrag);
-    window.addEventListener('contextmenu', stopDrag);
+    window.addEventListener('blur', handleWinBlur);
+    window.addEventListener('contextmenu', handleWinBlur);
+  };
+
+  const resetTouchPointers = (targetEl: HTMLElement | null) => {
+    lastTouchInteractionAtRef.current = Date.now();
+    if (targetEl) {
+      for (const pid of activeTouchPointersRef.current.keys()) {
+        try {
+          if (targetEl.hasPointerCapture?.(pid)) {
+            targetEl.releasePointerCapture?.(pid);
+          }
+        } catch {
+          // Ignore release errors
+        }
+      }
+    }
+    activeTouchPointersRef.current.clear();
+    handleTouchLikeEnd(0, true);
+    cleanupTouchWindowRef.current?.();
+  };
+
+  const ensureTouchWindowListeners = (targetEl: HTMLElement) => {
+    if (cleanupTouchWindowRef.current) return;
+    const onWinTouchPointerMove = (ev: PointerEvent) => {
+      if (!activeTouchPointersRef.current.has(ev.pointerId)) return;
+      if (lastHandledTouchMoveRef.current === ev) return;
+      lastTouchInteractionAtRef.current = Date.now();
+      activeTouchPointersRef.current.set(ev.pointerId, {
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+      });
+      if (touchDragRef.current.source === 'pointer') {
+        handleTouchLikeMove(Array.from(activeTouchPointersRef.current.values()), targetEl);
+      }
+    };
+    const onWinTouchPointerEnd = (ev: PointerEvent) => {
+      if (!activeTouchPointersRef.current.has(ev.pointerId)) return;
+      lastTouchInteractionAtRef.current = Date.now();
+      activeTouchPointersRef.current.delete(ev.pointerId);
+      try {
+        if (targetEl.hasPointerCapture?.(ev.pointerId)) {
+          targetEl.releasePointerCapture?.(ev.pointerId);
+        }
+      } catch {
+        // Ignore release errors
+      }
+      if (touchDragRef.current.source === 'pointer') {
+        handleTouchLikeEnd(activeTouchPointersRef.current.size, ev.type === 'pointercancel');
+      }
+      if (activeTouchPointersRef.current.size === 0) {
+        cleanupTouchWindowRef.current?.();
+      }
+    };
+    const onWinTouchBlur = () => {
+      if (activeTouchPointersRef.current.size === 0) {
+        cleanupTouchWindowRef.current?.();
+        return;
+      }
+      resetTouchPointers(targetEl);
+    };
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onWinTouchPointerMove);
+      window.removeEventListener('pointerup', onWinTouchPointerEnd);
+      window.removeEventListener('pointercancel', onWinTouchPointerEnd);
+      window.removeEventListener('blur', onWinTouchBlur);
+      if (cleanupTouchWindowRef.current === cleanup) {
+        cleanupTouchWindowRef.current = null;
+      }
+    };
+    cleanupTouchWindowRef.current = cleanup;
+    window.addEventListener('pointermove', onWinTouchPointerMove);
+    window.addEventListener('pointerup', onWinTouchPointerEnd);
+    window.addEventListener('pointercancel', onWinTouchPointerEnd);
+    window.addEventListener('blur', onWinTouchBlur);
   };
 
   const handleTouchLikeStart = (
@@ -7340,8 +7477,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               onBlur={(e) => {
                 if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
                   cleanupDragRef.current?.();
-                  activeTouchPointersRef.current.clear();
-                  handleTouchLikeEnd(0, true);
+                  resetTouchPointers(e.currentTarget);
                 }
               }}
               onContextMenu={() => {
@@ -7354,7 +7490,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 overflow: 'hidden',
                 background: settings.theme === 'Light' ? '#FFFFFF' : '#181A20',
                 cursor: hoveringPriceAxis ? 'ns-resize' : crosshairEnabled ? 'crosshair' : 'grab',
-                touchAction: 'pan-y',
+                touchAction: 'none',
                 userSelect: 'none',
               }}
               onDoubleClick={(e) => {
@@ -7379,6 +7515,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     } catch {
                       // Ignore environments without pointer capture support
                     }
+                    ensureTouchWindowListeners(e.currentTarget);
                   }
                   const pts =
                     activeTouchPointersRef.current.size > 0
@@ -7396,6 +7533,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
               onPointerMove={(e) => {
                 const pid = typeof e.pointerId === 'number' ? e.pointerId : null;
                 if (e.pointerType === 'touch') {
+                  lastHandledTouchMoveRef.current = e.nativeEvent;
                   if (pid !== null && !activeTouchPointersRef.current.has(pid)) return;
                   if (pid === null && !touchDragRef.current.active) return;
                   lastTouchInteractionAtRef.current = Date.now();
@@ -7414,6 +7552,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                   }
                   return;
                 }
+                lastHandledPointerMoveRef.current = e.nativeEvent;
                 if (
                   dragRef.current.dragging &&
                   (dragRef.current.pointerId === null || dragRef.current.pointerId === pid)
@@ -7439,13 +7578,16 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                       // Ignore release errors
                     }
                   }
+                  if (activeTouchPointersRef.current.size === 0) {
+                    cleanupTouchWindowRef.current?.();
+                  }
                   if (touchDragRef.current.source === 'pointer') {
                     handleTouchLikeEnd(activeTouchPointersRef.current.size, false);
                   }
                   return;
                 }
                 if (dragRef.current.pointerId === pid) {
-                  cleanupDragRef.current?.();
+                  cleanupDragRef.current?.(e);
                 }
               }}
               onPointerCancel={(e) => {
@@ -7465,6 +7607,9 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                       // Ignore release errors
                     }
                   }
+                  if (activeTouchPointersRef.current.size === 0) {
+                    cleanupTouchWindowRef.current?.();
+                  }
                   handleTouchLikeEnd(activeTouchPointersRef.current.size, true);
                   return;
                 }
@@ -7481,10 +7626,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 if (pid !== undefined && activeTouchPointersRef.current.has(pid)) {
                   lastTouchInteractionAtRef.current = Date.now();
                   activeTouchPointersRef.current.delete(pid);
+                  if (activeTouchPointersRef.current.size === 0) {
+                    cleanupTouchWindowRef.current?.();
+                  }
                   handleTouchLikeEnd(activeTouchPointersRef.current.size, true);
                 } else if (pid === undefined && activeTouchPointersRef.current.size > 0) {
                   lastTouchInteractionAtRef.current = Date.now();
                   activeTouchPointersRef.current.clear();
+                  cleanupTouchWindowRef.current?.();
                   handleTouchLikeEnd(0, true);
                 }
                 if (
@@ -7510,10 +7659,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 if (dragRef.current.dragging && dragRef.current.pointerId !== null) return;
                 startChartDrag(e.clientX, e.clientY, e.currentTarget, null);
               }}
-              onMouseUp={() => {
-                cleanupDragRef.current?.();
+              onMouseUp={(e) => {
+                cleanupDragRef.current?.(e);
               }}
               onMouseLeave={() => {
+                if (dragRef.current.dragging) return;
                 setHoverIdx(null);
                 setHoverY(null);
                 setHoveringPriceAxis(false);

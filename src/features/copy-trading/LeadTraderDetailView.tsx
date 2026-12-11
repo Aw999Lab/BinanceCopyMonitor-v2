@@ -98,17 +98,33 @@ function DualZoneRoiChart({ points }: { points: SparklinePoint[] }) {
 
   useEffect(() => {
     const el = wrapRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
+    if (!el) return;
+    let rafId: number | null = null;
     const measure = () => {
       const w = Math.round(el.getBoundingClientRect().width);
       if (w >= 200) {
         setChartWidth((prev) => (Math.abs(prev - w) >= 2 ? w : prev));
       }
     };
+    const scheduleMeasure = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        measure();
+      });
+    };
     measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(scheduleMeasure);
+      ro.observe(el);
+    }
+    window.addEventListener('resize', scheduleMeasure);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      window.removeEventListener('resize', scheduleMeasure);
+    };
   }, []);
 
   const finitePoints = points.filter((p) => Number.isFinite(p.value));

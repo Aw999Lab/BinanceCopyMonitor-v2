@@ -221,7 +221,7 @@ function makeTestBridge(overrides: Partial<BcmBridge> = {}): BcmBridge {
 }
 
 describe('Issues #438, #449, #451 regressions', () => {
-  it('(#438) keeps DualZoneRoiChart ResizeObserver attached across empty->loaded transitions and clears SignalToast above footer', () => {
+  it('(#438) keeps DualZoneRoiChart ResizeObserver attached across empty->loaded transitions and clears SignalToast above footer', async () => {
     const observedEls: Element[] = [];
     const origRO = globalThis.ResizeObserver;
     class MockRO {
@@ -276,8 +276,10 @@ describe('Issues #438, #449, #451 regressions', () => {
         />,
       );
 
-      const roiSvg = container.querySelector('svg[viewBox="0 0 326 216"]');
-      expect(roiSvg).toBeTruthy();
+      await waitFor(() => {
+        const roiSvg = container.querySelector('svg[viewBox="0 0 326 216"]');
+        expect(roiSvg).toBeTruthy();
+      });
     } finally {
       globalThis.ResizeObserver = origRO;
     }

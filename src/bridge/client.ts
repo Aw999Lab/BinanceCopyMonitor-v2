@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { createCoalescedBridge } from './requestCoalescer';
 import { normalizeAllowedExternalUrl, validateAllowedExternalUrl } from '../utils/url';
 import type {
@@ -46,6 +47,26 @@ import type {
 
 function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+/**
+ * Subscribe to Tauri desktop window scale factor changes (e.g., dragging across monitors with different DPI).
+ */
+export async function subscribeWindowScaleChanged(
+  cb: (scaleFactor: number) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  try {
+    return await getCurrentWindow().onScaleChanged(({ payload }) => {
+      if (Number.isFinite(payload?.scaleFactor) && payload.scaleFactor > 0) {
+        cb(payload.scaleFactor);
+      }
+    });
+  } catch {
+    return () => {};
+  }
 }
 
 let demoFixturesPromise: Promise<typeof import('./demoFixtures')> | null = null;

@@ -353,6 +353,7 @@ const TickerTapeBar = memo(function TickerTapeBar({
   onSelectSymbol: (sym: string) => void;
 }) {
   const tapeRef = useRef<HTMLDivElement | null>(null);
+  const overflowRafRef = useRef<number | null>(null);
   const [overflow, setOverflow] = useState<{ left: boolean; right: boolean }>({
     left: false,
     right: false,
@@ -366,28 +367,39 @@ const TickerTapeBar = memo(function TickerTapeBar({
     setOverflow((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
   }, []);
 
+  const scheduleSyncOverflow = useCallback(() => {
+    if (overflowRafRef.current !== null) return;
+    overflowRafRef.current = window.requestAnimationFrame(() => {
+      overflowRafRef.current = null;
+      syncOverflow();
+    });
+  }, [syncOverflow]);
+
   useEffect(() => {
     syncOverflow();
     const el = tapeRef.current;
     if (!el) return;
-    const onResize = () => syncOverflow();
-    window.addEventListener('resize', onResize);
+    window.addEventListener('resize', scheduleSyncOverflow);
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(() => syncOverflow());
+      observer = new ResizeObserver(scheduleSyncOverflow);
       observer.observe(el);
     }
     let mutObserver: MutationObserver | null = null;
     if (typeof MutationObserver !== 'undefined') {
-      mutObserver = new MutationObserver(() => syncOverflow());
+      mutObserver = new MutationObserver(scheduleSyncOverflow);
       mutObserver.observe(el, { childList: true, characterData: true, subtree: true });
     }
     return () => {
-      window.removeEventListener('resize', onResize);
+      if (overflowRafRef.current !== null) {
+        window.cancelAnimationFrame(overflowRafRef.current);
+        overflowRafRef.current = null;
+      }
+      window.removeEventListener('resize', scheduleSyncOverflow);
       observer?.disconnect();
       mutObserver?.disconnect();
     };
-  }, [syncOverflow]);
+  }, [syncOverflow, scheduleSyncOverflow]);
 
   return (
     <div
@@ -395,7 +407,7 @@ const TickerTapeBar = memo(function TickerTapeBar({
       className="ticker-tape num"
       data-overflow-left={overflow.left ? 'true' : undefined}
       data-overflow-right={overflow.right ? 'true' : undefined}
-      onScroll={syncOverflow}
+      onScroll={scheduleSyncOverflow}
     >
       {TAPE_SYMBOLS.map((sym) => (
         <TickerTapeButton

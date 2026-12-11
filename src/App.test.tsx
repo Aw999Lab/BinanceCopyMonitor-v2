@@ -7647,13 +7647,17 @@ describe('1:1 Binance M1 Shell & Notification/Network Center', () => {
     act(() => {
       window.dispatchEvent(new Event('resize'));
     });
-    expect(tape).toHaveAttribute('data-overflow-right', 'true');
+    await waitFor(() => {
+      expect(tape).toHaveAttribute('data-overflow-right', 'true');
+    });
     expect(tape).not.toHaveAttribute('data-overflow-left');
 
     scrollLeftVal = 120;
     fireEvent.scroll(tape);
-    expect(tape).toHaveAttribute('data-overflow-left', 'true');
-    expect(tape).toHaveAttribute('data-overflow-right', 'true');
+    await waitFor(() => {
+      expect(tape).toHaveAttribute('data-overflow-left', 'true');
+      expect(tape).toHaveAttribute('data-overflow-right', 'true');
+    });
 
     // Settings drawer still provides the demo alert trigger
     await user.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
