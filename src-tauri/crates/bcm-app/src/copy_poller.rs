@@ -9,6 +9,7 @@ use bcm_core::{
     WatchTier,
 };
 use bcm_storage::{Storage, WatchedTraderRecord};
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -413,6 +414,10 @@ pub fn snapshot_has_ui_changes(prev: &TraderFullSnapshot, curr: &TraderFullSnaps
         || prev.leverage_summary != curr.leverage_summary
 }
 
+const DEFAULT_SINGLE_POLL_FAST_TIMEOUT: Duration = Duration::from_secs(12);
+const DEFAULT_SINGLE_POLL_FULL_TIMEOUT: Duration = Duration::from_secs(25);
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn process_polled_snapshot_with_kind(
     state: &AppCoreState,
     curr_snap: TraderFullSnapshot,
@@ -422,6 +427,7 @@ pub(crate) async fn process_polled_snapshot_with_kind(
     process_polled_snapshot_with_epoch(state, curr_snap, last_db_persisted_ms, now_ms, None).await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn process_polled_snapshot_with_epoch(
     state: &AppCoreState,
     curr_snap: TraderFullSnapshot,
@@ -429,10 +435,32 @@ pub(crate) async fn process_polled_snapshot_with_epoch(
     now_ms: i64,
     expected_network_epoch: Option<u64>,
 ) -> Option<(TraderFullSnapshot, SnapshotIpcKind, bool)> {
+    process_polled_snapshot_with_guards(
+        state,
+        curr_snap,
+        last_db_persisted_ms,
+        now_ms,
+        expected_network_epoch,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn process_polled_snapshot_with_guards(
+    state: &AppCoreState,
+    curr_snap: TraderFullSnapshot,
+    last_db_persisted_ms: Option<i64>,
+    now_ms: i64,
+    expected_network_epoch: Option<u64>,
+    require_watched: bool,
+) -> Option<(TraderFullSnapshot, SnapshotIpcKind, bool)> {
     if let Some(ep) = expected_network_epoch {
         if state.network_epoch() != ep {
             return None;
         }
+    }
+    if require_watched && state.find_watched_trader_cached(&curr_snap.portfolio_id).is_none() {
+        return None;
     }
     let pid_lock =
         acquire_inflight_lock(&state.trader_snapshot_inflight, curr_snap.portfolio_id.clone())
@@ -443,6 +471,9 @@ pub(crate) async fn process_polled_snapshot_with_epoch(
         if state.network_epoch() != ep {
             return None;
         }
+    }
+    if require_watched && state.find_watched_trader_cached(&curr_snap.portfolio_id).is_none() {
+        return None;
     }
 
     let latest_mem = state.load_latest_trader_snapshot(&curr_snap.portfolio_id).await;
@@ -464,26 +495,57 @@ pub(crate) async fn process_polled_snapshot_with_epoch(
         || (ui_changed
             && last_db_persisted_ms.is_none_or(|t| now_ms.saturating_sub(t) >= 30_000));
 
-    if let Some(ep) = expected_network_epoch {
-        if state.network_epoch() != ep {
-            return None;
-        }
-    }
-
     if expected_network_epoch.is_some_and(|ep| state.network_epoch() != ep) {
         return None;
     }
+    if require_watched && state.find_watched_trader_cached(&reconciled.portfolio_id).is_none() {
+        return None;
+    }
+    let mut did_persist = false;
     if should_persist {
         let storage = state.active_storage();
         let snap_for_db = reconciled.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(json_str) = serde_json::to_string(&snap_for_db) {
-                let _ = storage.save_trader_snapshot_json(&snap_for_db.portfolio_id, &json_str);
+        let persist_res = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let json_str = serde_json::to_string(&snap_for_db).map_err(|e| e.to_string())?;
+            if require_watched {
+                storage
+                    .save_watched_trader_snapshot_json(&snap_for_db.portfolio_id, &json_str)
+                    .map_err(|e| e.to_string())
+            } else {
+                storage
+                    .save_trader_snapshot_json(&snap_for_db.portfolio_id, &json_str)
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
             }
         })
         .await;
+        match persist_res {
+            Ok(Ok(true)) => {
+                did_persist = true;
+            }
+            Ok(Ok(false)) => {
+                state.purge_trader_memory_caches(&reconciled.portfolio_id).await;
+                return None;
+            }
+            Ok(Err(err)) => {
+                eprintln!(
+                    "[bcm-app] copy_poller failed to persist snapshot for {}: {err}",
+                    reconciled.portfolio_id
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "[bcm-app] copy_poller persist task failed for {}: {err}",
+                    reconciled.portfolio_id
+                );
+            }
+        }
     }
     if expected_network_epoch.is_some_and(|ep| state.network_epoch() != ep) {
+        return None;
+    }
+    if require_watched && state.find_watched_trader_cached(&reconciled.portfolio_id).is_none() {
+        state.purge_trader_memory_caches(&reconciled.portfolio_id).await;
         return None;
     }
     state
@@ -493,7 +555,7 @@ pub(crate) async fn process_polled_snapshot_with_epoch(
     state
         .record_fresh_trader_snapshot_for_epoch(&reconciled, pos_ts, expected_network_epoch)
         .await;
-    Some((reconciled, emit_kind, should_persist))
+    Some((reconciled, emit_kind, did_persist))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -565,6 +627,7 @@ struct TraderPollJob {
     mark_prices: HashMap<String, f64>,
     reference_prices: HashMap<String, f64>,
     poll_started: i64,
+    poll_timeout: Option<Duration>,
 }
 
 async fn run_single_trader_poll(
@@ -582,30 +645,88 @@ async fn run_single_trader_poll(
         mark_prices,
         reference_prices,
         poll_started,
+        poll_timeout,
     } = job;
-    let fetch_res = if needs_full {
-        let target_range = cached_snap
-            .as_ref()
-            .map(|c| c.time_range.as_str())
-            .unwrap_or("30D");
-        client
-            .fetch_trader_snapshot_with_prices(
-                &trader.portfolio_id,
-                target_range,
-                &mark_prices,
-                &reference_prices,
-            )
-            .await
+    let timeout_dur = poll_timeout.unwrap_or(if needs_full {
+        DEFAULT_SINGLE_POLL_FULL_TIMEOUT
     } else {
-        client
-            .fetch_trader_positions_fast_with_prices(
-                &trader.portfolio_id,
-                cached_snap.as_ref(),
-                Some(&trader.nickname),
-                &mark_prices,
-                &reference_prices,
-            )
-            .await
+        DEFAULT_SINGLE_POLL_FAST_TIMEOUT
+    });
+    let net_notified = state.network_epoch_notify.notified();
+    tokio::pin!(net_notified);
+    net_notified.as_mut().enable();
+    if state.network_epoch() != req_epoch || state.shutdown.is_cancelled() {
+        return PollTaskOutcome {
+            portfolio_id: trader.portfolio_id,
+            poll_started_ms: poll_started,
+            full_hydrated: false,
+            err: None,
+        };
+    }
+
+    let fetch_fut = async {
+        if needs_full {
+            let target_range = cached_snap
+                .as_ref()
+                .map(|c| c.time_range.as_str())
+                .unwrap_or("30D");
+            client
+                .fetch_trader_snapshot_with_prices(
+                    &trader.portfolio_id,
+                    target_range,
+                    &mark_prices,
+                    &reference_prices,
+                )
+                .await
+        } else {
+            client
+                .fetch_trader_positions_fast_with_prices(
+                    &trader.portfolio_id,
+                    cached_snap.as_ref(),
+                    Some(&trader.nickname),
+                    &mark_prices,
+                    &reference_prices,
+                )
+                .await
+        }
+    };
+
+    let fetch_res = tokio::select! {
+        _ = state.shutdown.cancelled() => {
+            return PollTaskOutcome {
+                portfolio_id: trader.portfolio_id,
+                poll_started_ms: poll_started,
+                full_hydrated: false,
+                err: None,
+            };
+        }
+        _ = &mut net_notified => {
+            if state.network_epoch() != req_epoch {
+                return PollTaskOutcome {
+                    portfolio_id: trader.portfolio_id,
+                    poll_started_ms: poll_started,
+                    full_hydrated: false,
+                    err: None,
+                };
+            }
+            // Spurious wake without epoch change? Fallback to timed fetch below would lose fut;
+            // only epoch bump triggers notify_waiters on network_epoch_notify, so treat epoch check.
+            return PollTaskOutcome {
+                portfolio_id: trader.portfolio_id,
+                poll_started_ms: poll_started,
+                full_hydrated: false,
+                err: None,
+            };
+        }
+        res = tokio::time::timeout(timeout_dur, fetch_fut) => {
+            match res {
+                Ok(inner) => inner,
+                Err(_) => Err(BinanceNetError::AllEndpointsFailed(format!(
+                    "单带单员轮询超时 (>{}ms)",
+                    timeout_dur.as_millis()
+                ))),
+            }
+        }
     };
 
     let mut curr_snap = match fetch_res {
@@ -674,20 +795,18 @@ async fn run_single_trader_poll(
         }
     };
 
-    if curr_snap.nickname == trader.portfolio_id && !trader.nickname.trim().is_empty() {
-        curr_snap.nickname = trader.nickname.clone();
-    }
-    if !state
-        .list_watched_traders_cached()
-        .iter()
-        .any(|w| w.portfolio_id == trader.portfolio_id)
-    {
+    let Some(latest_before_save) = state.find_watched_trader_cached(&trader.portfolio_id) else {
         return PollTaskOutcome {
             portfolio_id: trader.portfolio_id,
             poll_started_ms: poll_started,
-            full_hydrated: needs_full,
+            full_hydrated: false,
             err: None,
         };
+    };
+    if curr_snap.nickname == latest_before_save.portfolio_id
+        && !latest_before_save.nickname.trim().is_empty()
+    {
+        curr_snap.nickname = latest_before_save.nickname.clone();
     }
 
     let prev_persist_ms = {
@@ -697,19 +816,20 @@ async fn run_single_trader_poll(
             .unwrap_or_else(|p| p.into_inner());
         map.get(&trader.portfolio_id).copied()
     };
-    let Some((curr_snap, emit_kind, did_persist)) = process_polled_snapshot_with_epoch(
+    let Some((curr_snap, emit_kind, did_persist)) = process_polled_snapshot_with_guards(
         &state,
         curr_snap,
         prev_persist_ms,
         poll_started,
         Some(req_epoch),
+        true,
     )
     .await
     else {
         return PollTaskOutcome {
             portfolio_id: trader.portfolio_id,
             poll_started_ms: poll_started,
-            full_hydrated: needs_full,
+            full_hydrated: false,
             err: None,
         };
     };
@@ -720,6 +840,16 @@ async fn run_single_trader_poll(
             .unwrap_or_else(|p| p.into_inner())
             .insert(trader.portfolio_id.clone(), poll_started);
     }
+
+    let Some(latest_trader) = state.find_watched_trader_cached(&trader.portfolio_id) else {
+        state.purge_trader_memory_caches(&trader.portfolio_id).await;
+        return PollTaskOutcome {
+            portfolio_id: trader.portfolio_id,
+            poll_started_ms: poll_started,
+            full_hydrated: false,
+            err: None,
+        };
+    };
 
     if let Some(ref app_handle) = app {
         match emit_kind {
@@ -747,13 +877,18 @@ async fn run_single_trader_poll(
             .alert_tracker
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        tracker.ingest_poll(&trader, &curr_snap)
+        tracker.ingest_poll(&latest_trader, &curr_snap)
     };
     if let Some(ref app_handle) = app {
-        for (ev, first_in_burst) in emitted {
-            present_alert_on_host(app_handle, &state, &ev, first_in_burst);
-            if first_in_burst {
-                state.spawn_alert_dispatch(ev);
+        if state
+            .find_watched_trader_cached(&latest_trader.portfolio_id)
+            .is_some_and(|w| w.alerts_enabled)
+        {
+            for (ev, first_in_burst) in emitted {
+                present_alert_on_host(app_handle, &state, &ev, first_in_burst);
+                if first_in_burst {
+                    state.spawn_alert_dispatch(ev);
+                }
             }
         }
     }
@@ -766,6 +901,49 @@ async fn run_single_trader_poll(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_poll_join_result(
+    state: &AppCoreState,
+    shared: &CopyPollerShared,
+    target_tier: WatchTier,
+    observed_network_epoch: u64,
+    res: Result<PollTaskOutcome, tokio::task::JoinError>,
+    in_flight_ids: &mut HashSet<String>,
+    in_flight_tasks: &mut HashMap<tokio::task::Id, String>,
+    last_polled: &mut HashMap<String, i64>,
+    last_full_hydration: &mut HashMap<String, i64>,
+) -> bool {
+    let outcome = match res {
+        Ok(outcome) => {
+            in_flight_tasks.retain(|_, pid| pid != &outcome.portfolio_id);
+            outcome
+        }
+        Err(join_err) => {
+            if let Some(pid) = in_flight_tasks.remove(&join_err.id()) {
+                in_flight_ids.remove(&pid);
+            }
+            return false;
+        }
+    };
+    in_flight_ids.remove(&outcome.portfolio_id);
+    let epoch_valid = state.network_epoch() == observed_network_epoch;
+    let mut hit_global_throttle = false;
+    if let Some(err) = outcome.err {
+        if epoch_valid {
+            let err_now_ms = current_epoch_ms();
+            let anchor = next_poll_anchor_after_error_for_tier(target_tier, err_now_ms, &err);
+            last_polled.insert(outcome.portfolio_id, anchor);
+            if let Some(global_until) = compute_copy_poller_global_throttle_ms(err_now_ms, &err) {
+                shared.update_global_throttle(global_until, observed_network_epoch);
+                hit_global_throttle = true;
+            }
+        }
+    } else if epoch_valid && outcome.full_hydrated {
+        last_full_hydration.insert(outcome.portfolio_id, outcome.poll_started_ms);
+    }
+    hit_global_throttle
+}
+
 async fn run_copy_tier_poller_with_client(
     app: Option<AppHandle>,
     state: Arc<AppCoreState>,
@@ -773,8 +951,22 @@ async fn run_copy_tier_poller_with_client(
     shared: Arc<CopyPollerShared>,
     client_override: Option<CopyTradeClient>,
 ) {
+    run_copy_tier_poller_with_options(app, state, target_tier, shared, client_override, None).await;
+}
+
+async fn run_copy_tier_poller_with_options(
+    app: Option<AppHandle>,
+    state: Arc<AppCoreState>,
+    target_tier: WatchTier,
+    shared: Arc<CopyPollerShared>,
+    client_override: Option<CopyTradeClient>,
+    poll_timeout_override: Option<Duration>,
+) {
     let mut last_polled: HashMap<String, i64> = HashMap::new();
     let mut last_full_hydration: HashMap<String, i64> = HashMap::new();
+    let mut in_flight_ids: HashSet<String> = HashSet::new();
+    let mut in_flight_tasks: HashMap<tokio::task::Id, String> = HashMap::new();
+    let mut join_set: tokio::task::JoinSet<PollTaskOutcome> = tokio::task::JoinSet::new();
     let mut observed_network_epoch = state.network_epoch();
     let max_in_flight = match target_tier {
         WatchTier::VipSubSecond => 3,
@@ -783,26 +975,66 @@ async fn run_copy_tier_poller_with_client(
 
     loop {
         if state.shutdown.is_cancelled() {
+            join_set.abort_all();
             break;
         }
 
         let current_network_epoch = state.network_epoch();
         if current_network_epoch != observed_network_epoch {
             observed_network_epoch = current_network_epoch;
+            // Drop old JoinSet immediately so already-completed stale-epoch outcomes cannot drain in the new epoch.
+            join_set = tokio::task::JoinSet::new();
+            in_flight_ids.clear();
+            in_flight_tasks.clear();
             last_polled.clear();
+        }
+
+        while let Some(res) = join_set.try_join_next() {
+            handle_poll_join_result(
+                &state,
+                &shared,
+                target_tier,
+                observed_network_epoch,
+                res,
+                &mut in_flight_ids,
+                &mut in_flight_tasks,
+                &mut last_polled,
+                &mut last_full_hydration,
+            );
         }
 
         let now_ms = current_epoch_ms();
         if let Some(throttle_until) = shared.active_global_throttle(observed_network_epoch) {
             if now_ms < throttle_until {
                 let wait_ms = (throttle_until - now_ms).clamp(50, 60_000) as u64;
-                let _ = state
-                    .sleep_until_timeout_or_network_epoch(
-                        Duration::from_millis(wait_ms),
-                        observed_network_epoch,
-                    )
-                    .await;
-                continue;
+                let net_notified = state.network_epoch_notify.notified();
+                tokio::pin!(net_notified);
+                net_notified.as_mut().enable();
+                if state.network_epoch() != observed_network_epoch {
+                    continue;
+                }
+                tokio::select! {
+                    _ = state.shutdown.cancelled() => {
+                        join_set.abort_all();
+                        break;
+                    }
+                    _ = &mut net_notified => continue,
+                    Some(res) = join_set.join_next(), if !join_set.is_empty() => {
+                        handle_poll_join_result(
+                            &state,
+                            &shared,
+                            target_tier,
+                            observed_network_epoch,
+                            res,
+                            &mut in_flight_ids,
+                            &mut in_flight_tasks,
+                            &mut last_polled,
+                            &mut last_full_hydration,
+                        );
+                        continue;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => continue,
+                }
             }
         }
 
@@ -868,72 +1100,136 @@ async fn run_copy_tier_poller_with_client(
             continue;
         }
 
+        let idle_tier_watched: Vec<WatchedTraderRecord> = tier_watched
+            .into_iter()
+            .filter(|w| !in_flight_ids.contains(&w.portfolio_id))
+            .collect();
+        let has_slot = in_flight_ids.len() < max_in_flight;
         let now_ms = current_epoch_ms();
-        match compute_next_poll_delay(&tier_watched, &last_polled, now_ms) {
+        let next_delay = if has_slot {
+            compute_next_poll_delay(&idle_tier_watched, &last_polled, now_ms)
+        } else {
+            None
+        };
+
+        match next_delay {
             Some(delay) if delay.is_zero() => {}
             Some(delay) => {
                 tokio::select! {
-                    _ = state.shutdown.cancelled() => break,
+                    _ = state.shutdown.cancelled() => {
+                        join_set.abort_all();
+                        break;
+                    }
                     _ = &mut notified => continue,
                     _ = &mut net_notified => continue,
+                    Some(res) = join_set.join_next(), if !join_set.is_empty() => {
+                        handle_poll_join_result(
+                            &state,
+                            &shared,
+                            target_tier,
+                            observed_network_epoch,
+                            res,
+                            &mut in_flight_ids,
+                            &mut in_flight_tasks,
+                            &mut last_polled,
+                            &mut last_full_hydration,
+                        );
+                        continue;
+                    }
                     _ = tokio::time::sleep(delay) => {}
                 }
             }
             None => {
                 tokio::select! {
-                    _ = state.shutdown.cancelled() => break,
+                    _ = state.shutdown.cancelled() => {
+                        join_set.abort_all();
+                        break;
+                    }
                     _ = &mut notified => continue,
                     _ = &mut net_notified => continue,
+                    Some(res) = join_set.join_next(), if !join_set.is_empty() => {
+                        handle_poll_join_result(
+                            &state,
+                            &shared,
+                            target_tier,
+                            observed_network_epoch,
+                            res,
+                            &mut in_flight_ids,
+                            &mut in_flight_tasks,
+                            &mut last_polled,
+                            &mut last_full_hydration,
+                        );
+                        continue;
+                    }
                 }
             }
         }
 
-        let tier_watched: Vec<WatchedTraderRecord> = state
-            .list_watched_traders_cached()
-            .into_iter()
-            .filter(|w| w.tier == target_tier)
-            .collect();
-        if tier_watched.is_empty() {
+        if state.network_epoch() != observed_network_epoch {
             continue;
         }
 
+        let available_slots = max_in_flight.saturating_sub(in_flight_ids.len());
+        if available_slots == 0 {
+            continue;
+        }
+
+        let candidates: Vec<WatchedTraderRecord> = state
+            .list_watched_traders_cached()
+            .into_iter()
+            .filter(|w| w.tier == target_tier && !in_flight_ids.contains(&w.portfolio_id))
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+
+        let prefetched = join_all(candidates.iter().map(|trader| {
+            let state_ref = &state;
+            let need_seed_meta = !last_polled.contains_key(&trader.portfolio_id);
+            async move {
+                let cached = state_ref
+                    .load_latest_trader_snapshot(&trader.portfolio_id)
+                    .await;
+                if need_seed_meta {
+                    let (snap_epoch, full_pts) = tokio::join!(
+                        state_ref.latest_trader_snapshot_epoch(&trader.portfolio_id),
+                        state_ref.fresh_trader_positions_ts_in_memory(&trader.portfolio_id)
+                    );
+                    (cached, Some((snap_epoch, full_pts)))
+                } else {
+                    (cached, None)
+                }
+            }
+        }))
+        .await;
+
         let mut due_queue: Vec<(WatchedTraderRecord, Option<TraderFullSnapshot>, bool, i64)> =
             Vec::new();
-        for trader in tier_watched {
+        for (trader, (cached_snap, seed_meta)) in candidates.into_iter().zip(prefetched) {
             if state.shutdown.is_cancelled() {
+                join_set.abort_all();
                 return;
             }
-            let mut cached_snap_opt: Option<Option<TraderFullSnapshot>> = None;
-            if !last_polled.contains_key(&trader.portfolio_id) {
-                let cached = state.load_latest_trader_snapshot(&trader.portfolio_id).await;
-                let snap_epoch = state
-                    .latest_trader_snapshot_epoch(&trader.portfolio_id)
-                    .await;
-                let full_pts = state
-                    .fresh_trader_positions_ts_in_memory(&trader.portfolio_id)
-                    .await;
+            if let Some((snap_epoch, full_pts)) = seed_meta {
                 let seed_now_ms = current_epoch_ms();
-                {
-                    let mut tracker = shared
-                        .alert_tracker
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    try_seed_from_fresh_cache(
-                        &mut tracker,
-                        &mut last_polled,
-                        &mut last_full_hydration,
-                        &trader,
-                        cached.as_ref(),
-                        PollerSeedWindow {
-                            full_positions_ts: full_pts,
-                            process_started_ms: shared.process_started_ms,
-                            now_ms: seed_now_ms,
-                            allow_last_polled_seed: observed_network_epoch == 0
-                                || snap_epoch == Some(observed_network_epoch),
-                        },
-                    );
-                }
-                cached_snap_opt = Some(cached);
+                let mut tracker = shared
+                    .alert_tracker
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                try_seed_from_fresh_cache(
+                    &mut tracker,
+                    &mut last_polled,
+                    &mut last_full_hydration,
+                    &trader,
+                    cached_snap.as_ref(),
+                    PollerSeedWindow {
+                        full_positions_ts: full_pts,
+                        process_started_ms: shared.process_started_ms,
+                        now_ms: seed_now_ms,
+                        allow_last_polled_seed: observed_network_epoch == 0
+                            || snap_epoch == Some(observed_network_epoch),
+                    },
+                );
             }
             let trader_now_ms = current_epoch_ms();
             let prev_poll = last_polled.get(&trader.portfolio_id).copied();
@@ -942,99 +1238,53 @@ async fn run_copy_tier_poller_with_client(
             }
             let poll_started = current_epoch_ms();
             last_polled.insert(trader.portfolio_id.clone(), poll_started);
-            let cached_snap = match cached_snap_opt {
-                Some(c) => c,
-                None => state.load_latest_trader_snapshot(&trader.portfolio_id).await,
-            };
             let needs_full = cached_snap.is_none()
                 || last_full_hydration
                     .get(&trader.portfolio_id)
                     .is_none_or(|&t| poll_started.saturating_sub(t) >= 30_000);
             due_queue.push((trader, cached_snap, needs_full, poll_started));
+            if due_queue.len() >= available_slots {
+                break;
+            }
         }
 
         if due_queue.is_empty() {
             continue;
         }
 
-        let mark_prices = state.snapshot_mark_prices().await;
-        let reference_prices = state.snapshot_reference_prices().await;
+        let (mark_prices, reference_prices) = tokio::join!(
+            state.snapshot_mark_prices(),
+            state.snapshot_reference_prices()
+        );
         let poll_epoch = state.network_epoch();
+        if poll_epoch != observed_network_epoch {
+            continue;
+        }
         let client = match client_override {
             Some(ref c) => c.clone(),
             None => state.copy_client().await,
         };
-        let mut iter = due_queue.into_iter();
-        let mut join_set = tokio::task::JoinSet::new();
 
-        for _ in 0..max_in_flight {
-            if let Some((trader, cached_snap, needs_full, poll_started)) = iter.next() {
-                join_set.spawn(run_single_trader_poll(
-                    app.clone(),
-                    state.clone(),
-                    shared.clone(),
-                    client.clone(),
-                    TraderPollJob {
-                        trader,
-                        cached_snap,
-                        needs_full,
-                        mark_prices: mark_prices.clone(),
-                        reference_prices: reference_prices.clone(),
-                        poll_started,
-                    },
-                    poll_epoch,
-                ));
-            }
-        }
-
-        let mut hit_global_throttle = false;
-        while let Some(res) = join_set.join_next().await {
-            if state.shutdown.is_cancelled() {
-                return;
-            }
-            let epoch_valid = state.network_epoch() == poll_epoch;
-            if let Ok(outcome) = res {
-                if let Some(err) = outcome.err {
-                    if epoch_valid {
-                        let err_now_ms = current_epoch_ms();
-                        let anchor =
-                            next_poll_anchor_after_error_for_tier(target_tier, err_now_ms, &err);
-                        last_polled.insert(outcome.portfolio_id, anchor);
-                        if let Some(global_until) =
-                            compute_copy_poller_global_throttle_ms(err_now_ms, &err)
-                        {
-                            shared.update_global_throttle(global_until, poll_epoch);
-                            hit_global_throttle = true;
-                        }
-                    }
-                } else if epoch_valid && outcome.full_hydrated {
-                    last_full_hydration.insert(outcome.portfolio_id, outcome.poll_started_ms);
-                }
-            }
-            if epoch_valid
-                && !hit_global_throttle
-                && shared
-                    .active_global_throttle(poll_epoch)
-                    .is_none_or(|until| current_epoch_ms() >= until)
-            {
-                if let Some((trader, cached_snap, needs_full, poll_started)) = iter.next() {
-                    join_set.spawn(run_single_trader_poll(
-                        app.clone(),
-                        state.clone(),
-                        shared.clone(),
-                        client.clone(),
-                        TraderPollJob {
-                            trader,
-                            cached_snap,
-                            needs_full,
-                            mark_prices: mark_prices.clone(),
-                            reference_prices: reference_prices.clone(),
-                            poll_started,
-                        },
-                        poll_epoch,
-                    ));
-                }
-            }
+        for (trader, cached_snap, needs_full, poll_started) in due_queue {
+            let pid = trader.portfolio_id.clone();
+            let handle = join_set.spawn(run_single_trader_poll(
+                app.clone(),
+                state.clone(),
+                shared.clone(),
+                client.clone(),
+                TraderPollJob {
+                    trader,
+                    cached_snap,
+                    needs_full,
+                    mark_prices: mark_prices.clone(),
+                    reference_prices: reference_prices.clone(),
+                    poll_started,
+                    poll_timeout: poll_timeout_override,
+                },
+                poll_epoch,
+            ));
+            in_flight_ids.insert(pid.clone());
+            in_flight_tasks.insert(handle.id(), pid);
         }
     }
 }
@@ -2131,5 +2381,324 @@ mod tests {
             "copy_poller PollerSyncStatus error must redact paths and credentials: {err_text}"
         );
         assert!(err_text.contains("http://***@127.0.0.1:7890"), "got: {err_text}");
+    }
+
+    #[tokio::test]
+    async fn test_issue_517_hung_vip_trader_does_not_starve_other_vip_trader() {
+        use bcm_binance::EndpointPool;
+        use bcm_core::ProxyMode;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let fast_hits = Arc::new(AtomicUsize::new(0));
+        let fast_hits_c = fast_hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let fast_h = fast_hits_c.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break None;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    };
+                    let Some(hdr_end) = header_end else {
+                        return;
+                    };
+                    let first_line = String::from_utf8_lossy(&raw[..hdr_end])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    if first_line.contains("vip_hung") {
+                        // Sleep longer than test window + timeout to simulate hung endpoint
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        return;
+                    }
+                    if first_line.contains("vip_fast") && first_line.contains("lead-portfolio/detail?") {
+                        fast_h.fetch_add(1, AtomicOrdering::SeqCst);
+                    }
+                    let body = if first_line.contains("lead-portfolio/detail?") {
+                        r#"{"code":"000000","data":{"leadPortfolioId":"vip_fast","nickname":"vip_fast","status":"ACTIVE","marginBalance":"50000.0","positionShow":true},"success":true}"#
+                    } else if first_line.contains("lead-portfolio/performance?") {
+                        r#"{"code":"000000","data":{"roi":10.0,"pnl":500.0,"mdd":2.0,"winRate":60.0,"winOrders":3,"totalOrder":5},"success":true}"#
+                    } else if first_line.contains("lead-portfolio/chart-data?")
+                        || first_line.contains("lead-data/positions?")
+                    {
+                        r#"{"code":"000000","data":[],"success":true}"#
+                    } else if first_line.contains("lead-portfolio/performance/coin?") {
+                        r#"{"code":"000000","data":{"data":[]},"success":true}"#
+                    } else {
+                        r#"{"code":"000000","data":{"total":0,"list":[]},"success":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(6),
+            )
+            .expect("pool"),
+        );
+        let client = CopyTradeClient::new(pool);
+        let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
+        state
+            .upsert_watched_trader_sync(&WatchedTraderRecord {
+                portfolio_id: "vip_hung".into(),
+                nickname: "卡死VIP".into(),
+                avatar_url: None,
+                tier: WatchTier::VipSubSecond,
+                alerts_enabled: false,
+                phone_call_enabled: false,
+                added_at_ms: 1_000,
+            })
+            .expect("watch hung");
+        state
+            .upsert_watched_trader_sync(&WatchedTraderRecord {
+                portfolio_id: "vip_fast".into(),
+                nickname: "极速VIP".into(),
+                avatar_url: None,
+                tier: WatchTier::VipSubSecond,
+                alerts_enabled: false,
+                phone_call_enabled: false,
+                added_at_ms: 2_000,
+            })
+            .expect("watch fast");
+
+        let shared = Arc::new(CopyPollerShared::new(current_epoch_ms()));
+        let task = tokio::spawn(run_copy_tier_poller_with_options(
+            None,
+            state.clone(),
+            WatchTier::VipSubSecond,
+            shared,
+            Some(client),
+            Some(Duration::from_secs(3)),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(2_350)).await;
+        state.shutdown.cancel();
+        let _ = task.await;
+
+        let hits = fast_hits.load(AtomicOrdering::SeqCst);
+        assert!(
+            hits >= 2,
+            "fast VIP trader must keep polling at ~1s cadence (>=2 polls in 2.3s) even while vip_hung stalls 3s+, got hits={hits}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_531_inflight_poll_does_not_resurrect_unwatched_trader_or_fire_muted_alert() {
+        use bcm_core::{PortfolioStatus, PositionSideLabel, ThreeTierLeverage};
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
+        let shared = Arc::new(CopyPollerShared::new(current_epoch_ms()));
+        let trader = WatchedTraderRecord {
+            portfolio_id: "p_race_531".into(),
+            nickname: "竞态带单员".into(),
+            avatar_url: None,
+            tier: WatchTier::VipSubSecond,
+            alerts_enabled: true,
+            phone_call_enabled: true,
+            added_at_ms: 1_000,
+        };
+        state
+            .upsert_watched_trader_sync(&trader)
+            .expect("watch trader");
+
+        let make_snap = |qty: f64, ts: i64| TraderFullSnapshot {
+            portfolio_id: "p_race_531".into(),
+            nickname: "竞态带单员".into(),
+            avatar_url: None,
+            status: PortfolioStatus::Active,
+            position_show: true,
+            time_range: "30D".into(),
+            current_copy_count: 10,
+            max_copy_count: 100,
+            total_copy_count: 10,
+            close_lead_count: 0,
+            aum_usdt: 100_000.0,
+            copy_aum_usdt: 50_000.0,
+            margin_balance_usdt: 50_000.0,
+            copier_pnl_usdt: 0.0,
+            profit_sharing_rate: 10.0,
+            min_copy_usdt: 100.0,
+            roi_30d: 10.0,
+            pnl_30d: 1_000.0,
+            mdd_30d: 5.0,
+            win_rate_30d: 60.0,
+            sharp_ratio: None,
+            win_orders: 3,
+            total_orders: 5,
+            tags: vec![],
+            roi_curve: vec![],
+            coin_preferences: vec![],
+            leverage_summary: ThreeTierLeverage::default(),
+            positions: if qty > 0.0 {
+                vec![TraderPosition {
+                    symbol: "BTCUSDT".into(),
+                    side: PositionSideLabel::Long,
+                    qty,
+                    entry_price: 90_000.0,
+                    mark_price: 90_500.0,
+                    unrealized_pnl: 50.0,
+                    roe_pct: 5.0,
+                    leverage: Some(10),
+                    leverage_inferred: false,
+                    is_hidden_penetrated: false,
+                }]
+            } else {
+                vec![]
+            },
+            timeline: vec![],
+            recent_orders: vec![],
+            position_history: vec![],
+            fetched_at_ms: ts,
+            positions_fetched_at_ms: Some(ts),
+        };
+
+        // 1. Seed baseline while watched
+        let ep = state.network_epoch();
+        let seeded = process_polled_snapshot_with_guards(
+            &state,
+            make_snap(0.0, 10_000),
+            None,
+            10_000,
+            Some(ep),
+            true,
+        )
+        .await
+        .expect("baseline persisted");
+        {
+            let mut tracker = shared.alert_tracker.lock().unwrap();
+            assert!(tracker.ingest_poll(&trader, &seeded.0).is_empty());
+        }
+
+        // 2. Mute alerts in latest watched record: even if a poll captured the old `trader` record,
+        // ingest_poll with latest_trader must suppress alerts.
+        let mut muted = trader.clone();
+        muted.alerts_enabled = false;
+        muted.phone_call_enabled = false;
+        state.upsert_watched_trader_sync(&muted).expect("mute");
+        let latest = state
+            .find_watched_trader_cached("p_race_531")
+            .expect("still watched");
+        let after_mute_snap = make_snap(1.0, 11_000);
+        {
+            let mut tracker = shared.alert_tracker.lock().unwrap();
+            assert!(
+                tracker.ingest_poll(&latest, &after_mute_snap).is_empty(),
+                "muted trader config must suppress alerts"
+            );
+        }
+
+        // 3. Remove trader, then run process_polled_snapshot_with_guards -> must NOT resurrect DB or memory cache!
+        state
+            .remove_watched_trader_sync("p_race_531")
+            .expect("unwatch");
+        state.purge_trader_memory_caches("p_race_531").await;
+        let res = process_polled_snapshot_with_guards(
+            &state,
+            make_snap(2.0, 12_000),
+            None,
+            12_000,
+            Some(ep),
+            true,
+        )
+        .await;
+        assert!(
+            res.is_none(),
+            "in-flight snapshot for unwatched trader must be discarded"
+        );
+        assert!(
+            state
+                .active_storage()
+                .load_trader_snapshot_json("p_race_531")
+                .expect("load db")
+                .is_none(),
+            "unwatched trader snapshot must NOT be resurrected in SQLite"
+        );
+        assert!(
+            state.latest_trader_snapshots.read().await.get("p_race_531").is_none(),
+            "unwatched trader snapshot must NOT be resurrected in memory"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_issue_542_snapshot_persist_failure_reports_did_persist_false() {
+        use bcm_core::{PortfolioStatus, ThreeTierLeverage};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("snap_fail_542.sqlite3");
+        let state = AppCoreState::open_at(&db_path).expect("open");
+        {
+            let raw_conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+            raw_conn
+                .execute_batch(
+                    "CREATE TRIGGER fail_snap_insert BEFORE INSERT ON trader_snapshots BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+                .expect("trigger");
+        }
+        let snap = TraderFullSnapshot {
+            portfolio_id: "p_fail_542".into(),
+            nickname: "落盘失败测试".into(),
+            avatar_url: None,
+            status: PortfolioStatus::Active,
+            position_show: true,
+            time_range: "30D".into(),
+            current_copy_count: 1,
+            max_copy_count: 100,
+            total_copy_count: 1,
+            close_lead_count: 0,
+            aum_usdt: 1000.0,
+            copy_aum_usdt: 500.0,
+            margin_balance_usdt: 1000.0,
+            copier_pnl_usdt: 0.0,
+            profit_sharing_rate: 10.0,
+            min_copy_usdt: 10.0,
+            roi_30d: 10.0,
+            pnl_30d: 100.0,
+            mdd_30d: 2.0,
+            win_rate_30d: 60.0,
+            sharp_ratio: None,
+            win_orders: 1,
+            total_orders: 2,
+            tags: vec![],
+            roi_curve: vec![],
+            coin_preferences: vec![],
+            leverage_summary: ThreeTierLeverage::default(),
+            positions: vec![],
+            timeline: vec![],
+            recent_orders: vec![],
+            position_history: vec![],
+            fetched_at_ms: 10_000,
+            positions_fetched_at_ms: Some(10_000),
+        };
+        let ep = state.network_epoch();
+        let (_out_snap, _kind, did_persist) =
+            process_polled_snapshot_with_epoch(&state, snap, None, 10_000, Some(ep))
+                .await
+                .expect("returns updated memory snapshot even if DB write failed");
+        assert!(
+            !did_persist,
+            "SQLite write failure must return did_persist=false so last_db_persisted cooldown is NOT refreshed"
+        );
     }
 }

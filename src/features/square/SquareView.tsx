@@ -811,6 +811,7 @@ export const SquareView = memo(function SquareView({
       if (tabOrCoinChanged) {
         const saved = tabFeedSnapshotRef.current.get(nextKey);
         if (saved && saved.pageIndex > 1 && saved.posts.length > 0) {
+          feedSeqRef.current += 1;
           feedFetchedAtMsRef.current = saved.feedFetchedAtMs;
           contextSnapshotRef.current = {
             ...contextSnapshotRef.current,

@@ -1062,6 +1062,7 @@ pub struct MtmPriceFetchResult {
     pub prices: HashMap<String, f64>,
     pub missing_keys: Vec<String>,
     pub rate_limited_retry_secs: Option<u64>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2040,31 +2041,46 @@ pub async fn fetch_token_prices_usd_with_report_and_proxy(
             }
         }
     }
-    let Ok(clients) = ONCHAIN_PRICE_HTTP_POOL
+    let clients = match ONCHAIN_PRICE_HTTP_POOL
         .get_or_build_async(
             proxy_mode,
             Duration::from_secs(6),
             Some(bcm_binance::CLIENT_USER_AGENT),
         )
         .await
-    else {
-        return MtmPriceFetchResult {
-            prices: HashMap::new(),
-            missing_keys: requested_keys,
-            rate_limited_retry_secs: None,
-        };
+    {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format!("链上报价 HTTP/代理客户端初始化失败: {err}");
+            eprintln!("[bcm-strategy] {msg}");
+            return MtmPriceFetchResult {
+                prices: HashMap::new(),
+                missing_keys: requested_keys,
+                rate_limited_retry_secs: None,
+                error: Some(msg),
+            };
+        }
     };
     let dex_base = dex_base.trim_end_matches('/');
     let mut rate_limited_retry_secs: Option<u64> = None;
+    let mut first_error: Option<String> = None;
     'chain_loop: for (ch, addrs) in by_chain {
         for chunk in addrs.chunks(25) {
             let chunk_set: HashSet<String> = chunk.iter().cloned().collect();
             let url = format!("{dex_base}/tokens/v1/{ch}/{}", chunk.join(","));
-            let Ok(resp) = clients
+            let resp = match clients
                 .send_request_with_fallback(&url, |c| c.get(&url))
                 .await
-            else {
-                continue;
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    let msg = format!("链上报价请求失败 ({ch}): {err}");
+                    eprintln!("[bcm-strategy] {msg}");
+                    if first_error.is_none() {
+                        first_error = Some(msg);
+                    }
+                    continue;
+                }
             };
             if resp.status().as_u16() == 429 {
                 let secs = parse_retry_after_secs(&resp);
@@ -2072,10 +2088,23 @@ pub async fn fetch_token_prices_usd_with_report_and_proxy(
                 break 'chain_loop;
             }
             if !resp.status().is_success() {
+                let msg = format!("链上报价接口返回异常状态 HTTP {} ({ch})", resp.status().as_u16());
+                eprintln!("[bcm-strategy] {msg}");
+                if first_error.is_none() {
+                    first_error = Some(msg);
+                }
                 continue;
             }
-            let Ok(rows) = resp.json::<Vec<Value>>().await else {
-                continue;
+            let rows = match resp.json::<Vec<Value>>().await {
+                Ok(v) => v,
+                Err(err) => {
+                    let msg = format!("链上报价响应解析失败 ({ch}): {err}");
+                    eprintln!("[bcm-strategy] {msg}");
+                    if first_error.is_none() {
+                        first_error = Some(msg);
+                    }
+                    continue;
+                }
             };
             for row in rows {
                 let Some((norm_addr, px, liq)) = extract_valid_dex_pair(&row, &ch, &chunk_set) else {
@@ -2106,6 +2135,7 @@ pub async fn fetch_token_prices_usd_with_report_and_proxy(
         prices,
         missing_keys,
         rate_limited_retry_secs,
+        error: first_error,
     }
 }
 
@@ -3267,5 +3297,51 @@ mod tests {
         forged.dex_url = "https://evil.example.com/phish".into();
         let pos = port.snipe_buy(&forged, &cfg, 1_000_000).expect("snipe");
         assert_eq!(pos.dex_url, "");
+    }
+
+    #[tokio::test]
+    async fn test_issue_542_mtm_price_fetch_surfaces_proxy_and_http_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let bad_proxy = ProxyMode::CustomProxy {
+            url: "://invalid-proxy-url".into(),
+        };
+        let proxy_err_res = fetch_token_prices_usd_with_report_and_proxy(
+            &[("solana".into(), "So11111111111111111111111111111111111111112".into())],
+            "http://127.0.0.1:9",
+            &bad_proxy,
+        )
+        .await;
+        assert!(
+            proxy_err_res.error.is_some(),
+            "invalid proxy config must surface error in MtmPriceFetchResult"
+        );
+        assert_eq!(proxy_err_res.missing_keys.len(), 1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad";
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let http_err_res = fetch_token_prices_usd_with_report_and_proxy(
+            &[("solana".into(), "So11111111111111111111111111111111111111112".into())],
+            &format!("http://{addr}"),
+            &ProxyMode::DirectFirstAuto,
+        )
+        .await;
+        assert!(
+            http_err_res
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("502")),
+            "HTTP 502 must surface error in MtmPriceFetchResult, got: {:?}",
+            http_err_res.error
+        );
     }
 }

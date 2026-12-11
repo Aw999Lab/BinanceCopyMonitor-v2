@@ -43,6 +43,7 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
     inflightDerivatives.clear();
     inflightLobby.clear();
     inflightSquare.clear();
+    inflightSecretStatus = null;
   };
 
   const getSecretStatus: BcmBridge['getSecretStatus'] = () => {
@@ -60,6 +61,15 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
     invalidateAll();
     try {
       await bridge.saveSettings(settings);
+    } finally {
+      invalidateAll();
+    }
+  };
+
+  const saveSecret: BcmBridge['saveSecret'] = async (key, value) => {
+    invalidateAll();
+    try {
+      await bridge.saveSecret(key, value);
     } finally {
       invalidateAll();
     }
@@ -132,6 +142,7 @@ export function createCoalescedBridge(bridge: BcmBridge): BcmBridge {
       if (prop === 'querySquareFeed') return querySquareFeed;
       if (prop === 'getSecretStatus') return getSecretStatus;
       if (prop === 'saveSettings') return saveSettings;
+      if (prop === 'saveSecret') return saveSecret;
       const val = Reflect.get(target, prop, receiver);
       return typeof val === 'function' ? val.bind(target) : val;
     },

@@ -2767,6 +2767,15 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     pointerId: null,
   });
   const marketReqSeq = useRef(0);
+  const mountedRef = useRef(true);
+  const desiredSubRef = useRef<{ symbol: string; interval: FuturesInterval } | null>(null);
+  const subWorkerActiveRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const derivReqSeq = useRef(0);
   const derivPollSeqRef = useRef(0);
   const retryDerivativesRef = useRef<(() => void) | null>(null);
@@ -2925,6 +2934,47 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     });
   };
 
+  const requestFuturesSubscription = (symNorm: string, tf: FuturesInterval) => {
+    desiredSubRef.current = { symbol: symNorm, interval: tf };
+    if (subWorkerActiveRef.current) return;
+    subWorkerActiveRef.current = true;
+    void (async () => {
+      let lastSent: { symbol: string; interval: FuturesInterval } | null = null;
+      try {
+        while (mountedRef.current && desiredSubRef.current) {
+          const target = desiredSubRef.current;
+          if (
+            lastSent &&
+            lastSent.symbol === target.symbol &&
+            lastSent.interval === target.interval
+          ) {
+            break;
+          }
+          lastSent = target;
+          try {
+            await bridge.subscribeFuturesMarket(target.symbol, target.interval);
+          } catch (err) {
+            console.warn('[bcm] subscribeFuturesMarket failed:', err);
+          }
+          const latest = desiredSubRef.current;
+          if (!latest || (latest.symbol === target.symbol && latest.interval === target.interval)) {
+            break;
+          }
+        }
+      } finally {
+        subWorkerActiveRef.current = false;
+        const pending = desiredSubRef.current;
+        if (
+          mountedRef.current &&
+          pending &&
+          (!lastSent || lastSent.symbol !== pending.symbol || lastSent.interval !== pending.interval)
+        ) {
+          requestFuturesSubscription(pending.symbol, pending.interval);
+        }
+      }
+    })();
+  };
+
   const loadMarketData = async (sym: string, tf: FuturesInterval, force = false) => {
     const symNorm = sym.trim().toUpperCase();
     const seq = ++marketReqSeq.current;
@@ -2935,9 +2985,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     const hasExistingMarket = Boolean(
       cached || (marketSnapState?.symbol === symNorm && marketSnapState?.interval === tf),
     );
-    void bridge.subscribeFuturesMarket(symNorm, tf).catch((err) => {
-      console.warn('[bcm] subscribeFuturesMarket failed:', err);
-    });
+    requestFuturesSubscription(symNorm, tf);
 
     if (cached) {
       setMarketSnapState({ symbol: symNorm, interval: tf, snap: cached.snap });
