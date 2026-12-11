@@ -5,7 +5,7 @@ pub mod square_poller;
 pub mod strategy_worker;
 
 use bcm_binance::{LobbyQuery, SquareFeedQuery, SquareFeedTab};
-use commands::{merge_ticker_into_map, AppCoreState};
+use commands::AppCoreState;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -868,10 +868,7 @@ pub fn run() {
                             };
                             let is_multi_symbol = was_lagged || batch.len() > 1;
                             if !batch.is_empty() {
-                                let mut map = state_ticks.latest_ticks.write().await;
-                                for tick in batch {
-                                    merge_ticker_into_map(&mut map, tick);
-                                }
+                                state_ticks.record_ticker_batch(batch).await;
                             }
                             if is_multi_symbol || last_emit.elapsed() >= Duration::from_millis(250) {
                                 last_emit = Instant::now();

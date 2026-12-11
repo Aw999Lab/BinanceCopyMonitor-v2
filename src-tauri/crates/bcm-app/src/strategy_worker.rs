@@ -2,10 +2,11 @@ use crate::commands::AppCoreState;
 use bcm_binance::FuturesMarketClient;
 use bcm_core::{KlineBar, SymbolTradeSpec};
 use bcm_strategy::{
-    compute_partial_2r_split, evaluate_signal_at_with_mode, evaluate_with_ai_context_with_proxy,
-    fetch_token_prices_usd_with_base_url_and_proxy, fetch_token_prices_usd_with_proxy,
-    scan_golden_dogs_with_base_urls_and_proxy, scan_golden_dogs_with_proxy, AiDecision,
-    AutoPosition, ExecutionMode, SignalAction, StrategyConfig, TestnetExecutor, TestnetOrderError,
+    chain_address_key, compute_partial_2r_split, evaluate_signal_at_with_mode,
+    evaluate_with_ai_context_with_proxy, fetch_token_prices_usd_with_report_and_proxy,
+    fetch_token_prices_usd_with_report_proxy, scan_golden_dogs_with_report_and_proxy,
+    scan_golden_dogs_with_report_proxy, AiDecision, AutoPosition, ExecutionMode,
+    MtmPriceFetchResult, SignalAction, StrategyConfig, TestnetExecutor, TestnetOrderError,
     TestnetOrderReceipt, TestnetOrderRequest,
 };
 use std::collections::{HashMap, HashSet};
@@ -49,7 +50,13 @@ pub fn spawn_meme_radar_worker(app: AppHandle, state: Arc<AppCoreState>) {
             tokio::select! {
                 _ = state.shutdown.cancelled() => break,
                 _ = ticker.tick() => {
-                    run_meme_radar_cycle(&app, &state).await;
+                    if let Some(backoff) = run_meme_radar_cycle(&app, &state).await {
+                        tokio::select! {
+                            _ = state.shutdown.cancelled() => break,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        ticker.reset();
+                    }
                 }
             }
         }
@@ -117,6 +124,11 @@ async fn retry_pending_testnet_closes_with_exec(
             false
         }
         Err(err) => {
+            if is_testnet_rate_limit_msg(&err.message) {
+                state
+                    .strategy_testnet_rate_limited
+                    .store(true, Ordering::SeqCst);
+            }
             for act in err.actions {
                 state.append_strategy_log("INFO", "TESTNET", act).await;
             }
@@ -158,8 +170,15 @@ async fn run_strategy_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
     run_strategy_cycle_inner(Some(app), state).await;
 }
 
+fn is_testnet_rate_limit_msg(msg: &str) -> bool {
+    msg.contains("HTTP 418") || msg.contains("HTTP 429")
+}
+
 pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Arc<AppCoreState>) {
     let _cycle_guard = state.strategy_cycle_lock.lock().await;
+    state
+        .strategy_testnet_rate_limited
+        .store(false, Ordering::SeqCst);
     let start_epoch = state.strategy_epoch.load(Ordering::SeqCst);
     let cfg = state.strategy_config.read().await.clone();
     if !cfg.auto_enabled {
@@ -287,6 +306,10 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                             )
                             .await;
                         }
+                    }
+                    if state.strategy_testnet_rate_limited.load(Ordering::SeqCst) {
+                        emit_strategy_state_if_present(app, state).await;
+                        return;
                     }
                     match reconcile_testnet_portfolio_with_epoch(
                         state,
@@ -421,6 +444,19 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                         break;
                     }
                 }
+                if cfg.mode == ExecutionMode::BinanceTestnet
+                    && state.strategy_testnet_rate_limited.load(Ordering::SeqCst)
+                {
+                    state
+                        .append_strategy_log(
+                            "WARN",
+                            "TESTNET",
+                            "检测到 Testnet HTTP 418/429 限流，本轮中止剩余标的下发以防触发封禁".into(),
+                        )
+                        .await;
+                    changed = true;
+                    break;
+                }
                 continue;
             }
         }
@@ -459,6 +495,41 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
                         .await;
                     changed = true;
                 }
+                if has_open_pos {
+                    if let Some(price) = fresh_ws_symbol_price(state, &sym_upper, now_ms).await {
+                        let sym_changed = process_realtime_risk_price_only(
+                            state,
+                            &futures_client,
+                            sym,
+                            price,
+                            &cfg,
+                            tn_creds.as_ref().map(|(k, s)| (k.as_str(), s.as_str())),
+                            None,
+                            now_ms,
+                            Some(start_epoch),
+                        )
+                        .await;
+                        if sym_changed {
+                            changed = true;
+                            if state.paper_portfolio.read().await.kill_switch_triggered {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if cfg.mode == ExecutionMode::BinanceTestnet
+                    && state.strategy_testnet_rate_limited.load(Ordering::SeqCst)
+                {
+                    state
+                        .append_strategy_log(
+                            "WARN",
+                            "TESTNET",
+                            "检测到 Testnet HTTP 418/429 限流，本轮中止剩余标的下发以防触发封禁".into(),
+                        )
+                        .await;
+                    changed = true;
+                    break;
+                }
                 continue;
             }
         };
@@ -488,6 +559,19 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
             if state.paper_portfolio.read().await.kill_switch_triggered {
                 break;
             }
+        }
+        if cfg.mode == ExecutionMode::BinanceTestnet
+            && state.strategy_testnet_rate_limited.load(Ordering::SeqCst)
+        {
+            state
+                .append_strategy_log(
+                    "WARN",
+                    "TESTNET",
+                    "检测到 Testnet HTTP 418/429 限流，本轮中止剩余标的下发以防触发封禁".into(),
+                )
+                .await;
+            changed = true;
+            break;
         }
     }
 
@@ -520,24 +604,31 @@ fn interval_duration_ms(interval: &str) -> i64 {
 async fn fresh_ws_symbol_price(
     state: &AppCoreState,
     sym_upper: &str,
-    now_ms: i64,
+    _now_ms: i64,
 ) -> Option<f64> {
     {
         let mp = state.latest_mark_prices.read().await;
-        if let Some(&(price, ts)) = mp.get(sym_upper) {
-            if price.is_finite() && price > 0.0 && now_ms.saturating_sub(ts) <= 15_000 {
+        let mp_recv = state.latest_mark_price_received_at.read().await;
+        if let Some(&(price, _ts)) = mp.get(sym_upper) {
+            let is_fresh = mp_recv
+                .get(sym_upper)
+                .is_some_and(|inst| inst.elapsed() <= Duration::from_secs(15));
+            if price.is_finite() && price > 0.0 && is_fresh {
                 return Some(price);
             }
         }
     }
     let ticks = state.latest_ticks.read().await;
+    let tick_recv = state.latest_tick_received_at.read().await;
+    let is_fresh = tick_recv
+        .get(sym_upper)
+        .is_some_and(|inst| inst.elapsed() <= Duration::from_secs(15));
+    if !is_fresh {
+        return None;
+    }
     ticks
         .get(sym_upper)
-        .filter(|t| {
-            t.last_price.is_finite()
-                && t.last_price > 0.0
-                && now_ms.saturating_sub(t.event_time_ms) <= 15_000
-        })
+        .filter(|t| t.last_price.is_finite() && t.last_price > 0.0)
         .map(|t| t.last_price)
 }
 
@@ -1357,6 +1448,11 @@ async fn maybe_sync_closed_other_symbols_to_testnet(
                 }
             }
             Err(err) => {
+                if is_testnet_rate_limit_msg(&err.message) {
+                    state
+                        .strategy_testnet_rate_limited
+                        .store(true, Ordering::SeqCst);
+                }
                 for act in err.actions {
                     state.append_strategy_log("INFO", "SYSTEM", act).await;
                 }
@@ -1461,8 +1557,14 @@ async fn handle_testnet_order_failure_inner(
     expected_epoch: Option<u64>,
     preserve_2r_trade: bool,
 ) {
+    let err_str = err.to_string();
+    if is_testnet_rate_limit_msg(&err_str) {
+        state
+            .strategy_testnet_rate_limited
+            .store(true, Ordering::SeqCst);
+    }
     state
-        .append_strategy_log("ERROR", sym, format!("Testnet 下单失败: {err}"))
+        .append_strategy_log("ERROR", sym, format!("Testnet 下单失败: {err_str}"))
         .await;
     if epoch_stale(state, expected_epoch) {
         state
@@ -2204,6 +2306,11 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
                     }
                 }
                 Err(err) => {
+                    if is_testnet_rate_limit_msg(&err) {
+                        state
+                            .strategy_testnet_rate_limited
+                            .store(true, Ordering::SeqCst);
+                    }
                     state
                         .append_strategy_log(
                             "ERROR",
@@ -2227,8 +2334,34 @@ pub(crate) async fn sync_paper_action_to_testnet_with_epoch_and_unpnl(
     }
 }
 
-pub async fn run_meme_radar_cycle(app: &AppHandle, state: &Arc<AppCoreState>) {
-    run_meme_radar_cycle_with_urls(Some(app), state, None, None, None).await;
+pub async fn run_meme_radar_cycle(app: &AppHandle, state: &Arc<AppCoreState>) -> Option<Duration> {
+    run_meme_radar_cycle_with_urls(Some(app), state, None, None, None).await
+}
+
+async fn log_missing_meme_mtm_if_needed(state: &Arc<AppCoreState>, missing_keys: &[String]) {
+    if missing_keys.is_empty() {
+        return;
+    }
+    let recently_logged = {
+        let logs = state.strategy_logs.read().await;
+        logs.iter()
+            .take(8)
+            .any(|l| l.symbol == "MEME" && l.message.contains("MTM 价格暂缺"))
+    };
+    if !recently_logged {
+        let preview: Vec<&str> = missing_keys.iter().take(3).map(String::as_str).collect();
+        state
+            .append_strategy_log(
+                "WARN",
+                "MEME",
+                format!(
+                    "部分金狗持仓 MTM 价格暂缺（{} 个: {}），本轮维持上次已知估值，请留意流动性或限流状态",
+                    missing_keys.len(),
+                    preview.join(", ")
+                ),
+            )
+            .await;
+    }
 }
 
 pub(crate) async fn run_meme_radar_cycle_with_urls(
@@ -2237,9 +2370,9 @@ pub(crate) async fn run_meme_radar_cycle_with_urls(
     dex_base: Option<&str>,
     rugcheck_base: Option<&str>,
     goplus_base: Option<&str>,
-) {
+) -> Option<Duration> {
     if state.is_sandbox() {
-        return;
+        return None;
     }
     let _cycle_guard = state.meme_cycle_lock.lock().await;
     let start_epoch = state.meme_epoch.load(Ordering::SeqCst);
@@ -2256,19 +2389,20 @@ pub(crate) async fn run_meme_radar_cycle_with_urls(
 
     if !cfg.auto_scan_enabled {
         if price_pairs.is_empty() {
-            return;
+            return None;
         }
-        let price_map = match dex_base {
+        let price_report = match dex_base {
             Some(base) => {
-                fetch_token_prices_usd_with_base_url_and_proxy(&price_pairs, base, &proxy_mode).await
+                fetch_token_prices_usd_with_report_and_proxy(&price_pairs, base, &proxy_mode).await
             }
-            None => fetch_token_prices_usd_with_proxy(&price_pairs, &proxy_mode).await,
+            None => fetch_token_prices_usd_with_report_proxy(&price_pairs, &proxy_mode).await,
         };
         if state.meme_epoch.load(Ordering::SeqCst) != start_epoch {
-            return;
+            return None;
         }
+        log_missing_meme_mtm_if_needed(state, &price_report.missing_keys).await;
         match state
-            .apply_meme_mtm_only_outcome(price_map, now_ms, Some(start_epoch))
+            .apply_meme_mtm_only_outcome(price_report.prices, now_ms, Some(start_epoch))
             .await
         {
             Ok(true) => {
@@ -2282,31 +2416,53 @@ pub(crate) async fn run_meme_radar_cycle_with_urls(
                 eprintln!("[bcm-app] meme_radar_cycle mtm-only error: {err}");
             }
         }
-        return;
+        if let Some(secs) = price_report.rate_limited_retry_secs {
+            state
+                .append_strategy_log(
+                    "WARN",
+                    "MEME",
+                    format!("DexScreener 持仓估价触发 HTTP 429 限流，扫链后台退避 {secs}s"),
+                )
+                .await;
+            return Some(Duration::from_secs(secs));
+        }
+        return None;
     }
 
-    let price_map = if price_pairs.is_empty() {
-        HashMap::new()
+    let price_report = if price_pairs.is_empty() {
+        MtmPriceFetchResult::default()
     } else {
         match dex_base {
             Some(base) => {
-                fetch_token_prices_usd_with_base_url_and_proxy(&price_pairs, base, &proxy_mode).await
+                fetch_token_prices_usd_with_report_and_proxy(&price_pairs, base, &proxy_mode).await
             }
-            None => fetch_token_prices_usd_with_proxy(&price_pairs, &proxy_mode).await,
+            None => fetch_token_prices_usd_with_report_proxy(&price_pairs, &proxy_mode).await,
         }
     };
-    let scan_res = match (dex_base, rugcheck_base, goplus_base) {
+    let scan_outcome = match (dex_base, rugcheck_base, goplus_base) {
         (Some(d), Some(r), Some(g)) => {
-            scan_golden_dogs_with_base_urls_and_proxy(cfg.chain, &cfg, now_ms, d, r, g, &proxy_mode)
+            scan_golden_dogs_with_report_and_proxy(cfg.chain, &cfg, now_ms, d, r, g, &proxy_mode)
                 .await
         }
-        _ => scan_golden_dogs_with_proxy(cfg.chain, &cfg, now_ms, &proxy_mode).await,
+        _ => scan_golden_dogs_with_report_proxy(cfg.chain, &cfg, now_ms, &proxy_mode).await,
     };
     if state.meme_epoch.load(Ordering::SeqCst) != start_epoch {
-        return;
+        return None;
     }
+    let mut missing_keys = price_report.missing_keys;
+    if let Ok(ref cands) = scan_outcome.result {
+        missing_keys.retain(|k| {
+            !cands.iter().any(|c| {
+                c.price_usd.is_finite()
+                    && c.price_usd > 0.0
+                    && chain_address_key(&c.chain, &c.token_address) == *k
+            })
+        });
+    }
+    log_missing_meme_mtm_if_needed(state, &missing_keys).await;
+
     if let Err(err) = state
-        .apply_meme_scan_outcome(&cfg, scan_res, price_map, now_ms, Some(start_epoch))
+        .apply_meme_scan_outcome(&cfg, scan_outcome.result, price_report.prices, now_ms, Some(start_epoch))
         .await
     {
         eprintln!("[bcm-app] meme_radar_cycle outcome error: {err}");
@@ -2315,6 +2471,23 @@ pub(crate) async fn run_meme_radar_cycle_with_urls(
         let snapshot = state.get_meme_radar_dashboard_state().await;
         let _ = handle.emit("meme-radar-updated", &snapshot);
     }
+    let backoff_secs = [
+        price_report.rate_limited_retry_secs,
+        scan_outcome.rate_limited_retry_secs,
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    if let Some(secs) = backoff_secs {
+        state
+            .append_strategy_log(
+                "WARN",
+                "MEME",
+                format!("DexScreener 扫链触发 HTTP 429 限流，后台轮询已退避 {secs}s"),
+            )
+            .await;
+    }
+    backoff_secs.map(Duration::from_secs)
 }
 
 #[cfg(test)]
@@ -4579,5 +4752,214 @@ mod tests {
             paper2.open_positions[0].qty
         );
         assert_eq!(paper2.closed_trades.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_fresh_ws_symbol_price_immune_to_os_clock_behind_binance_server() {
+        let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        // Simulate OS clock 1 hour behind Binance server event_time_ms, and tick received 25s ago (stale!)
+        {
+            let mut ticks = state.latest_ticks.write().await;
+            ticks.insert(
+                "BTCUSDT".into(),
+                bcm_core::TickerTick {
+                    symbol: "BTCUSDT".into(),
+                    last_price: 99_000.0,
+                    open_price: 98_000.0,
+                    high_price: 99_500.0,
+                    low_price: 97_500.0,
+                    quote_volume: 1_000_000.0,
+                    event_time_ms: now_ms + 3_600_000,
+                },
+            );
+            let mut recv = state.latest_tick_received_at.write().await;
+            recv.insert(
+                "BTCUSDT".into(),
+                std::time::Instant::now() - Duration::from_secs(25),
+            );
+        }
+        assert!(
+            fresh_ws_symbol_price(&state, "BTCUSDT", now_ms).await.is_none(),
+            "25s-stale WS tick must return None even when OS clock is 1h behind Binance server time"
+        );
+
+        // Fresh tick (received just now) with server event_time_ms 1h ahead MUST still be accepted
+        state
+            .record_ticker_batch(vec![bcm_core::TickerTick {
+                symbol: "BTCUSDT".into(),
+                last_price: 99_123.0,
+                open_price: 98_000.0,
+                high_price: 99_500.0,
+                low_price: 97_500.0,
+                quote_volume: 1_000_000.0,
+                event_time_ms: now_ms + 3_600_000,
+            }])
+            .await;
+        assert_eq!(
+            fresh_ws_symbol_price(&state, "BTCUSDT", now_ms).await,
+            Some(99_123.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_kline_failure_falls_back_to_fresh_ws_stop_loss_and_meme_429_propagates_backoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let line = raw.lines().next().unwrap_or("");
+                    if line.contains("/fapi/v1/exchangeInfo") {
+                        let body = r#"{"symbols":[]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if line.contains("/token-boosts/") || line.contains("/token-profiles/") || line.contains("/tokens/v1/") {
+                        let body = r#"{"error":"rate limit"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 35\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = r#"{"code":-1000,"msg":"klines outage"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
+        let pool = Arc::new(
+            bcm_binance::EndpointPool::new(
+                vec![format!("http://{addr}")],
+                bcm_core::ProxyMode::DirectFirstAuto,
+                Duration::from_secs(1),
+            )
+            .expect("pool"),
+        );
+        *state.endpoint_pool.write().await = pool;
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        {
+            let mut cfg = state.strategy_config.write().await;
+            cfg.auto_enabled = true;
+            cfg.mode = ExecutionMode::Paper;
+            cfg.symbols = vec!["BTCUSDT".into()];
+        }
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            let mut pos = sample_position("BTCUSDT");
+            pos.stop_price = 49_000.0;
+            paper.open_positions.push(pos);
+            // Force bar_still_forming == false so fetch_klines(501) is attempted & fails
+            paper.last_bar_open_time_ms.insert("BTCUSDT".into(), 0);
+            paper.refresh_equity();
+        }
+        state
+            .record_ticker_batch(vec![bcm_core::TickerTick {
+                symbol: "BTCUSDT".into(),
+                last_price: 48_500.0,
+                open_price: 50_000.0,
+                high_price: 50_200.0,
+                low_price: 48_400.0,
+                quote_volume: 1_000_000.0,
+                event_time_ms: now_ms,
+            }])
+            .await;
+
+        run_strategy_cycle_inner(None, &state).await;
+        assert!(
+            state.paper_portfolio.read().await.open_positions.is_empty(),
+            "kline fetch failure on open position must fall back to fresh WS tick and trigger hard stop-loss"
+        );
+
+        // Also verify meme radar cycle returns 429 backoff Duration and logs missing MTM prices
+        {
+            let mut mcfg = state.meme_sniper_config.write().await;
+            mcfg.auto_scan_enabled = true;
+            let mut mport = state.meme_sniper_portfolio.write().await;
+            let mut cand = bcm_strategy::sample_sandbox_candidates(now_ms)[0].clone();
+            cand.token_address = "So11111111111111111111111111111111111111112".into();
+            mport.snipe_buy(&cand, &mcfg, now_ms).expect("snipe");
+        }
+        let base = format!("http://{addr}");
+        let backoff = run_meme_radar_cycle_with_urls(None, &state, Some(&base), Some(&base), Some(&base)).await;
+        assert_eq!(backoff, Some(Duration::from_secs(35)));
+        let logs = state.strategy_logs.read().await;
+        assert!(
+            logs.iter().any(|l| l.symbol == "MEME" && l.message.contains("MTM 价格暂缺")),
+            "missing MTM price for open meme position must emit WARN log: {:?}",
+            logs.iter().map(|l| (&l.symbol, &l.message)).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_testnet_http_429_sets_rate_limited_flag() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    let resp = if req.contains("/fapi/v1/time") {
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis();
+                        let body = format!(r#"{{"serverTime":{now_ms}}}"#);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let body = r#"{"code":-1003,"msg":"Too many requests"}"#;
+                        format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let state = Arc::new(AppCoreState::new_in_memory().expect("state"));
+        {
+            let mut paper = state.paper_portfolio.write().await;
+            paper.available_margin_usdt = 498.75;
+            paper.open_positions.push(sample_position("BTCUSDT"));
+            paper.refresh_equity();
+        }
+        let exec = TestnetExecutor::new(Some(&format!("http://{addr}"))).expect("exec");
+        let spec = default_symbol_trade_spec("BTCUSDT");
+
+        assert!(!state.strategy_testnet_rate_limited.load(Ordering::SeqCst));
+        sync_paper_action_to_testnet(
+            &state, &exec, "k", "s", "BTCUSDT", None, 1_000.0, &spec, 900_000, 4_000,
+        )
+        .await;
+        assert!(
+            state.strategy_testnet_rate_limited.load(Ordering::SeqCst),
+            "Testnet HTTP 429 must flip strategy_testnet_rate_limited so the cycle aborts remaining symbols"
+        );
     }
 }

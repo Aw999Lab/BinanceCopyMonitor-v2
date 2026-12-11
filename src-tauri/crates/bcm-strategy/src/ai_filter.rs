@@ -159,7 +159,7 @@ pub async fn evaluate_with_ai_context_with_proxy(
     });
 
     let resp = match clients
-        .send_request_with_fallback(&endpoint_url, |c| {
+        .send_non_idempotent_with_connect_fallback(&endpoint_url, |c| {
             c.post(&endpoint_url).bearer_auth(key).json(&payload)
         })
         .await

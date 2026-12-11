@@ -619,25 +619,31 @@ export function sanitizeCopySizerPrefs(
 export function parseCopySizerStorageRaw(raw: string | null): {
   prefs: CopySizerPrefs;
   parseFailed: boolean;
+  futureVersion: boolean;
 } {
   if (!raw) {
-    return { prefs: { ...DEFAULT_COPY_SIZER_PREFS }, parseFailed: false };
+    return { prefs: { ...DEFAULT_COPY_SIZER_PREFS }, parseFailed: false, futureVersion: false };
   }
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { prefs: { ...DEFAULT_COPY_SIZER_PREFS }, parseFailed: true };
+      return { prefs: { ...DEFAULT_COPY_SIZER_PREFS }, parseFailed: true, futureVersion: false };
     }
     const env = parsed as Partial<CopySizerStorageEnvelope>;
+    const futureVersion =
+      typeof env.version === 'number' &&
+      Number.isFinite(env.version) &&
+      env.version > COPY_SIZER_STORAGE_VERSION;
     if (typeof env.version === 'number' && env.prefs && typeof env.prefs === 'object') {
-      return { prefs: sanitizeCopySizerPrefs(env.prefs), parseFailed: false };
+      return { prefs: sanitizeCopySizerPrefs(env.prefs), parseFailed: false, futureVersion };
     }
     return {
       prefs: sanitizeCopySizerPrefs(parsed as Partial<CopySizerPrefs>),
       parseFailed: false,
+      futureVersion,
     };
   } catch {
-    return { prefs: { ...DEFAULT_COPY_SIZER_PREFS }, parseFailed: true };
+    return { prefs: { ...DEFAULT_COPY_SIZER_PREFS }, parseFailed: true, futureVersion: false };
   }
 }
 
@@ -658,7 +664,7 @@ export interface StorageSaveResult {
   ok: boolean;
 }
 
-/** Persist valid copy-sizer fields to localStorage in versioned envelope without overwriting prior valid values with empty drafts. */
+/** Persist valid copy-sizer fields to localStorage in versioned envelope without overwriting prior valid values with empty drafts or future schemas. */
 export function saveCopySizerPrefs(
   prefs: Partial<CopySizerPrefs>,
   profile?: string | null,
@@ -667,13 +673,18 @@ export function saveCopySizerPrefs(
     return { ok: false };
   }
   try {
-    const base = loadCopySizerPrefs(profile);
-    const next = sanitizeCopySizerPrefs(prefs, base);
+    const key = getCopySizerStorageKey(profile);
+    const existingRaw = window.localStorage.getItem(key);
+    const existingParsed = parseCopySizerStorageRaw(existingRaw);
+    if (existingParsed.futureVersion) {
+      return { ok: false };
+    }
+    const next = sanitizeCopySizerPrefs(prefs, existingParsed.prefs);
     const envelope: CopySizerStorageEnvelope = {
       version: COPY_SIZER_STORAGE_VERSION,
       prefs: next,
     };
-    window.localStorage.setItem(getCopySizerStorageKey(profile), JSON.stringify(envelope));
+    window.localStorage.setItem(key, JSON.stringify(envelope));
     return { ok: true };
   } catch {
     return { ok: false };

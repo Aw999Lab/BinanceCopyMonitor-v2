@@ -545,4 +545,204 @@ describe('Frontend resilience (#339 & #341)', () => {
       expect(screen.queryByTestId('theme-persist-warning')).not.toBeInTheDocument();
     });
   }, 15000);
+
+  it('blocks silent disk overwrite after default unlock until explicit confirm or retry (#463)', async () => {
+    const user = userEvent.setup();
+    const getSettings = vi.fn().mockRejectedValue(new Error('disk offline'));
+    const saveSettings = vi.fn().mockResolvedValue(undefined);
+    const bridge = makeMockBridge({ getSettings, saveSettings });
+
+    render(<App bridge={bridge} />);
+    await user.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
+    const unlockBtn = await screen.findByRole('button', { name: '使用默认配置恢复解锁' });
+    await user.click(unlockBtn);
+
+    // Banner warns user this is temporary browse mode and offers explicit overwrite
+    expect(await screen.findByText(/临时默认配置浏览态/)).toBeInTheDocument();
+    const ttsCheckbox = screen.getByLabelText('声音与语音播报');
+    await user.click(ttsCheckbox);
+    expect(saveSettings).not.toHaveBeenCalled();
+
+    const confirmBtn = screen.getByRole('button', { name: '确认覆盖磁盘配置' });
+    await user.click(confirmBtn);
+    await waitFor(() => {
+      expect(saveSettings).toHaveBeenCalledTimes(1);
+    });
+  }, 15000);
+
+  it('recovers authoritative disk settings and snapshots on retryOpenPersistentDb even after failed deferred theme save (#463)', async () => {
+    const user = userEvent.setup();
+    let dbDegraded = true;
+    const diskSettings = {
+      theme: 'Dark' as const,
+      proxy_mode: { kind: 'system_proxy' as const },
+      phone_cooldown_secs: 600,
+      tts_enabled: false,
+      popup_enabled: false,
+      feishu_enabled: true,
+      wechat_pushplus_enabled: false,
+      wxpusher_enabled: false,
+      voice_phone_provider: 'PushPlusVoice' as const,
+      voice_phone_enabled: false,
+      personal_readonly_api_enabled: false,
+    };
+    const getSettings = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('degraded read'))
+      .mockImplementation(async () => diskSettings);
+    const saveSettings = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('still readonly'))
+      .mockResolvedValue(undefined);
+    const retryOpenPersistentDb = vi.fn().mockImplementation(async () => {
+      dbDegraded = false;
+      return {
+        profile: null,
+        sandbox: false,
+        has_alert_overlay: false,
+        app_version: '0.5.30',
+        db_degraded: false,
+      };
+    });
+    const listWatchedTraders = vi.fn().mockResolvedValue([
+      {
+        portfolio_id: 'tr-1',
+        nickname: 'DiscTrader',
+        avatar_url: null,
+        tier: 'VipSubSecond' as const,
+        alerts_enabled: true,
+        phone_call_enabled: false,
+        added_at_ms: 1000,
+      },
+    ]);
+    const getCachedTraderSnapshots = vi
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          portfolio_id: 'tr-1',
+          nickname: 'StaleMem',
+          avatar_url: null,
+          status: 'Active' as const,
+          position_show: true,
+          time_range: '30D',
+          current_copy_count: 1,
+          max_copy_count: 100,
+          total_copy_count: 1,
+          close_lead_count: 0,
+          aum_usdt: 1,
+          copy_aum_usdt: 1,
+          margin_balance_usdt: 1,
+          copier_pnl_usdt: 0,
+          profit_sharing_rate: 0.1,
+          min_copy_usdt: 10,
+          roi_30d: 1.0,
+          pnl_30d: 1,
+          mdd_30d: 1,
+          win_rate_30d: 50,
+          sharp_ratio: 1,
+          win_orders: 1,
+          total_orders: 2,
+          tags: [],
+          roi_curve: [],
+          coin_preferences: [],
+          leverage_summary: {
+            static_wallet_usdt: 1,
+            dynamic_equity_usdt: 1,
+            total_notional_usdt: 1,
+            total_unrealized_pnl_usdt: 0,
+            nominal_leverage: 1,
+            effective_leverage: 1,
+          },
+          positions: [],
+          timeline: [],
+          recent_orders: [],
+          position_history: [],
+          fetched_at_ms: 100,
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          portfolio_id: 'tr-1',
+          nickname: 'FreshDiskTrader',
+          avatar_url: null,
+          status: 'Active' as const,
+          position_show: true,
+          time_range: '30D',
+          current_copy_count: 200,
+          max_copy_count: 500,
+          total_copy_count: 300,
+          close_lead_count: 50,
+          aum_usdt: 999_000,
+          copy_aum_usdt: 400_000,
+          margin_balance_usdt: 50_000,
+          copier_pnl_usdt: 20_000,
+          profit_sharing_rate: 0.1,
+          min_copy_usdt: 10,
+          roi_30d: 42.5,
+          pnl_30d: 20_000,
+          mdd_30d: 5,
+          win_rate_30d: 75,
+          sharp_ratio: 2.1,
+          win_orders: 15,
+          total_orders: 20,
+          tags: [],
+          roi_curve: [],
+          coin_preferences: [],
+          leverage_summary: {
+            static_wallet_usdt: 50_000,
+            dynamic_equity_usdt: 50_000,
+            total_notional_usdt: 100_000,
+            total_unrealized_pnl_usdt: 500,
+            nominal_leverage: 2,
+            effective_leverage: 2,
+          },
+          positions: [],
+          timeline: [],
+          recent_orders: [],
+          position_history: [],
+          fetched_at_ms: 999_999,
+        },
+      ]);
+
+    const bridge = makeMockBridge({
+      getRuntimeProfile: vi.fn().mockImplementation(async () => ({
+        profile: null,
+        sandbox: false,
+        has_alert_overlay: false,
+        app_version: '0.5.30',
+        db_degraded: dbDegraded,
+        db_error_summary: dbDegraded ? 'locked' : null,
+      })),
+      getSettings,
+      saveSettings,
+      retryOpenPersistentDb,
+      listWatchedTraders,
+      getCachedTraderSnapshots,
+    });
+
+    render(<App bridge={bridge} />);
+    // Toggle theme before initial getSettings resolves/recovers
+    const toggleBtn = await screen.findByRole('button', { name: '切换主题' });
+    await user.click(toggleBtn);
+
+    // Retry opening persistent DB via drawer button
+    await user.click(screen.getByRole('button', { name: '系统设置（通知、网络代理、只读 API 与版本更新）' }));
+    const retryDbBtn = await screen.findByRole('button', { name: '重试打开磁盘库' });
+    await user.click(retryDbBtn);
+
+    // Disk authority should apply feishu_enabled=true & proxy_mode=system_proxy (not stuck settingsDirtyRef!)
+    await waitFor(
+      () => {
+        const feishuCb = screen.getByLabelText(/飞书机器人富文本卡片/) as HTMLInputElement;
+        expect(feishuCb.checked).toBe(true);
+      },
+      { timeout: 5000 },
+    );
+
+    // Disk snapshot leverage (2.00x instead of stale 1.00x) must replace stale in-memory snapshot
+    await user.click(screen.getByRole('button', { name: '关闭' }));
+    await user.click(screen.getByRole('button', { name: '跟单交易' }));
+    await user.click(await screen.findByRole('tab', { name: /我的监控/ }));
+    expect(await screen.findAllByText('2.00x')).toHaveLength(2);
+  }, 15000);
 });

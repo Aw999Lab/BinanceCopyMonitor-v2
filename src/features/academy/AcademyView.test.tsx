@@ -452,5 +452,25 @@ describe('AcademyView context persistence and reader scroll restoration (#352)',
 
     fireEvent.change(searchInput, { target: { value: '强平' } });
     expect(screen.queryByText(/未找到匹配课程/)).not.toBeInTheDocument();
+  });
+
+  it('protects higher-version localStorage academy progress from downgrade overwrite (#463)', async () => {
+    const user = userEvent.setup();
+    const futureRaw = JSON.stringify({
+      version: 99,
+      completedIds: ['lesson-01'],
+      quizSelection: { 'lesson-01': 0 },
+      futureMeta: { streak: 7 },
+    });
+    window.localStorage.setItem('bcm_academy_completed_v1', futureRaw);
+
+    render(<AcademyView onNavigateTarget={vi.fn()} />);
+    expect(await screen.findByTestId('academy-storage-warning')).toHaveTextContent(
+      '高版本',
+    );
+
+    await user.click(screen.getByRole('button', { name: '已学完（点击取消）' }));
+    expect(window.localStorage.getItem('bcm_academy_completed_v1')).toBe(futureRaw);
+    window.localStorage?.removeItem('bcm_academy_completed_v1');
   }, 15000);
 });

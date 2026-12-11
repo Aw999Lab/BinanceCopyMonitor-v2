@@ -384,6 +384,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
   const hasPersistedUserSaveRef = useRef(false);
   const lastPersistedSeqRef = useRef(0);
   const settingsHydratedRef = useRef(false);
+  const settingsTempUnlockedRef = useRef(false);
+  const [settingsTempUnlocked, setSettingsTempUnlocked] = useState(false);
   const [settingsReady, setSettingsReady] = useState(false);
   const [settingsLoadError, setSettingsLoadError] = useState<string | null>(null);
   const [partialLoadWarnings, setPartialLoadWarnings] = useState<string[]>([]);
@@ -597,73 +599,123 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
     };
   }, [bridge, section]);
 
-  const loadSettingsFromBridge = useCallback(() => {
-    setSettingsLoadError(null);
-    return bridge
-      .getSettings()
-      .then((s) => {
-        if (!isMountedRef.current) return;
-        settingsHydratedRef.current = true;
-        setSettingsReady(true);
-        setSettingsLoadError(null);
-        const pendingTheme = pendingThemeOverrideRef.current;
-        if (pendingTheme !== null) {
-          pendingThemeOverrideRef.current = null;
-          if (!hasPersistedUserSaveRef.current) {
+  const loadSettingsFromBridge = useCallback(
+    (options?: { forceDiskRefresh?: boolean }) => {
+      setSettingsLoadError(null);
+      return bridge
+        .getSettings()
+        .then((s) => {
+          if (!isMountedRef.current) return;
+          settingsHydratedRef.current = true;
+          settingsTempUnlockedRef.current = false;
+          setSettingsTempUnlocked(false);
+          setSettingsReady(true);
+          setSettingsLoadError(null);
+          if (options?.forceDiskRefresh && settingsSaveInFlightRef.current === 0) {
+            settingsDirtyRef.current = false;
+            hasPersistedUserSaveRef.current = false;
+          }
+          const pendingTheme = pendingThemeOverrideRef.current;
+          if (pendingTheme !== null) {
+            pendingThemeOverrideRef.current = null;
+            if (!hasPersistedUserSaveRef.current) {
+              lastPersistedSettingsRef.current = s;
+            }
+            const merged: AppSettings = { ...s, theme: pendingTheme };
+            const seq = ++settingsSaveSeqRef.current;
+            pendingThemeOverrideRef.current = null;
+    settingsDirtyRef.current = true;
+            settingsRef.current = merged;
+            setSettings(merged);
+            document.documentElement.setAttribute(
+              'data-theme',
+              merged.theme === 'Light' ? 'light' : 'dark',
+            );
+            void bridge
+              .saveSettings(merged)
+              .then(() => {
+                hasPersistedUserSaveRef.current = true;
+                setThemePersistWarning(null);
+                if (seq > lastPersistedSeqRef.current) {
+                  lastPersistedSeqRef.current = seq;
+                  lastPersistedSettingsRef.current = merged;
+                }
+                if (seq === settingsSaveSeqRef.current) {
+                  settingsDirtyRef.current = false;
+                }
+              })
+              .catch((err) => {
+                console.warn('[bcm] deferred theme saveSettings failed:', err);
+                if (!isMountedRef.current) return;
+                if (seq === settingsSaveSeqRef.current) {
+                  pendingThemeOverrideRef.current = pendingTheme;
+                  if (!hasPersistedUserSaveRef.current) {
+                    settingsDirtyRef.current = false;
+                  }
+                  setThemePersistWarning(
+                    '主题切换已即时生效，但写入本地配置失败，重启后可能恢复原主题',
+                  );
+                }
+              });
+            return;
+          }
+          if (!settingsDirtyRef.current || options?.forceDiskRefresh) {
+            settingsDirtyRef.current = false;
+            document.documentElement.setAttribute(
+              'data-theme',
+              s.theme === 'Light' ? 'light' : 'dark',
+            );
+            if (!hasPersistedUserSaveRef.current) {
+              lastPersistedSettingsRef.current = s;
+            }
+            settingsRef.current = s;
+            setSettings(s);
+          } else if (!hasPersistedUserSaveRef.current) {
             lastPersistedSettingsRef.current = s;
           }
-          const merged: AppSettings = { ...s, theme: pendingTheme };
-          const seq = ++settingsSaveSeqRef.current;
-          settingsDirtyRef.current = true;
-          settingsRef.current = merged;
-          setSettings(merged);
-          document.documentElement.setAttribute(
-            'data-theme',
-            merged.theme === 'Light' ? 'light' : 'dark',
-          );
-          void bridge
-            .saveSettings(merged)
-            .then(() => {
-              hasPersistedUserSaveRef.current = true;
-              if (seq > lastPersistedSeqRef.current) {
-                lastPersistedSeqRef.current = seq;
-                lastPersistedSettingsRef.current = merged;
-              }
-            })
-            .catch((err) => {
-              console.warn('[bcm] deferred theme saveSettings failed:', err);
-            });
-          return;
-        }
-        if (!settingsDirtyRef.current) {
-          document.documentElement.setAttribute(
-            'data-theme',
-            s.theme === 'Light' ? 'light' : 'dark',
-          );
-          if (!hasPersistedUserSaveRef.current) {
-            lastPersistedSettingsRef.current = s;
-          }
-          settingsRef.current = s;
-          setSettings(s);
-        } else if (!hasPersistedUserSaveRef.current) {
-          lastPersistedSettingsRef.current = s;
-        }
-      })
-      .catch((err) => {
-        console.warn('[bcm] startup getSettings failed:', err);
-        if (!isMountedRef.current) return;
-        setSettingsLoadError(formatUserErrorZh(err));
-      });
-  }, [bridge]);
+        })
+        .catch((err) => {
+          console.warn('[bcm] startup getSettings failed:', err);
+          if (!isMountedRef.current) return;
+          setSettingsLoadError(formatUserErrorZh(err));
+        });
+    },
+    [bridge],
+  );
 
   const handleUnlockDefaultSettings = useCallback(() => {
-    settingsHydratedRef.current = true;
+    settingsTempUnlockedRef.current = true;
+    setSettingsTempUnlocked(true);
     setSettingsReady(true);
     setSettingsLoadError(null);
   }, []);
 
+  const handleConfirmOverwriteDefaultSettings = useCallback(async () => {
+    const next = settingsRef.current;
+    const seq = ++settingsSaveSeqRef.current;
+    lastSettingsOpKindRef.current = 'save';
+    settingsSaveInFlightRef.current += 1;
+    try {
+      await bridge.saveSettings(next);
+      hasPersistedUserSaveRef.current = true;
+      settingsHydratedRef.current = true;
+      settingsTempUnlockedRef.current = false;
+      setSettingsTempUnlocked(false);
+      setSettingsReady(true);
+      setSettingsLoadError(null);
+      setThemePersistWarning(null);
+      if (seq > lastPersistedSeqRef.current) {
+        lastPersistedSeqRef.current = seq;
+        lastPersistedSettingsRef.current = next;
+      }
+      settingsDirtyRef.current = false;
+    } finally {
+      settingsSaveInFlightRef.current = Math.max(0, settingsSaveInFlightRef.current - 1);
+    }
+  }, [bridge]);
+
   const loadStartupPersistedLists = useCallback(
-    (onNeedsEndpointPoll?: () => void) => {
+    (onNeedsEndpointPoll?: () => void, options?: { preferDiskAuthority?: boolean }) => {
       const startupAlertsSeq = ++alertsSeqRef.current;
       const startupPriceRulesSeq = ++priceRulesSeqRef.current;
       const startupWatchedSeq = ++watchedTradersSeqRef.current;
@@ -741,7 +793,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
             }
             setTraderSnapshots((prev) =>
               pruneTraderSnapshots(
-                { ...nextSnaps, ...prev },
+                options?.preferDiskAuthority ? { ...prev, ...nextSnaps } : { ...nextSnaps, ...prev },
                 resolvedWatched,
                 resolvedBench,
                 activeCopyTraderIdRef.current,
@@ -773,7 +825,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           }
           if (cachedLobbyRes.status === 'fulfilled' && cachedLobbyRes.value) {
             const warmPage = cachedLobbyRes.value;
-            setCachedCopyLobbyEntry((prev) => prev ?? { page: warmPage, updatedAtMs: 0 });
+            setCachedCopyLobbyEntry((prev) =>
+              options?.preferDiskAuthority
+                ? { page: warmPage, updatedAtMs: 0 }
+                : (prev ?? { page: warmPage, updatedAtMs: 0 }),
+            );
           }
           setPartialLoadWarnings(failedLabels);
         },
@@ -793,8 +849,18 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       setRuntimeProfile(nextProf);
       setRuntimeProfileLoaded(true);
       setDismissedStartupBanner(false);
-      await loadSettingsFromBridge();
-      await loadStartupPersistedLists();
+      setPartialLoadWarnings((prev) => prev.filter((w) => !w.startsWith('磁盘数据库重连')));
+      const diskAuthority = !nextProf.db_degraded;
+      await loadSettingsFromBridge({ forceDiskRefresh: diskAuthority });
+      await loadStartupPersistedLists(undefined, { preferDiskAuthority: diskAuthority });
+      if (diskAuthority) {
+        strategyCacheRef.current = {
+          ...strategyCacheRef.current,
+          state: null,
+          memeRadarState: null,
+          memeRadarUpdatedAtMs: 0,
+        };
+      }
       void bridge
         .getSecretStatus()
         .then((st) => {
@@ -813,9 +879,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
         });
     } catch (err) {
       if (!isMountedRef.current) return;
-      setPartialLoadWarnings((prev) =>
-        prev.includes('磁盘数据库重连') ? prev : [...prev, `磁盘数据库重连(${formatUserErrorZh(err)})`],
-      );
+      const errLabel = `磁盘数据库重连(${formatUserErrorZh(err)})`;
+      setPartialLoadWarnings((prev) => [
+        ...prev.filter((w) => !w.startsWith('磁盘数据库重连')),
+        errLabel,
+      ]);
     } finally {
       if (isMountedRef.current) {
         setRetryingDb(false);
@@ -1430,6 +1498,11 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
 
   const handleSaveSettings = useCallback(
     async (next: AppSettings) => {
+      if (settingsTempUnlockedRef.current) {
+        throw new Error(
+          '当前处于未读取磁盘原配置的临时默认浏览态，已阻止自动落盘以防覆盖真实设置；请先点击「重试读取」或「确认覆盖磁盘配置」',
+        );
+      }
       if (!settingsHydratedRef.current) {
         throw new Error('本地配置尚在加载中，请稍候再试');
       }
@@ -1438,7 +1511,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       settingsRef.current = next;
       setSettings(next);
       applyThemeAttribute(next.theme);
-      settingsDirtyRef.current = true;
+      pendingThemeOverrideRef.current = null;
+    settingsDirtyRef.current = true;
       pendingThemeOverrideRef.current = null;
       try {
         const prevProxyMode = lastPersistedSettingsRef.current.proxy_mode;
@@ -1526,6 +1600,7 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       pendingThemeOverrideRef.current = nextTheme;
       return;
     }
+    pendingThemeOverrideRef.current = null;
     settingsDirtyRef.current = true;
     settingsSaveInFlightRef.current += 1;
     try {
@@ -2598,8 +2673,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
               settings={settings}
               settingsReady={settingsReady}
               settingsLoadError={settingsLoadError}
+              settingsTempUnlocked={settingsTempUnlocked}
               onRetryLoadSettings={() => void loadSettingsFromBridge()}
               onUnlockDefaultSettings={handleUnlockDefaultSettings}
+              onConfirmOverwriteDefaultSettings={handleConfirmOverwriteDefaultSettings}
               dbDegraded={runtimeProfile.db_degraded}
               dbErrorSummary={runtimeProfile.db_error_summary}
               onRetryOpenDb={() => void handleRetryOpenDb()}

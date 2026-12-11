@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { defaultBridge } from '../../bridge/client';
@@ -605,6 +605,29 @@ describe('AutoStrategyView layout parity & beginner UX (#431, #450)', () => {
 
     const retryBtn = await screen.findByRole('button', { name: '重试加载配置' });
     await user.click(retryBtn);
+
+    expect(await screen.findByLabelText('主执行策略预设')).toBeInTheDocument();
+    expect(getStrategyState).toHaveBeenCalledTimes(2);
+  }, 15000);
+
+  it('exposes retry button in top error alert banner when getStrategyState fails (#463)', async () => {
+    const user = userEvent.setup();
+    const baseState = await defaultBridge.getStrategyState();
+    const getStrategyState = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('network timeout'))
+      .mockResolvedValueOnce(baseState);
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState,
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+    };
+
+    render(<AutoStrategyView bridge={bridge} onOpenNetworkSettings={vi.fn()} />);
+
+    const alertBanner = await screen.findByRole('alert');
+    const topRetryBtn = within(alertBanner).getByRole('button', { name: '重试加载' });
+    await user.click(topRetryBtn);
 
     expect(await screen.findByLabelText('主执行策略预设')).toBeInTheDocument();
     expect(getStrategyState).toHaveBeenCalledTimes(2);

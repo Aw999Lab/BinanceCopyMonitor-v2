@@ -168,7 +168,7 @@ pub async fn send_channel_payload(
                 .trim();
             let body = build_feishu_card_payload(event);
             let resp = http
-                .send_request_with_fallback(url, |c| c.post(url).json(&body))
+                .send_non_idempotent_with_connect_fallback(url, |c| c.post(url).json(&body))
                 .await
                 .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code", "StatusCode"], &[0]).await
@@ -189,7 +189,7 @@ pub async fn send_channel_payload(
             });
             let url = &endpoints.pushplus_wechat_url;
             let resp = http
-                .send_request_with_fallback(url, |c| c.post(url).json(&body))
+                .send_non_idempotent_with_connect_fallback(url, |c| c.post(url).json(&body))
                 .await
                 .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code"], &[200]).await
@@ -216,7 +216,7 @@ pub async fn send_channel_payload(
             });
             let url = &endpoints.wxpusher_url;
             let resp = http
-                .send_request_with_fallback(url, |c| c.post(url).json(&body))
+                .send_non_idempotent_with_connect_fallback(url, |c| c.post(url).json(&body))
                 .await
                 .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code"], &[1000]).await
@@ -242,7 +242,7 @@ pub async fn send_channel_payload(
             });
             let url = &endpoints.pushplus_voice_url;
             let resp = http
-                .send_request_with_fallback(url, |c| c.post(url).json(&body))
+                .send_non_idempotent_with_connect_fallback(url, |c| c.post(url).json(&body))
                 .await
                 .map_err(map_reqwest_err)?;
             verify_provider_response(resp, &["code"], &[200]).await
@@ -257,7 +257,7 @@ pub async fn send_channel_payload(
             let spoken = truncate_chars(&format!("{} {}", event.title, event.summary), 160);
             let url = &endpoints.miaotixing_url;
             let resp = http
-                .send_request_with_fallback(url, |c| {
+                .send_non_idempotent_with_connect_fallback(url, |c| {
                     c.post(url)
                         .form(&[("id", id), ("text", spoken.as_str()), ("type", "json")])
                 })
@@ -291,7 +291,9 @@ pub async fn send_channel_payload(
                 "tags": tags
             });
             let resp = http
-                .send_request_with_fallback(&server_root, |c| c.post(&server_root).json(&body))
+                .send_non_idempotent_with_connect_fallback(&server_root, |c| {
+                    c.post(&server_root).json(&body)
+                })
                 .await
                 .map_err(map_reqwest_err)?;
             let status = resp.status();

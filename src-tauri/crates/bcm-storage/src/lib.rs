@@ -179,19 +179,89 @@ fn classify_sqlite_error(err: rusqlite::Error) -> OpenOutcome {
     }
 }
 
+fn save_corrupt_backup_conn(
+    conn: &Connection,
+    key: &str,
+    raw_json: &str,
+) -> Result<(), StorageError> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let inserted = conn
+        .execute(
+            "INSERT INTO corrupt_state_backups (key, raw_json, backed_up_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO NOTHING",
+            params![key, raw_json, now_ms],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+    if inserted > 0 {
+        return Ok(());
+    }
+    let existing_matches = conn
+        .query_row(
+            "SELECT 1 FROM corrupt_state_backups WHERE (key = ?1 OR substr(key, 1, length(?1) + 1) = (?1 || '#')) AND raw_json = ?2 LIMIT 1",
+            params![key, raw_json],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?
+        .is_some();
+    if existing_matches {
+        return Ok(());
+    }
+    for seq in 0_u32..64 {
+        let hist_key = if seq == 0 {
+            format!("{key}#{now_ms}")
+        } else {
+            format!("{key}#{now_ms}#{seq}")
+        };
+        let rows = conn
+            .execute(
+                "INSERT INTO corrupt_state_backups (key, raw_json, backed_up_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO NOTHING",
+                params![hist_key, raw_json, now_ms],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        if rows > 0 {
+            return Ok(());
+        }
+    }
+    Err(StorageError::Sqlite(
+        "failed to allocate historical corrupt backup key".into(),
+    ))
+}
+
 fn quarantine_corrupt_db_files(db_path: &Path) -> Result<(), StorageError> {
-    let ts_ms = current_unix_ms();
+    quarantine_corrupt_db_files_at(db_path, current_unix_ms())
+}
+
+fn quarantine_corrupt_db_files_at(db_path: &Path, ts_ms: u128) -> Result<(), StorageError> {
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     for target in [
         db_path.to_path_buf(),
         sqlite_sidecar_path(db_path, "-wal"),
         sqlite_sidecar_path(db_path, "-shm"),
     ] {
-        if std::fs::symlink_metadata(&target).is_ok()
-            && quarantine_file_with_timestamp(&target, ts_ms).is_none()
-        {
-            return Err(StorageError::Sqlite(
-                "failed to quarantine corrupt sqlite file".into(),
-            ));
+        if std::fs::symlink_metadata(&target).is_ok() {
+            match quarantine_file_with_timestamp(&target, ts_ms) {
+                Some(backup) => moved.push((target, backup)),
+                None => {
+                    for (orig, backup) in moved.into_iter().rev() {
+                        if let Err(err) = std::fs::rename(&backup, &orig) {
+                            eprintln!(
+                                "[bcm-storage] failed to roll back quarantined file '{}': {err}",
+                                orig.display()
+                            );
+                        }
+                    }
+                    return Err(StorageError::Sqlite(
+                        "failed to quarantine corrupt sqlite file".into(),
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -439,22 +509,35 @@ impl Storage {
                 .map_err(map_sqlite_box)?;
 
             if user_version < CURRENT_SCHEMA_VERSION {
+                let mut v0_settings_migration_failed = false;
                 if user_version < 1 {
                     let existing_json: Option<String> = tx
                         .query_row("SELECT json FROM kv_settings WHERE id = 1", [], |r| r.get(0))
                         .optional()
                         .map_err(map_sqlite_box)?;
                     if let Some(raw) = existing_json {
-                        if let Ok(mut legacy_settings) = serde_json::from_str::<AppSettings>(&raw) {
-                            if legacy_settings.popup_enabled {
-                                legacy_settings.popup_enabled = false;
-                                let migrated = serde_json::to_string(&legacy_settings)
-                                    .map_err(|e| Box::new(OpenOutcome::Other(StorageError::Json(e.to_string()))))?;
-                                tx.execute(
-                                    "UPDATE kv_settings SET json = ?1 WHERE id = 1",
-                                    params![migrated],
-                                )
-                                .map_err(map_sqlite_box)?;
+                        match serde_json::from_str::<AppSettings>(&raw) {
+                            Ok(mut legacy_settings) => {
+                                if legacy_settings.popup_enabled {
+                                    legacy_settings.popup_enabled = false;
+                                    let migrated = serde_json::to_string(&legacy_settings)
+                                        .map_err(|e| Box::new(OpenOutcome::Other(StorageError::Json(e.to_string()))))?;
+                                    tx.execute(
+                                        "UPDATE kv_settings SET json = ?1 WHERE id = 1",
+                                        params![migrated],
+                                    )
+                                    .map_err(map_sqlite_box)?;
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[bcm-storage] v0->v1 kv_settings migration skipped due to malformed JSON ({err}); preserving user_version={user_version}"
+                                );
+                                let _ = save_corrupt_backup_conn(&tx, "kv_settings_v0_migration", &raw)
+                                    .map_err(|be| {
+                                        eprintln!("[bcm-storage] failed to backup malformed v0 kv_settings: {be}");
+                                    });
+                                v0_settings_migration_failed = true;
                             }
                         }
                     }
@@ -490,8 +573,10 @@ impl Storage {
                         "UPDATE watched_traders SET avatar_url = ?1 WHERE portfolio_id = ?2",
                     )?;
                 }
-                tx.execute_batch("PRAGMA user_version = 2;")
-                    .map_err(map_sqlite_box)?;
+                if !v0_settings_migration_failed {
+                    tx.execute_batch("PRAGMA user_version = 2;")
+                        .map_err(map_sqlite_box)?;
+                }
             } else if user_version > CURRENT_SCHEMA_VERSION {
                 eprintln!(
                     "[bcm-storage] warning: database user_version ({user_version}) is newer than current client schema ({CURRENT_SCHEMA_VERSION})"
@@ -545,21 +630,8 @@ impl Storage {
     }
 
     pub fn save_corrupt_backup(&self, key: &str, raw_json: &str) -> Result<(), StorageError> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO corrupt_state_backups (key, raw_json, backed_up_at_ms)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET
-                 raw_json = excluded.raw_json,
-                 backed_up_at_ms = excluded.backed_up_at_ms",
-            params![key, raw_json, now_ms],
-        )
-        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        Ok(())
+        save_corrupt_backup_conn(&conn, key, raw_json)
     }
 
     pub fn load_corrupt_backup(&self, key: &str) -> Result<Option<String>, StorageError> {
@@ -3185,6 +3257,102 @@ mod tests {
         assert_eq!(
             wal_len_after_drop, 0,
             "Drop for Storage must truncate WAL when uncontended"
+        );
+    }
+
+    #[test]
+    fn test_save_corrupt_backup_preserves_prior_backup_without_overwriting() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("backups.sqlite3");
+        let store = Storage::open(&db_path, platform_cipher_for_db(&db_path).expect("cipher"))
+            .expect("open");
+
+        store
+            .save_corrupt_backup("kv_settings", r#"{"first":"keep-me"}"#)
+            .expect("first backup");
+        store
+            .save_corrupt_backup("kv_settings", r#"{"second":"preserve-history"}"#)
+            .expect("second backup");
+
+        assert_eq!(
+            store.load_corrupt_backup("kv_settings").expect("load first"),
+            Some(r#"{"first":"keep-me"}"#.to_string()),
+            "second corruption must NEVER overwrite initial backup under key 'kv_settings'"
+        );
+        let conn = store.lock_conn().expect("lock");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM corrupt_state_backups WHERE key LIKE 'kv_settings%'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count backups");
+        assert_eq!(count, 2, "both corrupt backups must be retained");
+    }
+
+    #[test]
+    fn test_v0_migration_malformed_kv_settings_backs_up_and_does_not_bump_user_version() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("v0_bad_settings.sqlite3");
+        {
+            let conn = Connection::open(&db_path).expect("raw open");
+            conn.execute_batch(
+                "
+                CREATE TABLE kv_settings (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL);
+                INSERT INTO kv_settings (id, json) VALUES (1, '{corrupt-v0-settings');
+                PRAGMA user_version = 0;
+                ",
+            )
+            .expect("seed v0 bad settings");
+        }
+
+        let store = Storage::open(&db_path, platform_cipher_for_db(&db_path).expect("cipher"))
+            .expect("open must survive malformed v0 kv_settings");
+        let ver: i64 = {
+            let conn = store.lock_conn().expect("lock");
+            conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("read user_version")
+        };
+        assert_eq!(
+            ver, 0,
+            "failed v0->v1 kv_settings migration must NOT falsely mark user_version >= 1"
+        );
+        let backup = store
+            .load_corrupt_backup("kv_settings_v0_migration")
+            .expect("load migration backup");
+        assert_eq!(backup, Some("{corrupt-v0-settings".to_string()));
+    }
+
+    #[test]
+    fn test_quarantine_corrupt_db_files_rolls_back_when_sidecar_quarantine_fails() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("torn.sqlite3");
+        let wal_path = sqlite_sidecar_path(&db_path, "-wal");
+        std::fs::write(&db_path, b"corrupt-main").expect("write db");
+        std::fs::write(&wal_path, b"corrupt-wal").expect("write wal");
+
+        let fixed_ts: u128 = 1_700_000_000_000;
+        for seq in 0_u32..32 {
+            let suffix = if seq == 0 {
+                format!(".corrupt.{fixed_ts}")
+            } else {
+                format!(".corrupt.{fixed_ts}.{seq}")
+            };
+            let blocker = sqlite_sidecar_path(&wal_path, &suffix);
+            std::fs::write(&blocker, b"busy").expect("write blocker");
+        }
+
+        let err = quarantine_corrupt_db_files_at(&db_path, fixed_ts)
+            .expect_err("must fail when -wal cannot be quarantined");
+        assert!(err.to_string().contains("quarantine"));
+        assert!(
+            db_path.exists() && wal_path.exists(),
+            "failed sidecar quarantine must roll back main db_path instead of leaving orphaned -wal"
+        );
+        let main_backup = sqlite_sidecar_path(&db_path, &format!(".corrupt.{fixed_ts}"));
+        assert!(
+            !main_backup.exists(),
+            "rolled-back main backup file must not remain behind"
         );
     }
 }

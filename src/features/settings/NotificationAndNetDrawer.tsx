@@ -107,8 +107,10 @@ interface DrawerProps {
   settings: AppSettings;
   settingsReady?: boolean;
   settingsLoadError?: string | null;
+  settingsTempUnlocked?: boolean;
   onRetryLoadSettings?: () => void;
   onUnlockDefaultSettings?: () => void;
+  onConfirmOverwriteDefaultSettings?: () => Promise<void>;
   dbDegraded?: boolean;
   dbErrorSummary?: string | null;
   onRetryOpenDb?: () => void;
@@ -149,8 +151,10 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
   settings,
   settingsReady = true,
   settingsLoadError = null,
+  settingsTempUnlocked = false,
   onRetryLoadSettings,
   onUnlockDefaultSettings,
+  onConfirmOverwriteDefaultSettings,
   dbDegraded = false,
   dbErrorSummary = null,
   onRetryOpenDb,
@@ -1265,6 +1269,51 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 </button>
               </div>
             )}
+          </div>
+        )}
+        {settingsTempUnlocked && (
+          <div
+            role="alert"
+            style={{
+              margin: '12px 18px 0',
+              padding: '10px 12px',
+              borderRadius: 6,
+              background: 'rgba(252, 213, 53, 0.12)',
+              border: '1px solid var(--color-PrimaryYellow)',
+              color: 'var(--color-PrimaryYellow)',
+              fontSize: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div>
+              当前处于临时默认配置浏览态（未成功读取磁盘原配置），为防误覆写真实设置已禁止自动落盘。
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {onRetryLoadSettings && (
+                <button type="button" className="bn-tiny-btn" onClick={onRetryLoadSettings}>
+                  重试读取
+                </button>
+              )}
+              {onConfirmOverwriteDefaultSettings && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => {
+                    void onConfirmOverwriteDefaultSettings()
+                      .then(() => {
+                        setFeedbackMsg('已确认将当前默认配置写入本地磁盘');
+                      })
+                      .catch((err) => {
+                        setFeedbackMsg(`覆盖写入失败：${formatUserErrorZh(err)}`);
+                      });
+                  }}
+                >
+                  确认覆盖磁盘配置
+                </button>
+              )}
+            </div>
           </div>
         )}
         {!settingsReady && (

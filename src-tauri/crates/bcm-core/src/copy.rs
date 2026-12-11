@@ -1,10 +1,12 @@
-use crate::{AlertCategory, AlertEvent, AlertSeverity};
+use crate::{
+    deserialize_unit_enum_with_fallback, AlertCategory, AlertEvent, AlertSeverity,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 #[cfg(feature = "ts-export")]
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum WatchTier {
@@ -13,13 +15,38 @@ pub enum WatchTier {
     StandardSilent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+impl<'de> Deserialize<'de> for WatchTier {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[
+                ("VipSubSecond", Self::VipSubSecond),
+                ("StandardSilent", Self::StandardSilent),
+            ],
+            Self::StandardSilent,
+            "WatchTier",
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum PortfolioStatus {
     #[default]
     Active,
     Closed,
+}
+
+impl<'de> Deserialize<'de> for PortfolioStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[("Active", Self::Active), ("Closed", Self::Closed)],
+            Self::Active,
+            "PortfolioStatus",
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
@@ -100,7 +127,7 @@ pub struct ThreeTierLeverage {
     pub effective_leverage: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(TS))]
 #[cfg_attr(feature = "ts-export", ts(export))]
 pub enum TimelineActionKind {
@@ -110,6 +137,23 @@ pub enum TimelineActionKind {
     ReduceTakeProfit,
     ReduceStopLoss,
     FullClose,
+}
+
+impl<'de> Deserialize<'de> for TimelineActionKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_unit_enum_with_fallback(
+            deserializer,
+            &[
+                ("OpenEntry", Self::OpenEntry),
+                ("AddPosition", Self::AddPosition),
+                ("ReduceTakeProfit", Self::ReduceTakeProfit),
+                ("ReduceStopLoss", Self::ReduceStopLoss),
+                ("FullClose", Self::FullClose),
+            ],
+            Self::OpenEntry,
+            "TimelineActionKind",
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
