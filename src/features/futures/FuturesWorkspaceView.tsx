@@ -1270,10 +1270,11 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
         <div
           className="num"
           style={{
-            height: 36,
-            padding: '0 12px',
+            minHeight: 36,
+            padding: '4px 12px',
             display: 'flex',
             alignItems: 'center',
+            flexWrap: 'wrap',
             gap: 8,
             fontSize: 17,
             fontWeight: 700,
@@ -1289,7 +1290,15 @@ const MemoOrderBookColumn = memo(function MemoOrderBookColumn({
         >
           {refPrice > 0 ? formatByPrecision(refPrice, symbolSpec.price_precision) : '--'}
           {askRows.length === 0 && bidRows.length === 0 && !showOrderBookError && (
-            <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--color-TertiaryText)', marginLeft: 'auto' }}>
+            <span
+              style={{
+                fontSize: 11,
+                fontWeight: 400,
+                color: 'var(--color-TertiaryText)',
+                marginLeft: 'auto',
+                minWidth: 0,
+              }}
+            >
               等待 {activeSymbolNorm} 实时盘口深度...
             </span>
           )}
@@ -6845,9 +6854,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 8,
               }}
             >
-              <span>{symbolInputError}</span>
+              <span style={{ flex: '1 1 200px', minWidth: 0, overflowWrap: 'anywhere' }}>
+                {symbolInputError}
+              </span>
               <button
                 type="button"
                 className="bn-tiny-btn"
@@ -6873,11 +6886,11 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 flexWrap: 'wrap',
               }}
             >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: '1 1 200px', minWidth: 0, overflowWrap: 'anywhere' }}>
                 {chartError && <span>K 线与盘口拉取失败: {chartError}</span>}
                 {activeDerivError && <span>衍生品资金费率/OI 刷新失败: {activeDerivError}</span>}
               </div>
-              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className="bn-tiny-btn"
@@ -6914,10 +6927,13 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
+                flexWrap: 'wrap',
                 gap: 8,
               }}
             >
-              <span>行情数据已陈旧（最新刷新失败：{staleChartWarning}，当前展示为历史缓存）</span>
+              <span style={{ flex: '1 1 200px', minWidth: 0, overflowWrap: 'anywhere' }}>
+                行情数据已陈旧（最新刷新失败：{staleChartWarning}，当前展示为历史缓存）
+              </span>
               <button
                 type="button"
                 className="bn-tiny-btn"
@@ -7492,31 +7508,38 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
                     traderOverlayLines.map((line) => (
                       <span
                         key={`${line.portfolioId}-${line.pos.symbol}-${line.pos.side}`}
-                        className="micro-badge num"
+                        className="micro-badge f-trader-overlay-badge num"
                         style={{
                           border: `1px solid ${line.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)'}`,
                         }}
                       >
-                        <b>[{line.nickname}]</b>
+                        <b style={{ maxWidth: '100%', overflowWrap: 'anywhere' }}>[{line.nickname}]</b>
                         {line.isTemporaryBenchmark && (
-                          <span style={{ color: 'var(--color-PrimaryYellow)' }}> · 临时对标</span>
-                        )}{' '}
-                        <span style={{ color: line.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+                          <span style={{ color: 'var(--color-PrimaryYellow)', whiteSpace: 'nowrap' }}>
+                            · 临时对标
+                          </span>
+                        )}
+                        <span
+                          style={{
+                            color: line.pos.side === 'Long' ? 'var(--color-Buy)' : 'var(--color-Sell)',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
                           {line.pos.side === 'Long' ? '做多' : '做空'}{' '}
                           {line.pos.leverage
                             ? `${line.pos.leverage_inferred ? '~' : ''}${line.pos.leverage}x`
                             : '全仓'}
-                        </span>{' '}
-                        · 均价 {formatByPrecision(line.pos.entry_price, symbolSpec.price_precision)}
+                        </span>
+                        <span style={{ whiteSpace: 'nowrap' }}>
+                          · 均价 {formatByPrecision(line.pos.entry_price, symbolSpec.price_precision)}
+                        </span>
                         {line.isHighRiskInfiniteLev ? (
-                          <span style={{ color: 'var(--color-Sell)' }}>
-                            {' '}
+                          <span style={{ color: 'var(--color-Sell)', whiteSpace: 'nowrap' }}>
                             · 高危 (∞) 近强平
                           </span>
                         ) : (
                           line.liqPrice !== null && (
-                            <span style={{ color: 'var(--color-EmphasizeText)' }}>
-                              {' '}
+                            <span style={{ color: 'var(--color-EmphasizeText)', whiteSpace: 'nowrap' }}>
                               · 强平估算 {formatByPrecision(line.liqPrice, symbolSpec.price_precision)}
                             </span>
                           )

@@ -390,6 +390,18 @@ body[data-section]:not([data-section='futures']) {
   gap: 4px 6px;
 }
 
+.f-trader-overlay-badge {
+  height: auto;
+  min-height: 20px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 6px;
+  flex-wrap: wrap;
+  white-space: normal;
+  flex-shrink: 1;
+  line-height: 1.35;
+}
+
 .f-sizer-row {
   display: flex;
   flex-wrap: wrap;
@@ -1294,16 +1306,20 @@ html.bn-drawer-open body {
   }
   .sym-header-pair {
     flex: 1 1 100%;
+    flex-wrap: wrap;
     gap: 6px;
     min-width: 0;
   }
   .sym-header-pair select {
-    flex-shrink: 0;
-    max-width: none;
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: min(168px, 100%);
+    text-overflow: ellipsis;
   }
   .sym-header-search-form {
-    flex: 1;
+    flex: 1 1 120px;
     min-width: 0;
+    max-width: 100%;
     justify-content: flex-end;
   }
   .sym-header-search-input {

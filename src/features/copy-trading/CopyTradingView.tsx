@@ -201,7 +201,7 @@ const PRESET_TRADERS = [
 function MiniDualSparkline({ points }: { points: SparklinePoint[] }) {
   const finitePoints = points.filter((p) => Number.isFinite(p.value));
   if (finitePoints.length < 2) {
-    return <div style={{ width: 92, height: 48 }} />;
+    return <div style={{ width: 92, height: 48, flexShrink: 0 }} />;
   }
   let minV = 0;
   let maxV = 0;
@@ -1255,8 +1255,8 @@ export const CopyTradingView = memo(function CopyTradingView({
         </div>
 
         <div className="ct-card-bottom">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <div style={{ minWidth: 0, flex: '1 1 auto' }}>
               <div style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
                 收益率 ({formatTimeRangeZh(cardTimeRange)})
               </div>
@@ -1270,11 +1270,12 @@ export const CopyTradingView = memo(function CopyTradingView({
                       : 'var(--color-Sell)'
                     : 'var(--color-SecondaryText)',
                   lineHeight: '24px',
+                  overflowWrap: 'anywhere',
                 }}
               >
                 {roiText}
               </div>
-              <div style={{ color: 'var(--color-SecondaryText)', fontSize: 11 }}>
+              <div style={{ color: 'var(--color-SecondaryText)', fontSize: 11, overflowWrap: 'anywhere' }}>
                 净盈亏 {pnlText}
               </div>
             </div>
@@ -1323,10 +1324,13 @@ export const CopyTradingView = memo(function CopyTradingView({
             </div>
           </div>
 
-          <div className="ct-card-actions" onClick={(e) => e.stopPropagation()}>
+          <div
+            className={`ct-card-actions${isWatched && confirmUnwatchPid === card.portfolio_id ? ' is-confirming' : ''}`}
+            onClick={(e) => e.stopPropagation()}
+          >
             {isWatched && confirmUnwatchPid === card.portfolio_id ? (
               <div
-                style={{ display: 'flex', gap: 4 }}
+                style={{ display: 'flex', gap: 6, flexWrap: 'wrap', minWidth: 0 }}
                 onKeyDown={(e) => {
                   if (pendingCardWatchPids[card.portfolio_id] || isImeComposing(e)) return;
                   if (e.key === 'Escape') {
@@ -1344,6 +1348,8 @@ export const CopyTradingView = memo(function CopyTradingView({
                   style={{
                     height: 34,
                     flex: 1,
+                    minWidth: 0,
+                    padding: '0 8px',
                     fontWeight: 600,
                     ...(pendingCardWatchPids[card.portfolio_id]
                       ? {}
@@ -1780,13 +1786,13 @@ export const CopyTradingView = memo(function CopyTradingView({
                       <div className="ct-skeleton-line" style={{ width: 52, height: 16 }} />
                     </div>
                     <div className="ct-card-bottom">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <div style={{ display: 'grid', gap: 6 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <div style={{ display: 'grid', gap: 6, minWidth: 0 }}>
                           <div className="ct-skeleton-line" style={{ width: 68, height: 11 }} />
                           <div className="ct-skeleton-line" style={{ width: 96, height: 24 }} />
                           <div className="ct-skeleton-line" style={{ width: 78, height: 11 }} />
                         </div>
-                        <div className="ct-skeleton-line" style={{ width: 92, height: 42 }} />
+                        <div className="ct-skeleton-line" style={{ width: 92, height: 42, flexShrink: 0 }} />
                       </div>
                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 6, paddingTop: 10, borderTop: '1px solid var(--color-LineSubtle)' }}>
                         <div className="ct-skeleton-line" style={{ height: 28 }} />

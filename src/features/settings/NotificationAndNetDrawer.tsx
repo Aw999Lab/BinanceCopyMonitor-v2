@@ -1706,8 +1706,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     gap: 8,
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                    <span style={{ fontWeight: 700, fontSize: 12 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ fontWeight: 700, fontSize: 12, minWidth: 0 }}>
                       安卓通知权限与后台持续监控（Android {mobileStatus.sdkInt >= 33 ? '13+' : '系统'}）
                     </span>
                     <span
@@ -2592,11 +2592,12 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
+                  flexWrap: 'wrap',
                   gap: 10,
                   marginBottom: 10,
                 }}
               >
-                <span style={{ fontWeight: 700 }}>节点健康度与实时延迟</span>
+                <span style={{ fontWeight: 700, minWidth: 0 }}>节点健康度与实时延迟</span>
                 <button
                   type="button"
                   className="bn-btn-yellow"
@@ -2655,7 +2656,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                       <th className="bn-net-col-status">状态</th>
                       <th
                         className="bn-net-col-latency"
-                        style={{ whiteSpace: 'nowrap', textAlign: 'right', minWidth: 82 }}
+                        style={{ whiteSpace: 'nowrap', textAlign: 'right' }}
                       >
                         延迟
                       </th>
@@ -2705,7 +2706,6 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                           style={{
                             whiteSpace: 'nowrap',
                             textAlign: 'right',
-                            minWidth: 82,
                             fontVariantNumeric: 'tabular-nums',
                           }}
                         >
@@ -2902,8 +2902,8 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                 gap: 12,
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                <div style={{ fontWeight: 700, fontSize: 14 }}>应用内安全签名在线更新</div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ fontWeight: 700, fontSize: 14, minWidth: 0 }}>应用内安全签名在线更新</div>
                 <span
                   style={{
                     background: 'rgba(14, 203, 129, 0.14)',
@@ -2912,6 +2912,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                     borderRadius: 4,
                     fontSize: 11,
                     fontWeight: 600,
+                    whiteSpace: 'nowrap',
                   }}
                 >
                   当前版本 {displayVersion ? `v${displayVersion}` : '未获取'}
@@ -2948,7 +2949,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <div style={{ fontWeight: 700, color: 'var(--color-PrimaryYellow)', fontSize: 13 }}>
+                    <div style={{ fontWeight: 700, color: 'var(--color-PrimaryYellow)', fontSize: 13, minWidth: 0 }}>
                       发现新版本 v{updateInfo.latest_version}
                     </div>
                     {isLatestVersionIgnored ? (
@@ -3017,7 +3018,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
 
               {installingUpdate && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6, fontSize: 12 }}>
                     <span style={{ color: 'var(--color-SecondaryText)' }}>正在下载并校验更新包签名...</span>
                     <span className="num" style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 600 }}>
                       {updateProgress?.total_bytes && updateProgress?.percent != null

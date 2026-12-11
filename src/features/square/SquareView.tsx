@@ -1339,12 +1339,27 @@ export const SquareView = memo(function SquareView({
         }}
         className="num"
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '6px 10px',
+            minWidth: 0,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
             <button
               type="button"
               className="bn-tiny-btn"
-              style={{ color: 'var(--color-PrimaryYellow)', fontWeight: 700 }}
+              style={{
+                color: 'var(--color-PrimaryYellow)',
+                fontWeight: 700,
+                maxWidth: '100%',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              }}
               onClick={(ev) => {
                 ev.stopPropagation();
                 onJumpToFuturesChart(fs.symbol);
@@ -1360,7 +1375,7 @@ export const SquareView = memo(function SquareView({
             </span>
           </div>
           {roe !== null && (
-            <b style={{ color: roePositive ? 'var(--color-Buy)' : 'var(--color-Sell)' }}>
+            <b style={{ color: roePositive ? 'var(--color-Buy)' : 'var(--color-Sell)', whiteSpace: 'nowrap' }}>
               {formatSignedPct(roe, 2)}
             </b>
           )}
@@ -1373,6 +1388,7 @@ export const SquareView = memo(function SquareView({
             fontSize: 11,
             color: 'var(--color-SecondaryText)',
             flexWrap: 'wrap',
+            overflowWrap: 'anywhere',
           }}
         >
           {entryPriceText && <span>开仓均价 {entryPriceText}</span>}
@@ -1468,6 +1484,9 @@ export const SquareView = memo(function SquareView({
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '8px 10px',
+          minWidth: 0,
           marginTop: 12,
           color: 'var(--color-TertiaryText)',
           fontSize: 12,
@@ -1925,6 +1944,8 @@ export const SquareView = memo(function SquareView({
                     display: 'flex',
                     justifyContent: 'space-between',
                     alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
                   }}
                   className="num"
                 >
@@ -2715,8 +2736,9 @@ export const SquareView = memo(function SquareView({
           <div
             onClick={(ev) => ev.stopPropagation()}
             style={{
-              maxWidth: '90vw',
-              maxHeight: '90vh',
+              maxWidth: 'min(90vw, 100%)',
+              maxHeight: 'calc(100dvh - 40px - env(safe-area-inset-top) - env(safe-area-inset-bottom))',
+              minHeight: 0,
               display: 'flex',
               flexDirection: 'column',
               alignItems: 'center',
@@ -2726,8 +2748,8 @@ export const SquareView = memo(function SquareView({
             {failedImgUrls[activeLightboxSrc] ? (
               <div
                 style={{
-                  minWidth: 260,
-                  maxWidth: '88vw',
+                  minWidth: 'min(260px, 100%)',
+                  maxWidth: 'min(88vw, 100%)',
                   padding: '32px 24px',
                   borderRadius: 10,
                   background: 'var(--color-CardBg)',
@@ -2735,6 +2757,7 @@ export const SquareView = memo(function SquareView({
                   color: 'var(--color-SecondaryText)',
                   fontSize: 13,
                   textAlign: 'center',
+                  overflowWrap: 'anywhere',
                 }}
               >
                 图片加载失败（可能受网络或防盗链限制）
@@ -2748,14 +2771,24 @@ export const SquareView = memo(function SquareView({
                   setFailedImgUrls((prev) => ({ ...prev, [activeLightboxSrc]: true }))
                 }
                 style={{
-                  maxWidth: '88vw',
-                  maxHeight: '78vh',
+                  maxWidth: 'min(88vw, 100%)',
+                  maxHeight:
+                    'min(78dvh, calc(100dvh - 120px - env(safe-area-inset-top) - env(safe-area-inset-bottom)))',
                   borderRadius: 10,
                   objectFit: 'contain',
                 }}
               />
             )}
-            <div style={{ display: 'flex', gap: 10, alignItems: 'center' }} className="num">
+            <div
+              style={{
+                display: 'flex',
+                gap: 10,
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                justifyContent: 'center',
+              }}
+              className="num"
+            >
               {lightboxCount > 1 && (
                 <button
                   type="button"
