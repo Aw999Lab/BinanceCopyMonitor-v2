@@ -857,9 +857,13 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 activeCopyTraderIdRef.current,
               ),
             );
+          } else if (snapsRes.status === 'rejected') {
+            failedLabels.push('带单员快照缓存');
           }
           if (elfsRes.status === 'fulfilled') {
             setElfAnomalies((prev) => mergeElfAnomalies(elfsRes.value, prev, 120));
+          } else if (elfsRes.status === 'rejected') {
+            failedLabels.push('历史异动记录');
           }
           if (pRulesRes.status === 'fulfilled' && startupPriceRulesSeq === priceRulesSeqRef.current) {
             setPriceRules(pRulesRes.value);
@@ -868,18 +872,26 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
           }
           if (aCfgRes.status === 'fulfilled' && startupAnomalyCfgSeq === anomalyConfigSeqRef.current) {
             setAnomalyConfig(aCfgRes.value);
+          } else if (aCfgRes.status === 'rejected') {
+            failedLabels.push('异动阈值配置');
           }
           if (sqCreatorsRes.status === 'fulfilled' && startupCreatorsSeq === watchedSquareCreatorsSeqRef.current) {
             setWatchedSquareCreators(sqCreatorsRes.value);
+          } else if (sqCreatorsRes.status === 'rejected') {
+            failedLabels.push('广场关注博主');
           }
           if (sqBookmarksRes.status === 'fulfilled' && startupBookmarksSeq === squareBookmarksSeqRef.current) {
             setSquareBookmarks(sqBookmarksRes.value);
+          } else if (sqBookmarksRes.status === 'rejected') {
+            failedLabels.push('广场帖子收藏');
           }
           if (sqCachedRes.status === 'fulfilled') {
             if (sqCachedRes.value.length > 0) {
               squareCacheBootstrappedRef.current = true;
             }
             setCachedSquarePosts((prev) => mergeSquarePosts(prev, sqCachedRes.value, 60));
+          } else if (sqCachedRes.status === 'rejected') {
+            failedLabels.push('广场缓存动态');
           }
           if (cachedLobbyRes.status === 'fulfilled' && cachedLobbyRes.value) {
             const warmPage = cachedLobbyRes.value;
@@ -888,6 +900,8 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
                 ? { page: warmPage, updatedAtMs: 0 }
                 : (prev ?? { page: warmPage, updatedAtMs: 0 }),
             );
+          } else if (cachedLobbyRes.status === 'rejected') {
+            failedLabels.push('带单大厅缓存');
           }
           setPartialLoadWarnings(failedLabels);
         },
@@ -2040,6 +2054,10 @@ function MainTerminalApp({ bridge: rawBridge }: { bridge: BcmBridge }) {
       await handleSaveSettings({ ...cur, popup_enabled: true });
     } catch (err) {
       console.warn('[bcm] enable popup failed:', err);
+      if (!isMountedRef.current) return;
+      setThemePersistWarning(
+        `开启桌面信号弹窗失败：${formatUserErrorZh(err, { proxyMode: cur.proxy_mode })}`,
+      );
     }
   }, [handleSaveSettings]);
   const handleCacheStrategyUpdate = useCallback((next: StrategyViewCache) => {

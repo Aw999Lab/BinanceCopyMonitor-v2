@@ -3776,7 +3776,7 @@ impl AppCoreState {
             .filter(|s| !s.is_empty())
             .map(|s| {
                 if s.len() > 128 || s.chars().any(char::is_control) {
-                    Err("last_seen_post_id 格式无效".to_string())
+                    Err("最近已读帖子编号长度不得超过 128 个字符且不可包含控制字符".to_string())
                 } else {
                     Ok(s.to_string())
                 }
@@ -13197,6 +13197,29 @@ mod tests {
                 .android_bg_keepalive_enabled,
             Some(true),
             "cache must remain at last successfully persisted value on DB write error"
+        );
+    }
+
+    #[test]
+    fn test_upsert_watched_square_creator_rejects_invalid_last_seen_without_internal_field_name() {
+        let state = AppCoreState::new_in_memory().expect("in-memory app state");
+        let rec = WatchedSquareCreatorRecord {
+            author_id: "uid-1".into(),
+            username: "tester".into(),
+            author_name: "测试博主".into(),
+            avatar_url: None,
+            alerts_enabled: true,
+            phone_call_enabled: false,
+            last_seen_post_id: Some("x".repeat(129)),
+            last_seen_post_ts: None,
+            added_at_ms: 1_000,
+        };
+        let err = state
+            .upsert_watched_square_creator_sync(&rec)
+            .expect_err("overlong last_seen_post_id must fail");
+        assert!(
+            !err.contains("last_seen_post_id"),
+            "must not expose internal field name: {err}"
         );
     }
 }

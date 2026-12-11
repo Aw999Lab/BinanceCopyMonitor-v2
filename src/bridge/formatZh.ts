@@ -106,7 +106,12 @@ export function formatUserErrorZh(
     normalized.startsWith('Testnet 连通失败:') ||
     normalized.startsWith('Testnet 连通失败：') ||
     normalized.startsWith('Testnet 请求失败:') ||
-    normalized.startsWith('Testnet 请求失败：');
+    normalized.startsWith('Testnet 请求失败：') ||
+    normalized.startsWith('Testnet 校时请求失败:') ||
+    normalized.startsWith('Testnet 校时请求失败：') ||
+    normalized.startsWith('Testnet 校时响应解析失败:') ||
+    normalized.startsWith('Testnet 校时响应解析失败：') ||
+    normalized.startsWith('Testnet 校时 HTTP ');
   const isCoinGlassError = normalized.startsWith('CoinGlass ');
 
   const inferredSource: ErrorSourceKind =
@@ -307,7 +312,12 @@ export function formatUserErrorZh(
     }
     if (
       innerLower.includes('missing data.') ||
+      innerLower.includes('missing data array') ||
       innerLower.includes('expected array from') ||
+      innerLower.includes('expected servertime from') ||
+      innerLower.includes('expected symbols array from') ||
+      innerLower.includes('empty symbol specs in') ||
+      innerLower.includes('missing premiumindex snapshot') ||
       innerLower.includes('no valid tickers returned')
     ) {
       return '币安接口返回数据结构异常（缺少必要字段），请稍后重试或切换代理节点';
@@ -337,6 +347,31 @@ export function formatUserErrorZh(
         ? `请求参数不被接口接受（错误码 ${codeMatch[1]}），请检查输入内容是否合法`
         : '请求参数不被接口接受，请检查输入内容是否合法';
     }
+  }
+
+  if (
+    normalized.startsWith('Testnet 校时请求失败:') ||
+    normalized.startsWith('Testnet 校时请求失败：')
+  ) {
+    const inner = normalized.replace(/^Testnet 校时请求失败[:：]\s*/, '').trim();
+    const translated = formatUserErrorZh(inner, options);
+    return translated !== inner
+      ? `Testnet 校时请求失败：${translated}`
+      : 'Testnet 校时请求失败，请检查本机网络或代理配置';
+  }
+
+  if (normalized.startsWith('Testnet 校时 HTTP ')) {
+    const status = normalized.match(/HTTP\s+(\d{3})/i)?.[1];
+    return status
+      ? `Testnet 校时服务异常（HTTP ${status}），请稍后重试`
+      : 'Testnet 校时服务异常，请稍后重试';
+  }
+
+  if (
+    normalized.startsWith('Testnet 校时响应解析失败:') ||
+    normalized.startsWith('Testnet 校时响应解析失败：')
+  ) {
+    return 'Testnet 校时响应格式异常，请稍后重试或检查代理节点';
   }
 
   if (normalized.startsWith('Testnet 请求失败:') || normalized.startsWith('Testnet 请求失败：')) {
@@ -473,9 +508,19 @@ export function formatUserErrorZh(
     if (normalized.includes('返回异常')) {
       const codeMatch = normalized.match(/code\s*=\s*([^\s)]+)/i);
       const codeVal = codeMatch?.[1];
-      return codeVal && codeVal !== '<missing>'
+      return codeVal && codeVal !== '<missing>' && codeVal !== '未知'
         ? `CoinGlass 接口返回业务异常（状态码 ${codeVal}），请核对 API Key 或配额`
         : 'CoinGlass 接口返回业务异常，请核对 API Key 或配额';
+    }
+    if (
+      normalized.startsWith('CoinGlass 请求失败:') ||
+      normalized.startsWith('CoinGlass 请求失败：')
+    ) {
+      const inner = normalized.replace(/^CoinGlass 请求失败[:：]\s*/, '').trim();
+      const translated = formatUserErrorZh(inner, options);
+      return translated !== inner
+        ? `CoinGlass 网络请求失败：${translated}`
+        : 'CoinGlass 网络请求失败，请检查本机网络或代理配置';
     }
   }
 

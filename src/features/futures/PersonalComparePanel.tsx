@@ -155,9 +155,31 @@ export function PersonalComparePanel({
                 border: '1px solid var(--color-Sell)',
                 color: 'var(--color-Sell)',
                 fontSize: 12,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap',
               }}
             >
-              {compareError}
+              <span>{compareError}</span>
+              <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  disabled={comparingPersonal}
+                  onClick={onRunPersonalComparison}
+                >
+                  重试
+                </button>
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={() => onOpenDrawer('network')}
+                >
+                  打开免梯网络
+                </button>
+              </span>
             </div>
           )}
 

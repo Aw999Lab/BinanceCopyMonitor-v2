@@ -361,4 +361,32 @@ describe('formatZh localization helpers (#145)', () => {
 
     expect(formatUserErrorZh('DexScreener 限流 429')).toBe('DexScreener 限流 429');
   });
+
+  it('translates missing payload arrays, serverTime/exchangeInfo, Testnet clock sync, and CoinGlass DNS/unknown code (#569)', () => {
+    expect(
+      formatUserErrorZh('接口返回数据异常：lead-data/positions missing data array'),
+    ).toBe('币安接口返回数据结构异常（缺少必要字段），请稍后重试或切换代理节点');
+
+    expect(
+      formatUserErrorZh('接口返回数据异常：expected serverTime from /fapi/v1/time'),
+    ).toBe('币安接口返回数据结构异常（缺少必要字段），请稍后重试或切换代理节点');
+
+    expect(
+      formatUserErrorZh('接口返回数据异常：expected symbols array from /fapi/v1/exchangeInfo'),
+    ).toBe('币安接口返回数据结构异常（缺少必要字段），请稍后重试或切换代理节点');
+
+    const tnClockErr = formatUserErrorZh('Testnet 校时请求失败: dns error: failed to lookup address');
+    expect(tnClockErr).toContain('Testnet 校时');
+    expect(tnClockErr).not.toContain('dns error');
+    expect(tnClockErr).not.toContain('failed to lookup');
+
+    const cgDnsErr = formatUserErrorZh('CoinGlass 请求失败: dns error: failed to lookup address');
+    expect(cgDnsErr).toContain('CoinGlass');
+    expect(cgDnsErr).not.toContain('dns error');
+    expect(cgDnsErr).not.toContain('failed to lookup');
+
+    const cgUnknownCode = formatUserErrorZh('CoinGlass 接口返回异常 (code=未知): invalid key');
+    expect(cgUnknownCode).toContain('CoinGlass 接口返回业务异常');
+    expect(cgUnknownCode).not.toContain('状态码 未知');
+  });
 });

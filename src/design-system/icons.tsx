@@ -6,6 +6,8 @@ export function BinanceLogoSvg({ size = 24 }: { size?: number }) {
   );
 }
 
+export { CloseIcon } from './CloseIcon';
+
 export function SettingsHexIcon() {
   return (
     <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">

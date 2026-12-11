@@ -149,17 +149,22 @@ impl fmt::Display for TestnetOrderError {
                 stop_error,
                 close_order_id,
                 ..
-            } => write!(
-                f,
-                "Testnet 保护止损单(STOP_MARKET)失败 ({stop_error})，已立即对该标的补偿平仓 (entryId={entry_order_id}, closeId={close_order_id:?})"
-            ),
+            } => {
+                let close_label = close_order_id
+                    .map(|id| format!("，平仓单号 {id}"))
+                    .unwrap_or_default();
+                write!(
+                    f,
+                    "Testnet 保护止损单(STOP_MARKET)失败 ({stop_error})，已立即对该标的补偿平仓（开仓单号 {entry_order_id}{close_label}）"
+                )
+            }
             Self::StopRejectedCompensationFailed {
                 entry_order_id,
                 stop_error,
                 close_error,
             } => write!(
                 f,
-                "Testnet 保护止损单(STOP_MARKET)失败 ({stop_error}) 且补偿平仓失败 ({close_error})，请立即人工检查裸奔持仓 (entryId={entry_order_id})"
+                "Testnet 保护止损单(STOP_MARKET)失败 ({stop_error}) 且补偿平仓失败 ({close_error})，请立即人工检查裸奔持仓（开仓单号 {entry_order_id}）"
             ),
         }
     }
@@ -3656,5 +3661,39 @@ mod tests {
             !tp_err.contains("alice") && !tp_err.contains("secretPath") && !tp_err.contains('{'),
             "missing TAKE_PROFIT_MARKET orderId must not dump raw JSON: {tp_err}"
         );
+    }
+
+    #[test]
+    fn test_testnet_order_error_display_avoids_rust_debug_or_english_ids() {
+        let compensated = TestnetOrderError::StopRejectedCompensated {
+            entry_order_id: 1001,
+            stop_error: "trigger price invalid".into(),
+            close_order_id: Some(1002),
+            close_avg_price: None,
+        };
+        let msg = compensated.to_string();
+        assert!(!msg.contains("Some("), "must not expose Rust Debug Some(): {msg}");
+        assert!(!msg.contains("entryId="), "must not expose English entryId=: {msg}");
+        assert!(!msg.contains("closeId="), "must not expose English closeId=: {msg}");
+        assert!(msg.contains("1001") && msg.contains("1002"), "{msg}");
+
+        let compensated_none = TestnetOrderError::StopRejectedCompensated {
+            entry_order_id: 2001,
+            stop_error: "stop rejected".into(),
+            close_order_id: None,
+            close_avg_price: None,
+        };
+        let msg_none = compensated_none.to_string();
+        assert!(!msg_none.contains("None"), "must not expose Rust Debug None: {msg_none}");
+        assert!(msg_none.contains("2001"), "{msg_none}");
+
+        let failed = TestnetOrderError::StopRejectedCompensationFailed {
+            entry_order_id: 3001,
+            stop_error: "stop err".into(),
+            close_error: "close err".into(),
+        };
+        let msg_failed = failed.to_string();
+        assert!(!msg_failed.contains("entryId="), "{msg_failed}");
+        assert!(msg_failed.contains("3001"), "{msg_failed}");
     }
 }

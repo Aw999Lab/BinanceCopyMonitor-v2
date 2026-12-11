@@ -70,21 +70,36 @@ interface CopyTradingProps {
 function LeadDetailLoadingSkeleton({
   onBack,
   focusOnMount = false,
+  backBtnRef: externalBackBtnRef,
+  errorText = null,
+  isEmptyFallback = false,
+  onRetry,
+  onOpenNetworkSettings,
 }: {
   onBack: () => void;
   focusOnMount?: boolean;
+  backBtnRef?: { current: HTMLButtonElement | null };
+  errorText?: string | null;
+  isEmptyFallback?: boolean;
+  onRetry?: () => void;
+  onOpenNetworkSettings?: () => void;
 }) {
-  const backBtnRef = useRef<HTMLButtonElement | null>(null);
+  const internalBackBtnRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
     if (focusOnMount) {
-      backBtnRef.current?.focus({ preventScroll: true });
+      internalBackBtnRef.current?.focus({ preventScroll: true });
     }
   }, [focusOnMount]);
 
   return (
     <main className="ct-container">
       <button
-        ref={backBtnRef}
+        ref={(el) => {
+          internalBackBtnRef.current = el;
+          if (externalBackBtnRef) {
+            externalBackBtnRef.current = el;
+          }
+        }}
         type="button"
         data-testid="ct-back-to-list"
         className="bn-btn-gray"
@@ -92,50 +107,85 @@ function LeadDetailLoadingSkeleton({
       >
         ← 返回带单列表
       </button>
-      <div
-        role="status"
-        className="ct-loading-banner"
-        style={{ marginTop: 16, display: 'flex', alignItems: 'center', gap: 8 }}
-      >
-        <svg
-          className="bn-btn-spinner"
-          width="14"
-          height="14"
-          viewBox="0 0 16 16"
-          fill="none"
-          aria-hidden="true"
+      {errorText || isEmptyFallback ? (
+        <div
+          role="alert"
+          className="ct-error-banner"
+          style={{
+            marginTop: 16,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            flexWrap: 'wrap',
+          }}
         >
-          <circle cx="8" cy="8" r="6" stroke="currentColor" strokeOpacity="0.28" strokeWidth="2" />
-          <path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-        </svg>
-        <span>正在穿透回放近 60 天成交与历史仓位记录...</span>
-      </div>
-      <div className="ld-card" style={{ marginTop: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
-          <div className="ct-skeleton-line" style={{ width: 64, height: 64, borderRadius: '50%' }} />
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div className="ct-skeleton-line" style={{ width: 160, height: 22 }} />
-            <div className="ct-skeleton-line" style={{ width: 240, height: 14 }} />
+          <span>
+            {errorText
+              ? `获取带单主页失败：${errorText}`
+              : '暂未加载到该带单员主页数据，请重试或返回列表'}
+          </span>
+          <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            {onRetry && (
+              <button type="button" className="bn-tiny-btn" onClick={onRetry}>
+                重试加载
+              </button>
+            )}
+            {onOpenNetworkSettings && (
+              <button type="button" className="bn-tiny-btn" onClick={onOpenNetworkSettings}>
+                打开免梯网络
+              </button>
+            )}
+          </span>
+        </div>
+      ) : (
+        <>
+          <div
+            role="status"
+            className="ct-loading-banner"
+            style={{ marginTop: 16, display: 'flex', alignItems: 'center', gap: 8 }}
+          >
+            <svg
+              className="bn-btn-spinner"
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <circle cx="8" cy="8" r="6" stroke="currentColor" strokeOpacity="0.28" strokeWidth="2" />
+              <path d="M14 8a6 6 0 0 0-6-6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+            <span>正在穿透回放近 60 天成交与历史仓位记录...</span>
           </div>
-        </div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 210 }}>
-          <div className="ct-skeleton-line" style={{ width: 210, height: 34 }} />
-          <div className="ct-skeleton-line" style={{ width: 210, height: 34 }} />
-        </div>
-      </div>
-      <div className="ld-grid">
-        <div className="ld-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <div className="ct-skeleton-line" style={{ width: 110, height: 20 }} />
-          <div className="ct-skeleton-line" style={{ width: '100%', height: 52 }} />
-          <div className="ct-skeleton-line" style={{ width: '100%', height: 18 }} />
-          <div className="ct-skeleton-line" style={{ width: '100%', height: 18 }} />
-          <div className="ct-skeleton-line" style={{ width: '85%', height: 18 }} />
-        </div>
-        <div className="ld-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          <div className="ct-skeleton-line" style={{ width: 140, height: 20 }} />
-          <div className="ct-skeleton-line" style={{ width: '100%', height: 180 }} />
-        </div>
-      </div>
+          <div className="ld-card" style={{ marginTop: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+              <div className="ct-skeleton-line" style={{ width: 64, height: 64, borderRadius: '50%' }} />
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="ct-skeleton-line" style={{ width: 160, height: 22 }} />
+                <div className="ct-skeleton-line" style={{ width: 240, height: 14 }} />
+              </div>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 210 }}>
+              <div className="ct-skeleton-line" style={{ width: 210, height: 34 }} />
+              <div className="ct-skeleton-line" style={{ width: 210, height: 34 }} />
+            </div>
+          </div>
+          <div className="ld-grid">
+            <div className="ld-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div className="ct-skeleton-line" style={{ width: 110, height: 20 }} />
+              <div className="ct-skeleton-line" style={{ width: '100%', height: 52 }} />
+              <div className="ct-skeleton-line" style={{ width: '100%', height: 18 }} />
+              <div className="ct-skeleton-line" style={{ width: '100%', height: 18 }} />
+              <div className="ct-skeleton-line" style={{ width: '85%', height: 18 }} />
+            </div>
+            <div className="ld-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div className="ct-skeleton-line" style={{ width: 140, height: 20 }} />
+              <div className="ct-skeleton-line" style={{ width: '100%', height: 180 }} />
+            </div>
+          </div>
+        </>
+      )}
     </main>
   );
 }
@@ -264,6 +314,7 @@ export const CopyTradingView = memo(function CopyTradingView({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailFocusSeq, setDetailFocusSeq] = useState(0);
   const [detailRange, setDetailRange] = useState('30D');
+  const [failedDetailRange, setFailedDetailRange] = useState<string | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [removingPids, setRemovingPids] = useState<Record<string, boolean>>({});
@@ -665,6 +716,7 @@ export const CopyTradingView = memo(function CopyTradingView({
     onActiveTraderChangeRef.current?.(null);
     setSelectedId(null);
     setDetailRange('30D');
+    setFailedDetailRange(null);
     setLoadingDetail(false);
     setDetailError(null);
   };
@@ -729,11 +781,13 @@ export const CopyTradingView = memo(function CopyTradingView({
     setWatchedActionError(null);
     setSelectedId(portfolioId);
     setDetailRange(range);
+    setFailedDetailRange(null);
     setLoadingDetail(true);
     setDetailError(null);
     try {
       const snap = await bridge.getTraderSnapshot(portfolioId, range);
       if (seq !== detailReqSeqRef.current) return;
+      setFailedDetailRange(null);
       const existingBeforeMerge = cachedSnapshotsRef.current[portfolioId];
       onCacheSnapshot(snap);
       if (
@@ -752,6 +806,9 @@ export const CopyTradingView = memo(function CopyTradingView({
       const cached = cachedSnapshotsRef.current[portfolioId];
       if (cached && cached.time_range && cached.time_range !== range) {
         setDetailRange(cached.time_range);
+        setFailedDetailRange(range);
+      } else {
+        setFailedDetailRange(null);
       }
       setDetailError(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
     } finally {
@@ -845,117 +902,127 @@ export const CopyTradingView = memo(function CopyTradingView({
     const activeSnap = cachedSnapshots[selectedId];
     const watchedRec = watched.find((w) => w.portfolio_id === selectedId);
 
-    if (loadingDetail && !activeSnap) {
-      return <LeadDetailLoadingSkeleton onBack={handleBackToLobby} focusOnMount={detailFocusSeq > 0} />;
-    }
-
-    if (detailError && !activeSnap) {
+    if (!activeSnap) {
       return (
-        <div className="ct-container">
-          <button
-            ref={detailErrorBackBtnRef}
-            type="button"
-            data-testid="ct-back-to-list"
-            className="bn-btn-gray"
-            onClick={handleBackToLobby}
-          >
-            ← 返回带单列表
-          </button>
-          <div role="alert" style={{ marginTop: 24, color: 'var(--color-Sell)' }}>
-            获取带单主页失败：{detailError}
-          </div>
-        </div>
+        <LeadDetailLoadingSkeleton
+          onBack={handleBackToLobby}
+          focusOnMount={detailFocusSeq > 0}
+          backBtnRef={detailErrorBackBtnRef}
+          errorText={!loadingDetail ? detailError : null}
+          isEmptyFallback={!loadingDetail && !detailError}
+          onRetry={() => void openTraderDetail(selectedId, detailRange)}
+          onOpenNetworkSettings={onOpenNetworkSettings}
+        />
       );
     }
 
-    if (activeSnap) {
-      return (
-        <>
-          {detailError && (
-            <div
-              role="alert"
-              style={{
-                maxWidth: 1248,
-                margin: '12px auto 0',
-                padding: '8px 14px',
-                borderRadius: 8,
-                background: 'var(--color-DepthSellBg)',
-                border: '1px solid var(--color-Sell)',
-                color: 'var(--color-Sell)',
-                fontSize: 12,
-              }}
-            >
-              切换周期刷新失败：{detailError}
-            </div>
-          )}
-          <Suspense
-            fallback={
-              <div
-                ref={(el) => {
-                  if (el && detailFocusSeq > 0) {
-                    el.focus({ preventScroll: true });
-                  }
-                }}
-                tabIndex={-1}
-                className="ct-container"
-                style={{ color: 'var(--color-SecondaryText)', fontSize: 13, outline: 'none' }}
+    return (
+      <>
+        {detailError && (
+          <div
+            role="alert"
+            style={{
+              maxWidth: 1248,
+              margin: '12px auto 0',
+              padding: '8px 14px',
+              borderRadius: 8,
+              background: 'var(--color-DepthSellBg)',
+              border: '1px solid var(--color-Sell)',
+              color: 'var(--color-Sell)',
+              fontSize: 12,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+            }}
+          >
+            <span>切换周期刷新失败：{detailError}</span>
+            <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="bn-tiny-btn"
+                disabled={loadingDetail}
+                onClick={() => void openTraderDetail(selectedId, failedDetailRange ?? detailRange)}
               >
-                正在加载带单员详情面板...
-              </div>
-            }
-          >
-            <LazyLeadTraderDetailView
-              snapshot={activeSnap}
-              timeRange={detailRange}
-              loadingTimeRange={loadingDetail && Boolean(activeSnap.time_range && activeSnap.time_range !== detailRange)}
-              onChangeTimeRange={(nextRange) => {
-                void openTraderDetail(selectedId, nextRange);
-              }}
-              watchedRecord={watchedRec}
-              proxyMode={proxyMode}
-              voicePhoneEnabled={voicePhoneEnabled}
-              onOpenNotifySettings={onOpenNotifySettings}
-              onUpsertWatch={async (tier: WatchTier, phoneEnabled: boolean) => {
-                const mutSeq = ++watchMutationSeqRef.current;
-                try {
-                  const nextList = await bridge.upsertWatchedTrader({
-                    portfolio_id: activeSnap.portfolio_id,
-                    nickname: activeSnap.nickname,
-                    avatar_url: activeSnap.avatar_url,
-                    tier,
-                    alerts_enabled: true,
-                    phone_call_enabled: phoneEnabled,
-                    added_at_ms: watchedRec?.added_at_ms ?? Date.now(),
-                  });
-                  if (mutSeq === watchMutationSeqRef.current) {
-                    onRefreshWatched(nextList);
-                  }
-                } catch (err) {
-                  throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+                重试刷新
+              </button>
+              {onOpenNetworkSettings && (
+                <button
+                  type="button"
+                  className="bn-tiny-btn"
+                  onClick={onOpenNetworkSettings}
+                >
+                  打开免梯网络
+                </button>
+              )}
+            </span>
+          </div>
+        )}
+        <Suspense
+          fallback={
+            <div
+              ref={(el) => {
+                if (el && detailFocusSeq > 0) {
+                  el.focus({ preventScroll: true });
                 }
               }}
-              onRemoveWatch={async () => {
-                const mutSeq = ++watchMutationSeqRef.current;
-                try {
-                  const nextList = await bridge.removeWatchedTrader(activeSnap.portfolio_id);
-                  if (mutSeq === watchMutationSeqRef.current) {
-                    onRefreshWatched(nextList);
-                  }
-                } catch (err) {
-                  throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+              tabIndex={-1}
+              className="ct-container"
+              style={{ color: 'var(--color-SecondaryText)', fontSize: 13, outline: 'none' }}
+            >
+              正在加载带单员详情面板...
+            </div>
+          }
+        >
+          <LazyLeadTraderDetailView
+            snapshot={activeSnap}
+            timeRange={detailRange}
+            loadingTimeRange={loadingDetail && Boolean(activeSnap.time_range && activeSnap.time_range !== detailRange)}
+            onChangeTimeRange={(nextRange) => {
+              void openTraderDetail(selectedId, nextRange);
+            }}
+            watchedRecord={watchedRec}
+            proxyMode={proxyMode}
+            voicePhoneEnabled={voicePhoneEnabled}
+            onOpenNotifySettings={onOpenNotifySettings}
+            onUpsertWatch={async (tier: WatchTier, phoneEnabled: boolean) => {
+              const mutSeq = ++watchMutationSeqRef.current;
+              try {
+                const nextList = await bridge.upsertWatchedTrader({
+                  portfolio_id: activeSnap.portfolio_id,
+                  nickname: activeSnap.nickname,
+                  avatar_url: activeSnap.avatar_url,
+                  tier,
+                  alerts_enabled: true,
+                  phone_call_enabled: phoneEnabled,
+                  added_at_ms: watchedRec?.added_at_ms ?? Date.now(),
+                });
+                if (mutSeq === watchMutationSeqRef.current) {
+                  onRefreshWatched(nextList);
                 }
-              }}
-              onBack={handleBackToLobby}
-              onJumpToFuturesChart={(sym) => onSelectTraderForFutures(activeSnap.portfolio_id, sym)}
-              focusBackSeq={detailFocusSeq}
-            />
-          </Suspense>
-        </>
-      );
-    }
-
-    // Keep detail container mounted if selectedId is active without a cached snapshot yet.
-    return <LeadDetailLoadingSkeleton onBack={handleBackToLobby} focusOnMount={detailFocusSeq > 0} />;
+              } catch (err) {
+                throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+              }
+            }}
+            onRemoveWatch={async () => {
+              const mutSeq = ++watchMutationSeqRef.current;
+              try {
+                const nextList = await bridge.removeWatchedTrader(activeSnap.portfolio_id);
+                if (mutSeq === watchMutationSeqRef.current) {
+                  onRefreshWatched(nextList);
+                }
+              } catch (err) {
+                throw new Error(formatUserErrorZh(err, { proxyMode: proxyModeRef.current }));
+              }
+            }}
+            onBack={handleBackToLobby}
+            onJumpToFuturesChart={(sym) => onSelectTraderForFutures(activeSnap.portfolio_id, sym)}
+            focusBackSeq={detailFocusSeq}
+          />
+        </Suspense>
+      </>
+    );
   }
 
   const handleConfirmUnwatch = async (portfolioId: string) => {
@@ -1991,13 +2058,30 @@ export const CopyTradingView = memo(function CopyTradingView({
                   const isConfirmingRemove = confirmWatchedTabUnwatchPid === w.portfolio_id;
                   return (
                     <tr key={w.portfolio_id}>
-                      <td style={{ whiteSpace: 'nowrap' }}>
+                      <td style={{ whiteSpace: 'nowrap', maxWidth: 200 }}>
                         <button
                           type="button"
                           className="ct-trader-link-btn"
+                          title={displayName}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            maxWidth: '100%',
+                            minWidth: 0,
+                          }}
                           onClick={() => void openTraderDetail(w.portfolio_id, '30D', 'watched')}
                         >
-                          {w.nickname} →
+                          <span
+                            style={{
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              minWidth: 0,
+                            }}
+                          >
+                            {w.nickname}
+                          </span>
+                          <span style={{ flexShrink: 0 }}> →</span>
                         </button>
                       </td>
                       <td style={{ whiteSpace: 'nowrap' }}>
