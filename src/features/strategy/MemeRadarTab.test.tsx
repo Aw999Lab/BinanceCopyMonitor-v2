@@ -495,4 +495,35 @@ describe('MemeRadarTab', () => {
     expect(chainBadge).toBeDefined();
     expect(chainBadge!.style.background).not.toContain('132, 142, 156');
   });
+
+  it('allows max_fdv_usd between 5000 and 9999 aligned with backend min_fdv_usd (#486)', async () => {
+    const user = userEvent.setup();
+    const bridge = makeFakeBridge(makeMemeState());
+    render(<MemeRadarTab bridge={bridge} />);
+
+    const minFdvInput = await screen.findByLabelText('最低 FDV (USD)');
+    const maxFdvInput = screen.getByLabelText('最高 FDV (USD)');
+
+    await user.clear(minFdvInput);
+    await user.type(minFdvInput, '5000');
+    await user.clear(maxFdvInput);
+    await user.type(maxFdvInput, '8000');
+
+    await user.click(screen.getByRole('button', { name: '保存扫链配置' }));
+    await waitFor(() => {
+      expect(bridge.saveMemeSniperConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          min_fdv_usd: 5000,
+          max_fdv_usd: 8000,
+        }),
+      );
+    });
+
+    // Cross-validation minFdv > maxFdv must still be rejected
+    await user.clear(minFdvInput);
+    await user.type(minFdvInput, '9000');
+    await user.click(screen.getByRole('button', { name: '保存扫链配置' }));
+    const errAlert = await screen.findByRole('alert');
+    expect(errAlert).toHaveTextContent('「最低 FDV」不能高于「最高 FDV」');
+  });
 });

@@ -110,6 +110,7 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
         '15m',
         1000,
         expect.objectContaining({ max_leverage: 5, risk_per_trade_pct: 1 }),
+        expect.objectContaining({ bias: 'Neutral' }),
       );
     });
 
@@ -260,6 +261,7 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
         '15m',
         500,
         expect.objectContaining({ max_leverage: 12 }),
+        expect.objectContaining({ bias: 'Neutral' }),
       );
     });
     const captionBeforeUnmount = await screen.findByText(/本次回测生效风控/);
@@ -803,6 +805,47 @@ describe('AutoStrategyView layout parity & beginner UX (#431, #450)', () => {
     const neutralBadge = screen.getByText('托管待启动');
     expect(neutralBadge).toHaveStyle({
       background: 'var(--color-Input)',
+    });
+  });
+
+  it('passes unsaved event_catalyst draft to compareStrategyPresets and updates browser preview mock (#486)', async () => {
+    const user = userEvent.setup();
+    const baseState = await defaultBridge.getStrategyState();
+    const compareStrategyPresets = vi
+      .fn()
+      .mockResolvedValue(await defaultBridge.compareStrategyPresets('BTCUSDT', '15m', 500));
+    const bridge: BcmBridge = {
+      ...defaultBridge,
+      getStrategyState: vi.fn().mockResolvedValue(baseState),
+      getSecretStatus: vi.fn().mockResolvedValue(await defaultBridge.getSecretStatus()),
+      compareStrategyPresets,
+    };
+
+    render(<AutoStrategyView bridge={bridge} />);
+
+    const expandBtn = await screen.findByRole('button', { name: '展开高阶配置' });
+    await user.click(expandBtn);
+
+    const biasSelect = screen.getByLabelText('事件催化剂预期方向');
+    await user.selectOptions(biasSelect, 'Bullish');
+
+    const noteInput = screen.getByLabelText('核心事件催化剂笔记');
+    await user.clear(noteInput);
+    await user.type(noteInput, '  FOMC 降息预期发酵  ');
+
+    await user.click(screen.getByRole('button', { name: '拉取币安实盘 K 线并对比 6 套策略' }));
+
+    await waitFor(() => {
+      expect(compareStrategyPresets).toHaveBeenCalledWith(
+        'BTCUSDT',
+        '15m',
+        500,
+        expect.objectContaining({ max_leverage: 5 }),
+        expect.objectContaining({
+          bias: 'Bullish',
+          catalyst_note: 'FOMC 降息预期发酵',
+        }),
+      );
     });
   });
 });

@@ -1392,42 +1392,105 @@ export function buildDemoBacktestReport(
   interval: string,
   preset: StrategyPreset,
   limit = 500,
+  risk?: import('./types').StrategyRiskConfig,
+  eventCatalyst?: import('./types').EventCatalystConfig,
 ): BacktestReport {
   const now = Date.now();
   const spec = PRESET_FIXTURES[preset];
   const barCount = Math.min(1500, Math.max(80, Math.round(limit)));
   const stepMs = INTERVAL_MS_MAP[interval] ?? 900_000;
   const spanMs = Math.max(1, barCount - 1) * stepMs;
-  let peak = spec.equities[0];
+
+  const initialCap =
+    risk && Number.isFinite(risk.initial_capital_usdt)
+      ? Math.min(10_000_000, Math.max(10, risk.initial_capital_usdt))
+      : 1000;
+  const riskPct =
+    risk && Number.isFinite(risk.risk_per_trade_pct)
+      ? Math.min(5, Math.max(0.25, risk.risk_per_trade_pct))
+      : 1;
+  const riskScale = riskPct / 1;
+  const capScale = initialCap / 1000;
+  const bias = eventCatalyst?.bias ?? 'Neutral';
+  const biasReturnMult =
+    preset === 'EventDrivenAoying'
+      ? bias === 'Bullish'
+        ? 1.18
+        : bias === 'Bearish'
+          ? 0.82
+          : 1
+      : 1;
+  const biasWinAdj =
+    preset === 'EventDrivenAoying'
+      ? bias === 'Bullish'
+        ? 3.5
+        : bias === 'Bearish'
+          ? -3.5
+          : 0
+      : 0;
+  const retMult = riskScale * biasReturnMult;
+  const ddMult = riskScale;
+
+  let peak = initialCap;
   const equity_curve = spec.equities.map((eq, idx) => {
-    peak = Math.max(peak, eq);
-    const dd = peak > 0 ? Number((((peak - eq) / peak) * 100).toFixed(2)) : 0;
+    const baseDelta = eq - 1000;
+    const scaledEq = Number((initialCap + baseDelta * capScale * retMult).toFixed(2));
+    const safeEq = Math.max(1, scaledEq);
+    peak = Math.max(peak, safeEq);
+    const dd = peak > 0 ? Number((((peak - safeEq) / peak) * 100).toFixed(2)) : 0;
     const progress = spec.equities.length <= 1 ? 1 : idx / (spec.equities.length - 1);
     return {
       timestamp_ms: Math.round(now - (1 - progress) * spanMs),
-      equity_usdt: eq,
+      equity_usdt: safeEq,
       drawdown_pct: dd,
     };
   });
 
+  const tradeLev =
+    risk && Number.isFinite(risk.max_leverage)
+      ? Math.round(Math.min(20, Math.max(1, risk.max_leverage)))
+      : preset === 'CompoundRollingExp'
+        ? 15
+        : 5;
+
   const trades: SimulatedTrade[] = spec.samplePnls.map((item, idx) => {
     const openedAt = now - (spec.samplePnls.length - idx) * 7_200_000;
+    const side =
+      preset === 'EventDrivenAoying' && bias !== 'Neutral'
+        ? bias === 'Bullish'
+          ? 'Long'
+          : 'Short'
+        : item.side;
+    const pnlUsdt = Number((item.pnlUsdt * capScale * retMult).toFixed(2));
+    const pnlPct = Number((item.pnlPct * retMult).toFixed(2));
+    const dirSign = side === 'Short' ? -1 : 1;
+    const priceDelta = pnlUsdt >= 0 ? 680 : -320;
     return {
       id: `${preset}-${idx + 1}`,
       symbol,
-      side: item.side,
+      side,
       entry_price: 94800 + idx * 240,
-      exit_price: 94800 + idx * 240 + (item.pnlUsdt >= 0 ? 680 : -320),
-      qty: 0.025,
-      leverage: preset === 'CompoundRollingExp' ? 15 : 5,
-      pnl_usdt: item.pnlUsdt,
-      pnl_pct: item.pnlPct,
-      fee_usdt: 1.45,
+      exit_price: 94800 + idx * 240 + dirSign * priceDelta,
+      qty: Number((0.025 * capScale * riskScale).toFixed(4)),
+      leverage: tradeLev,
+      pnl_usdt: pnlUsdt,
+      pnl_pct: pnlPct,
+      fee_usdt: Number((1.45 * capScale).toFixed(2)),
       close_reason: item.reason,
       opened_at_ms: openedAt,
       closed_at_ms: openedAt + 2_700_000,
     };
   });
+
+  const totalReturnPct = Number((spec.retPct * retMult).toFixed(2));
+  const maxDrawdownPct = Number(
+    Math.min(100, Math.max(0.1, spec.maxDdPct * ddMult)).toFixed(2),
+  );
+  const winRatePct = Number(
+    Math.min(100, Math.max(0, spec.winRatePct + biasWinAdj)).toFixed(2),
+  );
+  const profitFactor = Number((spec.profitFactor * biasReturnMult).toFixed(2));
+  const sharpeRatio = Number((spec.sharpe * biasReturnMult).toFixed(2));
 
   return {
     symbol,
@@ -1436,13 +1499,13 @@ export function buildDemoBacktestReport(
     preset_label: spec.label,
     high_risk: preset === 'CompoundRollingExp',
     bar_count: barCount,
-    initial_capital_usdt: 1000,
-    final_equity_usdt: Number((1000 * (1 + spec.retPct / 100)).toFixed(2)),
-    total_return_pct: spec.retPct,
-    max_drawdown_pct: spec.maxDdPct,
-    win_rate_pct: spec.winRatePct,
-    profit_factor: spec.profitFactor,
-    sharpe_ratio: spec.sharpe,
+    initial_capital_usdt: initialCap,
+    final_equity_usdt: Number((initialCap * (1 + totalReturnPct / 100)).toFixed(2)),
+    total_return_pct: totalReturnPct,
+    max_drawdown_pct: maxDrawdownPct,
+    win_rate_pct: winRatePct,
+    profit_factor: profitFactor,
+    sharpe_ratio: sharpeRatio,
     total_trades: spec.totalTrades,
     liquidation_count: spec.liquidations,
     equity_curve,

@@ -62,7 +62,7 @@ const MEME_FIELD_SPECS: Record<MemeNumField, MemeNumericSpec> = {
   budget: { label: '单笔模拟预算 (USDT)', min: 5, max: 5000 },
   minLiq: { label: '最低流动性 (USD)', min: 3000, max: 5_000_000 },
   minFdv: { label: '最低 FDV (USD)', min: 5000, max: 500_000_000 },
-  maxFdv: { label: '最高 FDV (USD)', min: 10_000, max: 500_000_000 },
+  maxFdv: { label: '最高 FDV (USD)', min: 5000, max: 500_000_000 },
   minScore: { label: '最低金狗评分', min: 30, max: 95, integer: true },
   stopLoss: { label: '硬止损跌幅 (%)', min: 10, max: 80 },
   maxOpen: { label: '最大同时持有数', min: 1, max: 10, integer: true },
