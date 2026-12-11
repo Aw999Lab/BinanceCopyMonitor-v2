@@ -212,7 +212,7 @@ fn resolve_fill_leg_and_is_open(
         ("SHORT", "BUY") => Some((PositionSideLabel::Short, false)),
         (_, "BUY") => {
             if short_qty > 1e-8
-                || fill.total_pnl.abs() > 1e-8
+                || finite_or_zero(fill.total_pnl).abs() > 1e-8
                 || (long_qty <= 1e-8 && both_active_hint == Some(PositionSideLabel::Short))
             {
                 Some((PositionSideLabel::Short, false))
@@ -222,7 +222,7 @@ fn resolve_fill_leg_and_is_open(
         }
         (_, "SELL") => {
             if long_qty > 1e-8
-                || fill.total_pnl.abs() > 1e-8
+                || finite_or_zero(fill.total_pnl).abs() > 1e-8
                 || (short_qty <= 1e-8 && both_active_hint == Some(PositionSideLabel::Long))
             {
                 Some((PositionSideLabel::Long, false))
@@ -483,7 +483,7 @@ pub fn reconstruct_hidden_positions(
         let both_active_hint = if is_both
             && l_qty <= 1e-8
             && s_qty <= 1e-8
-            && fill.total_pnl.abs() <= 1e-8
+            && finite_or_zero(fill.total_pnl).abs() <= 1e-8
         {
             let active_long = active_partial
                 .get(&(sym.clone(), PositionSideLabel::Long))
@@ -864,8 +864,16 @@ pub fn reconstruct_hidden_positions(
         .collect();
 
     out.sort_by(|a, b| {
-        let na = finite_or_zero((a.qty * a.mark_price).abs());
-        let nb = finite_or_zero((b.qty * b.mark_price).abs());
+        let na = finite_or_zero(crate::compute_futures_notional_usdt(
+            &a.symbol,
+            a.mark_price,
+            a.qty.abs(),
+        ));
+        let nb = finite_or_zero(crate::compute_futures_notional_usdt(
+            &b.symbol,
+            b.mark_price,
+            b.qty.abs(),
+        ));
         nb.partial_cmp(&na).unwrap_or(std::cmp::Ordering::Equal)
     });
     out
@@ -890,7 +898,8 @@ pub fn compute_three_tier_leverage(
                 } else {
                     return None;
                 };
-                let notional = (p.qty * ref_px).abs();
+                let notional =
+                    crate::compute_futures_notional_usdt(&p.symbol, ref_px, p.qty.abs()).abs();
                 notional.is_finite().then_some(notional)
             })
             .sum(),
@@ -1184,12 +1193,12 @@ pub fn build_operation_timeline(orders: &[RawOrderFill], merge_window_ms: i64) -
                     leg.avg_cost = 0.0;
                     if qty_before > 1e-8 {
                         TimelineActionKind::FullClose
-                    } else if fill.total_pnl >= 0.0 {
+                    } else if step_pnl >= 0.0 {
                         TimelineActionKind::ReduceTakeProfit
                     } else {
                         TimelineActionKind::ReduceStopLoss
                     }
-                } else if fill.total_pnl >= 0.0 {
+                } else if step_pnl >= 0.0 {
                     TimelineActionKind::ReduceTakeProfit
                 } else {
                     TimelineActionKind::ReduceStopLoss
@@ -1206,7 +1215,7 @@ pub fn build_operation_timeline(orders: &[RawOrderFill], merge_window_ms: i64) -
                     ts,
                     fill.executed_qty,
                     fill.avg_price,
-                    fill.total_pnl,
+                    step_pnl,
                     qty_before,
                     qty_after,
                     avg_cost_after,
@@ -2622,5 +2631,88 @@ mod tests {
             assert!(node_json["avg_price"].is_number(), "got {node_json}");
             assert!(node_json["total_qty"].is_number(), "got {node_json}");
         }
+    }
+
+    #[test]
+    fn test_issue_555_timeline_sanitizes_non_finite_pnl_and_leverage_uses_coin_m_notional() {
+        let orders = vec![
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "BUY".into(),
+                position_side: "LONG".into(),
+                executed_qty: 2.0,
+                avg_price: 90_000.0,
+                total_pnl: 0.0,
+                order_time_ms: 1_000,
+                order_update_time_ms: 1_000,
+            },
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                position_side: "LONG".into(),
+                executed_qty: 1.0,
+                avg_price: 91_000.0,
+                total_pnl: f64::NAN,
+                order_time_ms: 20_000,
+                order_update_time_ms: 20_000,
+            },
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                position_side: "LONG".into(),
+                executed_qty: 0.5,
+                avg_price: 91_500.0,
+                total_pnl: f64::INFINITY,
+                order_time_ms: 21_000,
+                order_update_time_ms: 21_000,
+            },
+            RawOrderFill {
+                symbol: "BTCUSDT".into(),
+                side: "SELL".into(),
+                position_side: "LONG".into(),
+                executed_qty: 0.25,
+                avg_price: 92_000.0,
+                total_pnl: f64::NAN,
+                order_time_ms: 50_000,
+                order_update_time_ms: 50_000,
+            },
+        ];
+        let timeline = build_operation_timeline(&orders, 15_000);
+        assert_eq!(timeline.len(), 3);
+        for node in &timeline {
+            assert!(
+                node.realized_pnl.is_finite(),
+                "timeline node realized_pnl must stay finite, got {node:?}"
+            );
+        }
+        assert_eq!(timeline[0].action, TimelineActionKind::ReduceTakeProfit);
+        assert_eq!(timeline[0].realized_pnl, 0.0);
+        assert_eq!(timeline[1].action, TimelineActionKind::ReduceTakeProfit);
+        assert_eq!(timeline[1].realized_pnl, 0.0);
+
+        let coin_m_pos = vec![TraderPosition {
+            symbol: "BTCUSD_PERP".into(),
+            side: PositionSideLabel::Long,
+            qty: 10.0,
+            entry_price: 95_000.0,
+            mark_price: 96_000.0,
+            unrealized_pnl: 0.0,
+            roe_pct: 0.0,
+            leverage: Some(10),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        }];
+        let summary = compute_three_tier_leverage(1_000.0, &coin_m_pos);
+        // 10 BTCUSD_PERP contracts * $100 face value = $1,000 notional (NOT 10 * 96,000 = $960,000!)
+        assert!(
+            (summary.total_notional_usdt - 1_000.0).abs() < 1e-6,
+            "COIN-M total_notional_usdt must be 1000.0, got {}",
+            summary.total_notional_usdt
+        );
+        assert!(
+            (summary.effective_leverage.expect("eff lev") - 1.0).abs() < 1e-6,
+            "COIN-M effective_leverage must be 1.0x, got {:?}",
+            summary.effective_leverage
+        );
     }
 }

@@ -227,7 +227,9 @@ impl PersonalAccountClient {
                         entry_price
                     }
                 });
-                let notional_usdt = bcm_core::finite_or_zero(qty * mark_price);
+                let notional_usdt = bcm_core::finite_or_zero(
+                    bcm_core::compute_futures_notional_usdt(&sym, mark_price, qty),
+                );
 
                 positions.push(PersonalPosition {
                     symbol: sym,
@@ -855,6 +857,62 @@ mod tests {
             .as_deref()
             .expect("positionRisk failure must populate data_warning");
         assert!(warn.contains("positionRisk") && warn.contains("强平价"), "got {warn}");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_issue_555_personal_api_uses_coin_m_notional() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if req.contains("GET /fapi/v2/account?") {
+                        r#"{
+                            "totalWalletBalance": "1000.00",
+                            "totalMarginBalance": "1000.00",
+                            "availableBalance": "800.00",
+                            "totalUnrealizedProfit": "0.0",
+                            "positions": [
+                                {"symbol":"BTCUSD_PERP","positionSide":"LONG","positionAmt":"10","entryPrice":"95000.0","unrealizedProfit":"0.0","leverage":"10","isolated":false}
+                            ]
+                        }"#
+                    } else {
+                        r#"[{"symbol":"BTCUSD_PERP","positionSide":"LONG","positionAmt":"10","markPrice":"96000.0","liquidationPrice":"0"}]"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let pool = Arc::new(
+            EndpointPool::new(
+                vec![format!("http://{addr}")],
+                ProxyMode::DirectFirstAuto,
+                Duration::from_secs(2),
+            )
+            .expect("pool"),
+        );
+        let client = PersonalAccountClient::new(pool);
+        let snap = client
+            .fetch_personal_account("k", "s")
+            .await
+            .expect("fetch personal");
+        assert_eq!(snap.positions.len(), 1);
+        assert!(
+            (snap.positions[0].notional_usdt - 1_000.0).abs() < 1e-6,
+            "BTCUSD_PERP 10 contracts must be 1000.0 USD notional, got {}",
+            snap.positions[0].notional_usdt
+        );
+        assert!((snap.total_notional_usdt - 1_000.0).abs() < 1e-6);
         srv.abort();
     }
 }

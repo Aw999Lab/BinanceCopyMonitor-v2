@@ -6412,9 +6412,7 @@ pub async fn compare_personal_with_trader(
     if pid.is_empty() {
         return Err("请选择要对照的带单员".into());
     }
-    if !copy_ratio.is_finite() || copy_ratio <= 0.0 || copy_ratio > 100.0 {
-        return Err("跟单比例须在 0 到 100 之间".into());
-    }
+    bcm_core::validate_copy_ratio(copy_ratio).map_err(|e| e.to_string())?;
     let range = time_range.unwrap_or_else(|| "30D".to_string());
     let personal_client = state.personal_client().await;
     let copy_client = state.copy_client().await;
@@ -6443,7 +6441,7 @@ pub async fn compare_personal_with_trader(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    Ok(compare_personal_vs_trader(
+    compare_personal_vs_trader(
         &personal,
         &TraderComparisonInput {
             portfolio_id: &trader_snap.portfolio_id,
@@ -6454,7 +6452,7 @@ pub async fn compare_personal_with_trader(
         },
         copy_ratio,
         now_ms,
-    ))
+    )
 }
 
 #[cfg(desktop)]

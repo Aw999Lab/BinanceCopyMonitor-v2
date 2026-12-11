@@ -191,12 +191,8 @@ pub fn compare_personal_vs_trader(
     trader: &TraderComparisonInput<'_>,
     copy_ratio: f64,
     computed_at_ms: i64,
-) -> PositionComparisonReport {
-    let ratio = if copy_ratio.is_finite() && copy_ratio > 0.0 {
-        copy_ratio.min(100.0)
-    } else {
-        1.0
-    };
+) -> Result<PositionComparisonReport, String> {
+    let ratio = crate::validate_copy_ratio(copy_ratio).map_err(|e| e.to_string())?;
 
     let mut trader_map: BTreeMap<(String, PositionSideLabel), AggLeg> = BTreeMap::new();
     let mut trader_symbols_sides: BTreeSet<(String, PositionSideLabel)> = BTreeSet::new();
@@ -213,7 +209,11 @@ pub fn compare_personal_vs_trader(
             0.0
         };
         let qty = pos.qty.abs();
-        let notional = qty * ref_px;
+        let notional = if ref_px > 0.0 {
+            crate::compute_futures_notional_usdt(&sym, ref_px, qty)
+        } else {
+            0.0
+        };
         trader_map
             .entry((sym.clone(), pos.side))
             .or_default()
@@ -238,8 +238,10 @@ pub fn compare_personal_vs_trader(
         };
         let notional = if pos.notional_usdt.is_finite() && pos.notional_usdt > 0.0 {
             pos.notional_usdt
+        } else if ref_px > 0.0 {
+            crate::compute_futures_notional_usdt(&sym, ref_px, qty)
         } else {
-            qty * ref_px
+            0.0
         };
         let leg = personal_map.entry((sym.clone(), pos.side)).or_default();
         leg.add(qty, pos.entry_price, notional);
@@ -436,7 +438,7 @@ pub fn compare_personal_vs_trader(
         .filter(|r| !matches!(r.status, DeviationStatus::Matched | DeviationStatus::MarginUnavailable))
         .count();
 
-    PositionComparisonReport {
+    Ok(PositionComparisonReport {
         trader_portfolio_id: trader.portfolio_id.to_string(),
         trader_nickname: trader.nickname.to_string(),
         copy_ratio: ratio,
@@ -449,7 +451,7 @@ pub fn compare_personal_vs_trader(
         rows,
         computed_at_ms,
         data_warning: personal.data_warning.clone(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -572,7 +574,8 @@ mod tests {
             },
             1.0,
             1_796_500_001_000,
-        );
+        )
+        .expect("valid comparison");
 
         assert_eq!(report.matched_count, 1);
         assert_eq!(report.warning_count, 4);
@@ -668,9 +671,10 @@ mod tests {
                 effective_leverage: Some(0.2),
                 positions: &trader_pos,
             },
-            f64::INFINITY,
+            1.0,
             2_000,
-        );
+        )
+        .expect("valid short comparison");
         assert!(report_short.copy_ratio.is_finite());
         let short_row = &report_short.rows[0];
         let slip = short_row.entry_slippage_pct.expect("short slippage");
@@ -691,7 +695,8 @@ mod tests {
             },
             1.0,
             3_000,
-        );
+        )
+        .expect("zero trader margin yields MarginUnavailable");
         assert_ne!(report_zero_margin.rows[0].status, DeviationStatus::Matched);
         assert_ne!(
             report_zero_margin.rows[0].status,
@@ -720,7 +725,8 @@ mod tests {
             },
             1.0,
             3_001,
-        );
+        )
+        .expect("micro personal margin yields MarginUnavailable");
         assert_eq!(
             report_micro_margin.rows[0].status,
             DeviationStatus::MarginUnavailable,
@@ -833,7 +839,8 @@ mod tests {
             },
             1.0,
             2_000,
-        );
+        )
+        .expect("zero-price comparison");
 
         let btc = report.rows.iter().find(|r| r.symbol == "BTCUSDT").unwrap();
         assert_eq!(btc.status, DeviationStatus::OverAllocated, "2% vs 5% (+150%) must not be Matched");
@@ -912,7 +919,71 @@ mod tests {
             },
             1.0,
             2_000,
-        );
+        )
+        .expect("degraded snap comparison");
         assert_eq!(report.data_warning.as_deref(), Some("positionRisk degraded"));
+    }
+
+    #[test]
+    fn test_issue_555_coin_m_notional_and_copy_ratio_contract() {
+        let personal = PersonalAccountSnapshot {
+            wallet_balance_usdt: 1_000.0,
+            margin_balance_usdt: 1_000.0,
+            available_balance_usdt: 900.0,
+            unrealized_pnl_usdt: 0.0,
+            total_notional_usdt: 1_000.0,
+            effective_leverage: Some(1.0),
+            positions: vec![PersonalPosition {
+                symbol: "BTCUSD_PERP".into(),
+                side: PositionSideLabel::Long,
+                qty: 10.0,
+                entry_price: 96_000.0,
+                mark_price: 96_000.0,
+                notional_usdt: 0.0,
+                unrealized_pnl: 0.0,
+                leverage: 10,
+                liquidation_price: None,
+                isolated: false,
+            }],
+            fetched_at_ms: 1_000,
+            data_warning: None,
+        };
+        let trader_pos = vec![TraderPosition {
+            symbol: "BTCUSD_PERP".into(),
+            side: PositionSideLabel::Long,
+            qty: 10.0,
+            entry_price: 96_000.0,
+            mark_price: 96_000.0,
+            unrealized_pnl: 0.0,
+            roe_pct: 0.0,
+            leverage: Some(10),
+            leverage_inferred: false,
+            is_hidden_penetrated: false,
+        }];
+        let trader_input = TraderComparisonInput {
+            portfolio_id: "p1",
+            nickname: "n1",
+            margin_balance_usdt: 1_000.0,
+            effective_leverage: Some(1.0),
+            positions: &trader_pos,
+        };
+        let report = compare_personal_vs_trader(&personal, &trader_input, 1.0, 2_000)
+            .expect("COIN-M comparison");
+        assert!(
+            (report.rows[0].trader_notional_usdt - 1_000.0).abs() < 1e-6,
+            "COIN-M trader notional must be 1000.0, got {}",
+            report.rows[0].trader_notional_usdt
+        );
+        assert!(
+            (report.rows[0].personal_notional_usdt - 1_000.0).abs() < 1e-6,
+            "COIN-M personal notional fallback must be 1000.0, got {}",
+            report.rows[0].personal_notional_usdt
+        );
+
+        for bad_ratio in [0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 100.1] {
+            let err = compare_personal_vs_trader(&personal, &trader_input, bad_ratio, 2_000)
+                .expect_err("invalid copy_ratio must be rejected explicitly");
+            assert!(err.contains("跟单比例"), "unexpected error: {err}");
+        }
     }
 }
