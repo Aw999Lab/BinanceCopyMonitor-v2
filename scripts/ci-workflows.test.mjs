@@ -723,7 +723,7 @@ fi
       ).not.toMatch(/GITHUB_EVENT_NAME[^\n]*push[\s\S]{0,120}verify-release-version\.mjs/);
     }
     const feSection = releaseYml.match(/^  build-frontend:[\s\S]*?(?=^  build-windows:)/m)?.[0] || '';
-    expect(feSection).toContain('git fetch origin main --tags');
+    expect(feSection).toContain('git fetch origin main --tags --force');
   });
 
   it('rejects invalid non-boolean REQUIRE_ANDROID_KEYSTORE values fail-closed in sign-android-apk.sh (#545)', async () => {
