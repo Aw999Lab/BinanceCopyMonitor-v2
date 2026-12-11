@@ -40,12 +40,19 @@ pub struct MarketMicrostructureContext {
     pub top_trader_long_pct: f64,
     pub top_trader_ls_ratio: f64,
     pub taker_bs_ratio: f64,
+    #[serde(default)]
+    pub okx_funding_rate_pct: Option<f64>,
 }
 
 impl MarketMicrostructureContext {
     pub fn format_prompt_line(&self) -> String {
+        let okx_part = self
+            .okx_funding_rate_pct
+            .filter(|v| v.is_finite())
+            .map(|v| format!(", OKX_FR={v:+.4}%"))
+            .unwrap_or_default();
         format!(
-            " Microstructure(FR={:+.4}%, Basis={:+.3}%, OI=${:.1}M, OI_1h={:+.2}%, OI_4h={:+.2}%, TopLong={:.1}%(L/S={:.2}), TakerBS={:.2})",
+            " Microstructure(FR={:+.4}%{okx_part}, Basis={:+.3}%, OI=${:.1}M, OI_1h={:+.2}%, OI_4h={:+.2}%, TopLong={:.1}%(L/S={:.2}), TakerBS={:.2})",
             self.funding_rate_pct,
             self.basis_pct,
             self.current_oi_usdt / 1_000_000.0,
@@ -56,6 +63,43 @@ impl MarketMicrostructureContext {
             self.taker_bs_ratio
         )
     }
+}
+
+/// Fetches live OKX perpetual funding rate (%) for cross-exchange resonance checks.
+/// Best-effort with 3s timeout; returns `None` if symbol is unavailable on OKX or network fails.
+pub async fn fetch_okx_swap_funding_rate_pct(
+    binance_symbol: &str,
+    proxy_mode: &ProxyMode,
+) -> Option<f64> {
+    let sym = binance_symbol.trim().to_ascii_uppercase();
+    let base = sym.strip_suffix("USDT")?;
+    if base.is_empty() || base.starts_with("1000") || !base.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let inst_id = format!("{base}-USDT-SWAP");
+    let url = format!("https://www.okx.com/api/v5/public/funding-rate?instId={inst_id}");
+    let clients = AI_HTTP_POOL
+        .get_or_build_async(proxy_mode, Duration::from_secs(3), None)
+        .await
+        .ok()?;
+    let resp = match clients.primary.get(&url).send().await {
+        Ok(r) => r,
+        Err(_) => {
+            let fb = clients.fallback.as_ref()?;
+            fb.get(&url).send().await.ok()?
+        }
+    };
+    if !resp.status().is_success() {
+        return None;
+    }
+    let root: Value = resp.json().await.ok()?;
+    let rate_str = root
+        .get("data")?
+        .get(0)?
+        .get("fundingRate")?
+        .as_str()?;
+    let rate_pct = rate_str.parse::<f64>().ok()? * 100.0;
+    rate_pct.is_finite().then_some(rate_pct)
 }
 
 /// Deterministic 0-token crowding & squeeze guard evaluated before LLM calls.
@@ -73,6 +117,23 @@ pub fn evaluate_crowding_guard(
 
     match action {
         SignalAction::OpenLong => {
+            if micro.funding_rate_pct >= 0.025
+                && micro.okx_funding_rate_pct.is_some_and(|okx| okx >= 0.025)
+                && micro.oi_change_4h_pct >= 3.0
+                && micro.taker_bs_ratio > 0.0
+                && micro.taker_bs_ratio < 0.98
+            {
+                let okx_fr = micro.okx_funding_rate_pct.unwrap_or(0.0);
+                return Some(AiVerdict {
+                    decision: AiDecision::Reject,
+                    confidence: 0.94,
+                    reason: format!(
+                        "0-Token跨所筹码熔断：Binance({:+.4}%)+OKX({:+.4}%)双所高正费率共振+4h OI({:+.1}%)+卖盘占优，拦截拥挤多单",
+                        micro.funding_rate_pct, okx_fr, micro.oi_change_4h_pct
+                    ),
+                    used_fallback: false,
+                });
+            }
             if micro.funding_rate_pct >= 0.03
                 && micro.oi_change_4h_pct >= 5.0
                 && micro.taker_bs_ratio > 0.0
@@ -106,6 +167,20 @@ pub fn evaluate_crowding_guard(
             None
         }
         SignalAction::OpenShort => {
+            if micro.funding_rate_pct <= -0.08
+                && micro.okx_funding_rate_pct.is_some_and(|okx| okx <= -0.08)
+            {
+                let okx_fr = micro.okx_funding_rate_pct.unwrap_or(0.0);
+                return Some(AiVerdict {
+                    decision: AiDecision::Reject,
+                    confidence: 0.95,
+                    reason: format!(
+                        "0-Token跨所逼空熔断：Binance({:+.4}%)+OKX({:+.4}%)双所深度负费率共振，严禁逆势做空",
+                        micro.funding_rate_pct, okx_fr
+                    ),
+                    used_fallback: false,
+                });
+            }
             if micro.funding_rate_pct <= -0.15 {
                 return Some(AiVerdict {
                     decision: AiDecision::Reject,
@@ -664,6 +739,7 @@ mod tests {
             top_trader_long_pct: 54.7,
             top_trader_ls_ratio: 1.21,
             taker_bs_ratio: 0.93,
+            okx_funding_rate_pct: None,
         };
         let v_long = evaluate_crowding_guard(SignalAction::OpenLong, &crowded_long)
             .expect("should reject crowded long trap");
@@ -679,6 +755,7 @@ mod tests {
             top_trader_long_pct: 71.2,
             top_trader_ls_ratio: 2.47,
             taker_bs_ratio: 0.92,
+            okx_funding_rate_pct: None,
         };
         let v_half = evaluate_crowding_guard(SignalAction::OpenLong, &crowded_top)
             .expect("should reduce half when top traders >70% long");
@@ -693,6 +770,7 @@ mod tests {
             top_trader_long_pct: 69.5,
             top_trader_ls_ratio: 2.28,
             taker_bs_ratio: 1.02,
+            okx_funding_rate_pct: None,
         };
         let v_short = evaluate_crowding_guard(SignalAction::OpenShort, &neg_squeeze)
             .expect("should reject short into -0.30% funding squeeze");
@@ -707,9 +785,45 @@ mod tests {
             top_trader_long_pct: 65.3,
             top_trader_ls_ratio: 1.88,
             taker_bs_ratio: 1.08,
+            okx_funding_rate_pct: Some(0.0005),
         };
         assert!(evaluate_crowding_guard(SignalAction::OpenLong, &clean).is_none());
         assert!(evaluate_crowding_guard(SignalAction::OpenShort, &clean).is_none());
         assert!(clean.format_prompt_line().contains("FR=+0.0006%"));
+    }
+
+    #[test]
+    fn test_dual_exchange_binance_okx_funding_resonance_veto() {
+        let dual_long_trap = MarketMicrostructureContext {
+            funding_rate_pct: 0.028,
+            basis_pct: 0.12,
+            current_oi_usdt: 60_000_000.0,
+            oi_change_1h_pct: 1.2,
+            oi_change_4h_pct: 3.5,
+            top_trader_long_pct: 62.0,
+            top_trader_ls_ratio: 1.63,
+            taker_bs_ratio: 0.94,
+            okx_funding_rate_pct: Some(0.031),
+        };
+        let v_long = evaluate_crowding_guard(SignalAction::OpenLong, &dual_long_trap)
+            .expect("dual-exchange long trap must reject");
+        assert_eq!(v_long.decision, AiDecision::Reject);
+        assert!(v_long.reason.contains("跨所"));
+
+        let dual_short_squeeze = MarketMicrostructureContext {
+            funding_rate_pct: -0.09,
+            basis_pct: -0.35,
+            current_oi_usdt: 40_000_000.0,
+            oi_change_1h_pct: 0.5,
+            oi_change_4h_pct: 1.0,
+            top_trader_long_pct: 55.0,
+            top_trader_ls_ratio: 1.22,
+            taker_bs_ratio: 1.0,
+            okx_funding_rate_pct: Some(-0.11),
+        };
+        let v_short = evaluate_crowding_guard(SignalAction::OpenShort, &dual_short_squeeze)
+            .expect("dual-exchange short squeeze must reject");
+        assert_eq!(v_short.decision, AiDecision::Reject);
+        assert!(dual_short_squeeze.format_prompt_line().contains("OKX_FR=-0.1100%"));
     }
 }

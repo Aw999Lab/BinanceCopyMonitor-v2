@@ -9,8 +9,8 @@ pub mod testnet;
 
 pub use ai_filter::{
     evaluate_crowding_guard, evaluate_with_ai, evaluate_with_ai_context,
-    evaluate_with_ai_context_with_proxy, evaluate_with_ai_full_context_with_proxy, AiDecision,
-    AiVerdict, MarketMicrostructureContext,
+    evaluate_with_ai_context_with_proxy, evaluate_with_ai_full_context_with_proxy,
+    fetch_okx_swap_funding_rate_pct, AiDecision, AiVerdict, MarketMicrostructureContext,
 };
 pub use backtest::{
     compute_partial_2r_split, run_backtest, run_backtest_with_spec,
@@ -29,6 +29,7 @@ pub use onchain::{
 };
 pub use paper::{AutoPosition, PaperLedgerSnapshot, PaperPortfolio, TAKER_FEE_RATE};
 pub use risk::{
+    rank_futures_opportunities,
     validate_ai_endpoint_url, AiFilterConfig, EventCatalystBias, EventCatalystConfig,
     ExecutionMode, OrderSizingInput, RiskGuard, StrategyConfig, StrategyPreset, StrategyRiskConfig,
 };

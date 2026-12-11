@@ -520,6 +520,85 @@ impl RiskGuard {
     }
 }
 
+
+/// Ranks Binance Futures contracts across the entire market (300+ perpetuals) to discover top
+/// actionable opportunities (near 24h extremes for liquidity sweeps, extreme funding rates, and
+/// high-volume movers) while preserving the user's core watchlist.
+pub fn rank_futures_opportunities(
+    tickers: &[bcm_core::TickerTick],
+    funding_by_symbol: &std::collections::HashMap<String, f64>,
+    base_symbols: &[String],
+    max_dynamic: usize,
+) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in base_symbols {
+        let s = raw.trim().to_ascii_uppercase();
+        if !s.is_empty() && seen.insert(s.clone()) {
+            result.push(s);
+        }
+    }
+    if max_dynamic == 0 || tickers.is_empty() {
+        return result;
+    }
+
+    let mut scored: Vec<(String, f64)> = Vec::new();
+    for tk in tickers {
+        let sym = tk.symbol.trim().to_ascii_uppercase();
+        if !sym.ends_with("USDT") || seen.contains(&sym) {
+            continue;
+        }
+        if !tk.last_price.is_finite()
+            || tk.last_price <= 0.0
+            || !tk.quote_volume.is_finite()
+            || tk.quote_volume < 30_000_000.0
+        {
+            continue;
+        }
+        let mut score = 0.0;
+        // 1. Near 24h high/low boundary (prime liquidity sweep zone)
+        if tk.high_price.is_finite() && tk.high_price > 0.0 {
+            let dist_hi = ((tk.high_price - tk.last_price) / tk.high_price).abs() * 100.0;
+            if dist_hi <= 1.5 {
+                score += 35.0;
+            }
+        }
+        if tk.low_price.is_finite() && tk.low_price > 0.0 {
+            let dist_lo = ((tk.last_price - tk.low_price) / tk.low_price).abs() * 100.0;
+            if dist_lo <= 1.5 {
+                score += 35.0;
+            }
+        }
+        // 2. Extreme funding rate (squeeze or crowded trap)
+        if let Some(&fr_pct) = funding_by_symbol.get(&sym) {
+            let afr = fr_pct.abs();
+            if afr >= 0.10 {
+                score += 45.0;
+            } else if afr >= 0.03 {
+                score += 30.0;
+            } else if afr >= 0.015 {
+                score += 12.0;
+            }
+        }
+        // 3. Volatility & volume momentum
+        let abs_chg = tk.price_change_pct().abs().min(25.0);
+        let vol_bonus = (tk.quote_volume / 100_000_000.0).min(15.0);
+        score += abs_chg * 1.5 + vol_bonus;
+
+        if score >= 25.0 {
+            scored.push((sym, score));
+        }
+    }
+
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (sym, _) in scored.into_iter().take(max_dynamic) {
+        if seen.insert(sym.clone()) {
+            result.push(sym);
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,5 +918,46 @@ mod tests {
         assert_eq!(cfg.mode, ExecutionMode::Paper);
         assert_eq!(cfg.event_catalyst.bias, EventCatalystBias::Neutral);
         assert!(serde_json::from_str::<StrategyPreset>("42").is_err());
+    }
+
+    #[test]
+    fn test_rank_futures_opportunities_prioritizes_extreme_funding_and_24h_boundaries() {
+        let tickers = vec![
+            bcm_core::TickerTick {
+                symbol: "NATGASUSDT".into(),
+                last_price: 3.54,
+                open_price: 3.38,
+                high_price: 3.55,
+                low_price: 3.28,
+                quote_volume: 130_000_000.0,
+                event_time_ms: 1,
+            },
+            bcm_core::TickerTick {
+                symbol: "LOWVOLUSDT".into(),
+                last_price: 1.0,
+                open_price: 0.9,
+                high_price: 1.0,
+                low_price: 0.8,
+                quote_volume: 5_000_000.0, // filtered out (<30M)
+                event_time_ms: 1,
+            },
+            bcm_core::TickerTick {
+                symbol: "ZECUSDT".into(),
+                last_price: 737.0,
+                open_price: 798.0,
+                high_price: 811.0,
+                low_price: 736.0,
+                quote_volume: 1_200_000_000.0,
+                event_time_ms: 1,
+            },
+        ];
+        let mut fr = std::collections::HashMap::new();
+        fr.insert("NATGASUSDT".into(), -0.30);
+        fr.insert("ZECUSDT".into(), -0.007);
+        let picked = rank_futures_opportunities(&tickers, &fr, &["BTCUSDT".into()], 2);
+        assert_eq!(picked[0], "BTCUSDT");
+        assert!(picked.contains(&"NATGASUSDT".to_string()));
+        assert!(picked.contains(&"ZECUSDT".to_string()));
+        assert!(!picked.contains(&"LOWVOLUSDT".to_string()));
     }
 }

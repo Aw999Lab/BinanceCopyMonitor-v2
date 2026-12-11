@@ -3,8 +3,9 @@ use bcm_binance::FuturesMarketClient;
 use bcm_core::{KlineBar, SymbolTradeSpec};
 use bcm_strategy::{
     chain_address_key, compute_partial_2r_split, evaluate_signal_at_with_mode,
-    evaluate_with_ai_full_context_with_proxy, fetch_token_prices_usd_with_report_and_proxy,
-    fetch_token_prices_usd_with_report_proxy, scan_golden_dogs_with_report_and_proxy,
+    evaluate_with_ai_full_context_with_proxy, fetch_okx_swap_funding_rate_pct,
+    fetch_token_prices_usd_with_report_and_proxy, fetch_token_prices_usd_with_report_proxy,
+    rank_futures_opportunities, scan_golden_dogs_with_report_and_proxy,
     scan_golden_dogs_with_report_proxy, AiDecision, AutoPosition, ExecutionMode,
     MarketMicrostructureContext, MtmPriceFetchResult, SignalAction, StrategyConfig, StrategyPreset,
     TestnetExecutor, TestnetOrderError, TestnetOrderReceipt, TestnetOrderRequest,
@@ -44,6 +45,7 @@ fn build_microstructure_context(
         top_trader_long_pct: overview.top_trader_long_pct,
         top_trader_ls_ratio: overview.top_trader_ls_ratio,
         taker_bs_ratio: overview.taker_bs_ratio,
+        okx_funding_rate_pct: None,
     }
 }
 
@@ -604,7 +606,30 @@ pub(crate) async fn run_strategy_cycle_inner(app: Option<&AppHandle>, state: &Ar
         },
     }
 
-    let monitor_plan = build_monitor_plan(&cfg.symbols, &open_syms, &untracked_tn_syms);
+    // Dynamic 300+ futures opportunity radar for LiquiditySweepStructure (best-effort 0-token scan)
+    let effective_symbols: Vec<String> = if cfg.preset == StrategyPreset::LiquiditySweepStructure {
+        let radar_futures_client = state.futures_client().await;
+        let deriv_client = state.derivatives_client().await;
+        let (tickers_res, funding_res) = tokio::join!(
+            radar_futures_client.fetch_24hr_tickers(),
+            deriv_client.fetch_perpetual_funding_rates(),
+        );
+        match tickers_res {
+            Ok(tickers) => {
+                let mut fr_map = HashMap::new();
+                if let Ok(rates) = funding_res {
+                    for r in rates {
+                        fr_map.insert(r.symbol.to_ascii_uppercase(), r.funding_rate_pct);
+                    }
+                }
+                rank_futures_opportunities(&tickers, &fr_map, &cfg.symbols, 6)
+            }
+            Err(_) => cfg.symbols.clone(),
+        }
+    } else {
+        cfg.symbols.clone()
+    };
+    let monitor_plan = build_monitor_plan(&effective_symbols, &open_syms, &untracked_tn_syms);
     let mut open_plan = Vec::new();
     let mut entry_plan = Vec::new();
     for item in monitor_plan {
@@ -1676,7 +1701,20 @@ pub(crate) async fn process_symbol_bars_with_options(
             else {
                 return reconciled_dirty;
             };
-            let micro_ctx = micro_res.ok().map(|ov| build_microstructure_context(&ov));
+            let mut micro_ctx = micro_res.ok().map(|ov| build_microstructure_context(&ov));
+            if let Some(ref mut m) = micro_ctx {
+                if let Some(okx_opt) = run_until_strategy_epoch_change(
+                    state,
+                    expected_epoch,
+                    fetch_okx_swap_funding_rate_pct(sym, &proxy_mode),
+                )
+                .await
+                {
+                    m.okx_funding_rate_pct = okx_opt;
+                } else {
+                    return reconciled_dirty;
+                }
+            }
 
             let Some(verdict) = run_until_strategy_epoch_change(
                 state,

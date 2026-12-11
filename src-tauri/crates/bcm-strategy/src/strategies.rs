@@ -648,10 +648,21 @@ fn evaluate_signal_from_values(
             hold(regime, "等待事件预期差或极端情绪分位触发")
         }
         StrategyPreset::LiquiditySweepStructure => {
-            // Pure Naked-K structure + liquidity sweep rejection + volume confirmation (zero MA dependency)
+            // Pure Naked-K structure + liquidity sweep rejection + event/black-swan gate (zero MA dependency)
+            if open_side.is_none()
+                && event_cfg.is_some_and(|e| e.pause_before_macro_event)
+            {
+                return hold(regime, "宏观事件夜避险开关生效，暂停裸K开新单防双向插针");
+            }
             if end_idx < 21 {
                 return hold(MarketRegime::Warmup, "K 线结构预热不足 21 根");
             }
+            let event_bias = event_cfg.map(|e| e.bias).unwrap_or(EventCatalystBias::Neutral);
+            let macro_start = end_idx.saturating_sub(48);
+            let macro_anchor = bars[macro_start].close.max(1e-8);
+            let macro_chg_pct = (bar.close / macro_anchor - 1.0) * 100.0;
+            let allow_long = event_bias != EventCatalystBias::Bearish && macro_chg_pct > -20.0;
+            let allow_short = event_bias != EventCatalystBias::Bullish;
             let prev_window = &bars[end_idx - 20..end_idx];
             let prev_high = prev_window
                 .iter()
@@ -736,7 +747,8 @@ fn evaluate_signal_from_values(
             }
 
             // Setup A: Liquidity sweep below prior swing low + rejection wick + reclaim above swing low
-            let sweep_low = bar.low <= prev_low * 1.0015
+            let sweep_low = allow_long
+                && bar.low <= prev_low * 1.0015
                 && bar.close > prev_low
                 && lower_wick >= range * 0.35
                 && lower_wick >= body * 0.9
@@ -762,7 +774,8 @@ fn evaluate_signal_from_values(
             }
 
             // Setup B: Liquidity sweep above prior swing high + rejection wick + reclaim below swing high
-            let sweep_high = bar.high >= prev_high * 0.9985
+            let sweep_high = allow_short
+                && bar.high >= prev_high * 0.9985
                 && bar.close < prev_high
                 && upper_wick >= range * 0.35
                 && upper_wick >= body * 0.9
@@ -798,7 +811,8 @@ fn evaluate_signal_from_values(
                     .map(|b| b.high)
                     .fold(f64::NEG_INFINITY, f64::max);
                 let prev_vol_ok = avg_vol <= 0.0 || prev_bar.volume >= avg_vol * 1.20;
-                let breakout_retest = prev_bar.close > prior_break_level
+                let breakout_retest = allow_long
+                    && prev_bar.close > prior_break_level
                     && prev_vol_ok
                     && bar.low <= prior_break_level * 1.008
                     && bar.close >= prior_break_level * 0.996
@@ -1417,5 +1431,53 @@ mod tests {
             0,
         );
         assert_eq!(sig_exit.action, SignalAction::CloseAll);
+    }
+
+    #[test]
+    fn test_liquidity_sweep_respects_macro_pause_and_event_bias() {
+        let mut bars = Vec::new();
+        for i in 0..60 {
+            let base = 100.0 + ((i % 4) as f64 - 1.5) * 0.4;
+            let mut b = make_bar(i * 60_000, base, base + 1.0, 98.5, base + 0.1);
+            b.volume = 100.0;
+            bars.push(b);
+        }
+        let mut sweep_low_bar = make_bar(60 * 60_000, 98.8, 99.6, 97.2, 99.3);
+        sweep_low_bar.volume = 180.0;
+        bars.push(sweep_low_bar);
+
+        // Macro pause blocks new entry
+        let paused = EventCatalystConfig {
+            catalyst_note: "CPI".into(),
+            bias: EventCatalystBias::Neutral,
+            pause_before_macro_event: true,
+        };
+        let sig_paused = evaluate_signal_at_with_event(
+            StrategyPreset::LiquiditySweepStructure,
+            &bars,
+            bars.len() - 1,
+            None,
+            0.0,
+            0,
+            Some(&paused),
+        );
+        assert_eq!(sig_paused.action, SignalAction::Hold);
+
+        // Bearish catalyst blocks knife-catching sweep long
+        let bearish = EventCatalystConfig {
+            catalyst_note: "hack".into(),
+            bias: EventCatalystBias::Bearish,
+            pause_before_macro_event: false,
+        };
+        let sig_bear = evaluate_signal_at_with_event(
+            StrategyPreset::LiquiditySweepStructure,
+            &bars,
+            bars.len() - 1,
+            None,
+            0.0,
+            0,
+            Some(&bearish),
+        );
+        assert_eq!(sig_bear.action, SignalAction::Hold);
     }
 }
