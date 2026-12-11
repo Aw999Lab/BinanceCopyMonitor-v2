@@ -283,6 +283,8 @@ export function quantizeToStep(value: number, step: number, precision: number): 
 export interface FrontendCopySizingInput extends CopySizingInput {
   /** Distinguishes a selected 0-margin flat benchmark trader from having no benchmark selected. */
   has_selected_benchmark?: boolean;
+  /** True when the benchmark trader holds equal Long+Short hedge legs on this symbol (net exposure = 0). */
+  is_symbol_fully_hedged?: boolean;
 }
 
 export interface BenchmarkSymbolPositionSummary {
@@ -405,6 +407,11 @@ export function calculateCopySizing(
   }
   if (input.user_capital_usdt > MAX_COPY_CAPITAL_USDT || input.copy_ratio > MAX_COPY_RATIO) {
     return invalidResult('参考本金或跟单比例超出合理上限，请调小后再试');
+  }
+  if (input.is_symbol_fully_hedged) {
+    return invalidResult(
+      '带单员该币种多空等量完全对冲（净敞口为 0），当前无明确单向敞口，暂不建议单向跟单开仓',
+    );
   }
 
   const hasValidTraderMargin =

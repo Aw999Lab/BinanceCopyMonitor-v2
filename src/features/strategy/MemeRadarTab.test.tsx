@@ -431,9 +431,11 @@ describe('MemeRadarTab', () => {
     expect(resetLabel).toHaveTextContent('模拟盘初始本金');
     expect(resetInput.closest('.bn-field')).toHaveTextContent('USDT');
 
-    // 3) Unified chain casing (Solana / BSC, not raw lowercase solana / bsc)
+    // 3) Unified chain casing (Solana / BSC, not raw lowercase solana / bsc) & signed PnL % (#450, #557)
     expect(screen.getByText('(Solana)')).toBeInTheDocument();
     expect(screen.getByText(/BONKTEST \(BSC\)/)).toBeInTheDocument();
+    expect(screen.getByText(/\(\+7\.1%\)/)).toBeInTheDocument();
+    expect(screen.getByText(/\(\+100\.0%\)/)).toBeInTheDocument();
 
     // 4) Actionable scan CTA inside empty candidates state
     const emptyScanBtn = screen.getByRole('button', { name: '开始首次扫链' });

@@ -37,8 +37,27 @@ export interface OiChartModel {
   spanLabel: string;
 }
 
-export function formatCompactUsd(val: unknown): string {
+export function formatOiCompactDollar(val: unknown): string {
   return formatCompactDollar(val, '$0');
+}
+
+/** Format alert threshold USD amounts compactly with rounding carry and K/M/B tiers (e.g. `$50K`, `$1.5M`, `$1B`). */
+export function formatThresholdUsdCompact(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return '$0';
+  const formatScaled = (scaled: number, suffix: string) => {
+    const fixed1 = scaled.toFixed(1);
+    return `$${fixed1.endsWith('.0') ? fixed1.slice(0, -2) : fixed1}${suffix}`;
+  };
+  if (usd >= 1_000_000_000 || Number((usd / 1_000_000).toFixed(1)) >= 1_000) {
+    return formatScaled(usd / 1_000_000_000, 'B');
+  }
+  if (usd >= 1_000_000 || Math.round(usd / 1_000) >= 1_000) {
+    return formatScaled(usd / 1_000_000, 'M');
+  }
+  if (usd >= 1_000 || Math.round(usd) >= 1_000) {
+    return `$${Math.round(usd / 1_000)}K`;
+  }
+  return `$${Math.round(usd)}`;
 }
 
 /** Format live liquidation tape notional, showing `< $1` for positive sub-dollar dust instead of `$0`. */
@@ -69,13 +88,13 @@ export function formatOiAxisLabels(
   const ref = Math.max(Math.abs(maxV), Math.abs(minV), 1);
   let divisor = 1;
   let suffix = '';
-  if (ref >= 1_000_000_000) {
+  if (ref >= 1_000_000_000 || Number((ref / 1_000_000).toFixed(2)) >= 1_000) {
     divisor = 1_000_000_000;
     suffix = 'B';
-  } else if (ref >= 1_000_000) {
+  } else if (ref >= 1_000_000 || Number((ref / 1_000).toFixed(2)) >= 1_000) {
     divisor = 1_000_000;
     suffix = 'M';
-  } else if (ref >= 1_000) {
+  } else if (ref >= 1_000 || Number(ref.toFixed(0)) >= 1_000) {
     divisor = 1_000;
     suffix = 'K';
   }

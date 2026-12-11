@@ -539,4 +539,26 @@ describe('copySizerPrefs persistence (#133)', () => {
     expect(sanitizeCopySizerPrefs({ stopLossPctInput: '0x10' }, fallback).stopLossPctInput).toBe('2.0');
     expect(sanitizeCopySizerPrefs({ stopLossPctInput: '10,5' }, fallback).stopLossPctInput).toBe('2.0');
   });
+
+  it('(#557) returns zero size and explicit warning when symbol is fully hedged (netSide Flat)', () => {
+    const btc = defaultSymbolTradeSpec('BTCUSDT');
+    const hedged = calculateCopySizing(
+      {
+        user_capital_usdt: 10_000,
+        trader_margin_balance_usdt: 10_000,
+        trader_position_notional_usdt: 0,
+        trader_effective_leverage: 20,
+        copy_ratio: 0.5,
+        ref_price: 100_000,
+        stop_loss_pct: 2,
+        has_selected_benchmark: true,
+        is_symbol_fully_hedged: true,
+      },
+      btc,
+    );
+    expect(hedged.suggested_qty).toBe(0);
+    expect(hedged.suggested_notional_usdt).toBe(0);
+    expect(hedged.effective_ratio_leverage).toBe(0);
+    expect(hedged.warning).toContain('完全对冲');
+  });
 });

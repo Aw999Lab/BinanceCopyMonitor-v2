@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildOiChartModel,
-  formatCompactUsd,
   formatLiqTapeNotionalUsd,
   formatOiAxisLabels,
+  formatOiCompactDollar,
   formatOiDurationSpanZh,
   formatSignedCompactUsd,
   formatSignedPct,
+  formatThresholdUsdCompact,
   pickNearestOiPointIndex,
 } from './oiChartMath';
 
@@ -27,8 +28,8 @@ describe('oiChartMath', () => {
   });
 
   it('formats signed compact USD and percentages without producing $-X or -0.00% artifacts', () => {
-    expect(formatCompactUsd(-54_100_000)).toBe('-$54.10M');
-    expect(formatCompactUsd(-0.4)).toBe('$0');
+    expect(formatOiCompactDollar(-54_100_000)).toBe('-$54.10M');
+    expect(formatOiCompactDollar(-0.4)).toBe('$0');
     expect(formatLiqTapeNotionalUsd(0.36)).toBe('< $1');
     expect(formatLiqTapeNotionalUsd(0.99)).toBe('< $1');
     expect(formatLiqTapeNotionalUsd(1)).toBe('$1');
@@ -68,6 +69,29 @@ describe('oiChartMath', () => {
     expect(mid2).toBe('$5.003B');
     expect(bot2).toBe('$5.000B');
     expect(new Set([top2, mid2, bot2]).size).toBe(3);
+  });
+
+  it('promotes OI axis labels across K/M/B rounding boundaries without rendering $1000.00M or $1000.00K (#557)', () => {
+    expect(formatOiAxisLabels(999_999_900, 950_000_000, 900_000_000)).toEqual([
+      '$1.00B',
+      '$0.95B',
+      '$0.90B',
+    ]);
+    expect(formatOiAxisLabels(999_999, 950_000, 900_000)).toEqual([
+      '$1.00M',
+      '$0.95M',
+      '$0.90M',
+    ]);
+    expect(formatOiAxisLabels(999.6, 950, 900)).toEqual([
+      '$1.00K',
+      '$0.95K',
+      '$0.90K',
+    ]);
+    expect(formatThresholdUsdCompact(999_600)).toBe('$1M');
+    expect(formatThresholdUsdCompact(999_950_000)).toBe('$1B');
+    expect(formatThresholdUsdCompact(1_500_000_000)).toBe('$1.5B');
+    expect(formatThresholdUsdCompact(999.6)).toBe('$1K');
+    expect(formatThresholdUsdCompact(50_000)).toBe('$50K');
   });
 
   it('centers flat OI series and computes accurate time span labels across 5m..4h ranges', () => {

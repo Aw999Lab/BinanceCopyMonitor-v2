@@ -1441,7 +1441,7 @@ export function MemeRadarTab({
                           {isFiniteNumber(pos.unrealized_pnl_usdt)
                             ? `${posTone.prefix}${formatFixed(pos.unrealized_pnl_usdt, 2)}U`
                             : '--'}{' '}
-                          ({formatPct(pos.unrealized_pnl_pct, 1)})
+                          ({formatSignedPct(pos.unrealized_pnl_pct, 1)})
                         </span>
                       );
                     })()}
@@ -1510,7 +1510,7 @@ export function MemeRadarTab({
                         {isFiniteNumber(tr.pnl_usdt)
                           ? `${trTone.prefix}${formatFixed(tr.pnl_usdt, 2)}U`
                           : '--'}{' '}
-                        ({formatPct(tr.pnl_pct, 1)})
+                        ({formatSignedPct(tr.pnl_pct, 1)})
                       </td>
                       <td style={{ padding: '5px 6px', color: 'var(--color-SecondaryText)' }}>
                         {tr.close_reason}

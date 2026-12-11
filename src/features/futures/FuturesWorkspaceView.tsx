@@ -576,7 +576,7 @@ function mergeSnapshotKlinesWithLive(
   };
 }
 
-function aggregateOrderBookLevels(
+export function aggregateOrderBookLevels(
   levels: OrderBookLevel[],
   tickStep: number,
   isAsk: boolean,
@@ -584,25 +584,29 @@ function aggregateOrderBookLevels(
 ): OrderBookLevel[] {
   if (!Array.isArray(levels) || levels.length === 0) return [];
   const step = Number.isFinite(tickStep) && tickStep > 0 ? tickStep : 0.1;
+  const stepPrecision = Math.min(18, Math.max(0, decimalsFromStep(step)));
   const buckets = new Map<number, number>();
   for (const lvl of levels) {
     if (!Number.isFinite(lvl.price) || lvl.price <= 0 || !Number.isFinite(lvl.qty) || lvl.qty <= 0) {
       continue;
     }
-    const bucketPrice = isAsk
-      ? Math.ceil(lvl.price / step - 1e-9) * step
-      : Math.floor(lvl.price / step + 1e-9) * step;
-    if (!Number.isFinite(bucketPrice) || bucketPrice <= 0) continue;
-    const key = Number(bucketPrice.toFixed(8));
-    buckets.set(key, (buckets.get(key) ?? 0) + lvl.qty);
+    const ratio = lvl.price / step;
+    if (!Number.isFinite(ratio)) continue;
+    const tol = Math.min(0.25, Math.max(1e-12, ratio * 1e-13));
+    const bucketIdx = isAsk ? Math.ceil(ratio - tol) : Math.floor(ratio + tol);
+    if (!Number.isFinite(bucketIdx) || bucketIdx <= 0) continue;
+    buckets.set(bucketIdx, (buckets.get(bucketIdx) ?? 0) + lvl.qty);
   }
-  const sortedPrices = Array.from(buckets.keys()).sort((a, b) => (isAsk ? a - b : b - a));
+  const sortedIndices = Array.from(buckets.keys()).sort((a, b) => (isAsk ? a - b : b - a));
   let total = 0;
   const result: OrderBookLevel[] = [];
-  for (const p of sortedPrices.slice(0, maxRows)) {
-    const qty = buckets.get(p) ?? 0;
+  for (const idx of sortedIndices.slice(0, maxRows)) {
+    const qty = buckets.get(idx) ?? 0;
+    const rawPrice = idx * step;
+    const price = Number(rawPrice.toFixed(stepPrecision));
+    if (!Number.isFinite(price) || price <= 0) continue;
     total += qty;
-    result.push({ price: p, qty, total });
+    result.push({ price, qty, total });
   }
   return result;
 }
@@ -817,6 +821,7 @@ export function computeChartScale({
   fitAllLiqBands,
   liquidationBands,
   priceScaleFactor = 1,
+  tickSize,
 }: {
   width: number;
   height: number;
@@ -833,6 +838,7 @@ export function computeChartScale({
   fitAllLiqBands: boolean;
   liquidationBands: DerivativesOverview['liquidation_bands'];
   priceScaleFactor?: number;
+  tickSize?: number;
 }) {
   let minP = Number.POSITIVE_INFINITY;
   let maxP = Number.NEGATIVE_INFINITY;
@@ -847,13 +853,14 @@ export function computeChartScale({
   }
 
   if (showTraderOverlay) {
+    const hasAnchor = Number.isFinite(scaleAnchorPrice) && scaleAnchorPrice > 0;
     for (const line of traderOverlayLines) {
       const entryPrice = line.pos.entry_price;
       if (
         Number.isFinite(entryPrice) &&
         entryPrice > 0 &&
         (fitTraderOverlay ||
-          Math.abs(entryPrice - scaleAnchorPrice) / Math.max(scaleAnchorPrice, 1) <= 0.15)
+          (hasAnchor && Math.abs(entryPrice - scaleAnchorPrice) / scaleAnchorPrice <= 0.15))
       ) {
         minP = Math.min(minP, entryPrice);
         maxP = Math.max(maxP, entryPrice);
@@ -864,7 +871,7 @@ export function computeChartScale({
         Number.isFinite(liqPrice) &&
         liqPrice > 0 &&
         (fitTraderOverlay ||
-          Math.abs(liqPrice - scaleAnchorPrice) / Math.max(scaleAnchorPrice, 1) <= 0.15)
+          (hasAnchor && Math.abs(liqPrice - scaleAnchorPrice) / scaleAnchorPrice <= 0.15))
       ) {
         minP = Math.min(minP, liqPrice);
         maxP = Math.max(maxP, liqPrice);
@@ -883,15 +890,22 @@ export function computeChartScale({
     }
   }
 
-  const span = Math.max(maxP - minP, maxP * 0.002, 1e-6);
+  const minTickSpan =
+    Number.isFinite(tickSize) && (tickSize as number) > 0 ? (tickSize as number) * 4 : 0;
+  const spanFloor = Math.max(maxP * 0.002, minTickSpan, Number.MIN_VALUE);
+  const span = Math.max(maxP - minP, spanFloor);
   const clampedYScale =
     Number.isFinite(priceScaleFactor) && priceScaleFactor > 0
       ? Math.min(4, Math.max(0.25, priceScaleFactor))
       : 1;
   const midP = (maxP + minP) / 2;
   const halfSpan = (span * 0.58) / clampedYScale;
-  minP = Math.max(1e-8, midP - halfSpan);
-  maxP = midP + halfSpan;
+  const minPriceFloor =
+    Number.isFinite(tickSize) && (tickSize as number) > 0
+      ? (tickSize as number) * 0.1
+      : Math.max(maxP * 1e-6, Number.MIN_VALUE);
+  minP = Math.max(minPriceFloor, midP - halfSpan);
+  maxP = Math.max(minP + spanFloor * 0.01, midP + halfSpan);
 
   const baseFrame = computeChartFrame(width, height, ohlcHudHeight);
   let hasAboveOut = false;
@@ -1638,9 +1652,16 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
   const qtyUnitLabel = isCoinM ? '张' : symbolSpec.base_asset;
   const minNotionalUnitLabel = isCoinM ? 'USD' : symbolSpec.quote_asset;
 
+  const qtyDisplayDecimals = Math.min(
+    10,
+    Math.max(
+      clampPrecision(symbolSpec.quantity_precision, 3, 20),
+      decimalsFromStep(symbolSpec.step_size),
+    ),
+  );
   const suggestedQtyNumStr =
-    refPrice > 0 && isFiniteNumber(sizingResult.suggested_qty)
-      ? formatFixed(sizingResult.suggested_qty, clampPrecision(symbolSpec.quantity_precision, 3, 20))
+    refPrice > 0 && isFiniteNumber(sizingResult.suggested_qty) && sizingResult.suggested_qty > 0
+      ? formatFixed(sizingResult.suggested_qty, qtyDisplayDecimals)
       : null;
 
   const handleCopySuggestedQty = async () => {
@@ -1664,11 +1685,13 @@ const MemoCopySizerColumn = memo(function MemoCopySizerColumn({
           className="micro-badge num"
           style={{ height: 22, padding: '0 8px' }}
           title={
-            activeBenchSymSummary.legs.length > 1
-              ? '该币种存在多/空双向持仓，算仓已合并所有持仓腿名义敞口'
-              : activeBenchSymPos?.leverage
-                ? '带单员该币种面板杠杆（仅决定初始保证金占用，不等于真实账户风控杠杆）'
-                : '带单员当前无该币种固定面板杠杆，按动态净值比例估算'
+            activeBenchSymSummary.isHedge && activeBenchSymSummary.netSide === 'Flat'
+              ? '该币种多空等量完全对冲（净敞口为 0），算仓已暂停推荐单向开仓'
+              : activeBenchSymSummary.legs.length > 1
+                ? '该币种存在多/空双向持仓，算仓已合并所有持仓腿名义敞口'
+                : activeBenchSymPos?.leverage
+                  ? '带单员该币种面板杠杆（仅决定初始保证金占用，不等于真实账户风控杠杆）'
+                  : '带单员当前无该币种固定面板杠杆，按动态净值比例估算'
           }
         >
           {activeBenchSymSummary.legs.length > 1
@@ -4333,6 +4356,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       fitAllLiqBands,
       liquidationBands: scaleLiqBands,
       priceScaleFactor,
+      tickSize: symbolSpec.tick_size,
     });
   }, [
     chartViewportSize,
@@ -4350,6 +4374,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
     fitAllLiqBands,
     scaleLiqBands,
     priceScaleFactor,
+    symbolSpec.tick_size,
   ]);
   const chartScaleRef = useRef(chartScale);
   chartScaleRef.current = chartScale;
@@ -5955,11 +5980,14 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
   const stopLossPctNum = stopLossValidationError
     ? 0
     : Math.min(MAX_STOP_LOSS_PCT, Math.max(0, rawStopLossParsed || 0));
-  const traderPosNotional = activeBenchSymSummary.grossNotionalUsdt;
-  const symbolEffLev = computeSymbolEffectiveLeverage(
-    traderPosNotional,
-    activeBenchSnap?.margin_balance_usdt ?? 0,
-  );
+  const isFullyHedged = activeBenchSymSummary.isHedge && activeBenchSymSummary.netSide === 'Flat';
+  const traderPosNotional = isFullyHedged ? 0 : activeBenchSymSummary.grossNotionalUsdt;
+  const symbolEffLev = isFullyHedged
+    ? 0
+    : computeSymbolEffectiveLeverage(
+        traderPosNotional,
+        activeBenchSnap?.margin_balance_usdt ?? 0,
+      );
   const hasSelectedBenchmark = Boolean(activeBenchSnap);
 
   const sizingResult = useMemo(
@@ -5974,6 +6002,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
           ref_price: refPrice,
           stop_loss_pct: stopLossPctNum,
           has_selected_benchmark: hasSelectedBenchmark,
+          is_symbol_fully_hedged: isFullyHedged,
         },
         symbolSpec,
       ),
@@ -5986,6 +6015,7 @@ export const FuturesWorkspaceView = memo(function FuturesWorkspaceView({
       refPrice,
       stopLossPctNum,
       hasSelectedBenchmark,
+      isFullyHedged,
       symbolSpec,
     ],
   );

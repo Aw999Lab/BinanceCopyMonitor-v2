@@ -1606,7 +1606,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                           </span>
                           <span style={{ color: trTone.color }}>
                             {isFiniteNumber(tr.pnl_usdt) ? `${trTone.prefix}${formatNum(tr.pnl_usdt)}U` : '--'} (
-                            {formatPct(tr.pnl_pct, 1)})
+                            {formatSignedPct(tr.pnl_pct, 1)})
                           </span>
                         </div>
                       );
@@ -2333,7 +2333,7 @@ export const AutoStrategyView = memo(function AutoStrategyView({
                             }}
                           >
                             {isFiniteNumber(tr.pnl_usdt) ? `${trTone.prefix}${formatNum(tr.pnl_usdt)}U` : '--'} (
-                            {formatPct(tr.pnl_pct, 1)})
+                            {formatSignedPct(tr.pnl_pct, 1)})
                           </td>
                           <td style={{ padding: '5px 4px', color: 'var(--color-SecondaryText)' }}>
                             {tr.close_reason}

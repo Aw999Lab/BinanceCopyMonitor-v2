@@ -181,7 +181,7 @@ describe('AutoStrategyView backtest credibility, config controls & closed ledger
     expect(screen.getByText(/历史已平仓复盘/)).toBeInTheDocument();
     expect(screen.getByText('2R已减半保本')).toBeInTheDocument();
     expect(screen.getByText('2R 减半保本')).toBeInTheDocument();
-    expect(screen.getByText(/\+28\.90U \(32\.1%\)/)).toBeInTheDocument();
+    expect(screen.getByText(/\+28\.90U \(\+32\.1%\)/)).toBeInTheDocument();
   });
 
   it('renders explicit field label and USDT unit suffix beside the paper reset capital input (#252)', async () => {

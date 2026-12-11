@@ -354,7 +354,8 @@ describe('Issue #430 precision & consistency regressions', () => {
       />,
     );
     expect(screen.getByText(/对标带单员当前空仓（有效杠杆 0\.00x），暂不建议跟随开仓/)).toBeInTheDocument();
-    expect(screen.getByText('0.000 BTC')).toBeInTheDocument();
+    expect(screen.queryByText('0.000 BTC')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '复制建议开仓数量' })).not.toBeInTheDocument();
 
     // 4) <= 0.01 USDT equity while holding BTCUSDT must NOT show 100,000x; must show ∞ conservative 1.00x protection
     const cliffSnap = makeTraderSnap({

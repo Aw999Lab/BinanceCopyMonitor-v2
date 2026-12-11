@@ -1013,80 +1013,7 @@ const rawDefaultBridge: BcmBridge = {
       });
     }
     const base = await getOrInitLocalMemeState();
-    const normAddr = (addr: string, c: string) =>
-      c.trim().toLowerCase() === 'solana' ? addr.trim() : addr.trim().toLowerCase();
-    const reqChain = chain?.trim().toLowerCase();
-    const cand = base.candidates.find((c) => {
-      const cChain = c.chain.trim().toLowerCase();
-      if (reqChain && cChain !== reqChain) return false;
-      return normAddr(c.token_address, cChain) === normAddr(tokenAddress, cChain);
-    });
-    if (!cand) {
-      throw new Error('未在当前雷达列表中找到该代币');
-    }
-    if (!cand.audit.passed) {
-      throw new Error(`${cand.symbol} 未通过链上安全审计，严禁模拟冲狗`);
-    }
-    if (base.portfolio.open_positions.length >= base.config.max_open_dogs) {
-      throw new Error(`已达到最大同时持仓上限 (${base.config.max_open_dogs})`);
-    }
-    if (
-      base.portfolio.open_positions.some(
-        (p) =>
-          p.chain.trim().toLowerCase() === cand.chain.trim().toLowerCase() &&
-          normAddr(p.token_address, p.chain) === normAddr(cand.token_address, cand.chain),
-      )
-    ) {
-      throw new Error(`${cand.symbol} 已在持仓中，跳过重复冲狗`);
-    }
-    const spend = base.config.budget_per_snipe_usdt;
-    const totalDebit = spend + 0.25;
-    if (base.portfolio.cash_usdt < totalDebit) {
-      throw new Error('模拟可用资金不足');
-    }
-    const buyTaxPct = Math.min(25, Math.max(0, cand.audit.buy_tax_pct || 0));
-    const sellTaxPct = Math.min(25, Math.max(0, cand.audit.sell_tax_pct || 0));
-    const fillPrice = cand.price_usd * 1.015;
-    const qty = (spend * (1 - buyTaxPct / 100)) / fillPrice;
-    const estExitValue = qty * cand.price_usd * (1 - sellTaxPct / 100) * 0.985;
-    const pos: import('./types').PaperMemePosition = {
-      id: `meme-${Date.now()}`,
-      chain: cand.chain,
-      token_address: cand.token_address,
-      symbol: cand.symbol,
-      name: cand.name,
-      entry_price_usd: fillPrice,
-      current_price_usd: cand.price_usd,
-      qty,
-      cost_usdt: totalDebit,
-      realized_usdt: 0,
-      doubled_principal_out: false,
-      quad_take_profit_done: false,
-      peak_price_usd: 0,
-      stop_loss_price_usd: fillPrice * (1 - base.config.stop_loss_pct / 100),
-      buy_tax_pct: buyTaxPct,
-      sell_tax_pct: sellTaxPct,
-      unrealized_pnl_usdt: estExitValue - totalDebit,
-      unrealized_pnl_pct: ((estExitValue - totalDebit) / totalDebit) * 100,
-      dex_url: normalizeAllowedExternalUrl(cand.dex_url) ?? '',
-      opened_at_ms: Date.now(),
-    };
-    const nextPositions = [...base.portfolio.open_positions, pos];
-    const nextCash = base.portfolio.cash_usdt - totalDebit;
-    const openVal = nextPositions.reduce((sum, p) => {
-      const sellMult = 1 - Math.min(25, Math.max(0, p.sell_tax_pct || 0)) / 100;
-      return sum + p.qty * p.current_price_usd * sellMult;
-    }, 0);
-    localMemeState = {
-      ...base,
-      last_error: null,
-      portfolio: {
-        ...base.portfolio,
-        cash_usdt: nextCash,
-        equity_usdt: nextCash + openVal,
-        open_positions: nextPositions,
-      },
-    };
+    localMemeState = applyLocalMemePaperSnipe(base, tokenAddress, chain);
     return structuredClone(localMemeState);
   },
 
@@ -1097,45 +1024,7 @@ const rawDefaultBridge: BcmBridge = {
       });
     }
     const base = await getOrInitLocalMemeState();
-    const pos = base.portfolio.open_positions.find((p) => p.id === positionId);
-    if (!pos) {
-      throw new Error('未找到对应模拟持仓');
-    }
-    const sellTaxMult = 1 - Math.min(25, Math.max(0, pos.sell_tax_pct || 0)) / 100;
-    const netProceeds = Math.max(0, pos.qty * pos.current_price_usd * sellTaxMult * 0.985 - 0.25);
-    const totalOut = pos.realized_usdt + netProceeds;
-    const pnl = totalOut - pos.cost_usdt;
-    const closed: import('./types').ClosedMemeTrade = {
-      id: pos.id,
-      chain: pos.chain,
-      symbol: pos.symbol,
-      entry_price_usd: pos.entry_price_usd,
-      exit_price_usd: pos.current_price_usd,
-      cost_usdt: pos.cost_usdt,
-      pnl_usdt: pnl,
-      pnl_pct: pos.cost_usdt > 0 ? (pnl / pos.cost_usdt) * 100 : 0,
-      close_reason: '手动模拟卖出',
-      opened_at_ms: pos.opened_at_ms,
-      closed_at_ms: Date.now(),
-    };
-    const nextOpen = base.portfolio.open_positions.filter((p) => p.id !== positionId);
-    const nextCash = base.portfolio.cash_usdt + netProceeds;
-    const openVal = nextOpen.reduce((sum, p) => {
-      const sellMult = 1 - Math.min(25, Math.max(0, p.sell_tax_pct || 0)) / 100;
-      return sum + p.qty * p.current_price_usd * sellMult;
-    }, 0);
-    localMemeState = {
-      ...base,
-      last_error: null,
-      portfolio: {
-        ...base.portfolio,
-        cash_usdt: nextCash,
-        equity_usdt: nextCash + openVal,
-        realized_pnl_usdt: base.portfolio.realized_pnl_usdt + pnl,
-        open_positions: nextOpen,
-        closed_trades: [closed, ...base.portfolio.closed_trades],
-      },
-    };
+    localMemeState = applyLocalMemePaperClose(base, positionId);
     return structuredClone(localMemeState);
   },
 
@@ -1282,6 +1171,150 @@ export const defaultBridge: BcmBridge = createCoalescedBridge(rawDefaultBridge);
 
 let localMemeState: import('./types').MemeRadarDashboardState | null = null;
 let localMemeInitPromise: Promise<import('./types').MemeRadarDashboardState> | null = null;
+
+function clampMemeTaxPct(raw: unknown): number {
+  return typeof raw === 'number' && Number.isFinite(raw) ? Math.min(99, Math.max(0, raw)) : 0;
+}
+
+function computeMemePositionMarkValue(pos: {
+  qty: number;
+  current_price_usd: number;
+  sell_tax_pct?: number;
+}): number {
+  const sellTaxPct = clampMemeTaxPct(pos.sell_tax_pct);
+  const sellMult = Math.max(0, 1 - sellTaxPct / 100);
+  const raw = pos.qty * pos.current_price_usd * sellMult;
+  return Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+/** Browser preview fallback for Meme paper snipe aligned with Rust `onchain.rs` 99% tax clamp & equity conservation. */
+export function applyLocalMemePaperSnipe(
+  base: import('./types').MemeRadarDashboardState,
+  tokenAddress: string,
+  chain?: string,
+): import('./types').MemeRadarDashboardState {
+  const normAddr = (addr: string, c: string) =>
+    c.trim().toLowerCase() === 'solana' ? addr.trim() : addr.trim().toLowerCase();
+  const reqChain = chain?.trim().toLowerCase();
+  const cand = base.candidates.find((c) => {
+    const cChain = c.chain.trim().toLowerCase();
+    if (reqChain && cChain !== reqChain) return false;
+    return normAddr(c.token_address, cChain) === normAddr(tokenAddress, cChain);
+  });
+  if (!cand) {
+    throw new Error('未在当前雷达列表中找到该代币');
+  }
+  if (!cand.audit.passed) {
+    throw new Error(`${cand.symbol} 未通过链上安全审计，严禁模拟冲狗`);
+  }
+  if (base.portfolio.open_positions.length >= base.config.max_open_dogs) {
+    throw new Error(`已达到最大同时持仓上限 (${base.config.max_open_dogs})`);
+  }
+  if (
+    base.portfolio.open_positions.some(
+      (p) =>
+        p.chain.trim().toLowerCase() === cand.chain.trim().toLowerCase() &&
+        normAddr(p.token_address, p.chain) === normAddr(cand.token_address, cand.chain),
+    )
+  ) {
+    throw new Error(`${cand.symbol} 已在持仓中，跳过重复冲狗`);
+  }
+  if (!Number.isFinite(cand.price_usd) || cand.price_usd <= 0) {
+    throw new Error('代币价格无效，无法开仓');
+  }
+  const spend = base.config.budget_per_snipe_usdt;
+  const totalDebit = spend + 0.25;
+  if (base.portfolio.cash_usdt < totalDebit) {
+    throw new Error('模拟可用资金不足');
+  }
+  const buyTaxPct = clampMemeTaxPct(cand.audit.buy_tax_pct);
+  const sellTaxPct = clampMemeTaxPct(cand.audit.sell_tax_pct);
+  const fillPrice = cand.price_usd * 1.015;
+  const qty = (spend * (1 - buyTaxPct / 100)) / fillPrice;
+  const posMarkValue = computeMemePositionMarkValue({
+    qty,
+    current_price_usd: cand.price_usd,
+    sell_tax_pct: sellTaxPct,
+  });
+  const pos: import('./types').PaperMemePosition = {
+    id: `meme-${Date.now()}`,
+    chain: cand.chain,
+    token_address: cand.token_address,
+    symbol: cand.symbol,
+    name: cand.name,
+    entry_price_usd: fillPrice,
+    current_price_usd: cand.price_usd,
+    qty,
+    cost_usdt: totalDebit,
+    realized_usdt: 0,
+    doubled_principal_out: false,
+    quad_take_profit_done: false,
+    peak_price_usd: Math.max(fillPrice, cand.price_usd),
+    stop_loss_price_usd: fillPrice * (1 - base.config.stop_loss_pct / 100),
+    buy_tax_pct: buyTaxPct,
+    sell_tax_pct: sellTaxPct,
+    unrealized_pnl_usdt: posMarkValue - totalDebit,
+    unrealized_pnl_pct: ((posMarkValue - totalDebit) / totalDebit) * 100,
+    dex_url: normalizeAllowedExternalUrl(cand.dex_url) ?? '',
+    opened_at_ms: Date.now(),
+  };
+  const nextPositions = [...base.portfolio.open_positions, pos];
+  const nextCash = base.portfolio.cash_usdt - totalDebit;
+  const openVal = nextPositions.reduce((sum, p) => sum + computeMemePositionMarkValue(p), 0);
+  return {
+    ...base,
+    last_error: null,
+    portfolio: {
+      ...base.portfolio,
+      cash_usdt: nextCash,
+      equity_usdt: nextCash + openVal,
+      open_positions: nextPositions,
+    },
+  };
+}
+
+/** Browser preview fallback for closing a Meme paper position aligned with Rust `onchain.rs`. */
+export function applyLocalMemePaperClose(
+  base: import('./types').MemeRadarDashboardState,
+  positionId: string,
+): import('./types').MemeRadarDashboardState {
+  const pos = base.portfolio.open_positions.find((p) => p.id === positionId);
+  if (!pos) {
+    throw new Error('未找到对应模拟持仓');
+  }
+  const sellTaxMult = Math.max(0, 1 - clampMemeTaxPct(pos.sell_tax_pct) / 100);
+  const netProceeds = Math.max(0, pos.qty * pos.current_price_usd * sellTaxMult * 0.985 - 0.25);
+  const totalOut = pos.realized_usdt + netProceeds;
+  const pnl = totalOut - pos.cost_usdt;
+  const closed: import('./types').ClosedMemeTrade = {
+    id: pos.id,
+    chain: pos.chain,
+    symbol: pos.symbol,
+    entry_price_usd: pos.entry_price_usd,
+    exit_price_usd: pos.current_price_usd,
+    cost_usdt: pos.cost_usdt,
+    pnl_usdt: pnl,
+    pnl_pct: pos.cost_usdt > 0 ? (pnl / pos.cost_usdt) * 100 : 0,
+    close_reason: '手动模拟卖出',
+    opened_at_ms: pos.opened_at_ms,
+    closed_at_ms: Date.now(),
+  };
+  const nextOpen = base.portfolio.open_positions.filter((p) => p.id !== positionId);
+  const nextCash = base.portfolio.cash_usdt + netProceeds;
+  const openVal = nextOpen.reduce((sum, p) => sum + computeMemePositionMarkValue(p), 0);
+  return {
+    ...base,
+    last_error: null,
+    portfolio: {
+      ...base.portfolio,
+      cash_usdt: nextCash,
+      equity_usdt: nextCash + openVal,
+      realized_pnl_usdt: base.portfolio.realized_pnl_usdt + pnl,
+      open_positions: nextOpen,
+      closed_trades: [closed, ...base.portfolio.closed_trades],
+    },
+  };
+}
 
 async function getOrInitLocalMemeState(): Promise<import('./types').MemeRadarDashboardState> {
   if (localMemeState) {

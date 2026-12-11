@@ -24,11 +24,12 @@ import { type AnomalyStore, useAnomalyStream } from '../../stores/anomalyStore';
 import { type TickerStore, useTicker } from '../../stores/tickerStore';
 import {
   buildOiChartModel,
-  formatCompactUsd,
   formatLiqTapeNotionalUsd,
+  formatOiCompactDollar,
   formatOiTimestamp,
   formatSignedCompactUsd,
   formatSignedPct,
+  formatThresholdUsdCompact,
   pickNearestOiPointIndex,
   type OiChartModel,
 } from './oiChartMath';
@@ -398,7 +399,7 @@ function renderLiquidationBandRow(
           marginLeft: 'auto',
         }}
       >
-        估算强度 {formatCompactUsd(b.intensity_usdt)}
+        估算强度 {formatOiCompactDollar(b.intensity_usdt)}
       </span>
     </div>
   );
@@ -456,13 +457,6 @@ function kindBadgeLabel(kind: AnomalyKind, bullish?: boolean): string {
     case 'PriceTargetHit':
       return '点位触达';
   }
-}
-
-function formatThresholdUsdCompact(usd: number): string {
-  if (!Number.isFinite(usd) || usd <= 0) return '$0';
-  if (usd >= 1_000_000) return `$${(usd / 1_000_000).toFixed(usd % 1_000_000 === 0 ? 0 : 1)}M`;
-  if (usd >= 1_000) return `$${Math.round(usd / 1_000)}K`;
-  return `$${Math.round(usd)}`;
 }
 
 function liqDedupKey(l: LiquidationOrderTick): string {
@@ -912,7 +906,7 @@ function OiMiniAreaChart({ model }: { model: OiChartModel | null }) {
                   {formatOiTimestamp(hoveredPt.timestampMs, true)}
                 </div>
                 <div style={{ fontWeight: 600 }}>
-                  持仓 {formatCompactUsd(hoveredPt.openInterestUsdt)}
+                  持仓 {formatOiCompactDollar(hoveredPt.openInterestUsdt)}
                 </div>
                 <div
                   style={{
@@ -1891,7 +1885,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                 </span>
               </span>
               <b style={{ fontSize: 16 }}>
-                {overview ? formatCompactUsd(overview.current_oi_usdt) : '--'}
+                {overview ? formatOiCompactDollar(overview.current_oi_usdt) : '--'}
               </b>
               <div style={{ display: 'flex', gap: 8, fontSize: 11 }}>
                 <span
@@ -2044,7 +2038,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                   )}
                 </div>
                 <b style={{ fontSize: 16, color: card.color }}>
-                  {overview ? formatCompactUsd(card.value) : '--'}
+                  {overview ? formatOiCompactDollar(card.value) : '--'}
                 </b>
                 <span style={{ color: 'var(--color-TertiaryText)', fontSize: 11 }}>
                   {overview?.coinglass_api_enhanced ? card.cgCaption : card.liveCaption}
@@ -2228,7 +2222,7 @@ export const AnomalyRadarView = memo(function AnomalyRadarView({
                     </div>
                     <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
                       <span style={{ color: 'var(--color-TertiaryText)' }}>
-                        {overview ? formatCompactUsd(overview.current_oi_usdt) : '--'}
+                        {overview ? formatOiCompactDollar(overview.current_oi_usdt) : '--'}
                       </span>
                       {oiChartModel && (
                         <span
