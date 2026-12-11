@@ -85,7 +85,7 @@ export function findPreviousTag(currentTag) {
   }
 }
 
-export function collectCommitsSince(prevTag, currentTag = '', limit = 100) {
+export function collectCommitsSince(prevTag, currentTag = '', limit = 300) {
   try {
     let endRef = 'HEAD';
     if (currentTag) {

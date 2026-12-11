@@ -74,6 +74,8 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
 
     expect(releaseYml).toContain('publish-release:');
     expect(releaseYml).toContain('needs: [build-windows, build-macos, build-linux, build-android]');
+    expect(releaseYml).toContain('build-frontend:');
+    expect(releaseYml).toContain('pattern: assets-*');
     expect(releaseYml).not.toContain('generate_release_notes: true');
     expect(releaseYml).toContain('scripts/generate-release-notes.mjs');
     expect(releaseYml).toContain('scripts/collect-release-issues.mjs');
@@ -114,7 +116,6 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     const verifyFeBlock = ciYml.match(/verify-frontend:[\s\S]*?(?=\n\s{2}verify-windows)/)?.[0] || '';
     expect(verifyFeBlock).toContain('node scripts/check-invariants.mjs');
     expect(verifyFeBlock).toContain('node scripts/dogfood/lib/redact.test.mjs');
-    expect(verifyFeBlock).toContain('frontend-dist');
     expect(ciYml).toContain('verify-windows-scripts:');
     expect(ciYml).toContain("needs.detect-changes.outputs.run_windows_scripts == 'true'");
     expect(ciYml).toContain("needs.detect-changes.outputs.run_rust == 'true'");
@@ -123,10 +124,12 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     expect(verifyLinuxBlock).toContain('ubuntu-22.04');
     expect(verifyLinuxBlock).toContain('ubuntu-22.04-arm');
     expect(verifyLinuxBlock).toContain('arch: arm64');
+    expect(verifyLinuxBlock).toMatch(/^\s+needs:\s*detect-changes\b/m);
 
     const verifyMacosBlock = ciYml.match(/verify-macos:[\s\S]*?(?=\n\s{2}verify-android:)/)?.[0] || '';
     expect(verifyMacosBlock).not.toContain('ci-linux');
     expect(verifyMacosBlock).not.toContain('matrix.arch');
+    expect(verifyMacosBlock).toMatch(/^\s+needs:\s*detect-changes\b/m);
 
     const releaseYml = fs
       .readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8')
@@ -143,6 +146,11 @@ describe('CI & Release workflow safety invariants (Issue #237)', () => {
     );
     expect(ciYml).toContain('scripts/configure-gradle-network.sh');
     expect(ciYml).toMatch(/for attempt in 1 2 3;[\s\S]{0,200}tauri android init/);
+    expect(ciYml).toMatch(/verify-android:[\s\S]*?\n\s+needs:\s*detect-changes\b/);
+    expect(ciYml).toMatch(/verify-android:[\s\S]*?\n\s+timeout-minutes:\s*\d+/);
+    expect(ciYml).toContain(
+      'cargo clippy --manifest-path src-tauri/Cargo.toml --target aarch64-pc-windows-msvc --workspace --all-targets -- -D warnings',
+    );
   });
 
   it('configures Gradle network resilience timeouts, retries, worker cap, and Maven fallback mirror', async () => {
@@ -587,6 +595,48 @@ fi
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('enforces release.yml job timeouts, shared frontend-dist, exact bundle version matching, dispatch ancestry/CI gate, and pending-issues ordering (#455)', () => {
+    const releaseYml = fs
+      .readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8')
+      .replace(/\r\n/g, '\n');
+
+    for (const jobName of [
+      'build-frontend',
+      'build-windows',
+      'build-macos',
+      'build-linux',
+      'build-android',
+      'publish-release',
+    ]) {
+      const jobSection = releaseYml.match(new RegExp(`^  ${jobName}:[\\s\\S]*?(?=^  [a-z0-9-]+:|(?![\\s\\S]))`, 'm'))?.[0] || '';
+      expect(jobSection, `${jobName} must declare timeout-minutes`).toMatch(/^\s+timeout-minutes:\s*\d+/m);
+    }
+
+    for (const buildJob of ['build-windows', 'build-macos', 'build-linux', 'build-android']) {
+      const jobSection = releaseYml.match(new RegExp(`^  ${buildJob}:[\\s\\S]*?(?=^  [a-z0-9-]+:|(?![\\s\\S]))`, 'm'))?.[0] || '';
+      expect(jobSection, `${buildJob} must depend on build-frontend`).toMatch(/^\s+needs:\s*\[?build-frontend\]?/m);
+      expect(jobSection, `${buildJob} must download frontend-dist`).toContain('name: frontend-dist');
+      expect(jobSection, `${buildJob} must disable duplicate beforeBuildCommand`).toContain('beforeBuildCommand');
+    }
+
+    // Dispatch safety gate: origin/main ancestry + green ci.yml check
+    const feSection = releaseYml.match(/^  build-frontend:[\s\S]*?(?=^  build-windows:)/m)?.[0] || '';
+    expect(feSection).toContain('actions: read');
+    expect(feSection).toContain('merge-base --is-ancestor');
+    expect(feSection).toContain('gh run list');
+
+    // Bundle cleanup & exact version matching
+    expect(releaseYml).toContain('CFBundleShortVersionString');
+    expect(releaseYml).toMatch(/release\/bundle\/nsis/);
+    expect(releaseYml).toMatch(/release\/bundle\/deb[\s\S]*?\$\{VER\}|\*\$VER\*\.deb/);
+
+    // pending-issues.md must be generated BEFORE Upload combined release bundle artifact
+    const pendingIdx = releaseYml.indexOf('Summarize Pending Linked Issues');
+    const uploadCombinedIdx = releaseYml.indexOf('Upload combined release bundle artifact');
+    expect(pendingIdx).toBeGreaterThan(-1);
+    expect(uploadCombinedIdx).toBeGreaterThan(pendingIdx);
+  });
 });
 
 describe('CI/Release cache unification, deduplication, and icon hygiene (#443, #470)', () => {
@@ -599,8 +649,7 @@ describe('CI/Release cache unification, deduplication, and icon hygiene (#443, #
 
     const verifyWinBlock = ciYml.match(/verify-windows:[\s\S]*?(?=\n\s{2}verify-linux:)/)?.[0] || '';
     expect(verifyWinBlock).toContain('timeout-minutes:');
-    expect(verifyWinBlock).toContain('verify-frontend');
-    expect(verifyWinBlock).toContain('frontend-dist');
+    expect(verifyWinBlock).toMatch(/^\s+needs:\s*detect-changes\b/m);
     expect(verifyWinBlock).toContain('key: win-amd64');
     expect(verifyWinBlock).not.toContain('./scripts/check.ps1');
 
@@ -615,7 +664,6 @@ describe('CI/Release cache unification, deduplication, and icon hygiene (#443, #
     const verifyAndroidBlock = ciYml.match(/verify-android:[\s\S]*$/)?.[0] || '';
     expect(verifyAndroidBlock).toContain('key: android-arm64');
     expect(verifyAndroidBlock).not.toContain('ci-android-arm64');
-    expect(verifyAndroidBlock).not.toMatch(/^\s*run:\s*npm ci\s*$/m);
 
     const expectedGradleKey =
       "android-gradle-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock', 'package-lock.json', 'scripts/configure-gradle-network.sh', 'src-tauri/crates/bcm-app/tauri.conf.json') }}";

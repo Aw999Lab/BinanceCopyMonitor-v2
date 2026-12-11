@@ -200,6 +200,12 @@ function extractMemberChainBefore(masked, dotIdx) {
       p = open - 1;
       continue;
     }
+    if (ch === '>' && (p === 0 || masked[p - 1] !== '=')) {
+      const open = findMatchingBackward(masked, p, '<', '>');
+      if (open < 0) break;
+      p = open - 1;
+      continue;
+    }
     if (ch === '.') {
       p--;
       let q = p;
@@ -223,12 +229,13 @@ function extractMemberChainBefore(masked, dotIdx) {
   return masked.slice(Math.max(0, p + 1), dotIdx);
 }
 
-function maskJsCommentsAndStringsPreservingLength(src) {
+function maskJsCommentsAndStringsPreservingLength(src, { keepStrings = false } = {}) {
   const out = [];
   const n = src.length;
   let i = 0;
   let prevSig = '';
   const templateBraceStack = [];
+  const pushStrChar = (c) => (keepStrings ? c : c === '\n' ? '\n' : ' ');
   const canStartRegex = () =>
     prevSig === '' ||
     '([{,;:=?!~&|^+-*%'.includes(prevSig) ||
@@ -268,72 +275,72 @@ function maskJsCommentsAndStringsPreservingLength(src) {
     }
     if (ch === "'" || ch === '"') {
       const quote = ch;
-      out.push(' ');
+      out.push(keepStrings ? quote : ' ');
       i++;
       while (i < n) {
         if (src[i] === '\\' && i + 1 < n) {
-          out.push(' ', src[i + 1] === '\n' ? '\n' : ' ');
+          out.push(keepStrings ? '\\' : ' ', pushStrChar(src[i + 1]));
           i += 2;
           continue;
         }
         if (src[i] === quote) {
-          out.push(' ');
+          out.push(keepStrings ? quote : ' ');
           i++;
           break;
         }
-        out.push(src[i] === '\n' ? '\n' : ' ');
+        out.push(pushStrChar(src[i]));
         i++;
       }
       prevSig = quote;
       continue;
     }
     if (ch === '`') {
-      out.push(' ');
+      out.push(keepStrings ? '`' : ' ');
       i++;
       while (i < n) {
         if (src[i] === '\\' && i + 1 < n) {
-          out.push(' ', src[i + 1] === '\n' ? '\n' : ' ');
+          out.push(keepStrings ? '\\' : ' ', pushStrChar(src[i + 1]));
           i += 2;
           continue;
         }
         if (src[i] === '$' && src[i + 1] === '{') {
-          out.push(' ', ' ');
+          out.push(keepStrings ? '$' : ' ', keepStrings ? '{' : ' ');
           i += 2;
           templateBraceStack.push(1);
           prevSig = '{';
           break;
         }
         if (src[i] === '`') {
-          out.push(' ');
+          out.push(keepStrings ? '`' : ' ');
           i++;
           prevSig = '`';
           break;
         }
-        out.push(src[i] === '\n' ? '\n' : ' ');
+        out.push(pushStrChar(src[i]));
         i++;
       }
       continue;
     }
     if (ch === '/' && canStartRegex()) {
-      out.push(' ');
+      out.push(keepStrings ? '/' : ' ');
       i++;
       let inClass = false;
       while (i < n) {
         if (src[i] === '\\' && i + 1 < n) {
-          out.push(' ', src[i + 1] === '\n' ? '\n' : ' ');
+          out.push(keepStrings ? '\\' : ' ', pushStrChar(src[i + 1]));
           i += 2;
           continue;
         }
         if (src[i] === '[') inClass = true;
         else if (src[i] === ']') inClass = false;
         else if (src[i] === '/' && !inClass) {
-          out.push(' ');
+          out.push(keepStrings ? '/' : ' ');
           i++;
           break;
         } else if (src[i] === '\n') {
           break;
         }
-        out.push(src[i] === '\n' ? '\n' : ' ');
+        out.push(pushStrChar(src[i]));
         i++;
       }
       prevSig = ')';
@@ -346,28 +353,28 @@ function maskJsCommentsAndStringsPreservingLength(src) {
         templateBraceStack[templateBraceStack.length - 1]--;
         if (templateBraceStack[templateBraceStack.length - 1] === 0) {
           templateBraceStack.pop();
-          out.push(' ');
+          out.push(keepStrings ? '}' : ' ');
           i++;
           while (i < n) {
             if (src[i] === '\\' && i + 1 < n) {
-              out.push(' ', src[i + 1] === '\n' ? '\n' : ' ');
+              out.push(keepStrings ? '\\' : ' ', pushStrChar(src[i + 1]));
               i += 2;
               continue;
             }
             if (src[i] === '$' && src[i + 1] === '{') {
-              out.push(' ', ' ');
+              out.push(keepStrings ? '$' : ' ', keepStrings ? '{' : ' ');
               i += 2;
               templateBraceStack.push(1);
               prevSig = '{';
               break;
             }
             if (src[i] === '`') {
-              out.push(' ');
+              out.push(keepStrings ? '`' : ' ');
               i++;
               prevSig = '`';
               break;
             }
-            out.push(src[i] === '\n' ? '\n' : ' ');
+            out.push(pushStrChar(src[i]));
             i++;
           }
           continue;
@@ -529,8 +536,311 @@ function extractBalancedBraceBlock(text, startIdx) {
   return { start: startIdx, end: text.length, slice: text.slice(startIdx) };
 }
 
+function maskPreservingNewlines(text, start, end) {
+  let masked = '';
+  for (let i = start; i < end; i++) {
+    masked += text[i] === '\n' ? '\n' : ' ';
+  }
+  return text.slice(0, start) + masked + text.slice(end);
+}
+
 /**
- * Runs 8 zero-token static invariants across a repo root.
+ * Replaces `#[cfg(test)]` annotated items (functions, modules, impls) with spaces while keeping
+ * line numbers and character offsets exact, and leaving surrounding production items intact.
+ */
+function maskRustCfgTestItems(cleanRs) {
+  let out = cleanRs;
+  const cfgTestRe = /#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/g;
+  let m;
+  while ((m = cfgTestRe.exec(out)) !== null) {
+    let i = m.index + m[0].length;
+    while (i < out.length) {
+      while (i < out.length && /\s/.test(out[i])) i++;
+      if (out[i] === '#' && out[i + 1] === '[') {
+        const closeAttr = findMatchingForward(out, i + 1, '[', ']');
+        if (closeAttr < 0) break;
+        i = closeAttr + 1;
+        continue;
+      }
+      break;
+    }
+    let paren = 0;
+    let bracket = 0;
+    let endIdx = -1;
+    for (let j = i; j < out.length; j++) {
+      const ch = out[j];
+      if (ch === '(') paren++;
+      else if (ch === ')') paren = Math.max(0, paren - 1);
+      else if (ch === '[') bracket++;
+      else if (ch === ']') bracket = Math.max(0, bracket - 1);
+      else if (ch === ';' && paren === 0 && bracket === 0) {
+        endIdx = j + 1;
+        break;
+      } else if (ch === '{' && paren === 0 && bracket === 0) {
+        const closeBrace = findMatchingForward(out, j, '{', '}');
+        endIdx = closeBrace >= 0 ? closeBrace + 1 : out.length;
+        break;
+      }
+    }
+    if (endIdx > m.index) {
+      out = maskPreservingNewlines(out, m.index, endIdx);
+      cfgTestRe.lastIndex = endIdx;
+    }
+  }
+  return out;
+}
+
+function findRustAsyncRanges(blockText) {
+  const ranges = [];
+  const asyncSpawnRe = /\b(?:tauri::async_runtime::spawn|Handle::current\(\)\.spawn)\s*\(/g;
+  let m;
+  while ((m = asyncSpawnRe.exec(blockText)) !== null) {
+    const openParen = blockText.indexOf('(', m.index);
+    const closeParen = findMatchingForward(blockText, openParen, '(', ')');
+    if (closeParen > openParen) {
+      ranges.push([openParen, closeParen + 1]);
+    }
+  }
+  const asyncBlockRe = /\basync(?:\s+move)?\s*\{/g;
+  while ((m = asyncBlockRe.exec(blockText)) !== null) {
+    const openBrace = blockText.indexOf('{', m.index);
+    const closeBrace = findMatchingForward(blockText, openBrace, '{', '}');
+    if (closeBrace > openBrace) {
+      ranges.push([openBrace, closeBrace + 1]);
+    }
+  }
+  return ranges;
+}
+
+function isInAnyRange(idx, ranges) {
+  for (const [s, e] of ranges) {
+    if (idx >= s && idx < e) return true;
+  }
+  return false;
+}
+
+function skipBalancedGenerics(text, ltIdx) {
+  let depth = 1;
+  let i = ltIdx + 1;
+  while (i < text.length && depth > 0) {
+    const ch = text[i];
+    if (ch === '<') depth++;
+    else if (ch === '>' && text[i - 1] !== '-') depth--;
+    i++;
+  }
+  return depth === 0 ? i : -1;
+}
+
+/**
+ * Returns the character offset in `fnBody` (relative to `fnBody` start) after a top-level
+ * `let <named_ident> = ...inner().enter();` guard, or Infinity if none exists at brace depth 1.
+ * Bare `let _ = ...` drops the guard immediately and does NOT keep the reactor entered.
+ */
+function findTopLevelEnterGuardOffset(fnBody) {
+  let depth = 0;
+  let stmtStart = 0;
+  for (let i = 0; i < fnBody.length; i++) {
+    const ch = fnBody[i];
+    if (ch === '{') {
+      depth++;
+      if (depth === 1) stmtStart = i + 1;
+    } else if (ch === '}') {
+      depth = Math.max(0, depth - 1);
+      if (depth === 1) stmtStart = i + 1;
+    } else if (ch === ';' && depth === 1) {
+      const stmt = fnBody.slice(stmtStart, i + 1);
+      if (/\blet\s+(?:_[A-Za-z0-9_]+|[A-Za-z][A-Za-z0-9_]*)\s*=\s*[^;]*\.inner\s*\(\s*\)\s*\.enter\s*\(\s*\)/.test(stmt)) {
+        return i + 1;
+      }
+      stmtStart = i + 1;
+    }
+  }
+  return Infinity;
+}
+
+const RUST_IGNORED_CALLS = new Set([
+  'setup', 'unwrap', 'unwrap_or_else', 'expect', 'clone', 'map', 'unwrap_or', 'join',
+  'is_some', 'is_none', 'is_ok', 'is_err', 'ok', 'err', 'path', 'app_data_dir', 'manage',
+  'handle', 'get_webview_window', 'set_title', 'set_skip_taskbar', 'set_always_on_bottom',
+  'open_at', 'new_in_memory', 'set_runtime_profile', 'get_settings_sync',
+  'set_futures_app_handle', 'spawn', 'subscribe', 'elapsed', 'interval',
+  'set_missed_tick_behavior', 'tick', 'cancelled', 'wal_checkpoint_truncate', 'read',
+  'write', 'lock', 'push', 'contains', 'cloned', 'iter', 'filter_map', 'collect',
+  'emit', 'Ok', 'Err', 'Some', 'None', 'into', 'from', 'default', 'new', 'to_string',
+  'as_str', 'trim', 'split', 'format', 'starts_with', 'ends_with', 'len', 'is_empty',
+  'get', 'insert', 'remove', 'current', 'var', 'other', 'child_token', 'blocking_lock',
+  'into_inner', 'fetch_add', 'load', 'store', 'send', 'send_modify', 'drop', 'channel',
+  'max', 'min', 'clamp', 'is_cancelled', 'as_ref', 'as_deref', 'take',
+]);
+
+function extractRustCallsInBlock(blockText, asyncRanges) {
+  const calls = [];
+  const callRe = /((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*)([a-z_][a-z0-9_]*)\s*(?:::\s*<|\()/g;
+  let cm;
+  while ((cm = callRe.exec(blockText)) !== null) {
+    if (isInAnyRange(cm.index, asyncRanges)) continue;
+    const tail = cm[0];
+    if (tail.endsWith('<')) {
+      const afterGenerics = skipBalancedGenerics(blockText, cm.index + tail.length - 1);
+      if (afterGenerics < 0) continue;
+      let p = afterGenerics;
+      while (p < blockText.length && /\s/.test(blockText[p])) p++;
+      if (blockText[p] !== '(') continue;
+    }
+    const qualifier = (cm[1] || '').replace(/\s+/g, '');
+    const fnName = cm[2];
+    if (RUST_IGNORED_CALLS.has(fnName)) continue;
+    if (/^(?:std|core|alloc|tokio|tauri|tracing|serde_json|Arc|Vec|String|Result|Option|Duration|SystemTime|UNIX_EPOCH|Ordering)::/i.test(qualifier)) {
+      continue;
+    }
+    const cratePrefix = qualifier.split('::')[0] || '';
+    calls.push({ fnName, cratePrefix: cratePrefix.replace(/_/g, '-'), offset: cm.index });
+  }
+  return calls;
+}
+
+function parseRustFnDefinitions(cratesDir) {
+  const byName = new Map();
+  if (!fs.existsSync(cratesDir)) return byName;
+  for (const entry of fs.readdirSync(cratesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const crateName = entry.name;
+    const crateSrc = path.join(cratesDir, crateName, 'src');
+    for (const rsFile of listFilesRec(crateSrc, (_f, n) => n.endsWith('.rs'))) {
+      const rawRs = fs.readFileSync(rsFile, 'utf8');
+      const cleanRs = stripCommentsAndStringsPreservingLines(rawRs);
+      const prodRs = maskRustCfgTestItems(cleanRs);
+      const fnDefRe = /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
+      let fm;
+      while ((fm = fnDefRe.exec(prodRs)) !== null) {
+        const fnName = fm[1];
+        const prevLineBound = Math.max(
+          prodRs.lastIndexOf(';', fm.index),
+          prodRs.lastIndexOf('}', fm.index),
+          prodRs.lastIndexOf('{', fm.index),
+        );
+        const headerPrefix = prodRs.slice(prevLineBound + 1, fm.index);
+        const isAsync = /(?:^|[^\w])async(?:\s+unsafe)?\s*$/.test(headerPrefix);
+
+        let pos = fm.index + fm[0].length;
+        while (pos < prodRs.length && /\s/.test(prodRs[pos])) pos++;
+        if (prodRs[pos] === '<') {
+          const afterGenerics = skipBalancedGenerics(prodRs, pos);
+          if (afterGenerics < 0) continue;
+          pos = afterGenerics;
+          while (pos < prodRs.length && /\s/.test(prodRs[pos])) pos++;
+        }
+        if (prodRs[pos] !== '(') continue;
+        const closeParen = findMatchingForward(prodRs, pos, '(', ')');
+        if (closeParen < 0) continue;
+
+        let pDepth = 0;
+        let bDepth = 0;
+        let bodyOpen = -1;
+        let isDeclOnly = false;
+        for (let k = closeParen + 1; k < prodRs.length; k++) {
+          const ch = prodRs[k];
+          if (ch === '(') pDepth++;
+          else if (ch === ')') pDepth = Math.max(0, pDepth - 1);
+          else if (ch === '[') bDepth++;
+          else if (ch === ']') bDepth = Math.max(0, bDepth - 1);
+          else if (ch === ';' && pDepth === 0 && bDepth === 0) {
+            isDeclOnly = true;
+            break;
+          } else if (ch === '{' && pDepth === 0 && bDepth === 0) {
+            bodyOpen = k;
+            break;
+          }
+        }
+        if (isDeclOnly || bodyOpen < 0) continue;
+
+        const fnBlock = extractBalancedBraceBlock(prodRs, bodyOpen);
+        const def = {
+          id: `${rsFile}:${bodyOpen}`,
+          crateName,
+          rsFile,
+          rawRs,
+          fnName,
+          isAsync,
+          bodyStart: bodyOpen,
+          bodySlice: fnBlock.slice,
+        };
+        if (!byName.has(fnName)) byName.set(fnName, []);
+        byName.get(fnName).push(def);
+      }
+    }
+  }
+  return byName;
+}
+
+function scanJsxInputTags(text) {
+  const tags = [];
+  const re = /<input(?=[\s/>])/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    let i = m.index + 6;
+    let brace = 0;
+    let quote = null;
+    while (i < text.length) {
+      const ch = text[i];
+      if (quote) {
+        if (ch === '\\' && i + 1 < text.length) {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        i++;
+        continue;
+      }
+      if (ch === '/' && text[i + 1] === '/') {
+        while (i < text.length && text[i] !== '\n') i++;
+        continue;
+      }
+      if (ch === '/' && text[i + 1] === '*') {
+        i += 2;
+        while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++;
+        i += 2;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch;
+        i++;
+        continue;
+      }
+      if (ch === '{') brace++;
+      else if (ch === '}') brace = Math.max(0, brace - 1);
+      else if (ch === '>' && brace === 0) {
+        tags.push({ index: m.index, tag: text.slice(m.index, i + 1) });
+        break;
+      }
+      i++;
+    }
+  }
+  return tags;
+}
+
+function isSilentCatchBody(bodyMasked) {
+  const trimmed = bodyMasked.trim();
+  return (
+    trimmed === '' ||
+    /^return(?:\s+(?:null|undefined|false|\[\]|void\s+0))?\s*;?$/.test(trimmed)
+  );
+}
+
+function isSilentErrorHandler(argMasked) {
+  const trimmed = argMasked.trim();
+  return (
+    /^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*(?:return(?:\s+(?:null|undefined|false|\[\]|void\s+0))?\s*;?)?\s*\}|undefined|null|false|\[\]|void\s+0)$/.test(
+      trimmed,
+    ) ||
+    /^(?:async\s+)?function\s*(?:[A-Za-z_$][\w$]*)?\s*\([^)]*\)\s*\{\s*(?:return(?:\s+(?:null|undefined|false|\[\]|void\s+0))?\s*;?)?\s*\}$/.test(
+      trimmed,
+    )
+  );
+}
+
+/**
+ * Runs 9 zero-token static invariants across a repo root.
  * Returns an array of `{ rule, file, line, message }` violations.
  */
 export function collectInvariantViolations(repoRoot) {
@@ -558,102 +868,174 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
-  // 2. No bare `tokio::spawn` inside Tauri `.setup(...)` or direct sync helpers called by `.setup(...)`
+  // 2. No bare `tokio::spawn` inside Tauri `.setup(...)` or multi-hop cross-crate sync helpers called by `.setup(...)`
   const appSrcDir = path.join(cratesDir, 'bcm-app', 'src');
-  const appLibRs = path.join(appSrcDir, 'lib.rs');
-  if (fs.existsSync(appLibRs)) {
-    const rawLib = fs.readFileSync(appLibRs, 'utf8');
-    const cleanLib = stripCommentsAndStringsPreservingLines(rawLib);
-    const setupIdx = cleanLib.indexOf('.setup(');
-    if (setupIdx >= 0) {
-      const setupBlock = extractBalancedBraceBlock(cleanLib, setupIdx);
-      const spawnRe = /\btokio::spawn\s*\(/g;
-      let m;
-      while ((m = spawnRe.exec(setupBlock.slice)) !== null) {
-        violations.push({
-          rule: 'no-bare-tokio-spawn-in-setup',
-          file: rel(repoRoot, appLibRs),
-          line: findLineNumber(rawLib, setupIdx + m.index),
-          message: 'Bare `tokio::spawn(` inside `.setup(...)` panics without a reactor; use `tauri::async_runtime::spawn`.',
-        });
-      }
+  if (fs.existsSync(appSrcDir)) {
+    const fnIndex = parseRustFnDefinitions(cratesDir);
+    const seenViolations = new Set();
+    const recordSetupSpawnViolation = (rsFile, rawRs, absOffset, message) => {
+      const key = `${rsFile}:${absOffset}`;
+      if (seenViolations.has(key)) return;
+      seenViolations.add(key);
+      violations.push({
+        rule: 'no-bare-tokio-spawn-in-setup',
+        file: rel(repoRoot, rsFile),
+        line: findLineNumber(rawRs, absOffset),
+        message,
+      });
+    };
 
-      // Also check direct helper calls inside `.setup(...)` (e.g. `foo(...)` or `state.foo(...)`) defined in bcm-app/src/
-      const calledHelpers = new Set();
-      const callRe = /(?:\.|\b)([a-z_][a-z0-9_]*)\s*\(/g;
-      let cm;
-      while ((cm = callRe.exec(setupBlock.slice)) !== null) {
-        const fnName = cm[1];
-        if (!['setup', 'unwrap', 'unwrap_or_else', 'expect', 'clone', 'map', 'unwrap_or', 'join', 'is_some', 'is_none', 'path', 'app_data_dir', 'manage', 'handle', 'get_webview_window', 'set_title', 'set_skip_taskbar', 'set_always_on_bottom', 'open_at', 'new_in_memory', 'set_runtime_profile', 'get_settings_sync', 'set_futures_app_handle', 'spawn', 'subscribe', 'elapsed', 'interval', 'set_missed_tick_behavior', 'tick', 'cancelled', 'wal_checkpoint_truncate', 'read', 'write', 'lock', 'push', 'contains', 'cloned', 'iter', 'filter_map', 'collect', 'emit', 'Ok'].includes(fnName)) {
-          calledHelpers.add(fnName);
-        }
+    const queue = [];
+    const visited = new Set();
+    const enqueueCall = (fnName, cratePrefix, entered, depth) => {
+      const candidates = fnIndex.get(fnName) || [];
+      const filtered =
+        cratePrefix && candidates.some((d) => d.crateName === cratePrefix)
+          ? candidates.filter((d) => d.crateName === cratePrefix)
+          : candidates;
+      for (const def of filtered) {
+        if (def.isAsync) continue;
+        const visitKey = `${def.id}:${entered ? 1 : 0}`;
+        if (visited.has(visitKey)) continue;
+        visited.add(visitKey);
+        queue.push({ def, entered, depth });
       }
-      if (calledHelpers.size > 0) {
-        for (const rsFile of listFilesRec(appSrcDir, (_f, n) => n.endsWith('.rs'))) {
-          const rawRs = fs.readFileSync(rsFile, 'utf8');
-          const cleanRs = stripCommentsAndStringsPreservingLines(rawRs);
-          for (const fnName of calledHelpers) {
-            const fnDefRe = new RegExp(`\\bfn\\s+${fnName}\\s*(?:<[^>]*>)?\\s*\\(`, 'g');
-            let fm;
-            while ((fm = fnDefRe.exec(cleanRs)) !== null) {
-              const sigSlice = cleanRs.slice(fm.index, fm.index + 300);
-              const headerSlice = cleanRs.slice(Math.max(0, fm.index - 40), fm.index + 10);
-              if (/\basync\s+fn\b/.test(headerSlice)) continue;
-              const braceOffset = sigSlice.indexOf('{');
-              if (braceOffset < 0) continue;
-              const fnBlock = extractBalancedBraceBlock(cleanRs, fm.index + braceOffset);
-              if (/\bhandle\(\)\.inner\(\)\.enter\(\)/.test(fnBlock.slice)) continue;
-              const fnSpawnRe = /\btokio::spawn\s*\(/g;
-              let sm;
-              while ((sm = fnSpawnRe.exec(fnBlock.slice)) !== null) {
-                violations.push({
-                  rule: 'no-bare-tokio-spawn-in-setup',
-                  file: rel(repoRoot, rsFile),
-                  line: findLineNumber(rawRs, fm.index + braceOffset + sm.index),
-                  message: `Sync helper \`${fnName}\` called from \`.setup(...)\` invokes bare \`tokio::spawn(\` without entering Tauri's async runtime.`,
-                });
-              }
-            }
+    };
+
+    for (const appFile of listFilesRec(appSrcDir, (_f, n) => n.endsWith('.rs'))) {
+      const rawApp = fs.readFileSync(appFile, 'utf8');
+      const prodApp = maskRustCfgTestItems(stripCommentsAndStringsPreservingLines(rawApp));
+      const setupRe = /\.setup\s*\(/g;
+      let sm;
+      while ((sm = setupRe.exec(prodApp)) !== null) {
+        const openParen = prodApp.indexOf('(', sm.index);
+        const closeParen = findMatchingForward(prodApp, openParen, '(', ')');
+        if (closeParen < 0) continue;
+        const setupArg = prodApp.slice(openParen + 1, closeParen);
+        if (setupArg.includes('{')) {
+          const asyncRanges = findRustAsyncRanges(setupArg);
+          const spawnRe = /\btokio::spawn\s*\(/g;
+          let spm;
+          while ((spm = spawnRe.exec(setupArg)) !== null) {
+            if (isInAnyRange(spm.index, asyncRanges)) continue;
+            recordSetupSpawnViolation(
+              appFile,
+              rawApp,
+              openParen + 1 + spm.index,
+              'Bare `tokio::spawn(` inside `.setup(...)` panics without a reactor; use `tauri::async_runtime::spawn`.',
+            );
+          }
+          for (const call of extractRustCallsInBlock(setupArg, asyncRanges)) {
+            enqueueCall(call.fnName, call.cratePrefix, false, 1);
+          }
+        } else {
+          const fnRefMatch = setupArg.trim().match(/(?:[A-Za-z_][A-Za-z0-9_]*::)*([a-z_][a-z0-9_]*)$/);
+          if (fnRefMatch) {
+            const parts = setupArg.trim().split('::');
+            const cratePrefix = parts.length > 1 ? parts[0].replace(/_/g, '-') : '';
+            enqueueCall(fnRefMatch[1], cratePrefix, false, 1);
           }
         }
       }
     }
-  }
 
-  // 3. Persistent strategy Config structs require #[serde(default)]
-  const strategySrcDir = path.join(cratesDir, 'bcm-strategy', 'src');
-  for (const file of listFilesRec(strategySrcDir, (_f, n) => n.endsWith('.rs'))) {
-    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      if (/^\s*pub\s+struct\s+\w*Config\b/.test(lines[i])) {
-        const header = lines.slice(Math.max(0, i - 6), i).join('\n');
-        if (!/#\s*\[\s*serde\([^\]]*\bdefault\b/.test(header)) {
-          violations.push({
-            rule: 'strategy-config-serde-default',
-            file: rel(repoRoot, file),
-            line: i + 1,
-            message: `Config struct must declare #[serde(default)] for backward-compatible SQLite deserialization: ${lines[i].trim()}`,
-          });
-        }
+    while (queue.length > 0) {
+      const { def, entered, depth } = queue.shift();
+      if (depth > 10) continue;
+      const asyncRanges = findRustAsyncRanges(def.bodySlice);
+      const enterGuardOffset = entered ? 0 : findTopLevelEnterGuardOffset(def.bodySlice);
+
+      const spawnRe = /\btokio::spawn\s*\(/g;
+      let spm;
+      while ((spm = spawnRe.exec(def.bodySlice)) !== null) {
+        if (isInAnyRange(spm.index, asyncRanges)) continue;
+        if (entered || spm.index >= enterGuardOffset) continue;
+        recordSetupSpawnViolation(
+          def.rsFile,
+          def.rawRs,
+          def.bodyStart + spm.index,
+          `Sync helper \`${def.fnName}\` reachable from \`.setup(...)\` invokes bare \`tokio::spawn(\` before entering Tauri's async runtime.`,
+        );
+      }
+
+      for (const call of extractRustCallsInBlock(def.bodySlice, asyncRanges)) {
+        const calleeEntered = entered || call.offset >= enterGuardOffset;
+        enqueueCall(call.fnName, call.cratePrefix, calleeEntered, depth + 1);
       }
     }
   }
 
-  // 4. All `<input type="number"` in src/**/*.tsx (excluding tests) must have aria-label or id
+  // 3. Persistent strategy Config/Settings/Portfolio/Snapshot/Deserialize-State structs require #[serde(default)]
+  const strategySrcDir = path.join(cratesDir, 'bcm-strategy', 'src');
+  for (const file of listFilesRec(strategySrcDir, (_f, n) => n.endsWith('.rs'))) {
+    const raw = fs.readFileSync(file, 'utf8');
+    const clean = maskRustCfgTestItems(stripCommentsAndStringsPreservingLines(raw));
+    const lines = clean.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const structMatch = lines[i].match(
+        /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)\b/,
+      );
+      if (!structMatch) continue;
+      const structName = structMatch[1];
+      let k = i - 1;
+      const attrLines = [];
+      let bracketDepth = 0;
+      while (k >= 0) {
+        const line = lines[k];
+        const trimmed = line.trim();
+        if (!trimmed) {
+          k--;
+          continue;
+        }
+        if (bracketDepth > 0) {
+          attrLines.unshift(line);
+          for (let c = line.length - 1; c >= 0; c--) {
+            if (line[c] === ']') bracketDepth++;
+            else if (line[c] === '[') bracketDepth = Math.max(0, bracketDepth - 1);
+          }
+          k--;
+          continue;
+        }
+        if (trimmed.startsWith('#') || trimmed.endsWith(']')) {
+          attrLines.unshift(line);
+          for (let c = line.length - 1; c >= 0; c--) {
+            if (line[c] === ']') bracketDepth++;
+            else if (line[c] === '[') bracketDepth = Math.max(0, bracketDepth - 1);
+          }
+          k--;
+          continue;
+        }
+        break;
+      }
+      const header = attrLines.join('\n');
+      const isConfigLike = /(?:Config|Settings|Portfolio|Snapshot)$/.test(structName);
+      const isDeserializedState =
+        /State$/.test(structName) && /\bDeserialize\b/.test(header);
+      if (!isConfigLike && !isDeserializedState) continue;
+      if (!/#\s*\[\s*serde\([^\]]*\bdefault\b/.test(header)) {
+        violations.push({
+          rule: 'strategy-config-serde-default',
+          file: rel(repoRoot, file),
+          line: i + 1,
+          message: `Persistent struct must declare #[serde(default)] for backward-compatible SQLite deserialization: ${lines[i].trim()}`,
+        });
+      }
+    }
+  }
+
+  // 4. All `<input type="number"` / `type={"number"}` in src/**/*.tsx (excluding tests) must have aria-label, aria-labelledby, or id
   const srcDir = path.join(repoRoot, 'src');
   for (const file of listFilesRec(srcDir, (_f, n) => n.endsWith('.tsx') && !/\.(test|spec)\.tsx$/.test(n))) {
-    const text = fs.readFileSync(file, 'utf8');
-    const tagRe = /<input\b[^>]*?>/gs;
-    let m;
-    while ((m = tagRe.exec(text)) !== null) {
-      const tag = m[0];
-      if (/type\s*=\s*["']number["']/.test(tag)) {
-        const hasLabel = /\baria-label\s*=/.test(tag) || /\bid\s*=/.test(tag);
+    const raw = fs.readFileSync(file, 'utf8');
+    const text = maskJsCommentsAndStringsPreservingLength(raw, { keepStrings: true });
+    for (const { index, tag } of scanJsxInputTags(text)) {
+      if (/(?<![-\w])type\s*=\s*(?:["']number["']|\{\s*["']number["']\s*\})/.test(tag)) {
+        const hasLabel = /(?<![-\w])(?:aria-label|aria-labelledby|id)\s*=/.test(tag);
         if (!hasLabel) {
           violations.push({
             rule: 'labelled-number-inputs',
             file: rel(repoRoot, file),
-            line: findLineNumber(text, m.index),
+            line: findLineNumber(raw, index),
             message: '<input type="number"> in src/**/*.tsx must define aria-label or id.',
           });
         }
@@ -662,32 +1044,58 @@ export function collectInvariantViolations(repoRoot) {
   }
 
   // 5. Multi-step userEvent tests (>= 3 userEvent. calls or >= 12 user.* calls) in src/**/*.test.tsx need explicit timeout
+  const testDeclRe =
+    /\b(?:it|test)(?:\s*\.\s*(?:only|skip|concurrent|sequential|todo|fails))*(?:\s*\.\s*each\b|\s*\()/g;
   for (const testFile of listFilesRec(srcDir, (_f, n) => n.endsWith('.test.tsx'))) {
-    const lines = fs.readFileSync(testFile, 'utf8').split(/\r?\n/);
-    const testStarts = [];
-    for (let i = 0; i < lines.length; i++) {
-      if (/^\s*(it|test)\s*\(/.test(lines[i])) {
-        testStarts.push(i);
+    const rawTest = fs.readFileSync(testFile, 'utf8');
+    const maskedTest = maskJsCommentsAndStringsPreservingLength(rawTest);
+    let tm;
+    testDeclRe.lastIndex = 0;
+    while ((tm = testDeclRe.exec(maskedTest)) !== null) {
+      let openParen = -1;
+      if (/\.\s*each\b/.test(tm[0])) {
+        let p = tm.index + tm[0].length;
+        while (p < rawTest.length && /\s/.test(rawTest[p])) p++;
+        const isTaggedTemplate = rawTest[p] === '`';
+        if (!isTaggedTemplate && maskedTest[p] === '(') {
+          const closeTable = findMatchingForward(maskedTest, p, '(', ')');
+          if (closeTable < 0) continue;
+          p = closeTable + 1;
+          while (p < maskedTest.length && /\s/.test(maskedTest[p])) p++;
+        } else if (isTaggedTemplate) {
+          while (p < maskedTest.length && maskedTest[p] !== '(') p++;
+        }
+        if (maskedTest[p] !== '(') continue;
+        openParen = p;
+      } else {
+        openParen = maskedTest.indexOf('(', tm.index);
       }
-    }
-    for (let t = 0; t < testStarts.length; t++) {
-      const start = testStarts[t];
-      const end = t + 1 < testStarts.length ? testStarts[t + 1] : lines.length;
-      const blockLines = lines.slice(start, end);
-      const blockText = blockLines.join('\n');
-      const userEventCount = (blockText.match(/\buserEvent\./g) || []).length;
+      if (openParen < 0) continue;
+      const closeParen = findMatchingForward(maskedTest, openParen, '(', ')');
+      if (closeParen < 0) continue;
+      testDeclRe.lastIndex = closeParen + 1;
+
+      const args = splitTopLevelArgs(maskedTest, openParen + 1, closeParen);
+      if (args.length < 2) continue;
+      const callSlice = maskedTest.slice(openParen + 1, closeParen);
+      const userEventCount = (callSlice.match(/\buserEvent\./g) || []).length;
       const userInstanceCount = (
-        blockText.match(/\buser\.(click|type|clear|selectOptions|keyboard|tab|hover|dblClick)\b/g) ||
-        []
+        callSlice.match(
+          /\buser\.(?:click|type|clear|selectOptions|keyboard|tab|hover|dblClick|tripleClick|paste|upload|pointer)\b/g,
+        ) || []
       ).length;
       if (userEventCount >= 3 || userInstanceCount >= 12) {
-        const tailText = blockLines.slice(-8).join('\n');
-        const hasTimeout = /,\s*\d{4,6}\s*\)\s*;/.test(tailText);
+        const lastArg = maskedTest.slice(args[args.length - 1].start, args[args.length - 1].end).trim();
+        const optsArg = args.length >= 3 ? maskedTest.slice(args[1].start, args[1].end) : '';
+        const hasTimeout =
+          /^\d{4,6}$/.test(lastArg) ||
+          /\btimeout\s*:\s*\d{4,6}\b/.test(optsArg) ||
+          /\btimeout\s*:\s*\d{4,6}\b/.test(lastArg);
         if (!hasTimeout) {
           violations.push({
             rule: 'multistep-test-explicit-timeout',
             file: rel(repoRoot, testFile),
-            line: start + 1,
+            line: findLineNumber(rawTest, tm.index),
             message: `Test with ${Math.max(userEventCount, userInstanceCount)} user interaction calls must specify explicit timeout (e.g. 15000) before closing ');'.`,
           });
         }
@@ -695,30 +1103,36 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
-  // 6. Workspace crates must all be documented in docs/subsystems/README.md
+  // 6. Workspace crates must all be documented in docs/subsystems/README.md markdown table
   const subsystemsReadme = path.join(repoRoot, 'docs', 'subsystems', 'README.md');
   if (fs.existsSync(cratesDir) && fs.existsSync(subsystemsReadme)) {
-    const readmeText = fs.readFileSync(subsystemsReadme, 'utf8');
+    const readmeText = fs.readFileSync(subsystemsReadme, 'utf8').replace(/<!--[\s\S]*?-->/g, '');
+    const tableRows = readmeText
+      .split(/\r?\n/)
+      .filter((line) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('|')) return false;
+        if (/^\|[\s|:-]+\|$/.test(trimmed)) return false;
+        return (trimmed.match(/\|/g) || []).length >= 3;
+      });
     for (const entry of fs.readdirSync(cratesDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      if (!readmeText.includes(entry.name)) {
+      const escaped = entry.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const crateRe = new RegExp(`(?:src-tauri/crates/${escaped}/|\\b${escaped}\\b)`);
+      if (!tableRows.some((row) => crateRe.test(row))) {
         violations.push({
           rule: 'subsystems-readme-sync',
           file: rel(repoRoot, subsystemsReadme),
           line: 1,
-          message: `Workspace crate "${entry.name}" is missing from docs/subsystems/README.md.`,
+          message: `Workspace crate "${entry.name}" is missing from docs/subsystems/README.md subsystem table.`,
         });
       }
     }
   }
 
-  // 7. Critical IPC calls in src/**/*.{ts,tsx} must not silently swallow errors (#373, #408, #413)
+  // 7. Critical IPC calls in src/**/*.{ts,tsx} must not silently swallow errors (#373, #408, #413, #472)
   const criticalIpcPattern =
-    /\b(?:bridge\s*(?:\?\.)?\s*\.\s*\w+|refreshSecrets|subscribeFuturesMarket|getSettings|saveSettings|getSecretStatus|listAlerts|listPriceAlertRules|getAnomalyWsStatus|getCachedCopyLobby|onSettingsUpdated|triggerDemoAlert|dismissOverlay|onDerivativesOverviewUpdated|onFuturesMarkPriceUpdate|onFuturesKlineUpdate|onFuturesDepthUpdate|onFuturesTradeTick|getFuturesWsStatus|onFuturesWsStatus|onFuturesMarketBackfill|onStrategyStateUpdated|onPollerSyncStatus|getEndpointHealth|checkAppUpdate|installAppUpdate|onAppUpdateProgress|getRuntimeProfile|getStrategyState|getMemeRadarState|onMemeRadarUpdated|onElfAnomalyEvent|onLiquidationTick|onAnomalyWsStatus|onSquareNewPost|openExternalUrl|getTraderSnapshot)\b/;
-  const emptyArrowFnRe =
-    /^(?:(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*\}|undefined|null|false|\[\])|function\s*(?:[A-Za-z_$][\w$]*)?\s*\([^)]*\)\s*\{\s*\})$/;
-  const emptyThenRejectRe =
-    /^(?:(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*\}|undefined|null|false|\[\])|function\s*(?:[A-Za-z_$][\w$]*)?\s*\([^)]*\)\s*\{\s*\})$/;
+    /(?:\b(?:defaultBridge|bridge)\s*(?:\?\s*\.\s*|\.\s*)\w+\b|\b(?:invoke|listen)\s*(?:<|\()|\b(?:refreshSecrets|subscribeFuturesMarket|getSettings|saveSettings|getSecretStatus|listAlerts|listPriceAlertRules|getAnomalyWsStatus|getCachedCopyLobby|onSettingsUpdated|triggerDemoAlert|dismissOverlay|onDerivativesOverviewUpdated|onFuturesMarkPriceUpdate|onFuturesKlineUpdate|onFuturesDepthUpdate|onFuturesTradeTick|getFuturesWsStatus|onFuturesWsStatus|onFuturesMarketBackfill|onStrategyStateUpdated|onPollerSyncStatus|getEndpointHealth|checkAppUpdate|installAppUpdate|onAppUpdateProgress|getRuntimeProfile|getStrategyState|getMemeRadarState|onMemeRadarUpdated|onElfAnomalyEvent|onLiquidationTick|onAnomalyWsStatus|onSquareNewPost|openExternalUrl|getTraderSnapshot)\b)/;
 
   for (const file of listFilesRec(
     srcDir,
@@ -739,14 +1153,14 @@ export function collectInvariantViolations(repoRoot) {
       });
     };
 
-    // 7a. try { ... } catch (...) { /* empty */ }
+    // 7a. try { ... } catch (...) { /* empty or silent return null/[]/void 0 */ }
     const tryCatchRe = /\bcatch\b(?:\s*\([^)]*\))?\s*\{/g;
     let m;
     while ((m = tryCatchRe.exec(masked)) !== null) {
       const openBrace = masked.indexOf('{', m.index);
       const closeBrace = findMatchingForward(masked, openBrace, '{', '}');
       if (closeBrace < 0) continue;
-      if (masked.slice(openBrace + 1, closeBrace).trim() !== '') continue;
+      if (!isSilentCatchBody(masked.slice(openBrace + 1, closeBrace))) continue;
       if (/bcm-ignore-empty-catch:/i.test(raw.slice(openBrace, closeBrace + 1))) continue;
       const tryBlock = findTryBlockBeforeCatch(masked, m.index);
       if (tryBlock && criticalIpcPattern.test(tryBlock)) {
@@ -754,14 +1168,14 @@ export function collectInvariantViolations(repoRoot) {
       }
     }
 
-    // 7b. <chain>.catch(() => {})
+    // 7b. <chain>.catch(() => {}) / .catch(() => null / [] / void 0)
     const dotCatchRe = /(?:\?\s*)?\.\s*catch\s*\(/g;
     while ((m = dotCatchRe.exec(masked)) !== null) {
       const openParen = masked.indexOf('(', m.index);
       const closeParen = findMatchingForward(masked, openParen, '(', ')');
       if (closeParen < 0) continue;
-      const argMasked = masked.slice(openParen + 1, closeParen).trim();
-      if (!emptyArrowFnRe.test(argMasked)) continue;
+      const argMasked = masked.slice(openParen + 1, closeParen);
+      if (!isSilentErrorHandler(argMasked)) continue;
       if (/bcm-ignore-empty-catch:/i.test(raw.slice(openParen, closeParen + 1))) continue;
       const chainText = extractMemberChainBefore(masked, m.index);
       if (criticalIpcPattern.test(chainText)) {
@@ -777,8 +1191,8 @@ export function collectInvariantViolations(repoRoot) {
       if (closeParen < 0) continue;
       const args = splitTopLevelArgs(masked, openParen + 1, closeParen);
       if (args.length < 2) continue;
-      const rejectArgMasked = masked.slice(args[1].start, args[1].end).trim();
-      if (!emptyThenRejectRe.test(rejectArgMasked)) continue;
+      const rejectArgMasked = masked.slice(args[1].start, args[1].end);
+      if (!isSilentErrorHandler(rejectArgMasked)) continue;
       if (/bcm-ignore-empty-catch:/i.test(raw.slice(args[1].start, args[1].end))) continue;
       const chainText = extractMemberChainBefore(masked, m.index);
       if (criticalIpcPattern.test(chainText)) {
@@ -787,7 +1201,7 @@ export function collectInvariantViolations(repoRoot) {
     }
   }
 
-  // 8. No uncontrolled target="_blank" or window.open( in src/ (use controlled bridge.openExternalUrl)
+  // 8. No uncontrolled target="_blank", target={'_blank'}, or window/globalThis/self.open( in src/
   if (fs.existsSync(srcDir)) {
     const srcFiles = listFilesRec(
       srcDir,
@@ -796,16 +1210,18 @@ export function collectInvariantViolations(repoRoot) {
         !n.endsWith('.test.ts') &&
         !n.endsWith('.test.tsx'),
     );
-    const unsafeOpenRe = /target\s*=\s*["']_blank["']|\bwindow\.open\s*\(/g;
+    const unsafeOpenRe =
+      /target\s*=\s*(?:["']_blank["']|\{\s*["']_blank["']\s*\})|\b(?:window|globalThis|self)\s*(?:\?\s*\.\s*|\.\s*)open\s*\(/g;
     for (const file of srcFiles) {
-      const text = fs.readFileSync(file, 'utf8');
+      const raw = fs.readFileSync(file, 'utf8');
+      const text = maskJsCommentsAndStringsPreservingLength(raw, { keepStrings: true });
       let m;
       unsafeOpenRe.lastIndex = 0;
       while ((m = unsafeOpenRe.exec(text)) !== null) {
         violations.push({
           rule: 'no-uncontrolled-external-open',
           file: rel(repoRoot, file),
-          line: findLineNumber(text, m.index),
+          line: findLineNumber(raw, m.index),
           message: `Disallowed raw "${m[0]}"; route external links through controlled bridge.openExternalUrl() / open_external_url.`,
         });
       }
