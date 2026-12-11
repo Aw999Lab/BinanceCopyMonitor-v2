@@ -627,4 +627,38 @@ describe('Issues #447 & #478 regression guards', () => {
     const netDrawer = await screen.findByRole('dialog', { name: '通知与网络配置抽屉' });
     expect(within(netDrawer).getByRole('tab', { name: '免梯网络' })).toHaveAttribute('aria-selected', 'true');
   }, 15000);
+
+  it('shows speechSynthesis fallback hint in NotificationAndNetDrawer for voice_only when unsupported (#505)', async () => {
+    const prevDescriptor = Object.getOwnPropertyDescriptor(window, 'speechSynthesis');
+    delete (window as { speechSynthesis?: unknown }).speechSynthesis;
+    const bridge = makeAppBridge();
+
+    try {
+      render(
+        <NotificationAndNetDrawer
+          open={true}
+          initialTab="notify"
+          onClose={vi.fn()}
+          settings={{ ...BASE_SETTINGS, tts_enabled: true, alert_sound_mode: 'voice_only' }}
+          settingsReady={true}
+          onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+          bridge={bridge}
+        />,
+      );
+
+      expect(
+        await screen.findByRole('option', { name: /仅自然人声播报（当前系统不支持，将自动回退提示音）/ }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId('speech-synthesis-unsupported-hint'),
+      ).toHaveTextContent(/自动回退为清脆提示音/);
+      await waitFor(() => {
+        expect(bridge.getSecretStatus).toHaveBeenCalled();
+      });
+    } finally {
+      if (prevDescriptor) {
+        Object.defineProperty(window, 'speechSynthesis', prevDescriptor);
+      }
+    }
+  });
 });

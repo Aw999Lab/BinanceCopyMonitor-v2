@@ -430,9 +430,17 @@ pub(crate) struct PersistAnomalyBatch {
 const ANOMALY_PERSIST_QUEUE_CAP: usize = 256;
 const ANOMALY_PERSIST_DRAIN_MAX_BATCHES: usize = 64;
 
+#[cfg(test)]
 pub(crate) async fn run_anomaly_persist_writer(
     state: Arc<AppCoreState>,
     mut rx: mpsc::Receiver<PersistAnomalyBatch>,
+) {
+    run_anomaly_persist_writer_mut(&state, &mut rx).await;
+}
+
+pub(crate) async fn run_anomaly_persist_writer_mut(
+    state: &Arc<AppCoreState>,
+    rx: &mut mpsc::Receiver<PersistAnomalyBatch>,
 ) {
     while let Some(first) = rx.recv().await {
         let mut items = first.items;
@@ -554,7 +562,7 @@ pub(crate) fn derivatives_poll_wait_duration(hit_backoff: Duration) -> Duration 
 }
 
 pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
-    let Some(mut ws_rx) = state
+    let Some(ws_rx) = state
         .anomaly_ws_rx
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -563,326 +571,368 @@ pub fn spawn_anomaly_monitor(app: AppHandle, state: Arc<AppCoreState>) {
         return;
     };
 
-    let mut tick_rx = state.ticker_tx.subscribe();
-    let (deriv_tx, mut deriv_rx) = mpsc::channel::<PolledDerivativesBatch>(4);
+    let (deriv_tx, deriv_rx) = mpsc::channel::<PolledDerivativesBatch>(4);
     let (persist_tx, persist_rx) = mpsc::channel::<PersistAnomalyBatch>(ANOMALY_PERSIST_QUEUE_CAP);
 
+    let persist_rx_shared = Arc::new(tokio::sync::Mutex::new(persist_rx));
     let state_persist = state.clone();
-    tauri::async_runtime::spawn(run_anomaly_persist_writer(state_persist, persist_rx));
+    crate::spawn_supervised_worker(
+        "anomaly-persist-writer",
+        Some(app.clone()),
+        state.clone(),
+        move || {
+            let st = state_persist.clone();
+            let rx_lock = persist_rx_shared.clone();
+            async move {
+                let mut rx = rx_lock.lock().await;
+                run_anomaly_persist_writer_mut(&st, &mut rx).await;
+            }
+        },
+    );
 
     // Separate paced 45s HTTP poller task so hot-path ticker/WS loop never blocks on network I/O
     // and startup App/Futures fetches do not collide into a rate-limit burst.
     let state_poll = state.clone();
-    tauri::async_runtime::spawn(async move {
-        let startup_epoch = state_poll.network_epoch();
-        if state_poll
-            .sleep_until_timeout_or_network_epoch(Duration::from_secs(3), startup_epoch)
-            .await
-        {
-            // Proxy changed during initial delay; proceed right away.
-        }
-        if state_poll.shutdown.is_cancelled() {
-            return;
-        }
+    let deriv_tx_poll = deriv_tx.clone();
+    crate::spawn_supervised_worker(
+        "anomaly-derivatives-poller",
+        Some(app.clone()),
+        state.clone(),
+        move || {
+            let state_poll = state_poll.clone();
+            let deriv_tx = deriv_tx_poll.clone();
+            async move {
+                let startup_epoch = state_poll.network_epoch();
+                if state_poll
+                    .sleep_until_timeout_or_network_epoch(Duration::from_secs(3), startup_epoch)
+                    .await
+                {
+                    // Proxy changed during initial delay; proceed right away.
+                }
+                if state_poll.shutdown.is_cancelled() {
+                    return;
+                }
 
-        loop {
-            if state_poll.shutdown.is_cancelled() {
-                break;
-            }
+                loop {
+                    if state_poll.shutdown.is_cancelled() {
+                        break;
+                    }
 
-            let poll_epoch = state_poll.network_epoch();
-            let client = state_poll.derivatives_client().await;
-            let rates = match client.fetch_perpetual_funding_rates().await {
-                Ok(rates) => rates,
-                Err(err) => {
+                    let poll_epoch = state_poll.network_epoch();
+                    let client = state_poll.derivatives_client().await;
+                    let rates = match client.fetch_perpetual_funding_rates().await {
+                        Ok(rates) => rates,
+                        Err(err) => {
+                            if state_poll.network_epoch() != poll_epoch {
+                                continue;
+                            }
+                            let wait =
+                                derivatives_poll_wait_duration(rate_limit_backoff_duration(&err));
+                            let _ = state_poll
+                                .sleep_until_timeout_or_network_epoch(wait, poll_epoch)
+                                .await;
+                            continue;
+                        }
+                    };
                     if state_poll.network_epoch() != poll_epoch {
                         continue;
                     }
-                    let wait = derivatives_poll_wait_duration(rate_limit_backoff_duration(&err));
-                    let _ = state_poll
-                        .sleep_until_timeout_or_network_epoch(wait, poll_epoch)
-                        .await;
-                    continue;
-                }
-            };
-            if state_poll.network_epoch() != poll_epoch {
-                continue;
-            }
-            {
-                let fetched_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                let mut guard = state_poll.funding_cache.write().await;
-                if state_poll.network_epoch() != poll_epoch {
-                    continue;
-                }
-                *guard = rates.clone();
-                state_poll
-                    .funding_cache_updated_at_ms
-                    .store(fetched_ms, std::sync::atomic::Ordering::Relaxed);
-            }
+                    {
+                        let fetched_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        let mut guard = state_poll.funding_cache.write().await;
+                        if state_poll.network_epoch() != poll_epoch {
+                            continue;
+                        }
+                        *guard = rates.clone();
+                        state_poll
+                            .funding_cache_updated_at_ms
+                            .store(fetched_ms, std::sync::atomic::Ordering::Relaxed);
+                    }
 
-            let mut overviews = Vec::with_capacity(3);
-            let mut hit_backoff = Duration::ZERO;
-            let mut epoch_changed = false;
-            for (idx, focus_sym) in ["BTCUSDT", "ETHUSDT", "SOLUSDT"].iter().enumerate() {
-                if state_poll.shutdown.is_cancelled() {
-                    return;
-                }
-                if state_poll.network_epoch() != poll_epoch {
-                    epoch_changed = true;
-                    break;
-                }
-                if idx > 0
-                    && state_poll
-                        .sleep_until_timeout_or_network_epoch(
-                            Duration::from_millis(1_500),
-                            poll_epoch,
-                        )
-                        .await
-                {
-                    epoch_changed = true;
-                    break;
-                }
-                if state_poll.shutdown.is_cancelled() {
-                    return;
-                }
-                if state_poll.network_epoch() != poll_epoch {
-                    epoch_changed = true;
-                    break;
-                }
-                let sym_client = state_poll.derivatives_client().await;
-                match state_poll
-                    .get_or_fetch_derivatives_overview_with_client(
-                        &sym_client,
-                        focus_sym,
-                        "5m",
-                        AppCoreState::DERIVATIVES_CACHE_TTL_MS,
-                    )
-                    .await
-                {
-                    Ok(ov) => overviews.push(ov),
-                    Err(err) => {
+                    let mut overviews = Vec::with_capacity(3);
+                    let mut hit_backoff = Duration::ZERO;
+                    let mut epoch_changed = false;
+                    for (idx, focus_sym) in ["BTCUSDT", "ETHUSDT", "SOLUSDT"].iter().enumerate() {
+                        if state_poll.shutdown.is_cancelled() {
+                            return;
+                        }
                         if state_poll.network_epoch() != poll_epoch {
                             epoch_changed = true;
                             break;
                         }
-                        let backoff = rate_limit_backoff_duration(&err);
-                        if !backoff.is_zero() {
-                            hit_backoff = backoff;
+                        if idx > 0
+                            && state_poll
+                                .sleep_until_timeout_or_network_epoch(
+                                    Duration::from_millis(1_500),
+                                    poll_epoch,
+                                )
+                                .await
+                        {
+                            epoch_changed = true;
                             break;
                         }
-                    }
-                }
-            }
-
-            if epoch_changed || state_poll.network_epoch() != poll_epoch {
-                continue;
-            }
-
-            let fetched_at_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            let _ = deriv_tx
-                .send(PolledDerivativesBatch {
-                    rates,
-                    overviews,
-                    fetched_at_ms,
-                })
-                .await;
-
-            let wait = derivatives_poll_wait_duration(hit_backoff);
-            let _ = state_poll
-                .sleep_until_timeout_or_network_epoch(wait, poll_epoch)
-                .await;
-        }
-    });
-
-    // Sub-millisecond non-blocking stream coordinator task
-    let mut ws_status_rx = state.anomaly_ws_status_tx.subscribe();
-    tauri::async_runtime::spawn(async move {
-        let mut coord = AnomalyRuntimeCoordinator::new();
-        let startup_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let storage_for_seed = state.active_storage();
-        let seeded_liqs = tokio::task::spawn_blocking(move || {
-            let mut seed_coord = AnomalyRuntimeCoordinator::new();
-            seed_coord.seed_from_storage(&storage_for_seed, startup_ms);
-            seed_coord
-        })
-        .await
-        .ok();
-        if let Some(seeded) = seeded_liqs {
-            coord = seeded;
-        }
-        let initial_status = ws_status_rx.borrow_and_update().clone();
-        let mut last_emitted_status: Option<AnomalyWsStatus> = None;
-        let mut last_status_emit_at = Instant::now() - Duration::from_secs(10);
-        let liq_emit_interval = Duration::from_millis(150);
-        let mut last_liq_emit_at: Option<Instant> = None;
-        let mut pending_liq_tick: Option<LiquidationOrderTick> = None;
-        if initial_status != AnomalyWsStatus::default() {
-            last_emitted_status = Some(initial_status.clone());
-            last_status_emit_at = Instant::now();
-            let _ = app.emit("anomaly-ws-status", &initial_status);
-        }
-
-        loop {
-            let liq_flush_sleep = async {
-                match (pending_liq_tick.as_ref(), last_liq_emit_at) {
-                    (Some(_), Some(prev)) => {
-                        if let Some(deadline) = prev.checked_add(liq_emit_interval) {
-                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
-                                .await;
+                        if state_poll.shutdown.is_cancelled() {
+                            return;
+                        }
+                        if state_poll.network_epoch() != poll_epoch {
+                            epoch_changed = true;
+                            break;
+                        }
+                        let sym_client = state_poll.derivatives_client().await;
+                        match state_poll
+                            .get_or_fetch_derivatives_overview_with_client(
+                                &sym_client,
+                                focus_sym,
+                                "5m",
+                                AppCoreState::DERIVATIVES_CACHE_TTL_MS,
+                            )
+                            .await
+                        {
+                            Ok(ov) => overviews.push(ov),
+                            Err(err) => {
+                                if state_poll.network_epoch() != poll_epoch {
+                                    epoch_changed = true;
+                                    break;
+                                }
+                                let backoff = rate_limit_backoff_duration(&err);
+                                if !backoff.is_zero() {
+                                    hit_backoff = backoff;
+                                    break;
+                                }
+                            }
                         }
                     }
-                    _ => std::future::pending::<()>().await,
-                }
-            };
-            tokio::select! {
-                _ = state.shutdown.cancelled() => break,
-                _ = liq_flush_sleep => {
-                    if let Some(tick) = pending_liq_tick.take() {
-                        last_liq_emit_at = Some(Instant::now());
-                        let _ = app.emit("liquidation-tick", &tick);
+
+                    if epoch_changed || state_poll.network_epoch() != poll_epoch {
+                        continue;
                     }
+
+                    let fetched_at_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let _ = deriv_tx
+                        .send(PolledDerivativesBatch {
+                            rates,
+                            overviews,
+                            fetched_at_ms,
+                        })
+                        .await;
+
+                    let wait = derivatives_poll_wait_duration(hit_backoff);
+                    let _ = state_poll
+                        .sleep_until_timeout_or_network_epoch(wait, poll_epoch)
+                        .await;
                 }
-                Ok(()) = ws_status_rx.changed() => {
-                    let current = ws_status_rx.borrow_and_update().clone();
-                    if should_emit_ws_status(last_emitted_status.as_ref(), &current, last_status_emit_at.elapsed()) {
-                        last_emitted_status = Some(current.clone());
-                        last_status_emit_at = Instant::now();
-                        let _ = app.emit("anomaly-ws-status", &current);
-                    }
+            }
+        },
+    );
+
+    // Sub-millisecond non-blocking stream coordinator task
+    let ws_rx_shared = Arc::new(tokio::sync::Mutex::new(ws_rx));
+    let deriv_rx_shared = Arc::new(tokio::sync::Mutex::new(deriv_rx));
+    let app_coord = app.clone();
+    let state_coord = state.clone();
+    crate::spawn_supervised_worker(
+        "anomaly-stream-coordinator",
+        Some(app),
+        state,
+        move || {
+            let app = app_coord.clone();
+            let state = state_coord.clone();
+            let persist_tx = persist_tx.clone();
+            let ws_rx_lock = ws_rx_shared.clone();
+            let deriv_rx_lock = deriv_rx_shared.clone();
+            async move {
+                let mut tick_rx = state.ticker_tx.subscribe();
+                let mut ws_status_rx = state.anomaly_ws_status_tx.subscribe();
+                let mut ws_rx = ws_rx_lock.lock().await;
+                let mut deriv_rx = deriv_rx_lock.lock().await;
+                let mut coord = AnomalyRuntimeCoordinator::new();
+                let startup_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let storage_for_seed = state.active_storage();
+                let seeded_liqs = tokio::task::spawn_blocking(move || {
+                    let mut seed_coord = AnomalyRuntimeCoordinator::new();
+                    seed_coord.seed_from_storage(&storage_for_seed, startup_ms);
+                    seed_coord
+                })
+                .await
+                .ok();
+                if let Some(seeded) = seeded_liqs {
+                    coord = seeded;
                 }
-                tick_msg = tick_rx.recv() => {
-                    match tick_msg {
-                        Ok(batch) => {
+                let initial_status = ws_status_rx.borrow_and_update().clone();
+                let mut last_emitted_status: Option<AnomalyWsStatus> = None;
+                let mut last_status_emit_at = Instant::now() - Duration::from_secs(10);
+                let liq_emit_interval = Duration::from_millis(150);
+                let mut last_liq_emit_at: Option<Instant> = None;
+                let mut pending_liq_tick: Option<LiquidationOrderTick> = None;
+                if initial_status != AnomalyWsStatus::default() {
+                    last_emitted_status = Some(initial_status.clone());
+                    last_status_emit_at = Instant::now();
+                    let _ = app.emit("anomaly-ws-status", &initial_status);
+                }
+
+                loop {
+                    let liq_flush_sleep = async {
+                        match (pending_liq_tick.as_ref(), last_liq_emit_at) {
+                            (Some(_), Some(prev)) => {
+                                if let Some(deadline) = prev.checked_add(liq_emit_interval) {
+                                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
+                                        .await;
+                                }
+                            }
+                            _ => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::select! {
+                        _ = state.shutdown.cancelled() => break,
+                        _ = liq_flush_sleep => {
+                            if let Some(tick) = pending_liq_tick.take() {
+                                last_liq_emit_at = Some(Instant::now());
+                                let _ = app.emit("liquidation-tick", &tick);
+                            }
+                        }
+                        Ok(()) = ws_status_rx.changed() => {
+                            let current = ws_status_rx.borrow_and_update().clone();
+                            if should_emit_ws_status(last_emitted_status.as_ref(), &current, last_status_emit_at.elapsed()) {
+                                last_emitted_status = Some(current.clone());
+                                last_status_emit_at = Instant::now();
+                                let _ = app.emit("anomaly-ws-status", &current);
+                            }
+                        }
+                        tick_msg = tick_rx.recv() => {
+                            match tick_msg {
+                                Ok(batch) => {
+                                    let cfg = state.get_anomaly_config_cached();
+                                    let rules_arc = state.list_price_alert_rules_arc();
+                                    let has_matching_rule = rules_arc.iter().any(|r| {
+                                        r.enabled
+                                            && batch
+                                                .iter()
+                                                .any(|t| r.symbol.trim().eq_ignore_ascii_case(t.symbol.trim()))
+                                    });
+                                    let voice_enabled = state
+                                        .get_settings_sync()
+                                        .map(|s| s.voice_phone_enabled)
+                                        .unwrap_or(false);
+                                    let (emissions, triggered_updates) = if has_matching_rule {
+                                        let mut rules = (*rules_arc).clone();
+                                        coord.compute_ticks_with_cfg(&cfg, &mut rules, voice_enabled, &batch)
+                                    } else {
+                                        coord.compute_ticks_with_cfg(&cfg, &mut [], voice_enabled, &batch)
+                                    };
+                                    if !emissions.is_empty() || !triggered_updates.is_empty() {
+                                        enqueue_anomaly_persist(
+                                            &state,
+                                            &persist_tx,
+                                            &emissions,
+                                            triggered_updates,
+                                        );
+                                        if !emissions.is_empty() {
+                                            emit_and_dispatch_nonblocking(&app, &state, emissions);
+                                        }
+                                    }
+                                }
+                                Err(RecvError::Lagged(skipped)) => {
+                                    eprintln!("[bcm-app] anomaly_worker tick_rx lagged by {skipped} batches");
+                                    continue;
+                                }
+                                Err(RecvError::Closed) => break,
+                            }
+                        }
+                        Some(ws_ev) = ws_rx.recv() => {
+                            let now_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
+                            let (maybe_liq, effective_ev) = match ws_ev {
+                                AnomalyWsEvent::Liquidation(_) => {
+                                    let mut liqs = state.recent_liquidations.write().await;
+                                    normalize_ws_event_and_record(Some(&mut liqs), ws_ev, now_ms)
+                                }
+                                AnomalyWsEvent::WhaleAggTrade(_) => {
+                                    normalize_ws_event_and_record(None, ws_ev, now_ms)
+                                }
+                            };
                             let cfg = state.get_anomaly_config_cached();
-                            let rules_arc = state.list_price_alert_rules_arc();
-                            let has_matching_rule = rules_arc.iter().any(|r| {
-                                r.enabled
-                                    && batch
-                                        .iter()
-                                        .any(|t| r.symbol.trim().eq_ignore_ascii_case(t.symbol.trim()))
-                            });
+                            if let Some(normalized_liq) = maybe_liq {
+                                let now_inst = Instant::now();
+                                let is_large = normalized_liq.notional_usdt >= cfg.single_liq_usdt;
+                                let can_emit = is_large
+                                    || last_liq_emit_at
+                                        .is_none_or(|prev| now_inst.saturating_duration_since(prev) >= liq_emit_interval);
+                                if can_emit {
+                                    last_liq_emit_at = Some(now_inst);
+                                    pending_liq_tick = None;
+                                    let _ = app.emit("liquidation-tick", &normalized_liq);
+                                } else {
+                                    pending_liq_tick = Some(normalized_liq);
+                                }
+                            }
                             let voice_enabled = state
                                 .get_settings_sync()
                                 .map(|s| s.voice_phone_enabled)
                                 .unwrap_or(false);
-                            let (emissions, triggered_updates) = if has_matching_rule {
-                                let mut rules = (*rules_arc).clone();
-                                coord.compute_ticks_with_cfg(&cfg, &mut rules, voice_enabled, &batch)
-                            } else {
-                                coord.compute_ticks_with_cfg(&cfg, &mut [], voice_enabled, &batch)
-                            };
-                            if !emissions.is_empty() || !triggered_updates.is_empty() {
-                                enqueue_anomaly_persist(
-                                    &state,
-                                    &persist_tx,
-                                    &emissions,
-                                    triggered_updates,
-                                );
-                                if !emissions.is_empty() {
-                                    emit_and_dispatch_nonblocking(&app, &state, emissions);
-                                }
+                            if let Some(em) = coord.compute_ws_event_with_cfg(&cfg, voice_enabled, &effective_ev) {
+                                let batch = vec![em];
+                                enqueue_anomaly_persist(&state, &persist_tx, &batch, Vec::new());
+                                emit_and_dispatch_nonblocking(&app, &state, batch);
                             }
                         }
-                        Err(RecvError::Lagged(skipped)) => {
-                            eprintln!("[bcm-app] anomaly_worker tick_rx lagged by {skipped} batches");
-                            continue;
+                        Some(batch) = deriv_rx.recv() => {
+                            // Load cached config & voice setting once per 45s batch instead of 300+ SQLite reads
+                            let cfg = state.get_anomaly_config_cached();
+                            let voice_enabled = state
+                                .get_settings_sync()
+                                .map(|s| s.voice_phone_enabled)
+                                .unwrap_or(false);
+                            let mut all_emissions = Vec::new();
+                            for r in &batch.rates {
+                                let ems = coord.compute_funding_and_oi_with_cfg(
+                                    &cfg,
+                                    voice_enabled,
+                                    &r.symbol,
+                                    r.mark_price,
+                                    r.funding_rate_pct,
+                                    r.funding_interval_hours,
+                                    0.0,
+                                    0.0,
+                                    batch.fetched_at_ms,
+                                );
+                                all_emissions.extend(ems);
+                            }
+                            for ov in batch.overviews {
+                                let ems = coord.compute_funding_and_oi_with_cfg(
+                                    &cfg,
+                                    voice_enabled,
+                                    &ov.symbol,
+                                    ov.mark_price,
+                                    ov.funding_rate_pct,
+                                    ov.funding_interval_hours,
+                                    ov.oi_change_5m_pct,
+                                    ov.current_oi_usdt,
+                                    ov.fetched_at_ms,
+                                );
+                                all_emissions.extend(ems);
+                                let _ = app.emit("derivatives-overview-updated", &ov);
+                            }
+                            if !all_emissions.is_empty() {
+                                enqueue_anomaly_persist(&state, &persist_tx, &all_emissions, Vec::new());
+                                emit_and_dispatch_nonblocking(&app, &state, all_emissions);
+                            }
                         }
-                        Err(RecvError::Closed) => break,
-                    }
-                }
-                Some(ws_ev) = ws_rx.recv() => {
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    let (maybe_liq, effective_ev) = match ws_ev {
-                        AnomalyWsEvent::Liquidation(_) => {
-                            let mut liqs = state.recent_liquidations.write().await;
-                            normalize_ws_event_and_record(Some(&mut liqs), ws_ev, now_ms)
-                        }
-                        AnomalyWsEvent::WhaleAggTrade(_) => {
-                            normalize_ws_event_and_record(None, ws_ev, now_ms)
-                        }
-                    };
-                    let cfg = state.get_anomaly_config_cached();
-                    if let Some(normalized_liq) = maybe_liq {
-                        let now_inst = Instant::now();
-                        let is_large = normalized_liq.notional_usdt >= cfg.single_liq_usdt;
-                        let can_emit = is_large
-                            || last_liq_emit_at
-                                .is_none_or(|prev| now_inst.saturating_duration_since(prev) >= liq_emit_interval);
-                        if can_emit {
-                            last_liq_emit_at = Some(now_inst);
-                            pending_liq_tick = None;
-                            let _ = app.emit("liquidation-tick", &normalized_liq);
-                        } else {
-                            pending_liq_tick = Some(normalized_liq);
-                        }
-                    }
-                    let voice_enabled = state
-                        .get_settings_sync()
-                        .map(|s| s.voice_phone_enabled)
-                        .unwrap_or(false);
-                    if let Some(em) = coord.compute_ws_event_with_cfg(&cfg, voice_enabled, &effective_ev) {
-                        let batch = vec![em];
-                        enqueue_anomaly_persist(&state, &persist_tx, &batch, Vec::new());
-                        emit_and_dispatch_nonblocking(&app, &state, batch);
-                    }
-                }
-                Some(batch) = deriv_rx.recv() => {
-                    // Load cached config & voice setting once per 45s batch instead of 300+ SQLite reads
-                    let cfg = state.get_anomaly_config_cached();
-                    let voice_enabled = state
-                        .get_settings_sync()
-                        .map(|s| s.voice_phone_enabled)
-                        .unwrap_or(false);
-                    let mut all_emissions = Vec::new();
-                    for r in &batch.rates {
-                        let ems = coord.compute_funding_and_oi_with_cfg(
-                            &cfg,
-                            voice_enabled,
-                            &r.symbol,
-                            r.mark_price,
-                            r.funding_rate_pct,
-                            r.funding_interval_hours,
-                            0.0,
-                            0.0,
-                            batch.fetched_at_ms,
-                        );
-                        all_emissions.extend(ems);
-                    }
-                    for ov in batch.overviews {
-                        let ems = coord.compute_funding_and_oi_with_cfg(
-                            &cfg,
-                            voice_enabled,
-                            &ov.symbol,
-                            ov.mark_price,
-                            ov.funding_rate_pct,
-                            ov.funding_interval_hours,
-                            ov.oi_change_5m_pct,
-                            ov.current_oi_usdt,
-                            ov.fetched_at_ms,
-                        );
-                        all_emissions.extend(ems);
-                        let _ = app.emit("derivatives-overview-updated", &ov);
-                    }
-                    if !all_emissions.is_empty() {
-                        enqueue_anomaly_persist(&state, &persist_tx, &all_emissions, Vec::new());
-                        emit_and_dispatch_nonblocking(&app, &state, all_emissions);
                     }
                 }
             }
-        }
-    });
+        },
+    );
 }
 
 #[cfg(test)]

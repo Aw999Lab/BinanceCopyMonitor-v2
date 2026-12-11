@@ -1056,20 +1056,39 @@ async fn run_copy_tier_poller_with_client(
 
 pub fn spawn_copy_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
     let shared = Arc::new(CopyPollerShared::new(current_epoch_ms()));
-    tauri::async_runtime::spawn(run_copy_tier_poller_with_client(
+    let app_vip = app.clone();
+    let state_vip = state.clone();
+    let shared_vip = shared.clone();
+    crate::spawn_supervised_worker(
+        "copy-poller-vip",
         Some(app.clone()),
         state.clone(),
-        WatchTier::VipSubSecond,
-        shared.clone(),
-        None,
-    ));
-    tauri::async_runtime::spawn(run_copy_tier_poller_with_client(
+        move || {
+            run_copy_tier_poller_with_client(
+                Some(app_vip.clone()),
+                state_vip.clone(),
+                WatchTier::VipSubSecond,
+                shared_vip.clone(),
+                None,
+            )
+        },
+    );
+    let app_std = app.clone();
+    let state_std = state.clone();
+    crate::spawn_supervised_worker(
+        "copy-poller-standard",
         Some(app),
         state,
-        WatchTier::StandardSilent,
-        shared,
-        None,
-    ));
+        move || {
+            run_copy_tier_poller_with_client(
+                Some(app_std.clone()),
+                state_std.clone(),
+                WatchTier::StandardSilent,
+                shared.clone(),
+                None,
+            )
+        },
+    );
 }
 
 #[cfg(test)]

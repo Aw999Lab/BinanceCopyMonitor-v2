@@ -35,6 +35,7 @@ bcm-core.workspace = true
 bcm-notify.workspace = true
 bcm-storage.workspace = true
 bcm-strategy.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.2", features = ["tray-icon"] }

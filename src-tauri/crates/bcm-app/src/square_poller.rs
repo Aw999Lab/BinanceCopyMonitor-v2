@@ -548,19 +548,24 @@ pub(crate) fn evaluate_square_poll_health(
 }
 
 pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
-    tauri::async_runtime::spawn(async move {
-        let startup_epoch = state.network_epoch();
-        let _ = state
-            .sleep_until_timeout_or_network_epoch(Duration::from_secs(5), startup_epoch)
-            .await;
-        let mut seen_fallback: HashMap<String, (String, i64)> = HashMap::new();
-        let mut seen_ids_by_author: HashMap<String, (i64, HashSet<String>)> = HashMap::new();
-        let mut last_poll_failed = false;
+    let app_worker = app.clone();
+    let state_worker = state.clone();
+    crate::spawn_supervised_worker("square-poller", Some(app), state, move || {
+        let app = app_worker.clone();
+        let state = state_worker.clone();
+        async move {
+            let startup_epoch = state.network_epoch();
+            let _ = state
+                .sleep_until_timeout_or_network_epoch(Duration::from_secs(5), startup_epoch)
+                .await;
+            let mut seen_fallback: HashMap<String, (String, i64)> = HashMap::new();
+            let mut seen_ids_by_author: HashMap<String, (i64, HashSet<String>)> = HashMap::new();
+            let mut last_poll_failed = false;
 
-        loop {
-            if state.shutdown.is_cancelled() {
-                break;
-            }
+            loop {
+                if state.shutdown.is_cancelled() {
+                    break;
+                }
 
             let poll_epoch = state.network_epoch();
             let storage_for_list = state.active_storage();
@@ -795,6 +800,7 @@ pub fn spawn_square_monitor_poller(app: AppHandle, state: Arc<AppCoreState>) {
             let _ = state
                 .sleep_until_timeout_or_network_epoch(wait, poll_epoch)
                 .await;
+        }
         }
     });
 }

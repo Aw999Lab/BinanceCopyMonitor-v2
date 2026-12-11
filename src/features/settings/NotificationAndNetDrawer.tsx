@@ -1710,7 +1710,11 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   <option value="chime_and_voice">清脆叮咚 + 自然人声（推荐）</option>
                   <option value="chime_only">仅清脆提示音（最安静）</option>
                   <option value="urgent_alarm">紧急强响铃 + 自然人声</option>
-                  <option value="voice_only">仅自然人声播报</option>
+                  <option value="voice_only">
+                    {isSpeechSynthesisSupported()
+                      ? '仅自然人声播报'
+                      : '仅自然人声播报（当前系统不支持，将自动回退提示音）'}
+                  </option>
                 </select>
                 <button
                   type="button"
@@ -1743,7 +1747,7 @@ export const NotificationAndNetDrawer = memo(function NotificationAndNetDrawer({
                   data-testid="speech-synthesis-unsupported-hint"
                   style={{ fontSize: 11, color: 'var(--color-TertiaryText)', lineHeight: '16px' }}
                 >
-                  当前运行环境（如 Android WebView）不支持网页人声 TTS，将自动回退为清脆提示音与系统通知提醒。
+                  当前运行环境（如 Android WebView）不支持网页人声 TTS，选择「仅自然人声播报」时将自动回退为清脆提示音与系统通知提醒。
                 </div>
               )}
               {mobileStatus?.supported && (

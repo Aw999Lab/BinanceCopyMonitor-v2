@@ -699,6 +699,7 @@ pub struct AppCoreState {
     pub db_error_summary: StdRwLock<Option<String>>,
     pub(crate) db_path: StdRwLock<Option<PathBuf>>,
     pub(crate) profile_lock_file: Mutex<Option<std::fs::File>>,
+    pub worker_panic_count: AtomicU64,
 }
 
 pub(crate) fn sanitize_db_error_summary(raw_err: &str) -> String {
@@ -870,6 +871,32 @@ impl AppCoreState {
             if !guard.iter().any(|existing| existing == trimmed) {
                 guard.push(trimmed.to_string());
             }
+        }
+    }
+
+    pub fn worker_panic_count(&self) -> u64 {
+        self.worker_panic_count.load(Ordering::Relaxed)
+    }
+
+    pub fn record_worker_panic(
+        &self,
+        worker_name: &str,
+        attempt: u32,
+        reason: &str,
+        app: Option<&AppHandle>,
+    ) {
+        let total = self.worker_panic_count.fetch_add(1, Ordering::Relaxed) + 1;
+        let safe_reason = bcm_core::sanitize_error_for_ui(reason);
+        let prefix = format!("后台监控模块「{worker_name}」");
+        let warning = format!(
+            "{prefix}发生异常并已自动重启（本模块第 {attempt} 次 / 累计 {total} 次：{safe_reason}）；若持续出现请重启客户端"
+        );
+        if let Ok(mut guard) = self.startup_warnings.write() {
+            guard.retain(|existing| !existing.starts_with(&prefix));
+            guard.push(warning.clone());
+        }
+        if let Some(handle) = app {
+            let _ = handle.emit("worker-panic-recovered", warning);
         }
     }
 
@@ -1520,6 +1547,7 @@ impl AppCoreState {
             db_error_summary: StdRwLock::new(None),
             db_path: StdRwLock::new(None),
             profile_lock_file: Mutex::new(None),
+            worker_panic_count: AtomicU64::new(0),
         })
     }
 

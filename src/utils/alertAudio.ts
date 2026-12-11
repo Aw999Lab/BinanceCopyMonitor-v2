@@ -107,6 +107,45 @@ let activeAudioCtx: AudioContext | null = null;
 let activeAudioCtor: typeof AudioContext | null = null;
 let lastChimeAtMs = 0;
 let pendingSpeechTimer: ReturnType<typeof setTimeout> | null = null;
+let cachedVoices: SpeechSynthesisVoice[] = [];
+let voicesListenerAttached = false;
+let playbackEpoch = 0;
+
+interface ActiveChimeNode {
+  osc: OscillatorNode;
+  gain: GainNode;
+  ctx: AudioContext;
+}
+
+const activeChimeNodes = new Set<ActiveChimeNode>();
+
+function getAudioContextCtor(): typeof AudioContext | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return (
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext
+  );
+}
+
+function getAudioContext(): AudioContext | null {
+  const Ctor = getAudioContextCtor();
+  if (!Ctor) return null;
+  try {
+    if (!activeAudioCtx || activeAudioCtx.state === 'closed' || activeAudioCtor !== Ctor) {
+      activeAudioCtx = new Ctor();
+      activeAudioCtor = Ctor;
+    }
+    if (activeAudioCtx.state === 'suspended') {
+      void activeAudioCtx.resume()?.catch(() => {
+        // Ignore autoplay rejection when background IPC fires before user gesture
+      });
+    }
+    return activeAudioCtx;
+  } catch {
+    return null;
+  }
+}
 
 export function isSpeechSynthesisSupported(): boolean {
   return (
@@ -118,24 +157,149 @@ export function isSpeechSynthesisSupported(): boolean {
   );
 }
 
-function getAudioContext(): AudioContext | null {
-  if (typeof window === 'undefined') return null;
-  const Ctor =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext })
-      .webkitAudioContext;
-  if (!Ctor) return null;
+function refreshCachedVoices(): SpeechSynthesisVoice[] {
+  if (!isSpeechSynthesisSupported()) return [];
   try {
-    if (!activeAudioCtx || activeAudioCtx.state === 'closed' || activeAudioCtor !== Ctor) {
-      activeAudioCtx = new Ctor();
-      activeAudioCtor = Ctor;
+    const list =
+      typeof window.speechSynthesis.getVoices === 'function'
+        ? window.speechSynthesis.getVoices()
+        : [];
+    if (Array.isArray(list) && list.length > 0) {
+      cachedVoices = list;
     }
-    if (activeAudioCtx.state === 'suspended') {
-      void activeAudioCtx.resume();
-    }
-    return activeAudioCtx;
+    return list.length > 0 ? list : cachedVoices;
   } catch {
-    return null;
+    return cachedVoices;
+  }
+}
+
+function ensureSpeechVoicesListener(): void {
+  if (voicesListenerAttached || !isSpeechSynthesisSupported()) return;
+  const synth = window.speechSynthesis;
+  const onVoicesChanged = () => {
+    refreshCachedVoices();
+  };
+  try {
+    if (typeof synth.addEventListener === 'function') {
+      synth.addEventListener('voiceschanged', onVoicesChanged);
+      voicesListenerAttached = true;
+    } else if ('onvoiceschanged' in synth) {
+      synth.onvoiceschanged = onVoicesChanged;
+      voicesListenerAttached = true;
+    }
+  } catch {
+    // Ignore restricted speechSynthesis implementations
+  }
+}
+
+function unlockAudioContextFromGesture(): boolean {
+  const ctx = getAudioContext();
+  if (!ctx) return false;
+  try {
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {
+        // Ignore autoplay rejection until a stronger user gesture occurs
+      });
+    }
+    if (
+      typeof ctx.createBuffer === 'function' &&
+      typeof ctx.createBufferSource === 'function'
+    ) {
+      const buf = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(0);
+    }
+    return ctx.state === 'running';
+  } catch {
+    return false;
+  }
+}
+
+let unlockListenersRefCount = 0;
+let activeUnlockCleanup: (() => void) | null = null;
+
+/**
+ * Installs lightweight document-level user gesture listeners so Web Audio
+ * contexts created/resumed during interaction stay unlocked for background IPC alerts.
+ */
+export function installAudioUnlockListeners(): () => void {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return () => {};
+  }
+  ensureSpeechVoicesListener();
+  unlockListenersRefCount += 1;
+
+  if (!activeUnlockCleanup) {
+    const events: Array<keyof DocumentEventMap> = ['pointerdown', 'keydown', 'touchstart'];
+    let detached = false;
+    const detach = () => {
+      if (detached) return;
+      detached = true;
+      for (const evt of events) {
+        document.removeEventListener(evt, onUserGesture, true);
+      }
+      activeUnlockCleanup = null;
+    };
+    const onUserGesture = () => {
+      ensureSpeechVoicesListener();
+      refreshCachedVoices();
+      const unlocked = unlockAudioContextFromGesture();
+      if (unlocked) {
+        detach();
+      }
+    };
+    for (const evt of events) {
+      document.addEventListener(evt, onUserGesture, { capture: true, passive: true });
+    }
+    activeUnlockCleanup = detach;
+  }
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    unlockListenersRefCount = Math.max(0, unlockListenersRefCount - 1);
+    if (unlockListenersRefCount === 0 && activeUnlockCleanup) {
+      activeUnlockCleanup();
+    }
+  };
+}
+
+function stopScheduledChimes(): void {
+  for (const entry of Array.from(activeChimeNodes)) {
+    activeChimeNodes.delete(entry);
+    try {
+      const now = entry.ctx.currentTime;
+      entry.gain.gain.cancelScheduledValues?.(now);
+      entry.gain.gain.setValueAtTime?.(0, now);
+      entry.osc.stop(now);
+    } catch {
+      // Oscillator may have already finished or been stopped
+    }
+    try {
+      entry.osc.disconnect();
+    } catch {
+      // Ignore disconnect errors on already torn down nodes
+    }
+    try {
+      entry.gain.disconnect();
+    } catch {
+      // Ignore disconnect errors on already torn down nodes
+    }
+  }
+}
+
+export function __resetAlertAudioForTests(): void {
+  stopAlertAudio();
+  activeAudioCtx = null;
+  activeAudioCtor = null;
+  cachedVoices = [];
+  voicesListenerAttached = false;
+  unlockListenersRefCount = 0;
+  if (activeUnlockCleanup) {
+    activeUnlockCleanup();
   }
 }
 
@@ -145,6 +309,8 @@ export function playFinancialChime(urgent = false): void {
   const ctx = getAudioContext();
   if (!ctx) return;
   lastChimeAtMs = nowMs;
+
+  stopScheduledChimes();
 
   try {
     const now = ctx.currentTime;
@@ -173,6 +339,23 @@ export function playFinancialChime(urgent = false): void {
 
       osc.connect(gain);
       gain.connect(ctx.destination);
+
+      const entry: ActiveChimeNode = { osc, gain, ctx };
+      activeChimeNodes.add(entry);
+      osc.onended = () => {
+        activeChimeNodes.delete(entry);
+        try {
+          osc.disconnect();
+        } catch {
+          // Ignore already disconnected node
+        }
+        try {
+          gain.disconnect();
+        } catch {
+          // Ignore already disconnected node
+        }
+      };
+
       osc.start(now + n.start);
       osc.stop(now + n.start + n.dur + 0.02);
     }
@@ -187,6 +370,8 @@ export function stopAlertAudio(): void {
     pendingSpeechTimer = null;
   }
   lastChimeAtMs = 0;
+  playbackEpoch += 1;
+  stopScheduledChimes();
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();
@@ -203,19 +388,29 @@ export function playAlertAudio(
   const mode = normalizeAlertSoundMode(modeRaw);
   const shouldPlayTone = mode !== 'voice_only';
   const shouldSpeak = mode !== 'chime_only';
+  const currentEpoch = ++playbackEpoch;
 
   if (shouldPlayTone) {
     playFinancialChime(mode === 'urgent_alarm');
   }
 
   if (!shouldSpeak) return;
-  if (!isSpeechSynthesisSupported()) {
-    // Android WebView and headless environments lack Web Speech API; guarantee audible chime fallback.
-    if (!shouldPlayTone) {
-      playFinancialChime(true);
+
+  let fallbackTriggered = false;
+  const triggerVoiceFallbackChime = () => {
+    if (fallbackTriggered || mode !== 'voice_only' || playbackEpoch !== currentEpoch) {
+      return;
     }
+    fallbackTriggered = true;
+    playFinancialChime(false);
+  };
+
+  if (!isSpeechSynthesisSupported()) {
+    triggerVoiceFallbackChime();
     return;
   }
+
+  ensureSpeechVoicesListener();
 
   try {
     if (pendingSpeechTimer !== null) {
@@ -227,31 +422,41 @@ export function playAlertAudio(
     utter.lang = 'zh-CN';
     utter.rate = 1.0;
     utter.pitch = 1.02;
-    const voices =
-      typeof synth.getVoices === 'function' ? synth.getVoices() : [];
+    const voices = refreshCachedVoices();
     const bestVoice = pickBestZhVoice(voices);
     if (bestVoice) {
       utter.voice = bestVoice;
+    }
+    if (mode === 'voice_only') {
+      utter.onerror = () => {
+        triggerVoiceFallbackChime();
+      };
     }
     if (synth.speaking || synth.pending) {
       synth.cancel();
       pendingSpeechTimer = setTimeout(() => {
         pendingSpeechTimer = null;
+        if (playbackEpoch !== currentEpoch) return;
         try {
           if (isSpeechSynthesisSupported()) {
             window.speechSynthesis.speak(utter);
           }
         } catch {
-          // Ignore delayed speech engine failures
+          triggerVoiceFallbackChime();
         }
       }, SPEECH_AFTER_CANCEL_DELAY_MS);
     } else {
       synth.speak(utter);
+      if (
+        mode === 'voice_only' &&
+        voices.length === 0 &&
+        !synth.speaking &&
+        !synth.pending
+      ) {
+        triggerVoiceFallbackChime();
+      }
     }
   } catch {
-    // Fallback to audible chime if Web Speech throws synchronously in voice_only mode
-    if (!shouldPlayTone) {
-      playFinancialChime(true);
-    }
+    triggerVoiceFallbackChime();
   }
 }

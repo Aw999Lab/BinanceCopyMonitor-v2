@@ -16,51 +16,73 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 pub fn spawn_strategy_worker(app: AppHandle, state: Arc<AppCoreState>) {
-    tauri::async_runtime::spawn(async move {
-        tokio::select! {
-            _ = state.shutdown.cancelled() => return,
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-        }
-
-        let mut ticker = tokio::time::interval(Duration::from_secs(30));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            tokio::select! {
-                _ = state.shutdown.cancelled() => break,
-                _ = ticker.tick() => {
-                    run_strategy_cycle(&app, &state).await;
+    let app_worker = app.clone();
+    let state_worker = state.clone();
+    crate::spawn_supervised_worker(
+        "strategy-worker",
+        Some(app),
+        state,
+        move || {
+            let app_inner = app_worker.clone();
+            let state_inner = state_worker.clone();
+            async move {
+                tokio::select! {
+                    _ = state_inner.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }
-            }
-        }
-    });
-}
 
-pub fn spawn_meme_radar_worker(app: AppHandle, state: Arc<AppCoreState>) {
-    tauri::async_runtime::spawn(async move {
-        tokio::select! {
-            _ = state.shutdown.cancelled() => return,
-            _ = tokio::time::sleep(Duration::from_secs(7)) => {}
-        }
+                let mut ticker = tokio::time::interval(Duration::from_secs(30));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let mut ticker = tokio::time::interval(Duration::from_secs(30));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            tokio::select! {
-                _ = state.shutdown.cancelled() => break,
-                _ = ticker.tick() => {
-                    if let Some(backoff) = run_meme_radar_cycle(&app, &state).await {
-                        tokio::select! {
-                            _ = state.shutdown.cancelled() => break,
-                            _ = tokio::time::sleep(backoff) => {}
+                loop {
+                    tokio::select! {
+                        _ = state_inner.shutdown.cancelled() => break,
+                        _ = ticker.tick() => {
+                            run_strategy_cycle(&app_inner, &state_inner).await;
                         }
-                        ticker.reset();
                     }
                 }
             }
-        }
-    });
+        },
+    );
+}
+
+pub fn spawn_meme_radar_worker(app: AppHandle, state: Arc<AppCoreState>) {
+    let app_worker = app.clone();
+    let state_worker = state.clone();
+    crate::spawn_supervised_worker(
+        "meme-radar-worker",
+        Some(app),
+        state,
+        move || {
+            let app_inner = app_worker.clone();
+            let state_inner = state_worker.clone();
+            async move {
+                tokio::select! {
+                    _ = state_inner.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(7)) => {}
+                }
+
+                let mut ticker = tokio::time::interval(Duration::from_secs(30));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                loop {
+                    tokio::select! {
+                        _ = state_inner.shutdown.cancelled() => break,
+                        _ = ticker.tick() => {
+                            if let Some(backoff) = run_meme_radar_cycle(&app_inner, &state_inner).await {
+                                tokio::select! {
+                                    _ = state_inner.shutdown.cancelled() => break,
+                                    _ = tokio::time::sleep(backoff) => {}
+                                }
+                                ticker.reset();
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    );
 }
 
 async fn emit_strategy_state_if_present(app: Option<&AppHandle>, state: &Arc<AppCoreState>) {
